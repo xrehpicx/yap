@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8
 
 - **Up to five hotkeys:** keep fn and add more keys or shortcuts alongside it, such as Right ⌥ or ⌃⌥Space. Any of them starts a dictation. Add them in Settings, where they sit on one line (click + to add, click a key to change it, hover it to remove it, and each preset chip adds or removes its key), or with `yap hotkey add <keys>` and `yap hotkey remove <keys>`.
 - **Double-tap for hands-free:** double-tap the dictation key, whichever it is, to start a hands-free take. Holding fn (or another modifier hotkey) and tapping Space still works too. Tap it again, or click the pill's stop button, to finish.
