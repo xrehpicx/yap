@@ -19,8 +19,10 @@ const historyPath = path.join(support, 'history.jsonl')
 const logPath = path.join(homedir(), 'Library', 'Logs', 'yap', 'yap.log')
 const agentPath = path.join(homedir(), 'Library', 'LaunchAgents', `${BUNDLE_ID}.plist`)
 
+const MAX_HOTKEYS = 5
 const DEFAULTS = {
   hotkey: 'fn',
+  extraHotkeys: [],
   paused: false,
   mode: 'hold',
   model: 'fluid-speech-pro',
@@ -58,7 +60,8 @@ Usage: yap <command>
   install                  Start automatically at login
   uninstall                Stop starting at login
 
-  hotkey [keys]            Show or set the dictation hotkey, e.g. fn, right_option, ctrl+opt+space
+  hotkey [keys]            Show the dictation hotkeys, or set the main one, e.g. fn, right_option, ctrl+opt+space
+  hotkey add|remove <keys> Add or remove another hotkey that also starts a dictation (up to ${MAX_HOTKEYS} in all)
   send                     List apps where Yap presses Return after pasting
   send add|remove <app>    Turn that on or off for an app, e.g. yap send add Slack
   send all|off             Turn it on for every app, or off everywhere
@@ -206,7 +209,7 @@ function printStatus() {
   const config = { ...DEFAULTS, ...readConfig() }
   const rows = [
     ['Status', `${state.paused ? 'off' : (state.phase ?? 'starting')} (pid ${pids[0]})`],
-    ['Hotkey', `${config.mode === 'hold' ? 'hold' : 'press'} ${state.hotkey ?? config.hotkey}${state.paused ? ' (off)' : ''}`],
+    ['Hotkey', `${config.mode === 'hold' ? 'hold' : 'press'} ${hotkeysOf(state, config).join(' or ')}${state.paused ? ' (off)' : ''}`],
     ['Model', `${state.model ?? config.model}${state.modelReady ? '' : ' (not ready yet)'}`],
     ['Accessibility', state.accessibility ? 'granted' : 'NOT granted'],
     ['Microphone', state.microphone ?? 'unknown'],
@@ -297,7 +300,11 @@ function parseValue(key, raw) {
   if (Array.isArray(DEFAULTS[key])) {
     try {
       const value = JSON.parse(raw)
-      if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return value
+      if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+        if (key !== 'extraHotkeys') return value
+        if (value.length > MAX_HOTKEYS - 1) die(`extraHotkeys can hold at most ${MAX_HOTKEYS - 1} hotkeys.`)
+        return value.map(checkHotkey)
+      }
     } catch {}
     die(`${key} must be a JSON array of strings, e.g. '["com.tinyspeck.slackmacgap"]'.`)
   }
@@ -309,7 +316,7 @@ function parseValue(key, raw) {
     die(`${key} must be a JSON object, e.g. '{"clod code": "Claude Code"}'.`)
   }
   if (CHOICES[key] && !CHOICES[key].includes(raw)) die(`${key} must be one of: ${CHOICES[key].join(', ')}.`)
-  if (key === 'hotkey') return helperJSON(['check-hotkey', raw], { quiet: true }).hotkey
+  if (key === 'hotkey') return checkHotkey(raw)
   if (key === 'model') {
     const ids = helperJSON(['models']).map((model) => model.id)
     if (!ids.includes(raw)) die(`unknown model "${raw}". Available: ${ids.join(', ')}.`)
@@ -342,12 +349,46 @@ async function config(args) {
   die('usage: yap config [set <key> <value> | unset <key>]')
 }
 
+/** Validates a hotkey with the app and returns its canonical spelling. */
+function checkHotkey(raw) {
+  return helperJSON(['check-hotkey', raw], { quiet: true }).hotkey
+}
+
+/** Every hotkey, the main one first: what the running app reports, or else the config. */
+function hotkeysOf(state, config) {
+  if (Array.isArray(state.hotkeys) && state.hotkeys.length > 0) return state.hotkeys
+  return [state.hotkey ?? config.hotkey, ...(config.extraHotkeys ?? [])]
+}
+
 async function hotkey(args) {
+  const config = { ...DEFAULTS, ...readConfig() }
+  const [action, ...rest] = args
   if (args.length === 0) {
-    console.log({ ...DEFAULTS, ...readConfig() }.hotkey)
+    console.log([config.hotkey, ...config.extraHotkeys].join('\n'))
     return
   }
-  await setConfig('hotkey', args.join('+'))
+  if ((action === 'add' || action === 'remove') && rest.length > 0) {
+    const key = checkHotkey(rest.join('+'))
+    const all = [config.hotkey, ...config.extraHotkeys].map(checkHotkey)
+    if (action === 'add') {
+      if (all.includes(key)) return console.log(`${key} is already a hotkey.`)
+      if (all.length >= MAX_HOTKEYS) die(`Yap listens for at most ${MAX_HOTKEYS} hotkeys. Remove one first.`)
+      return setConfig('extraHotkeys', JSON.stringify([...config.extraHotkeys, key]))
+    }
+    const index = all.indexOf(key)
+    if (index < 0) die(`${key} is not a hotkey. Hotkeys: ${all.join(', ')}.`)
+    if (all.length === 1) die('that is the only hotkey; set another one first.')
+    const remaining = all.filter((_, i) => i !== index)
+    writeConfig({ ...readConfig(), hotkey: remaining[0], extraHotkeys: remaining.slice(1) })
+    console.log(`hotkeys = ${JSON.stringify(remaining)}`)
+    return restartIfRunning()
+  }
+  // Promoting an extra hotkey to the main one takes it out of the extras.
+  const key = checkHotkey(args.join('+'))
+  const extraHotkeys = config.extraHotkeys.filter((extra) => checkHotkey(extra) !== key)
+  writeConfig({ ...readConfig(), hotkey: key, extraHotkeys })
+  console.log(`hotkey = ${JSON.stringify(key)}`)
+  await restartIfRunning()
 }
 
 /** Resolves "Slack" or "com.tinyspeck.slackmacgap" to a bundle identifier. */
@@ -476,14 +517,15 @@ function doctor() {
     check(state.accessibility === true, 'Accessibility permission', `Enable "Yap" under ${settings} → Accessibility`)
     check(state.paused !== true, 'Yap is switched on', 'Switch it on from the menu bar or with `yap on`')
     if (state.paused !== true) {
-      check(state.hotkeyActive === true, `Hotkey "${state.hotkey}" is active`, 'Needs the Accessibility permission')
+      const keys = hotkeysOf(state, { ...DEFAULTS, ...readConfig() })
+      check(state.hotkeyActive === true, `${keys.length > 1 ? 'Hotkeys' : 'Hotkey'} ${keys.map((key) => `"${key}"`).join(', ')} ${keys.length > 1 ? 'are' : 'is'} active`, 'Needs the Accessibility permission')
     }
     check(state.microphone === 'granted', 'Microphone permission', `Enable "Yap" under ${settings} → Microphone`)
     check(state.modelReady === true, `Model ${state.model} is loaded`, `Currently: ${state.phase}. See \`yap logs\``)
   }
 
   const config = { ...DEFAULTS, ...readConfig() }
-  if (config.hotkey.split('+').includes('fn')) {
+  if ([config.hotkey, ...config.extraHotkeys].some((key) => key.split('+').some((part) => part === 'fn' || part === 'globe'))) {
     // 0 = do nothing, 1 = change input source, 2 = emoji picker, 3 = dictation
     const usage = spawnSync('defaults', ['read', 'com.apple.HIToolbox', 'AppleFnUsageType'], { encoding: 'utf8' })
     const value = usage.status === 0 ? usage.stdout.trim() : '0'

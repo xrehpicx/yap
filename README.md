@@ -70,7 +70,7 @@ Press **Esc** while recording to cancel. If a dictation went somewhere unexpecte
 
 ### Hands-free
 
-While holding fn, tap **Space**. Let go and keep talking; stop with the button on the pill or another tap of fn.
+**Double-tap fn**, or tap **Space** while holding it. Let go and keep talking; stop with the button on the pill or another tap of fn. Double-tapping works with whatever your dictation key is, including shortcuts and mouse buttons; Space only works with keys like fn and Right ⌥ that are held on their own.
 
 <p align="center">
   <img src="docs/images/art-hands-free.png" width="880" alt="Hold fn and tap Space, then keep talking; the pill shows a stop button">
@@ -153,7 +153,8 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 | `yap on` / `off` | Switch Yap on or off without quitting, like the menu's switch |
 | `yap doctor` | Check the whole setup and say what to fix |
 | `yap install` / `uninstall` | Start at login, or stop doing so |
-| `yap hotkey [keys]` | Show or set the hotkey |
+| `yap hotkey [keys]` | Show the hotkeys, or set the main one |
+| `yap hotkey add\|remove <keys>` | Add or remove another hotkey (up to five in all) |
 | `yap send` | List auto-send apps; `send add <app>`, `send remove <app>`, `send all`, `send off` |
 | `yap model [id]` | List models, or switch to one |
 | `yap config` | Print the config; `config set <key> <value>` changes it |
@@ -166,8 +167,11 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 
 `yap hotkey right_option`, `yap hotkey ctrl+opt+space`, `yap hotkey f18`.
 
+You can have up to five hotkeys, and any of them starts a dictation. Add them in Settings (click + and press a key or click a mouse button; click a key to change it, or hover it to remove it; each preset chip adds or removes its key), or with `yap hotkey add right_option` and `yap hotkey remove right_option`. `yap hotkey` lists them, the main one first. The main one is what Yap's menu and hints show.
+
 - A modifier on its own: `fn`, `ctrl`, `opt`, `cmd`, `shift`, or one side only, such as `right_option` or `left_command`.
 - Modifiers plus a key: letters, digits, `space`, `tab`, `return`, `f1`–`f20`.
+- A mouse button, alone or with modifiers: `middle_click`, `mouse_back` or `mouse_forward` (the side buttons), e.g. `yap hotkey add middle_click`. Yap takes that button over, so a middle-click hotkey no longer opens links in new tabs.
 
 With a modifier-only hotkey, pressing any key other than Space while you hold it cancels the take, so shortcuts like fn+arrow keep working.
 
@@ -179,7 +183,8 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `hotkey` | `fn` | See above |
+| `hotkey` | `fn` | The main hotkey. See above |
+| `extraHotkeys` | `[]` | Up to four more hotkeys that also start a dictation, e.g. `["right_option", "f18"]` |
 | `mode` | `hold` | `hold` records while the key is down. `toggle` starts on one press and stops on the next |
 | `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |

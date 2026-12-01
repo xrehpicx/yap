@@ -29,7 +29,7 @@ sequenceDiagram
     App-->>You: pasted at the cursor
 ```
 
-1. **Hotkey.** A session event tap watches key and modifier events. For a modifier-only hotkey such as fn, pressing another key while holding it cancels the take, so normal shortcuts keep working. Space instead locks the take into hands-free mode.
+1. **Hotkey.** A session event tap watches key and modifier events. For a modifier-only hotkey such as fn, pressing another key while holding it cancels the take, so normal shortcuts keep working. Space instead locks the take into hands-free mode. Double-tapping any hotkey, pressing it again right after a quick tap, does the same.
 2. **Recording.** AVAudioEngine captures the default input device. The engine for the next take is built and prepared ahead of time, which halves the time to start capturing (about 40 ms instead of 100 ms). A prepared engine does not turn the microphone on. When the default input device changes, the prepared engine is rebuilt.
 3. **The tail.** After you release the key, Yap keeps recording for 150 ms, so the end of your last word is not clipped. The Neural Engine slows down after a few idle seconds, so Yap runs a throwaway inference during those 150 ms. The real transcription then runs at full speed.
 4. **Transcription.** FluidAudio runs Parakeet TDT on the Neural Engine. The model stays loaded between takes. Anything up to 15 seconds is a single encoder pass.

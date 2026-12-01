@@ -112,7 +112,13 @@ struct Config: Codable, Equatable {
         }
     }
 
+    /// How many hotkeys can start a dictation, the main one included.
+    static let maxHotkeys = 5
+
+    /// The main hotkey, the one menus and hints name.
     var hotkey = "fn"
+    /// More hotkeys that also start a dictation, up to `maxHotkeys - 1` of them.
+    var extraHotkeys: [String] = []
     /// Off from the menu bar switch or `yap off`: no hotkey, no screen reading, microphone released.
     var paused = false
     var mode = Mode.hold
@@ -146,6 +152,7 @@ struct Config: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? hotkey
+        extraHotkeys = try c.decodeIfPresent([String].self, forKey: .extraHotkeys) ?? extraHotkeys
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? paused
         mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? mode
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? model
@@ -167,6 +174,20 @@ struct Config: Codable, Equatable {
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }
+
+    /// Every hotkey, the main one first. Setting it makes the first one the main hotkey and drops
+    /// repeats, however they are spelled; an empty list falls back to fn.
+    var hotkeys: [String] {
+        get { [hotkey] + extraHotkeys }
+        set {
+            var unique: [String] = []
+            for hotkey in newValue where !unique.contains(where: { HotkeySpec.same($0, hotkey) }) {
+                unique.append(hotkey)
+            }
+            hotkey = unique.first ?? "fn"
+            extraHotkeys = Array(unique.dropFirst().prefix(Self.maxHotkeys - 1))
+        }
+    }
 
     func sendsReturn(in bundleID: String?) -> Bool {
         sendApps.contains("*") || bundleID.map(sendApps.contains) == true
@@ -211,7 +232,10 @@ struct DaemonState: Codable, Equatable {
     var phase = "starting"
     var model = ""
     var modelReady = false
+    /// The main hotkey.
     var hotkey = ""
+    /// Every hotkey Yap is listening for, the main one first.
+    var hotkeys: [String] = []
     var hotkeyActive = false
     var paused = false
     var accessibility = false

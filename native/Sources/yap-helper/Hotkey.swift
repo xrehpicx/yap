@@ -1,8 +1,9 @@
 import CoreGraphics
 import Foundation
 
-/// A parsed hotkey: either modifiers alone ("fn", "right_option", "ctrl+opt")
-/// or modifiers plus one key ("ctrl+opt+space", "f18").
+/// A parsed hotkey: either modifiers alone ("fn", "right_option", "ctrl+opt"),
+/// modifiers plus one key ("ctrl+opt+space", "f18"), or modifiers plus one mouse button
+/// ("middle_click", "cmd+mouse_back").
 struct HotkeySpec {
     /// Raw flag bits that must all be set. Side-specific modifiers use the
     /// device-dependent bits so left and right can be told apart.
@@ -10,14 +11,19 @@ struct HotkeySpec {
     /// The device-independent modifiers implied by `requiredBits`.
     var requiredModifiers: UInt64 = 0
     var keyCode: Int64?
+    /// A mouse button number as CGEvent reports it: 2 middle, 3 back, 4 forward.
+    var mouseButton: Int64?
     var description = ""
 
-    var isModifierOnly: Bool { keyCode == nil }
+    var isModifierOnly: Bool { keyCode == nil && mouseButton == nil }
 
     static let modifierMask: UInt64 =
         CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
         | CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue
         | CGEventFlags.maskSecondaryFn.rawValue
+
+    /// Every modifier bit, including the left/right ones, for telling when a modifier goes down.
+    static let pressedMask: UInt64 = modifierMask | 0x207F
 
     private static let fn = CGEventFlags.maskSecondaryFn.rawValue
     private static let ctrl = CGEventFlags.maskControl.rawValue
@@ -49,6 +55,23 @@ struct HotkeySpec {
         "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
     ]
 
+    /// Only the middle and side buttons; the left and right buttons are never hotkeys.
+    private static let mouseButtons: [String: Int64] = [
+        "middle_click": 2, "middle_mouse": 2, "mouse3": 2,
+        "mouse_back": 3, "mouse4": 3,
+        "mouse_forward": 4, "mouse5": 4,
+    ]
+
+    /// Maps a mouse button number back to its canonical token for the hotkey recorder UI.
+    static func mouseToken(for buttonNumber: Int) -> String? {
+        switch buttonNumber {
+        case 2: return "middle_click"
+        case 3: return "mouse_back"
+        case 4: return "mouse_forward"
+        default: return nil
+        }
+    }
+
     /// Maps a virtual key code back to its canonical token for the hotkey recorder UI.
     static func keyToken(for keyCode: UInt16) -> String? {
         let target = Int64(keyCode)
@@ -76,6 +99,9 @@ struct HotkeySpec {
         let symbols: [String: String] = [
             "fn": "fn", "globe": "fn", "ctrl": "⌃", "control": "⌃", "opt": "⌥", "option": "⌥", "alt": "⌥",
             "cmd": "⌘", "command": "⌘", "shift": "⇧",
+            "middle_click": "Middle Click", "middle_mouse": "Middle Click", "mouse3": "Middle Click",
+            "mouse_back": "Mouse Back", "mouse4": "Mouse Back",
+            "mouse_forward": "Mouse Forward", "mouse5": "Mouse Forward",
         ]
         let parts = description.split(separator: "+").map { token -> String in
             let name = String(token)
@@ -96,6 +122,38 @@ struct HotkeySpec {
         let description: String
     }
 
+    /// True when both press exactly the same keys, however they are spelled ("fn" and "globe").
+    func sameKeys(as other: HotkeySpec) -> Bool {
+        requiredBits == other.requiredBits && keyCode == other.keyCode && mouseButton == other.mouseButton
+    }
+
+    /// True when both strings parse to the same keys. Unparseable strings only match themselves.
+    static func same(_ a: String, _ b: String) -> Bool {
+        guard let left = try? parse(a), let right = try? parse(b) else { return a == b }
+        return left.sameKeys(as: right)
+    }
+
+    /// Parses several hotkeys, keeping the order they are given in. Ones that do not parse or
+    /// repeat an earlier one are skipped, and only the first `limit` are kept; `errors` says why.
+    static func parseAll(_ texts: [String], limit: Int) -> (specs: [HotkeySpec], errors: [String]) {
+        var specs: [HotkeySpec] = []
+        var errors: [String] = []
+        for text in texts {
+            do {
+                let spec = try parse(text)
+                if specs.contains(where: { $0.sameKeys(as: spec) }) { continue }
+                guard specs.count < limit else {
+                    errors.append("only \(limit) hotkeys are allowed; ignoring \"\(text)\"")
+                    continue
+                }
+                specs.append(spec)
+            } catch {
+                errors.append("\(error)")
+            }
+        }
+        return (specs, errors)
+    }
+
     static func parse(_ text: String) throws -> HotkeySpec {
         var spec = HotkeySpec()
         let tokens = text.lowercased().split(separator: "+").map {
@@ -107,10 +165,15 @@ struct HotkeySpec {
                 spec.requiredBits |= bits
                 spec.requiredModifiers |= modifier
             } else if let code = keys[token] {
-                guard spec.keyCode == nil else {
+                guard spec.isModifierOnly else {
                     throw ParseError(description: "hotkey \"\(text)\" has more than one non-modifier key")
                 }
                 spec.keyCode = code
+            } else if let button = mouseButtons[token] {
+                guard spec.isModifierOnly else {
+                    throw ParseError(description: "hotkey \"\(text)\" has more than one non-modifier key")
+                }
+                spec.mouseButton = button
             } else {
                 throw ParseError(description: "unknown key \"\(token)\" in hotkey \"\(text)\"")
             }
@@ -130,14 +193,17 @@ struct HotkeySpec {
 }
 
 /// Watches the keyboard with a session event tap and reports hotkey transitions.
+/// Any of `specs` starts a take; while one is held the others are ignored.
 /// Needs the Accessibility permission; `start()` returns false until it is granted.
 final class HotkeyMonitor {
     /// Marks events this process posts, so the tap can ignore its own ⌘V.
     static let syntheticEventTag: Int64 = 0x7961_7021
 
-    var spec: HotkeySpec
-    var onDown: (() -> Void)?
-    var onUp: (() -> Void)?
+    /// The hotkeys, the main one first. Never empty.
+    let specs: [HotkeySpec]
+    /// Called with the hotkey that was pressed, and later with the same one when it is released.
+    var onDown: ((HotkeySpec) -> Void)?
+    var onUp: ((HotkeySpec) -> Void)?
     /// A different key was pressed while a modifier-only hotkey was held.
     var onOtherKey: (() -> Void)?
     /// Escape was pressed. Return true to swallow it.
@@ -148,20 +214,31 @@ final class HotkeyMonitor {
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    private var isDown = false
+    /// The hotkey being held, if any.
+    private var held: HotkeySpec?
+    /// The modifiers down at the last flagsChanged event.
+    private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
 
-    init(spec: HotkeySpec) {
-        self.spec = spec
+    init(specs: [HotkeySpec]) {
+        precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
+        self.specs = specs
     }
+
+    /// The main hotkey, the one menus and hints name.
+    var primary: HotkeySpec { specs[0] }
 
     var isRunning: Bool { tap != nil }
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let mask: CGEventMask =
+        var mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
+        // Mouse buttons are watched only when one is a hotkey, so clicks never pass through Yap otherwise.
+        if specs.contains(where: { $0.mouseButton != nil }) {
+            mask |= (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+        }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(refcon).takeUnretainedValue()
@@ -189,12 +266,13 @@ final class HotkeyMonitor {
         CFMachPortInvalidate(tap)
         self.tap = nil
         source = nil
-        isDown = false
+        held = nil
+        lastPressed = 0
         swallowSpaceUp = false
     }
 
-    /// Returns true when the event should be swallowed.
-    private func handle(type: CGEventType, event: CGEvent) -> Bool {
+    /// Returns true when the event should be swallowed. Internal so tests can drive it.
+    func handle(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
@@ -204,42 +282,71 @@ final class HotkeyMonitor {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         switch type {
         case .flagsChanged:
-            guard spec.isModifierOnly else { return false }
-            let matches = spec.modifiersMatch(event.flags)
-            if matches && !isDown {
-                isDown = true
-                onDown?()
-            } else if !matches && isDown {
-                isDown = false
-                onUp?()
+            let pressed = event.flags.rawValue & HotkeySpec.pressedMask
+            let pressedMore = pressed & ~lastPressed != 0
+            lastPressed = pressed
+            if let held {
+                // A key combo ends on its key's release, not on modifier changes.
+                guard held.isModifierOnly else { return false }
+                if held.modifiersMatch(event.flags) { return false }
+                self.held = nil
+                onUp?(held)
+            }
+            // Only a modifier going down starts a take. Adding ⌥ to a held ⌃ moves on to a ⌃⌥ hotkey,
+            // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
+            guard pressedMore else { return false }
+            if let match = specs.first(where: { $0.isModifierOnly && $0.modifiersMatch(event.flags) }) {
+                held = match
+                onDown?(match)
             }
             return false
 
         case .keyDown:
             if keyCode == 53, onEscape?() == true { return true }
-            if let hotkey = spec.keyCode {
-                guard keyCode == hotkey else { return false }
-                if isDown { return true }  // key repeat while held
-                guard spec.modifiersMatch(event.flags) else { return false }
-                isDown = true
-                onDown?()
-                return true
+            if let held {
+                if !held.isModifierOnly {
+                    // Key repeat while held; other keys pass through untouched.
+                    return keyCode == held.keyCode
+                }
+                if keyCode == 49, onSpaceWhileHeld?() == true {
+                    swallowSpaceUp = true
+                    return true
+                }
+                onOtherKey?()
+                return false
             }
-            if isDown, keyCode == 49, onSpaceWhileHeld?() == true {
-                swallowSpaceUp = true
-                return true
+            guard let match = specs.first(where: { $0.keyCode == keyCode && $0.modifiersMatch(event.flags) }) else {
+                return false
             }
-            if isDown { onOtherKey?() }
-            return false
+            held = match
+            onDown?(match)
+            return true
 
         case .keyUp:
             if keyCode == 49, swallowSpaceUp {
                 swallowSpaceUp = false
                 return true
             }
-            guard let hotkey = spec.keyCode, keyCode == hotkey, isDown else { return false }
-            isDown = false
-            onUp?()
+            guard let held, let hotkey = held.keyCode, keyCode == hotkey else { return false }
+            self.held = nil
+            onUp?(held)
+            return true
+
+        case .otherMouseDown:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            if let held { return held.mouseButton == button }
+            guard let match = specs.first(where: { $0.mouseButton == button && $0.modifiersMatch(event.flags) }) else {
+                return false
+            }
+            held = match
+            onDown?(match)
+            return true
+
+        case .otherMouseUp:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            guard let held, held.mouseButton == button else { return false }
+            self.held = nil
+            onUp?(held)
             return true
 
         default:

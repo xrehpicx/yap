@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let tapWindow: TimeInterval = 0.5
     /// Keep the microphone open this long after release so the last word is not clipped.
     private static let tail: TimeInterval = 0.15
+    /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
+    private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
     private static let handsFreeLimit: TimeInterval = 10 * 60
 
@@ -55,6 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
+    /// The last quick, clean tap of a hotkey: maybe the first half of a double tap.
+    private var lastTap: (hotkey: String, at: Date)?
     private var handsFreeLimitWork: DispatchWorkItem?
     /// Counts takes, so a vocabulary prepared for an old take is not used for a new one.
     private var take = 0
@@ -67,9 +71,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         installMainMenu()
         installSignalHandlers()
 
-        let spec = parseHotkey(config.hotkey)
-        state.hotkey = spec.description
-        hotkey = makeHotkeyMonitor(spec: spec)
+        // A key set as the main one can still be listed in extraHotkeys; show it once.
+        config.hotkeys = config.hotkeys
+        let specs = parseHotkeys(config.hotkeys)
+        setHotkeyState(specs)
+        hotkey = makeHotkeyMonitor(specs: specs)
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -279,24 +285,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         NSApp.mainMenu = mainMenu
     }
 
-    private func parseHotkey(_ raw: String) -> HotkeySpec {
-        do {
-            configError = nil
-            return try HotkeySpec.parse(raw)
-        } catch {
-            Log.info("config: \(error); falling back to fn")
-            configError = "\(error)"
-            state.error = configError
-            return try! HotkeySpec.parse("fn")
+    /// Parses every configured hotkey, skipping ones that do not parse; with none left, fn.
+    private func parseHotkeys(_ raw: [String]) -> [HotkeySpec] {
+        var (specs, errors) = HotkeySpec.parseAll(raw, limit: Config.maxHotkeys)
+        if specs.isEmpty {
+            specs = [try! HotkeySpec.parse("fn")]
+            errors.append("falling back to fn")
         }
+        for error in errors { Log.info("config: \(error)") }
+        configError = errors.isEmpty ? nil : errors.joined(separator: "; ")
+        if let configError { state.error = configError }
+        return specs
     }
 
-    private func makeHotkeyMonitor(spec: HotkeySpec) -> HotkeyMonitor {
-        let monitor = HotkeyMonitor(spec: spec)
+    private func setHotkeyState(_ specs: [HotkeySpec]) {
+        state.hotkey = specs[0].description
+        state.hotkeys = specs.map(\.description)
+    }
+
+    private func makeHotkeyMonitor(specs: [HotkeySpec]) -> HotkeyMonitor {
+        let monitor = HotkeyMonitor(specs: specs)
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
-        monitor.onDown = { [weak self] in DispatchQueue.main.async { self?.hotkeyDown() } }
-        monitor.onUp = { [weak self] in DispatchQueue.main.async { self?.hotkeyUp() } }
+        monitor.onDown = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyDown(spec) } }
+        monitor.onUp = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyUp(spec) } }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -308,17 +320,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         config = next
         config.save()
 
-        if previous.hotkey != next.hotkey {
-            let spec = parseHotkey(next.hotkey)
-            state.hotkey = spec.description
+        if previous.hotkeys != next.hotkeys {
+            let specs = parseHotkeys(next.hotkeys)
+            setHotkeyState(specs)
             let wasRunning = hotkey.isRunning
             hotkey.stop()
-            hotkey = makeHotkeyMonitor(spec: spec)
+            hotkey = makeHotkeyMonitor(specs: specs)
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
             }
-            Log.info("hotkey changed to \(spec.description)")
+            Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", "))")
         }
 
         if previous.model != next.model, let model = ModelID(rawValue: next.model) {
@@ -565,7 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Hotkey
 
-    private func hotkeyDown() {
+    private func hotkeyDown(_ spec: HotkeySpec) {
         hotkeyDownAt = Date()
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free take.
@@ -575,25 +587,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         switch config.mode {
         case .hold:
-            if case .idle = phase { beginRecording() }
+            guard case .idle = phase else { return }
+            // Any hotkey, but the same one twice: fn then F18 is not a double tap.
+            let isDoubleTap =
+                lastTap.map { $0.hotkey == spec.description && Date().timeIntervalSince($0.at) < Self.doubleTapWindow }
+                == true
+            lastTap = nil
+            // The first tap already clicked; the second answers with the latch, so a double tap
+            // sounds different from an ordinary take.
+            beginRecording(click: !isDoubleTap)
+            if isDoubleTap {
+                lockHandsFree()
+                playSound(Click.latch)
+            }
         case .toggle:
-            if !hotkey.spec.isModifierOnly { toggleRecording() }
+            if !spec.isModifierOnly { toggleRecording() }
         }
     }
 
-    private func hotkeyUp() {
+    private func hotkeyUp(_ spec: HotkeySpec) {
         switch config.mode {
         case .hold:
             guard case .recording(let since, handsFree: false) = phase else { return }
             if Date().timeIntervalSince(since) < Self.minimumHold {
                 cancelRecording()
+                if isCleanTap { lastTap = (spec.description, Date()) }
             } else {
                 finishRecording()
             }
         case .toggle:
             // A modifier on its own toggles on a clean tap, so fn+arrow and ⌥-shortcuts still work.
             let held = Date().timeIntervalSince(hotkeyDownAt)
-            if hotkey.spec.isModifierOnly, isCleanTap, held < Self.tapWindow { toggleRecording() }
+            if spec.isModifierOnly, isCleanTap, held < Self.tapWindow { toggleRecording() }
         }
     }
 
@@ -605,11 +630,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     /// Space while holding the hotkey locks the take into hands-free mode.
     private func spaceWhileHeld() -> Bool {
-        guard config.mode == .hold, case .recording(let since, let handsFree) = phase else { return false }
-        guard !handsFree else { return true }  // key repeat
+        guard config.mode == .hold, case .recording(_, let handsFree) = phase else { return false }
+        if !handsFree { lockHandsFree() }  // else key repeat
+        return true
+    }
+
+    /// Keeps the take going after the hotkey is let go: Space while holding it, or a double tap.
+    /// Silent: the take already clicked when it started, and the pill shows the stop button.
+    private func lockHandsFree() {
+        guard case .recording(let since, handsFree: false) = phase else { return }
         phase = .recording(since: since, handsFree: true)
         Log.info("hands-free on")
-        playSound("Tink")
         if config.hud { hud.show(.listening(handsFree: true)) }
         let limit = DispatchWorkItem { [weak self] in
             guard let self, case .recording(_, handsFree: true) = self.phase else { return }
@@ -618,7 +649,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         handsFreeLimitWork = limit
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.handsFreeLimit, execute: limit)
-        return true
     }
 
     private func stopButtonClicked() {
@@ -642,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Dictation
 
-    private func beginRecording() {
+    private func beginRecording(click: Bool = true) {
         editObserver.cancel()
         guard state.microphone == "granted" else {
             Log.info("hotkey pressed but microphone access is \(state.microphone)")
@@ -661,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Toggle mode is hands-free by nature, so it gets the stop button too.
         let handsFree = config.mode == .toggle
         phase = .recording(since: Date(), handsFree: handsFree)
-        playSound("Tink")
+        if click { playSound(Click.press) }
         if config.hud { hud.show(.listening(handsFree: handsFree)) }
         refresh()
         prepareVocabulary()
@@ -686,7 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.tail) { [self] in
             let samples = recorder.stop()
-            playSound("Pop")
+            playSound(Click.release)
             let audioSeconds = Double(samples.count) / Recorder.targetSampleRate
             if loadTask == nil { loadModel() }
             let loadTask = self.loadTask
@@ -843,9 +873,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return text
     }
 
-    private func playSound(_ name: String) {
+    private func playSound(_ sound: NSSound?) {
         guard config.sounds else { return }
-        NSSound(named: name)?.play()
+        Click.play(sound)
     }
 
     private static func milliseconds(since date: Date) -> Int {
@@ -887,8 +917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.state, state)
             publish(\.phaseLabel, label)
             publish(\.statusColor, Color(nsColor: nsColor))
-            publish(\.hotkeyDisplay, hotkey.spec.displayName)
-            publish(\.hotkeyIsModifierOnly, hotkey.spec.isModifierOnly)
+            publish(\.hotkeyDisplay, hotkey.primary.displayName)
+            publish(\.hotkeyIsModifierOnly, hotkey.primary.isModifierOnly)
             publish(\.isRecordingDictation, recording)
             publish(\.isTranscribing, transcribing)
         }
@@ -993,14 +1023,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // The dot goes where checkmarks go, so the status lines up with the items below it.
         status.state = .on
         status.onStateImage = StatusDot.image(color)
-        let key = hotkey.spec.displayName
+        let key = hotkey.primary.displayName
         let model = ModelID(rawValue: state.model)?.displayName ?? state.model
         // One line, so the dot stays level with the status.
         let hint =
             config.paused
             ? "\(key) works as usual until Yap is back on"
-            : config.mode == .hold && hotkey.spec.isModifierOnly
-                ? "Hold \(key) to dictate · Space for hands-free"
+            : config.mode == .hold
+                ? "Hold \(key) to dictate · Double-tap for hands-free"
                 : "\(config.mode == .hold ? "Hold" : "Press") \(key) to dictate"
         status.toolTip = "Model: \(model)"
         if #available(macOS 14.4, *) {

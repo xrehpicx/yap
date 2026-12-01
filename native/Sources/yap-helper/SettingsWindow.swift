@@ -151,8 +151,52 @@ final class AppStore: ObservableObject {
     }
 
     var usesFnKey: Bool {
-        let parts = config.hotkey.lowercased().split(separator: "+")
-        return parts.contains("fn") || parts.contains("globe")
+        config.hotkeys.contains { hotkey in
+            let parts = hotkey.lowercased().split(separator: "+")
+            return parts.contains("fn") || parts.contains("globe")
+        }
+    }
+
+    var canAddHotkey: Bool { config.hotkeys.count < Config.maxHotkeys }
+
+    func hasHotkey(_ spec: String) -> Bool {
+        config.hotkeys.contains { HotkeySpec.same($0, spec) }
+    }
+
+    /// Puts a recorded hotkey in slot `index`, or adds it when `index` is nil.
+    /// A hotkey that is already in another slot moves rather than appearing twice.
+    func setHotkey(_ spec: String, at index: Int?) {
+        updateConfig { config in
+            var hotkeys = config.hotkeys
+            if let index, hotkeys.indices.contains(index) {
+                hotkeys[index] = spec
+                hotkeys = hotkeys.enumerated()
+                    .filter { $0.offset == index || !HotkeySpec.same($0.element, spec) }
+                    .map(\.element)
+            } else if !hotkeys.contains(where: { HotkeySpec.same($0, spec) }) && hotkeys.count < Config.maxHotkeys {
+                hotkeys.append(spec)
+            }
+            config.hotkeys = hotkeys
+        }
+    }
+
+    /// Removes a hotkey; the last one always stays.
+    func removeHotkey(at index: Int) {
+        updateConfig { config in
+            var hotkeys = config.hotkeys
+            guard hotkeys.count > 1, hotkeys.indices.contains(index) else { return }
+            hotkeys.remove(at: index)
+            config.hotkeys = hotkeys
+        }
+    }
+
+    /// A preset chip adds its hotkey, or removes it when it is already there.
+    func toggleHotkey(_ spec: String) {
+        if let index = config.hotkeys.firstIndex(where: { HotkeySpec.same($0, spec) }) {
+            removeHotkey(at: index)
+        } else {
+            setHotkey(spec, at: nil)
+        }
     }
 
     /// macOS is set to do something else with fn, which would fire alongside Yap.
@@ -602,6 +646,7 @@ private struct ChipBody: View {
     let configuration: ButtonStyleConfiguration
     let selected: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     var body: some View {
@@ -618,8 +663,10 @@ private struct ChipBody: View {
                         : Surface.control(scheme, hovering: hovering, pressed: configuration.isPressed)))
             .overlay(
                 shape.strokeBorder(selected ? Palette.accent.opacity(0.55) : Surface.hairline(scheme), lineWidth: 0.5))
+            // A selected chip that cannot be removed (the last hotkey) keeps its full colour.
+            .opacity(isEnabled || selected ? 1 : 0.4)
             .contentShape(shape)
-            .onHover { hovering = $0 }
+            .onHover { hovering = $0 && isEnabled }
             .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
@@ -1007,7 +1054,7 @@ private struct OnboardingView: View {
                 : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
         default:
             return "Try it now. Let go and your words land at the cursor. "
-                + "Tap Space while holding to keep talking hands-free."
+                + "Double-tap the key, or tap Space while holding it, to keep talking hands-free."
         }
     }
 
@@ -1130,8 +1177,8 @@ private struct HomeView: View {
             let phase = store.state.phase
             return phase.prefix(1).uppercased() + phase.dropFirst() + ". This takes a few seconds."
         case .ready:
-            if store.config.mode == .hold && store.hotkeyIsModifierOnly {
-                return "Your words land right at the cursor. Tap Space while holding to go hands-free."
+            if store.config.mode == .hold {
+                return "Your words land right at the cursor. Double-tap \(store.hotkeyDisplay) to go hands-free."
             }
             return "Your words land right at the cursor, in whatever app you’re using."
         }
@@ -2016,21 +2063,31 @@ private struct SettingsView: View {
 
     private var hotkeySection: some View {
         Section {
-            LabeledContent("Dictation key") {
-                HotkeyRecorder(
-                    currentDisplay: store.hotkeyDisplay,
+            let hotkeys = store.config.hotkeys
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: hotkeys.map { (try? HotkeySpec.parse($0))?.displayName ?? $0 },
+                    canAdd: store.canAddHotkey,
                     onSuspend: { store.onSuspendHotkey?($0) },
-                    onRecorded: { spec in store.updateConfig { $0.hotkey = spec } }
+                    onRecorded: { spec, index in store.setHotkey(spec, at: index) },
+                    onRemove: { store.removeHotkey(at: $0) }
                 )
+            } label: {
+                Text(hotkeys.count > 1 ? "Dictation keys" : "Dictation key")
+                if store.config.mode == .hold {
+                    Text("Double-tap to turn on hands-free")
+                }
             }
 
             LabeledContent("Presets") {
                 HStack(spacing: 5) {
                     ForEach(presets, id: \.spec) { preset in
+                        let selected = store.hasHotkey(preset.spec)
                         Button(preset.label) {
-                            store.updateConfig { $0.hotkey = preset.spec }
+                            store.toggleHotkey(preset.spec)
                         }
-                        .buttonStyle(ChipButtonStyle(selected: store.config.hotkey == preset.spec))
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                        .disabled(selected ? hotkeys.count <= 1 : !store.canAddHotkey)
                     }
                 }
             }
@@ -2047,12 +2104,19 @@ private struct SettingsView: View {
         } header: {
             Text("Hotkey")
         } footer: {
-            if let error = store.hotkeyError {
-                footnote(error, color: .red)
-            } else if store.fnKeyConflict {
-                footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
-            } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
-                footnote("Tap Space while holding to keep talking hands-free. Esc cancels a take.")
+            VStack(alignment: .leading, spacing: 4) {
+                if let error = store.hotkeyError {
+                    footnote(error, color: .red)
+                } else if store.fnKeyConflict {
+                    footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
+                } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
+                    footnote("Tapping Space while holding \(store.hotkeyDisplay) also turns on hands-free. Esc cancels a take.")
+                } else if store.config.mode == .hold {
+                    footnote("Esc cancels a take.")
+                }
+                if !store.canAddHotkey {
+                    footnote("Yap listens for up to \(Config.maxHotkeys) keys. Remove one to add another.")
+                }
             }
         }
     }
@@ -2550,29 +2614,54 @@ private struct AppIconView: View {
 
 // MARK: - Hotkey recorder
 
-/// Shows the hotkey as a key; click Change and press the key or shortcut you want instead.
-private struct HotkeyRecorder: View {
-    let currentDisplay: String
+/// Every dictation key on one line, like a shortcut field: click a key to change it, hover it
+/// for × (or right-click it) to remove it, and + to add another.
+private struct HotkeyKeysField: View {
+    /// Display names, the main key first.
+    let keys: [String]
+    let canAdd: Bool
     let onSuspend: (Bool) -> Void
-    let onRecorded: (String) -> Void
+    /// A recorded hotkey for slot `index`, or a new one when `index` is nil.
+    let onRecorded: (String, Int?) -> Void
+    let onRemove: (Int) -> Void
 
-    @State private var isRecording = false
+    @State private var target: Int??
     @State private var monitor: Any?
     @State private var pendingModifier: String?
     @Environment(\.controlActiveState) private var activeState
 
+    private var isRecording: Bool { target != nil }
+
     var body: some View {
-        HStack(spacing: 8) {
-            if isRecording {
-                Text("Press a key or shortcut")
+        HStack(spacing: 0) {
+            if let target {
+                Text(target == nil ? "Press a key or mouse button to add" : "Press a new key or mouse button")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.accent)
+                    .padding(.trailing, 8)
                 Button("Cancel") { stopRecording() }
                     .controlSize(.small)
             } else {
-                Keycap(label: currentDisplay)
-                Button("Change…") { startRecording() }
-                    .controlSize(.small)
+                ForEach(Array(keys.enumerated()), id: \.offset) { index, label in
+                    HotkeyToken(
+                        label: label,
+                        removable: keys.count > 1,
+                        onChange: { startRecording(index) },
+                        onRemove: { onRemove(index) }
+                    )
+                }
+                if canAdd {
+                    Button {
+                        startRecording(nil)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+                    .padding(.leading, 3)
+                    .help("Add another key, shortcut, or middle or side mouse button")
+                    .accessibilityLabel("Add another dictation key")
+                }
             }
         }
         .onDisappear { stopRecording() }
@@ -2582,28 +2671,45 @@ private struct HotkeyRecorder: View {
         }
     }
 
-    private func startRecording() {
+    private func finish(_ spec: String) {
+        let slot = target ?? nil
+        stopRecording()
+        onRecorded(spec, slot)
+    }
+
+    /// Records into slot `index`, or a new key when it is nil.
+    private func startRecording(_ index: Int?) {
         guard !isRecording else { return }
-        isRecording = true
+        target = .some(index)
         pendingModifier = nil
         onSuspend(true)
 
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+        // The modifiers held with a key or mouse button, in the order the parser spells them.
+        func combo(_ flags: NSEvent.ModifierFlags, _ token: String) -> String {
+            var parts: [String] = []
+            if flags.contains(.control) { parts.append("ctrl") }
+            if flags.contains(.option) { parts.append("opt") }
+            if flags.contains(.command) { parts.append("cmd") }
+            if flags.contains(.shift) { parts.append("shift") }
+            parts.append(token)
+            return parts.joined(separator: "+")
+        }
+
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .otherMouseDown]) { event in
             if event.type == .keyDown {
                 if event.keyCode == 53 && event.modifierFlags.intersection([.control, .option, .command, .shift]).isEmpty {
                     stopRecording()
                     return nil
                 }
                 guard let keyToken = HotkeySpec.keyToken(for: event.keyCode) else { return nil }
-                var parts: [String] = []
-                let flags = event.modifierFlags
-                if flags.contains(.control) { parts.append("ctrl") }
-                if flags.contains(.option) { parts.append("opt") }
-                if flags.contains(.command) { parts.append("cmd") }
-                if flags.contains(.shift) { parts.append("shift") }
-                parts.append(keyToken)
-                stopRecording()
-                onRecorded(parts.joined(separator: "+"))
+                finish(combo(event.modifierFlags, keyToken))
+                return nil
+            }
+
+            // Only the middle and side buttons; left and right clicks keep working (Cancel).
+            if event.type == .otherMouseDown {
+                guard let mouseToken = HotkeySpec.mouseToken(for: event.buttonNumber) else { return nil }
+                finish(combo(event.modifierFlags, mouseToken))
                 return nil
             }
 
@@ -2614,8 +2720,7 @@ private struct HotkeyRecorder: View {
                         pendingModifier = token
                     }
                 } else if let token = pendingModifier {
-                    stopRecording()
-                    onRecorded(token)
+                    finish(token)
                 }
                 return nil
             }
@@ -2625,12 +2730,63 @@ private struct HotkeyRecorder: View {
 
     private func stopRecording() {
         guard isRecording else { return }
-        isRecording = false
+        target = nil
         pendingModifier = nil
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
         onSuspend(false)
+    }
+}
+
+/// One dictation key in the field: a keycap that records a replacement when clicked, with a
+/// remove badge on hover.
+private struct HotkeyToken: View {
+    let label: String
+    let removable: Bool
+    let onChange: () -> Void
+    let onRemove: () -> Void
+
+    @State private var hovering = false
+    /// The badge pokes out past the keycap, so it keeps itself shown while the pointer is on it.
+    @State private var hoveringBadge = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: onChange) {
+            Keycap(label: label)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .strokeBorder(Palette.accent.opacity(hovering ? 0.6 : 0), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("Click to change")
+        .accessibilityLabel("\(label), dictation key")
+        .accessibilityHint("Records a new key in its place")
+        .padding(.horizontal, 3)
+        .overlay(alignment: .topTrailing) {
+            if removable && (hovering || hoveringBadge) {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.7 : 0.55))
+                        .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(1))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 2, y: -6)
+                .onHover { hoveringBadge = $0 }
+                .help("Remove this key")
+                .accessibilityLabel("Remove \(label)")
+                .transition(.opacity)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering || hoveringBadge)
+        .contextMenu {
+            Button("Change…", action: onChange)
+            if removable { Button("Remove", action: onRemove) }
+        }
     }
 }

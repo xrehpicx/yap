@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Up to five hotkeys:** keep fn and add more keys or shortcuts alongside it, such as Right ⌥ or ⌃⌥Space. Any of them starts a dictation. Add them in Settings, where they sit on one line (click + to add, click a key to change it, hover it to remove it, and each preset chip adds or removes its key), or with `yap hotkey add <keys>` and `yap hotkey remove <keys>`.
+- **Double-tap for hands-free:** double-tap the dictation key, whichever it is, to start a hands-free take. Holding fn (or another modifier hotkey) and tapping Space still works too. Tap it again, or click the pill's stop button, to finish.
+- **New sounds:** a short mechanical click when a take starts and a softer one when it ends, replacing Tink and Pop. A double tap answers its second tap with a brighter click as hands-free turns on.
+- **Mouse buttons as hotkeys:** the middle button and the side buttons (`middle_click`, `mouse_back`, `mouse_forward`), alone or with modifiers. They are stored in the new `extraHotkeys` config key, and existing configs keep working unchanged.
+
 ## 0.1.7
 
 - **Comprehensive spoken self-corrections (single, inline, chained, and multi-correction clips):**
