@@ -25,7 +25,7 @@ struct HotkeySpec {
     /// Every modifier bit, including the left/right ones, for telling when a modifier goes down.
     static let pressedMask: UInt64 = modifierMask | 0x207F
 
-    private static let fn = CGEventFlags.maskSecondaryFn.rawValue
+    static let fn = CGEventFlags.maskSecondaryFn.rawValue
     private static let ctrl = CGEventFlags.maskControl.rawValue
     private static let opt = CGEventFlags.maskAlternate.rawValue
     private static let cmd = CGEventFlags.maskCommand.rawValue
@@ -230,6 +230,14 @@ final class HotkeyMonitor {
 
     var isRunning: Bool { tap != nil }
 
+    /// True when standalone `fn` / Globe is one of Yap's configured hotkeys, so bare `fn` taps
+    /// are swallowed before macOS opens the Emoji & Symbols picker.
+    private var swallowsStandaloneFn: Bool {
+        specs.contains { $0.isModifierOnly && $0.requiredModifiers == HotkeySpec.fn }
+    }
+    /// Set while a bare `fn` down event was swallowed, so its matching release is also swallowed.
+    private var swallowedFnDown = false
+
     func start() -> Bool {
         guard tap == nil else { return true }
         var mask: CGEventMask =
@@ -244,12 +252,18 @@ final class HotkeyMonitor {
             let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(refcon).takeUnretainedValue()
             return monitor.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
         }
-        guard
-            let tap = CGEvent.tapCreate(
+        // Prefer `.cghidEventTap` so standalone `fn` / Globe is intercepted before HIToolbox opens
+        // the Emoji & Symbols picker; fall back to `.cgSessionEventTap` if unavailable.
+        let created =
+            CGEvent.tapCreate(
+                tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: mask, callback: callback,
+                userInfo: Unmanaged.passUnretained(self).toOpaque())
+            ?? CGEvent.tapCreate(
                 tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                 eventsOfInterest: mask, callback: callback,
                 userInfo: Unmanaged.passUnretained(self).toOpaque())
-        else { return false }
+        guard let tap = created else { return false }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -269,6 +283,7 @@ final class HotkeyMonitor {
         held = nil
         lastPressed = 0
         swallowSpaceUp = false
+        swallowedFnDown = false
     }
 
     /// Returns true when the event should be swallowed. Internal so tests can drive it.
@@ -285,21 +300,38 @@ final class HotkeyMonitor {
             let pressed = event.flags.rawValue & HotkeySpec.pressedMask
             let pressedMore = pressed & ~lastPressed != 0
             lastPressed = pressed
+            // macOS keyCode 63 (built-in) and 179 (external Magic Keyboard) are the Fn/Globe key.
+            let isFnKey = keyCode == 63 || keyCode == 179
+            let otherMods = event.flags.rawValue & (HotkeySpec.modifierMask & ~HotkeySpec.fn)
+            var shouldSwallowFn = false
+
             if let held {
                 // A key combo ends on its key's release, not on modifier changes.
                 guard held.isModifierOnly else { return false }
                 if held.modifiersMatch(event.flags) { return false }
+                let wasStandaloneFn = held.requiredModifiers == HotkeySpec.fn
                 self.held = nil
                 onUp?(held)
+                if wasStandaloneFn && isFnKey && otherMods == 0 && swallowedFnDown {
+                    swallowedFnDown = false
+                    shouldSwallowFn = true
+                }
+            } else if isFnKey && swallowedFnDown && (event.flags.rawValue & HotkeySpec.fn) == 0 && otherMods == 0 {
+                swallowedFnDown = false
+                shouldSwallowFn = true
             }
             // Only a modifier going down starts a take. Adding ⌥ to a held ⌃ moves on to a ⌃⌥ hotkey,
             // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
-            guard pressedMore else { return false }
+            guard pressedMore else { return shouldSwallowFn }
             if let match = specs.first(where: { $0.isModifierOnly && $0.modifiersMatch(event.flags) }) {
                 held = match
                 onDown?(match)
+                if match.requiredModifiers == HotkeySpec.fn && isFnKey && otherMods == 0 && swallowsStandaloneFn {
+                    swallowedFnDown = true
+                    return true
+                }
             }
-            return false
+            return shouldSwallowFn
 
         case .keyDown:
             if keyCode == 53, onEscape?() == true { return true }

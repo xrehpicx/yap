@@ -407,9 +407,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.state.phase = "ready"
                 self.state.error = self.configError
                 self.store?.refreshSystemChecks()
-                self.loadVocabularySupport()
+                // Serialize Core ML warm-up before loading the CTC vocabulary model to avoid
+                // concurrent compilation memory spikes at startup.
                 if self.config.format && DisfluencyCleaner.shared.isAvailable {
-                    Task.detached(priority: .userInitiated) { DisfluencyCleaner.shared.warmUp() }
+                    Task.detached(priority: .userInitiated) {
+                        DisfluencyCleaner.shared.warmUp()
+                        await MainActor.run { self.loadVocabularySupport() }
+                    }
+                } else {
+                    self.loadVocabularySupport()
                 }
             } catch is CancellationError {
                 return
@@ -822,14 +828,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let alreadyMapped = config.replacements.keys.contains { $0.lowercased() == key }
             var changed = false
 
-            if !alreadyMapped {
+            if correction.addToReplacements && !alreadyMapped {
                 config.replacements[key] = correction.right
                 changed = true
             }
+            let vocabWord = correction.vocabularyTerm
             if correction.isUnusualTerm,
-                !config.vocabulary.contains(where: { $0.caseInsensitiveCompare(correction.right) == .orderedSame })
+                !vocabWord.isEmpty,
+                !config.vocabulary.contains(where: { $0.caseInsensitiveCompare(vocabWord) == .orderedSame })
             {
-                config.vocabulary.append(correction.right)
+                config.vocabulary.append(vocabWord)
                 vocabularyAdded = true
                 changed = true
             }

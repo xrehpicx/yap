@@ -100,4 +100,24 @@ final class EditLearnerTests: XCTestCase {
         XCTAssertEqual(corrections[0].wrong, "super base")
         XCTAssertEqual(corrections[0].right, "Supabase")
     }
+
+    func testStopWordFixLearnsSafeContextualPhraseAndVocabTerm() {
+        let corrections = EditDiff.extractCorrections(
+            original: "Finish #12549 round or picker.",
+            edited: "Finish #12549 round org picker.")
+        XCTAssertEqual(corrections.count, 1)
+        XCTAssertEqual(corrections[0].wrong, "round or picker")
+        XCTAssertEqual(corrections[0].right, "round org picker")
+        XCTAssertEqual(corrections[0].vocabularyTerm, "org")
+        XCTAssertTrue(corrections[0].addToReplacements)
+    }
+
+    func testExtractEditedSpanNormalizesChromiumNonBreakingSpaces() {
+        let span = EditDiff.extractEditedSpan(
+            pasted: "Check Ania logs",
+            prefix: "Hey team, ",
+            suffix: "",
+            from: "Hey\u{00A0}team,\u{00A0}Check\u{00A0}Anya\u{00A0}logs")
+        XCTAssertEqual(span, "Check Anya logs")
+    }
 }

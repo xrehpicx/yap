@@ -85,7 +85,8 @@ final class Recorder {
         lock.lock()
         let captured = samples
         let rate = sampleRate
-        samples.removeAll(keepingCapacity: true)
+        // Release the recording buffer when idle so a long dictation does not pin multi-MB heap memory.
+        samples.removeAll(keepingCapacity: false)
         currentLevel = 0
         lock.unlock()
 

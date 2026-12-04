@@ -211,6 +211,25 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(log.events, [])
     }
 
+    func testStandaloneFnIsSwallowedWhenFnIsAHotkey() throws {
+        let (fnMonitor, log) = try makeMonitor(["fn"])
+        XCTAssertTrue(flagsChanged(fnMonitor, fn, keyCode: 63))
+        XCTAssertTrue(flagsChanged(fnMonitor, 0, keyCode: 63))
+        XCTAssertEqual(log.events, ["down fn", "up fn"])
+
+        // External Magic Keyboard Globe key (keyCode 179) is also swallowed.
+        XCTAssertTrue(flagsChanged(fnMonitor, fn, keyCode: 179))
+        XCTAssertTrue(flagsChanged(fnMonitor, 0, keyCode: 179))
+
+        // Fn with another modifier is NOT swallowed.
+        XCTAssertFalse(flagsChanged(fnMonitor, fn | cmd, keyCode: 63))
+
+        // When fn is NOT a configured hotkey, bare fn passes through untouched.
+        let (optMonitor, _) = try makeMonitor(["right_option"])
+        XCTAssertFalse(flagsChanged(optMonitor, fn, keyCode: 63))
+        XCTAssertFalse(flagsChanged(optMonitor, 0, keyCode: 63))
+    }
+
     // MARK: - Helpers
 
     private final class Log {
@@ -226,11 +245,12 @@ final class MultipleHotkeyTests: XCTestCase {
         return (monitor, log)
     }
 
-    private func flagsChanged(_ monitor: HotkeyMonitor, _ flags: UInt64) {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+    @discardableResult
+    private func flagsChanged(_ monitor: HotkeyMonitor, _ flags: UInt64, keyCode: CGKeyCode = 0) -> Bool {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true)!
         event.type = .flagsChanged
         event.flags = CGEventFlags(rawValue: flags)
-        _ = monitor.handle(type: .flagsChanged, event: event)
+        return monitor.handle(type: .flagsChanged, event: event)
     }
 
     @discardableResult

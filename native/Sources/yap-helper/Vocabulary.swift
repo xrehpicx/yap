@@ -572,16 +572,31 @@ enum Vocabulary {
 
     // MARK: - Sound-alike phrases
 
-    /// Phrases on screen keyed by how they sound. Built while the user talks.
+    /// Phrases on screen keyed by how they sound, plus surrounding-context trigrams `(left, _, right)`
+    /// so short misheard words inside an on-screen phrase ("Round or picker" with "Round org picker" on screen)
+    /// snap accurately without risking false positives elsewhere. Built while the user talks.
     struct PhraseIndex: Sendable {
         fileprivate var byKey: [[UInt8]: (phrase: String, count: Int)] = [:]
-        var isEmpty: Bool { byKey.isEmpty }
+        /// Keyed by `"leftLower\0rightLower"` -> middle-word counts seen on screen.
+        fileprivate var trigrams: [String: [String: (word: String, count: Int)]] = [:]
+        var isEmpty: Bool { byKey.isEmpty && trigrams.isEmpty }
         var count: Int { byKey.count }
     }
 
     private static let clause = try! NSRegularExpression(pattern: #"[^.!?;:()\[\]{}"`|/\\\n•·]+"#)
+    private static let trigramStopWords: Set<String> = [
+        "a", "an", "the", "to", "of", "in", "is", "it", "on", "or", "and", "for", "be", "do", "go", "so",
+        "no", "my", "we", "he", "me", "at", "by", "as", "if", "up", "us", "you", "are", "was", "not", "but",
+        "can", "had", "has", "her", "him", "his", "how", "its", "our", "out", "she", "too", "use", "who",
+        "all", "any", "this", "that", "with", "from", "they", "have", "been", "will", "just",
+    ]
+    private static let trigramAntonyms: Set<String> = [
+        "on|off", "in|out", "up|down", "add|remove", "true|false", "yes|no", "and|or",
+        "enable|disable", "open|close", "start|stop", "old|new", "min|max", "left|right",
+        "light|dark", "first|second", "before|after", "push|pull", "read|write", "get|set",
+    ]
 
-    /// Every run of one to three words on screen, within a clause, by sound key.
+    /// Every run of one to three words on screen, within a clause, by sound key + context trigrams.
     static func phraseIndex(from texts: [String], limit: Int = 30_000) -> PhraseIndex {
         var index = PhraseIndex()
         for text in texts {
@@ -600,6 +615,24 @@ enum Vocabulary {
                             index.byKey[key] = (existing.phrase, existing.count + 1)
                         } else if index.byKey.count < limit {
                             index.byKey[key] = (phrase, 1)
+                        }
+                    }
+                    if start + 2 < words.count, index.trigrams.count < limit {
+                        let left = words[start].lowercased()
+                        let mid = words[start + 1]
+                        let right = words[start + 2].lowercased()
+                        let hasContentFlank = (left.count >= 3 && !trigramStopWords.contains(left))
+                            || (right.count >= 3 && !trigramStopWords.contains(right))
+                        if hasContentFlank, mid.count >= 2, !mid.contains(where: \.isNumber) {
+                            let triKey = left + "\0" + right
+                            let midLow = mid.lowercased()
+                            var bucket = index.trigrams[triKey] ?? [:]
+                            if let cur = bucket[midLow] {
+                                bucket[midLow] = (cur.word, cur.count + 1)
+                            } else {
+                                bucket[midLow] = (mid, 1)
+                            }
+                            index.trigrams[triKey] = bucket
                         }
                     }
                 }
@@ -659,7 +692,82 @@ enum Vocabulary {
             }
             if !matched { index += 1 }
         }
-        return output + text[cursor...]
+        let soundMatched = output + text[cursor...]
+        return snapContextualTrigrams(soundMatched, phrases: phrases)
+    }
+
+    /// Fixes a single misheard word when BOTH its left and right neighbors match an exact
+    /// 3-word phrase on screen ("Round or picker" -> "Round org picker" with "Round org picker" on screen).
+    private static func snapContextualTrigrams(_ text: String, phrases: PhraseIndex) -> String {
+        guard !phrases.trigrams.isEmpty else { return text }
+        let tokens = spokenWord.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            Range($0.range, in: text)
+        }
+        guard tokens.count >= 3 else { return text }
+
+        var edits: [(Range<String.Index>, String)] = []
+        var scratch = DistanceScratch()
+
+        for i in 1..<(tokens.count - 1) {
+            let span = tokens[i - 1].lowerBound..<tokens[i + 1].upperBound
+            if text[span].contains(where: { ".!?;:\n".contains($0) }) { continue }
+            let left = text[tokens[i - 1]].lowercased()
+            let heard = String(text[tokens[i]])
+            let right = text[tokens[i + 1]].lowercased()
+            guard !heard.contains(where: \.isNumber) else { continue }
+
+            let triKey = left + "\0" + right
+            guard let candidates = phrases.trigrams[triKey] else { continue }
+            let heardLow = heard.lowercased()
+            if candidates[heardLow] != nil { continue }
+
+            let heardNorm = normalized(heard)
+            let heardSound = soundKey(heard)
+            guard !heardNorm.isEmpty else { continue }
+
+            var best: (word: String, count: Int, sim: Double)?
+            for (candLow, entry) in candidates {
+                if trigramAntonyms.contains("\(heardLow)|\(candLow)") || trigramAntonyms.contains("\(candLow)|\(heardLow)") {
+                    continue
+                }
+                let candNorm = normalized(entry.word)
+                guard !candNorm.isEmpty else { continue }
+                let sim = similarity(heardNorm, candNorm, scratch: &scratch)
+                let sameStart = heardNorm.first == candNorm.first
+                let oneCharEdit = sameStart && abs(heardNorm.count - candNorm.count) <= 1 && max(heardNorm.count, candNorm.count) >= 3
+                    && sim >= Double(max(heardNorm.count, candNorm.count) - 1) / Double(max(heardNorm.count, candNorm.count)) - 0.001
+                let strongMatch = sim >= 0.65 && (sameStart || (!heardSound.isEmpty && heardSound == soundKey(entry.word)))
+                guard oneCharEdit || strongMatch else { continue }
+                if let current = best {
+                    if entry.count > current.count || (entry.count == current.count && sim > current.sim) {
+                        best = (entry.word, entry.count, sim)
+                    }
+                } else {
+                    best = (entry.word, entry.count, sim)
+                }
+            }
+
+            if let match = best {
+                let keepScreenCase = match.word.allSatisfy(\.isUppercase)
+                    || match.word.dropFirst().contains(where: \.isUppercase)
+                let replacement: String
+                if keepScreenCase {
+                    replacement = match.word
+                } else if heard.first?.isUppercase == true {
+                    replacement = match.word.prefix(1).uppercased() + match.word.dropFirst().lowercased()
+                } else {
+                    replacement = match.word.lowercased()
+                }
+                edits.append((tokens[i], replacement))
+            }
+        }
+
+        guard !edits.isEmpty else { return text }
+        var out = text
+        for (range, replacement) in edits.reversed() {
+            out.replaceSubrange(range, with: replacement)
+        }
+        return out
     }
 
     /// Whether the words that differ could be one phrase misheard as the other. A shared sound

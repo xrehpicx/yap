@@ -16,6 +16,21 @@ struct LearnedCorrection: Equatable {
     /// True when `right` is a proper/unusual term (name, product, acronym) that can be promoted on
     /// the first correction and added to acoustic vocabulary. Everyday words require 2 sightings.
     let isUnusualTerm: Bool
+    /// When false, only promotes `vocabularyTerm` into acoustic vocabulary (never creates a global text replacement).
+    let addToReplacements: Bool
+    /// The specific word/term to add to acoustic vocabulary (defaults to `right`).
+    let vocabularyTerm: String
+
+    init(
+        wrong: String, right: String, isUnusualTerm: Bool,
+        addToReplacements: Bool = true, vocabularyTerm: String? = nil
+    ) {
+        self.wrong = wrong
+        self.right = right
+        self.isUnusualTerm = isUnusualTerm
+        self.addToReplacements = addToReplacements
+        self.vocabularyTerm = vocabularyTerm ?? right
+    }
 }
 
 enum EditDiff {
@@ -28,11 +43,23 @@ enum EditDiff {
         "here", "there", "where", "which", "would", "could", "should", "about", "their", "these", "those",
     ]
 
+    /// Normalizes Chromium/Electron non-breaking spaces, Windows newlines, and curly quotes so AX text
+    /// matches what Yap pasted.
+    static func normalizeForMatching(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
     /// Extracts the edited version of `pasted` from `fieldAfter`, using `prefix` and `suffix`
     /// captured right around the paste site. Returns nil if the pasted text was cleared or sent.
     static func extractEditedSpan(
         pasted: String, prefix: String, suffix: String, from fieldAfter: String
     ) -> String? {
+        let fieldAfter = normalizeForMatching(fieldAfter)
+        let prefix = normalizeForMatching(prefix)
+        let suffix = normalizeForMatching(suffix)
         let trimmedAfter = fieldAfter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAfter.isEmpty else { return nil }
 
@@ -73,34 +100,59 @@ enum EditDiff {
         guard !origTokens.isEmpty, !editTokens.isEmpty else { return [] }
         guard origTokens != editTokens else { return [] }
 
-        // Align using LCS to isolate contiguous replacement hunks (removed span <-> inserted span).
+        // Align using LCS to isolate contiguous replacement hunks (removed span <-> inserted span) with indices.
         let hunks = replacementHunks(from: origTokens, to: editTokens)
 
         // Ignore large rewrites (>50% of original words changed): the user is rephrasing, not fixing ASR.
-        let removedWordCount = hunks.reduce(0) { $0 + $1.0.count }
+        let removedWordCount = hunks.reduce(0) { $0 + $1.removed.count }
         if origTokens.count >= 4, Double(removedWordCount) / Double(origTokens.count) > 0.50 {
             return []
         }
 
         var results: [LearnedCorrection] = []
 
-        for (removed, inserted) in hunks {
+        for hunk in hunks {
+            let removed = hunk.removed
+            let inserted = hunk.inserted
             // Only learn concise 1–2 word substitutions (never pure insertions or pure deletions).
             guard (1...2).contains(removed.count), (1...2).contains(inserted.count) else { continue }
             let wrong = removed.joined(separator: " ")
             let right = inserted.joined(separator: " ")
             guard wrong != right, (2...32).contains(wrong.count), (2...32).contains(right.count) else { continue }
-            // Never replace a single stop-word with anything.
-            if removed.count == 1 && stopWords.contains(wrong.lowercased()) { continue }
             // Never learn purely numeric changes ("5" -> "6").
             if wrong.allSatisfy({ $0.isNumber || $0 == "." }) || right.allSatisfy({ $0.isNumber || $0 == "." }) {
                 continue
             }
-
             // Never promote meaning-reversing antonym pairs ("Enable" -> "Disable", "start" -> "stop").
             if removed.count == 1 && inserted.count == 1 && isMeaningReversal(wrong, right) { continue }
-
             guard isPlausibleCorrection(wrong: wrong, right: right) else { continue }
+
+            // If the heard word was a single stop-word (e.g. "or" -> "org" inside "round or picker"),
+            // NEVER create a global stop-word replacement. Instead, when `right` is a real non-stopword
+            // term (>=3 chars), learn the safe surrounding phrase (if content flanks exist) + add `right` to vocabulary.
+            if removed.count == 1 && stopWords.contains(wrong.lowercased()) {
+                guard inserted.count == 1, right.count >= 3, !stopWords.contains(right.lowercased()) else { continue }
+                let leftIdx = hunk.origStart - 1
+                let rightIdx = hunk.origEnd
+                let leftWord = leftIdx >= 0 ? origTokens[leftIdx] : nil
+                let rightWord = rightIdx < origTokens.count ? origTokens[rightIdx] : nil
+                let hasContentLeft = leftWord.map { $0.count >= 3 && !stopWords.contains($0.lowercased()) } ?? false
+                let hasContentRight = rightWord.map { $0.count >= 3 && !stopWords.contains($0.lowercased()) } ?? false
+                if hasContentLeft && hasContentRight, let lw = leftWord, let rw = rightWord {
+                    let wrongPhrase = "\(lw) \(wrong) \(rw)"
+                    let rightPhrase = "\(lw) \(right) \(rw)"
+                    results.append(
+                        LearnedCorrection(
+                            wrong: wrongPhrase, right: rightPhrase, isUnusualTerm: true,
+                            addToReplacements: true, vocabularyTerm: right))
+                } else if Vocabulary.isTerm(right) {
+                    results.append(
+                        LearnedCorrection(
+                            wrong: wrong, right: right, isUnusualTerm: true,
+                            addToReplacements: false, vocabularyTerm: right))
+                }
+                continue
+            }
 
             // Only promote on 1 sighting when the heard word isn't an everyday single English word
             // (so fixing "cloud" -> "Claude" once doesn't hijack every future "cloud", while "Ania" -> "Anya" still learns immediately).
@@ -174,8 +226,15 @@ enum EditDiff {
         return joined
     }
 
+    private struct DiffHunk {
+        let origStart: Int
+        let origEnd: Int
+        let removed: [String]
+        let inserted: [String]
+    }
+
     /// Computes aligned replacement hunks via classic DP LCS on token arrays.
-    private static func replacementHunks(from a: [String], to b: [String]) -> [([String], [String])] {
+    private static func replacementHunks(from a: [String], to b: [String]) -> [DiffHunk] {
         let m = a.count
         let n = b.count
         var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
@@ -189,7 +248,7 @@ enum EditDiff {
             }
         }
 
-        var hunks: [([String], [String])] = []
+        var hunks: [DiffHunk] = []
         var i = 0
         var j = 0
         while i < m || j < n {
@@ -197,6 +256,7 @@ enum EditDiff {
                 i += 1
                 j += 1
             } else {
+                let startI = i
                 var rem: [String] = []
                 var ins: [String] = []
                 while i < m || j < n {
@@ -210,7 +270,7 @@ enum EditDiff {
                     }
                 }
                 if !rem.isEmpty || !ins.isEmpty {
-                    hunks.append((rem, ins))
+                    hunks.append(DiffHunk(origStart: startI, origEnd: i, removed: rem, inserted: ins))
                 }
             }
         }
@@ -266,7 +326,7 @@ final class EditObserver {
     private var onLearned: (([LearnedCorrection]) -> Void)?
 
     /// Maximum window to watch for a correction after pasting.
-    private static let maxWindow: TimeInterval = 15
+    private static let maxWindow: TimeInterval = 30
     /// Once the user pauses editing for this long, finalize and extract corrections.
     private static let settleDelay: TimeInterval = 2.0
 
@@ -279,10 +339,10 @@ final class EditObserver {
     }
 
     /// Starts observing the currently focused text element right after Yap pasted `pastedText`.
-    /// Waits 0.35s so the target app finishes applying ⌘V before capturing the initial field state.
+    /// Waits 0.35s (with a 0.85s retry for async Electron/web editors) before capturing the initial field state.
     func beginWatching(pastedText: String, onLearned: @escaping ([LearnedCorrection]) -> Void) {
         cancel()
-        let cleaned = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = EditDiff.normalizeForMatching(pastedText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, AXIsProcessTrusted() else { return }
         guard let frontApp = NSWorkspace.shared.frontmostApplication,
             let bundleID = frontApp.bundleIdentifier,
@@ -297,25 +357,44 @@ final class EditObserver {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self, self.generation == gen else { return }
-            self.captureBaseline()
+            if !self.captureBaseline() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.generation == gen else { return }
+                    if !self.captureBaseline() {
+                        self.cancel()
+                    }
+                }
+            }
         }
     }
 
-    private func captureBaseline() {
+    @discardableResult
+    private func captureBaseline() -> Bool {
         guard let bundleID,
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID,
-            let focused = focusedTextElement(),
-            let initialValue = stringValue(of: focused),
-            let pastedRange = initialValue.range(of: pastedText, options: .backwards)
-        else {
-            cancel()
-            return
-        }
+            let frontApp = NSWorkspace.shared.frontmostApplication,
+            frontApp.bundleIdentifier == bundleID,
+            let focused = focusedTextElement(for: frontApp),
+            let rawValue = stringValue(of: focused)
+        else { return false }
 
+        let initialValue = EditDiff.normalizeForMatching(rawValue)
+        var target = pastedText
+        var pastedRange = initialValue.range(of: target, options: .backwards)
+        // Rich editors (Slack, Linear, Notion, T3 Code) often render inline `backticks` as styled code spans.
+        if pastedRange == nil && target.contains("`") {
+            let unbackticked = target.replacingOccurrences(of: "`", with: "")
+            if let r = initialValue.range(of: unbackticked, options: .backwards) {
+                target = unbackticked
+                pastedRange = r
+            }
+        }
+        guard let pastedRange else { return false }
+
+        pastedText = target
         element = focused
         prefix = String(initialValue[..<pastedRange.lowerBound])
         suffix = String(initialValue[pastedRange.upperBound...])
-        lastObservedSpan = pastedText
+        lastObservedSpan = target
         lastChangeAt = Date()
 
         let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
@@ -323,6 +402,7 @@ final class EditObserver {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        return true
     }
 
     private func poll() {
@@ -371,7 +451,7 @@ final class EditObserver {
         }
     }
 
-    private func focusedTextElement() -> AXUIElement? {
+    private func focusedTextElement(for app: NSRunningApplication) -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.2)
         var value: CFTypeRef?
@@ -380,15 +460,73 @@ final class EditObserver {
         {
             return (value as! AXUIElement)
         }
+        // Fallback: query the frontmost app directly (works reliably in Electron/Chromium apps).
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.2)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        var appFocused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &appFocused) == .success,
+            let appFocused, CFGetTypeID(appFocused) == AXUIElementGetTypeID()
+        {
+            return (appFocused as! AXUIElement)
+        }
         return nil
     }
 
     private func stringValue(of element: AXUIElement) -> String? {
         AXUIElementSetMessagingTimeout(element, 0.2)
+        // 1) Standard native text fields / text areas (`kAXValueAttribute`).
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success else {
-            return nil
+        if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
+            let str = value as? String, !str.isEmpty
+        {
+            return str
         }
-        return value as? String
+        // 2) Chromium / Electron `contenteditable` editors (T3 Code, Slack, Linear, Notion, Chrome).
+        var markerRange: CFTypeRef?
+        if AXUIElementCopyParameterizedAttributeValue(
+            element, "AXTextMarkerRangeForUIElement" as CFString, element, &markerRange) == .success,
+            let markerRange
+        {
+            var text: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element, "AXStringForTextMarkerRange" as CFString, markerRange, &text) == .success,
+                let str = text as? String, !str.isEmpty
+            {
+                return str
+            }
+        }
+        // 3) Rich-text editors exposing paragraphs as child `AXStaticText` nodes (bounded shallow walk).
+        return collectChildText(of: element, maxNodes: 64)
+    }
+
+    private func collectChildText(of root: AXUIElement, maxNodes: Int) -> String? {
+        var queue = [root]
+        var index = 0
+        var pieces: [String] = []
+        while index < queue.count, index < maxNodes {
+            let cur = queue[index]
+            index += 1
+            if index > 1 {
+                var roleRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(cur, kAXRoleAttribute as CFString, &roleRef)
+                if (roleRef as? String) == kAXStaticTextRole {
+                    var valRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(cur, kAXValueAttribute as CFString, &valRef) == .success,
+                        let s = valRef as? String, !s.isEmpty
+                    {
+                        pieces.append(s)
+                    }
+                    continue
+                }
+            }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                let kids = childrenRef as? [AXUIElement]
+            {
+                queue.append(contentsOf: kids)
+            }
+        }
+        return pieces.isEmpty ? nil : pieces.joined(separator: "\n")
     }
 }

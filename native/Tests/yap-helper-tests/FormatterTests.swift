@@ -217,6 +217,12 @@ final class FormatterTests: XCTestCase {
         assertFormats("I don't think the context window is one twenty eight k.", "I don't think the context window is 128k.")
         assertFormats("It returns a four oh four", "It returns a 404")
         assertFormats("Back in twenty twenty six", "Back in 2026")
+        // Spoken hashtag/issue numbers.
+        assertFormats("Finish uh hashtag 1, 2, 5, 4, 9, round org picker.", "Finish #12549 round org picker.")
+        assertFormats("Check hash 42, then merge.", "Check #42, then merge.")
+        assertFormats("Check pound one zero eight.", "Check #108.")
+        assertFormats("Open issue 1, 2, 5, 4, 9, please.", "Open issue 12549 please.")
+        assertFormats("Add a hashtag to the launch post.", "Add a hashtag to the launch post.")
     }
 
     func testSingleNumberWordsStayWords() {

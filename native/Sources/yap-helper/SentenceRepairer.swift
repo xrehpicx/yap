@@ -59,7 +59,9 @@ final class SentenceRepairer: @unchecked Sendable {
     /// Loads the model and runs one throwaway prediction, so the first real take does not pay
     /// for Core ML's first-prediction setup.
     func warmUp() {
-        if ensureLoaded() { _ = repair("Open the settings tab. Open the history tab.") }
+        autoreleasepool {
+            if ensureLoaded() { _ = repair("Open the settings tab. Open the history tab.") }
+        }
     }
 
     /// Evaluates candidate consecutive sentence pairs within each paragraph and atomically drops

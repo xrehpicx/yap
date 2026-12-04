@@ -91,7 +91,9 @@ final class DisfluencyCleaner: @unchecked Sendable {
     /// Loads the model and runs one throwaway prediction, so the first real take does not pay
     /// for Core ML's first-prediction setup.
     func warmUp() {
-        if ensureLoaded() { _ = clean("so um I think we should ship it today") }
+        autoreleasepool {
+            if ensureLoaded() { _ = clean("so um I think we should ship it today") }
+        }
         SentenceRepairer.shared.warmUp()
     }
 

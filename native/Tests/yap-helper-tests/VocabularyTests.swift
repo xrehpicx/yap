@@ -114,6 +114,19 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(
             Vocabulary.soundAlike("Deploy it to Versal.", phrases: Vocabulary.phraseIndex(from: ["Vercel dashboard"])),
             "Deploy it to Vercel.")
+        // Contextual trigram snapping: short misheard word flanked on both sides by exact screen words.
+        let orgScreen = Vocabulary.phraseIndex(from: [
+            "Round org picker (#12549): Sol found two problems, and a new agent is fixing them.",
+            "Finish #12549 round org picker.",
+        ])
+        XCTAssertEqual(
+            Vocabulary.soundAlike("Round or picker Sol found two problems. Finish #12549 round or picker.", phrases: orgScreen),
+            "Round org picker Sol found two problems. Finish #12549 round org picker.")
+        // Antonyms and numbers inside matching flanks must NEVER be flipped.
+        let toggleScreen = Vocabulary.phraseIndex(from: ["Turn the switch on now. Check version 2 release."])
+        XCTAssertEqual(
+            Vocabulary.soundAlike("Turn the switch off now. Check version 3 release.", phrases: toggleScreen),
+            "Turn the switch off now. Check version 3 release.")
     }
 
     func testSoundAlikeLeavesOrdinaryWordsAlone() {

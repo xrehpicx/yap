@@ -68,6 +68,8 @@ if (existsSync(path.join(cachedRepairer, 'YapRepair.mlmodelc')) && existsSync(pa
 const executable = path.join(contents, 'MacOS', EXECUTABLE)
 cpSync(path.join(binDir, 'yap-helper'), executable)
 chmodSync(executable, 0o755)
+// Strip local/debug symbols from the release executable (~8 MB smaller on disk).
+spawnSync('strip', [executable], { encoding: 'utf8' })
 
 writeFileSync(
   path.join(contents, 'Info.plist'),

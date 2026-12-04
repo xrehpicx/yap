@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.10
+
+- **Fixed `fn` / Globe key opening the macOS Emoji Picker:** When `fn` is your dictation key, Yap now intercepts bare `fn` presses at the HID event tap and swallows them before macOS can pop up the Emoji & Symbols picker — even when no text input is focused.
+- **Spoken hashtag & issue numbers + contextual screen-phrase fixes:** Spoken issue references like *"Finish hashtag 1, 2, 5, 4, 9"* now become `#12549`, and short misheard words flanked by matching on-screen words (*"Round or picker"* when *"Round org picker"* is on screen) snap cleanly to the on-screen spelling.
+- **Fixed automatic learning from your edits in Electron & rich-text apps:** `EditObserver` now reads Chromium/Electron `contenteditable` fields (T3 Code, Slack, Linear, Notion, Chrome) via `AXTextMarkerRange` and child text nodes, normalizes non-breaking spaces and rendered backticks, watches for 30 s with retry, and safely learns contextual phrases + acoustic vocabulary terms even when a stop-word was misheard.
+- **Lower memory footprint & smaller binary:** Stripped the release executable (`25 MB → 17 MB`), freed idle audio recording buffers and closed-window SwiftUI view trees, added `autoreleasepool` scopes around Core ML warm-up, and serialized startup model loading to avoid memory spikes.
+
 ## 0.1.9
 
 Thanks to [@nandanhere](https://github.com/nandanhere) for reporting the crash ([#2](https://github.com/xrehpicx/yap/issues/2)).

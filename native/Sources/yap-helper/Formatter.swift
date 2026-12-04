@@ -31,6 +31,7 @@ enum Formatter {
         text = indefiniteArticles(text)
         text = consistentAcronyms(text)
         text = spokenNumbers(text)
+        text = spokenHashNumbers(text)
         text = quantities(text)
         text = list(text)
         text = spokenSeries(text)
@@ -1610,6 +1611,47 @@ enum Formatter {
             index += 1
         }
         return groups.count >= 2 ? groups.joined() : nil
+    }
+
+    /// Spoken issue/PR/ticket numbers:
+    /// - "Finish hashtag 1, 2, 5, 4, 9, round org picker." -> "Finish #12549 round org picker."
+    /// - "Check hash 42 and pound 1 0 8." -> "Check #42 and #108."
+    /// - "Fix issue 1, 2, 5, 4, 9, today." -> "Fix issue 12549 today."
+    private static let hashDigitRun = regex(
+        #"\b(?:hashtag|hash|pound)\s+((?:[0-9]{1,4}(?:,\s*|\s+))+[0-9]{1,4}|[0-9]{1,7})\b(,(?=\s+[A-Za-z]))?"#)
+    private static let prefixedDigitRun = regex(
+        #"(?<=\b(?:issue|pr|ticket|bug|number|no\.?)\s)#?((?:[0-9](?:,\s*|\s+)){2,6}[0-9])\b(,(?=\s+[A-Za-z]))?"#)
+
+    private static func spokenHashNumbers(_ input: String) -> String {
+        var text = input
+        for match in hashDigitRun.matches(in: text, range: text.fullRange).reversed() {
+            guard let fullRange = Range(match.range, in: text),
+                let digitsRange = Range(match.range(at: 1), in: text)
+            else { continue }
+            let rawDigits = String(text[digitsRange])
+            let hadInternalCommas = rawDigits.contains(",")
+            let joined = rawDigits.filter(\.isNumber)
+            guard !joined.isEmpty else { continue }
+            // Keep an intentional clause comma ("Check hashtag 42, then merge"),
+            // but drop Parakeet's list-style trailing comma after spelled-out digits ("hashtag 1, 2, 5, 4, 9, round").
+            let trailingComma = match.range(at: 2).location != NSNotFound
+            let replacement = "#" + joined + (trailingComma && !hadInternalCommas ? "," : "")
+            text.replaceSubrange(fullRange, with: replacement)
+        }
+        for match in prefixedDigitRun.matches(in: text, range: text.fullRange).reversed() {
+            guard let fullRange = Range(match.range, in: text),
+                let digitsRange = Range(match.range(at: 1), in: text)
+            else { continue }
+            let rawDigits = String(text[digitsRange])
+            let hadInternalCommas = rawDigits.contains(",")
+            let hadHash = text[fullRange].first == "#"
+            let joined = rawDigits.filter(\.isNumber)
+            guard joined.count >= 3 else { continue }
+            let trailingComma = match.range(at: 2).location != NSNotFound
+            let replacement = (hadHash ? "#" : "") + joined + (trailingComma && !hadInternalCommas ? "," : "")
+            text.replaceSubrange(fullRange, with: replacement)
+        }
+        return text
     }
 
     private static let cardinal =

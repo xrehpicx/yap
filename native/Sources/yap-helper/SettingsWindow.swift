@@ -375,6 +375,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         onVisibilityChange(false)
+        // Release SwiftUI hosting tree, layers, and history cache while Yap runs in the menu bar.
+        if let closing = window {
+            closing.delegate = nil
+            closing.contentViewController = nil
+            window = nil
+        }
+        store.setHistory([])
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
