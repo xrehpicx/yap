@@ -56,8 +56,10 @@ final class SentenceRepairer: @unchecked Sendable {
         return nil
     }
 
+    /// Loads the model and runs one throwaway prediction, so the first real take does not pay
+    /// for Core ML's first-prediction setup.
     func warmUp() {
-        _ = ensureLoaded()
+        if ensureLoaded() { _ = repair("Open the settings tab. Open the history tab.") }
     }
 
     /// Evaluates candidate consecutive sentence pairs within each paragraph and atomically drops
@@ -244,7 +246,7 @@ final class SentenceRepairer: @unchecked Sendable {
         guard !map.isEmpty else { return false }
 
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndNeuralEngine
         guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: cfg) else { return false }
 
         vocab = map

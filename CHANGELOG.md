@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+Thanks to [@nandanhere](https://github.com/nandanhere) for reporting the crash ([#2](https://github.com/xrehpicx/yap/issues/2)).
+
+- **Fixed a crash on some Macs:** Yap could quit with a Metal error shortly after launch, usually around the first dictation, on macOS 26.6 with an M3 Pro. The formatter and YapRepair models let Core ML use the GPU, and preparing them there could abort the app. Both now run only on the Neural Engine and CPU, which is also faster: on an M4 Max, formatting takes 2.9 ms at the median instead of 7.2 ms, and 4.7 ms instead of 15.7 ms at p90.
+- **Faster first dictation after launch:** both models now make one throwaway prediction while Yap starts, so the first take no longer pays for Core ML's setup. Before, that setup added up to about 1.3 s.
+
 ## 0.1.8
 
 Thanks to [@AR13570](https://github.com/AR13570) for all of this release ([#1](https://github.com/xrehpicx/yap/pull/1)), their first contribution.

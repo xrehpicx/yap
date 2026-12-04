@@ -88,8 +88,10 @@ final class DisfluencyCleaner: @unchecked Sendable {
             && FileManager.default.fileExists(atPath: dir.appendingPathComponent("vocab.txt").path)
     }
 
+    /// Loads the model and runs one throwaway prediction, so the first real take does not pay
+    /// for Core ML's first-prediction setup.
     func warmUp() {
-        _ = ensureLoaded()
+        if ensureLoaded() { _ = clean("so um I think we should ship it today") }
         SentenceRepairer.shared.warmUp()
     }
 
@@ -770,7 +772,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
             else { continue }
 
             let config = MLModelConfiguration()
-            config.computeUnits = .all
+            config.computeUnits = .cpuAndNeuralEngine
             guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: config) else { continue }
 
             var map: [String: Int32] = [:]
