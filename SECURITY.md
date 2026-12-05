@@ -17,14 +17,19 @@ For Electron apps (Slack, VS Code, Discord…), Yap asks the app to build its ac
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/yap/config.json` | Your settings |
-| `~/Library/Application Support/yap/history.jsonl` | Transcripts, unless `history` is off |
-| `~/Library/Logs/yap/yap.log` | Timings and events, without transcript text |
+| `~/.config/yap/config.json` | Your settings (permissions `0600`) |
+| `~/Library/Application Support/yap/history.jsonl` | Transcripts, unless `history` is off (permissions `0600`) |
+| `~/Library/Application Support/yap/learned.json` | Candidate spelling corrections from edit learning, unless `learnFromEdits` is off (permissions `0600`) |
+| `~/Library/Logs/yap/yap.log` | Timings and events, without transcript text unless `debug` is enabled (rotated at 5 MB, permissions `0600`) |
 | `~/Library/Application Support/FluidAudio/Models/` | Downloaded speech models, including the small model used for screen context |
 
 ## Network
 
-The only network traffic is the model download from Hugging Face on first use, or after switching models. There is no telemetry, analytics, or update check.
+Yap makes two optional, transparent network requests:
+- **Model downloads** from Hugging Face on first use or after switching models.
+- **Release update checks** against GitHub Releases (`checkForUpdates`, enabled by default; turn off in Settings or with `yap config set checkForUpdates false`). Updates are verified by SHA-256 and pinned Apple-notarized Developer ID code signature before installation.
+
+There is no telemetry, analytics, or cloud transcription. Your audio and transcripts never leave your Mac.
 
 ## Reporting a vulnerability
 

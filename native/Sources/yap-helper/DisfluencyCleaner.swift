@@ -27,6 +27,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
     private var sepID: Int32 = 102
     private var unkID: Int32 = 100
     private var loaded = false
+    private var loadFailed = false
 
     private let maxLength = 512
 
@@ -750,6 +751,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if loaded && model != nil { return true }
+        if loadFailed { return false }
 
         // Try candidates in order: bundled joint model -> user-cached joint model -> FDT fallback.
         // If a damaged joint artifact fails to load, fall through to FDT instead of permanently disabling formatting.
@@ -794,6 +796,8 @@ final class DisfluencyCleaner: @unchecked Sendable {
             self.loaded = true
             return true
         }
+        self.loadFailed = true
+        Log.info("DisfluencyCleaner: all candidate models failed to load; disabling for this session")
         return false
     }
 

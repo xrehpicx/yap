@@ -63,6 +63,8 @@ enum SystemChecks {
 
 enum Log {
     private static let queue = DispatchQueue(label: "yap.log")
+    private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
+    private static var fileHandle: FileHandle?
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -73,16 +75,47 @@ enum Log {
     static var writesToFile = false
 
     static func info(_ message: String) {
-        let line = "\(formatter.string(from: Date())) \(message)\n"
         queue.async {
-            FileHandle.standardError.write(Data(line.utf8))
+            let line = "\(formatter.string(from: Date())) \(message)\n"
+            let data = Data(line.utf8)
+            FileHandle.standardError.write(data)
             guard writesToFile else { return }
-            if let handle = try? FileHandle(forWritingTo: Paths.log) {
-                defer { try? handle.close() }
+            appendToLogFile(data)
+        }
+    }
+
+    private static func appendToLogFile(_ data: Data) {
+        let fm = FileManager.default
+        let url = Paths.log
+        // Rotate at 5 MB so yap.log never grows unboundedly.
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+            let size = attrs[.size] as? NSNumber, size.uint64Value >= maxLogBytes
+        {
+            try? fileHandle?.close()
+            fileHandle = nil
+            let rotated = url.deletingLastPathComponent().appendingPathComponent("yap.log.1")
+            try? fm.removeItem(at: rotated)
+            try? fm.moveItem(at: url, to: rotated)
+        }
+
+        if fileHandle == nil || !fm.fileExists(atPath: url.path) {
+            try? fileHandle?.close()
+            fileHandle = nil
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: url.path) {
+                fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
                 _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: Data(line.utf8))
-            } else {
-                try? Data(line.utf8).write(to: Paths.log)
+                fileHandle = handle
+            }
+        }
+        if let handle = fileHandle {
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                try? handle.close()
+                fileHandle = nil
             }
         }
     }
@@ -148,29 +181,38 @@ struct Config: Codable, Equatable {
 
     init() {}
 
-    // Every key is optional on disk so a partial config file still loads.
+    // Every key is optional and decoded resiliently so a single malformed key (e.g. from a hand
+    // edit) falls back to its default without wiping unrelated privacy settings like history=false.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? hotkey
-        extraHotkeys = try c.decodeIfPresent([String].self, forKey: .extraHotkeys) ?? extraHotkeys
-        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? paused
-        mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? mode
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? model
-        paste = try c.decodeIfPresent(Paste.self, forKey: .paste) ?? paste
-        format = try c.decodeIfPresent(Bool.self, forKey: .format) ?? format
-        restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? restoreClipboard
-        trailingSpace = try c.decodeIfPresent(Bool.self, forKey: .trailingSpace) ?? trailingSpace
-        sounds = try c.decodeIfPresent(Bool.self, forKey: .sounds) ?? sounds
-        hud = try c.decodeIfPresent(Bool.self, forKey: .hud) ?? hud
-        history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? history
-        sendApps = try c.decodeIfPresent([String].self, forKey: .sendApps) ?? sendApps
-        screenContext = try c.decodeIfPresent(Bool.self, forKey: .screenContext) ?? screenContext
-        learnFromEdits = try c.decodeIfPresent(Bool.self, forKey: .learnFromEdits) ?? learnFromEdits
-        checkForUpdates = try c.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? checkForUpdates
-        autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? autoUpdate
-        vocabulary = try c.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
-        debug = try c.decodeIfPresent(Bool.self, forKey: .debug) ?? debug
-        replacements = try c.decodeIfPresent([String: String].self, forKey: .replacements) ?? replacements
+        func decode<T: Decodable>(_ type: T.Type, forKey key: CodingKeys, default fallback: T) -> T {
+            do {
+                return try c.decodeIfPresent(type, forKey: key) ?? fallback
+            } catch {
+                Log.info("config: ignoring invalid value for \"\(key.stringValue)\" (\(error.localizedDescription))")
+                return fallback
+            }
+        }
+        hotkey = decode(String.self, forKey: .hotkey, default: hotkey)
+        extraHotkeys = decode([String].self, forKey: .extraHotkeys, default: extraHotkeys)
+        paused = decode(Bool.self, forKey: .paused, default: paused)
+        mode = decode(Mode.self, forKey: .mode, default: mode)
+        model = decode(String.self, forKey: .model, default: model)
+        paste = decode(Paste.self, forKey: .paste, default: paste)
+        format = decode(Bool.self, forKey: .format, default: format)
+        restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
+        trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
+        sounds = decode(Bool.self, forKey: .sounds, default: sounds)
+        hud = decode(Bool.self, forKey: .hud, default: hud)
+        history = decode(Bool.self, forKey: .history, default: history)
+        sendApps = decode([String].self, forKey: .sendApps, default: sendApps)
+        screenContext = decode(Bool.self, forKey: .screenContext, default: screenContext)
+        learnFromEdits = decode(Bool.self, forKey: .learnFromEdits, default: learnFromEdits)
+        checkForUpdates = decode(Bool.self, forKey: .checkForUpdates, default: checkForUpdates)
+        autoUpdate = decode(Bool.self, forKey: .autoUpdate, default: autoUpdate)
+        vocabulary = decode([String].self, forKey: .vocabulary, default: vocabulary)
+        debug = decode(Bool.self, forKey: .debug, default: debug)
+        replacements = decode([String: String].self, forKey: .replacements, default: replacements)
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }
@@ -194,25 +236,33 @@ struct Config: Codable, Equatable {
     }
 
     /// Updates one key in the config file, keeping everything else as the user wrote it.
-    static func persist(_ key: String, _ value: Any) {
-        Paths.ensureDirectories()
-        let existing = (try? Data(contentsOf: Paths.config)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+    static func persist(_ key: String, _ value: Any, to url: URL = Paths.config) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let existing = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
         var object = existing as? [String: Any] ?? [:]
         object[key] = value
+        writeJSONDictionary(object, to: url)
+    }
+
+    /// Writes the config atomically to `url`, preserving any unknown keys already present on disk.
+    func save(to url: URL = Paths.config) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let existing = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        var object = existing as? [String: Any] ?? [:]
+        if let encoded = try? JSONEncoder().encode(self),
+            let dict = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        {
+            for (k, v) in dict { object[k] = v }
+        }
+        Self.writeJSONDictionary(object, to: url)
+    }
+
+    private static func writeJSONDictionary(_ object: [String: Any], to url: URL) {
         guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         else { return }
         data.append(0x0A)
-        try? data.write(to: Paths.config, options: .atomic)
-    }
-
-    /// Writes the entire config atomically to `Paths.config`.
-    func save(to url: URL = Paths.config) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard var data = try? encoder.encode(self) else { return }
-        data.append(0x0A)
         try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     static func load(from url: URL = Paths.config) -> Config {
@@ -269,20 +319,60 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
 }
 
 enum History {
+    private static let timestampLock = NSLock()
+    private static let timestampFormatter = ISO8601DateFormatter()
+
     /// The most recent dictations, newest first.
     static func recent(_ limit: Int, from url: URL = Paths.history) -> [String] {
         entries(limit: limit, from: url).map(\.text)
     }
 
-    /// Structured history entries, newest first.
+    /// Structured history entries, newest first. When `limit` is provided, reads only from the tail
+    /// of the JSONL file so opening the menu or Settings stays fast even after thousands of takes.
     static func entries(limit: Int? = nil, from url: URL = Paths.history) -> [HistoryEntry] {
-        guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        let lines = contents.split(separator: "\n")
-        let slice = limit.map { lines.suffix($0) } ?? lines[...]
+        let rawLines: [String]
+        if let limit {
+            guard limit > 0 else { return [] }
+            rawLines = readTailLines(limit: limit, from: url)
+        } else {
+            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+            rawLines = contents.split(separator: "\n").map(String.init)
+        }
         let decoder = JSONDecoder()
-        return slice.reversed().compactMap { line in
+        return rawLines.reversed().compactMap { line in
             try? decoder.decode(HistoryEntry.self, from: Data(line.utf8))
         }
+    }
+
+    private static func readTailLines(limit: Int, from url: URL) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        guard let fileSize = try? handle.seekToEnd(), fileSize > 0 else { return [] }
+
+        let chunkSize: UInt64 = 64 * 1024
+        var offset = fileSize
+        var buffer = Data()
+        var newlineCount = 0
+
+        while offset > 0 && newlineCount <= limit {
+            let toRead = min(chunkSize, offset)
+            offset -= toRead
+            guard (try? handle.seek(toOffset: offset)) != nil,
+                let chunk = try? handle.read(upToCount: Int(toRead)), !chunk.isEmpty
+            else { break }
+            newlineCount += chunk.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
+            var combined = chunk
+            combined.append(buffer)
+            buffer = combined
+        }
+
+        // If we started mid-file, drop the potentially truncated first partial line.
+        if offset > 0, let firstNewline = buffer.firstIndex(of: 0x0A) {
+            buffer = buffer.subdata(in: buffer.index(after: firstNewline)..<buffer.endIndex)
+        }
+        let text = String(decoding: buffer, as: UTF8.self)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return lines.suffix(limit).map(String.init)
     }
 
     static func clear(at url: URL = Paths.history) {
@@ -294,8 +384,11 @@ enum History {
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
         to url: URL = Paths.history
     ) {
+        timestampLock.lock()
+        let at = timestampFormatter.string(from: Date())
+        timestampLock.unlock()
         var entry: [String: Any] = [
-            "at": ISO8601DateFormatter().string(from: Date()),
+            "at": at,
             "text": text,
             "audioSeconds": (audioSeconds * 100).rounded() / 100,
             "transcribeMs": transcribeMs.rounded(),
@@ -311,6 +404,7 @@ enum History {
         } else {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
 }

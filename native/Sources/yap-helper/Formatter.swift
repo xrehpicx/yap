@@ -10,7 +10,7 @@ enum Formatter {
         text = retractScratchThat(text)
         text = spokenPunctuation(text)
         text = lineBreaks(text)
-        text = fillers.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = stripFillers(text)
         text = spokenEmails(text)
         text = spokenCodeNames(text)
         text = fragments(text)
@@ -111,13 +111,18 @@ enum Formatter {
     }
 
     private static let lineBreak = regex(#"\s*[,;:.]?\s*\bnew (line|paragraph)\b[,;:.]?\s*"#)
+    private static let quotedSpan = regex(#"(?:"[^"\n]*"|“[^”\n]*”)"#)
 
     /// "Dear team, new paragraph, the release slipped, new line, thanks" →
     /// "Dear team,\n\nThe release slipped.\nThanks". Short lines such as greetings and
-    /// sign-offs end in a comma, longer ones in a period.
+    /// sign-offs end in a comma, longer ones in a period. Quoted mentions ("new paragraph") stay literal.
     private static func lineBreaks(_ input: String) -> String {
+        let quotedRanges = quotedSpan.matches(in: input, range: input.fullRange).map(\.range)
         var text = input
         for match in lineBreak.matches(in: input, range: input.fullRange).reversed() {
+            if quotedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                continue
+            }
             guard let range = Range(match.range, in: text), let kind = Range(match.range(at: 1), in: text)
             else { continue }
             let breakText = text[kind].lowercased() == "paragraph" ? "\n\n" : "\n"
@@ -133,7 +138,41 @@ enum Formatter {
 
     // MARK: - Disfluencies
 
-    private static let fillers = regex(#"(?:,\s*)?(?<![\w'])(?:u+m+|u+h+m*|e+r+m+|h+m+)\b(?:[,.](?=\s|$))?"#)
+    private static let fillers = regex(#"(?:,\s*)?(?<![\w'/\\-])(?:u+m+|u+h+m*|e+r+m+|h+m+)\b(?![/\\])(?:[,.](?=\s|$))?"#)
+    private static let nonEnglishUmPredecessors: Set<String> = [
+        // Portuguese indefinite article "um" and German preposition "um"
+        "tenho", "tem", "tinha", "teve", "ter", "com", "para", "por", "como", "mais", "ser", "fazer",
+        "preciso", "quero", "era", "foi", "é", "há", "eu", "ele", "ela", "isso", "isto", "esse", "este",
+        "sem", "sobre", "entre", "cada", "só", "apenas", "aqui", "ali", "onde",
+        "ich", "wir", "es", "geht", "uhr", "bitte", "fragen", "bitten", "geht's",
+    ]
+    private static let nonEnglishUmDiacritics = CharacterSet(charactersIn: "ãõçáéíóúâêôàäöüßÃÕÇÁÉÍÓÚÂÊÔÀÄÖÜ")
+
+    /// Strips spoken fillers while preserving literal file paths (`/tmp/um/data.txt`), quoted text,
+    /// and valid Portuguese/German uses of the word "um" ("Eu tenho um problema.").
+    private static func stripFillers(_ input: String) -> String {
+        let matches = fillers.matches(in: input, range: input.fullRange)
+        guard !matches.isEmpty else { return input }
+        let quotedRanges = quotedSpan.matches(in: input, range: input.fullRange).map(\.range)
+        let hasDiacritics = input.unicodeScalars.contains { nonEnglishUmDiacritics.contains($0) }
+        var text = input
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            if quotedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                continue
+            }
+            let matched = String(text[range])
+            let trimmed = matched.trimmingCharacters(in: CharacterSet(charactersIn: " ,.")).lowercased()
+            if trimmed == "um" && !matched.contains(",") && !matched.contains(".") {
+                if hasDiacritics { continue }
+                let before = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                let prevWord = before.split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map { $0.lowercased() } ?? ""
+                if nonEnglishUmPredecessors.contains(prevWord) { continue }
+            }
+            text.replaceSubrange(range, with: "")
+        }
+        return text
+    }
 
     private static let stutters = regex(
         #"\b(?!had\b|that\b|very\b|bye\b|ha\b|no\b|yes\b|so\b|really\b|to\b|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b|thirteen\b|fourteen\b|fifteen\b|sixteen\b|seventeen\b|eighteen\b|nineteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|seventy\b|eighty\b|ninety\b)([a-z]{2,16}|i|a|i'm|it's)(?:\s+\1)+\b"#)

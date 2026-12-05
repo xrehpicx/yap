@@ -2634,7 +2634,7 @@ private struct HotkeyKeysField: View {
 
     @State private var target: Int??
     @State private var monitor: Any?
-    @State private var pendingModifier: String?
+    @State private var pendingModifiers: [String] = []
     @Environment(\.controlActiveState) private var activeState
 
     private var isRecording: Bool { target != nil }
@@ -2688,12 +2688,19 @@ private struct HotkeyKeysField: View {
     private func startRecording(_ index: Int?) {
         guard !isRecording else { return }
         target = .some(index)
-        pendingModifier = nil
+        pendingModifiers = []
         onSuspend(true)
 
+        // Function keys (f1..f20) automatically set `.function` on macOS, so only include `fn`
+        // in chords when the non-modifier key is not itself a function key.
+        func isFunctionKeyToken(_ token: String) -> Bool {
+            token.hasPrefix("f") && Int(token.dropFirst()) != nil
+        }
+
         // The modifiers held with a key or mouse button, in the order the parser spells them.
-        func combo(_ flags: NSEvent.ModifierFlags, _ token: String) -> String {
+        func combo(_ flags: NSEvent.ModifierFlags, _ token: String, includeFn: Bool = true) -> String {
             var parts: [String] = []
+            if includeFn && flags.contains(.function) { parts.append("fn") }
             if flags.contains(.control) { parts.append("ctrl") }
             if flags.contains(.option) { parts.append("opt") }
             if flags.contains(.command) { parts.append("cmd") }
@@ -2704,30 +2711,37 @@ private struct HotkeyKeysField: View {
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .otherMouseDown]) { event in
             if event.type == .keyDown {
-                if event.keyCode == 53 && event.modifierFlags.intersection([.control, .option, .command, .shift]).isEmpty {
+                let mods = event.modifierFlags.intersection([.control, .option, .command, .shift, .function])
+                if event.keyCode == 53 && mods.intersection([.control, .option, .command, .shift]).isEmpty {
                     stopRecording()
                     return nil
                 }
                 guard let keyToken = HotkeySpec.keyToken(for: event.keyCode) else { return nil }
-                finish(combo(event.modifierFlags, keyToken))
+                let fnKey = isFunctionKeyToken(keyToken)
+                let effectiveMods = fnKey ? mods.subtracting(.function) : mods
+                // Never allow binding a bare non-function letter/digit/space globally without a modifier.
+                if effectiveMods.isEmpty && !fnKey { return nil }
+                finish(combo(event.modifierFlags, keyToken, includeFn: !fnKey))
                 return nil
             }
 
             // Only the middle and side buttons; left and right clicks keep working (Cancel).
             if event.type == .otherMouseDown {
                 guard let mouseToken = HotkeySpec.mouseToken(for: event.buttonNumber) else { return nil }
-                finish(combo(event.modifierFlags, mouseToken))
+                finish(combo(event.modifierFlags, mouseToken, includeFn: true))
                 return nil
             }
 
             if event.type == .flagsChanged {
                 let flags = event.modifierFlags.intersection([.control, .option, .command, .shift, .function])
                 if !flags.isEmpty {
-                    if let token = HotkeySpec.modifierToken(for: event.keyCode) {
-                        pendingModifier = token
+                    if let token = HotkeySpec.modifierToken(for: event.keyCode),
+                        !pendingModifiers.contains(token)
+                    {
+                        pendingModifiers.append(token)
                     }
-                } else if let token = pendingModifier {
-                    finish(token)
+                } else if !pendingModifiers.isEmpty {
+                    finish(pendingModifiers.joined(separator: "+"))
                 }
                 return nil
             }
@@ -2738,7 +2752,7 @@ private struct HotkeyKeysField: View {
     private func stopRecording() {
         guard isRecording else { return }
         target = nil
-        pendingModifier = nil
+        pendingModifiers = []
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil

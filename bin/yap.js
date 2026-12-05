@@ -84,17 +84,57 @@ function die(message) {
   process.exit(1)
 }
 
+const OFFICIAL_TEAM_ID = 'R9QFK9NM3Y'
+
+function compareSemVer(a, b) {
+  const pa = String(a ?? '').replace(/^v/i, '').split('-')[0].split('.').map(Number)
+  const pb = String(b ?? '').replace(/^v/i, '').split('-')[0].split('.').map(Number)
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] || 0
+    const db = pb[i] || 0
+    if (da !== db) return da - db
+  }
+  return 0
+}
+
+function installedAppInfo() {
+  if (!existsSync(helper)) return null
+  const sig = spawnSync('codesign', ['-dvv', app], { encoding: 'utf8' }).stderr ?? ''
+  const team = sig.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim() ?? null
+  const plist = spawnSync('defaults', ['read', path.join(app, 'Contents', 'Info'), 'CFBundleShortVersionString'], {
+    encoding: 'utf8',
+  })
+  const version = plist.status === 0 ? plist.stdout.trim() : null
+  return { team, version }
+}
+
+function isOfficialInstall() {
+  const info = installedAppInfo()
+  if (!info || info.team !== OFFICIAL_TEAM_ID) return false
+  const pkgVersion = readJSON(path.join(root, 'package.json'), {}).version
+  if (!pkgVersion || !info.version) return true
+  return compareSemVer(info.version, pkgVersion) >= 0
+}
+
 function isCurrent() {
-  return existsSync(helper) && readJSON(buildInfoPath, {}).source === sourceHash()
+  if (!existsSync(helper)) return false
+  if (isOfficialInstall()) return true
+  const receipt = readJSON(buildInfoPath, {})
+  return receipt.source === sourceHash() && path.resolve(receipt.appPath ?? '') === path.resolve(app)
 }
 
 /**
  * Makes sure Yap.app is built from the installed source: on first use, and again after an
- * update. Returns true when it had to build.
+ * update. Never overwrites an official signed DMG install. Returns true when it had to build.
  */
 function requireHelper() {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') die('only macOS on Apple Silicon is supported.')
   if (isCurrent()) return false
+  const info = installedAppInfo()
+  if (info?.team === OFFICIAL_TEAM_ID) {
+    // Official signed DMG exists, even if older than the npm CLI; never overwrite it with an ad-hoc build.
+    return false
+  }
   console.error(
     existsSync(helper)
       ? 'yap: Yap was updated; rebuilding the app…'
@@ -139,10 +179,32 @@ function helperJSON(args, { quiet = false } = {}) {
   return JSON.parse(result.stdout)
 }
 
-/** PIDs of the background daemon (the app running with no subcommand). */
+/** PIDs of the background daemon owned by the current user (no args, `daemon`, or `--background`). */
 function daemonPids() {
-  const result = spawnSync('pgrep', ['-f', 'Yap\\.app/Contents/MacOS/Yap( daemon)?$'], { encoding: 'utf8' })
-  return result.stdout.split('\n').filter(Boolean).map(Number)
+  const uid = userInfo().uid
+  const pids = new Set()
+
+  // Prefer the live PID recorded in state.json after verifying it is still Yap owned by this user.
+  const statePid = Number(readJSON(statePath, {}).pid)
+  if (Number.isInteger(statePid) && statePid > 1) {
+    try {
+      process.kill(statePid, 0)
+      const ps = spawnSync('ps', ['-p', String(statePid), '-o', 'uid=,command='], { encoding: 'utf8' })
+      const line = (ps.stdout ?? '').trim()
+      if (line.startsWith(`${uid} `) && /Yap\.app\/Contents\/MacOS\/Yap(?: daemon| --background)?$/.test(line)) {
+        pids.add(statePid)
+      }
+    } catch {}
+  }
+
+  const result = spawnSync('pgrep', ['-u', String(uid), '-f', 'Yap\\.app/Contents/MacOS/Yap( daemon| --background)?$'], {
+    encoding: 'utf8',
+  })
+  for (const raw of (result.stdout ?? '').split('\n')) {
+    const pid = Number(raw.trim())
+    if (Number.isInteger(pid) && pid > 1) pids.add(pid)
+  }
+  return [...pids]
 }
 
 async function waitFor(condition, timeoutMs) {
@@ -170,7 +232,7 @@ async function start() {
   // Accessibility permissions to Yap itself rather than to this terminal. Right after a stop,
   // LaunchServices can still consider the old instance alive and refuse (error -600), so retry.
   for (let attempt = 1; ; attempt++) {
-    const opened = spawnSync('open', ['-g', app], { encoding: 'utf8' })
+    const opened = spawnSync('open', ['-g', app, '--args', '--background'], { encoding: 'utf8' })
     if (opened.status === 0) break
     if (attempt === 10) die(`could not launch Yap: ${opened.stderr.trim()}`)
     await sleep(300)
@@ -186,17 +248,31 @@ async function stop({ quiet = false } = {}) {
   const pids = daemonPids()
   if (pids.length === 0) {
     if (!quiet) console.log('Yap is not running.')
-    return
+    return true
   }
-  for (const pid of pids) process.kill(pid, 'SIGTERM')
-  await waitFor(() => daemonPids().length === 0, 3000)
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {}
+  }
+  const stopped = await waitFor(() => daemonPids().length === 0, 5000)
+  if (!stopped) {
+    die('Yap did not stop within 5 seconds. Try quitting it from the menu bar.')
+  }
   if (!quiet) console.log('Stopped Yap.')
+  return true
 }
 
-async function restartIfRunning() {
-  if (daemonPids().length === 0) return
-  await stop({ quiet: true })
-  await start()
+async function reloadOrRestartIfRunning() {
+  const pids = daemonPids()
+  if (pids.length === 0) return
+  // Live-reload config via SIGHUP so edits never interrupt an active dictation.
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGHUP')
+    } catch {}
+  }
+  await sleep(150)
 }
 
 function printStatus() {
@@ -256,35 +332,28 @@ function run() {
 
 // ---------------------------------------------------------------- login item
 
+function removeLegacyLaunchAgent() {
+  if (!existsSync(agentPath)) return
+  spawnSync('launchctl', ['bootout', `gui/${userInfo().uid}/${BUNDLE_ID}`], { stdio: 'ignore' })
+  rmSync(agentPath, { force: true })
+}
+
 function install() {
   requireHelper()
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>${BUNDLE_ID}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/bin/open</string>
-    <string>-g</string>
-    <string>${app}</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-`
-  mkdirSync(path.dirname(agentPath), { recursive: true })
-  const domain = `gui/${userInfo().uid}`
-  spawnSync('launchctl', ['bootout', `${domain}/${BUNDLE_ID}`], { stdio: 'ignore' })
-  writeFileSync(agentPath, plist)
-  const loaded = spawnSync('launchctl', ['bootstrap', domain, agentPath], { encoding: 'utf8' })
-  if (loaded.status !== 0) die(`launchctl could not load the login item: ${loaded.stderr.trim()}`)
-  console.log('Yap will now start at login (and has been started).')
+  removeLegacyLaunchAgent()
+  const result = helperJSON(['login-item', 'on'], { quiet: true })
+  console.log(
+    result.enabled
+      ? 'Yap will now start at login.'
+      : `Login item registered (${result.status}). Approve Yap in System Settings → General → Login Items if prompted.`,
+  )
 }
 
 function uninstall() {
-  spawnSync('launchctl', ['bootout', `gui/${userInfo().uid}/${BUNDLE_ID}`], { stdio: 'ignore' })
-  rmSync(agentPath, { force: true })
+  removeLegacyLaunchAgent()
+  if (existsSync(helper)) {
+    helperJSON(['login-item', 'off'], { quiet: true })
+  }
   console.log('Yap will no longer start at login. It keeps running until you `yap stop`.')
 }
 
@@ -311,9 +380,16 @@ function parseValue(key, raw) {
   if (expected === 'object') {
     try {
       const value = JSON.parse(raw)
-      if (value && typeof value === 'object' && !Array.isArray(value)) return value
+      if (
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        Object.values(value).every((v) => typeof v === 'string')
+      ) {
+        return value
+      }
     } catch {}
-    die(`${key} must be a JSON object, e.g. '{"clod code": "Claude Code"}'.`)
+    die(`${key} must be a JSON object mapping strings to strings, e.g. '{"clod code": "Claude Code"}'.`)
   }
   if (CHOICES[key] && !CHOICES[key].includes(raw)) die(`${key} must be one of: ${CHOICES[key].join(', ')}.`)
   if (key === 'hotkey') return checkHotkey(raw)
@@ -328,7 +404,7 @@ async function setConfig(key, raw) {
   const value = parseValue(key, raw)
   writeConfig({ ...readConfig(), [key]: value })
   console.log(`${key} = ${JSON.stringify(value)}`)
-  await restartIfRunning()
+  await reloadOrRestartIfRunning()
 }
 
 async function config(args) {
@@ -344,7 +420,7 @@ async function config(args) {
     delete current[key]
     writeConfig(current)
     console.log(`${key} reset to ${JSON.stringify(DEFAULTS[key])}`)
-    return restartIfRunning()
+    return reloadOrRestartIfRunning()
   }
   die('usage: yap config [set <key> <value> | unset <key>]')
 }
@@ -381,14 +457,14 @@ async function hotkey(args) {
     const remaining = all.filter((_, i) => i !== index)
     writeConfig({ ...readConfig(), hotkey: remaining[0], extraHotkeys: remaining.slice(1) })
     console.log(`hotkeys = ${JSON.stringify(remaining)}`)
-    return restartIfRunning()
+    return reloadOrRestartIfRunning()
   }
   // Promoting an extra hotkey to the main one takes it out of the extras.
   const key = checkHotkey(args.join('+'))
   const extraHotkeys = config.extraHotkeys.filter((extra) => checkHotkey(extra) !== key)
   writeConfig({ ...readConfig(), hotkey: key, extraHotkeys })
   console.log(`hotkey = ${JSON.stringify(key)}`)
-  await restartIfRunning()
+  await reloadOrRestartIfRunning()
 }
 
 /** Resolves "Slack" or "com.tinyspeck.slackmacgap" to a bundle identifier. */
@@ -432,7 +508,7 @@ async function send(args) {
   }
   writeConfig({ ...readConfig(), sendApps: next })
   await send([])
-  await restartIfRunning()
+  await reloadOrRestartIfRunning()
 }
 
 async function model(args) {
@@ -474,10 +550,15 @@ function history(args) {
   const count = Number(args[0] ?? 10)
   if (!Number.isInteger(count) || count < 1) die('usage: yap history [n]')
   if (!existsSync(historyPath)) return console.log('No dictations yet.')
-  const entries = readFileSync(historyPath, 'utf8').trim().split('\n').slice(-count)
+  const entries = readFileSync(historyPath, 'utf8').trim().split('\n').filter(Boolean).slice(-count)
   for (const line of entries) {
-    const entry = JSON.parse(line)
-    const text = entry.text.replaceAll('\n', '\n  ')
+    let entry
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const text = String(entry.text ?? '').replaceAll('\n', '\n  ')
     console.log(`${new Date(entry.at).toLocaleString()}  (${entry.delivery})\n  ${text}`)
     if (entry.raw) console.log(`  heard: ${entry.raw}`)
     console.log()
@@ -535,8 +616,16 @@ function doctor() {
       'System Settings → Keyboard → "Press 🌐 key to" → Do Nothing, or pick another key: `yap hotkey right_option`',
     )
   }
-  const launchAgent = existsSync(agentPath)
-  console.log(`${launchAgent ? '✓' : '·'} Starts at login${launchAgent ? '' : ': off (`yap install` to enable)'}`)
+  let loginEnabled = existsSync(agentPath)
+  if (!loginEnabled) {
+    const res = spawnSync(helper, ['login-item', 'status'], { encoding: 'utf8' })
+    if (res.status === 0) {
+      try {
+        loginEnabled = Boolean(JSON.parse(res.stdout).enabled)
+      } catch {}
+    }
+  }
+  console.log(`${loginEnabled ? '✓' : '·'} Starts at login${loginEnabled ? '' : ': off (`yap install` to enable)'}`)
   process.exit(healthy ? 0 : 1)
 }
 

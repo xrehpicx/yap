@@ -120,4 +120,15 @@ final class EditLearnerTests: XCTestCase {
             from: "Hey\u{00A0}team,\u{00A0}Check\u{00A0}Anya\u{00A0}logs")
         XCTAssertEqual(span, "Check Anya logs")
     }
+
+    func testBoundedDiffHandlesLargeDocumentWithoutQuadraticBlowup() {
+        let head = String(repeating: "alpha beta gamma delta epsilon ", count: 150)
+        let tail = String(repeating: "zeta eta theta iota kappa ", count: 150)
+        let corrections = EditDiff.extractCorrections(
+            original: head + "Check Ania logs " + tail,
+            edited: head + "Check Anya logs " + tail)
+        XCTAssertEqual(corrections.count, 1)
+        XCTAssertEqual(corrections[0].wrong, "Ania")
+        XCTAssertEqual(corrections[0].right, "Anya")
+    }
 }

@@ -28,6 +28,7 @@ const app = path.join(staging, 'Yap.app')
 const { version: pkgVersion } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
 const version = process.env.YAP_VERSION || pkgVersion
 const requireSigning = process.env.YAP_REQUIRE_SIGNING === '1' || process.env.YAP_REQUIRE_SIGNING === 'true'
+const requireModels = process.env.YAP_REQUIRE_MODELS === '1' || process.env.YAP_REQUIRE_MODELS === 'true'
 
 const BUNDLE_ID = 'com.yap-dictate.app'
 const EXECUTABLE = 'Yap'
@@ -53,14 +54,24 @@ cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Reso
 // Bundle the trained 65M int8 Core ML neural formatter inside Yap.app when present so fresh
 // DMG installs ship with full neural formatting out of the box (no external download required).
 const cachedFormatter = path.join(homedir(), 'Library', 'Application Support', 'FluidAudio', 'Models', 'yap-formatter-65m-coreml')
-if (existsSync(path.join(cachedFormatter, 'YapFormatter.mlmodelc')) && existsSync(path.join(cachedFormatter, 'vocab.txt'))) {
+const hasFormatter = existsSync(path.join(cachedFormatter, 'YapFormatter.mlmodelc')) && existsSync(path.join(cachedFormatter, 'vocab.txt'))
+if (hasFormatter) {
   cpSync(cachedFormatter, path.join(contents, 'Resources', 'yap-formatter-65m-coreml'), { recursive: true })
+} else if (requireModels) {
+  console.error(`yap: YAP_REQUIRE_MODELS is set, but missing ${cachedFormatter}`)
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
 }
 
 // Bundle the trained 22M int8 Core ML uncued sentence self-repair classifier when present.
 const cachedRepairer = path.join(homedir(), 'Library', 'Application Support', 'FluidAudio', 'Models', 'yap-repair-22m-coreml')
-if (existsSync(path.join(cachedRepairer, 'YapRepair.mlmodelc')) && existsSync(path.join(cachedRepairer, 'vocab.txt'))) {
+const hasRepairer = existsSync(path.join(cachedRepairer, 'YapRepair.mlmodelc')) && existsSync(path.join(cachedRepairer, 'vocab.txt'))
+if (hasRepairer) {
   cpSync(cachedRepairer, path.join(contents, 'Resources', 'yap-repair-22m-coreml'), { recursive: true })
+} else if (requireModels) {
+  console.error(`yap: YAP_REQUIRE_MODELS is set, but missing ${cachedRepairer}`)
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
 }
 
 // FluidAudio's resource bundle is deliberately left out: it only holds a text-to-speech
@@ -111,7 +122,7 @@ function signingIdentity() {
 
 function sign(identity) {
   const isDeveloperID = identity.startsWith('Developer ID Application')
-  const signArgs = ['--force', '--deep', '--sign', identity, '--identifier', BUNDLE_ID]
+  const signArgs = ['--force', '--sign', identity, '--identifier', BUNDLE_ID]
   if (identity !== '-') {
     signArgs.push('--options', 'runtime')
     if (existsSync(entitlements)) signArgs.push('--entitlements', entitlements)
@@ -159,28 +170,38 @@ if (verify.status !== 0) {
 
 mkdirSync(outDir, { recursive: true })
 const backup = path.join(outDir, `.Yap.previous-${process.pid}`)
+const siblingStage = path.join(outDir, `.Yap.staging-${process.pid}`)
 rmSync(backup, { recursive: true, force: true })
+rmSync(siblingStage, { recursive: true, force: true })
 try {
-  if (existsSync(target)) renameSync(target, backup)
+  // Stage beside `target` before moving the existing app aside so a cross-volume copy failure
+  // never leaves `target` half-copied or unrecoverable.
+  let readyApp = app
   try {
-    renameSync(app, target)
+    renameSync(app, siblingStage)
+    readyApp = siblingStage
   } catch (err) {
     if (err.code !== 'EXDEV') throw err
-    cpSync(app, target, { recursive: true, preserveTimestamps: true })
+    cpSync(app, siblingStage, { recursive: true, preserveTimestamps: true })
+    readyApp = siblingStage
   }
+  if (existsSync(target)) renameSync(target, backup)
+  renameSync(readyApp, target)
   rmSync(backup, { recursive: true, force: true })
 } catch (err) {
+  rmSync(siblingStage, { recursive: true, force: true })
   if (!existsSync(target) && existsSync(backup)) renameSync(backup, target)
-  rmSync(staging, { recursive: true, force: true })
   throw err
 } finally {
   rmSync(staging, { recursive: true, force: true })
 }
 
-mkdirSync(support, { recursive: true })
-writeFileSync(
-  path.join(support, 'build.json'),
-  JSON.stringify({ source: sourceHash(), version, bundleId: BUNDLE_ID, appPath: target }, null, 2) + '\n',
-)
+if (installMode || path.resolve(target) === '/Applications/Yap.app') {
+  mkdirSync(support, { recursive: true })
+  writeFileSync(
+    path.join(support, 'build.json'),
+    JSON.stringify({ source: sourceHash(), version, bundleId: BUNDLE_ID, appPath: path.resolve(target) }, null, 2) + '\n',
+  )
+}
 
 console.log(`Built ${target.replace(homedir(), '~')} (signed: ${identity === '-' ? 'ad-hoc' : identity})`)

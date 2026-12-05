@@ -81,7 +81,7 @@ struct HotkeySpec {
     /// Maps a single modifier-key press (keyCode from NSEvent.flagsChanged) to a canonical modifier token.
     static func modifierToken(for keyCode: UInt16) -> String? {
         switch keyCode {
-        case 63: return "fn"
+        case 63, 179: return "fn"
         case 59: return "left_control"
         case 62: return "right_control"
         case 58: return "left_option"
@@ -290,6 +290,26 @@ final class HotkeyMonitor {
     func handle(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            swallowedFnDown = false
+            swallowSpaceUp = false
+            lastPressed = 0
+            // If macOS disabled the tap while the hotkey was held and we missed the release,
+            // check the real HID state so the microphone is never left stuck recording.
+            if let held {
+                let stillDown: Bool
+                if held.isModifierOnly {
+                    let flags = CGEventSource.flagsState(.hidSystemState)
+                    stillDown = (flags.rawValue & held.requiredModifiers) == held.requiredModifiers
+                } else if let keyCode = held.keyCode {
+                    stillDown = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(keyCode))
+                } else {
+                    stillDown = false
+                }
+                if !stillDown {
+                    self.held = nil
+                    onUp?(held)
+                }
+            }
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == HotkeyMonitor.syntheticEventTag { return false }

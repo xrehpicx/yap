@@ -270,7 +270,10 @@ final class UpdaterTests: XCTestCase {
     func testSigningRequirementPinsTheTeamWhenThereIsOne() {
         XCTAssertEqual(
             Updater.signingRequirement(bundleID: "com.yap-dictate.app", team: "R9QFK9NM3Y"),
-            #"anchor apple generic and identifier "com.yap-dictate.app" and certificate leaf[subject.OU] = "R9QFK9NM3Y""#)
+            #"anchor apple generic and identifier "com.yap-dictate.app" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "R9QFK9NM3Y""#)
+        XCTAssertEqual(
+            Updater.signingRequirement(bundleID: "com.yap-dictate.app", team: "R9QFK9NM3Y", notarized: true),
+            #"anchor apple generic and identifier "com.yap-dictate.app" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "R9QFK9NM3Y" and notarized"#)
         XCTAssertEqual(
             Updater.signingRequirement(bundleID: "com.yap-dictate.app", team: nil),
             #"anchor apple generic and identifier "com.yap-dictate.app""#)
@@ -418,6 +421,52 @@ final class UpdaterTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         XCTAssertEqual(json["checkForUpdates"] as? Bool, false)
         XCTAssertEqual(json["autoUpdate"] as? Bool, true)
+    }
+
+    func testConfigRecoversFromSingleMalformedKeyWithoutWipingPrivacySettings() throws {
+        let file = try temporaryDirectory().appendingPathComponent("config.json")
+        let raw = """
+            {
+              "history": false,
+              "screenContext": false,
+              "learnFromEdits": false,
+              "paused": true,
+              "replacements": { "bad": 123 }
+            }
+            """
+        try Data(raw.utf8).write(to: file)
+        let loaded = Config.load(from: file)
+        XCTAssertFalse(loaded.history, "malformed replacements must not re-enable history")
+        XCTAssertFalse(loaded.screenContext, "malformed replacements must not re-enable screenContext")
+        XCTAssertFalse(loaded.learnFromEdits, "malformed replacements must not re-enable learnFromEdits")
+        XCTAssertTrue(loaded.paused, "malformed replacements must not unpause Yap")
+        XCTAssertEqual(loaded.replacements, [:])
+    }
+
+    func testConfigSavePreservesUnknownKeys() throws {
+        let file = try temporaryDirectory().appendingPathComponent("config.json")
+        try Data(#"{"futureKey": "keep-me", "format": false}"#.utf8).write(to: file)
+        var config = Config.load(from: file)
+        config.sounds = false
+        config.save(to: file)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertEqual(json["futureKey"] as? String, "keep-me")
+        XCTAssertEqual(json["sounds"] as? Bool, false)
+        XCTAssertEqual(json["format"] as? Bool, false)
+    }
+
+    func testHistoryTailReadsRecentEntriesCorrectly() throws {
+        let file = try temporaryDirectory().appendingPathComponent("history.jsonl")
+        let padding = String(repeating: "word ", count: 80)
+        for i in 1...250 {
+            History.append(
+                text: "entry-\(i) \(padding)", raw: nil, audioSeconds: 1.5, transcribeMs: 42, delivery: "pasted",
+                to: file)
+        }
+        let recent = History.entries(limit: 5, from: file)
+        XCTAssertEqual(recent.count, 5)
+        XCTAssertTrue(recent[0].text.hasPrefix("entry-250 "))
+        XCTAssertTrue(recent[4].text.hasPrefix("entry-246 "))
     }
 
     // MARK: - Helpers

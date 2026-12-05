@@ -212,7 +212,7 @@ private struct Waveform: View {
     @State private var motion = Motion()
 
     var body: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             Canvas { context, size in
                 let time = model.frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
                 let input = CGFloat(model.levelProvider?() ?? 0)

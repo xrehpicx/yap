@@ -45,7 +45,12 @@ function signingIdentity() {
 
 if (!skipBuild) {
   run(process.execPath, [path.join(root, 'scripts', 'build-native.mjs')], {
-    env: { ...process.env, YAP_APP_DIR: distDir, YAP_VERSION: version },
+    env: {
+      ...process.env,
+      YAP_APP_DIR: distDir,
+      YAP_VERSION: version,
+      YAP_REQUIRE_MODELS: process.env.YAP_REQUIRE_MODELS ?? (requireSigning || notarize ? '1' : '0'),
+    },
   })
 }
 

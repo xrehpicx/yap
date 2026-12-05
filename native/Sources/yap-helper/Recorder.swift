@@ -17,7 +17,10 @@ final class Recorder {
 
     private var engine: AVAudioEngine?
     private var prepared: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
     private let lock = NSLock()
+    /// Prior segments recorded before a mid-take audio device/format change.
+    private var segments: [(samples: [Float], sampleRate: Double)] = []
     private var samples: [Float] = []
     private var sampleRate = 48_000.0
     private var currentLevel: Float = 0
@@ -31,7 +34,11 @@ final class Recorder {
             [weak self] _, _ in
             guard let self else { return }
             self.discardPrepared()
-            if self.keepsPrepared { self.prepare() }
+            if self.engine != nil {
+                self.recoverFromDeviceChange()
+            } else if self.keepsPrepared {
+                self.prepare()
+            }
         }
     }
 
@@ -73,30 +80,103 @@ final class Recorder {
             try begin(engine)
         }
         self.engine = engine
+        observeConfigChanges(for: engine)
+    }
+
+    /// Stops capturing and immediately discards the audio buffer without resampling.
+    func discard() {
+        stopEngine()
+        lock.lock()
+        segments.removeAll(keepingCapacity: false)
+        samples.removeAll(keepingCapacity: false)
+        currentLevel = 0
+        lock.unlock()
+    }
+
+    /// Stops capturing and returns raw sample-rate segments so resampling can run off the main thread.
+    func stopRaw() -> [(samples: [Float], sampleRate: Double)] {
+        guard engine != nil else { return [] }
+        stopEngine()
+
+        lock.lock()
+        var all = segments
+        if !samples.isEmpty {
+            all.append((samples: samples, sampleRate: sampleRate))
+        }
+        // Release the recording buffer when idle so a long dictation does not pin multi-MB heap memory.
+        segments.removeAll(keepingCapacity: false)
+        samples.removeAll(keepingCapacity: false)
+        currentLevel = 0
+        lock.unlock()
+        return all
+    }
+
+    /// Resamples raw segments to 16 kHz mono. Safe to call off the main thread.
+    static func resample(_ rawSegments: [(samples: [Float], sampleRate: Double)]) -> [Float] {
+        guard !rawSegments.isEmpty else { return [] }
+        var out: [Float] = []
+        let converter = AudioConverter()
+        for segment in rawSegments where !segment.samples.isEmpty {
+            if segment.sampleRate == Recorder.targetSampleRate {
+                out.append(contentsOf: segment.samples)
+            } else {
+                do {
+                    out.append(contentsOf: try converter.resample(segment.samples, from: segment.sampleRate))
+                } catch {
+                    Log.info("recorder: resample failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        return out
     }
 
     /// Stops capturing and returns what was recorded, resampled to 16 kHz mono.
     func stop() -> [Float] {
-        guard let engine else { return [] }
+        Self.resample(stopRaw())
+    }
+
+    private func stopEngine() {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         self.engine = nil
+    }
 
+    private func observeConfigChanges(for engine: AVAudioEngine) {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            self?.recoverFromDeviceChange()
+        }
+    }
+
+    private func recoverFromDeviceChange() {
+        guard engine != nil else { return }
+        stopEngine()
         lock.lock()
-        let captured = samples
-        let rate = sampleRate
-        // Release the recording buffer when idle so a long dictation does not pin multi-MB heap memory.
-        samples.removeAll(keepingCapacity: false)
-        currentLevel = 0
+        if !samples.isEmpty {
+            segments.append((samples: samples, sampleRate: sampleRate))
+            samples.removeAll(keepingCapacity: false)
+        }
         lock.unlock()
-
-        guard !captured.isEmpty else { return [] }
-        if rate == Recorder.targetSampleRate { return captured }
         do {
-            return try AudioConverter().resample(captured, from: rate)
+            let next = try makeEngine()
+            lock.lock()
+            sampleRate = next.inputNode.outputFormat(forBus: 0).sampleRate
+            lock.unlock()
+            try next.start()
+            self.engine = next
+            observeConfigChanges(for: next)
+            Log.info("recorder: recovered capture after audio device change (\(Int(sampleRate)) Hz)")
         } catch {
-            Log.info("recorder: resample failed: \(error.localizedDescription)")
-            return []
+            Log.info("recorder: could not restart after audio device change: \(error.localizedDescription)")
         }
     }
 
@@ -114,6 +194,7 @@ final class Recorder {
 
     private func begin(_ engine: AVAudioEngine) throws {
         lock.lock()
+        segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: true)
         sampleRate = engine.inputNode.outputFormat(forBus: 0).sampleRate
         currentLevel = 0

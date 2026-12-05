@@ -7,8 +7,8 @@ import Foundation
 /// extracts the high-confidence correction and promotes it into Yap's vocabulary & replacements.
 ///
 /// Privacy & safety:
-/// - Only inspects the single focused field that received Yap's paste, for at most 15 seconds.
-/// - Never logs keystrokes and never stores raw field contents.
+/// - Only inspects the single focused field that received Yap's paste, for at most 30 seconds.
+/// - Never logs keystrokes or raw field contents; literal correction words are only logged when debug mode is on.
 /// - Rejects meaning changes ("five" → "six"), whole-sentence rewrites, and stop-word overrides.
 struct LearnedCorrection: Equatable {
     let wrong: String
@@ -204,10 +204,11 @@ enum EditDiff {
         return false
     }
 
+    private static let tokenPattern = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+(?:['’.+#-][A-Za-z0-9]+)*"#)
+
     private static func tokenize(_ text: String) -> [String] {
         // Keep apostrophes and intra-word hyphens/dots/pluses (e.g. "fal.ai", "C++", "don't").
-        let pattern = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+(?:['’.+#-][A-Za-z0-9]+)*"#)
-        return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+        return tokenPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             Range($0.range, in: text).map { String(text[$0]) }
         }
     }
@@ -233,14 +234,33 @@ enum EditDiff {
         let inserted: [String]
     }
 
-    /// Computes aligned replacement hunks via classic DP LCS on token arrays.
+    /// Computes aligned replacement hunks via bounded DP LCS on token arrays after trimming
+    /// identical prefix and suffix spans so huge documents never allocate quadratic DP matrices.
     private static func replacementHunks(from a: [String], to b: [String]) -> [DiffHunk] {
-        let m = a.count
-        let n = b.count
+        var commonPrefix = 0
+        let minLen = min(a.count, b.count)
+        while commonPrefix < minLen && a[commonPrefix] == b[commonPrefix] {
+            commonPrefix += 1
+        }
+        var commonSuffix = 0
+        while commonSuffix < (minLen - commonPrefix)
+            && a[a.count - 1 - commonSuffix] == b[b.count - 1 - commonSuffix]
+        {
+            commonSuffix += 1
+        }
+
+        let aMid = Array(a[commonPrefix..<(a.count - commonSuffix)])
+        let bMid = Array(b[commonPrefix..<(b.count - commonSuffix)])
+        let m = aMid.count
+        let n = bMid.count
+        guard m > 0 || n > 0 else { return [] }
+        // Guard against pathological large rewrites: a real spelling fix never rewrites >200 tokens.
+        guard m <= 200, n <= 200 else { return [] }
+
         var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
         for i in stride(from: m - 1, through: 0, by: -1) {
             for j in stride(from: n - 1, through: 0, by: -1) {
-                if a[i] == b[j] {
+                if aMid[i] == bMid[j] {
                     dp[i][j] = dp[i + 1][j + 1] + 1
                 } else {
                     dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
@@ -252,7 +272,7 @@ enum EditDiff {
         var i = 0
         var j = 0
         while i < m || j < n {
-            if i < m && j < n && a[i] == b[j] {
+            if i < m && j < n && aMid[i] == bMid[j] {
                 i += 1
                 j += 1
             } else {
@@ -260,17 +280,22 @@ enum EditDiff {
                 var rem: [String] = []
                 var ins: [String] = []
                 while i < m || j < n {
-                    if i < m && j < n && a[i] == b[j] { break }
+                    if i < m && j < n && aMid[i] == bMid[j] { break }
                     if i < m && (j == n || dp[i + 1][j] >= dp[i][j + 1]) {
-                        rem.append(a[i])
+                        rem.append(aMid[i])
                         i += 1
                     } else if j < n {
-                        ins.append(b[j])
+                        ins.append(bMid[j])
                         j += 1
                     }
                 }
                 if !rem.isEmpty || !ins.isEmpty {
-                    hunks.append(DiffHunk(origStart: startI, origEnd: i, removed: rem, inserted: ins))
+                    hunks.append(
+                        DiffHunk(
+                            origStart: commonPrefix + startI,
+                            origEnd: commonPrefix + i,
+                            removed: rem,
+                            inserted: ins))
                 }
             }
         }
@@ -298,7 +323,9 @@ struct LearnedStore: Codable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard var data = try? encoder.encode(self) else { return }
         data.append(0x0A)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     /// Records a correction and returns true if it should now be promoted to config.
@@ -312,10 +339,14 @@ struct LearnedStore: Codable {
 }
 
 /// Briefly observes the focused AX text element after a paste and reports any user corrections.
-final class EditObserver {
-    private var timer: Timer?
+/// All AX reads and diffing run on a dedicated background serial queue so the main run loop and
+/// global hotkey event tap are never stalled by slow editors.
+final class EditObserver: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "yap.edit-observer", qos: .utility)
+    private var timer: DispatchSourceTimer?
     private var generation: Int = 0
     private var element: AXUIElement?
+    private var targetPID: pid_t = 0
     private var bundleID: String?
     private var pastedText = ""
     private var prefix = ""
@@ -331,37 +362,57 @@ final class EditObserver {
     private static let settleDelay: TimeInterval = 2.0
 
     func cancel() {
+        queue.async { [weak self] in
+            self?.cancelOnQueue()
+        }
+    }
+
+    private func cancelOnQueue() {
         generation += 1
-        timer?.invalidate()
+        timer?.cancel()
         timer = nil
         element = nil
+        targetPID = 0
+        bundleID = nil
         onLearned = nil
     }
 
     /// Starts observing the currently focused text element right after Yap pasted `pastedText`.
     /// Waits 0.35s (with a 0.85s retry for async Electron/web editors) before capturing the initial field state.
     func beginWatching(pastedText: String, onLearned: @escaping ([LearnedCorrection]) -> Void) {
-        cancel()
         let cleaned = EditDiff.normalizeForMatching(pastedText).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, AXIsProcessTrusted() else { return }
+        guard !cleaned.isEmpty, AXIsProcessTrusted() else {
+            cancel()
+            return
+        }
         guard let frontApp = NSWorkspace.shared.frontmostApplication,
             let bundleID = frontApp.bundleIdentifier,
             bundleID != Bundle.main.bundleIdentifier
-        else { return }
+        else {
+            cancel()
+            return
+        }
+        let pid = frontApp.processIdentifier
+        let isElectronApp = Self.isElectron(frontApp)
 
-        let gen = self.generation
-        self.pastedText = cleaned
-        self.bundleID = bundleID
-        self.onLearned = onLearned
-        self.startedAt = Date()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.cancelOnQueue()
+            let gen = self.generation
+            self.pastedText = cleaned
+            self.targetPID = pid
+            self.bundleID = bundleID
+            self.onLearned = onLearned
+            self.startedAt = Date()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, self.generation == gen else { return }
-            if !self.captureBaseline() {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, self.generation == gen else { return }
-                    if !self.captureBaseline() {
-                        self.cancel()
+            self.queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                if !self.captureBaselineOnQueue(isElectronApp: isElectronApp) {
+                    self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.generation == gen else { return }
+                        if !self.captureBaselineOnQueue(isElectronApp: isElectronApp) {
+                            self.cancelOnQueue()
+                        }
                     }
                 }
             }
@@ -369,11 +420,12 @@ final class EditObserver {
     }
 
     @discardableResult
-    private func captureBaseline() -> Bool {
+    private func captureBaselineOnQueue(isElectronApp: Bool) -> Bool {
         guard let bundleID,
             let frontApp = NSWorkspace.shared.frontmostApplication,
+            frontApp.processIdentifier == targetPID,
             frontApp.bundleIdentifier == bundleID,
-            let focused = focusedTextElement(for: frontApp),
+            let focused = focusedTextElement(pid: targetPID, isElectronApp: isElectronApp),
             let rawValue = stringValue(of: focused)
         else { return false }
 
@@ -397,23 +449,26 @@ final class EditObserver {
         lastObservedSpan = target
         lastChangeAt = Date()
 
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.poll()
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.schedule(deadline: .now() + 0.4, repeating: 0.4, leeway: .milliseconds(50))
+        source.setEventHandler { [weak self] in
+            self?.pollOnQueue()
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        source.resume()
+        self.timer = source
         return true
     }
 
-    private func poll() {
+    private func pollOnQueue() {
         guard let element, let bundleID else {
-            cancel()
+            cancelOnQueue()
             return
         }
         let now = Date()
-        let sameApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
+        let front = NSWorkspace.shared.frontmostApplication
+        let sameApp = front?.processIdentifier == targetPID && front?.bundleIdentifier == bundleID
         guard sameApp, let value = stringValue(of: element) else {
-            finalizeAndStop()
+            finalizeAndStopOnQueue()
             return
         }
 
@@ -421,7 +476,7 @@ final class EditObserver {
             pasted: pastedText, prefix: prefix, suffix: suffix, from: value)
         else {
             // Field was cleared (e.g., message sent) or anchors vanished — commit whatever edit we last saw.
-            finalizeAndStop()
+            finalizeAndStopOnQueue()
             return
         }
 
@@ -429,29 +484,37 @@ final class EditObserver {
             lastObservedSpan = currentSpan
             lastChangeAt = now
         } else if lastObservedSpan != pastedText, now.timeIntervalSince(lastChangeAt) >= Self.settleDelay {
-            finalizeAndStop()
+            finalizeAndStopOnQueue()
             return
         }
 
         if now.timeIntervalSince(startedAt) >= Self.maxWindow {
-            finalizeAndStop()
+            finalizeAndStopOnQueue()
         }
     }
 
-    private func finalizeAndStop() {
+    private func finalizeAndStopOnQueue() {
         let finalSpan = lastObservedSpan
         let original = pastedText
         let callback = onLearned
-        cancel()
+        cancelOnQueue()
 
         guard finalSpan != original else { return }
         let corrections = EditDiff.extractCorrections(original: original, edited: finalSpan)
-        if !corrections.isEmpty {
-            callback?(corrections)
+        if !corrections.isEmpty, let callback {
+            DispatchQueue.main.async {
+                callback(corrections)
+            }
         }
     }
 
-    private func focusedTextElement(for app: NSRunningApplication) -> AXUIElement? {
+    private static func isElectron(_ app: NSRunningApplication) -> Bool {
+        guard let bundle = app.bundleURL else { return false }
+        return FileManager.default.fileExists(
+            atPath: bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+    }
+
+    private func focusedTextElement(pid: pid_t, isElectronApp: Bool) -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.2)
         var value: CFTypeRef?
@@ -461,9 +524,11 @@ final class EditObserver {
             return (value as! AXUIElement)
         }
         // Fallback: query the frontmost app directly (works reliably in Electron/Chromium apps).
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.2)
-        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if isElectronApp {
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
         var appFocused: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &appFocused) == .success,
             let appFocused, CFGetTypeID(appFocused) == AXUIElementGetTypeID()

@@ -24,6 +24,7 @@ final class SentenceRepairer: @unchecked Sendable {
     private var sepID: Int32 = 102
     private var unkID: Int32 = 100
     private var loaded = false
+    private var loadFailed = false
 
     private let maxLength = 128
     /// High-precision threshold so legitimate two-step instructions are never dropped.
@@ -233,11 +234,15 @@ final class SentenceRepairer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if loaded && model != nil { return true }
+        if loadFailed { return false }
 
         guard let dir = activeDirectory else { return false }
         let modelURL = dir.appendingPathComponent("YapRepair.mlmodelc")
         let vocabURL = dir.appendingPathComponent("vocab.txt")
-        guard let vocabText = try? String(contentsOf: vocabURL, encoding: .utf8) else { return false }
+        guard let vocabText = try? String(contentsOf: vocabURL, encoding: .utf8) else {
+            loadFailed = true
+            return false
+        }
 
         var map: [String: Int32] = [:]
         map.reserveCapacity(32_000)
@@ -245,11 +250,18 @@ final class SentenceRepairer: @unchecked Sendable {
             let tok = String(line).trimmingCharacters(in: .newlines)
             if !tok.isEmpty { map[tok] = Int32(idx) }
         }
-        guard !map.isEmpty else { return false }
+        guard !map.isEmpty else {
+            loadFailed = true
+            return false
+        }
 
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
-        guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: cfg) else { return false }
+        guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: cfg) else {
+            loadFailed = true
+            Log.info("SentenceRepairer: failed to load YapRepair.mlmodelc; disabling for this session")
+            return false
+        }
 
         vocab = map
         clsID = map["[CLS]"] ?? 101

@@ -27,26 +27,54 @@ jobs:
 
       - name: Resolve release version and tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "$EVENT_NAME" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
           else
             PKG_VERSION="$(node -p "require('./package.json').version")"
             TAG="v${PKG_VERSION}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            git fetch --tags --force origin
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git checkout --detach "refs/tags/${TAG}"
+            fi
+          fi
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if [[ "$TAG_SHA" != "$HEAD_SHA" ]]; then
+              echo "::error::HEAD (${HEAD_SHA}) does not match tag ${TAG} (${TAG_SHA})."
+              exit 1
+            fi
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Validate signing secrets
+      - name: Validate signing and notarization secrets
         env:
           CERT_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ -z "$CERT_B64" || -z "$CERT_PASS" ]]; then
             echo "::error::Missing MACOS_CERT_P12_BASE64 or MACOS_CERT_PASSWORD repository secrets."
+            exit 1
+          fi
+          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "::error::Missing APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, or APPLE_TEAM_ID secrets required for notarization."
             exit 1
           fi
 
@@ -89,14 +117,11 @@ jobs:
           YAP_VERSION: ${{ steps.meta.outputs.version }}
           YAP_CODESIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
           YAP_REQUIRE_SIGNING: '1'
+          YAP_NOTARIZE: '1'
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [[ -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
-            export YAP_NOTARIZE=1
-          fi
-          npm run build:dmg
+        run: npm run build:dmg
 
       - name: Verify signed app and DMG
         env:

@@ -57,6 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
+    /// Set when a modifier-only hotkey goes down during a hands-free/toggle take, so we only stop
+    /// on a clean tap release instead of cutting off modifier shortcuts (e.g. fn+arrows, ⌥+key).
+    private var pendingHandsFreeStop = false
     /// The last quick, clean tap of a hotkey: maybe the first half of a double tap.
     private var lastTap: (hotkey: String, at: Date)?
     private var handsFreeLimitWork: DispatchWorkItem?
@@ -101,15 +104,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         loadModel()
         requestMicrophone(prompt: true)
         startHotkey(prompt: true)
-        // Browsers and Electron apps build their accessibility tree lazily; wake it when an app
-        // comes to the front, so screen context is ready for the first dictation there.
+        // Clean up tracked Electron PIDs when apps quit so PID reuse never skips AX setup,
+        // while enabling AXManualAccessibility lazily only when the user actually dictates.
         NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
-        ) { [weak self] notification in
-            guard self?.config.screenContext == true, self?.config.paused == false,
-                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            else { return }
-            DispatchQueue.global(qos: .utility).async { ScreenContext.warmUp(app) }
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil
+        ) { notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            ScreenContext.forgetTerminated(pid: app.processIdentifier)
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
@@ -315,13 +318,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return monitor
     }
 
-    private func applyConfig(_ next: Config) {
+    private func applyConfig(_ next: Config, persist: Bool = true) {
         let previous = config
-        config = next
-        config.save()
+        var normalized = next
+        normalized.hotkeys = normalized.hotkeys
+        config = normalized
+        if persist { config.save() }
 
-        if previous.hotkeys != next.hotkeys {
-            let specs = parseHotkeys(next.hotkeys)
+        if previous.paused != normalized.paused {
+            // Re-apply pause side effects cleanly without re-persisting.
+            config.paused = previous.paused
+            setPaused(normalized.paused)
+        }
+
+        if previous.hotkeys != normalized.hotkeys {
+            let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
             let wasRunning = hotkey.isRunning
             hotkey.stop()
@@ -333,18 +344,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", "))")
         }
 
-        if previous.model != next.model, let model = ModelID(rawValue: next.model) {
+        if previous.model != normalized.model, let model = ModelID(rawValue: normalized.model) {
             switchModel(to: model, persist: false)
         }
 
-        if !previous.usesVocabulary && next.usesVocabulary {
+        if !previous.usesVocabulary && normalized.usesVocabulary {
             loadVocabularySupport()
         }
-        if !next.learnFromEdits {
+        if !normalized.learnFromEdits {
             editObserver.cancel()
         }
-        if previous.checkForUpdates != next.checkForUpdates || previous.autoUpdate != next.autoUpdate {
-            onUpdater { $0.updatePreferences(checkForUpdates: next.checkForUpdates, autoUpdate: next.autoUpdate) }
+        if previous.checkForUpdates != normalized.checkForUpdates || previous.autoUpdate != normalized.autoUpdate {
+            onUpdater { $0.updatePreferences(checkForUpdates: normalized.checkForUpdates, autoUpdate: normalized.autoUpdate) }
         }
 
         store?.hotkeyError = configError
@@ -435,6 +446,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func loadVocabularySupport() {
         guard config.usesVocabulary else { return }
         let transcriber = self.transcriber!
+        // Parakeet Unified does not use CTC acoustic rescoring; skip downloading/loading 106 MB CTC.
+        guard transcriber.model != .unified else { return }
         // Not .utility: macOS throttles Core ML's model compiler at that priority (31 s instead of ~0.5 s).
         Task.detached(priority: .userInitiated) {
             Vocabulary.warmUp()
@@ -537,7 +550,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         for number in [SIGTERM, SIGINT] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler {
+            source.setEventHandler { [weak self] in
+                self?.recorder.discard()
                 try? FileManager.default.removeItem(at: Paths.state)
                 exit(0)
             }
@@ -552,6 +566,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             source.resume()
             signalSources.append(source)
         }
+        // `yap config set` / `yap send` / `yap hotkey`: hot-reload config without dropping an active take.
+        signal(SIGHUP, SIG_IGN)
+        let reload = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+        reload.setEventHandler { [weak self] in
+            guard let self else { return }
+            let next = Config.load()
+            self.applyConfig(next, persist: false)
+            Log.info("config reloaded from disk (SIGHUP)")
+        }
+        reload.resume()
+        signalSources.append(reload)
     }
 
     // MARK: - On/off
@@ -565,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Config.persist("paused", paused)
         state.paused = paused
         if paused {
+            take += 1
+            pendingHandsFreeStop = false
             editObserver.cancel()
             if case .recording = phase { cancelRecording() }
             hotkey.stop()
@@ -586,11 +613,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func hotkeyDown(_ spec: HotkeySpec) {
         hotkeyDownAt = Date()
         isCleanTap = true
-        // Tapping the hotkey again ends a hands-free take.
+        // Tapping the hotkey again ends a hands-free or toggle take.
         if case .recording(_, handsFree: true) = phase {
-            finishRecording()
+            if spec.isModifierOnly {
+                // Wait for a clean tap release so modifier shortcuts (fn+arrows, ⌥+key) do not cut off the take.
+                pendingHandsFreeStop = true
+            } else {
+                pendingHandsFreeStop = false
+                finishRecording()
+            }
             return
         }
+        pendingHandsFreeStop = false
         switch config.mode {
         case .hold:
             guard case .idle = phase else { return }
@@ -612,6 +646,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func hotkeyUp(_ spec: HotkeySpec) {
+        if case .recording(_, handsFree: true) = phase {
+            let shouldStop = pendingHandsFreeStop
+            pendingHandsFreeStop = false
+            let held = Date().timeIntervalSince(hotkeyDownAt)
+            if shouldStop, spec.isModifierOnly, isCleanTap, held < Self.tapWindow {
+                finishRecording()
+            }
+            return
+        }
         switch config.mode {
         case .hold:
             guard case .recording(let since, handsFree: false) = phase else { return }
@@ -630,6 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func otherKeyPressed() {
         isCleanTap = false
+        pendingHandsFreeStop = false
         // The modifier was the start of an ordinary shortcut, not a dictation.
         if config.mode == .hold, case .recording(_, handsFree: false) = phase { cancelRecording() }
     }
@@ -641,13 +685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return true
     }
 
-    /// Keeps the take going after the hotkey is let go: Space while holding it, or a double tap.
-    /// Silent: the take already clicked when it started, and the pill shows the stop button.
-    private func lockHandsFree() {
-        guard case .recording(let since, handsFree: false) = phase else { return }
-        phase = .recording(since: since, handsFree: true)
-        Log.info("hands-free on")
-        if config.hud { hud.show(.listening(handsFree: true)) }
+    private func scheduleHandsFreeLimit() {
+        handsFreeLimitWork?.cancel()
         let limit = DispatchWorkItem { [weak self] in
             guard let self, case .recording(_, handsFree: true) = self.phase else { return }
             Log.info("hands-free take hit the \(Int(Self.handsFreeLimit / 60)) minute limit")
@@ -657,14 +696,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.handsFreeLimit, execute: limit)
     }
 
+    /// Keeps the take going after the hotkey is let go: Space while holding it, or a double tap.
+    /// Silent: the take already clicked when it started, and the pill shows the stop button.
+    private func lockHandsFree() {
+        guard case .recording(let since, handsFree: false) = phase else { return }
+        phase = .recording(since: since, handsFree: true)
+        Log.info("hands-free on")
+        if config.hud { hud.show(.listening(handsFree: true)) }
+        scheduleHandsFreeLimit()
+    }
+
     private func stopButtonClicked() {
         guard case .recording = phase else { return }
         finishRecording()
     }
 
+    /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
+    /// the tap on AVAudioEngine teardown or preparation.
     private func escapePressed() -> Bool {
         guard case .recording = phase else { return false }
-        cancelRecording()
+        handsFreeLimitWork?.cancel()
+        handsFreeLimitWork = nil
+        pendingHandsFreeStop = false
+        take += 1
+        phase = .idle
+        DispatchQueue.main.async { [weak self] in
+            self?.finishCancellingRecording()
+        }
         return true
     }
 
@@ -694,9 +752,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return
         }
         Log.info("recording (microphone opened in \(Self.milliseconds(since: started)) ms)")
-        // Toggle mode is hands-free by nature, so it gets the stop button too.
+        // Toggle mode is hands-free by nature, so it gets the stop button and safety limit too.
         let handsFree = config.mode == .toggle
+        pendingHandsFreeStop = false
         phase = .recording(since: Date(), handsFree: handsFree)
+        if handsFree { scheduleHandsFreeLimit() }
         if click { playSound(Click.press) }
         if config.hud { hud.show(.listening(handsFree: handsFree)) }
         refresh()
@@ -705,35 +765,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func cancelRecording() {
         handsFreeLimitWork?.cancel()
-        _ = recorder.stop()
+        handsFreeLimitWork = nil
+        pendingHandsFreeStop = false
+        take += 1
         phase = .idle
+        finishCancellingRecording()
+    }
+
+    private func finishCancellingRecording() {
+        recorder.discard()
         hud.hide()
         refresh()
-        recorder.prepare()
+        DispatchQueue.main.async { [weak self] in
+            self?.recorder.prepare()
+        }
     }
 
     private func finishRecording() {
         handsFreeLimitWork?.cancel()
+        handsFreeLimitWork = nil
+        pendingHandsFreeStop = false
         phase = .transcribing
         if config.hud { hud.show(.transcribing) }
         refresh()
         let transcriber = self.transcriber!
+        let thisTake = self.take
+        // Capture intended target app and focused element right when dictation ends so auto-send
+        // never submits into a different app/chat if the user switches windows mid-transcription.
+        let targetFocus = Inserter.captureFocusSnapshot()
         Task(priority: .userInitiated) { await transcriber.prewarm() }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.tail) { [self] in
-            let samples = recorder.stop()
+            let rawSegments = recorder.stopRaw()
             playSound(Click.release)
-            let audioSeconds = Double(samples.count) / Recorder.targetSampleRate
             if loadTask == nil { loadModel() }
             let loadTask = self.loadTask
             // Whatever vocabulary is ready now; a take never waits for the screen to be read.
             let screen = screenVocabulary
             screenVocabulary = nil
 
-            let thisTake = self.take
             let shouldFormat = self.config.format
             Task { @MainActor in
                 do {
+                    let samples = await Task.detached(priority: .userInitiated) {
+                        Recorder.resample(rawSegments)
+                    }.value
+                    let audioSeconds = Double(samples.count) / Recorder.targetSampleRate
                     try await loadTask?.value
                     let started = Date()
                     let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
@@ -762,7 +839,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     if transcript.checkedVocabulary {
                         Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
                     }
-                    self.deliver(text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed)
+                    self.deliver(
+                        text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
+                        targetFocus: targetFocus)
                 } catch {
                     Log.info("transcription failed: \(error.localizedDescription)")
                     self.hud.flash(symbol: "exclamationmark.triangle.fill", "Couldn’t transcribe")
@@ -775,7 +854,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
-    private func deliver(_ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int) {
+    private func deliver(
+        _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int,
+        targetFocus: Inserter.FocusSnapshot?
+    ) {
         let text = applyReplacements(to: formatted)
         guard !text.isEmpty else {
             Log.info(String(format: "no speech in %.1f s of audio (%d ms)", audioSeconds, transcribeMs))
@@ -784,9 +866,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
 
         let app = NSWorkspace.shared.frontmostApplication
-        let send = config.sendsReturn(in: app?.bundleIdentifier)
-        let delivery = Inserter.deliver(text, config: config, pressReturn: send)
-        let sent = send && delivery != .copied
+        let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
+        let send = config.sendsReturn(in: sendBundleID)
+        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus)
+        let delivery = result.delivery
+        let sent = result.sent
         Log.info(
             String(
                 format: "%d chars from %.1f s of audio in %d ms → %@%@", text.count, audioSeconds, transcribeMs,
@@ -816,11 +900,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func handleLearnedCorrections(_ corrections: [LearnedCorrection]) {
         guard config.learnFromEdits else { return }
         var promoted: [LearnedCorrection] = []
+        var candidateCount = 0
         var vocabularyAdded = false
 
         for correction in corrections {
             guard learnedStore.record(correction) else {
-                Log.info("learned candidate (1/2): \"\(correction.wrong)\" → \"\(correction.right)\"")
+                candidateCount += 1
+                if config.debug {
+                    Log.info("learned candidate (1/2): \"\(correction.wrong)\" → \"\(correction.right)\"")
+                }
                 continue
             }
 
@@ -846,6 +934,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
 
+        if candidateCount > 0 && !config.debug {
+            Log.info("learned candidate (1/2): \(candidateCount) correction(s)")
+        }
+
         learnedStore.save()
         guard !promoted.isEmpty else { return }
 
@@ -855,8 +947,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         refresh()
 
-        for item in promoted {
-            Log.info("learned: \"\(item.wrong)\" → \"\(item.right)\"")
+        if config.debug {
+            for item in promoted {
+                Log.info("learned: \"\(item.wrong)\" → \"\(item.right)\"")
+            }
+        } else {
+            Log.info("learned: \(promoted.count) correction(s)")
         }
         if let first = promoted.first, config.hud {
             let detail = promoted.count == 1

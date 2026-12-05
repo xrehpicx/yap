@@ -230,6 +230,11 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertFalse(flagsChanged(optMonitor, 0, keyCode: 63))
     }
 
+    func testModifierTokenSupportsBuiltInAndExternalFnKey() {
+        XCTAssertEqual(HotkeySpec.modifierToken(for: 63), "fn")
+        XCTAssertEqual(HotkeySpec.modifierToken(for: 179), "fn")
+    }
+
     // MARK: - Helpers
 
     private final class Log {

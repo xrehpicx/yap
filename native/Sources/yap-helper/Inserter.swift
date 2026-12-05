@@ -46,8 +46,32 @@ enum Inserter {
         return ambiguousRoles.contains(role) ? .unknown : .none
     }
 
-    /// Pastes or copies `text`. With `pressReturn`, a pasted message is also sent.
-    static func deliver(_ text: String, config: Config, pressReturn: Bool = false) -> Delivery {
+    struct FocusSnapshot {
+        let pid: pid_t
+        let bundleID: String?
+        let element: AXUIElement?
+    }
+
+    static func captureFocusSnapshot() -> FocusSnapshot? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let element = AXIsProcessTrusted() ? focusedElement() : nil
+        return FocusSnapshot(pid: app.processIdentifier, bundleID: app.bundleIdentifier, element: element)
+    }
+
+    static func matchesFocusSnapshot(_ snapshot: FocusSnapshot) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+            app.processIdentifier == snapshot.pid
+        else { return false }
+        guard let expectedElement = snapshot.element else { return true }
+        guard let currentElement = focusedElement() else { return false }
+        return CFEqual(expectedElement, currentElement)
+    }
+
+    /// Pastes or copies `text`. With `pressReturn`, a pasted message is also sent — but only if
+    /// focus is still on the captured target app and element (never into a switched app/chat).
+    static func deliver(
+        _ text: String, config: Config, pressReturn: Bool = false, targetSnapshot: FocusSnapshot? = nil
+    ) -> (delivery: Delivery, sent: Bool) {
         let pasteboard = NSPasteboard.general
         let trusted = AXIsProcessTrusted()
 
@@ -60,19 +84,29 @@ enum Inserter {
 
         guard trusted, focus != .none else {
             write(text, to: pasteboard, transient: false)
-            return .copied
+            return (.copied, false)
+        }
+
+        let canSend = pressReturn && (targetSnapshot.map(matchesFocusSnapshot) ?? true)
+        if pressReturn && !canSend {
+            Log.info("auto-send suppressed: focus moved before paste")
         }
 
         let restore = focus == .text && config.restoreClipboard
         let snapshot = restore ? PasteboardSnapshot(pasteboard) : nil
         // A trailing space only helps when you keep typing, not when the message is sent.
-        let pasted = config.trailingSpace && !pressReturn ? text + " " : text
-        write(pasted, to: pasteboard, transient: restore)
+        let pasted = config.trailingSpace && !canSend ? text + " " : text
+        write(pasted, to: pasteboard, transient: snapshot != nil)
         let changeCount = pasteboard.changeCount
         postKey(keyCodeForV(), flags: .maskCommand)
-        if pressReturn {
+        if canSend {
+            let expected = targetSnapshot ?? captureFocusSnapshot()
             // Give the app time to insert the paste; Electron apps handle it asynchronously.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                if let expected, !matchesFocusSnapshot(expected) {
+                    Log.info("auto-send suppressed: focus moved before Return")
+                    return
+                }
                 postKey(CGKeyCode(kVK_Return), flags: [])
             }
         }
@@ -83,9 +117,9 @@ enum Inserter {
                 guard pasteboard.changeCount == changeCount else { return }
                 snapshot.restore(to: pasteboard)
             }
-            return .pasted
+            return (.pasted, canSend)
         }
-        return .pastedAndCopied
+        return (.pastedAndCopied, canSend)
     }
 
     // MARK: - Accessibility
@@ -127,16 +161,46 @@ enum Inserter {
     }
 
     private struct PasteboardSnapshot {
+        /// Cap snapshot size so huge images or lazy file promises never stall pasting on the main thread.
+        private static let maxTotalBytes = 5 * 1024 * 1024
+        private static let allowedTypes: Set<NSPasteboard.PasteboardType> = [
+            .string, .rtf, .rtfd, .html, .png, .tiff, .fileURL, .URL,
+        ]
+        private static let skippedPrefixes = [
+            "dyn.",
+            "com.apple.pasteboard.promised-",
+            "org.nspasteboard.",
+        ]
+
         let items: [[NSPasteboard.PasteboardType: Data]]
 
-        init(_ pasteboard: NSPasteboard) {
-            items = (pasteboard.pasteboardItems ?? []).map { item in
+        /// Returns nil when the clipboard contains promised/oversized payloads that would stall
+        /// synchronous materialization; callers then skip restoration and leave dictation on clipboard.
+        init?(_ pasteboard: NSPasteboard) {
+            let rawItems = pasteboard.pasteboardItems ?? []
+            var totalBytes = 0
+            var captured: [[NSPasteboard.PasteboardType: Data]] = []
+            captured.reserveCapacity(rawItems.count)
+
+            for item in rawItems {
+                // Skip restoring clipboards with lazy file promises to avoid triggering slow exports.
+                if item.types.contains(where: { $0.rawValue.hasPrefix("com.apple.pasteboard.promised-") }) {
+                    return nil
+                }
                 var contents: [NSPasteboard.PasteboardType: Data] = [:]
                 for type in item.types {
-                    if let data = item.data(forType: type) { contents[type] = data }
+                    let raw = type.rawValue
+                    if Self.skippedPrefixes.contains(where: { raw.hasPrefix($0) }) { continue }
+                    guard Self.allowedTypes.contains(type) else { continue }
+                    if let data = item.data(forType: type) {
+                        totalBytes += data.count
+                        if totalBytes > Self.maxTotalBytes { return nil }
+                        contents[type] = data
+                    }
                 }
-                return contents
+                if !contents.isEmpty { captured.append(contents) }
             }
+            self.items = captured
         }
 
         func restore(to pasteboard: NSPasteboard) {

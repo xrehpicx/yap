@@ -123,6 +123,10 @@ actor Transcriber {
     /// Parakeet CTC 110M, used to check vocabulary terms against the audio.
     private var ctcModels: CtcModels?
     private var ctcTokenizer: CtcTokenizer?
+    /// Deduplicates concurrent `loadVocabularySupport()` calls across actor suspension points.
+    private var ctcLoadTask: Task<Void, Error>?
+    /// Timestamp of the last real inference so `prewarm()` does not waste an ANE pass back-to-back.
+    private var lastInferenceAt: Date?
 
     // On an M4 Max the Neural Engine beat the GPU for every model here: ~4× for Ultra's int8 encoder,
     // ~25% for v2. FluidAudio's own notes found the GPU slightly faster for v3 on an M4 Pro.
@@ -150,8 +154,8 @@ actor Transcriber {
         if model == .fluidPro {
             let dir = ModelID.fluidProDirectory
             if !model.isCached {
-                progress?("downloading model")
-                try await Self.downloadFluidPro(to: dir)
+                progress?("downloading model 0%")
+                try await Self.downloadFluidPro(to: dir, progress: progress)
             }
             progress?("optimizing model")
             let models = try Self.loadFluidProModels(from: dir, encoderComputeUnits: compute.coreML)
@@ -199,60 +203,85 @@ actor Transcriber {
             configuration: decConfig, vocabulary: vocabulary, version: .v3)
     }
 
-    private static func downloadFluidPro(to dir: URL) async throws {
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let files = [
-            "config.json",
-            "parakeet_v3_vocab.json",
-            "Preprocessor.mlmodelc/coremldata.bin",
-            "Preprocessor.mlmodelc/metadata.json",
-            "Preprocessor.mlmodelc/model.mil",
-            "Preprocessor.mlmodelc/weights/weight.bin",
-            "Encoder.mlmodelc/coremldata.bin",
-            "Encoder.mlmodelc/metadata.json",
-            "Encoder.mlmodelc/model.mil",
-            "Encoder.mlmodelc/weights/weight.bin",
-            "Decoder.mlmodelc/coremldata.bin",
-            "Decoder.mlmodelc/metadata.json",
-            "Decoder.mlmodelc/model.mil",
-            "Decoder.mlmodelc/weights/weight.bin",
-            "JointDecision.mlmodelc/coremldata.bin",
-            "JointDecision.mlmodelc/metadata.json",
-            "JointDecision.mlmodelc/model.mil",
-            "JointDecision.mlmodelc/weights/weight.bin",
-        ]
+    private static func downloadFluidPro(to dir: URL, progress: (@Sendable (String) -> Void)? = nil) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ModelID.fluidProRequiredFiles
         let base = "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/"
-        for rel in files {
+        let total = max(files.count, 1)
+        for (idx, rel) in files.enumerated() {
             let dest = dir.appendingPathComponent(rel)
-            if FileManager.default.fileExists(atPath: dest.path) { continue }
-            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+                let size = attrs[.size] as? NSNumber, size.int64Value > 0
+            {
+                continue
+            }
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let url = URL(string: base + rel) else { continue }
             let (tmp, response) = try await URLSession.shared.download(from: url)
+            defer { try? fm.removeItem(at: tmp) }
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                throw NSError(domain: "Yap", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to download \(rel) (HTTP \(http.statusCode))"])
+                throw NSError(
+                    domain: "Yap", code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to download \(rel) (HTTP \(http.statusCode))"])
             }
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: tmp, to: dest)
+            let tmpSize = ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            guard tmpSize > 0 else {
+                throw NSError(
+                    domain: "Yap", code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Downloaded \(rel) was empty"])
+            }
+            let staged = dest.deletingLastPathComponent()
+                .appendingPathComponent(".\(dest.lastPathComponent).tmp-\(UUID().uuidString.prefix(8))")
+            try? fm.removeItem(at: staged)
+            try fm.moveItem(at: tmp, to: staged)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staged)
+            } else {
+                try fm.moveItem(at: staged, to: dest)
+            }
+            let pct = Int(((Double(idx + 1) / Double(total)) * 100).rounded())
+            progress?("downloading model \(pct)%")
         }
     }
 
-    /// Runs a throwaway inference. The Neural Engine and CPU clock down after a few idle
-    /// seconds, which makes the next transcription ~20–30 ms slower; calling this while the
-    /// microphone is still catching the end of a take wakes them in time.
+    /// Runs a throwaway inference when the Neural Engine has been idle long enough to clock down.
+    /// Skips back-to-back calls so a real take never queues behind a throwaway pass.
     func prewarm() async {
         guard tdt != nil || unified != nil else { return }
+        if let lastInferenceAt, Date().timeIntervalSince(lastInferenceAt) < 5.0 { return }
         _ = try? await transcribe([Float](repeating: 0, count: Transcriber.minimumSamples))
     }
 
     // MARK: - Vocabulary
 
-    var supportsVocabulary: Bool { ctcModels != nil }
+    var supportsVocabulary: Bool { model != .unified && ctcModels != nil }
 
     /// Loads the small CTC model that vocabulary boosting needs (106 MB, downloaded once).
     func loadVocabularySupport() async throws {
+        guard model != .unified else { return }
         guard ctcModels == nil else { return }
-        let models = try await CtcModels.downloadAndLoad()
-        ctcTokenizer = try await CtcTokenizer.load(from: CtcModels.defaultCacheDirectory(for: models.variant))
+        if let existing = ctcLoadTask {
+            try await existing.value
+            return
+        }
+        let task = Task<Void, Error> {
+            let models = try await CtcModels.downloadAndLoad()
+            let tokenizer = try await CtcTokenizer.load(from: CtcModels.defaultCacheDirectory(for: models.variant))
+            self.finishLoadingVocabulary(models: models, tokenizer: tokenizer)
+        }
+        ctcLoadTask = task
+        do {
+            try await task.value
+            ctcLoadTask = nil
+        } catch {
+            ctcLoadTask = nil
+            throw error
+        }
+    }
+
+    private func finishLoadingVocabulary(models: CtcModels, tokenizer: CtcTokenizer) {
+        ctcTokenizer = tokenizer
         ctcModels = models
     }
 
@@ -311,24 +340,21 @@ actor Transcriber {
 
         var transcript = Transcript(text: "")
         if let tdt {
-            // The audio check takes ~150 ms, longer than transcription itself. Start it now,
-            // alongside the main model, and only wait for it when the transcript needs it.
-            let audio = samples
-            let spotting = plan.map { plan in
-                Task.detached(priority: .background) {
-                    try? await plan.spotter.spotKeywordsWithLogProbs(audioSamples: audio, customVocabulary: plan.context)
-                }
-            }
-            audioCheck = spotting.map { spotting in Task { _ = await spotting.value } }
             var state = TdtDecoderState.make(decoderLayers: await tdt.decoderLayerCount)
             let result = try await tdt.transcribe(samples, decoderState: &state)
+            lastInferenceAt = Date()
             transcript.text = result.text
 
-            if let plan, let spotting, let timings = result.tokenTimings,
+            // Run CTC 110M keyword spotting lazily ONLY when the transcript actually contains a
+            // near-miss to a screen/vocabulary term, avoiding wasted ANE inference on ~95% of takes.
+            if let plan, let timings = result.tokenTimings,
                 !Vocabulary.nearMisses(in: result.text, terms: plan.terms).isEmpty
             {
                 transcript.checkedVocabulary = true
-                if let spot = await spotting.value, !spot.logProbs.isEmpty {
+                if let spot = try? await plan.spotter.spotKeywordsWithLogProbs(
+                    audioSamples: samples, customVocabulary: plan.context),
+                    !spot.logProbs.isEmpty
+                {
                     let output = plan.rescorer.ctcTokenRescore(
                         transcript: result.text, tokenTimings: timings, logProbs: spot.logProbs,
                         frameDuration: spot.frameDuration, cbw: plan.sizeConfig.cbw, marginSeconds: 0.5,
@@ -346,11 +372,10 @@ actor Transcriber {
                     transcript.text = applied.text
                     transcript.fixes = applied.count
                 }
-            } else {
-                spotting?.cancel()
             }
         } else if let unified {
             transcript.text = try await unified.transcribe(samples)
+            lastInferenceAt = Date()
         } else {
             throw ASRError.notInitialized
         }

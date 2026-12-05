@@ -488,6 +488,9 @@ final class Updater {
         {
             return "Yap can’t replace itself in \(app.deletingLastPathComponent().path). Install the update by hand."
         }
+        if Self.teamIdentifier(of: app) != Self.officialTeamID {
+            return "This copy of Yap is a local build. Update from source or install the official release DMG."
+        }
         return nil
     }
 
@@ -713,7 +716,9 @@ final class Updater {
             .appendingPathComponent(".Yap-update-\(UUID().uuidString.prefix(8)).app", isDirectory: true)
         do {
             try runProcess("/usr/bin/ditto", ["--noqtn", mountedApp.path, stagedApp.path])
-            try verifyStagedApp(stagedApp, runningApp: targetApp, currentVersion: currentVersion, bundleID: bundleID)
+            try verifyStagedApp(
+                stagedApp, runningApp: targetApp, currentVersion: currentVersion,
+                expectedVersion: release.version, bundleID: bundleID)
         } catch {
             remove(stagedApp)
             throw error
@@ -747,23 +752,40 @@ final class Updater {
         return items.first { $0.pathExtension == "app" && Bundle(url: $0)?.bundleIdentifier == bundleID }
     }
 
-    nonisolated private static func verifyStagedApp(_ stagedApp: URL, runningApp: URL, currentVersion: SemVer, bundleID expectedID: String) throws {
+    /// Official Developer ID Team Identifier that signs Yap DMG releases.
+    nonisolated static let officialTeamID = "R9QFK9NM3Y"
+
+    nonisolated private static func verifyStagedApp(
+        _ stagedApp: URL, runningApp: URL, currentVersion: SemVer, expectedVersion: SemVer, bundleID expectedID: String
+    ) throws {
         guard !expectedID.isEmpty,
             let info = NSDictionary(contentsOf: stagedApp.appendingPathComponent("Contents/Info.plist")),
             info["CFBundleIdentifier"] as? String == expectedID
         else { throw UpdateError.invalidSignature("The download isn’t Yap.") }
 
-        guard let raw = info["CFBundleShortVersionString"] as? String, let version = SemVer(raw), version > currentVersion
-        else { throw UpdateError.invalidSignature("The download isn’t newer than this version of Yap.") }
+        guard let raw = info["CFBundleShortVersionString"] as? String,
+            let version = SemVer(raw),
+            version > currentVersion,
+            version == expectedVersion
+        else { throw UpdateError.invalidSignature("The download version didn’t match the expected release.") }
 
-        // Signed with an Apple-issued certificate, for Yap's identifier, and by the same team as
-        // the running app when that one is signed by a team.
-        try verifySignature(of: stagedApp, requirement: signingRequirement(bundleID: expectedID, team: teamIdentifier(of: runningApp)))
+        // Always require an official Apple-notarized Developer ID signature pinned to Yap's Team ID.
+        try verifySignature(
+            of: stagedApp,
+            requirement: signingRequirement(bundleID: expectedID, team: Self.officialTeamID, notarized: true))
     }
 
-    nonisolated static func signingRequirement(bundleID: String, team: String?) -> String {
+    nonisolated static func signingRequirement(bundleID: String, team: String?, notarized: Bool = false) -> String {
         var requirement = "anchor apple generic and identifier \"\(bundleID)\""
-        if let team { requirement += " and certificate leaf[subject.OU] = \"\(team)\"" }
+        if let team {
+            requirement +=
+                " and certificate 1[field.1.2.840.113635.100.6.2.6]"
+                + " and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+                + " and certificate leaf[subject.OU] = \"\(team)\""
+        }
+        if notarized {
+            requirement += " and notarized"
+        }
         return requirement
     }
 
@@ -801,7 +823,8 @@ final class Updater {
     // MARK: Swap
 
     /// The installer outlives Yap: it waits for this process to exit, renames the old app aside,
-    /// renames the staged one into place, and reopens it. Any failure puts the old app back.
+    /// renames the staged one into place, and reopens it. Keeps the backup until `/usr/bin/open`
+    /// succeeds; any failure restores the old app.
     nonisolated static let swapScript = """
         #!/bin/sh
         # Yap updater: swap the staged app in once Yap has quit.
@@ -815,14 +838,21 @@ final class Updater {
         rm -rf "$BACKUP"
         if mv "$TARGET" "$BACKUP"; then
           if mv "$STAGED" "$TARGET"; then
-            rm -rf "$BACKUP" "$WORKDIR"
             if [ "$RELAUNCH" = "1" ]; then
               if [ "$BACKGROUND" = "1" ]; then
                 /usr/bin/open -n "$TARGET" --args --background
               else
                 /usr/bin/open -n "$TARGET"
               fi
+              if [ "$?" -ne 0 ]; then
+                rm -rf "$TARGET"
+                mv "$BACKUP" "$TARGET"
+                rm -rf "$WORKDIR"
+                /usr/bin/open -n "$TARGET"
+                exit 1
+              fi
             fi
+            rm -rf "$BACKUP" "$WORKDIR"
             exit 0
           fi
           mv "$BACKUP" "$TARGET"

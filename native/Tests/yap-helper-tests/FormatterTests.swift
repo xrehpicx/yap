@@ -597,6 +597,14 @@ final class FormatterTests: XCTestCase {
         }
     }
 
+    func testPreservesLiteralPathsQuotedCommandsAndMultilingualUm() {
+        assertFormats("/tmp/um/data.txt", "/tmp/um/data.txt")
+        assertFormats("Open /tmp/um/data.txt right now.", "Open /tmp/um/data.txt right now.")
+        assertFormats("Eu tenho um problema.", "Eu tenho um problema.")
+        assertFormats("Say \"new paragraph\" to start a break.", "Say \"new paragraph\" to start a break.")
+        assertFormats("I think um we should go.", "I think we should go.")
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()

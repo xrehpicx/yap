@@ -109,7 +109,7 @@ def quote_metrics(pairs):
             for ri, rs in enumerate(r_spans):
                 if ri in used:
                     continue
-                if hs == rs or hs in rs or rs in hs:
+                if hs == rs:
                     matched = ri
                     break
             if matched is not None:

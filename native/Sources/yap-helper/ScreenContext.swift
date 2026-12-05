@@ -81,11 +81,13 @@ enum ScreenContext {
             index += 1
             let values = attributes(
                 current,
-                [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute, kAXPositionAttribute,
-                    kAXSizeAttribute])
+                [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute,
+                    kAXPositionAttribute, kAXSizeAttribute])
+            // Never read password / secure fields anywhere in the accessibility tree.
+            if (values[1] as? String) == "AXSecureTextField" { continue }
             // Content scrolled out of view (older messages, the rest of a long page) is skipped
             // along with everything inside it.
-            if let bounds, let rect = frame(position: values[4], size: values[5]), !rect.isEmpty,
+            if let bounds, let rect = frame(position: values[5], size: values[6]), !rect.isEmpty,
                 !rect.intersects(bounds)
             {
                 continue
@@ -98,9 +100,9 @@ enum ScreenContext {
                 continue
             }
             if textRoles.contains(role) {
-                add(text(of: current, role: role, value: values[1] as? String) ?? values[2] as? String)
+                add(text(of: current, role: role, value: values[2] as? String) ?? values[3] as? String)
             }
-            if let children = values[3] as? [AXUIElement] { queue.append(contentsOf: children) }
+            if let children = values[4] as? [AXUIElement] { queue.append(contentsOf: children) }
         }
         return texts
     }
@@ -162,6 +164,12 @@ enum ScreenContext {
         guard let bundle = app.bundleURL else { return false }
         let framework = bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
         return FileManager.default.fileExists(atPath: framework.path)
+    }
+
+    static func forgetTerminated(pid: pid_t) {
+        lock.lock()
+        enabledElectronApps.remove(pid)
+        lock.unlock()
     }
 
     private static func enableElectronAccessibility(_ app: NSRunningApplication, element: AXUIElement) {

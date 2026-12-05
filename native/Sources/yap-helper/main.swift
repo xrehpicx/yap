@@ -209,19 +209,10 @@ case "batch-transcribe":
             let t0 = Date()
             let transcript = try await transcriber.transcribe(samples, plan: plan)
             let raw = transcript.text
-            var text = raw
-            if !rawOnly {
-                text = Formatter.format(text)
-                if useFDT {
-                    text = DisfluencyCleaner.shared.clean(text)
-                    text = SentenceRepairer.shared.repair(text)
-                    text = Formatter.tidy(text)
-                }
-            }
-            if useVocab && !terms.isEmpty {
-                text = Vocabulary.snap(text, to: terms)
-                text = Vocabulary.soundAlike(text, phrases: Vocabulary.phraseIndex(from: terms))
-            }
+            let screen = (useVocab && !terms.isEmpty)
+                ? ScreenVocabulary(texts: terms, always: [], supportsInlineCode: false)
+                : nil
+            let text = Dictation.text(from: raw, format: !rawOnly, useFDT: useFDT, screen: screen)
             let ms = (Date().timeIntervalSince(t0) * 1000).rounded()
             results.append([
                 "id": row["id"] ?? "",
@@ -250,6 +241,25 @@ case "check-hotkey":
         printJSON(["hotkey": spec.description, "modifierOnly": spec.isModifierOnly])
     } catch {
         fail("\(error)")
+    }
+
+case "login-item":
+    let action = arguments.dropFirst().first ?? "status"
+    switch action {
+    case "on":
+        if let err = LoginItem.setEnabled(true) {
+            fail("could not enable start at login: \(err.localizedDescription)")
+        }
+        printJSON(["enabled": LoginItem.isEnabled, "status": LoginItem.statusDescription])
+    case "off":
+        if let err = LoginItem.setEnabled(false) {
+            fail("could not disable start at login: \(err.localizedDescription)")
+        }
+        printJSON(["enabled": LoginItem.isEnabled, "status": LoginItem.statusDescription])
+    case "status":
+        printJSON(["enabled": LoginItem.isEnabled, "status": LoginItem.statusDescription])
+    default:
+        fail("usage: login-item [on|off|status]")
     }
 
 // `--background` is how the updater relaunches Yap after an automatic update: no window.
