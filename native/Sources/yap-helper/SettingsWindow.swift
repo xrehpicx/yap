@@ -2559,6 +2559,7 @@ private struct ModelRow: View {
     let measured: ModelMeasuredStats?
     let onSelect: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
 
     var body: some View {
         let cached = model.isCached
@@ -2566,7 +2567,11 @@ private struct ModelRow: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                 .font(.system(size: 14))
-                .foregroundStyle(selected ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(
+                    selected
+                        ? AnyShapeStyle(Palette.accent)
+                        : (hovering && cached ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                )
                 .padding(.top, 2)
                 .accessibilityHidden(true)
 
@@ -2652,13 +2657,20 @@ private struct ModelRow: View {
                             .lineLimit(1)
                     }
                 }
-            } else {
-                Button(cached ? "Use" : "Download", action: onSelect).controlSize(.small)
+            } else if !cached {
+                Button("Download", action: onSelect).controlSize(.small)
             }
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .onTapGesture {
+            if cached && !selected {
+                onSelect()
+            }
+        }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : .isButton)
     }
 
     private func metricBarRow(label: String, score: Double, value: String, tint: Color) -> some View {
