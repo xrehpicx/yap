@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11
+
+- **Live streaming dictation (`parakeet-unified-streaming`):** Streams audio continuously while you hold the hotkey using `Parakeet Unified 0.6B Streaming` with a continuous per-take resampler and generation-guarded FIFO pipeline, leaving only the trailing audio to flush at key-up.
+- **Compact `fluid-speech-mini` model:** Adds Fluid Speech Mini (~253 MB ANE) as a lightweight English option alongside Fluid Speech Pro and Parakeet.
+- **Adaptive VAD release tail:** Replaces the fixed 150 ms post-release wait with an adaptive silence tail (50 ms minimum hardware flush floor, 100 ms continuous silence threshold, 150 ms max cap) using a relative ambient-noise and peak RMS floor so soft endings aren't clipped.
+- **Security, focus, updater, and reliability hardening:** Locks auto-send to the focused app/element captured at dictation end, hardens hotkey/modifier handling and Electron edit learning, improves atomic updater verification and CLI reliability, and adds `StreamingTests` (150/150 tests passing).
+
 ## 0.1.10
 
 - **Fixed `fn` / Globe key opening the macOS Emoji Picker:** When `fn` is your dictation key, Yap now intercepts bare `fn` presses at the HID event tap and swallows them before macOS can pop up the Emoji & Symbols picker — even when no text input is focused.
