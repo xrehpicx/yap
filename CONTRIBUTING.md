@@ -83,3 +83,7 @@ The last command renders the pill animation, the pill states, the menu bar glyph
 - Keep each pull request to one change, and say what it fixes and how you tested it.
 - Run `npm test` before opening it.
 - By contributing, you agree that your contribution is licensed under the Apache License 2.0.
+
+## Releasing
+
+See [RELEASING.md](RELEASING.md) for the end-to-end packaging, Developer ID signing, Apple notarization, GitHub Release publishing, and local `/Applications/Yap.app` reinstall workflow.

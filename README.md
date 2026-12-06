@@ -244,7 +244,7 @@ The Accessibility permission is used to watch the hotkey, detect focused text fi
 
 ## Contributing
 
-Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, running the tests, and regenerating the icon and images.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, running the tests, and regenerating the icon and images. Maintainers can follow [RELEASING.md](RELEASING.md) for signing, notarization, GitHub Releases, and local reinstalls.
 
 ## License
 
