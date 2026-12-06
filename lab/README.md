@@ -26,7 +26,7 @@ Branch `raj/extreme-dictation-latency-rnd`. Opus built the speculative engine, t
 
 The TTS corpus contains many names and jargon, so absolute WER is high. The comparisons between strategies run on the same audio.
 
-The lag-100 row was measured with the final fused binary, which includes Neon's merge.
+The lag-100 row was measured with the final fused binary, which includes Neon's merge. Raw per-clip JSONL is in `/tmp/yap-lab/*.jsonl`. It is not committed because the corpus is generated from local dictation history.
 
 ## Components
 
