@@ -45,7 +45,7 @@ The lag-100 row was measured with the final fused binary, which includes Neon's 
 
 - **Punctuation depends on trailing silence.** Speculating with only the 160 ms pad dropped or added the final period relative to the real flush. Fixed by giving both paths the same 460 ms virtual pad, after which SPEC WER equals BASE.
 - **Clock-down.** In real-time takes the encoder, decoder and formatter run 1.5–2× slower than in a hot benchmark loop. Real key-up compute is therefore about 23–30 ms, not 16 ms.
-- **AUHAL VAD semantics.** At 64-frame callbacks the per-buffer RMS VAD would have shifted the speech threshold and marker behaviour. It now integrates over 20 ms windows. AUHAL is opt-in because it changes the device's global I/O buffer size and has not been verified with a live microphone.
+- **AUHAL VAD semantics.** At 64-frame callbacks the per-buffer RMS VAD would have shifted the speech threshold and marker behaviour. It now integrates over 20 ms windows. AUHAL is opt-in because it has not been verified with a live microphone. The 64-frame I/O size is requested per process, but while Yap records, the device runs at the smallest size any client asks for. Bluetooth inputs skip AUHAL, and a crash marker restores the size after an unclean exit.
 - **Accessibility.** This shell is not AX-trusted, so the cross-app paste round trip, the TextEdit test, and the AX direct-insert comparison were not measured.
 
 ## Try it (does not touch /Applications)
