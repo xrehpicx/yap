@@ -853,9 +853,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
                 let text = Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: inline)
                 self.speculation.store(take: takeID, marker: marker.last, raw: raw, text: text, ms: Self.milliseconds(since: t0))
-                // Stage the speculative text on the clipboard now, so key-up is a bare ⌘V.
+                // Stage the speculative text on the clipboard now (hold-to-talk only, where the
+                // user's hand is holding fn and not copying elsewhere), so key-up is a bare ⌘V.
                 await MainActor.run {
-                    guard self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery else { return }
+                    guard case .recording(_, handsFree: false) = self.phase,
+                        self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
+                    else { return }
                     let final = self.applyReplacements(to: text)
                     guard !final.isEmpty else { return }
                     let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -934,25 +937,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishRecording() {
+        let keyUpAt = Date()
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
         pendingHandsFreeStop = false
-        phase = .transcribing
-        if config.hud { hud.show(.transcribing) }
-        refresh()
         let fallbackTranscriber = self.transcriber!
         let thisTake = self.take
-        let keyUpAt = Date()
-        // Capture intended target app and focused element right when dictation ends so auto-send
-        // never submits into a different app/chat if the user switches windows mid-transcription.
-        let targetFocus = Inserter.captureFocusSnapshot()
         let usedStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
         let capturedStreamTranscriber = streamingTranscriber
         let capturedStreamTakeID = activeStreamingTakeID
 
-        // R&D fast path (YAP_LAB_SPECULATE=1): a speculative result computed during the held
-        // silence is still valid (no speech since), so skip the tail, the flush and formatting.
-        // If that speculation is still running at key-up, join it instead of starting over.
+        // Reuse keyDown focus snapshot when the frontmost app hasn't changed, avoiding an AX IPC
+        // round-trip on the key-up critical path (especially on 0 ms speculative hits).
+        let resolveTargetFocus = { [self] () -> Inserter.FocusSnapshot? in
+            if let prepared = self.preparedDelivery, let snap = prepared.targetSnapshot,
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == snap.pid
+            {
+                return snap
+            }
+            return Inserter.captureFocusSnapshot()
+        }
+
+        // R&D fast path (YAP_LAB_SPECULATE=1): check for an already-ready speculative result
+        // BEFORE flashing `.transcribing` HUD, writing state.json, or stopping the audio engine!
+        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
+            let marker = recorder.speechMarker
+            let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
+            if quiet, let spec = speculation.result(take: takeID), spec.marker == marker.last {
+                deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
+                                   streamTranscriber: capturedStreamTranscriber, joined: false)
+                return
+            }
+        }
+
+        phase = .transcribing
+        if config.hud { hud.show(.transcribing) }
+        refresh()
+        // Capture intended target app and focused element right when dictation ends so auto-send
+        // never submits into a different app/chat if the user switches windows mid-transcription.
+        let targetFocus = resolveTargetFocus()
+
+        // R&D normal path (tail + flush + format) used on miss or failed join.
         let normalPath = { [self] in
             if !usedStreaming {
                 Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
@@ -1062,11 +1087,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
             let marker = recorder.speechMarker
             let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
-            if quiet, let spec = speculation.result(take: takeID), spec.marker == marker.last {
-                deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
-                                   streamTranscriber: capturedStreamTranscriber, joined: false)
-                return
-            }
             if quiet, speculation.isPending(take: takeID, marker: marker.last) {
                 Task { @MainActor [self] in
                     let joined = await speculation.wait(take: takeID, marker: marker.last, timeout: 0.08)
@@ -1083,28 +1103,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         normalPath()
     }
 
-    /// R&D: paste a speculative result at key-up and retire the live stream.
+    /// R&D: paste a speculative result at key-up FIRST, then tear down audio & retire the stream
+    /// so synchronous `AVAudioEngine.stop()` / `AudioOutputUnitStop()` (5–25 ms) never delays paste.
     private func deliverSpeculation(
         _ spec: SpeculationBox.Result, takeID: UInt64, keyUpAt: Date, targetFocus: Inserter.FocusSnapshot?,
         streamTranscriber: Transcriber?, joined: Bool
     ) {
+        let readyMs = Self.milliseconds(since: keyUpAt)
+        let audioSeconds = recorder.recordedSeconds
+        screenVocabulary = nil
+        Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
+        deliver(spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
+                keyUpMs: Self.milliseconds(since: keyUpAt), targetFocus: targetFocus)
+
+        // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
         let feedTask = streamingFeedTask
         streamingTakeActive = false
         activeStreamingTakeID = nil
         streamingTranscriber = nil
         stopLiveStreaming(cancel: false)
-        // Retire the live stream behind the feed task so the next take's begin cannot race it.
+        recorder.discard()
         streamingFeedTask = Task.detached(priority: .utility) {
             await feedTask?.value
             await streamTranscriber?.cancelStreaming(generation: takeID)
         }
-        let readyMs = Self.milliseconds(since: keyUpAt)
-        let raw = recorder.stopRaw()
-        let audioSeconds = raw.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
-        screenVocabulary = nil
-        Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
-        deliver(spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
-                keyUpMs: Self.milliseconds(since: keyUpAt), targetFocus: targetFocus)
         playSound(Click.release)
         phase = .idle
         refresh()

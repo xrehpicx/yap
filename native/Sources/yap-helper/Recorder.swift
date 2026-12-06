@@ -64,6 +64,7 @@ final class Recorder {
     }
 
     init() {
+        LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
@@ -116,6 +117,15 @@ final class Recorder {
 
     /// True when recording is currently driven by the low-latency CoreAudio AUHAL path.
     var isLowLatencyActive: Bool { halCapture != nil }
+
+    /// Duration in seconds of audio captured so far in the current take. Safe to read off the
+    /// audio thread without stopping capture (lets speculative hits paste before HAL teardown).
+    var recordedSeconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        let prior = segments.reduce(0.0) { $0 + Double($1.samples.count) / max(1, $1.sampleRate) }
+        return prior + Double(samples.count) / max(1, sampleRate)
+    }
 
     /// Sets or clears a live audio chunk callback for streaming ASR while recording.
     func setChunkHandler(_ handler: (([Float], Double) -> Void)?) {
@@ -405,16 +415,46 @@ final class Recorder {
 final class LowLatencyAudioUnit {
     enum HALError: LocalizedError {
         case noInputDevice
+        case bluetoothTransport
         case componentNotFound
         case osStatus(String, OSStatus)
 
         var errorDescription: String? {
             switch self {
             case .noInputDevice: return "No default CoreAudio input device"
+            case .bluetoothTransport: return "Bluetooth input uses AVAudioEngine fallback"
             case .componentNotFound: return "HALOutput AudioComponent not found"
             case .osStatus(let op, let st): return "\(op) failed (OSStatus \(st))"
             }
         }
+    }
+
+    struct CrashRecoveryRecord: Codable, Equatable {
+        let deviceUID: String
+        let originalBufferFrames: UInt32
+    }
+
+    static let crashMarkerURL = Paths.support.appendingPathComponent("hal-buffer-restore.json")
+
+    /// If a previous run was killed (`SIGKILL`) while AUHAL held a lowered HAL buffer size,
+    /// restore that device's original buffer size on next launch and remove the marker.
+    static func recoverAfterCrashIfNeeded(markerURL: URL = crashMarkerURL) {
+        guard let data = try? Data(contentsOf: markerURL),
+            let record = try? JSONDecoder().decode(CrashRecoveryRecord.self, from: data)
+        else {
+            try? FileManager.default.removeItem(at: markerURL)
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: markerURL) }
+        guard record.originalBufferFrames > 0,
+            let devID = deviceID(forUID: record.deviceUID)
+        else { return }
+        restoreBufferSize(deviceID: devID, frames: record.originalBufferFrames, modified: true)
+        Log.info("recorder: restored HAL buffer size (\(record.originalBufferFrames) frames) after unclean exit")
+    }
+
+    static func isBluetoothTransport(_ transport: UInt32) -> Bool {
+        transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 
     let deviceID: AudioDeviceID
@@ -442,8 +482,21 @@ final class LowLatencyAudioUnit {
         guard stDev == noErr, devID != 0 else { throw HALError.noInputDevice }
         self.deviceID = devID
 
-        // Query supported hardware buffer frame range & lower buffer size if beneficial.
+        // Skip AUHAL on Bluetooth headsets (HFP/A2DP): mutating their HAL I/O buffer size
+        // can trigger SCO renegotiation or dropouts; AVAudioEngine handles them cleanly.
+        var transport: UInt32 = 0
         var u32Size = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(devID, &transportAddr, 0, nil, &u32Size, &transport) == noErr,
+            Self.isBluetoothTransport(transport)
+        {
+            throw HALError.bluetoothTransport
+        }
+
+        // Query supported hardware buffer frame range & lower buffer size if beneficial.
         var bufAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyBufferFrameSize,
             mScope: kAudioObjectPropertyScopeInput,
@@ -463,9 +516,14 @@ final class LowLatencyAudioUnit {
         let clamped = UInt32(min(max(Double(targetFrames), range.mMinimum), range.mMaximum))
         var didModify = false
         if clamped < origFrames {
+            if let uid = Self.deviceUID(for: devID) {
+                Self.writeCrashMarker(CrashRecoveryRecord(deviceUID: uid, originalBufferFrames: origFrames))
+            }
             var req = clamped
             if AudioObjectSetPropertyData(devID, &bufAddr, 0, nil, u32Size, &req) == noErr {
                 didModify = true
+            } else {
+                Self.clearCrashMarker()
             }
         }
         self.modifiedBufferFrames = didModify
@@ -603,6 +661,47 @@ final class LowLatencyAudioUnit {
             mScope: kAudioObjectPropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain)
         AudioObjectSetPropertyData(deviceID, &bufAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &restore)
+        clearCrashMarker()
+    }
+
+    static func writeCrashMarker(_ record: CrashRecoveryRecord, to url: URL = crashMarkerURL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(record) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func clearCrashMarker(at url: URL = crashMarkerURL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func deviceUID(for deviceID: AudioDeviceID) -> String? {
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid) == noErr,
+            let cf = uid?.takeRetainedValue()
+        else { return nil }
+        return cf as String
+    }
+
+    static func deviceID(forUID uid: String) -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+            size > 0
+        else { return nil }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devices) == noErr
+        else { return nil }
+        return devices.first { deviceUID(for: $0) == uid }
     }
 }
 

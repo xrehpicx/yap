@@ -1,4 +1,5 @@
 import Accelerate
+import CoreAudio
 import Foundation
 import XCTest
 @testable import yap_helper
@@ -92,5 +93,25 @@ final class SpeedFrontendTests: XCTestCase {
         // Disarming an unarmed PreparedDelivery is a safe no-op.
         Inserter.disarm(prepared)
         Inserter.disarm(nil)
+    }
+
+    func testAUHALBluetoothSkipAndCrashMarkerRecovery() {
+        XCTAssertTrue(LowLatencyAudioUnit.isBluetoothTransport(kAudioDeviceTransportTypeBluetooth))
+        XCTAssertTrue(LowLatencyAudioUnit.isBluetoothTransport(kAudioDeviceTransportTypeBluetoothLE))
+        XCTAssertFalse(LowLatencyAudioUnit.isBluetoothTransport(kAudioDeviceTransportTypeBuiltIn))
+        XCTAssertFalse(LowLatencyAudioUnit.isBluetoothTransport(kAudioDeviceTransportTypeUSB))
+
+        // Verify crash-recovery marker write + cleanup on a temp path (never mutates user state).
+        let tmpMarker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-hal-crash-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpMarker) }
+
+        let rec = LowLatencyAudioUnit.CrashRecoveryRecord(deviceUID: "nonexistent-test-uid", originalBufferFrames: 512)
+        LowLatencyAudioUnit.writeCrashMarker(rec, to: tmpMarker)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tmpMarker.path))
+
+        // Recovery cleans up the marker gracefully even when the device is unplugged.
+        LowLatencyAudioUnit.recoverAfterCrashIfNeeded(markerURL: tmpMarker)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmpMarker.path))
     }
 }
