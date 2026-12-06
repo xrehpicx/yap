@@ -1,0 +1,2049 @@
+import Accelerate
+import CoreML
+import FluidAudio
+import Foundation
+
+// MARK: - Diarization Output
+
+struct MeetingDiarizationOutput: Sendable {
+    let engine: MeetingDiarizerID
+    let segments: [(speakerId: String, start: Double, end: Double)]
+    let matrix: SpeakerProbabilityMatrix
+    let speakerEmbeddings: [String: [Float]]
+    let processingSeconds: Double
+}
+
+// MARK: - Unified Core ML Diarizer Runner
+
+enum MeetingDiarizerRunner {
+    private static let sr = 16_000
+
+    static func run(
+        engine: MeetingDiarizerID,
+        audio: [Float],
+        audioFileURL: URL? = nil,
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingDiarizationOutput {
+        let t0 = Date()
+        switch engine {
+        case .pyannoteVBx:
+            progress?("Loading PyAnnote Community-1 + VBx diarizer…")
+            var cfg = OfflineDiarizerConfig.default
+            cfg.segmentation.minDurationOn = 0.10
+            cfg.segmentation.minDurationOff = 0.08
+            let manager = OfflineDiarizerManager(config: cfg)
+            let mlCfg = MLModelConfiguration()
+            mlCfg.computeUnits = computeUnits
+            try await manager.prepareModels(configuration: mlCfg)
+            progress?("Diarizing speakers (PyAnnote + VBx)…")
+            let result: DiarizationResult
+            if let url = audioFileURL {
+                result = try await manager.process(url)
+            } else {
+                result = try await manager.process(audio: audio)
+            }
+            let segs = result.segments
+                .filter { $0.endTimeSeconds > $0.startTimeSeconds }
+                .map { (speakerId: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds)) }
+            let matrix = SpeakerProbabilityMatrix.fromSegments(segs, frameDurationSeconds: 0.01)
+            return MeetingDiarizationOutput(
+                engine: engine,
+                segments: segs,
+                matrix: matrix,
+                speakerEmbeddings: result.speakerDatabase ?? [:],
+                processingSeconds: Date().timeIntervalSince(t0)
+            )
+
+        case .nemotron3Offline:
+            progress?("Loading NVIDIA Nemotron 3 Diarizer…")
+            let cfg = Nemotron3Config.offline
+            let models = try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+            let diarizer = Nemotron3Diarizer(config: cfg, models: models)
+            progress?("Diarizing speakers (Nemotron 3)…")
+            let (probs, frameCount) = try diarizer.processComplete(audio)
+            let dt = Double(cfg.outputFrameSeconds)
+            let rawSegs = hysteresisSegments(
+                probabilities: probs, frameCount: frameCount, numSpeakers: cfg.numSpeakers,
+                frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.05)
+            let activeSlots = Array(Set(rawSegs.map(\.speakerIndex))).sorted()
+            var matrix = compactProbabilityMatrix(
+                probs: probs, frameCount: frameCount, totalSpeakers: cfg.numSpeakers,
+                activeSlots: activeSlots, frameDurationSeconds: dt)
+            let embedManager = OfflineDiarizerManager(config: .default)
+            var embMap: [String: [Float]] = [:]
+            if matrix.numSpeakers >= 2, (try? await embedManager.prepareModels()) != nil {
+                let verified = await verifyLongTurnsWithEmbeddings(
+                    audio: audio, matrix: matrix, embedManager: embedManager)
+                matrix = verified.matrix
+                embMap = verified.embeddings
+            }
+            let finalSegs = extractHysteresisSegments(from: matrix)
+            return MeetingDiarizationOutput(
+                engine: engine,
+                segments: finalSegs,
+                matrix: matrix,
+                speakerEmbeddings: embMap,
+                processingSeconds: Date().timeIntervalSince(t0)
+            )
+
+        case .nemotron3Rolling:
+            return try await runNemotron3AdaptiveRolling(
+                audio: audio, computeUnits: computeUnits, progress: progress)
+
+        case .sortformerOffline:
+            progress?("Loading NVIDIA Sortformer v2.1 Offline…")
+            let cfg = OfflineSortformerConfig.offlineV2_1
+            let diarizer = OfflineSortformerDiarizer(config: cfg)
+            try await diarizer.initializeFromHuggingFace(computeUnits: computeUnits)
+            progress?("Diarizing speakers (Sortformer v2.1)…")
+            let timeline = try diarizer.processComplete(audio)
+            let preds = timeline.finalizedPredictions
+            let numSpk = cfg.numSpeakers
+            let frameDur = Double(cfg.frameDurationSeconds)
+            let frameCount = numSpk > 0 ? preds.count / numSpk : 0
+            var segs: [(speakerId: String, start: Double, end: Double)] = []
+            var activeSlots: [Int] = []
+            for s in 0..<numSpk {
+                if let speaker = timeline.speakers[s] {
+                    let sSegs = speaker.finalizedSegments
+                    if !sSegs.isEmpty { activeSlots.append(s) }
+                    for seg in sSegs where seg.endTime > seg.startTime {
+                        segs.append((
+                            speakerId: "SPEAKER_\(String(format: "%02d", s))",
+                            start: Double(seg.startTime),
+                            end: Double(seg.endTime)
+                        ))
+                    }
+                }
+            }
+            segs.sort { $0.start < $1.start }
+            let matrix = compactProbabilityMatrix(
+                probs: preds, frameCount: frameCount, totalSpeakers: numSpk,
+                activeSlots: activeSlots, frameDurationSeconds: frameDur)
+            return MeetingDiarizationOutput(
+                engine: engine,
+                segments: segs,
+                matrix: matrix,
+                speakerEmbeddings: [:],
+                processingSeconds: Date().timeIntervalSince(t0)
+            )
+
+        case .lseend:
+            progress?("Loading LS-EEND Diarizer…")
+            let diarizer = try await LSEENDDiarizer(variant: .ami, stepSize: .step100ms)
+            progress?("Diarizing speakers (LS-EEND)…")
+            let timeline = try diarizer.processComplete(audio)
+            let preds = timeline.finalizedPredictions
+            let numSpk = diarizer.numSpeakers ?? 4
+            let frameDur = 1.0 / (diarizer.modelFrameHz ?? 10.0)
+            let frameCount = numSpk > 0 ? preds.count / numSpk : 0
+            var segs: [(speakerId: String, start: Double, end: Double)] = []
+            var activeSlots: [Int] = []
+            for s in 0..<numSpk {
+                if let speaker = timeline.speakers[s] {
+                    let sSegs = speaker.finalizedSegments
+                    if !sSegs.isEmpty { activeSlots.append(s) }
+                    for seg in sSegs where seg.endTime > seg.startTime {
+                        segs.append((
+                            speakerId: "SPEAKER_\(String(format: "%02d", s))",
+                            start: Double(seg.startTime),
+                            end: Double(seg.endTime)
+                        ))
+                    }
+                }
+            }
+            segs.sort { $0.start < $1.start }
+            let matrix = compactProbabilityMatrix(
+                probs: preds, frameCount: frameCount, totalSpeakers: numSpk,
+                activeSlots: activeSlots, frameDurationSeconds: frameDur)
+            return MeetingDiarizationOutput(
+                engine: engine,
+                segments: segs,
+                matrix: matrix,
+                speakerEmbeddings: [:],
+                processingSeconds: Date().timeIntervalSince(t0)
+            )
+        }
+    }
+
+    // MARK: - Hysteresis Segmentation (Eliminates Conservative High-Miss Thresholding)
+
+    struct RawSpeakerSegment: Sendable {
+        let speakerIndex: Int
+        let start: Double
+        let end: Double
+    }
+
+    static func hysteresisSegments(
+        probabilities: [Float],
+        frameCount: Int,
+        numSpeakers: Int,
+        frameSeconds: Double = 0.01,
+        onset: Float = 0.35,
+        offset: Float = 0.22,
+        minOn: Double = 0.15,
+        minOff: Double = 0.25,
+        pad: Double = 0.05
+    ) -> [RawSpeakerSegment] {
+        guard frameCount > 0, numSpeakers > 0 else { return [] }
+        let totalDuration = Double(frameCount) * frameSeconds
+        var out: [RawSpeakerSegment] = []
+
+        for s in 0..<numSpeakers {
+            var spans: [(Double, Double)] = []
+            var active = false
+            var startF = 0
+            for f in 0..<frameCount {
+                let p = probabilities[f * numSpeakers + s]
+                if !active {
+                    if p >= onset {
+                        active = true
+                        startF = f
+                    }
+                } else {
+                    if p < offset {
+                        active = false
+                        spans.append((Double(startF) * frameSeconds, Double(f) * frameSeconds))
+                    }
+                }
+            }
+            if active {
+                spans.append((Double(startF) * frameSeconds, totalDuration))
+            }
+            guard !spans.isEmpty else { continue }
+
+            // Fill brief off-gaps shorter than minOff.
+            var merged: [(Double, Double)] = []
+            for sp in spans {
+                if let last = merged.last, sp.0 - last.1 < minOff {
+                    merged[merged.count - 1].1 = max(last.1, sp.1)
+                } else {
+                    merged.append(sp)
+                }
+            }
+            // Drop tiny bursts shorter than minOn and apply symmetric boundary padding.
+            for sp in merged where (sp.1 - sp.0) >= minOn {
+                let s0 = max(0.0, sp.0 - pad)
+                let s1 = min(totalDuration, sp.1 + pad)
+                out.append(RawSpeakerSegment(speakerIndex: s, start: s0, end: s1))
+            }
+        }
+        return out.sorted { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            return a.speakerIndex < b.speakerIndex
+        }
+    }
+
+    static func extractHysteresisSegments(
+        from matrix: SpeakerProbabilityMatrix,
+        onset: Float = 0.35,
+        offset: Float = 0.22,
+        minOn: Double = 0.15,
+        minOff: Double = 0.25,
+        pad: Double = 0.05
+    ) -> [(speakerId: String, start: Double, end: Double)] {
+        let raw = hysteresisSegments(
+            probabilities: matrix.probabilities, frameCount: matrix.numFrames,
+            numSpeakers: matrix.numSpeakers, frameSeconds: matrix.frameDurationSeconds,
+            onset: onset, offset: offset, minOn: minOn, minOff: minOff, pad: pad)
+        return raw.map { (speakerId: matrix.speakerIDs[$0.speakerIndex], start: $0.start, end: $0.end) }
+    }
+
+    // MARK: - Adaptive Offline + Deterministic Rolling Nemotron 3 with Overlap Chaining & Constrained AHC
+
+    /// Adaptive long-form Nemotron 3 diarization:
+    /// 1. Runs fast single-pass offline Nemotron 3 first (~250-400× RT). If active speaker slots < 7,
+    ///    keeps the full-context offline speaker cache (avoids any cross-window over-splitting on 2–6 speaker meetings!)
+    ///    and runs leave-one-out WeSpeaker turn verification.
+    /// 2. If active slots >= 7 (approaching Nemotron 3's 8-speaker slot ceiling) and duration > 5.5 min,
+    ///    escalates to deterministic 5-minute rolling windows (+30 s context each side):
+    ///    - Step A: Concatenated clean non-overlapping speech WeSpeaker embeddings (no 0.4 s tiling!)
+    ///    - Step B: Exact 60 s overlap-region Hungarian cosine linking between consecutive windows (must-link chains)
+    ///    - Step C: Chain-weighted clean embeddings + cannot-link same-window constraints
+    ///    - Step D: Deterministic constrained average-linkage AHC over chains
+    ///    - Step E: Leave-one-out WeSpeaker turn verification to eliminate within-window speaker ping-pong
+    private static func runNemotron3AdaptiveRolling(
+        audio: [Float],
+        computeUnits: MLComputeUnits,
+        progress: (@Sendable (String) -> Void)?
+    ) async throws -> MeetingDiarizationOutput {
+        let t0 = Date()
+        let coreSec = 300.0
+        let ctxSec = 30.0
+        let totalSec = Double(audio.count) / Double(sr)
+
+        progress?("Loading NVIDIA Nemotron 3 + WeSpeaker diarizer…")
+        let cfg = Nemotron3Config.offline
+        let models = try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+        let dt = Double(cfg.outputFrameSeconds)
+
+        // Step 0: Fast single-pass offline probe (retains global speaker cache for <= 6 speakers).
+        progress?("Diarizing speakers (Nemotron 3)…")
+        let offlineDiarizer = Nemotron3Diarizer(config: cfg, models: models)
+        let (offProbs, offFrames) = try offlineDiarizer.processComplete(audio)
+        let offRaw = hysteresisSegments(
+            probabilities: offProbs, frameCount: offFrames, numSpeakers: cfg.numSpeakers,
+            frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.05)
+        let offActiveSlots = Array(Set(offRaw.map(\.speakerIndex))).sorted()
+
+        let embedManager = OfflineDiarizerManager(config: .default)
+        let hasEmbedder = (try? await embedManager.prepareModels()) != nil
+
+        // If well below the 8-speaker ceiling OR shorter than a single window, keep global offline cache + turn check!
+        if offActiveSlots.count < 7 || totalSec <= coreSec + ctxSec {
+            var matrix = compactProbabilityMatrix(
+                probs: offProbs, frameCount: offFrames, totalSpeakers: cfg.numSpeakers,
+                activeSlots: offActiveSlots, frameDurationSeconds: dt)
+            var embMap: [String: [Float]] = [:]
+            if hasEmbedder && matrix.numSpeakers >= 2 {
+                let verified = await verifyLongTurnsWithEmbeddings(
+                    audio: audio, matrix: matrix, embedManager: embedManager)
+                matrix = verified.matrix
+                embMap = verified.embeddings
+            }
+            let segs = extractHysteresisSegments(from: matrix)
+            return MeetingDiarizationOutput(
+                engine: .nemotron3Rolling,
+                segments: segs,
+                matrix: matrix,
+                speakerEmbeddings: embMap,
+                processingSeconds: Date().timeIntervalSince(t0)
+            )
+        }
+
+        // Escalate to deterministic 5-min rolling windows for >= 7 speaker long meetings!
+        struct WindowRun {
+            let index: Int
+            let coreStart: Double
+            let coreEnd: Double
+            let winStart: Double
+            let probs: [Float]
+            let frames: Int
+            let activeSlots: [Int]
+        }
+
+        var windows: [WindowRun] = []
+        var cleanEmbeddings: [String: (emb: [Float], seconds: Double)] = [:]
+        var cleanSpeechSeconds: [String: Double] = [:]
+
+        var coreStart = 0.0
+        var winIdx = 0
+        while coreStart < totalSec {
+            let coreEnd = min(totalSec, coreStart + coreSec)
+            let winStart = max(0.0, coreStart - ctxSec)
+            let winEnd = min(totalSec, coreEnd + ctxSec)
+            let s0 = Int(round(winStart * Double(sr)))
+            let s1 = min(audio.count, Int(round(winEnd * Double(sr))))
+            let slice = Array(audio[s0..<s1])
+
+            progress?("Diarizing window \(winIdx + 1) (\(MeetingFormatting.clock(coreStart))–\(MeetingFormatting.clock(coreEnd)))…")
+            let diarizer = Nemotron3Diarizer(config: cfg, models: models)
+            let (probs, frames) = try diarizer.processComplete(slice)
+            let rawSegs = hysteresisSegments(
+                probabilities: probs, frameCount: frames, numSpeakers: cfg.numSpeakers,
+                frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.0)
+            let activeSlots = Array(Set(rawSegs.map(\.speakerIndex))).sorted()
+            windows.append(WindowRun(
+                index: winIdx, coreStart: coreStart, coreEnd: coreEnd,
+                winStart: winStart, probs: probs, frames: frames, activeSlots: activeSlots))
+
+            // Step A: Extract clean non-overlapping speech buffer (up to 12 s) per sorted slot and embed as ONE span.
+            for slot in activeSlots {
+                let key = "\(winIdx):\(slot)"
+                let (cleanAudio, cleanSec) = extractCleanConcatenatedSpeech(
+                    audio: slice, probs: probs, frameCount: frames, numSpeakers: cfg.numSpeakers,
+                    targetSlot: slot, frameSeconds: dt, maxSeconds: 12.0)
+                cleanSpeechSeconds[key] = cleanSec
+                if hasEmbedder && cleanSec >= 2.0 {
+                    if let emb = await embedConcatenatedAudio(cleanAudio, using: embedManager) {
+                        cleanEmbeddings[key] = (emb, cleanSec)
+                    }
+                }
+            }
+
+            coreStart = coreEnd
+            winIdx += 1
+        }
+
+        // Step B: Cross-window must-link chains via exact 60 s shared-overlap Hungarian probability matching.
+        var parent: [String: String] = [:]
+        var allNodes: [String] = []
+        for w in windows {
+            for slot in w.activeSlots {
+                let k = "\(w.index):\(slot)"
+                parent[k] = k
+                allNodes.append(k)
+            }
+        }
+        func find(_ x: String) -> String {
+            var cur = x
+            while let p = parent[cur], p != cur { cur = p }
+            var c = x
+            while let p = parent[c], p != cur {
+                parent[c] = cur
+                c = p
+            }
+            return cur
+        }
+        func union(_ a: String, _ b: String) {
+            let ra = find(a), rb = find(b)
+            if ra != rb {
+                if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+            }
+        }
+
+        if windows.count >= 2 {
+            for i in 0..<(windows.count - 1) {
+                let wa = windows[i]
+                let wb = windows[i + 1]
+                let ovStart = max(wa.winStart, wb.winStart)
+                let ovEnd = min(wa.winStart + Double(wa.frames) * dt, wb.winStart + Double(wb.frames) * dt)
+                let ovFrames = Int(floor((ovEnd - ovStart) / dt))
+                guard ovFrames >= 100 else { continue } // >= 1.0 s shared overlap
+
+                let offA = Int(round((ovStart - wa.winStart) / dt))
+                let offB = Int(round((ovStart - wb.winStart) / dt))
+                let S = cfg.numSpeakers
+                var simMatrix = [Double](repeating: 0, count: S * S)
+                var coActiveMatrix = [Double](repeating: 0, count: S * S)
+
+                for a in wa.activeSlots {
+                    for b in wb.activeSlots {
+                        var dot: Double = 0
+                        var normA: Double = 0
+                        var normB: Double = 0
+                        var coAct: Double = 0
+                        for f in 0..<ovFrames {
+                            let fa = offA + f
+                            let fb = offB + f
+                            guard fa >= 0 && fa < wa.frames && fb >= 0 && fb < wb.frames else { continue }
+                            let pa = Double(wa.probs[fa * S + a])
+                            let pb = Double(wb.probs[fb * S + b])
+                            dot += pa * pb
+                            normA += pa * pa
+                            normB += pb * pb
+                            coAct += min(pa, pb) * dt
+                        }
+                        let denom = sqrt(normA * normB)
+                        simMatrix[a * S + b] = denom > 1e-6 ? (dot / denom) : 0.0
+                        coActiveMatrix[a * S + b] = coAct
+                    }
+                }
+
+                // Exact Hungarian assignment on S×S (S=8) maximizing overlap cosine similarity.
+                let scale = 10_000.0
+                var cost = [Int](repeating: Int(scale), count: S * S)
+                for a in 0..<S {
+                    for b in 0..<S {
+                        cost[a * S + b] = Int(((1.0 - simMatrix[a * S + b]) * scale).rounded())
+                    }
+                }
+                let assign = Self.solveHungarian(costSquare: cost, n: S)
+                for a in wa.activeSlots {
+                    let b = assign[a]
+                    guard wb.activeSlots.contains(b) else { continue }
+                    if simMatrix[a * S + b] >= 0.60 && coActiveMatrix[a * S + b] >= 1.5 {
+                        let keyA = "\(wa.index):\(a)"
+                        let keyB = "\(wb.index):\(b)"
+                        // Guard against merging a contaminated slot (e.g. two similar voices merged
+                        // inside one window) by requiring WeSpeaker embedding agreement when available.
+                        if let eA = cleanEmbeddings[keyA]?.emb, let eB = cleanEmbeddings[keyB]?.emb {
+                            if cosineSimilarity(eA, eB) >= 0.55 {
+                                union(keyA, keyB)
+                            }
+                        } else {
+                            union(keyA, keyB)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step C: Build deterministic chains with clean-speech-weighted centroid embeddings & occupied windows.
+        struct Chain {
+            let root: String
+            var members: [String]
+            var windows: Set<Int>
+            var embedding: [Float]?
+            var cleanSeconds: Double
+        }
+
+        var grouped: [String: [String]] = [:]
+        for node in allNodes {
+            grouped[find(node), default: []].append(node)
+        }
+        let chains: [Chain] = grouped.keys.sorted().map { root in
+            let members = grouped[root]!.sorted()
+            var winSet: Set<Int> = []
+            var weightedSum: [Float] = []
+            var totalClean = 0.0
+            for m in members {
+                if let w = Int(m.split(separator: ":")[0]) { winSet.insert(w) }
+                totalClean += cleanSpeechSeconds[m] ?? 0
+                if let (emb, sec) = cleanEmbeddings[m] {
+                    if weightedSum.isEmpty { weightedSum = [Float](repeating: 0, count: emb.count) }
+                    let w = Float(sec)
+                    for i in 0..<emb.count { weightedSum[i] += emb[i] * w }
+                }
+            }
+            let centroid = weightedSum.isEmpty ? nil : l2Normalize(weightedSum)
+            return Chain(root: root, members: members, windows: winSet, embedding: centroid, cleanSeconds: totalClean)
+        }
+
+        // Step D: Deterministic constrained average-linkage AHC over strong chains (cleanSeconds >= 5.0 s).
+        struct Cluster {
+            var chains: [Chain]
+            var windows: Set<Int>
+            var embeddings: [(emb: [Float], weight: Double)]
+            var totalClean: Double
+        }
+
+        var strongClusters: [Cluster] = []
+        var weakChains: [Chain] = []
+        for ch in chains {
+            if let emb = ch.embedding, ch.cleanSeconds >= 5.0 {
+                strongClusters.append(Cluster(
+                    chains: [ch], windows: ch.windows,
+                    embeddings: [(emb, ch.cleanSeconds)], totalClean: ch.cleanSeconds))
+            } else {
+                weakChains.append(ch)
+            }
+        }
+
+        let mergeThreshold: Float = 0.60
+        while strongClusters.count > 1 {
+            var bestI = -1
+            var bestJ = -1
+            var bestSim: Float = mergeThreshold
+            for i in 0..<strongClusters.count {
+                for j in (i + 1)..<strongClusters.count {
+                    // Cannot-link constraint: two chains sharing a window came from distinct local slots.
+                    if !strongClusters[i].windows.isDisjoint(with: strongClusters[j].windows) { continue }
+                    // Average-linkage cosine similarity across chain embeddings.
+                    var simSum: Float = 0
+                    var pairs = 0
+                    for ea in strongClusters[i].embeddings {
+                        for eb in strongClusters[j].embeddings {
+                            simSum += cosineSimilarity(ea.emb, eb.emb)
+                            pairs += 1
+                        }
+                    }
+                    let avgSim = pairs > 0 ? simSum / Float(pairs) : -1
+                    if avgSim > bestSim {
+                        bestSim = avgSim
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            guard bestI >= 0, bestJ >= 0 else { break }
+            strongClusters[bestI].chains.append(contentsOf: strongClusters[bestJ].chains)
+            strongClusters[bestI].windows.formUnion(strongClusters[bestJ].windows)
+            strongClusters[bestI].embeddings.append(contentsOf: strongClusters[bestJ].embeddings)
+            strongClusters[bestI].totalClean += strongClusters[bestJ].totalClean
+            strongClusters.remove(at: bestJ)
+        }
+
+        // Attach smaller chains (>= 0.52 cosine to an allowed cluster), else promote only if cleanSeconds >= 2.0 s.
+        for ch in weakChains {
+            if let emb = ch.embedding {
+                var bestIdx = -1
+                var bestSim: Float = 0.52
+                for i in 0..<strongClusters.count {
+                    if !strongClusters[i].windows.isDisjoint(with: ch.windows) { continue }
+                    let centroid = averageNormalizedEmbedding(strongClusters[i].embeddings.map(\.emb))
+                    if let centroid {
+                        let sim = cosineSimilarity(emb, centroid)
+                        if sim > bestSim {
+                            bestSim = sim
+                            bestIdx = i
+                        }
+                    }
+                }
+                if bestIdx >= 0 {
+                    strongClusters[bestIdx].chains.append(ch)
+                    strongClusters[bestIdx].windows.formUnion(ch.windows)
+                    strongClusters[bestIdx].embeddings.append((emb, ch.cleanSeconds))
+                    strongClusters[bestIdx].totalClean += ch.cleanSeconds
+                    continue
+                }
+            }
+            if ch.cleanSeconds >= 2.0 {
+                let embs = ch.embedding.map { [($0, ch.cleanSeconds)] } ?? []
+                strongClusters.append(Cluster(
+                    chains: [ch], windows: ch.windows, embeddings: embs, totalClean: ch.cleanSeconds))
+            }
+        }
+
+        // Map every local node -> global speaker index (ordered deterministically by earliest appearance).
+        var localToGlobal: [String: Int] = [:]
+        for (gIdx, cl) in strongClusters.enumerated() {
+            for ch in cl.chains {
+                for m in ch.members {
+                    localToGlobal[m] = gIdx
+                }
+            }
+        }
+
+        let totalFrames = Int(ceil(totalSec / dt)) + 1
+        let G = max(1, strongClusters.count)
+        var globalProbs = [Float](repeating: 0, count: totalFrames * G)
+        let globalIDs = (0..<G).map { "SPEAKER_\(String(format: "%02d", $0))" }
+
+        for wr in windows {
+            let startF = Int(round((wr.coreStart - wr.winStart) / dt))
+            let endF = min(wr.frames, Int(round((wr.coreEnd - wr.winStart) / dt)))
+            for f in max(0, startF)..<endF {
+                let globalTime = wr.winStart + Double(f) * dt
+                let gf = Int(round(globalTime / dt))
+                guard gf >= 0 && gf < totalFrames else { continue }
+                for slot in wr.activeSlots {
+                    guard let gIdx = localToGlobal["\(wr.index):\(slot)"] else { continue }
+                    let p = wr.probs[f * cfg.numSpeakers + slot]
+                    globalProbs[gf * G + gIdx] = max(globalProbs[gf * G + gIdx], p)
+                }
+            }
+        }
+
+        var matrix = SpeakerProbabilityMatrix(
+            speakerIDs: globalIDs, frameDurationSeconds: dt, probabilities: globalProbs)
+
+        // Step E: Leave-one-out WeSpeaker turn verification (eliminates within-window male/male ping-pong!).
+        var embMap: [String: [Float]] = [:]
+        if hasEmbedder && G >= 2 {
+            let verified = await verifyLongTurnsWithEmbeddings(
+                audio: audio, matrix: matrix, embedManager: embedManager)
+            matrix = verified.matrix
+            embMap = verified.embeddings
+        } else {
+            for (g, cl) in strongClusters.enumerated() {
+                if let avg = averageNormalizedEmbedding(cl.embeddings.map(\.emb)) {
+                    embMap[globalIDs[g]] = avg
+                }
+            }
+        }
+
+        let segs = extractHysteresisSegments(from: matrix)
+        return MeetingDiarizationOutput(
+            engine: .nemotron3Rolling,
+            segments: segs,
+            matrix: matrix,
+            speakerEmbeddings: embMap,
+            processingSeconds: Date().timeIntervalSince(t0)
+        )
+    }
+
+    // MARK: - Clean Non-Overlapping Speech Extraction & Leave-One-Out Turn Verification
+
+    /// Extracts strictly non-overlapping clean speech for `targetSlot` (`P[t,s] >= 0.6` and every
+    /// other speaker `<= 0.2`, runs >= 0.5 s trimmed 50 ms each end), concatenated longest-first up
+    /// to `maxSeconds` so WeSpeaker sees real continuous speech without tiling artifacts.
+    private static func extractCleanConcatenatedSpeech(
+        audio: [Float],
+        probs: [Float],
+        frameCount: Int,
+        numSpeakers: Int,
+        targetSlot: Int,
+        frameSeconds: Double,
+        startFrame: Int = 0,
+        endFrame: Int? = nil,
+        maxSeconds: Double = 12.0
+    ) -> (samples: [Float], cleanSeconds: Double) {
+        let fLo = max(0, startFrame)
+        let fHi = min(frameCount, endFrame ?? frameCount)
+        guard fHi > fLo else { return ([], 0) }
+
+        var runs: [(s0: Int, s1: Int)] = []
+        var runStart: Int?
+        for f in fLo..<fHi {
+            let base = f * numSpeakers
+            let pTarget = probs[base + targetSlot]
+            var clean = pTarget >= 0.60
+            if clean {
+                for other in 0..<numSpeakers where other != targetSlot {
+                    if probs[base + other] > 0.20 {
+                        clean = false
+                        break
+                    }
+                }
+            }
+            if clean {
+                if runStart == nil { runStart = f }
+            } else if let rs = runStart {
+                let dur = Double(f - rs) * frameSeconds
+                if dur >= 0.50 { runs.append((rs, f)) }
+                runStart = nil
+            }
+        }
+        if let rs = runStart {
+            let dur = Double(fHi - rs) * frameSeconds
+            if dur >= 0.50 { runs.append((rs, fHi)) }
+        }
+        guard !runs.isEmpty else { return ([], 0) }
+
+        // Sort longest runs first (deterministic tie-break by start frame).
+        runs.sort { a, b in
+            let la = a.s1 - a.s0, lb = b.s1 - b.s0
+            return la != lb ? la > lb : a.s0 < b.s0
+        }
+
+        let trimFrames = max(1, Int(round(0.05 / frameSeconds)))
+        let maxSamples = Int(maxSeconds * Double(sr))
+        var concat: [Float] = []
+        concat.reserveCapacity(min(maxSamples, sr * 12))
+        var totalCleanSec = 0.0
+
+        for run in runs {
+            let a = run.s0 + trimFrames
+            let b = run.s1 - trimFrames
+            guard b > a else { continue }
+            let dur = Double(b - a) * frameSeconds
+            totalCleanSec += dur
+            if concat.count < maxSamples {
+                let s0 = max(0, Int(round(Double(a) * frameSeconds * Double(sr))))
+                let s1 = min(audio.count, Int(round(Double(b) * frameSeconds * Double(sr))))
+                if s1 > s0 {
+                    let take = min(s1 - s0, maxSamples - concat.count)
+                    concat.append(contentsOf: audio[s0..<(s0 + take)])
+                }
+            }
+        }
+        return (concat, totalCleanSec)
+    }
+
+    private static func embedConcatenatedAudio(
+        _ samples: [Float],
+        using manager: OfflineDiarizerManager
+    ) async -> [Float]? {
+        let dur = Double(samples.count) / Double(sr)
+        guard dur >= 1.5 else { return nil }
+        guard let embs = try? await manager.embedSpans(
+            audioSource: ArrayAudioSampleSource(samples: samples),
+            spans: [0.0..<dur]),
+            let first = embs.first, !first.isEmpty
+        else { return nil }
+        return l2Normalize(first)
+    }
+
+    /// Leave-one-out WeSpeaker turn verification (§3):
+    /// Detects within-window speaker swaps / male-male ping-pong on turns >= 2.5 s by embedding
+    /// each turn's clean audio and comparing against leave-one-out centroids of every speaker with
+    /// >= 6 s of clean speech. Moves frames in `P[t,s]` only when another speaker beats current by
+    /// >= 0.09 cosine AND scores >= 0.50.
+    private static func verifyLongTurnsWithEmbeddings(
+        audio: [Float],
+        matrix: SpeakerProbabilityMatrix,
+        embedManager: OfflineDiarizerManager,
+        minTurnSeconds: Double = 3.0,
+        minCentroidSeconds: Double = 10.0,
+        margin: Float = 0.16,
+        minAcceptScore: Float = 0.62
+    ) async -> (matrix: SpeakerProbabilityMatrix, embeddings: [String: [Float]]) {
+        let F = matrix.numFrames
+        let S = matrix.numSpeakers
+        let dt = matrix.frameDurationSeconds
+        guard F > 0, S >= 2 else { return (matrix, [:]) }
+
+        // Build dominant-speaker turns from smoothed argmax.
+        struct TurnInfo {
+            let speaker: Int
+            let startFrame: Int
+            let endFrame: Int
+            var embedding: [Float]?
+            var cleanSeconds: Double
+        }
+
+        var dominant = [Int](repeating: -1, count: F)
+        for f in 0..<F {
+            var bestS = -1
+            var bestP: Float = 0.35
+            let base = f * S
+            for s in 0..<S {
+                let p = matrix.probabilities[base + s]
+                if p > bestP {
+                    bestP = p
+                    bestS = s
+                }
+            }
+            dominant[f] = bestS
+        }
+
+        // Smooth brief <= 0.35 s gaps inside a speaker's turn.
+        let bridgeFrames = Int(round(0.35 / dt))
+        var lastActiveSpk = -1
+        var lastActiveFrame = -1
+        for f in 0..<F {
+            if dominant[f] >= 0 {
+                if dominant[f] == lastActiveSpk && lastActiveFrame >= 0 && (f - lastActiveFrame) <= bridgeFrames {
+                    for g in (lastActiveFrame + 1)..<f { dominant[g] = lastActiveSpk }
+                }
+                lastActiveSpk = dominant[f]
+                lastActiveFrame = f
+            }
+        }
+
+        var turns: [TurnInfo] = []
+        var curSpk = -1
+        var curStart = 0
+        for f in 0..<F {
+            if dominant[f] != curSpk {
+                if curSpk >= 0 {
+                    let dur = Double(f - curStart) * dt
+                    if dur >= minTurnSeconds {
+                        turns.append(TurnInfo(speaker: curSpk, startFrame: curStart, endFrame: f, embedding: nil, cleanSeconds: 0))
+                    }
+                }
+                curSpk = dominant[f]
+                curStart = f
+            }
+        }
+        if curSpk >= 0 && Double(F - curStart) * dt >= minTurnSeconds {
+            turns.append(TurnInfo(speaker: curSpk, startFrame: curStart, endFrame: F, embedding: nil, cleanSeconds: 0))
+        }
+
+        // Embed each qualifying turn using its own clean frames.
+        for i in 0..<turns.count {
+            let t = turns[i]
+            let (clean, sec) = extractCleanConcatenatedSpeech(
+                audio: audio, probs: matrix.probabilities, frameCount: F, numSpeakers: S,
+                targetSlot: t.speaker, frameSeconds: dt,
+                startFrame: t.startFrame, endFrame: t.endFrame, maxSeconds: 10.0)
+            turns[i].cleanSeconds = sec
+            if sec >= 1.8 {
+                turns[i].embedding = await embedConcatenatedAudio(clean, using: embedManager)
+            }
+        }
+
+        // Evaluate each embedded turn against leave-one-out speaker centroids.
+        var updatedProbs = matrix.probabilities
+        var reassigned = 0
+        for i in 0..<turns.count {
+            guard let turnEmb = turns[i].embedding else { continue }
+            let cur = turns[i].speaker
+
+            // Compute leave-one-out centroids for all speakers with >= minCentroidSeconds of OTHER clean speech.
+            var centroids: [Int: [Float]] = [:]
+            for s in 0..<S {
+                var sum: [Float] = []
+                var totSec = 0.0
+                for j in 0..<turns.count where j != i && turns[j].speaker == s {
+                    guard let e = turns[j].embedding else { continue }
+                    if sum.isEmpty { sum = [Float](repeating: 0, count: e.count) }
+                    let w = Float(turns[j].cleanSeconds)
+                    for k in 0..<e.count { sum[k] += e[k] * w }
+                    totSec += turns[j].cleanSeconds
+                }
+                if totSec >= minCentroidSeconds && !sum.isEmpty {
+                    centroids[s] = l2Normalize(sum)
+                }
+            }
+
+            guard let curCentroid = centroids[cur] else { continue }
+            let curScore = cosineSimilarity(turnEmb, curCentroid)
+            var bestOther = -1
+            var bestOtherScore: Float = -1
+            for s in 0..<S where s != cur {
+                if let c = centroids[s] {
+                    let sc = cosineSimilarity(turnEmb, c)
+                    if sc > bestOtherScore {
+                        bestOtherScore = sc
+                        bestOther = s
+                    }
+                }
+            }
+
+            if bestOther >= 0 && bestOtherScore >= minAcceptScore && (bestOtherScore - curScore) >= margin {
+                // Move this turn's probabilities from `cur` column to `bestOther` column!
+                for f in turns[i].startFrame..<turns[i].endFrame {
+                    let base = f * S
+                    let pCur = updatedProbs[base + cur]
+                    if pCur > 0.25 {
+                        updatedProbs[base + bestOther] = max(updatedProbs[base + bestOther], pCur)
+                        updatedProbs[base + cur] = min(updatedProbs[base + cur], 0.05)
+                    }
+                }
+                reassigned += 1
+            }
+        }
+        if reassigned > 0 {
+            Log.info("meeting-diarizer: WeSpeaker turn check reassigned \(reassigned) long turn(s)")
+        }
+
+        // Compute final speaker embeddings map.
+        var embMap: [String: [Float]] = [:]
+        for s in 0..<S {
+            let embs = turns.filter { $0.speaker == s }.compactMap(\.embedding)
+            if let avg = averageNormalizedEmbedding(embs) {
+                embMap[matrix.speakerIDs[s]] = avg
+            }
+        }
+
+        let newMatrix = SpeakerProbabilityMatrix(
+            speakerIDs: matrix.speakerIDs, frameDurationSeconds: dt, probabilities: updatedProbs)
+        return (newMatrix, embMap)
+    }
+
+    private static func compactProbabilityMatrix(
+        probs: [Float], frameCount: Int, totalSpeakers: Int, activeSlots: [Int], frameDurationSeconds: Double
+    ) -> SpeakerProbabilityMatrix {
+        guard frameCount > 0, !activeSlots.isEmpty else {
+            return SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: frameDurationSeconds, probabilities: [])
+        }
+        let ids = activeSlots.map { "SPEAKER_\(String(format: "%02d", $0))" }
+        let S = activeSlots.count
+        var compact = [Float](repeating: 0, count: frameCount * S)
+        for f in 0..<frameCount {
+            let srcBase = f * totalSpeakers
+            let dstBase = f * S
+            for (i, slot) in activeSlots.enumerated() {
+                compact[dstBase + i] = probs[srcBase + slot]
+            }
+        }
+        return SpeakerProbabilityMatrix(speakerIDs: ids, frameDurationSeconds: frameDurationSeconds, probabilities: compact)
+    }
+
+    private static func l2Normalize(_ v: [Float]) -> [Float] {
+        var normSq: Float = 0
+        vDSP_svesq(v, 1, &normSq, vDSP_Length(v.count))
+        let norm = max(1e-8, normSq.squareRoot())
+        var inv = 1.0 / norm
+        var out = [Float](repeating: 0, count: v.count)
+        vDSP_vsmul(v, 1, &inv, &out, 1, vDSP_Length(v.count))
+        return out
+    }
+
+    private static func averageNormalizedEmbedding(_ embs: [[Float]]) -> [Float]? {
+        guard let first = embs.first, !first.isEmpty else { return nil }
+        let d = first.count
+        var sum = [Float](repeating: 0, count: d)
+        var count = 0
+        for e in embs where e.count == d {
+            let norm = l2Normalize(e)
+            for i in 0..<d { sum[i] += norm[i] }
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return l2Normalize(sum)
+    }
+
+    /// Exact O(n^3) Hungarian algorithm for square `n x n` cost matrices (used for 8x8 overlap slot matching).
+    static func solveHungarian(costSquare: [Int], n: Int) -> [Int] {
+        guard n > 0 else { return [] }
+        let inf = Int.max / 4
+        var u = [Int](repeating: 0, count: n + 1)
+        var v = [Int](repeating: 0, count: n + 1)
+        var p = [Int](repeating: 0, count: n + 1)
+        var way = [Int](repeating: 0, count: n + 1)
+
+        for i in 1...n {
+            p[0] = i
+            var j0 = 0
+            var minv = [Int](repeating: inf, count: n + 1)
+            var used = [Bool](repeating: false, count: n + 1)
+            repeat {
+                used[j0] = true
+                let i0 = p[j0]
+                var delta = inf
+                var j1 = 0
+                for j in 1...n where !used[j] {
+                    let cur = costSquare[(i0 - 1) * n + (j - 1)] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+                for j in 0...n {
+                    if used[j] {
+                        u[p[j]] += delta
+                        v[j] -= delta
+                    } else {
+                        minv[j] -= delta
+                    }
+                }
+                j0 = j1
+            } while p[j0] != 0
+
+            repeat {
+                let j1 = way[j0]
+                p[j0] = p[j1]
+                j0 = j1
+            } while j0 != 0
+        }
+
+        var ans = [Int](repeating: 0, count: n)
+        for j in 1...n where p[j] > 0 {
+            ans[p[j] - 1] = j - 1
+        }
+        return ans
+    }
+
+    private static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return -1 }
+        var dot: Float = 0
+        vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(a.count))
+        return dot
+    }
+}
+
+// MARK: - Long-Form Word-Timestamped ASR Runner
+
+enum MeetingASREngineID: String, CaseIterable, Codable, Sendable {
+    case fluidPro = "fluid-speech-pro"
+    case parakeetV3 = "parakeet-v3"
+    case parakeetUltra = "parakeet-ultra"
+    case parakeetV2 = "parakeet-v2"
+    case nemotronLite = "nemotron-lite"
+    /// Optional local MLX multilingual engine (Qwen3-ASR-0.6B-8bit) for Hinglish & multilingual meetings.
+    case mlxQwen3ASR = "mlx-qwen3-asr"
+
+    var isNativeCoreML: Bool {
+        self != .mlxQwen3ASR
+    }
+
+    var displayName: String {
+        switch self {
+        case .fluidPro: return "Fluid Speech Pro (Core ML)"
+        case .parakeetV3: return "Parakeet v3 (Core ML)"
+        case .parakeetUltra: return "Parakeet Ultra (Core ML)"
+        case .parakeetV2: return "Parakeet v2 English (Core ML)"
+        case .nemotronLite: return "Nemotron 3.5 Lite (Core ML)"
+        case .mlxQwen3ASR: return "Qwen3-ASR 0.6B Multilingual / Hinglish (MLX)"
+        }
+    }
+}
+
+/// Speech unit cut from the union of acoustic energy/VAD and diarizer activity (never dropping
+/// diarizer-missed speech!) for turn-guided multilingual ASR (`Qwen3-ASR-0.6B-8bit`).
+struct MultilingualSpeechUnit: Codable, Sendable {
+    let start: Double
+    let end: Double
+    let dominantSpeakerId: String
+    let purity: Float
+}
+
+enum MeetingASRRunner {
+    private static let sr = 16_000
+
+    /// Energy-valley chunker: splits long audio into <= `maxChunkSeconds` pieces, picking the
+    /// quietest 40 ms window in the final `searchSeconds` of each chunk so words are never cut in half.
+    static func splitAtQuietValleys(
+        _ samples: [Float],
+        maxChunkSeconds: Double = 28.0,
+        searchSeconds: Double = 6.0,
+        minChunkSeconds: Double = 1.0
+    ) -> [(offsetSeconds: Double, samples: [Float])] {
+        guard !samples.isEmpty else { return [] }
+        let maxLen = Int(maxChunkSeconds * Double(sr))
+        if samples.count <= maxLen {
+            return [(0.0, samples)]
+        }
+        let searchLen = Int(searchSeconds * Double(sr))
+        let winLen = Int(0.04 * Double(sr))
+        let minLen = Int(minChunkSeconds * Double(sr))
+
+        var chunks: [(Double, [Float])] = []
+        var start = 0
+        while samples.count - start > maxLen {
+            let hi = start + maxLen
+            let lo = max(start + minLen, hi - searchLen)
+            var bestCut = hi
+            var bestEnergy = Double.infinity
+
+            let step = 160
+            var pos = lo
+            while pos + winLen <= hi {
+                var e: Float = 0
+                samples.withUnsafeBufferPointer { buf in
+                    vDSP_svesq(buf.baseAddress! + pos, 1, &e, vDSP_Length(winLen))
+                }
+                if Double(e) < bestEnergy {
+                    bestEnergy = Double(e)
+                    bestCut = pos + winLen / 2
+                }
+                pos += step
+            }
+            chunks.append((Double(start) / Double(sr), Array(samples[start..<bestCut])))
+            start = bestCut
+        }
+        if start < samples.count {
+            chunks.append((Double(start) / Double(sr), Array(samples[start..<samples.count])))
+        }
+        return chunks
+    }
+
+    static func hasSpeechEnergy(_ samples: [Float], thresholdRMS: Float = 0.0035) -> Bool {
+        guard !samples.isEmpty else { return false }
+        let frame = 320
+        let n = samples.count / frame
+        guard n > 0 else { return false }
+        var active = 0
+        samples.withUnsafeBufferPointer { buf in
+            for f in 0..<n {
+                var rms: Float = 0
+                vDSP_rmsqv(buf.baseAddress! + f * frame, 1, &rms, vDSP_Length(frame))
+                if rms >= thresholdRMS {
+                    active += 1
+                    if active >= 3 { return }
+                }
+            }
+        }
+        return active >= 3
+    }
+
+    /// Builds non-overlapping speech units covering the UNION of acoustic speech energy and
+    /// `max_s P[t,s] > 0.30` (never dropping diarizer-missed speech!), cut at stable speaker
+    /// changes (>= 0.8 s each side), pauses (>= 0.5 s), or <= 20 s max duration.
+    static func buildMultilingualSpeechUnits(
+        audio: [Float],
+        matrix: SpeakerProbabilityMatrix,
+        maxUnitSeconds: Double = 20.0
+    ) -> [MultilingualSpeechUnit] {
+        let totalSec = Double(audio.count) / Double(sr)
+        guard totalSec > 0.1 else { return [] }
+        let frameSec = 0.02
+        let frameSamples = Int(frameSec * Double(sr))
+        let numFrames = audio.count / frameSamples
+        guard numFrames > 0 else { return [] }
+
+        // 1. Speech mask = energy > floor OR diarizer max prob > 0.30.
+        var speechMask = [Bool](repeating: false, count: numFrames)
+        audio.withUnsafeBufferPointer { buf in
+            for f in 0..<numFrames {
+                var rms: Float = 0
+                vDSP_rmsqv(buf.baseAddress! + f * frameSamples, 1, &rms, vDSP_Length(frameSamples))
+                var active = rms >= 0.008
+                if !active && matrix.numSpeakers > 0 && matrix.numFrames > 0 {
+                    let t = (Double(f) + 0.5) * frameSec
+                    let df = min(matrix.numFrames - 1, max(0, Int(t / matrix.frameDurationSeconds)))
+                    let base = df * matrix.numSpeakers
+                    for s in 0..<matrix.numSpeakers {
+                        if matrix.probabilities[base + s] > 0.30 {
+                            active = true
+                            break
+                        }
+                    }
+                }
+                speechMask[f] = active
+            }
+        }
+
+        // Convert speech mask into padded, merged regions (pad 0.18 s, merge gaps < 0.50 s).
+        var regions: [(start: Double, end: Double)] = []
+        var runStart: Int?
+        for f in 0..<numFrames {
+            if speechMask[f] {
+                if runStart == nil { runStart = f }
+            } else if let rs = runStart {
+                let t0 = max(0.0, Double(rs) * frameSec - 0.18)
+                let t1 = min(totalSec, Double(f) * frameSec + 0.18)
+                if let last = regions.last, t0 - last.end < 0.50 {
+                    regions[regions.count - 1].end = max(last.end, t1)
+                } else {
+                    regions.append((t0, t1))
+                }
+                runStart = nil
+            }
+        }
+        if let rs = runStart {
+            let t0 = max(0.0, Double(rs) * frameSec - 0.18)
+            let t1 = totalSec
+            if let last = regions.last, t0 - last.end < 0.50 {
+                regions[regions.count - 1].end = max(last.end, t1)
+            } else {
+                regions.append((t0, t1))
+            }
+        }
+
+        // 2. Cut regions at stable speaker changes (holding >= 0.8 s) and maxUnitSeconds.
+        var units: [MultilingualSpeechUnit] = []
+        let holdFrames = max(1, Int(round(0.8 / max(0.01, matrix.frameDurationSeconds))))
+
+        for reg in regions {
+            guard reg.end - reg.start >= 0.12 else { continue }
+            var cutPoints: [Double] = [reg.start]
+            if matrix.numSpeakers >= 2 && matrix.numFrames > 0 {
+                let dt = matrix.frameDurationSeconds
+                let fLo = max(0, Int(floor(reg.start / dt)))
+                let fHi = min(matrix.numFrames - 1, Int(ceil(reg.end / dt)))
+                if fHi > fLo + holdFrames * 2 {
+                    var dom = [Int](repeating: -1, count: fHi - fLo + 1)
+                    for f in fLo...fHi {
+                        let base = f * matrix.numSpeakers
+                        var bestS = -1
+                        var bestP: Float = 0.25
+                        for s in 0..<matrix.numSpeakers {
+                            let p = matrix.probabilities[base + s]
+                            if p > bestP { bestP = p; bestS = s }
+                        }
+                        dom[f - fLo] = bestS
+                    }
+                    // Detect stable transitions where left and right windows hold different speakers.
+                    var lastCutF = 0
+                    var i = holdFrames
+                    while i < dom.count - holdFrames {
+                        let cur = dom[i]
+                        let prev = dom[i - 1]
+                        if cur >= 0 && prev >= 0 && cur != prev && (i - lastCutF) >= holdFrames {
+                            let leftAgree = (max(0, i - holdFrames)..<i).filter { dom[$0] == prev }.count
+                            let rightAgree = (i..<min(dom.count, i + holdFrames)).filter { dom[$0] == cur }.count
+                            if Double(leftAgree) >= Double(holdFrames) * 0.70 && Double(rightAgree) >= Double(holdFrames) * 0.70 {
+                                cutPoints.append(Double(fLo + i) * dt)
+                                lastCutF = i
+                                i += holdFrames
+                                continue
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+            cutPoints.append(reg.end)
+
+            for k in 0..<(cutPoints.count - 1) {
+                var uStart = cutPoints[k]
+                let uEnd = cutPoints[k + 1]
+                while uEnd - uStart > maxUnitSeconds {
+                    let subEnd = uStart + maxUnitSeconds
+                    units.append(makeSpeechUnit(start: uStart, end: subEnd, matrix: matrix))
+                    uStart = subEnd
+                }
+                if uEnd - uStart >= 0.12 {
+                    units.append(makeSpeechUnit(start: uStart, end: uEnd, matrix: matrix))
+                }
+            }
+        }
+        return units
+    }
+
+    private static func makeSpeechUnit(
+        start: Double, end: Double, matrix: SpeakerProbabilityMatrix
+    ) -> MultilingualSpeechUnit {
+        guard matrix.numSpeakers > 0, matrix.numFrames > 0 else {
+            return MultilingualSpeechUnit(start: start, end: end, dominantSpeakerId: "SPEAKER_00", purity: 1.0)
+        }
+        let means = matrix.meanProbabilities(start: start, end: end)
+        let total = means.reduce(0, +)
+        var bestS = 0
+        var bestV: Float = -1
+        for (i, v) in means.enumerated() where v > bestV {
+            bestV = v
+            bestS = i
+        }
+        let purity = total > 1e-4 ? (bestV / total) : 0.0
+        return MultilingualSpeechUnit(
+            start: start, end: end, dominantSpeakerId: matrix.speakerIDs[bestS], purity: purity)
+    }
+
+    /// Invokes the optional local MLX Qwen3-ASR-0.6B worker over JSON stdout/stdin if installed.
+    static func transcribeWithMLXWorker(
+        audioURL: URL,
+        units: [MultilingualSpeechUnit],
+        matrix: SpeakerProbabilityMatrix,
+        channel: MeetingChannel = .mixed,
+        attributionConfig: MeetingSpeakerAttribution.Config = .default,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) throws -> (words: [MeetingWord], processingSeconds: Double)? {
+        guard let (pythonPath, scriptPath) = locateMultilingualWorker() else {
+            return nil
+        }
+        let t0 = Date()
+        progress?("Transcribing multilingual/Hinglish speech (Qwen3-ASR 0.6B MLX)…")
+
+        let tmpTurns = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-mlx-units-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpTurns) }
+        let payload = units.map { [
+            "speakerId": $0.dominantSpeakerId,
+            "start": $0.start,
+            "end": $0.end,
+            "purity": Double($0.purity),
+        ] as [String: Any] }
+        let reqData = try JSONSerialization.data(withJSONObject: payload)
+        try reqData.write(to: tmpTurns)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = [scriptPath, "--audio", audioURL.path, "--turns", tmpTurns.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        // Drain stderr concurrently so HF download progress bars or library warnings (>64 KB)
+        // can NEVER deadlock the child process on the stderr pipe buffer.
+        let errLock = NSLock()
+        var errTail = Data()
+        let maxErrBytes = 4096
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            errLock.lock()
+            errTail.append(chunk)
+            if errTail.count > maxErrBytes {
+                errTail.removeFirst(errTail.count - maxErrBytes)
+            }
+            errLock.unlock()
+        }
+
+        // Watchdog timeout prevents finalization from hanging indefinitely if MLX stalls.
+        let totalTurnSeconds = units.reduce(0.0) { $0 + max(0, $1.end - $1.start) }
+        let timeoutSeconds = max(300.0, totalTurnSeconds * 3.0)
+        var didTimeout = false
+        let timeoutLock = NSLock()
+        let watchdog = DispatchWorkItem {
+            timeoutLock.lock()
+            didTimeout = true
+            timeoutLock.unlock()
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: watchdog)
+
+        try proc.run()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        watchdog.cancel()
+        errPipe.fileHandleForReading.readabilityHandler = nil
+
+        timeoutLock.lock()
+        let timedOut = didTimeout
+        timeoutLock.unlock()
+        if timedOut {
+            Log.info("meeting-mlx: worker timed out after \(Int(timeoutSeconds))s; falling back to Core ML")
+            return nil
+        }
+        guard proc.terminationStatus == 0 else {
+            errLock.lock()
+            let errText = String(decoding: errTail, as: UTF8.self)
+            errLock.unlock()
+            Log.info("meeting-mlx: worker exited \(proc.terminationStatus): \(errText.suffix(240))")
+            return nil
+        }
+
+        struct WorkerWord: Decodable {
+            let text: String
+            let start: Double
+            let end: Double
+            let speakerId: String
+            let confidence: Float?
+        }
+        struct WorkerOutput: Decodable {
+            let words: [WorkerWord]
+        }
+        let decoded = try JSONDecoder().decode(WorkerOutput.self, from: outData)
+        var words = decoded.words.map { w in
+            MeetingWord(
+                text: w.text, start: w.start, end: w.end,
+                confidence: w.confidence ?? 1.0,
+                speakerId: w.speakerId, channel: channel)
+        }
+        // Refine speaker labels via Viterbi on any impure/overlapping regions.
+        if matrix.numSpeakers >= 2 && !words.isEmpty {
+            let viterbiWords = MeetingSpeakerAttribution.attribute(
+                words: words, matrix: matrix, config: attributionConfig)
+            // Preserve high-purity unit labels (>= 0.85), adopt Viterbi on mixed/overlap units.
+            for i in 0..<words.count {
+                let mid = 0.5 * (words[i].start + words[i].end)
+                let unit = units.first { mid >= $0.start && mid <= $0.end }
+                if let unit, unit.purity >= 0.85 {
+                    words[i].speakerId = unit.dominantSpeakerId
+                    words[i].isOverlap = viterbiWords[i].isOverlap
+                } else {
+                    words[i].speakerId = viterbiWords[i].speakerId
+                    words[i].isOverlap = viterbiWords[i].isOverlap
+                }
+            }
+        }
+        return (words, Date().timeIntervalSince(t0))
+    }
+
+    static func locateMultilingualWorker() -> (python: String, script: String)? {
+        let fm = FileManager.default
+        let envPy = ProcessInfo.processInfo.environment["YAP_MEETING_MLX_PYTHON"]
+        let pyCandidates: [String?] = [
+            envPy,
+            Paths.home.appendingPathComponent(".cache/yap-meeting-eval/.venv/bin/python").path,
+            Paths.support.appendingPathComponent("mlx-venv/bin/python").path,
+        ]
+        guard let py = pyCandidates.compactMap({ $0 }).first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+        let envScript = ProcessInfo.processInfo.environment["YAP_MEETING_MLX_SCRIPT"]
+        let scriptCandidates: [String?] = [
+            envScript,
+            Bundle.main.resourceURL?.appendingPathComponent("meeting-multilingual-asr.py").path,
+            Paths.support.appendingPathComponent("scripts/meeting-multilingual-asr.py").path,
+        ]
+        guard let script = scriptCandidates.compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0) }) else {
+            return nil
+        }
+        return (py, script)
+    }
+
+    /// Transcribes long-form audio into word-level timestamped `MeetingWord`s on the native Core ML path.
+    static func transcribeLongForm(
+        engine: MeetingASREngineID,
+        audio: [Float],
+        channel: MeetingChannel = .mixed,
+        speakerId: String = "SPEAKER_00",
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (words: [MeetingWord], processingSeconds: Double) {
+        let t0 = Date()
+        guard !audio.isEmpty else { return ([], 0) }
+
+        switch engine {
+        case .fluidPro, .parakeetV3, .parakeetUltra, .parakeetV2:
+            let manager = try await loadTDTManager(engine: engine, computeUnits: computeUnits, progress: progress)
+            let chunks = splitAtQuietValleys(audio, maxChunkSeconds: 28.0, searchSeconds: 6.0)
+            var allWords: [MeetingWord] = []
+
+            for (idx, chunk) in chunks.enumerated() {
+                guard hasSpeechEnergy(chunk.samples) else { continue }
+                if chunks.count > 1 && idx % 4 == 0 {
+                    progress?("Transcribing chunk \(idx + 1)/\(chunks.count)…")
+                }
+                var padded = chunk.samples
+                if padded.count < sr {
+                    padded.append(contentsOf: [Float](repeating: 0, count: sr - padded.count))
+                }
+                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+                let res = try await manager.transcribe(padded, decoderState: &state)
+                let chunkWords = extractWords(
+                    from: res, offsetSeconds: chunk.offsetSeconds,
+                    chunkDuration: Double(chunk.samples.count) / Double(sr),
+                    channel: channel, speakerId: speakerId)
+                allWords.append(contentsOf: chunkWords)
+            }
+            return (allWords, Date().timeIntervalSince(t0))
+
+        case .nemotronLite:
+            guard #available(macOS 15, *) else {
+                throw NSError(domain: "Yap", code: 1, userInfo: [NSLocalizedDescriptionKey: "Nemotron Transcribe Lite requires macOS 15+"])
+            }
+            progress?("Loading NVIDIA Nemotron 3.5 Transcribe Lite…")
+            let models = try await NemotronTranscribeLiteModels.downloadAndLoad(computeUnits: computeUnits)
+            let manager = NemotronTranscribeLiteManager(models: models)
+            let coreSec = 240.0
+            let ctxSec = 8.0
+            let totalSec = Double(audio.count) / Double(sr)
+            var allWords: [MeetingWord] = []
+            var coreStart = 0.0
+            var winIndex = 0
+            while coreStart < totalSec {
+                let coreEnd = min(totalSec, coreStart + coreSec)
+                let winStart = max(0.0, coreStart - ctxSec)
+                let winEnd = min(totalSec, coreEnd + ctxSec)
+                let s0 = Int(winStart * Double(sr))
+                let s1 = min(audio.count, Int(winEnd * Double(sr)))
+                let slice = Array(audio[s0..<s1])
+                progress?("Transcribing window \(winIndex + 1) (Nemotron Lite)…")
+                let res = try await manager.transcribe(audio: slice)
+                let rawWords = res.words
+                for i in 0..<rawWords.count {
+                    let wStart = winStart + rawWords[i].start
+                    guard wStart >= coreStart && wStart < coreEnd else { continue }
+                    let nextStart = (i + 1 < rawWords.count) ? (winStart + rawWords[i + 1].start) : (wStart + 0.35)
+                    let wEnd = min(nextStart, wStart + 0.75)
+                    allWords.append(MeetingWord(
+                        text: rawWords[i].text,
+                        start: wStart,
+                        end: max(wStart + 0.04, wEnd),
+                        confidence: 1.0,
+                        speakerId: speakerId,
+                        channel: channel
+                    ))
+                }
+                coreStart = coreEnd
+                winIndex += 1
+            }
+            return (allWords, Date().timeIntervalSince(t0))
+
+        case .mlxQwen3ASR:
+            // Fallback to Fluid Speech Pro if standalone call lacks worker context.
+            return try await transcribeLongForm(
+                engine: .fluidPro, audio: audio, channel: channel, speakerId: speakerId,
+                computeUnits: computeUnits, progress: progress)
+        }
+    }
+
+    static func transcribeByDiarizedTurns(
+        engine: MeetingASREngineID,
+        audio: [Float],
+        turns: [(speakerId: String, start: Double, end: Double)],
+        padSeconds: Double = 0.35,
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (words: [MeetingWord], processingSeconds: Double) {
+        let t0 = Date()
+        guard !audio.isEmpty, !turns.isEmpty else { return ([], 0) }
+        let manager = try await loadTDTManager(
+            engine: engine.isNativeCoreML && engine != .nemotronLite ? engine : .fluidPro,
+            computeUnits: computeUnits, progress: progress)
+
+        var merged: [(speakerId: String, start: Double, end: Double)] = []
+        for t in turns.sorted(by: { $0.start < $1.start }) {
+            if let last = merged.last,
+               last.speakerId == t.speakerId,
+               t.start - last.end <= 0.4,
+               t.end - last.start <= 25.0
+            {
+                merged[merged.count - 1].end = max(last.end, t.end)
+            } else {
+                merged.append(t)
+            }
+        }
+
+        let totalSec = Double(audio.count) / Double(sr)
+        var allWords: [MeetingWord] = []
+        for (idx, turn) in merged.enumerated() {
+            if idx % 10 == 0 {
+                progress?("Transcribing turn \(idx + 1)/\(merged.count)…")
+            }
+            let winStart = max(0.0, turn.start - padSeconds)
+            let winEnd = min(totalSec, turn.end + padSeconds)
+            let s0 = Int(winStart * Double(sr))
+            let s1 = min(audio.count, Int(winEnd * Double(sr)))
+            guard s1 > s0 else { continue }
+            var slice = Array(audio[s0..<s1])
+            guard hasSpeechEnergy(slice) else { continue }
+            if slice.count < sr {
+                slice.append(contentsOf: [Float](repeating: 0, count: sr - slice.count))
+            }
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            let res = try await manager.transcribe(slice, decoderState: &state)
+            let words = extractWords(
+                from: res, offsetSeconds: winStart,
+                chunkDuration: winEnd - winStart,
+                channel: .mixed, speakerId: turn.speakerId)
+            for w in words {
+                let mid = 0.5 * (w.start + w.end)
+                if mid >= turn.start - 0.12 && mid <= turn.end + 0.12 {
+                    allWords.append(w)
+                }
+            }
+        }
+        allWords.sort { $0.start < $1.start }
+        return (allWords, Date().timeIntervalSince(t0))
+    }
+
+    /// Loads a preview-only ASR manager where ALL sub-models (preprocessor, encoder, decoder,
+    /// joint) run strictly off the Neural Engine (`.cpuAndGPU` / `.cpuOnly`) so hold-to-talk
+    /// dictation never experiences ANE contention. Intended to run inside the isolated
+    /// `yap-helper meeting-preview` child process.
+    static func loadPreviewManager() async throws -> AsrManager {
+        if ModelID.fluidPro.isCached {
+            let dir = ModelID.fluidProDirectory
+            let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
+            let gpuCfg = MLModelConfiguration(); gpuCfg.computeUnits = .cpuAndGPU
+            let preprocessor = try MLModel(contentsOf: dir.appendingPathComponent("Preprocessor.mlmodelc"), configuration: cpuCfg)
+            let encoder = try MLModel(contentsOf: dir.appendingPathComponent("Encoder.mlmodelc"), configuration: gpuCfg)
+            let decoder = try MLModel(contentsOf: dir.appendingPathComponent("Decoder.mlmodelc"), configuration: cpuCfg)
+            let joint = try MLModel(contentsOf: dir.appendingPathComponent("JointDecision.mlmodelc"), configuration: cpuCfg)
+            let vocabData = try Data(contentsOf: dir.appendingPathComponent("parakeet_v3_vocab.json"))
+            let rawVocab = try JSONDecoder().decode([String: String].self, from: vocabData)
+            var vocab: [Int: String] = [:]
+            for (k, v) in rawVocab { if let id = Int(k) { vocab[id] = v } }
+            let models = AsrModels(
+                encoder: encoder, preprocessor: preprocessor, decoder: decoder, joint: joint,
+                configuration: cpuCfg, vocabulary: vocab, version: .v3)
+            let manager = AsrManager(config: .default)
+            try await manager.loadModels(models)
+            return manager
+        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        let models = try await AsrModels.downloadAndLoad(
+            configuration: cfg, version: .v2, encoderComputeUnits: .cpuAndGPU)
+        let manager = AsrManager(config: .default)
+        try await manager.loadModels(models)
+        return manager
+    }
+
+    private static func loadTDTManager(
+        engine: MeetingASREngineID,
+        computeUnits: MLComputeUnits,
+        progress: (@Sendable (String) -> Void)?
+    ) async throws -> AsrManager {
+        let modelID: ModelID
+        switch engine {
+        case .fluidPro: modelID = .fluidPro
+        case .parakeetV3: modelID = .v3
+        case .parakeetUltra: modelID = .ultra
+        case .parakeetV2: modelID = .v2
+        default: modelID = .fluidPro
+        }
+        progress?("Loading \(modelID.displayName)…")
+        if modelID == .fluidPro {
+            let dir = ModelID.fluidProDirectory
+            let preCfg = MLModelConfiguration(); preCfg.computeUnits = .cpuOnly
+            let encCfg = MLModelConfiguration(); encCfg.computeUnits = computeUnits
+            let decCfg = MLModelConfiguration(); decCfg.computeUnits = .cpuAndNeuralEngine
+            let preprocessor = try MLModel(contentsOf: dir.appendingPathComponent("Preprocessor.mlmodelc"), configuration: preCfg)
+            let encoder = try MLModel(contentsOf: dir.appendingPathComponent("Encoder.mlmodelc"), configuration: encCfg)
+            let decoder = try MLModel(contentsOf: dir.appendingPathComponent("Decoder.mlmodelc"), configuration: decCfg)
+            let joint = try MLModel(contentsOf: dir.appendingPathComponent("JointDecision.mlmodelc"), configuration: decCfg)
+            let vocabData = try Data(contentsOf: dir.appendingPathComponent("parakeet_v3_vocab.json"))
+            let rawVocab = try JSONDecoder().decode([String: String].self, from: vocabData)
+            var vocab: [Int: String] = [:]
+            for (k, v) in rawVocab { if let id = Int(k) { vocab[id] = v } }
+            let models = AsrModels(
+                encoder: encoder, preprocessor: preprocessor, decoder: decoder, joint: joint,
+                configuration: decCfg, vocabulary: vocab, version: .v3)
+            let manager = AsrManager(config: .default)
+            try await manager.loadModels(models)
+            return manager
+        } else {
+            let version: AsrModelVersion = modelID == .v2 ? .v2 : (modelID == .ultra ? .ultra : .v3)
+            let models = try await AsrModels.downloadAndLoad(version: version, encoderComputeUnits: computeUnits)
+            let manager = AsrManager(config: .default)
+            try await manager.loadModels(models)
+            return manager
+        }
+    }
+
+    private static func extractWords(
+        from res: ASRResult,
+        offsetSeconds: Double,
+        chunkDuration: Double,
+        channel: MeetingChannel,
+        speakerId: String
+    ) -> [MeetingWord] {
+        if let timings = res.tokenTimings, !timings.isEmpty {
+            let wordTimings = buildWordTimings(from: timings)
+            return wordTimings.compactMap { wt in
+                let text = wt.word.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let s = offsetSeconds + max(0, wt.startTime)
+                let e = offsetSeconds + min(chunkDuration + 0.1, max(wt.startTime + 0.04, wt.endTime))
+                return MeetingWord(text: text, start: s, end: e, confidence: res.confidence, speakerId: speakerId, channel: channel)
+            }
+        }
+        let tokens = res.text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return [] }
+        let step = chunkDuration / Double(tokens.count)
+        return tokens.enumerated().map { idx, tok in
+            let s = offsetSeconds + Double(idx) * step
+            return MeetingWord(text: tok, start: s, end: s + step, confidence: res.confidence, speakerId: speakerId, channel: channel)
+        }
+    }
+}
+
+// MARK: - End-to-End Meeting Finalizer
+
+enum MeetingFinalizer {
+    struct Options: Sendable {
+        var asrEngine: MeetingASREngineID = .fluidPro
+        var diarizerEngine: MeetingDiarizerID = .nemotron3Rolling
+        var languageMode: MeetingLanguageMode = .auto
+        var strategy: String = "word-viterbi"
+        var computeUnits: MLComputeUnits = .cpuAndNeuralEngine
+        var excludeDictationSpans: Bool = true
+        var attributionConfig: MeetingSpeakerAttribution.Config = .default
+    }
+
+    static func processSingleChannel(
+        id: String,
+        title: String,
+        audioURL: URL,
+        excludedSpans: [(start: Double, end: Double)] = [],
+        options: Options = Options(),
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let samples = try AudioConverter().resampleAudioFile(path: audioURL.path)
+        return try await processSingleChannelSamples(
+            id: id, title: title, samples: samples, audioSourceURL: audioURL,
+            excludedSpans: excludedSpans, options: options, progress: progress)
+    }
+
+    static func processSingleChannelSamples(
+        id: String,
+        title: String,
+        samples: [Float],
+        audioSourceURL: URL,
+        excludedSpans: [(start: Double, end: Double)] = [],
+        options: Options = Options(),
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let totalStart = Date()
+        let duration = Double(samples.count) / 16_000.0
+
+        let diarization = try await MeetingDiarizerRunner.run(
+            engine: options.diarizerEngine, audio: samples, audioFileURL: audioSourceURL,
+            computeUnits: options.computeUnits, progress: progress)
+
+        let attrStart = Date()
+        var actualEngine = options.asrEngine
+        let asrSeconds: Double
+        let rawAttributedWords: [MeetingWord]
+
+        if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual {
+            let units = MeetingASRRunner.buildMultilingualSpeechUnits(audio: samples, matrix: diarization.matrix)
+            if let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
+                audioURL: audioSourceURL, units: units, matrix: diarization.matrix,
+                channel: .mixed, attributionConfig: options.attributionConfig, progress: progress)
+            {
+                actualEngine = .mlxQwen3ASR
+                asrSeconds = mlxRes.processingSeconds
+                rawAttributedWords = mlxRes.words
+            } else {
+                Log.info("meeting: MLX multilingual worker unavailable; falling back to \(MeetingASREngineID.fluidPro.rawValue)")
+                actualEngine = .fluidPro
+                let res = try await MeetingASRRunner.transcribeLongForm(
+                    engine: .fluidPro, audio: samples, channel: .mixed,
+                    computeUnits: options.computeUnits, progress: progress)
+                asrSeconds = res.processingSeconds
+                rawAttributedWords = MeetingSpeakerAttribution.attribute(
+                    words: res.words, matrix: diarization.matrix, config: options.attributionConfig)
+            }
+        } else if options.strategy == "turn-transcribe" {
+            let res = try await MeetingASRRunner.transcribeByDiarizedTurns(
+                engine: options.asrEngine, audio: samples, turns: diarization.segments,
+                computeUnits: options.computeUnits, progress: progress)
+            asrSeconds = res.processingSeconds
+            rawAttributedWords = res.words
+        } else {
+            let res = try await MeetingASRRunner.transcribeLongForm(
+                engine: options.asrEngine, audio: samples, channel: .mixed,
+                computeUnits: options.computeUnits, progress: progress)
+            asrSeconds = res.processingSeconds
+            rawAttributedWords = MeetingSpeakerAttribution.attribute(
+                words: res.words, matrix: diarization.matrix, config: options.attributionConfig)
+        }
+
+        // Exclude private hold-to-talk dictation / TTS spans in room mode as well as dual-channel.
+        let attributedWords = filterExcludedWords(rawAttributedWords, excludedSpans: excludedSpans)
+        let attrSeconds = Date().timeIntervalSince(attrStart)
+
+        let (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+            from: attributedWords,
+            speakerEmbeddings: diarization.speakerEmbeddings,
+            youSpeakerId: nil,
+            config: options.attributionConfig)
+
+        let totalSeconds = Date().timeIntervalSince(totalStart)
+        var metrics = MeetingQualityMetadata()
+        metrics.durationSeconds = duration
+        metrics.processingSeconds = totalSeconds
+        metrics.asrSeconds = asrSeconds
+        metrics.diarizationSeconds = diarization.processingSeconds
+        metrics.attributionSeconds = attrSeconds
+        metrics.rtfx = totalSeconds > 0 ? duration / totalSeconds : 0
+        metrics.peakMemoryMB = ProcessMemory.peakPhysicalFootprintMB()
+        metrics.wordCount = attributedWords.count
+        metrics.speakerCount = speakers.count
+        metrics.overlapWordRatio = attributedWords.isEmpty
+            ? 0
+            : Double(attributedWords.filter(\.isOverlap).count) / Double(attributedWords.count)
+        metrics.excludedDictationSeconds = excludedSpans.reduce(0.0) { $0 + max(0, $1.end - $1.start) }
+        metrics.asrEngine = actualEngine.rawValue
+        metrics.diarizerEngine = options.diarizerEngine.rawValue
+        metrics.captureMode = .singleMic
+
+        let now = ISO8601DateFormatter().string(from: Date())
+        return MeetingTranscriptDocument(
+            id: id,
+            title: title,
+            createdAt: now,
+            endedAt: now,
+            status: .completed,
+            captureMode: .singleMic,
+            languageMode: options.languageMode,
+            speakers: speakers,
+            segments: segments,
+            metrics: metrics
+        )
+    }
+
+    /// Drops words whose midpoint falls inside any excluded dictation/TTS span.
+    static func filterExcludedWords(
+        _ words: [MeetingWord],
+        excludedSpans: [(start: Double, end: Double)]
+    ) -> [MeetingWord] {
+        guard !excludedSpans.isEmpty, !words.isEmpty else { return words }
+        return words.filter { w in
+            let mid = 0.5 * (w.start + w.end)
+            return !excludedSpans.contains { mid >= $0.start && mid <= $0.end }
+        }
+    }
+
+    static func processDualChannel(
+        id: String,
+        title: String,
+        micURL: URL,
+        sysURL: URL,
+        micAnchors: [MeetingTimeAnchor] = [],
+        sysAnchors: [MeetingTimeAnchor] = [],
+        excludedSpans: [(start: Double, end: Double)] = [],
+        options: Options = Options(),
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let micSamples = try AudioConverter().resampleAudioFile(path: micURL.path)
+        let sysSamples = try AudioConverter().resampleAudioFile(path: sysURL.path)
+        return try await processDualChannelSamples(
+            id: id, title: title,
+            micSamples: micSamples, sysSamples: sysSamples,
+            micSourceURL: micURL, sysSourceURL: sysURL,
+            micAnchors: micAnchors, sysAnchors: sysAnchors,
+            excludedSpans: excludedSpans, options: options, progress: progress)
+    }
+
+    static func processDualChannelSamples(
+        id: String,
+        title: String,
+        micSamples: [Float],
+        sysSamples: [Float],
+        micSourceURL: URL,
+        sysSourceURL: URL,
+        micAnchors: [MeetingTimeAnchor] = [],
+        sysAnchors: [MeetingTimeAnchor] = [],
+        excludedSpans: [(start: Double, end: Double)] = [],
+        options: Options = Options(),
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let totalStart = Date()
+        let duration = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
+
+        let micMapper = MeetingTimelineMapper(anchors: micAnchors)
+        let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
+
+        progress?("Analyzing mic vs system audio bleed gate…")
+        let gate = MeetingBleedGate.analyze(mic: micSamples, system: sysSamples, excludedSpans: excludedSpans)
+
+        let diarization: MeetingDiarizationOutput
+        let remoteAttributed: [MeetingWord]
+        let remoteASRSec: Double
+        var actualEngine = options.asrEngine
+
+        if MeetingASRRunner.hasSpeechEnergy(sysSamples) {
+            diarization = try await MeetingDiarizerRunner.run(
+                engine: options.diarizerEngine, audio: sysSamples, audioFileURL: sysSourceURL,
+                computeUnits: options.computeUnits, progress: progress)
+
+            if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual,
+               let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
+                audioURL: sysSourceURL,
+                units: MeetingASRRunner.buildMultilingualSpeechUnits(audio: sysSamples, matrix: diarization.matrix),
+                matrix: diarization.matrix, channel: .system,
+                attributionConfig: options.attributionConfig, progress: progress)
+            {
+                actualEngine = .mlxQwen3ASR
+                remoteASRSec = mlxRes.processingSeconds
+                remoteAttributed = mlxRes.words.map { w in
+                    var copy = w
+                    copy.start = sysMapper.sessionTime(forNominalSeconds: w.start)
+                    copy.end = sysMapper.sessionTime(forNominalSeconds: w.end)
+                    return copy
+                }
+            } else {
+                let coreEngine: MeetingASREngineID = options.asrEngine.isNativeCoreML ? options.asrEngine : .fluidPro
+                actualEngine = coreEngine
+                let res = try await MeetingASRRunner.transcribeLongForm(
+                    engine: coreEngine, audio: sysSamples, channel: .system,
+                    computeUnits: options.computeUnits, progress: progress)
+                remoteASRSec = res.processingSeconds
+                let mapped = res.words.map { w -> MeetingWord in
+                    var copy = w
+                    copy.start = sysMapper.sessionTime(forNominalSeconds: w.start)
+                    copy.end = sysMapper.sessionTime(forNominalSeconds: w.end)
+                    return copy
+                }
+                remoteAttributed = MeetingSpeakerAttribution.attribute(
+                    words: mapped, matrix: diarization.matrix, config: options.attributionConfig)
+            }
+        } else {
+            diarization = MeetingDiarizationOutput(
+                engine: options.diarizerEngine, segments: [],
+                matrix: SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: 0.01, probabilities: []),
+                speakerEmbeddings: [:], processingSeconds: 0)
+            remoteAttributed = []
+            remoteASRSec = 0
+        }
+
+        // Transcribe "You" ONLY inside confirmed local non-bleed regions on the mic channel.
+        var micWords: [MeetingWord] = []
+        var micASRSec = 0.0
+        if !gate.localSpeechRegions.isEmpty {
+            progress?("Transcribing your voice (\(gate.localSpeechRegions.count) turns)…")
+            if actualEngine == .mlxQwen3ASR {
+                let youUnits = gate.localSpeechRegions.map {
+                    MultilingualSpeechUnit(start: $0.startSeconds, end: $0.endSeconds, dominantSpeakerId: "YOU", purity: 1.0)
+                }
+                let emptyMat = SpeakerProbabilityMatrix(speakerIDs: ["YOU"], frameDurationSeconds: 0.01, probabilities: [])
+                if let mlxMic = try? MeetingASRRunner.transcribeWithMLXWorker(
+                    audioURL: micSourceURL, units: youUnits, matrix: emptyMat, channel: .mic)
+                {
+                    micASRSec = mlxMic.processingSeconds
+                    micWords = mlxMic.words.map { w in
+                        var copy = w
+                        copy.start = micMapper.sessionTime(forNominalSeconds: w.start)
+                        copy.end = micMapper.sessionTime(forNominalSeconds: w.end)
+                        copy.speakerId = "YOU"
+                        copy.channel = .mic
+                        return copy
+                    }
+                }
+            }
+            if micWords.isEmpty {
+                let coreEngine: MeetingASREngineID = actualEngine.isNativeCoreML ? actualEngine : .fluidPro
+                for region in gate.localSpeechRegions {
+                    let s0 = max(0, Int(region.startSeconds * 16_000.0))
+                    let s1 = min(micSamples.count, Int(region.endSeconds * 16_000.0))
+                    guard s1 > s0 else { continue }
+                    let slice = Array(micSamples[s0..<s1])
+                    let res = try await MeetingASRRunner.transcribeLongForm(
+                        engine: coreEngine, audio: slice, channel: .mic, speakerId: "YOU",
+                        computeUnits: options.computeUnits)
+                    micASRSec += res.processingSeconds
+                    for w in res.words {
+                        var copy = w
+                        copy.start = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.start)
+                        copy.end = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.end)
+                        copy.speakerId = "YOU"
+                        copy.channel = .mic
+                        micWords.append(copy)
+                    }
+                }
+            }
+        }
+
+        let attrStart = Date()
+        let fusedWords = MeetingSpeakerAttribution.fuseDualChannel(
+            micWords: micWords, remoteWords: remoteAttributed)
+        let (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+            from: fusedWords,
+            speakerEmbeddings: diarization.speakerEmbeddings,
+            youSpeakerId: "YOU",
+            config: options.attributionConfig)
+        let attrSec = Date().timeIntervalSince(attrStart)
+
+        let totalSec = Date().timeIntervalSince(totalStart)
+        var metrics = MeetingQualityMetadata()
+        metrics.durationSeconds = duration
+        metrics.processingSeconds = totalSec
+        metrics.asrSeconds = remoteASRSec + micASRSec
+        metrics.diarizationSeconds = diarization.processingSeconds
+        metrics.attributionSeconds = attrSec
+        metrics.rtfx = totalSec > 0 ? duration / totalSec : 0
+        metrics.peakMemoryMB = ProcessMemory.peakPhysicalFootprintMB()
+        metrics.wordCount = fusedWords.count
+        metrics.speakerCount = speakers.count
+        metrics.overlapWordRatio = fusedWords.isEmpty
+            ? 0
+            : Double(fusedWords.filter(\.isOverlap).count) / Double(fusedWords.count)
+        metrics.bleedSuppressedRatio = gate.bleedSuppressedRatio
+        metrics.excludedDictationSeconds = excludedSpans.reduce(0.0) { $0 + max(0, $1.end - $1.start) }
+        metrics.asrEngine = actualEngine.rawValue
+        metrics.diarizerEngine = options.diarizerEngine.rawValue
+        metrics.captureMode = .dualChannel
+
+        let now = ISO8601DateFormatter().string(from: Date())
+        return MeetingTranscriptDocument(
+            id: id,
+            title: title,
+            createdAt: now,
+            endedAt: now,
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: options.languageMode,
+            speakers: speakers,
+            segments: segments,
+            metrics: metrics
+        )
+    }
+
+    static func finalizeSession(
+        at sessionDir: URL,
+        options: Options = Options(),
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
+
+        let events = MeetingStore.readManifest(in: sessionDir)
+        var sessionID = sessionDir.lastPathComponent
+        var title = MeetingFormatting.defaultTitle()
+        var createdAt = ISO8601DateFormatter().string(from: Date())
+        var endedAt: String?
+        var captureMode = MeetingCaptureMode.dualChannel
+        var languageMode = options.languageMode
+        var micAnchors: [MeetingTimeAnchor] = []
+        var sysAnchors: [MeetingTimeAnchor] = []
+        var dictationSpans: [(start: Double, end: Double)] = []
+        var speakerRenames: [String: String] = [:]
+
+        for ev in events {
+            switch ev {
+            case .sessionStart(let id, let t, let c, let mode, let lang, _):
+                sessionID = id
+                title = t
+                createdAt = c
+                captureMode = mode
+                languageMode = lang
+            case .chunkClosed(let rec):
+                if rec.channel == .mic { micAnchors.append(contentsOf: rec.anchors) }
+                else if rec.channel == .system { sysAnchors.append(contentsOf: rec.anchors) }
+            case .dictationSpan(let span):
+                if options.excludeDictationSpans {
+                    dictationSpans.append((span.startSessionSeconds, span.endSessionSeconds))
+                }
+            case .speakerRenamed(let spk, let name):
+                speakerRenames[spk] = name
+            case .sessionEnd(let end, _):
+                endedAt = end
+            case .gap:
+                break
+            }
+        }
+
+        var resolvedOpts = options
+        resolvedOpts.languageMode = languageMode
+
+        // Load 16 kHz mono Int16 WAV chunks directly into single preallocated Float buffers
+        // (zero temporary concatenated WAV files, zero AudioConverter double-buffering).
+        let micSamples = try PCM16WAVFile.loadChunksDirectly(in: micDir)
+        let sysSamples = try PCM16WAVFile.loadChunksDirectly(in: sysDir)
+
+        var doc: MeetingTranscriptDocument
+        if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+            doc = try await processDualChannelSamples(
+                id: sessionID, title: title,
+                micSamples: micSamples, sysSamples: sysSamples,
+                micSourceURL: micDir, sysSourceURL: sysDir,
+                micAnchors: micAnchors, sysAnchors: sysAnchors,
+                excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
+        } else if !micSamples.isEmpty {
+            doc = try await processSingleChannelSamples(
+                id: sessionID, title: title, samples: micSamples, audioSourceURL: micDir,
+                excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
+        } else if !sysSamples.isEmpty {
+            doc = try await processSingleChannelSamples(
+                id: sessionID, title: title, samples: sysSamples, audioSourceURL: sysDir,
+                excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
+        } else {
+            doc = MeetingTranscriptDocument(
+                id: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
+                status: .completed, captureMode: captureMode, languageMode: languageMode)
+        }
+
+        doc.createdAt = createdAt
+        if let endedAt { doc.endedAt = endedAt }
+        doc.languageMode = languageMode
+        doc.speakerRenames = speakerRenames
+        for i in doc.speakers.indices {
+            if let r = speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
+        }
+        for i in doc.segments.indices {
+            if let r = speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
+        }
+
+        try MeetingStore.saveTranscript(doc, in: sessionDir)
+        return doc
+    }
+}

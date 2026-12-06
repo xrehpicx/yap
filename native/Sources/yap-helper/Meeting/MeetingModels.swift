@@ -1,0 +1,1088 @@
+import Accelerate
+import Darwin
+import Foundation
+
+// MARK: - Meeting Enums & Configuration
+
+enum MeetingCaptureMode: String, Codable, CaseIterable, Sendable {
+    /// Captures both local microphone ("You") and system/meeting audio (remote speakers) as
+    /// separate time-anchored streams.
+    case dualChannel = "dual-channel"
+    /// Captures a single microphone for in-person room meetings (all speakers diarized together).
+    case singleMic = "single-mic"
+
+    var label: String {
+        switch self {
+        case .dualChannel: return "Online Call (Mic + System Audio)"
+        case .singleMic: return "Room Meeting (Microphone Only)"
+        }
+    }
+}
+
+enum MeetingLanguageMode: String, Codable, CaseIterable, Sendable {
+    case auto = "auto"
+    case english = "en"
+    case multilingual = "multilingual"
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (English + Multilingual)"
+        case .english: return "English (Fast Core ML)"
+        case .multilingual: return "Multilingual / Code-Switched (Hindi + English + 99 langs)"
+        }
+    }
+}
+
+enum MeetingDiarizerID: String, Codable, CaseIterable, Sendable {
+    case pyannoteVBx = "pyannote-vbx"
+    case nemotron3Offline = "nemotron3-offline"
+    case nemotron3Rolling = "nemotron3-rolling"
+    case sortformerOffline = "sortformer-offline"
+    case lseend = "lseend"
+
+    var displayName: String {
+        switch self {
+        case .pyannoteVBx: return "PyAnnote Community-1 + VBx (Unlimited Speakers)"
+        case .nemotron3Offline: return "NVIDIA Nemotron 3 Diarizer (Up to 8 Speakers)"
+        case .nemotron3Rolling: return "Nemotron 3 Rolling + Global Clustering"
+        case .sortformerOffline: return "NVIDIA Sortformer v2.1 (Up to 4 Speakers)"
+        case .lseend: return "LS-EEND Streaming Diarizer"
+        }
+    }
+}
+
+enum MeetingChannel: String, Codable, Sendable {
+    case mic
+    case system
+    case mixed
+}
+
+enum MeetingSessionStatus: String, Codable, Sendable {
+    case recording
+    case finalizing
+    case completed
+    case interrupted
+    case failed
+}
+
+// MARK: - Words, Segments, Speakers & Metrics
+
+struct MeetingWord: Codable, Equatable, Sendable {
+    var text: String
+    var start: Double
+    var end: Double
+    var confidence: Float
+    var speakerId: String
+    var channel: MeetingChannel
+    var isOverlap: Bool
+    var language: String?
+
+    init(
+        text: String,
+        start: Double,
+        end: Double,
+        confidence: Float = 1.0,
+        speakerId: String = "SPEAKER_00",
+        channel: MeetingChannel = .mixed,
+        isOverlap: Bool = false,
+        language: String? = nil
+    ) {
+        self.text = text
+        self.start = start
+        self.end = max(start, end)
+        self.confidence = confidence
+        self.speakerId = speakerId
+        self.channel = channel
+        self.isOverlap = isOverlap
+        self.language = language
+    }
+}
+
+struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var speakerId: String
+    var speakerLabel: String
+    var start: Double
+    var end: Double
+    var text: String
+    var words: [MeetingWord]
+    var channel: MeetingChannel
+    var isOverlap: Bool
+    var isProvisional: Bool
+
+    init(
+        id: String = UUID().uuidString,
+        speakerId: String,
+        speakerLabel: String? = nil,
+        start: Double,
+        end: Double,
+        text: String,
+        words: [MeetingWord] = [],
+        channel: MeetingChannel = .mixed,
+        isOverlap: Bool = false,
+        isProvisional: Bool = false
+    ) {
+        self.id = id
+        self.speakerId = speakerId
+        self.speakerLabel = speakerLabel ?? speakerId
+        self.start = start
+        self.end = max(start, end)
+        self.text = text
+        self.words = words
+        self.channel = channel
+        self.isOverlap = isOverlap
+        self.isProvisional = isProvisional
+    }
+}
+
+struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var displayName: String
+    var isYou: Bool
+    var totalSpeakingSeconds: Double
+    var turnCount: Int
+    var wordCount: Int
+    /// Optional speaker embedding fingerprint (never stores raw audio).
+    var embedding: [Float]?
+
+    init(
+        id: String,
+        displayName: String,
+        isYou: Bool = false,
+        totalSpeakingSeconds: Double = 0,
+        turnCount: Int = 0,
+        wordCount: Int = 0,
+        embedding: [Float]? = nil
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.isYou = isYou
+        self.totalSpeakingSeconds = totalSpeakingSeconds
+        self.turnCount = turnCount
+        self.wordCount = wordCount
+        self.embedding = embedding
+    }
+}
+
+struct MeetingQualityMetadata: Codable, Equatable, Sendable {
+    var durationSeconds: Double = 0
+    var processingSeconds: Double = 0
+    var asrSeconds: Double = 0
+    var diarizationSeconds: Double = 0
+    var attributionSeconds: Double = 0
+    var rtfx: Double = 0
+    var peakMemoryMB: Double = 0
+    var wordCount: Int = 0
+    var speakerCount: Int = 0
+    var overlapWordRatio: Double = 0
+    var bleedSuppressedRatio: Double = 0
+    var excludedDictationSeconds: Double = 0
+    var detectedLanguages: [String] = []
+    var asrEngine: String = ""
+    var diarizerEngine: String = ""
+    var captureMode: MeetingCaptureMode = .dualChannel
+}
+
+struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var title: String
+    var createdAt: String
+    var endedAt: String?
+    var status: MeetingSessionStatus
+    var captureMode: MeetingCaptureMode
+    var languageMode: MeetingLanguageMode
+    var durationSeconds: Double
+    var speakerCount: Int
+    var wordCount: Int
+    var asrEngine: String
+    var diarizerEngine: String
+    var previewText: String
+    var directoryPath: String
+
+    var createdDate: Date? {
+        Self.isoFormatter.date(from: createdAt)
+    }
+
+    private static let isoFormatter = ISO8601DateFormatter()
+}
+
+struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
+    var id: String
+    var title: String
+    var createdAt: String
+    var endedAt: String?
+    var status: MeetingSessionStatus
+    var captureMode: MeetingCaptureMode
+    var languageMode: MeetingLanguageMode
+    var speakers: [MeetingSpeaker]
+    var segments: [MeetingSegment]
+    var metrics: MeetingQualityMetadata
+    var speakerRenames: [String: String]
+
+    init(
+        id: String,
+        title: String,
+        createdAt: String,
+        endedAt: String? = nil,
+        status: MeetingSessionStatus = .completed,
+        captureMode: MeetingCaptureMode = .dualChannel,
+        languageMode: MeetingLanguageMode = .auto,
+        speakers: [MeetingSpeaker] = [],
+        segments: [MeetingSegment] = [],
+        metrics: MeetingQualityMetadata = MeetingQualityMetadata(),
+        speakerRenames: [String: String] = [:]
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.endedAt = endedAt
+        self.status = status
+        self.captureMode = captureMode
+        self.languageMode = languageMode
+        self.speakers = speakers
+        self.segments = segments
+        self.metrics = metrics
+        self.speakerRenames = speakerRenames
+    }
+
+    func resolvedLabel(for speakerId: String) -> String {
+        if let renamed = speakerRenames[speakerId], !renamed.isEmpty {
+            return renamed
+        }
+        if let speaker = speakers.first(where: { $0.id == speakerId }) {
+            return speaker.displayName
+        }
+        return speakerId
+    }
+
+    /// Clean, human-readable Markdown export with metadata header, speaker summary, and timestamped turns.
+    func renderMarkdown() -> String {
+        var lines: [String] = []
+        lines.append("# \(title)")
+        lines.append("")
+        lines.append("- **Started:** \(createdAt)")
+        if let endedAt { lines.append("- **Ended:** \(endedAt)") }
+        lines.append("- **Duration:** \(MeetingFormatting.clock(metrics.durationSeconds))")
+        lines.append("- **Capture:** \(captureMode.label)")
+        lines.append("- **Speakers:** \(speakers.count)")
+        lines.append("- **Words:** \(metrics.wordCount)")
+        if !metrics.asrEngine.isEmpty || !metrics.diarizerEngine.isEmpty {
+            lines.append("- **Pipeline:** ASR=`\(metrics.asrEngine)`, Diarizer=`\(metrics.diarizerEngine)` (RTFx \(String(format: "%.1f×", metrics.rtfx)))")
+        }
+        lines.append("")
+        if !speakers.isEmpty {
+            lines.append("## Speakers")
+            lines.append("")
+            for spk in speakers {
+                let name = resolvedLabel(for: spk.id)
+                let dur = MeetingFormatting.clock(spk.totalSpeakingSeconds)
+                lines.append("- **\(name)** (`\(spk.id)`): \(dur), \(spk.turnCount) turns, \(spk.wordCount) words")
+            }
+            lines.append("")
+        }
+        lines.append("## Transcript")
+        lines.append("")
+        for seg in segments {
+            let label = resolvedLabel(for: seg.speakerId)
+            let stamp = MeetingFormatting.clock(seg.start)
+            let overlapTag = seg.isOverlap ? " *(overlap)*" : ""
+            lines.append("**[\(stamp)] \(label)**\(overlapTag): \(seg.text)")
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Standard NIST RTTM export for diarization evaluation (`SPEAKER <uri> 1 <start> <dur> <NA> <NA> <spk> <NA> <NA>`).
+    func renderRTTM(fileID: String? = nil) -> String {
+        let uri = fileID ?? id
+        var lines: [String] = []
+        for seg in segments {
+            let dur = max(0.01, seg.end - seg.start)
+            let spk = seg.speakerId.replacingOccurrences(of: " ", with: "_")
+            lines.append(String(format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> %@ <NA> <NA>", uri, seg.start, dur, spk))
+        }
+        return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+    }
+
+    /// Standard CTM word-level export (`<uri> 1 <start> <dur> <word> <conf> <spk>`).
+    func renderCTM(fileID: String? = nil) -> String {
+        let uri = fileID ?? id
+        var lines: [String] = []
+        for seg in segments {
+            for word in seg.words {
+                let cleaned = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                let dur = max(0.01, word.end - word.start)
+                let spk = word.speakerId.replacingOccurrences(of: " ", with: "_")
+                lines.append(String(format: "%@ 1 %.3f %.3f %@ %.3f %@", uri, word.start, dur, cleaned, word.confidence, spk))
+            }
+        }
+        return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+    }
+
+    /// Plain text transcript (for quick clipboard copy).
+    func renderPlainText() -> String {
+        segments.map { seg in
+            "[\(MeetingFormatting.clock(seg.start))] \(resolvedLabel(for: seg.speakerId)): \(seg.text)"
+        }.joined(separator: "\n\n")
+    }
+}
+
+// MARK: - Clock-Drift Time Anchors & Timeline Mapping
+
+/// Time anchor recorded once per second per capture stream so independent clock domains (mic vs
+/// CoreAudio Process Tap) stay aligned within milliseconds across 90+ minute meetings without
+/// mutating the captured audio.
+struct MeetingTimeAnchor: Codable, Equatable, Sendable {
+    /// Cumulative 16 kHz sample index written to this channel's stream.
+    let sampleIndex: Int64
+    /// `mach_absolute_time()` ticks when this sample index was captured.
+    let hostTime: UInt64
+    /// Seconds elapsed since session start on the master monotonic clock.
+    let sessionSeconds: Double
+}
+
+/// Linear-regression mapper from a channel's cumulative sample index to the master session clock.
+/// Fits `t = intercept + slope * sampleIndex` via ordinary least squares over hardware-clock
+/// `MeetingTimeAnchor`s so 20–100 ppm crystal drift is removed smoothly without amplifying
+/// per-anchor scheduling jitter.
+struct MeetingTimelineMapper: Sendable {
+    let anchors: [MeetingTimeAnchor]
+    let nominalSampleRate: Double
+    private let slopeSecPerSample: Double
+    private let interceptSec: Double
+    private let meanSampleIndex: Double
+
+    init(anchors: [MeetingTimeAnchor], nominalSampleRate: Double = 16_000.0) {
+        let sorted = anchors.sorted { $0.sampleIndex < $1.sampleIndex }
+        self.anchors = sorted
+        let sr = max(1.0, nominalSampleRate)
+        self.nominalSampleRate = sr
+
+        if sorted.isEmpty {
+            self.slopeSecPerSample = 1.0 / sr
+            self.interceptSec = 0
+            self.meanSampleIndex = 0
+        } else if sorted.count == 1 {
+            self.slopeSecPerSample = 1.0 / sr
+            self.interceptSec = sorted[0].sessionSeconds
+            self.meanSampleIndex = Double(sorted[0].sampleIndex)
+        } else {
+            let n = Double(sorted.count)
+            let meanX = sorted.reduce(0.0) { $0 + Double($1.sampleIndex) } / n
+            let meanY = sorted.reduce(0.0) { $0 + $1.sessionSeconds } / n
+            var num = 0.0
+            var den = 0.0
+            for a in sorted {
+                let dx = Double(a.sampleIndex) - meanX
+                let dy = a.sessionSeconds - meanY
+                num += dx * dy
+                den += dx * dx
+            }
+            let nominalSlope = 1.0 / sr
+            let rawSlope = den > 0 ? (num / den) : nominalSlope
+            // Guard against degenerate/outlier clocks (>1% off nominal rate).
+            let ratio = rawSlope * sr
+            if rawSlope.isFinite && ratio >= 0.99 && ratio <= 1.01 {
+                self.slopeSecPerSample = rawSlope
+            } else {
+                self.slopeSecPerSample = nominalSlope
+            }
+            self.meanSampleIndex = meanX
+            self.interceptSec = meanY
+        }
+    }
+
+    /// Converts a channel-local sample index to master session seconds using the fitted clock model.
+    func sessionTime(forSampleIndex index: Int64) -> Double {
+        let t = interceptSec + (Double(index) - meanSampleIndex) * slopeSecPerSample
+        return max(0, t)
+    }
+
+    /// Converts a channel-local time (seconds at nominal 16 kHz) to master session time.
+    func sessionTime(forNominalSeconds seconds: Double) -> Double {
+        sessionTime(forSampleIndex: Int64((seconds * nominalSampleRate).rounded()))
+    }
+}
+
+// MARK: - Append-Only Crash-Resilient Manifest Events
+
+struct MeetingDictationSpan: Codable, Equatable, Sendable {
+    let startSessionSeconds: Double
+    let endSessionSeconds: Double
+}
+
+struct MeetingChunkRecord: Codable, Equatable, Sendable {
+    let channel: MeetingChannel
+    let index: Int
+    let filename: String
+    let startSampleIndex: Int64
+    let frameCount: Int64
+    let sampleRate: Double
+    let anchors: [MeetingTimeAnchor]
+}
+
+enum MeetingManifestEvent: Codable, Equatable, Sendable {
+    case sessionStart(
+        id: String,
+        title: String,
+        createdAt: String,
+        captureMode: MeetingCaptureMode,
+        languageMode: MeetingLanguageMode,
+        startHostTime: UInt64
+    )
+    case chunkClosed(MeetingChunkRecord)
+    case gap(channel: MeetingChannel, sessionSeconds: Double, gapSeconds: Double, paddedFrames: Int64)
+    case dictationSpan(MeetingDictationSpan)
+    case speakerRenamed(speakerId: String, displayName: String)
+    case sessionEnd(endedAt: String, durationSeconds: Double)
+}
+
+// MARK: - Formatting & Memory Helpers
+
+enum MeetingFormatting {
+    static func clock(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let h = clamped / 3600
+        let m = (clamped % 3600) / 60
+        let s = clamped % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    static func defaultTitle(date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, h:mm a"
+        return "Meeting — \(f.string(from: date))"
+    }
+}
+
+enum ProcessMemory {
+    /// Current physical memory footprint (`ri_phys_footprint`) in MB — the exact metric Activity
+    /// Monitor and macOS jetsam track.
+    static func physicalFootprintMB() -> Double {
+        var usage = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &usage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, rebound)
+            }
+        }
+        guard result == 0 else { return 0 }
+        return Double(usage.ri_phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    /// Peak physical memory footprint (`ri_lifetime_max_phys_footprint`) in MB over the process lifetime.
+    static func peakPhysicalFootprintMB() -> Double {
+        var usage = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &usage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, rebound)
+            }
+        }
+        guard result == 0 else { return 0 }
+        let peak = max(usage.ri_lifetime_max_phys_footprint, usage.ri_phys_footprint)
+        return Double(peak) / (1024.0 * 1024.0)
+    }
+}
+
+// MARK: - Crash-Resilient Disk Store
+
+/// Manages meeting session folders under `~/Library/Application Support/yap/Meetings/<id>/`.
+/// Uses append-only `manifest.jsonl` + 60-second Int16 WAV chunks + atomic final transcript writes.
+enum MeetingStore {
+    static let rootDirectory: URL = Paths.support.appendingPathComponent("Meetings", isDirectory: true)
+
+    static func sessionDirectory(id: String, root: URL = rootDirectory) -> URL {
+        root.appendingPathComponent(id, isDirectory: true)
+    }
+
+    static func createSession(
+        id: String = UUID().uuidString.lowercased(),
+        title: String? = nil,
+        captureMode: MeetingCaptureMode,
+        languageMode: MeetingLanguageMode,
+        root: URL = rootDirectory
+    ) throws -> (id: String, directory: URL, title: String, createdAt: String) {
+        let dir = sessionDirectory(id: id, root: root)
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir.appendingPathComponent("mic", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir.appendingPathComponent("sys", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir.appendingPathComponent("final", isDirectory: true), withIntermediateDirectories: true)
+
+        let now = Date()
+        let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? MeetingFormatting.defaultTitle(date: now)
+        let createdAt = ISO8601DateFormatter().string(from: now)
+        let event = MeetingManifestEvent.sessionStart(
+            id: id,
+            title: resolvedTitle,
+            createdAt: createdAt,
+            captureMode: captureMode,
+            languageMode: languageMode,
+            startHostTime: mach_absolute_time()
+        )
+        try appendManifestEvent(event, in: dir)
+        return (id, dir, resolvedTitle, createdAt)
+    }
+
+    static func appendManifestEvent(_ event: MeetingManifestEvent, in sessionDir: URL) throws {
+        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = try encoder.encode(event)
+        data.append(0x0A)
+        try appendAtomicLine(data, to: url, sync: true)
+    }
+
+    static func appendLiveSegment(_ segment: MeetingSegment, in sessionDir: URL) throws {
+        let url = sessionDir.appendingPathComponent("live.jsonl")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = try encoder.encode(segment)
+        data.append(0x0A)
+        try appendAtomicLine(data, to: url, sync: false)
+    }
+
+    static func readManifest(in sessionDir: URL) -> [MeetingManifestEvent] {
+        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
+            try? decoder.decode(MeetingManifestEvent.self, from: Data(line.utf8))
+        }
+    }
+
+    static func readLiveSegments(in sessionDir: URL) -> [MeetingSegment] {
+        let url = sessionDir.appendingPathComponent("live.jsonl")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
+            try? decoder.decode(MeetingSegment.self, from: Data(line.utf8))
+        }
+    }
+
+    // MARK: - Live Session Advisory Locking (Cross-Process Safety)
+
+    /// Acquires an exclusive non-blocking `flock` on `recording.lock` inside `sessionDir`.
+    /// Held for the duration of active recording so CLI commands, crash recovery, and UI actions
+    /// never mutate, repair, or delete a live recording session.
+    static func acquireSessionLock(in sessionDir: URL) -> Int32 {
+        let lockURL = sessionDir.appendingPathComponent("recording.lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return -1 }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return -1
+        }
+        return fd
+    }
+
+    static func releaseSessionLock(fd: Int32, in sessionDir: URL) {
+        if fd >= 0 {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        let lockURL = sessionDir.appendingPathComponent("recording.lock")
+        try? FileManager.default.removeItem(at: lockURL)
+    }
+
+    /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.
+    static func isSessionLocked(_ sessionDir: URL) -> Bool {
+        let lockURL = sessionDir.appendingPathComponent("recording.lock")
+        let fd = open(lockURL.path, O_RDWR)
+        guard fd >= 0 else { return false }
+        let locked: Bool
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            locked = (errno == EWOULDBLOCK || errno == EAGAIN)
+        } else {
+            _ = flock(fd, LOCK_UN)
+            locked = false
+        }
+        close(fd)
+        return locked
+    }
+
+    /// Reads the daemon's `state.json` to find the currently active meeting session ID, if any.
+    static func activeDaemonMeetingID() -> String? {
+        guard let data = try? Data(contentsOf: Paths.state),
+              let state = try? JSONDecoder().decode(DaemonState.self, from: data),
+              state.meetingRecording == true
+        else { return nil }
+        return state.meetingId
+    }
+
+    /// Saves `transcript.json`, `summary.json`, `transcript.md`, and `transcript.rttm` atomically.
+    static func saveTranscript(_ doc: MeetingTranscriptDocument, in sessionDir: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let jsonData = try encoder.encode(doc)
+        try jsonData.write(to: sessionDir.appendingPathComponent("transcript.json"), options: .atomic)
+        try saveSummary(summaryRecord(for: doc, directoryPath: sessionDir.path), in: sessionDir)
+        try Data(doc.renderMarkdown().utf8).write(
+            to: sessionDir.appendingPathComponent("transcript.md"), options: .atomic)
+        try Data(doc.renderRTTM().utf8).write(
+            to: sessionDir.appendingPathComponent("transcript.rttm"), options: .atomic)
+    }
+
+    static func summaryRecord(for doc: MeetingTranscriptDocument, directoryPath: String) -> MeetingSessionRecord {
+        MeetingSessionRecord(
+            id: doc.id,
+            title: doc.title,
+            createdAt: doc.createdAt,
+            endedAt: doc.endedAt,
+            status: doc.status,
+            captureMode: doc.captureMode,
+            languageMode: doc.languageMode,
+            durationSeconds: doc.metrics.durationSeconds,
+            speakerCount: doc.speakers.count,
+            wordCount: doc.metrics.wordCount,
+            asrEngine: doc.metrics.asrEngine,
+            diarizerEngine: doc.metrics.diarizerEngine,
+            previewText: doc.segments.first?.text ?? "",
+            directoryPath: directoryPath
+        )
+    }
+
+    private static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(record)
+        try data.write(to: sessionDir.appendingPathComponent("summary.json"), options: .atomic)
+    }
+
+    private static func loadSummary(in sessionDir: URL) -> MeetingSessionRecord? {
+        let url = sessionDir.appendingPathComponent("summary.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard var rec = try? JSONDecoder().decode(MeetingSessionRecord.self, from: data) else { return nil }
+        rec.directoryPath = sessionDir.path
+        return rec
+    }
+
+    static func loadTranscript(in sessionDir: URL) -> MeetingTranscriptDocument? {
+        let url = sessionDir.appendingPathComponent("transcript.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: data)
+    }
+
+    /// Lists all meetings newest-first using lightweight `summary.json` files (avoiding multi-MB
+    /// `transcript.json` decoding). Active sessions are labeled `.recording`, actively finalizing
+    /// sessions `.finalizing`, and any unfinished session without a running finalizer `.interrupted`.
+    static func listSessions(
+        root: URL = rootDirectory,
+        activeSessionId: String? = nil,
+        activeFinalizingIds: Set<String> = []
+    ) -> [MeetingSessionRecord] {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return [] }
+
+        let daemonActive = activeSessionId ?? activeDaemonMeetingID()
+        var records: [MeetingSessionRecord] = []
+
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let dirId = dir.lastPathComponent
+            let isLive = (daemonActive != nil && dirId == daemonActive) || isSessionLocked(dir)
+
+            if !isLive, var cached = loadSummary(in: dir) {
+                if activeFinalizingIds.contains(cached.id) {
+                    cached.status = .finalizing
+                }
+                records.append(cached)
+            } else if !isLive, let doc = loadTranscript(in: dir) {
+                var rec = summaryRecord(for: doc, directoryPath: dir.path)
+                try? saveSummary(rec, in: dir)
+                if activeFinalizingIds.contains(rec.id) {
+                    rec.status = .finalizing
+                }
+                records.append(rec)
+            } else {
+                let events = readManifest(in: dir)
+                guard case .sessionStart(let id, let title, let createdAt, let mode, let lang, _) = events.first else {
+                    continue
+                }
+                let liveRecording = isLive || (daemonActive != nil && id == daemonActive)
+                var endedAt: String?
+                var duration = 0.0
+                var micFrames: Int64 = 0
+                var sysFrames: Int64 = 0
+                for event in events {
+                    switch event {
+                    case .chunkClosed(let rec):
+                        if rec.channel == .mic { micFrames += rec.frameCount }
+                        else if rec.channel == .system { sysFrames += rec.frameCount }
+                    case .sessionEnd(let end, let dur):
+                        endedAt = end
+                        duration = dur
+                    default:
+                        break
+                    }
+                }
+                if duration <= 0 {
+                    duration = Double(max(micFrames, sysFrames)) / 16_000.0
+                }
+                let status: MeetingSessionStatus
+                if liveRecording {
+                    status = .recording
+                } else if activeFinalizingIds.contains(id) {
+                    status = .finalizing
+                } else {
+                    // Sessions without transcript.json and without an active finalizer are always
+                    // recoverable `.interrupted` (even if `.sessionEnd` was written before shutdown).
+                    status = .interrupted
+                }
+                let live = readLiveSegments(in: dir)
+                records.append(MeetingSessionRecord(
+                    id: id,
+                    title: title,
+                    createdAt: createdAt,
+                    endedAt: endedAt,
+                    status: status,
+                    captureMode: mode,
+                    languageMode: lang,
+                    durationSeconds: duration,
+                    speakerCount: Set(live.map(\.speakerId)).count,
+                    wordCount: live.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count },
+                    asrEngine: "",
+                    diarizerEngine: "",
+                    previewText: live.first?.text ?? "",
+                    directoryPath: dir.path
+                ))
+            }
+        }
+        return records.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    static func deleteSession(
+        id: String,
+        root: URL = rootDirectory,
+        activeSessionId: String? = nil
+    ) throws {
+        let dir = sessionDirectory(id: id, root: root)
+        let daemonActive = activeSessionId ?? activeDaemonMeetingID()
+        if id == daemonActive || isSessionLocked(dir) {
+            throw NSError(
+                domain: "Yap",
+                code: 12,
+                userInfo: [NSLocalizedDescriptionKey: "Cannot delete a meeting while it is actively recording."]
+            )
+        }
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    /// Renames a speaker in both the append-only manifest and saved transcript files.
+    static func renameSpeaker(
+        id: String, speakerId: String, displayName: String, root: URL = rootDirectory
+    ) throws -> MeetingTranscriptDocument? {
+        let dir = sessionDirectory(id: id, root: root)
+        let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return loadTranscript(in: dir) }
+        try appendManifestEvent(.speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
+        guard var doc = loadTranscript(in: dir) else { return nil }
+        doc.speakerRenames[speakerId] = clean
+        for i in doc.speakers.indices where doc.speakers[i].id == speakerId {
+            doc.speakers[i].displayName = clean
+        }
+        for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
+            doc.segments[i].speakerLabel = clean
+        }
+        try saveTranscript(doc, in: dir)
+        return doc
+    }
+
+    /// Renames a saved meeting's title in `transcript.json` and `transcript.md`.
+    static func renameTitle(
+        id: String, title: String, root: URL = rootDirectory
+    ) throws -> MeetingTranscriptDocument? {
+        let dir = sessionDirectory(id: id, root: root)
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return loadTranscript(in: dir) }
+        guard var doc = loadTranscript(in: dir) else { return nil }
+        doc.title = clean
+        try saveTranscript(doc, in: dir)
+        return doc
+    }
+
+    /// Loads user-jotted scratchpad notes (`notes.md`) for a meeting session, if any.
+    static func loadNotes(in sessionDir: URL) -> String {
+        let url = sessionDir.appendingPathComponent("notes.md")
+        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+
+    /// Atomically saves user-jotted scratchpad notes (`notes.md`) for a meeting session.
+    static func saveNotes(_ notes: String, in sessionDir: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: sessionDir.path) {
+            try? fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        }
+        let url = sessionDir.appendingPathComponent("notes.md")
+        let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? fm.removeItem(at: url)
+            return
+        }
+        try? Data(notes.utf8).write(to: url, options: .atomic)
+    }
+
+    /// Scans for sessions left unfinished after a crash (`SIGKILL` / power loss) or daemon shutdown,
+    /// repairs any truncated 16 kHz Int16 PCM WAV chunk headers to exact whole frames, and returns
+    /// the session directories ready for recovery finalization. Never touches actively recording
+    /// sessions (protected by both `excludingIds` / `state.json` and `recording.lock`).
+    static func recoverInterruptedSessions(
+        root: URL = rootDirectory,
+        excludingIds: Set<String> = []
+    ) -> [URL] {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return [] }
+
+        var excluded = excludingIds
+        if let liveId = activeDaemonMeetingID() {
+            excluded.insert(liveId)
+        }
+
+        var recoverable: [URL] = []
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            if excluded.contains(dir.lastPathComponent) || isSessionLocked(dir) { continue }
+            guard loadTranscript(in: dir) == nil else { continue }
+            let events = readManifest(in: dir)
+            guard case .sessionStart(let id, _, _, _, _, _) = events.first else { continue }
+            if excluded.contains(id) { continue }
+            // Repair any unclosed/truncated WAV headers in mic/ and sys/
+            for sub in ["mic", "sys"] {
+                let subDir = dir.appendingPathComponent(sub, isDirectory: true)
+                guard let files = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: nil) else { continue }
+                for file in files where file.pathExtension.lowercased() == "wav" {
+                    PCM16WAVFile.repairHeaderIfNeeded(at: file)
+                }
+            }
+            recoverable.append(dir)
+        }
+        return recoverable
+    }
+
+    private static func appendAtomicLine(_ data: Data, to url: URL, sync: Bool) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        if sync {
+            try? handle.synchronize()
+        }
+    }
+}
+
+// MARK: - Crash-Resilient 16 kHz Mono Int16 WAV Chunk Writer/Reader
+
+/// Streams 16 kHz mono Int16 PCM samples directly to disk with bounded memory, updating the
+/// RIFF/WAVE header on close and supporting header repair after an unclean `SIGKILL`.
+final class PCM16WAVFile {
+    static let headerSize = 44
+    static let bytesPerSample = 2
+
+    let url: URL
+    let sampleRate: Int
+    private var handle: FileHandle?
+    private(set) var framesWritten: Int64 = 0
+
+    init(creating url: URL, sampleRate: Int = 16_000) throws {
+        self.url = url
+        self.sampleRate = sampleRate
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: Self.makeHeader(dataBytes: 0, sampleRate: sampleRate))
+        self.handle = handle
+    }
+
+    func append(floats: [Float]) throws {
+        guard !floats.isEmpty, let handle else { return }
+        var pcm = [Int16](repeating: 0, count: floats.count)
+        for i in 0..<floats.count {
+            let clamped = max(-1.0, min(1.0, floats[i]))
+            pcm[i] = Int16((clamped * 32767.0).rounded())
+        }
+        let data = pcm.withUnsafeBytes { Data($0) }
+        try handle.write(contentsOf: data)
+        framesWritten += Int64(floats.count)
+    }
+
+    func appendSilence(frames: Int) throws {
+        guard frames > 0, let handle else { return }
+        let chunk = Data(count: min(frames, 16_000) * Self.bytesPerSample)
+        var remaining = frames
+        while remaining > 0 {
+            let n = min(remaining, 16_000)
+            if n == 16_000 {
+                try handle.write(contentsOf: chunk)
+            } else {
+                try handle.write(contentsOf: Data(count: n * Self.bytesPerSample))
+            }
+            remaining -= n
+            framesWritten += Int64(n)
+        }
+    }
+
+    func close(sync: Bool = true) {
+        guard let handle else { return }
+        self.handle = nil
+        let dataBytes = UInt32(min(Int64(UInt32.max - 36), framesWritten * Int64(Self.bytesPerSample)))
+        _ = try? handle.seek(toOffset: 0)
+        try? handle.write(contentsOf: Self.makeHeader(dataBytes: dataBytes, sampleRate: sampleRate))
+        if sync {
+            try? handle.synchronize()
+        }
+        try? handle.close()
+    }
+
+    deinit {
+        close(sync: false)
+    }
+
+    static func makeHeader(dataBytes: UInt32, sampleRate: Int) -> Data {
+        var header = Data(capacity: headerSize)
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+        let sr = UInt32(sampleRate)
+        let byteRate = sr * 2
+        header.append(contentsOf: "RIFF".utf8)
+        appendU32(36 &+ dataBytes)
+        header.append(contentsOf: "WAVE".utf8)
+        header.append(contentsOf: "fmt ".utf8)
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(1) // mono
+        appendU32(sr)
+        appendU32(byteRate)
+        appendU16(2) // block align
+        appendU16(16) // bits per sample
+        header.append(contentsOf: "data".utf8)
+        appendU32(dataBytes)
+        return header
+    }
+
+    /// Repairs a WAV file whose header still says 0 data bytes (e.g. after `SIGKILL`) and
+    /// truncates any dangling odd byte so frames remain 16-bit aligned.
+    @discardableResult
+    static func repairHeaderIfNeeded(at url: URL, sampleRate: Int = 16_000) -> Bool {
+        guard let handle = try? FileHandle(forUpdating: url) else { return false }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size >= UInt64(headerSize) else { return false }
+        let rawPayload = size - UInt64(headerSize)
+        let alignedPayload = rawPayload - (rawPayload % UInt64(bytesPerSample))
+        let alignedSize = UInt64(headerSize) + alignedPayload
+        if alignedSize != size {
+            try? handle.truncate(atOffset: alignedSize)
+        }
+        _ = try? handle.seek(toOffset: 40)
+        let existingBytesData = (try? handle.read(upToCount: 4)) ?? Data()
+        let existingDataBytes: UInt32 = existingBytesData.count == 4
+            ? existingBytesData.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+            : 0
+        let actualDataBytes = UInt32(min(UInt64(UInt32.max - 36), alignedPayload))
+        guard existingDataBytes != actualDataBytes else { return false }
+        _ = try? handle.seek(toOffset: 0)
+        try? handle.write(contentsOf: makeHeader(dataBytes: actualDataBytes, sampleRate: sampleRate))
+        try? handle.synchronize()
+        return true
+    }
+
+    /// Reads Float32 samples in `[-1, 1]` from a 16-bit mono WAV file.
+    static func readFloats(from url: URL, offsetFrames: Int = 0, maxFrames: Int? = nil) throws -> [Float] {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let fileSize = try handle.seekToEnd()
+        guard fileSize > UInt64(headerSize) else { return [] }
+        let totalFrames = Int((fileSize - UInt64(headerSize)) / UInt64(bytesPerSample))
+        guard offsetFrames < totalFrames else { return [] }
+        let count = min(maxFrames ?? (totalFrames - offsetFrames), totalFrames - offsetFrames)
+        guard count > 0 else { return [] }
+        try handle.seek(toOffset: UInt64(headerSize + offsetFrames * bytesPerSample))
+        guard let data = try handle.read(upToCount: count * bytesPerSample), !data.isEmpty else { return [] }
+        let actualCount = data.count / bytesPerSample
+        var out = [Float](repeating: 0, count: actualCount)
+        let scale: Float = 1.0 / 32768.0
+        data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for i in 0..<actualCount {
+                out[i] = Float(Int16(littleEndian: samples[i])) * scale
+            }
+        }
+        return out
+    }
+
+    /// Reads all sorted 16 kHz mono PCM16 WAV chunks in `directory` directly into a single
+    /// preallocated `[Float]` buffer — avoiding temporary concatenated WAV files and `AudioConverter`
+    /// double-buffering (fixes peak memory and SIGTERM temp-file leaks on 90-minute meetings).
+    static func loadChunksDirectly(in directory: URL) throws -> [Float] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+        else { return [] }
+        let chunks = entries
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !chunks.isEmpty else { return [] }
+
+        var chunkCounts: [(URL, Int)] = []
+        chunkCounts.reserveCapacity(chunks.count)
+        var totalFrames = 0
+        for chunk in chunks {
+            repairHeaderIfNeeded(at: chunk)
+            let attrs = try fm.attributesOfItem(atPath: chunk.path)
+            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            guard size > headerSize else { continue }
+            let frames = (size - headerSize) / bytesPerSample
+            guard frames > 0 else { continue }
+            chunkCounts.append((chunk, frames))
+            totalFrames += frames
+        }
+        guard totalFrames > 0 else { return [] }
+
+        var out = [Float](repeating: 0, count: totalFrames)
+        var scale: Float = 1.0 / 32768.0
+        var writeOffset = 0
+        for (chunk, expectedFrames) in chunkCounts {
+            let handle = try FileHandle(forReadingFrom: chunk)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(headerSize))
+            guard let data = try handle.read(upToCount: expectedFrames * bytesPerSample), !data.isEmpty else {
+                continue
+            }
+            let count = min(expectedFrames, data.count / bytesPerSample)
+            guard count > 0, writeOffset + count <= totalFrames else { continue }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    let dstSlice = dstBase.advanced(by: writeOffset)
+                    vDSP_vflt16(base, 1, dstSlice, 1, vDSP_Length(count))
+                    vDSP_vsmul(dstSlice, 1, &scale, dstSlice, 1, vDSP_Length(count))
+                }
+            }
+            writeOffset += count
+        }
+        if writeOffset < totalFrames {
+            out.removeLast(totalFrames - writeOffset)
+        }
+        return out
+    }
+}

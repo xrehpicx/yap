@@ -50,6 +50,10 @@ mkdirSync(path.join(contents, 'Resources'), { recursive: true })
 
 // Regenerate with `swift scripts/make-icon.swift`.
 cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Resources', 'AppIcon.icns'))
+const multilingualWorker = path.join(root, 'scripts', 'meeting-multilingual-asr.py')
+if (existsSync(multilingualWorker)) {
+  cpSync(multilingualWorker, path.join(contents, 'Resources', 'meeting-multilingual-asr.py'))
+}
 
 // Bundle the trained 65M int8 Core ML neural formatter inside Yap.app when present so fresh
 // DMG installs ship with full neural formatting out of the box (no external download required).
@@ -101,6 +105,7 @@ writeFileSync(
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Yap records while you hold the dictation hotkey and transcribes the audio on this Mac.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Yap captures system meeting audio alongside your microphone to separate you from remote speakers on this Mac.</string>
 </dict>
 </plist>
 `,

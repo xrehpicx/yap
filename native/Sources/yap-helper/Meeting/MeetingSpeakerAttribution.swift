@@ -1,0 +1,455 @@
+import Foundation
+
+/// Dense frame-level speaker probability matrix (`frameCount × speakerIDs.count`, frame-major).
+struct SpeakerProbabilityMatrix: Sendable {
+    let speakerIDs: [String]
+    let frameDurationSeconds: Double
+    /// Flattened `[frame * numSpeakers + speaker]` probabilities in `[0, 1]`.
+    let probabilities: [Float]
+
+    var numSpeakers: Int { speakerIDs.count }
+    var numFrames: Int { numSpeakers > 0 ? probabilities.count / numSpeakers : 0 }
+
+    /// Converts hard speaker segments (e.g. from `OfflineDiarizerManager`) into a smooth probability
+    /// matrix with soft linear edge ramps so Viterbi attribution still sees boundary uncertainty.
+    static func fromSegments(
+        _ segments: [(speakerId: String, start: Double, end: Double)],
+        frameDurationSeconds: Double = 0.01,
+        edgeRampSeconds: Double = 0.04
+    ) -> SpeakerProbabilityMatrix {
+        var ids: [String] = []
+        var idToIdx: [String: Int] = [:]
+        var maxEnd = 0.0
+        for seg in segments where seg.end > seg.start {
+            if idToIdx[seg.speakerId] == nil {
+                idToIdx[seg.speakerId] = ids.count
+                ids.append(seg.speakerId)
+            }
+            maxEnd = max(maxEnd, seg.end)
+        }
+        guard !ids.isEmpty, maxEnd > 0 else {
+            return SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: frameDurationSeconds, probabilities: [])
+        }
+        let numFrames = Int(ceil(maxEnd / frameDurationSeconds)) + 2
+        let S = ids.count
+        var probs = [Float](repeating: 0, count: numFrames * S)
+        let rampFrames = max(0, Int((edgeRampSeconds / frameDurationSeconds).rounded()))
+
+        for seg in segments where seg.end > seg.start {
+            guard let sIdx = idToIdx[seg.speakerId] else { continue }
+            let lo = max(0, Int(floor(seg.start / frameDurationSeconds)))
+            let hi = min(numFrames - 1, Int(ceil(seg.end / frameDurationSeconds)))
+            guard hi >= lo else { continue }
+            for f in lo...hi {
+                probs[f * S + sIdx] = max(probs[f * S + sIdx], 0.95)
+            }
+            if rampFrames > 0 {
+                for d in 1...rampFrames {
+                    let w = Float(rampFrames - d + 1) / Float(rampFrames + 1) * 0.45
+                    if lo - d >= 0 {
+                        probs[(lo - d) * S + sIdx] = max(probs[(lo - d) * S + sIdx], w)
+                    }
+                    if hi + d < numFrames {
+                        probs[(hi + d) * S + sIdx] = max(probs[(hi + d) * S + sIdx], w)
+                    }
+                }
+            }
+        }
+        return SpeakerProbabilityMatrix(
+            speakerIDs: ids, frameDurationSeconds: frameDurationSeconds, probabilities: probs)
+    }
+
+    /// Mean probability for each speaker over `[startSeconds, endSeconds]`.
+    func meanProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
+        let S = numSpeakers
+        guard S > 0, numFrames > 0 else { return [] }
+        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
+        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        var sums = [Float](repeating: 0, count: S)
+        let count = Float(hi - lo + 1)
+        for f in lo...hi {
+            let base = f * S
+            for s in 0..<S {
+                sums[s] += probabilities[base + s]
+            }
+        }
+        for s in 0..<S { sums[s] /= count }
+        return sums
+    }
+
+    /// Peak probability for each speaker over `[startSeconds, endSeconds]`.
+    func peakProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
+        let S = numSpeakers
+        guard S > 0, numFrames > 0 else { return [] }
+        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
+        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        var peaks = [Float](repeating: 0, count: S)
+        for f in lo...hi {
+            let base = f * S
+            for s in 0..<S {
+                let p = probabilities[base + s]
+                if p > peaks[s] { peaks[s] = p }
+            }
+        }
+        return peaks
+    }
+}
+
+/// Pure, deterministic word-to-speaker attribution and dual-channel transcript fusion engine.
+///
+/// Uses Viterbi sequence decoding over ASR word timestamps and diarizer frame probabilities:
+/// - Smooths jittery boundary transitions inside continuous clauses (high switch penalty when gap < 150 ms)
+/// - Encourages clean speaker transitions across pauses (> 250 ms) and sentence boundaries
+/// - Preserves short conversational backchannels (English & Hinglish: "yeah", "right", "haan", "accha", ...)
+/// - Detects and flags overlapping speech regions
+/// - Fuses dual-channel ("You" mic + remote system audio) streams with echo-bleed lexical deduplication
+enum MeetingSpeakerAttribution {
+    struct Config: Sendable {
+        /// Padding added around each word's `[start, end]` when pooling frame probabilities.
+        var wordPaddingSeconds: Double = 0.04
+        /// High penalty for switching speakers mid-clause (`gap < shortGapSeconds` without terminal punctuation).
+        var midClauseSwitchPenalty: Double = 1.65
+        /// Moderate penalty for switching speakers at a brief pause (`shortGapSeconds..<pauseGapSeconds`).
+        var briefGapSwitchPenalty: Double = 0.70
+        /// Low penalty for switching speakers across a real pause (`>= pauseGapSeconds`) or sentence end.
+        var pauseSwitchPenalty: Double = 0.18
+        /// Near-zero penalty for switching to/from a short backchannel word when another speaker peaks.
+        var backchannelSwitchPenalty: Double = 0.04
+        /// Thresholds for gap classification (seconds).
+        var shortGapSeconds: Double = 0.15
+        var pauseGapSeconds: Double = 0.25
+        /// Max word duration to qualify as a short backchannel.
+        var maxBackchannelDuration: Double = 0.65
+        /// Minimum peak probability for a different speaker to claim a backchannel word.
+        var backchannelPeakThreshold: Float = 0.42
+        /// Minimum probability for two speakers simultaneously to flag a word as overlapping speech.
+        var overlapThreshold: Float = 0.45
+        /// If a word falls in complete diarizer silence (`max prob < minEvidence`), search nearby up to this far.
+        var silenceFallbackWindowSeconds: Double = 0.80
+        /// Minimum probability to count as valid acoustic speaker evidence.
+        var minEvidence: Float = 0.12
+        /// Maximum pause between consecutive same-speaker words before starting a new visual turn segment.
+        var maxSameSpeakerPauseSeconds: Double = 2.0
+
+        static let `default` = Config()
+    }
+
+    /// Common short conversational backchannels in English and Hindi/Hinglish (Latin + Devanagari).
+    static let backchannelWords: Set<String> = [
+        "yeah", "yep", "yes", "yup", "right", "okay", "ok", "sure", "true", "exactly",
+        "uh-huh", "uhhuh", "mm-hmm", "mmhmm", "mhm", "hmm", "hm", "aha", "oh", "wow",
+        "nice", "cool", "gotcha", "totally", "agreed", "fair", "alright", "fine",
+        "haan", "han", "ha", "ji", "accha", "achha", "achcha", "theek", "thik", "sahi",
+        "bilkul", "arre", "arey", "acha", "okays", "hmm",
+        "हाँ", "हां", "जी", "अच्छा", "ठीक", "सही", "बिल्कुल",
+    ]
+
+    static func isBackchannel(_ word: MeetingWord, config: Config = .default) -> Bool {
+        let dur = word.end - word.start
+        guard dur <= config.maxBackchannelDuration else { return false }
+        let normalized = normalizeToken(word.text)
+        return backchannelWords.contains(normalized)
+    }
+
+    static func endsSentence(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return false }
+        return last == "." || last == "?" || last == "!" || last == "।" || last == "…"
+    }
+
+    static func normalizeToken(_ text: String) -> String {
+        text.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+            .lowercased()
+    }
+
+    /// Attributes each word in `words` to a speaker in `matrix` using Viterbi decoding.
+    static func attribute(
+        words: [MeetingWord],
+        matrix: SpeakerProbabilityMatrix,
+        config: Config = .default
+    ) -> [MeetingWord] {
+        guard !words.isEmpty else { return [] }
+        let S = matrix.numSpeakers
+        guard S > 0, matrix.numFrames > 0 else { return words }
+
+        let N = words.count
+        var emissions = [[Double]](repeating: [Double](repeating: 0, count: S), count: N)
+        var overlapFlags = [Bool](repeating: false, count: N)
+        var backchannelFlags = [Bool](repeating: false, count: N)
+
+        for i in 0..<N {
+            let w = words[i]
+            let wStart = max(0, w.start - config.wordPaddingSeconds)
+            let wEnd = max(wStart + 0.02, w.end + config.wordPaddingSeconds)
+            var meanP = matrix.meanProbabilities(start: wStart, end: wEnd)
+            let peakP = matrix.peakProbabilities(start: wStart, end: wEnd)
+
+            // Detect simultaneous active speakers for overlap reporting.
+            let activeCount = meanP.filter { $0 >= config.overlapThreshold }.count
+            overlapFlags[i] = activeCount >= 2
+
+            let isBC = isBackchannel(w, config: config)
+            backchannelFlags[i] = isBC
+
+            // If word sits in a diarizer gap, widen search window before defaulting to uniform evidence.
+            let maxMean = meanP.max() ?? 0
+            if maxMean < config.minEvidence {
+                let wider = matrix.meanProbabilities(
+                    start: max(0, w.start - config.silenceFallbackWindowSeconds),
+                    end: w.end + config.silenceFallbackWindowSeconds)
+                if (wider.max() ?? 0) >= config.minEvidence {
+                    meanP = wider
+                }
+            }
+
+            // For short backchannels, blend peak probability strongly so brief interjections aren't drowned out.
+            for s in 0..<S {
+                let score: Float
+                if isBC && peakP[s] >= config.backchannelPeakThreshold {
+                    score = max(meanP[s], 0.45 * meanP[s] + 0.55 * peakP[s])
+                } else {
+                    score = meanP[s]
+                }
+                emissions[i][s] = log(Double(max(score, 1e-3)))
+            }
+        }
+
+        // Viterbi DP: dp[i][s] = max log-likelihood ending at word i with speaker s.
+        var dp = [[Double]](repeating: [Double](repeating: -.infinity, count: S), count: N)
+        var back = [[Int]](repeating: [Int](repeating: 0, count: S), count: N)
+
+        for s in 0..<S {
+            dp[0][s] = emissions[0][s]
+        }
+
+        if N > 1 {
+            for i in 1..<N {
+                let prev = words[i - 1]
+                let curr = words[i]
+                let gap = max(0, curr.start - prev.end)
+                let sentenceBreak = endsSentence(prev.text)
+                let isBCTransition = backchannelFlags[i] || backchannelFlags[i - 1]
+
+                let switchPenalty: Double
+                if isBCTransition {
+                    switchPenalty = config.backchannelSwitchPenalty
+                } else if sentenceBreak || gap >= config.pauseGapSeconds {
+                    switchPenalty = config.pauseSwitchPenalty
+                } else if gap >= config.shortGapSeconds {
+                    switchPenalty = config.briefGapSwitchPenalty
+                } else {
+                    switchPenalty = config.midClauseSwitchPenalty
+                }
+
+                for s in 0..<S {
+                    var bestScore = -Double.infinity
+                    var bestPrev = 0
+                    for p in 0..<S {
+                        let score = dp[i - 1][p] - (p == s ? 0.0 : switchPenalty) + emissions[i][s]
+                        if score > bestScore {
+                            bestScore = score
+                            bestPrev = p
+                        }
+                    }
+                    dp[i][s] = bestScore
+                    back[i][s] = bestPrev
+                }
+            }
+        }
+
+        // Backtrack optimal speaker sequence.
+        var assigned = [Int](repeating: 0, count: N)
+        var bestFinal = 0
+        var bestFinalScore = dp[N - 1][0]
+        for s in 1..<S {
+            if dp[N - 1][s] > bestFinalScore {
+                bestFinalScore = dp[N - 1][s]
+                bestFinal = s
+            }
+        }
+        assigned[N - 1] = bestFinal
+        if N > 1 {
+            for i in stride(from: N - 2, through: 0, by: -1) {
+                assigned[i] = back[i + 1][assigned[i + 1]]
+            }
+        }
+
+        var result = words
+        for i in 0..<N {
+            result[i].speakerId = matrix.speakerIDs[assigned[i]]
+            result[i].isOverlap = overlapFlags[i]
+        }
+        return result
+    }
+
+    /// Fuses local microphone ("You") words and remote system-audio words chronologically,
+    /// filtering out any residual speaker bleed that slipped past the acoustic gate by checking
+    /// for near-simultaneous matching words on the system channel.
+    static func fuseDualChannel(
+        micWords: [MeetingWord],
+        remoteWords: [MeetingWord],
+        echoWindowSeconds: Double = 0.45
+    ) -> [MeetingWord] {
+        guard !micWords.isEmpty else { return remoteWords }
+        guard !remoteWords.isEmpty else { return micWords }
+
+        // Index normalized remote words by time for fast residual-bleed suppression.
+        var keptMic: [MeetingWord] = []
+        keptMic.reserveCapacity(micWords.count)
+        for mw in micWords {
+            let normM = normalizeToken(mw.text)
+            var isResidualEcho = false
+            if !normM.isEmpty {
+                // Only treat a mic word as residual echo if it appears on system audio slightly BEFORE
+                // (or simultaneous with) the mic word AND is part of a multi-word match or exact non-backchannel match.
+                for rw in remoteWords {
+                    let dt = mw.start - rw.start
+                    if dt < -0.10 { break }
+                    if dt <= echoWindowSeconds && normalizeToken(rw.text) == normM {
+                        // Do not suppress genuine short backchannels ("yeah", "right", "haan").
+                        if !isBackchannel(mw) {
+                            isResidualEcho = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !isResidualEcho {
+                keptMic.append(mw)
+            }
+        }
+
+        // Flag cross-channel overlaps (user speaking simultaneously with a remote participant).
+        var fused = keptMic + remoteWords
+        fused.sort { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            if a.channel != b.channel { return a.channel == .system }
+            return a.end < b.end
+        }
+
+        for i in 0..<fused.count {
+            let wi = fused[i]
+            for j in (i + 1)..<fused.count {
+                let wj = fused[j]
+                if wj.start >= wi.end { break }
+                if wi.speakerId != wj.speakerId {
+                    fused[i].isOverlap = true
+                    fused[j].isOverlap = true
+                }
+            }
+        }
+        return fused
+    }
+
+    /// Groups speaker-attributed words into clean chronological turn segments and computes speaker stats.
+    static func buildSegmentsAndSpeakers(
+        from words: [MeetingWord],
+        speakerLabels: [String: String] = [:],
+        speakerEmbeddings: [String: [Float]] = [:],
+        youSpeakerId: String? = "YOU",
+        config: Config = .default
+    ) -> (segments: [MeetingSegment], speakers: [MeetingSpeaker]) {
+        guard !words.isEmpty else { return ([], []) }
+
+        // Assign friendly sequential display names ("Speaker 1", "Speaker 2", ...) ordered by first appearance.
+        var canonicalOrder: [String] = []
+        var seen: Set<String> = []
+        for w in words {
+            if seen.insert(w.speakerId).inserted {
+                canonicalOrder.append(w.speakerId)
+            }
+        }
+
+        var labelMap: [String: String] = [:]
+        var remoteIndex = 1
+        for spk in canonicalOrder {
+            if let custom = speakerLabels[spk], !custom.isEmpty {
+                labelMap[spk] = custom
+            } else if let youId = youSpeakerId, spk == youId {
+                labelMap[spk] = "You"
+            } else {
+                labelMap[spk] = "Speaker \(remoteIndex)"
+                remoteIndex += 1
+            }
+        }
+
+        var segments: [MeetingSegment] = []
+        var currentWords: [MeetingWord] = []
+
+        func flushCurrent() {
+            guard let first = currentWords.first, let last = currentWords.last else { return }
+            let text = joinWords(currentWords.map(\.text))
+            guard !text.isEmpty else {
+                currentWords.removeAll(keepingCapacity: true)
+                return
+            }
+            let hasOverlap = currentWords.contains(where: \.isOverlap)
+            segments.append(MeetingSegment(
+                speakerId: first.speakerId,
+                speakerLabel: labelMap[first.speakerId] ?? first.speakerId,
+                start: first.start,
+                end: max(first.start, last.end),
+                text: text,
+                words: currentWords,
+                channel: first.channel,
+                isOverlap: hasOverlap,
+                isProvisional: false
+            ))
+            currentWords.removeAll(keepingCapacity: true)
+        }
+
+        for word in words {
+            if let prev = currentWords.last {
+                let speakerChanged = prev.speakerId != word.speakerId
+                let longPause = (word.start - prev.end) > config.maxSameSpeakerPauseSeconds
+                if speakerChanged || longPause {
+                    flushCurrent()
+                }
+            }
+            currentWords.append(word)
+        }
+        flushCurrent()
+
+        // Aggregate per-speaker stats.
+        var stats: [String: (seconds: Double, turns: Int, words: Int)] = [:]
+        for seg in segments {
+            var entry = stats[seg.speakerId] ?? (0, 0, 0)
+            entry.seconds += max(0.01, seg.end - seg.start)
+            entry.turns += 1
+            entry.words += seg.words.count
+            stats[seg.speakerId] = entry
+        }
+
+        let speakers = canonicalOrder.map { spk in
+            let s = stats[spk] ?? (0, 0, 0)
+            return MeetingSpeaker(
+                id: spk,
+                displayName: labelMap[spk] ?? spk,
+                isYou: youSpeakerId != nil && spk == youSpeakerId,
+                totalSpeakingSeconds: (s.seconds * 100).rounded() / 100,
+                turnCount: s.turns,
+                wordCount: s.words,
+                embedding: speakerEmbeddings[spk]
+            )
+        }
+
+        return (segments, speakers)
+    }
+
+    /// Joins words cleanly without adding spaces before attached punctuation.
+    static func joinWords(_ tokens: [String]) -> String {
+        var out = ""
+        for raw in tokens {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if out.isEmpty {
+                out = t
+            } else if t.count == 1, ",.!?;:)]}।".contains(t) {
+                out += t
+            } else {
+                out += " " + t
+            }
+        }
+        return out
+    }
+}

@@ -42,10 +42,19 @@ const DEFAULTS = {
   vocabulary: [],
   debug: false,
   replacements: {},
+  meetingCaptureMode: 'dual-channel',
+  meetingLanguage: 'auto',
+  meetingASRModel: 'fluid-speech-pro',
+  meetingDiarizer: 'nemotron3-rolling',
+  meetingExcludeDictation: true,
 }
 const CHOICES = {
   mode: ['hold', 'toggle'],
   paste: ['auto', 'always', 'clipboard'],
+  meetingCaptureMode: ['dual-channel', 'single-mic'],
+  meetingLanguage: ['auto', 'en', 'multilingual'],
+  meetingASRModel: ['fluid-speech-pro', 'parakeet-v2', 'parakeet-v3', 'parakeet-ultra', 'nemotron-lite', 'mlx-qwen3-asr'],
+  meetingDiarizer: ['nemotron3-rolling', 'nemotron3-offline', 'pyannote-vbx', 'sortformer-offline', 'lseend'],
 }
 
 const USAGE = `yap — hold a key, talk, and the text lands where you are typing. Fully local.
@@ -72,6 +81,8 @@ Usage: yap <command>
   config unset <key>
 
   transcribe <file>        Transcribe an audio file (--model <id>, --runs <n>, --raw, --json)
+  meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
+                           (start | stop | status | list | show <id> | transcribe <file> | rename | recover)
   download [model]         Download a model ahead of time
   history [n]              Show the last n dictations (default 10)
   logs [-f]                Show the log
@@ -547,6 +558,146 @@ function download(args) {
   console.log(`${result.model} is ready.`)
 }
 
+function formatClock(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const rem = s % 60
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+}
+
+async function meeting(args) {
+  const [sub, ...rest] = args
+  const USAGE_MEETING = `Usage: yap meeting <subcommand>
+
+  start [--title "..."] [--mode dual-channel|single-mic] [--lang auto|en|multilingual]
+  stop
+  status
+  list [--json]
+  show <id> [--markdown|--json|--rttm]
+  transcribe <audio-file> [--mic <wav> --sys <wav>] [--asr <id>] [--diarizer <id>] [--lang auto|en|multilingual] [--markdown|--json|--rttm]
+  rename <id> <speaker-id> <new-name>
+  recover`
+
+  if (!sub || sub === 'help' || sub === '--help' || sub === '-h') {
+    console.log(USAGE_MEETING)
+    return
+  }
+
+  switch (sub) {
+    case 'start': {
+      if (daemonPids().length === 0) die('Yap is not running. Start it with `yap start` first.')
+      const result = helperJSON(['meeting', 'start', ...rest], { quiet: false })
+      console.log(result.message ?? 'Meeting recording started.')
+      break
+    }
+    case 'stop': {
+      if (daemonPids().length === 0) die('Yap is not running.')
+      const result = helperJSON(['meeting', 'stop'], { quiet: false })
+      console.log(result.message ?? 'Meeting recording stopped; finalizing transcript…')
+      break
+    }
+    case 'status': {
+      const state = readJSON(statePath, {})
+      if (state.meetingRecording) {
+        console.log(`Recording meeting: ${state.meetingTitle ?? state.meetingId} (${formatClock(state.meetingElapsedSeconds)})`)
+      } else if (state.meetingPhase && state.meetingPhase !== 'idle') {
+        console.log(`Meeting status: ${state.meetingPhase}`)
+      } else {
+        console.log('No active meeting recording.')
+      }
+      break
+    }
+    case 'list': {
+      const json = rest.includes('--json')
+      const sessions = helperJSON(['meeting', 'list'], { quiet: json })
+      if (json) return console.log(JSON.stringify(sessions, null, 2))
+      if (!Array.isArray(sessions) || sessions.length === 0) return console.log('No meetings recorded yet.')
+      for (const s of sessions) {
+        const date = s.createdAt ? new Date(s.createdAt).toLocaleString() : ''
+        console.log(
+          `${s.id.slice(0, 8)}  ${formatClock(s.durationSeconds).padStart(7)}  ` +
+            `${String(s.speakerCount).padStart(2)} spk  ${String(s.wordCount).padStart(5)} words  ` +
+            `[${s.status}]  ${s.title} (${date})`,
+        )
+      }
+      break
+    }
+    case 'show': {
+      const id = rest.find((a) => !a.startsWith('--'))
+      if (!id) die('usage: yap meeting show <id> [--markdown|--json|--rttm]')
+      const format = rest.includes('--json') ? 'json' : rest.includes('--rttm') ? 'rttm' : 'markdown'
+      const res = helperJSON(['meeting', 'show', id, '--format', format], { quiet: format === 'json' })
+      if (format === 'json') return console.log(JSON.stringify(res, null, 2))
+      console.log(res.content ?? '')
+      break
+    }
+    case 'rename': {
+      const [id, speakerId, ...nameParts] = rest
+      if (!id || !speakerId || nameParts.length === 0) die('usage: yap meeting rename <id> <speaker-id> <new-name>')
+      const res = helperJSON(['meeting', 'rename', id, speakerId, nameParts.join(' ')])
+      console.log(`Renamed ${speakerId} → ${res.displayName} in meeting ${res.id}.`)
+      break
+    }
+    case 'recover': {
+      const res = helperJSON(['meeting', 'recover'])
+      console.log(`Recovered ${res.recovered?.length ?? 0} interrupted meeting session(s).`)
+      break
+    }
+    case 'transcribe': {
+      const json = rest.includes('--json')
+      const rttm = rest.includes('--rttm')
+      const md = rest.includes('--markdown') || (!json && !rttm)
+      const cleaned = rest.filter((a) => a !== '--json' && a !== '--rttm' && a !== '--markdown')
+      const hasDual = cleaned.includes('--mic') && cleaned.includes('--sys')
+      const firstFile = !hasDual && cleaned[0] && !cleaned[0].startsWith('--') ? cleaned[0] : null
+      if (!hasDual && !firstFile) {
+        die('usage: yap meeting transcribe <audio-file> [--asr <id>] [--diarizer <id>] [--lang auto|en|multilingual] [--markdown|--json|--rttm]')
+      }
+      if (firstFile && !existsSync(firstFile)) die(`no such file: ${firstFile}`)
+      const helperArgs = ['meeting-bench']
+      if (firstFile) {
+        helperArgs.push('--audio', path.resolve(firstFile), ...cleaned.slice(1))
+      } else {
+        for (let i = 0; i < cleaned.length; i++) {
+          if ((cleaned[i] === '--mic' || cleaned[i] === '--sys') && cleaned[i + 1]) {
+            helperArgs.push(cleaned[i], path.resolve(cleaned[i + 1]))
+            i++
+          } else {
+            helperArgs.push(cleaned[i])
+          }
+        }
+      }
+      const doc = helperJSON(helperArgs, { quiet: json || rttm })
+      if (json) return console.log(JSON.stringify(doc, null, 2))
+      if (rttm) {
+        for (const seg of doc.segments ?? []) {
+          const dur = Math.max(0.01, (seg.end ?? 0) - (seg.start ?? 0))
+          console.log(`SPEAKER ${doc.id} 1 ${(seg.start ?? 0).toFixed(3)} ${dur.toFixed(3)} <NA> <NA> ${seg.speakerId} <NA> <NA>`)
+        }
+        return
+      }
+      if (md) {
+        console.log(`# ${doc.title}\n`)
+        for (const seg of doc.segments ?? []) {
+          console.log(`**[${formatClock(seg.start)}] ${seg.speakerLabel ?? seg.speakerId}**: ${seg.text}\n`)
+        }
+        const m = doc.metrics ?? {}
+        console.error(
+          `\n${formatClock(m.durationSeconds)} · ${m.speakerCount ?? 0} speakers · ${m.wordCount ?? 0} words · ` +
+            `${(m.rtfx ?? 0).toFixed(1)}× RT · ${Math.round(m.peakMemoryMB ?? 0)} MB peak ` +
+            `(ASR=${m.asrEngine}, Diarizer=${m.diarizerEngine})`,
+        )
+      }
+      break
+    }
+    default:
+      die(`unknown meeting subcommand "${sub}".\n\n${USAGE_MEETING}`)
+  }
+}
+
 function history(args) {
   const count = Number(args[0] ?? 10)
   if (!Number.isInteger(count) || count < 1) die('usage: yap history [n]')
@@ -676,6 +827,10 @@ switch (command) {
     break
   case 'transcribe':
     transcribe(args)
+    break
+  case 'meeting':
+  case 'meetings':
+    await meeting(args)
     break
   case 'download':
     download(args)

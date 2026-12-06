@@ -1,0 +1,1249 @@
+import Accelerate
+import AudioToolbox
+import AVFoundation
+import CoreAudio
+import Darwin
+import Foundation
+
+// MARK: - Monotonic Hardware Clock Helper
+
+enum MeetingClock {
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    /// Converts a `mach_absolute_time()` delta to exact seconds.
+    static func seconds(from start: UInt64, to end: UInt64) -> Double {
+        guard end >= start else { return 0 }
+        let delta = end - start
+        let numer = Double(timebase.numer)
+        let denom = Double(max(1, timebase.denom))
+        return (Double(delta) * numer / denom) / 1_000_000_000.0
+    }
+}
+
+// MARK: - Lock-Free Single-Producer / Single-Consumer Float Ring Buffer
+
+/// Real-time safe SPSC ring buffer for decoupling CoreAudio IOProc / AVAudioEngine callbacks from
+/// background disk I/O and resampling. Zero heap allocations and zero locks on `write`.
+///
+/// Tracks per-batch capture metadata in a companion SPSC ring so the consumer receives the exact
+/// `hostTime` of the *first* sample in each drained batch, and uses a single-writer monotonic
+/// dropped-sample counter to avoid producer/consumer races.
+final class SPSCFloatRingBuffer: @unchecked Sendable {
+    private struct BatchMeta {
+        var startIndex: Int = 0
+        var hostTime: UInt64 = 0
+        var sampleRate: Double = 48_000.0
+    }
+
+    private let capacity: Int
+    private let mask: Int
+    private let storage: UnsafeMutablePointer<Float>
+
+    private let metaCapacity: Int = 512
+    private let metaMask: Int = 511
+    private let metaStorage: UnsafeMutablePointer<BatchMeta>
+
+    // Heap-allocated scalar indices accessed across producer/consumer with memory barriers.
+    // Producer owns: writeIndexPtr, metaWritePtr, totalDroppedPtr.
+    // Consumer owns: readIndexPtr, metaReadPtr, lastObservedDropped.
+    private let writeIndexPtr: UnsafeMutablePointer<Int>
+    private let readIndexPtr: UnsafeMutablePointer<Int>
+    private let metaWritePtr: UnsafeMutablePointer<Int>
+    private let metaReadPtr: UnsafeMutablePointer<Int>
+    private let totalDroppedPtr: UnsafeMutablePointer<Int>
+    private var lastObservedDropped: Int = 0
+    private var lastConsumerSampleRate: Double = 48_000.0
+
+    /// Capacity is rounded up to a power of two (default 262,144 floats ≈ 5.4 s @ 48 kHz = 1 MB).
+    init(minCapacity: Int = 262_144) {
+        var cap = 1
+        while cap < minCapacity { cap <<= 1 }
+        self.capacity = cap
+        self.mask = cap - 1
+        self.storage = .allocate(capacity: cap)
+        self.storage.initialize(repeating: 0, count: cap)
+
+        self.metaStorage = .allocate(capacity: metaCapacity)
+        self.metaStorage.initialize(repeating: BatchMeta(), count: metaCapacity)
+
+        self.writeIndexPtr = .allocate(capacity: 1)
+        self.readIndexPtr = .allocate(capacity: 1)
+        self.metaWritePtr = .allocate(capacity: 1)
+        self.metaReadPtr = .allocate(capacity: 1)
+        self.totalDroppedPtr = .allocate(capacity: 1)
+        self.writeIndexPtr.initialize(to: 0)
+        self.readIndexPtr.initialize(to: 0)
+        self.metaWritePtr.initialize(to: 0)
+        self.metaReadPtr.initialize(to: 0)
+        self.totalDroppedPtr.initialize(to: 0)
+    }
+
+    deinit {
+        storage.deinitialize(count: capacity)
+        storage.deallocate()
+        metaStorage.deinitialize(count: metaCapacity)
+        metaStorage.deallocate()
+        writeIndexPtr.deinitialize(count: 1); writeIndexPtr.deallocate()
+        readIndexPtr.deinitialize(count: 1); readIndexPtr.deallocate()
+        metaWritePtr.deinitialize(count: 1); metaWritePtr.deallocate()
+        metaReadPtr.deinitialize(count: 1); metaReadPtr.deallocate()
+        totalDroppedPtr.deinitialize(count: 1); totalDroppedPtr.deallocate()
+    }
+
+    /// Resets indices before starting a new recording session (call only while stopped).
+    func reset() {
+        writeIndexPtr.pointee = 0
+        readIndexPtr.pointee = 0
+        metaWritePtr.pointee = 0
+        metaReadPtr.pointee = 0
+        totalDroppedPtr.pointee = 0
+        lastObservedDropped = 0
+        lastConsumerSampleRate = 48_000.0
+        OSMemoryBarrier()
+    }
+
+    /// Real-time audio thread producer: copies `count` samples without allocating or blocking.
+    @discardableResult
+    func write(from ptr: UnsafePointer<Float>, count: Int, hostTime: UInt64, sampleRate: Double) -> Int {
+        guard count > 0 else { return 0 }
+        OSMemoryBarrier()
+        let w = writeIndexPtr.pointee
+        let r = readIndexPtr.pointee
+        let available = capacity - (w &- r)
+        let toWrite = min(count, available)
+        if toWrite < count {
+            totalDroppedPtr.pointee = totalDroppedPtr.pointee &+ (count - toWrite)
+        }
+        guard toWrite > 0 else {
+            OSMemoryBarrier()
+            return 0
+        }
+
+        let firstIdx = w & mask
+        let firstPart = min(toWrite, capacity - firstIdx)
+        storage.advanced(by: firstIdx).update(from: ptr, count: firstPart)
+        let secondPart = toWrite - firstPart
+        if secondPart > 0 {
+            storage.update(from: ptr.advanced(by: firstPart), count: secondPart)
+        }
+
+        let mw = metaWritePtr.pointee
+        let mr = metaReadPtr.pointee
+        if (mw &- mr) < metaCapacity {
+            metaStorage[mw & metaMask] = BatchMeta(
+                startIndex: w,
+                hostTime: hostTime,
+                sampleRate: sampleRate
+            )
+            OSMemoryBarrier()
+            metaWritePtr.pointee = mw &+ 1
+        } else {
+            OSMemoryBarrier()
+        }
+        writeIndexPtr.pointee = w &+ toWrite
+        return toWrite
+    }
+
+    /// Background consumer: drains all currently available samples into `out`.
+    /// Returns the `hostTime` of the *first* sample in the drained batch, the capture sample rate,
+    /// and the count of samples dropped by ring overflow since the previous drain.
+    func drain(into out: inout [Float]) -> (firstHostTime: UInt64, sampleRate: Double, dropped: Int) {
+        OSMemoryBarrier()
+        let w = writeIndexPtr.pointee
+        let r = readIndexPtr.pointee
+        let avail = w &- r
+        let totalDropped = totalDroppedPtr.pointee
+        let droppedDelta = totalDropped &- lastObservedDropped
+        lastObservedDropped = totalDropped
+
+        let mw = metaWritePtr.pointee
+        var mr = metaReadPtr.pointee
+        var firstHostTime: UInt64 = 0
+        var sr = lastConsumerSampleRate
+
+        while mr != mw {
+            let meta = metaStorage[mr & metaMask]
+            if firstHostTime == 0 && meta.startIndex >= r {
+                firstHostTime = meta.hostTime
+            }
+            if meta.sampleRate > 0 {
+                sr = meta.sampleRate
+            }
+            mr = mr &+ 1
+        }
+        lastConsumerSampleRate = sr
+
+        out.removeAll(keepingCapacity: true)
+        guard avail > 0 else {
+            OSMemoryBarrier()
+            metaReadPtr.pointee = mr
+            return (firstHostTime, sr, droppedDelta)
+        }
+
+        out.reserveCapacity(avail)
+        let firstIdx = r & mask
+        let firstPart = min(avail, capacity - firstIdx)
+        out.append(contentsOf: UnsafeBufferPointer(start: storage.advanced(by: firstIdx), count: firstPart))
+        let secondPart = avail - firstPart
+        if secondPart > 0 {
+            out.append(contentsOf: UnsafeBufferPointer(start: storage, count: secondPart))
+        }
+        OSMemoryBarrier()
+        readIndexPtr.pointee = r &+ avail
+        metaReadPtr.pointee = mr
+        return (firstHostTime, sr, droppedDelta)
+    }
+}
+
+// MARK: - CoreAudio Process Tap (macOS 14.2+)
+
+/// Captures system/meeting audio via `AudioHardwareCreateProcessTap` (macOS 14.2+), excluding Yap's
+/// own PID so TTS narration and UI click sounds never leak into the meeting recording.
+/// Automatically rebuilds the tap + aggregate off-main when the tap format, nominal sample rate,
+/// or system default output device changes (e.g. Bluetooth HFP <-> A2DP switch mid-call).
+@available(macOS 14.2, *)
+final class CoreAudioProcessTapCapture: @unchecked Sendable {
+    enum TapError: LocalizedError {
+        case osStatus(String, OSStatus)
+        var errorDescription: String? {
+            switch self {
+            case .osStatus(let op, let st): return "System audio tap \(op) failed (OSStatus \(st))"
+            }
+        }
+    }
+
+    private let lifecycleQueue = DispatchQueue(label: "yap.meeting.tap.lifecycle", qos: .userInitiated)
+    private var tapID: AudioObjectID = kAudioObjectUnknown
+    private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var ioProcID: AudioDeviceIOProcID?
+    private var tapFormatListener: AudioObjectPropertyListenerBlock?
+    private var aggRateListener: AudioObjectPropertyListenerBlock?
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private let ringBuffer: SPSCFloatRingBuffer
+    private let sampleRatePtr: UnsafeMutablePointer<Double>
+    private let scratchMono: UnsafeMutablePointer<Float>
+    private let scratchCapacity = 16_384
+    private var isStarted = false
+    private var rebuildPending = false
+
+    /// Called after an automatic mid-session rebuild with the approximate rebuild gap in seconds.
+    var onRebuilt: ((Double) -> Void)?
+
+    init(ringBuffer: SPSCFloatRingBuffer) {
+        self.ringBuffer = ringBuffer
+        self.sampleRatePtr = .allocate(capacity: 1)
+        self.sampleRatePtr.initialize(to: 48_000.0)
+        self.scratchMono = .allocate(capacity: scratchCapacity)
+        self.scratchMono.initialize(repeating: 0, count: scratchCapacity)
+    }
+
+    deinit {
+        stop()
+        sampleRatePtr.deinitialize(count: 1)
+        sampleRatePtr.deallocate()
+        scratchMono.deinitialize(count: scratchCapacity)
+        scratchMono.deallocate()
+    }
+
+    func start() throws {
+        try lifecycleQueue.sync {
+            guard !isStarted else { return }
+            try openTapAndAggregateLocked()
+            installDefaultOutputListenerLocked()
+            isStarted = true
+        }
+    }
+
+    func stop() {
+        lifecycleQueue.sync {
+            isStarted = false
+            rebuildPending = false
+            removeDefaultOutputListenerLocked()
+            cleanupTapAndAggregateLocked()
+        }
+    }
+
+    private func scheduleRebuildLocked(reason: String) {
+        guard isStarted, !rebuildPending else { return }
+        rebuildPending = true
+        lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+            guard let self else { return }
+            self.rebuildPending = false
+            guard self.isStarted else { return }
+            Log.info("meeting-tap: rebuilding tap (\(reason))")
+            let t0 = mach_absolute_time()
+            self.cleanupTapAndAggregateLocked()
+            do {
+                try self.openTapAndAggregateLocked()
+                let gap = MeetingClock.seconds(from: t0, to: mach_absolute_time())
+                self.onRebuilt?(gap)
+            } catch {
+                Log.info("meeting-tap: rebuild failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func openTapAndAggregateLocked() throws {
+        // Exclude Yap's own process so TTS narration and audio cues never bleed into the tap.
+        var excluded: [AudioObjectID] = []
+        if let selfObj = Self.translatePIDToProcessObject(pid: getpid()) {
+            excluded.append(selfObj)
+        }
+
+        let desc = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
+        desc.name = "Yap Meeting Audio Tap"
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+
+        var createdTap = AudioObjectID(kAudioObjectUnknown)
+        let stTap = AudioHardwareCreateProcessTap(desc, &createdTap)
+        guard stTap == noErr, createdTap != kAudioObjectUnknown else {
+            throw TapError.osStatus("AudioHardwareCreateProcessTap", stTap)
+        }
+        self.tapID = createdTap
+
+        // Query the tap's native stream format for sample rate.
+        var resolvedRate = 48_000.0
+        var tapFormat = AudioStreamBasicDescription()
+        var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(createdTap, &fmtAddr, 0, nil, &fmtSize, &tapFormat) == noErr,
+           tapFormat.mSampleRate > 0
+        {
+            resolvedRate = tapFormat.mSampleRate
+        }
+
+        // Wrap the tap in a private CoreAudio aggregate device clocked by the default output device
+        // (matching Apple's CoreAudio Process Tap specification so clock domain changes stay stable).
+        let tapUID = desc.uuid.uuidString
+        let aggUID = "com.yap-dictate.meeting-tap.\(UUID().uuidString)"
+        var aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey as String: "Yap Meeting Tap Device",
+            kAudioAggregateDeviceUIDKey as String: aggUID,
+            kAudioAggregateDeviceIsPrivateKey as String: true,
+            kAudioAggregateDeviceIsStackedKey as String: false,
+            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceTapListKey as String: [
+                [
+                    kAudioSubTapUIDKey as String: tapUID,
+                    kAudioSubTapDriftCompensationKey as String: true,
+                ]
+            ],
+        ]
+        if let outputUID = Self.defaultOutputDeviceUID() {
+            aggDesc[kAudioAggregateDeviceMainSubDeviceKey as String] = outputUID
+            aggDesc[kAudioAggregateDeviceSubDeviceListKey as String] = [
+                [kAudioSubDeviceUIDKey as String: outputUID]
+            ]
+        }
+
+        var aggID = AudioObjectID(kAudioObjectUnknown)
+        let stAgg = AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &aggID)
+        guard stAgg == noErr, aggID != kAudioObjectUnknown else {
+            cleanupTapAndAggregateLocked()
+            throw TapError.osStatus("AudioHardwareCreateAggregateDevice", stAgg)
+        }
+        self.aggregateDeviceID = aggID
+
+        // Query aggregate device nominal sample rate if available.
+        var nomSR: Float64 = resolvedRate
+        var srSize = UInt32(MemoryLayout<Float64>.size)
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(aggID, &srAddr, 0, nil, &srSize, &nomSR) == noErr, nomSR > 0 {
+            resolvedRate = nomSR
+        }
+        sampleRatePtr.pointee = resolvedRate
+        OSMemoryBarrier()
+
+        // Listen for tap format or aggregate sample rate changes (e.g. Bluetooth HFP 16/24 kHz switch).
+        let fmtListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRebuildLocked(reason: "tap-format-changed")
+        }
+        var tapFmtAddr = fmtAddr
+        if AudioObjectAddPropertyListenerBlock(createdTap, &tapFmtAddr, lifecycleQueue, fmtListener) == noErr {
+            tapFormatListener = fmtListener
+        }
+
+        let rateListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRebuildLocked(reason: "aggregate-sample-rate-changed")
+        }
+        var aggRateAddr = srAddr
+        if AudioObjectAddPropertyListenerBlock(aggID, &aggRateAddr, lifecycleQueue, rateListener) == noErr {
+            aggRateListener = rateListener
+        }
+
+        let ioQueue = DispatchQueue(label: "yap.meeting.tap.io", qos: .userInteractive)
+        var procID: AudioDeviceIOProcID?
+        let srPtr = self.sampleRatePtr
+        let stProc = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue) {
+            [weak self] inNow, inInputData, _, _, _ in
+            guard let self else { return }
+            let bufList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+            guard !bufList.isEmpty else { return }
+
+            let first = bufList[0]
+            guard let dataPtr = first.mData else { return }
+            let channels = max(1, Int(first.mNumberChannels))
+            let totalFloats = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+            let frames = totalFloats / channels
+            guard frames > 0 else { return }
+
+            let hostTime = inNow.pointee.mHostTime != 0 ? inNow.pointee.mHostTime : mach_absolute_time()
+            let sr = srPtr.pointee
+
+            if bufList.count == 1 && channels == 1 {
+                let floatPtr = dataPtr.assumingMemoryBound(to: Float.self)
+                self.ringBuffer.write(from: floatPtr, count: frames, hostTime: hostTime, sampleRate: sr)
+            } else {
+                // Process in scratch-sized chunks so large callbacks are never truncated.
+                var offset = 0
+                while offset < frames {
+                    let n = min(frames - offset, self.scratchCapacity)
+                    if bufList.count > 1 {
+                        let inv = 1.0 / Float(bufList.count)
+                        for i in 0..<n { self.scratchMono[i] = 0 }
+                        for b in 0..<bufList.count {
+                            guard let bp = bufList[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                            let src = bp.advanced(by: offset)
+                            for i in 0..<n { self.scratchMono[i] += src[i] * inv }
+                        }
+                    } else {
+                        let floatPtr = dataPtr.assumingMemoryBound(to: Float.self)
+                        let inv = 1.0 / Float(channels)
+                        for i in 0..<n {
+                            let base = (offset + i) * channels
+                            var sum: Float = 0
+                            for c in 0..<channels { sum += floatPtr[base + c] }
+                            self.scratchMono[i] = sum * inv
+                        }
+                    }
+                    self.ringBuffer.write(from: self.scratchMono, count: n, hostTime: hostTime, sampleRate: sr)
+                    offset += n
+                }
+            }
+        }
+        guard stProc == noErr, let procID else {
+            cleanupTapAndAggregateLocked()
+            throw TapError.osStatus("AudioDeviceCreateIOProcIDWithBlock", stProc)
+        }
+        self.ioProcID = procID
+
+        let stStart = AudioDeviceStart(aggID, procID)
+        guard stStart == noErr else {
+            cleanupTapAndAggregateLocked()
+            throw TapError.osStatus("AudioDeviceStart", stStart)
+        }
+    }
+
+    private func installDefaultOutputListenerLocked() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRebuildLocked(reason: "default-output-changed")
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &addr, lifecycleQueue, listener
+        ) == noErr {
+            defaultOutputListener = listener
+        }
+    }
+
+    private func removeDefaultOutputListenerLocked() {
+        guard let listener = defaultOutputListener else { return }
+        defaultOutputListener = nil
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &addr, lifecycleQueue, listener)
+    }
+
+    private func cleanupTapAndAggregateLocked() {
+        if aggregateDeviceID != kAudioObjectUnknown {
+            if let rateListener = aggRateListener {
+                var srAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyNominalSampleRate,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(aggregateDeviceID, &srAddr, lifecycleQueue, rateListener)
+                aggRateListener = nil
+            }
+            if let ioProcID {
+                AudioDeviceStop(aggregateDeviceID, ioProcID)
+                AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+                self.ioProcID = nil
+            }
+            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            aggregateDeviceID = kAudioObjectUnknown
+        }
+        if tapID != kAudioObjectUnknown {
+            if let fmtListener = tapFormatListener {
+                var fmtAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioTapPropertyFormat,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(tapID, &fmtAddr, lifecycleQueue, fmtListener)
+                tapFormatListener = nil
+            }
+            AudioHardwareDestroyProcessTap(tapID)
+            tapID = kAudioObjectUnknown
+        }
+    }
+
+    private static func defaultOutputDeviceUID() -> String? {
+        var devID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var devAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &size, &devID
+        ) == noErr, devID != kAudioObjectUnknown else {
+            return nil
+        }
+
+        var uid: CFString?
+        var uidSize = UInt32(MemoryLayout<CFString?>.size)
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let st = withUnsafeMutablePointer(to: &uid) { ptr in
+            AudioObjectGetPropertyData(devID, &uidAddr, 0, nil, &uidSize, ptr)
+        }
+        guard st == noErr, let uid else { return nil }
+        return uid as String
+    }
+
+    private static func translatePIDToProcessObject(pid: pid_t) -> AudioObjectID? {
+        var pidVal = pid
+        var objID = AudioObjectID(kAudioObjectUnknown)
+        var outSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let st = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr,
+            UInt32(MemoryLayout<pid_t>.size), &pidVal, &outSize, &objID)
+        return (st == noErr && objID != kAudioObjectUnknown) ? objID : nil
+    }
+
+    /// Returns true if any process OTHER than Yap currently reports active CoreAudio output.
+    /// Throttled by `MeetingRecorder` to at most once every 6 seconds when exact zeros persist.
+    static func isAnyOtherProcessOutputtingAudio() -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0
+        else { return false }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var procs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &procs) == noErr
+        else { return false }
+
+        let myPID = getpid()
+        for proc in procs {
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr, pid == myPID {
+                continue
+            }
+            var running: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            if AudioObjectGetPropertyData(proc, &runAddr, 0, nil, &runSize, &running) == noErr, running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// MARK: - Independent Meeting Microphone Capture
+
+/// Dedicated `AVAudioEngine` microphone capture for Meeting Mode. Completely decoupled from
+/// `Recorder.swift` (dictation), NEVER mutates `kAudioDevicePropertyBufferFrameSize`, and runs
+/// engine start/stop/device-change recovery strictly off the main thread.
+final class MeetingMicCapture: @unchecked Sendable {
+    private let lifecycleQueue = DispatchQueue(label: "yap.meeting.mic.lifecycle", qos: .userInitiated)
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private let ringBuffer: SPSCFloatRingBuffer
+    private let scratchMono: UnsafeMutablePointer<Float>
+    private let scratchCapacity = 16_384
+    private var isStarted = false
+    private var recoveryPending = false
+
+    /// Called after off-main device-change recovery with the approximate gap duration in seconds.
+    var onRecovered: ((Double) -> Void)?
+
+    init(ringBuffer: SPSCFloatRingBuffer) {
+        self.ringBuffer = ringBuffer
+        self.scratchMono = .allocate(capacity: scratchCapacity)
+        self.scratchMono.initialize(repeating: 0, count: scratchCapacity)
+    }
+
+    deinit {
+        stop()
+        scratchMono.deinitialize(count: scratchCapacity)
+        scratchMono.deallocate()
+    }
+
+    func start() throws {
+        try lifecycleQueue.sync {
+            guard !isStarted else { return }
+            try openAndStartEngineLocked()
+            isStarted = true
+        }
+    }
+
+    func stop() {
+        lifecycleQueue.sync {
+            isStarted = false
+            recoveryPending = false
+            teardownEngineLocked()
+        }
+    }
+
+    private func teardownEngineLocked() {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        if let eng = engine {
+            engine = nil
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+    }
+
+    private func openAndStartEngineLocked() throws {
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw Recorder.RecorderError.noInputDevice
+        }
+        let sr = format.sampleRate
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
+            guard let self, let channels = buffer.floatChannelData else { return }
+            let frames = Int(buffer.frameLength)
+            guard frames > 0 else { return }
+            let hostTime = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
+            let chCount = Int(buffer.format.channelCount)
+            if chCount == 1 {
+                self.ringBuffer.write(from: channels[0], count: frames, hostTime: hostTime, sampleRate: sr)
+            } else {
+                // Select active channel(s) so 1-mic multi-channel audio interfaces (e.g. 8ch USB)
+                // do not suffer -18 dB attenuation from averaging 7 silent channels.
+                var offset = 0
+                while offset < frames {
+                    let n = min(frames - offset, self.scratchCapacity)
+                    var maxPeak: Float = 0
+                    var bestCh = 0
+                    for c in 0..<chCount {
+                        var chPeak: Float = 0
+                        vDSP_maxmgv(channels[c].advanced(by: offset), 1, &chPeak, vDSP_Length(n))
+                        if chPeak > maxPeak {
+                            maxPeak = chPeak
+                            bestCh = c
+                        }
+                    }
+                    if maxPeak == 0 || chCount > 2 {
+                        // Single active channel (or silent): pass loudest channel directly.
+                        self.ringBuffer.write(
+                            from: channels[bestCh].advanced(by: offset),
+                            count: n,
+                            hostTime: hostTime,
+                            sampleRate: sr
+                        )
+                    } else {
+                        // Stereo: average only channels within 20 dB of peak (preserves mono-in-stereo gain).
+                        let thresh = maxPeak * 0.1
+                        var activeCount = 0
+                        for i in 0..<n { self.scratchMono[i] = 0 }
+                        for c in 0..<chCount {
+                            var chPeak: Float = 0
+                            vDSP_maxmgv(channels[c].advanced(by: offset), 1, &chPeak, vDSP_Length(n))
+                            if chPeak >= thresh {
+                                let src = channels[c].advanced(by: offset)
+                                for i in 0..<n { self.scratchMono[i] += src[i] }
+                                activeCount += 1
+                            }
+                        }
+                        if activeCount > 1 {
+                            var inv = 1.0 / Float(activeCount)
+                            vDSP_vsmul(self.scratchMono, 1, &inv, self.scratchMono, 1, vDSP_Length(n))
+                        }
+                        self.ringBuffer.write(from: self.scratchMono, count: n, hostTime: hostTime, sampleRate: sr)
+                    }
+                    offset += n
+                }
+            }
+        }
+        eng.prepare()
+        try eng.start()
+        engine = eng
+
+        // Observe on posting thread and dispatch immediately to off-main lifecycleQueue so Bluetooth
+        // A2DP/HFP switches never stall the main thread or hotkey -> paste latency.
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lifecycleQueue.async { [weak self] in
+                guard let self, self.isStarted, !self.recoveryPending else { return }
+                self.recoveryPending = true
+                defer { self.recoveryPending = false }
+                Log.info("meeting-mic: audio device configuration changed; recovering off-main")
+                let t0 = mach_absolute_time()
+                self.teardownEngineLocked()
+                do {
+                    try self.openAndStartEngineLocked()
+                    let gap = MeetingClock.seconds(from: t0, to: mach_absolute_time())
+                    self.onRecovered?(gap)
+                } catch {
+                    Log.info("meeting-mic: recovery failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Long-Session Disk-Backed Meeting Recorder
+
+/// Orchestrates 30–90+ minute dual-channel (mic + CoreAudio Process Tap) or single-mic recording
+/// directly to 60-second crash-resilient 16 kHz Int16 WAV chunks with bounded RAM (~2 MB total).
+final class MeetingRecorder: @unchecked Sendable {
+    static let targetSampleRate = 16_000.0
+    static let chunkDurationSeconds = 60.0
+    private static let chunkTargetFrames: Int64 = Int64(targetSampleRate * chunkDurationSeconds)
+
+    private final class ChannelWriter {
+        let channel: MeetingChannel
+        let directory: URL
+        let resampler = StreamingResampler(targetSampleRate: MeetingRecorder.targetSampleRate)
+        var currentFile: PCM16WAVFile?
+        var chunkIndex = 0
+        var chunkStartSample: Int64 = 0
+        var totalSamplesWritten: Int64 = 0
+        var chunkAnchors: [MeetingTimeAnchor] = []
+        var lastAnchorSessionSec: Double = -10
+        var lastHostTime: UInt64 = 0
+        var level: Float = 0
+
+        init(channel: MeetingChannel, directory: URL) {
+            self.channel = channel
+            self.directory = directory
+        }
+
+        func openChunkIfNeeded() throws {
+            if currentFile == nil {
+                let name = String(format: "%06d.wav", chunkIndex)
+                let url = directory.appendingPathComponent(name)
+                currentFile = try PCM16WAVFile(creating: url, sampleRate: Int(MeetingRecorder.targetSampleRate))
+                chunkStartSample = totalSamplesWritten
+                chunkAnchors.removeAll(keepingCapacity: true)
+            }
+        }
+
+        func append(
+            samples16k: [Float],
+            firstHostTime: UInt64,
+            anchorSessionSeconds: Double,
+            sessionDir: URL
+        ) throws {
+            guard !samples16k.isEmpty else { return }
+            try openChunkIfNeeded()
+            guard let file = currentFile else { return }
+
+            var rms: Float = 0
+            samples16k.withUnsafeBufferPointer { buf in
+                vDSP_rmsqv(buf.baseAddress!, 1, &rms, vDSP_Length(samples16k.count))
+            }
+            level = min(1.0, rms * 8.0)
+
+            // Anchor pairs the FIRST sample index of this batch with its hardware IOProc hostTime.
+            let batchStartSample = totalSamplesWritten
+            if anchorSessionSeconds - lastAnchorSessionSec >= 1.0 && firstHostTime != 0 {
+                chunkAnchors.append(MeetingTimeAnchor(
+                    sampleIndex: batchStartSample,
+                    hostTime: firstHostTime,
+                    sessionSeconds: anchorSessionSeconds
+                ))
+                lastAnchorSessionSec = anchorSessionSeconds
+            }
+
+            try file.append(floats: samples16k)
+            totalSamplesWritten += Int64(samples16k.count)
+            if firstHostTime != 0 { lastHostTime = firstHostTime }
+
+            if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
+                try rotateChunk(sessionDir: sessionDir)
+            }
+        }
+
+        /// Pads a detected audio drop or device-change gap with silence so mic and system channels
+        /// stay sample-aligned for bleed suppression and timeline mapping, and logs `.gap`.
+        func appendSilenceGap(
+            frames: Int,
+            sessionSeconds: Double,
+            sessionDir: URL
+        ) throws {
+            guard frames > 0 else { return }
+            try openChunkIfNeeded()
+            guard let file = currentFile else { return }
+            var remaining = frames
+            while remaining > 0 {
+                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
+                let step = min(remaining, room)
+                try file.appendSilence(frames: step)
+                totalSamplesWritten += Int64(step)
+                remaining -= step
+                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
+                    try rotateChunk(sessionDir: sessionDir)
+                    if remaining > 0 { try openChunkIfNeeded() }
+                }
+            }
+            let gapSeconds = Double(frames) / MeetingRecorder.targetSampleRate
+            try MeetingStore.appendManifestEvent(
+                .gap(
+                    channel: channel,
+                    sessionSeconds: sessionSeconds,
+                    gapSeconds: gapSeconds,
+                    paddedFrames: Int64(frames)
+                ),
+                in: sessionDir
+            )
+        }
+
+        func rotateChunk(sessionDir: URL) throws {
+            guard let file = currentFile else { return }
+            let frames = file.framesWritten
+            let filename = file.url.lastPathComponent
+            file.close(sync: true)
+            currentFile = nil
+            let record = MeetingChunkRecord(
+                channel: channel,
+                index: chunkIndex,
+                filename: filename,
+                startSampleIndex: chunkStartSample,
+                frameCount: frames,
+                sampleRate: MeetingRecorder.targetSampleRate,
+                anchors: chunkAnchors
+            )
+            try MeetingStore.appendManifestEvent(.chunkClosed(record), in: sessionDir)
+            chunkIndex += 1
+            chunkAnchors.removeAll(keepingCapacity: true)
+        }
+
+        func flushAndClose(sessionDir: URL, sessionSeconds: Double) {
+            let tail = resampler.flush()
+            if !tail.isEmpty {
+                try? append(
+                    samples16k: tail,
+                    firstHostTime: lastHostTime,
+                    anchorSessionSeconds: sessionSeconds,
+                    sessionDir: sessionDir
+                )
+            }
+            try? rotateChunk(sessionDir: sessionDir)
+        }
+    }
+
+    private let lock = NSLock()
+    private var _isRecording = false
+    private var _micLevel: Float = 0
+    private var _systemLevel: Float = 0
+    private var _systemAudioPermissionWarning = false
+    private var _sessionID: String?
+    private var _sessionDir: URL?
+    private var _title: String = ""
+    private var _captureMode: MeetingCaptureMode = .dualChannel
+    private var _languageMode: MeetingLanguageMode = .auto
+    private var startUptime: TimeInterval = 0
+    private var startHostTime: UInt64 = 0
+    private var recordingLockFD: Int32 = -1
+
+    private let micRing = SPSCFloatRingBuffer()
+    private let sysRing = SPSCFloatRingBuffer()
+    private var micCapture: MeetingMicCapture?
+    private var tapCaptureStorage: AnyObject? // CoreAudioProcessTapCapture on macOS 14.2+
+    private var micWriter: ChannelWriter?
+    private var sysWriter: ChannelWriter?
+    private let writerQueue = DispatchQueue(label: "yap.meeting.writer", qos: .utility)
+    private var drainTimer: DispatchSourceTimer?
+
+    // System audio permission check state (accessed only on writerQueue)
+    private var exactZeroTapSeconds: Double = 0
+    private var hasHeardNonZeroTapAudio = false
+    private var lastPermissionCheckUptime: TimeInterval = 0
+    private var didWarnPermission = false
+
+    /// Called on the writer queue with each 16 kHz mono audio batch `(channel, samples16k, sessionSeconds)`.
+    var onLiveAudio: ((MeetingChannel, [Float], Double) -> Void)?
+    /// Called on the main thread when system audio tap delivers exact zeros while another app is outputting audio.
+    var onSystemAudioPermissionWarning: ((Bool) -> Void)?
+
+    var isRecording: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isRecording
+    }
+
+    var micLevel: Float {
+        lock.lock(); defer { lock.unlock() }
+        return _micLevel
+    }
+
+    var systemLevel: Float {
+        lock.lock(); defer { lock.unlock() }
+        return _systemLevel
+    }
+
+    var combinedLevel: Float {
+        max(micLevel, systemLevel)
+    }
+
+    var elapsedSeconds: Double {
+        lock.lock()
+        let active = _isRecording
+        let start = startUptime
+        lock.unlock()
+        guard active else { return 0 }
+        return max(0, ProcessInfo.processInfo.systemUptime - start)
+    }
+
+    var activeSessionDirectory: URL? {
+        lock.lock(); defer { lock.unlock() }
+        return _sessionDir
+    }
+
+    var activeSessionID: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _sessionID
+    }
+
+    var activeTitle: String {
+        lock.lock(); defer { lock.unlock() }
+        return _title
+    }
+
+    var activeCaptureMode: MeetingCaptureMode {
+        lock.lock(); defer { lock.unlock() }
+        return _captureMode
+    }
+
+    /// Starts a new meeting recording session on disk. Safe to call off the main thread.
+    @discardableResult
+    func start(
+        title: String? = nil,
+        captureMode: MeetingCaptureMode = .dualChannel,
+        languageMode: MeetingLanguageMode = .auto,
+        root: URL = MeetingStore.rootDirectory
+    ) throws -> (id: String, directory: URL, title: String) {
+        guard !isRecording else {
+            throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
+        }
+
+        let created = try MeetingStore.createSession(
+            title: title, captureMode: captureMode, languageMode: languageMode, root: root)
+
+        // Acquire an exclusive advisory lock (`recording.lock`) so external CLI processes and
+        // crash recovery scanners can reliably detect that this session is actively recording.
+        let lockFD = MeetingStore.acquireSessionLock(in: created.directory)
+
+        let cleanupOnFailure: () -> Void = {
+            MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory)
+            try? FileManager.default.removeItem(at: created.directory)
+        }
+
+        micRing.reset()
+        sysRing.reset()
+
+        let micW = ChannelWriter(channel: .mic, directory: created.directory.appendingPathComponent("mic", isDirectory: true))
+        let sysW = ChannelWriter(channel: .system, directory: created.directory.appendingPathComponent("sys", isDirectory: true))
+
+        // Start microphone capture. If this fails, remove the empty session folder immediately.
+        let micCap = MeetingMicCapture(ringBuffer: micRing)
+        micCap.onRecovered = { [weak self] gapSec in
+            self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
+        }
+        do {
+            try micCap.start()
+        } catch {
+            cleanupOnFailure()
+            throw error
+        }
+
+        // Start CoreAudio Process Tap if dual-channel on macOS 14.2+.
+        var tapStarted = false
+        if captureMode == .dualChannel {
+            if #available(macOS 14.2, *) {
+                do {
+                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing)
+                    tap.onRebuilt = { [weak self] gapSec in
+                        self?.padChannelGap(channel: .system, gapSeconds: gapSec)
+                    }
+                    try tap.start()
+                    tapCaptureStorage = tap
+                    tapStarted = true
+                } catch {
+                    Log.info("meeting: system audio tap unavailable (\(error.localizedDescription)); continuing with mic only")
+                }
+            }
+        }
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowHost = mach_absolute_time()
+
+        lock.lock()
+        _isRecording = true
+        _sessionID = created.id
+        _sessionDir = created.directory
+        _title = created.title
+        _captureMode = tapStarted ? .dualChannel : .singleMic
+        _languageMode = languageMode
+        _micLevel = 0
+        _systemLevel = 0
+        _systemAudioPermissionWarning = false
+        startUptime = nowUptime
+        startHostTime = nowHost
+        recordingLockFD = lockFD
+        micCapture = micCap
+        micWriter = micW
+        sysWriter = tapStarted ? sysW : nil
+        lock.unlock()
+
+        writerQueue.async { [weak self] in
+            self?.exactZeroTapSeconds = 0
+            self?.hasHeardNonZeroTapAudio = false
+            self?.lastPermissionCheckUptime = 0
+            self?.didWarnPermission = false
+        }
+
+        startDrainTimer()
+        Log.info("meeting: started session \(created.id) mode=\(tapStarted ? "dual-channel" : "single-mic")")
+        return (created.id, created.directory, created.title)
+    }
+
+    /// Records a Yap hold-to-talk dictation or TTS playback span so it can be excluded from both
+    /// dual-channel and room-mode transcripts during finalization.
+    func recordExcludedSpan(startUptime spanStart: TimeInterval, endUptime spanEnd: TimeInterval) {
+        lock.lock()
+        guard _isRecording, let dir = _sessionDir else { lock.unlock(); return }
+        let base = self.startUptime
+        lock.unlock()
+
+        let s0 = max(0, spanStart - base)
+        let s1 = max(s0, spanEnd - base)
+        guard s1 - s0 > 0.05 else { return }
+        writerQueue.async {
+            try? MeetingStore.appendManifestEvent(
+                .dictationSpan(MeetingDictationSpan(startSessionSeconds: s0, endSessionSeconds: s1)),
+                in: dir)
+        }
+    }
+
+    /// Stops recording, flushes all buffered audio to disk cleanly, writes `.sessionEnd`, and
+    /// releases `recording.lock`. Pass `pendingExcludedSpanStart` if a dictation/TTS span is still
+    /// open at the moment the meeting stops so it is not lost.
+    func stop(pendingExcludedSpanStart: TimeInterval? = nil) -> (id: String, directory: URL, durationSeconds: Double)? {
+        let stopUptime = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard _isRecording, let id = _sessionID, let dir = _sessionDir else {
+            lock.unlock()
+            return nil
+        }
+        _isRecording = false
+        let baseStart = startUptime
+        let duration = max(0, stopUptime - baseStart)
+        let micCap = micCapture
+        let tapObj = tapCaptureStorage
+        let lockFD = recordingLockFD
+        micCapture = nil
+        tapCaptureStorage = nil
+        recordingLockFD = -1
+        _micLevel = 0
+        _systemLevel = 0
+        lock.unlock()
+
+        micCap?.stop()
+        if #available(macOS 14.2, *), let tap = tapObj as? CoreAudioProcessTapCapture {
+            tap.stop()
+        }
+
+        drainTimer?.cancel()
+        drainTimer = nil
+
+        // Drain final ring buffer contents synchronously on writerQueue so no trailing words are lost.
+        writerQueue.sync {
+            if let spanStart = pendingExcludedSpanStart {
+                let s0 = max(0, spanStart - baseStart)
+                let s1 = max(s0, stopUptime - baseStart)
+                if s1 - s0 > 0.05 {
+                    try? MeetingStore.appendManifestEvent(
+                        .dictationSpan(MeetingDictationSpan(startSessionSeconds: s0, endSessionSeconds: s1)),
+                        in: dir)
+                }
+            }
+            self.drainOnce(sessionDir: dir, sessionSeconds: duration)
+            self.micWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)
+            self.sysWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)
+            self.micWriter = nil
+            self.sysWriter = nil
+            let endedAt = ISO8601DateFormatter().string(from: Date())
+            try? MeetingStore.appendManifestEvent(.sessionEnd(endedAt: endedAt, durationSeconds: duration), in: dir)
+        }
+
+        MeetingStore.releaseSessionLock(fd: lockFD, in: dir)
+
+        lock.lock()
+        _sessionID = nil
+        _sessionDir = nil
+        lock.unlock()
+
+        Log.info(String(format: "meeting: stopped session %@ (%.1f s)", id, duration))
+        return (id, dir, duration)
+    }
+
+    private func padChannelGap(channel: MeetingChannel, gapSeconds: Double) {
+        guard gapSeconds >= 0.02 else { return }
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self._isRecording, let dir = self._sessionDir else { self.lock.unlock(); return }
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - self.startUptime)
+            self.lock.unlock()
+
+            let frames = Int((gapSeconds * Self.targetSampleRate).rounded())
+            guard frames > 0 else { return }
+            if channel == .mic {
+                try? self.micWriter?.appendSilenceGap(frames: frames, sessionSeconds: elapsed, sessionDir: dir)
+            } else if channel == .system {
+                try? self.sysWriter?.appendSilenceGap(frames: frames, sessionSeconds: elapsed, sessionDir: dir)
+            }
+        }
+    }
+
+    private func startDrainTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: writerQueue)
+        timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(40))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self._isRecording, let dir = self._sessionDir else { self.lock.unlock(); return }
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - self.startUptime)
+            self.lock.unlock()
+            self.drainOnce(sessionDir: dir, sessionSeconds: elapsed)
+        }
+        drainTimer = timer
+        timer.resume()
+    }
+
+    private var scratchDrain: [Float] = []
+
+    private func drainOnce(sessionDir: URL, sessionSeconds: Double) {
+        lock.lock()
+        let baseHostTime = startHostTime
+        lock.unlock()
+
+        if let micW = micWriter {
+            let (firstHT, sr, dropped) = micRing.drain(into: &scratchDrain)
+            let anchorSec = firstHT != 0 ? MeetingClock.seconds(from: baseHostTime, to: firstHT) : sessionSeconds
+            if dropped > 0 {
+                let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
+                try? micW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
+            }
+            if !scratchDrain.isEmpty {
+                let s16 = micW.resampler.process(scratchDrain, sampleRate: sr)
+                try? micW.append(
+                    samples16k: s16,
+                    firstHostTime: firstHT,
+                    anchorSessionSeconds: anchorSec,
+                    sessionDir: sessionDir
+                )
+                lock.lock(); _micLevel = micW.level; lock.unlock()
+                if !s16.isEmpty { onLiveAudio?(.mic, s16, anchorSec) }
+            }
+        }
+
+        if let sysW = sysWriter {
+            let (firstHT, sr, dropped) = sysRing.drain(into: &scratchDrain)
+            let anchorSec = firstHT != 0 ? MeetingClock.seconds(from: baseHostTime, to: firstHT) : sessionSeconds
+            if dropped > 0 {
+                let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
+                try? sysW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
+            }
+            if !scratchDrain.isEmpty {
+                // Check raw tap buffer for exact bit-zero output (denied System Audio Recording TCC
+                // returns exact 0.0 samples, unlike active call silence or low room noise).
+                var rawMaxAbs: Float = 0
+                scratchDrain.withUnsafeBufferPointer { buf in
+                    vDSP_maxmgv(buf.baseAddress!, 1, &rawMaxAbs, vDSP_Length(scratchDrain.count))
+                }
+
+                let s16 = sysW.resampler.process(scratchDrain, sampleRate: sr)
+                try? sysW.append(
+                    samples16k: s16,
+                    firstHostTime: firstHT,
+                    anchorSessionSeconds: anchorSec,
+                    sessionDir: sessionDir
+                )
+                lock.lock(); _systemLevel = sysW.level; lock.unlock()
+                if !s16.isEmpty { onLiveAudio?(.system, s16, anchorSec) }
+
+                if #available(macOS 14.2, *) {
+                    if rawMaxAbs > 0 {
+                        hasHeardNonZeroTapAudio = true
+                        exactZeroTapSeconds = 0
+                        if didWarnPermission {
+                            didWarnPermission = false
+                            lock.lock(); _systemAudioPermissionWarning = false; lock.unlock()
+                            DispatchQueue.main.async { [weak self] in
+                                self?.onSystemAudioPermissionWarning?(false)
+                            }
+                        }
+                    } else if !hasHeardNonZeroTapAudio {
+                        exactZeroTapSeconds += Double(s16.count) / Self.targetSampleRate
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if exactZeroTapSeconds >= 4.0 && !didWarnPermission && (now - lastPermissionCheckUptime) >= 6.0 {
+                            lastPermissionCheckUptime = now
+                            if CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio() {
+                                didWarnPermission = true
+                                lock.lock(); _systemAudioPermissionWarning = true; lock.unlock()
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onSystemAudioPermissionWarning?(true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

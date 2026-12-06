@@ -1,0 +1,455 @@
+import Foundation
+import XCTest
+@testable import yap_helper
+
+final class MeetingTests: XCTestCase {
+
+    // MARK: - Timeline Clock-Drift Mapper
+
+    func testTimelineMapperCompensatesClockDriftPiecewiseLinearly() {
+        // Simulate +50 ppm clock drift over 60 minutes: nominal 16 kHz writes 16000.8 samples/sec.
+        let anchors = [
+            MeetingTimeAnchor(sampleIndex: 0, hostTime: 0, sessionSeconds: 0.0),
+            MeetingTimeAnchor(sampleIndex: 16_000_800, hostTime: 1_000_000_000_000, sessionSeconds: 1000.0),
+            MeetingTimeAnchor(sampleIndex: 57_602_880, hostTime: 3_600_000_000_000, sessionSeconds: 3600.0),
+        ]
+        let mapper = MeetingTimelineMapper(anchors: anchors)
+        // Midpoint at 30 minutes (28,801,440 samples) must map to ~1800.0 s (within 1 ms), not 1800.09 s.
+        let midTime = mapper.sessionTime(forSampleIndex: 28_801_440)
+        XCTAssertEqual(midTime, 1800.0, accuracy: 0.002)
+        let endTime = mapper.sessionTime(forSampleIndex: 57_602_880)
+        XCTAssertEqual(endTime, 3600.0, accuracy: 0.001)
+    }
+
+    // MARK: - Crash-Resilient WAV Header Repair & Store Recovery
+
+    func testPCM16WAVHeaderRepairAndRoundTripAfterSimulatedCrash() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-meeting-wav-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let wavURL = tmpDir.appendingPathComponent("000000.wav")
+        let writer = try PCM16WAVFile(creating: wavURL, sampleRate: 16_000)
+        let signal: [Float] = (0..<1600).map { sin(Float($0) * 0.1) * 0.5 }
+        try writer.append(floats: signal)
+        // Simulate SIGKILL: close handle WITHOUT updating RIFF/data header and append 1 dangling byte.
+        writer.close(sync: true)
+
+        // Corrupt header back to 0 data bytes + append 1 odd trailing byte to simulate crash mid-write.
+        let fh = try FileHandle(forUpdating: wavURL)
+        try fh.seek(toOffset: 0)
+        try fh.write(contentsOf: PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: 16_000))
+        _ = try fh.seekToEnd()
+        try fh.write(contentsOf: Data([0xAB]))
+        try fh.close()
+
+        let repaired = PCM16WAVFile.repairHeaderIfNeeded(at: wavURL)
+        XCTAssertTrue(repaired)
+
+        let decoded = try PCM16WAVFile.readFloats(from: wavURL)
+        XCTAssertEqual(decoded.count, signal.count)
+        for i in stride(from: 0, to: signal.count, by: 50) {
+            XCTAssertEqual(decoded[i], signal[i], accuracy: 0.001)
+        }
+    }
+
+    func testMeetingStoreCrashRecoveryAndSpeakerRename() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-meeting-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Architecture Sync", captureMode: .dualChannel, languageMode: .auto, root: root)
+        // Simulate an unclosed session (no sessionEnd event, no transcript.json).
+        let interrupted = MeetingStore.recoverInterruptedSessions(root: root)
+        XCTAssertEqual(interrupted.map(\.lastPathComponent), [created.id])
+
+        // Save a completed transcript and test speaker renaming & Markdown/RTTM/CTM rendering.
+        let word = MeetingWord(text: "Hello", start: 1.0, end: 1.4, speakerId: "SPEAKER_00", channel: .system)
+        let seg = MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 1.0, end: 1.4, text: "Hello", words: [word], channel: .system)
+        let spk = MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", totalSpeakingSeconds: 0.4, turnCount: 1, wordCount: 1)
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt,
+            status: .completed, captureMode: .dualChannel, languageMode: .auto,
+            speakers: [spk], segments: [seg]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+
+        let renamed = try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_00", displayName: "Priya", root: root)
+        XCTAssertEqual(renamed?.resolvedLabel(for: "SPEAKER_00"), "Priya")
+        XCTAssertTrue(renamed?.renderMarkdown().contains("Priya") == true)
+        XCTAssertTrue(renamed?.renderRTTM().contains("SPEAKER \(created.id) 1 1.000") == true)
+        XCTAssertTrue(renamed?.renderCTM().contains("Hello") == true)
+        XCTAssertTrue(MeetingStore.recoverInterruptedSessions(root: root).isEmpty)
+    }
+
+    // MARK: - Lock-Free SPSC Ring Buffer
+
+    func testSPSCFloatRingBufferWraparoundAndIntegrity() {
+        let ring = SPSCFloatRingBuffer(minCapacity: 1024)
+        var out: [Float] = []
+        for round in 0..<8 {
+            let input: [Float] = (0..<300).map { Float(round * 300 + $0) }
+            let written = input.withUnsafeBufferPointer { ptr in
+                ring.write(from: ptr.baseAddress!, count: input.count, hostTime: UInt64(round + 1), sampleRate: 48_000)
+            }
+            XCTAssertEqual(written, 300)
+            let meta = ring.drain(into: &out)
+            XCTAssertEqual(out, input)
+            XCTAssertEqual(meta.dropped, 0)
+            XCTAssertEqual(meta.sampleRate, 48_000)
+        }
+    }
+
+    // MARK: - Acoustic Bleed Gate
+
+    func testBleedGateSuppressesDelayedRemoteBleedAndPreservesLocalSpeech() {
+        let sr = 16_000
+        let total = sr * 12 // 12 seconds
+        var sys = [Float](repeating: 0, count: total)
+        var mic = [Float](repeating: 0, count: total)
+
+        // Remote speaks strongly during [1.0, 5.0] and [7.0, 10.0].
+        for i in (sr * 1)..<(sr * 5) {
+            sys[i] = sin(Float(i) * 0.08) * 0.25 + sin(Float(i) * 0.23) * 0.15
+        }
+        for i in (sr * 7)..<(sr * 10) {
+            sys[i] = sin(Float(i) * 0.09) * 0.25 + sin(Float(i) * 0.19) * 0.15
+        }
+
+        // -14 dB (~0.20x) bleed delayed by 60 ms (960 samples) into mic across whole recording.
+        let delay = 960
+        for i in delay..<total {
+            mic[i] += sys[i - delay] * 0.20
+        }
+
+        // Local user ("You") speaks during [5.5, 6.8] (quiet remote) AND [8.0, 9.2] (double-talk over remote!).
+        for i in Int(5.5 * Double(sr))..<Int(6.8 * Double(sr)) {
+            mic[i] += sin(Float(i) * 0.15) * 0.22 + sin(Float(i) * 0.41) * 0.12
+        }
+        for i in Int(8.0 * Double(sr))..<Int(9.2 * Double(sr)) {
+            mic[i] += sin(Float(i) * 0.17) * 0.24 + sin(Float(i) * 0.45) * 0.14
+        }
+
+        let analysis = MeetingBleedGate.analyze(mic: mic, system: sys)
+        // Remote-only bleed [1.0, 5.0] must be suppressed!
+        XCTAssertGreaterThan(analysis.bleedSuppressedRatio, 0.50)
+        // Both local speech turns ([5.5, 6.8] and double-talk [8.0, 9.2]) must be preserved!
+        let coversTurn1 = analysis.localSpeechRegions.contains { $0.startSeconds <= 5.7 && $0.endSeconds >= 6.6 }
+        let coversDoubleTalk = analysis.localSpeechRegions.contains { $0.startSeconds <= 8.2 && $0.endSeconds >= 9.0 }
+        XCTAssertTrue(coversTurn1, "Expected solo local turn to be preserved: \(analysis.localSpeechRegions)")
+        XCTAssertTrue(coversDoubleTalk, "Expected double-talk local turn to be preserved: \(analysis.localSpeechRegions)")
+        // Ensure bleed-only interval [1.5, 4.5] is NOT marked local speech.
+        let falseLocalInBleed = analysis.localSpeechRegions.contains { $0.startSeconds < 4.0 && $0.endSeconds > 2.0 }
+        XCTAssertFalse(falseLocalInBleed, "Remote-only bleed leaked as local speech: \(analysis.localSpeechRegions)")
+    }
+
+    // MARK: - Viterbi Speaker Attribution, Backchannels & Dual-Channel Fusion
+
+    func testViterbiAttributionSmoothsMidClauseJitterAndPreservesHinglishBackchannel() {
+        // 10 ms frame grid over 6 seconds, 2 speakers.
+        // Speaker 0 talks 0.0–5.0 s; Speaker 1 briefly says "haan" at [2.5, 2.8] and takes over at 5.2–6.0 s.
+        // Add a single noisy frame blip for Speaker 1 inside Speaker 0's continuous clause at 1.0–1.05 s.
+        let frames = 600
+        var probs = [Float](repeating: 0, count: frames * 2)
+        for f in 0..<500 {
+            probs[f * 2 + 0] = 0.85
+            probs[f * 2 + 1] = 0.05
+        }
+        // Single brief acoustic jitter inside continuous speech (should be smoothed away).
+        for f in 100..<106 {
+            probs[f * 2 + 0] = 0.40
+            probs[f * 2 + 1] = 0.52
+        }
+        // Genuine Hinglish backchannel "haan" by Speaker 1 at [2.50, 2.80].
+        for f in 250..<280 {
+            probs[f * 2 + 0] = 0.30
+            probs[f * 2 + 1] = 0.88
+        }
+        // Speaker 1 takes over cleanly after pause at 5.20 s.
+        for f in 520..<600 {
+            probs[f * 2 + 0] = 0.05
+            probs[f * 2 + 1] = 0.92
+        }
+
+        let matrix = SpeakerProbabilityMatrix(
+            speakerIDs: ["SPEAKER_00", "SPEAKER_01"], frameDurationSeconds: 0.01, probabilities: probs)
+
+        let words = [
+            MeetingWord(text: "We", start: 0.50, end: 0.70),
+            MeetingWord(text: "should", start: 0.72, end: 0.98),
+            MeetingWord(text: "ship", start: 1.00, end: 1.12), // sits on brief jitter mid-clause
+            MeetingWord(text: "this", start: 1.15, end: 1.45),
+            MeetingWord(text: "today.", start: 1.48, end: 1.95),
+            MeetingWord(text: "haan", start: 2.52, end: 2.78), // short Hinglish backchannel
+            MeetingWord(text: "And", start: 3.00, end: 3.30),
+            MeetingWord(text: "next", start: 3.35, end: 3.80),
+            MeetingWord(text: "week.", start: 3.85, end: 4.30),
+            MeetingWord(text: "Sounds", start: 5.25, end: 5.55),
+            MeetingWord(text: "good.", start: 5.58, end: 5.90),
+        ]
+
+        let attributed = MeetingSpeakerAttribution.attribute(words: words, matrix: matrix)
+        XCTAssertEqual(attributed[2].speakerId, "SPEAKER_00", "Mid-clause jitter should stay with SPEAKER_00")
+        XCTAssertEqual(attributed[5].speakerId, "SPEAKER_01", "Hinglish backchannel 'haan' should be attributed to SPEAKER_01")
+        XCTAssertEqual(attributed[9].speakerId, "SPEAKER_01", "Post-pause turn should switch cleanly to SPEAKER_01")
+        XCTAssertEqual(attributed[10].speakerId, "SPEAKER_01")
+    }
+
+    func testDualChannelFusionSuppressesResidualEchoAndFlagsOverlaps() {
+        let remote = [
+            MeetingWord(text: "quarterly", start: 1.00, end: 1.50, speakerId: "SPEAKER_00", channel: .system),
+            MeetingWord(text: "revenue", start: 1.55, end: 2.00, speakerId: "SPEAKER_00", channel: .system),
+            MeetingWord(text: "grew", start: 2.05, end: 2.40, speakerId: "SPEAKER_00", channel: .system),
+        ]
+        let mic = [
+            // Residual echo of "revenue" 80 ms later (must be deduplicated!).
+            MeetingWord(text: "revenue", start: 1.63, end: 2.05, speakerId: "YOU", channel: .mic),
+            // Genuine simultaneous backchannel "yeah" by You (must be kept and marked overlap!).
+            MeetingWord(text: "yeah", start: 2.10, end: 2.35, speakerId: "YOU", channel: .mic),
+            // Genuine solo response by You.
+            MeetingWord(text: "awesome", start: 2.60, end: 3.00, speakerId: "YOU", channel: .mic),
+        ]
+
+        let fused = MeetingSpeakerAttribution.fuseDualChannel(micWords: mic, remoteWords: remote)
+        let youWords = fused.filter { $0.speakerId == "YOU" }.map(\.text)
+        XCTAssertEqual(youWords, ["yeah", "awesome"])
+        let yeahWord = fused.first { $0.text == "yeah" }
+        XCTAssertEqual(yeahWord?.isOverlap, true)
+    }
+
+    // MARK: - Hungarian Solver, Hysteresis, Speech Units & Config Decoding
+
+    func testHungarianSolverFindsOptimalAssignment() {
+        // 3x3 cost matrix where optimal assignment is (0->1, 1->2, 2->0) with total cost 3.
+        let cost = [
+            10, 1, 9,
+            8, 7, 1,
+            1, 9, 8,
+        ]
+        let assign = MeetingDiarizerRunner.solveHungarian(costSquare: cost, n: 3)
+        XCTAssertEqual(assign, [1, 2, 0])
+    }
+
+    func testHysteresisSegmentationFillsShortGapsAndDropsTinyBursts() {
+        // 200 frames @ 10 ms = 2.0 s, 1 speaker.
+        // Burst 1: frames 10..15 (0.05 s -> dropped < minOn 0.15)
+        // Main speech: frames 40..80 (p=0.40 >= onset 0.35), dip at 80..95 (0.15 s < minOff 0.25 -> filled!),
+        //              continues 95..140 (p=0.25 >= offset 0.22 -> stays active!).
+        var probs = [Float](repeating: 0.05, count: 200)
+        for f in 10..<15 { probs[f] = 0.60 }
+        for f in 40..<80 { probs[f] = 0.45 }
+        for f in 95..<140 { probs[f] = 0.40 }
+        for f in 140..<155 { probs[f] = 0.25 } // stays above offset 0.22!
+
+        let segs = MeetingDiarizerRunner.hysteresisSegments(
+            probabilities: probs, frameCount: 200, numSpeakers: 1,
+            frameSeconds: 0.01, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.0)
+        XCTAssertEqual(segs.count, 1)
+        XCTAssertEqual(segs[0].start, 0.40, accuracy: 0.02)
+        XCTAssertEqual(segs[0].end, 1.55, accuracy: 0.02)
+    }
+
+    func testMultilingualSpeechUnitsPreserveDiarizerMissedSpeech() {
+        // 4 s audio: speech energy during [0.5, 3.5], diarizer only fires during [0.5, 1.5] (misses [1.5, 3.5]).
+        let sr = 16_000
+        var audio = [Float](repeating: 0, count: sr * 4)
+        for i in Int(0.5 * Double(sr))..<Int(3.5 * Double(sr)) {
+            audio[i] = sin(Float(i) * 0.12) * 0.15
+        }
+        let mat = SpeakerProbabilityMatrix.fromSegments([(speakerId: "SPEAKER_00", start: 0.5, end: 1.5)])
+        let units = MeetingASRRunner.buildMultilingualSpeechUnits(audio: audio, matrix: mat)
+        XCTAssertFalse(units.isEmpty)
+        let maxEnd = units.map(\.end).max() ?? 0
+        XCTAssertGreaterThanOrEqual(maxEnd, 3.3, "Speech unit union must retain audio missed by diarizer")
+    }
+
+    func testConfigResilientDecodingForMeetingModeKeys() throws {
+        let json = """
+        {
+          "hotkey": "fn",
+          "meetingCaptureMode": "single-mic",
+          "meetingLanguage": "multilingual",
+          "meetingASRModel": "mlx-qwen3-asr",
+          "meetingDiarizer": "nemotron3-rolling",
+          "meetingExcludeDictation": false
+        }
+        """
+        let cfg = try JSONDecoder().decode(Config.self, from: Data(json.utf8))
+        XCTAssertEqual(cfg.meetingCaptureMode, .singleMic)
+        XCTAssertEqual(cfg.meetingLanguage, .multilingual)
+        XCTAssertEqual(cfg.meetingASRModel, "mlx-qwen3-asr")
+        XCTAssertEqual(cfg.meetingDiarizer, "nemotron3-rolling")
+        XCTAssertEqual(cfg.meetingExcludeDictation, false)
+
+        // Malformed meeting key must fall back cleanly without breaking unrelated keys.
+        let badJson = """
+        {
+          "history": false,
+          "meetingCaptureMode": "bogus-mode"
+        }
+        """
+        let fallback = try JSONDecoder().decode(Config.self, from: Data(badJson.utf8))
+        XCTAssertEqual(fallback.history, false)
+        XCTAssertEqual(fallback.meetingCaptureMode, .dualChannel)
+    }
+
+    func testActiveSessionLockPreventsRecoveryAndDeletion() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-lock-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Active Standup", captureMode: .dualChannel, languageMode: .auto, root: root)
+        let lockFD = MeetingStore.acquireSessionLock(in: created.directory)
+        XCTAssertGreaterThanOrEqual(lockFD, 0)
+        defer { MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory) }
+
+        // While locked (or passed as activeSessionId), session is labeled `.recording` — never `.interrupted`.
+        let listed = MeetingStore.listSessions(root: root, activeSessionId: created.id)
+        XCTAssertEqual(listed.count, 1)
+        XCTAssertEqual(listed[0].status, .recording)
+
+        // Crash recovery MUST skip locked/active sessions.
+        let recoverable = MeetingStore.recoverInterruptedSessions(root: root, excludingIds: [created.id])
+        XCTAssertTrue(recoverable.isEmpty, "Active recording session must never be recovered")
+
+        // Delete MUST refuse active/locked sessions.
+        XCTAssertThrowsError(try MeetingStore.deleteSession(id: created.id, root: root, activeSessionId: created.id))
+
+        // After releasing lock and writing sessionEnd without transcript (simulating shutdown mid-finalize),
+        // session must be `.interrupted` (not stuck as `.finalizing` forever) and recoverable.
+        MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory)
+        try MeetingStore.appendManifestEvent(.sessionEnd(endedAt: "2026-01-01T00:10:00Z", durationSeconds: 600), in: created.directory)
+        let afterShutdown = MeetingStore.listSessions(root: root)
+        XCTAssertEqual(afterShutdown.first?.status, .interrupted)
+        let afterRecover = MeetingStore.recoverInterruptedSessions(root: root)
+        XCTAssertEqual(afterRecover.count, 1)
+    }
+
+    func testSummaryJSONCacheWrittenAndUsedByListSessions() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-summary-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Cached Summary Call", captureMode: .singleMic, languageMode: .english, root: root)
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt, endedAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .english,
+            speakers: [MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", totalSpeakingSeconds: 12, turnCount: 1, wordCount: 4)],
+            segments: [MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0, end: 12, text: "Hello from cached summary")],
+            metrics: MeetingQualityMetadata(durationSeconds: 12, wordCount: 4, speakerCount: 1, asrEngine: "fluid-speech-pro", diarizerEngine: "nemotron3-rolling")
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: created.directory.appendingPathComponent("summary.json").path))
+
+        // Remove transcript.json to prove listSessions reads lightweight summary.json without touching transcript.json.
+        try FileManager.default.removeItem(at: created.directory.appendingPathComponent("transcript.json"))
+        let listed = MeetingStore.listSessions(root: root)
+        XCTAssertEqual(listed.count, 1)
+        XCTAssertEqual(listed[0].title, "Cached Summary Call")
+        XCTAssertEqual(listed[0].wordCount, 4)
+        XCTAssertEqual(listed[0].previewText, "Hello from cached summary")
+    }
+
+    func testLinearRegressionTimelineSmoothsAnchorJitter() {
+        // 600 anchors with +80 ppm drift PLUS ±35 ms random-like deterministic jitter.
+        let sr = 16_000.0
+        let trueRate = sr * (1.0 + 80e-6)
+        var anchors: [MeetingTimeAnchor] = []
+        for sec in 0...600 {
+            let jitter = Double((sec % 3) - 1) * 0.035 // -35ms, 0ms, +35ms
+            let idx = Int64((Double(sec) * trueRate).rounded())
+            anchors.append(MeetingTimeAnchor(sampleIndex: idx, hostTime: UInt64(sec) * 1_000_000_000, sessionSeconds: max(0, Double(sec) + jitter)))
+        }
+        let mapper = MeetingTimelineMapper(anchors: anchors, nominalSampleRate: sr)
+        let mapped = mapper.sessionTime(forSampleIndex: Int64((300.0 * trueRate).rounded()))
+        XCTAssertEqual(mapped, 300.0, accuracy: 0.015, "OLS regression should smooth out ±35 ms anchor jitter")
+    }
+
+    func testSPSCRingBufferReturnsFirstHostTimeAndMonotonicDropDelta() {
+        let ring = SPSCFloatRingBuffer(minCapacity: 64)
+        let a = [Float](repeating: 0.25, count: 32)
+        let b = [Float](repeating: 0.5, count: 32)
+        let c = [Float](repeating: 0.75, count: 20) // overflows capacity 64 -> 20 dropped
+
+        _ = a.withUnsafeBufferPointer { ring.write(from: $0.baseAddress!, count: 32, hostTime: 1000, sampleRate: 48_000) }
+        _ = b.withUnsafeBufferPointer { ring.write(from: $0.baseAddress!, count: 32, hostTime: 2000, sampleRate: 48_000) }
+        _ = c.withUnsafeBufferPointer { ring.write(from: $0.baseAddress!, count: 20, hostTime: 3000, sampleRate: 48_000) }
+
+        var out: [Float] = []
+        let first = ring.drain(into: &out)
+        XCTAssertEqual(out.count, 64)
+        XCTAssertEqual(first.firstHostTime, 1000, "Must return hostTime of FIRST batch in drain, not last")
+        XCTAssertEqual(first.dropped, 20)
+
+        // Second drain with no new drops must report 0 dropped delta.
+        let second = ring.drain(into: &out)
+        XCTAssertTrue(out.isEmpty)
+        XCTAssertEqual(second.dropped, 0)
+    }
+
+    func testPreviewFloatRingWraparoundWithoutMemmove() {
+        let ring = PreviewFloatRing(capacity: 10)
+        ring.append([1, 2, 3, 4, 5, 6], sessionSeconds: 1.0)
+        ring.append([7, 8, 9, 10, 11, 12], sessionSeconds: 2.0)
+        let (samples, _) = ring.drain()
+        XCTAssertEqual(samples, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        XCTAssertTrue(ring.isEmpty)
+    }
+
+    func testDirectChunkLoaderReadsMultiChunkDirectoryWithoutTempFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-chunks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w0 = try PCM16WAVFile(creating: dir.appendingPathComponent("000000.wav"), sampleRate: 16_000)
+        try w0.append(floats: [Float](repeating: 0.25, count: 400))
+        w0.close(sync: false)
+
+        let w1 = try PCM16WAVFile(creating: dir.appendingPathComponent("000001.wav"), sampleRate: 16_000)
+        try w1.append(floats: [Float](repeating: -0.5, count: 600))
+        w1.close(sync: false)
+
+        let loaded = try PCM16WAVFile.loadChunksDirectly(in: dir)
+        XCTAssertEqual(loaded.count, 1000)
+        XCTAssertEqual(loaded[100], 0.25, accuracy: 0.002)
+        XCTAssertEqual(loaded[700], -0.5, accuracy: 0.002)
+    }
+
+    func testRoomModeFilterExcludedWordsDropsDictationSpans() {
+        let words = [
+            MeetingWord(text: "hello", start: 1.0, end: 1.4, speakerId: "SPEAKER_00"),
+            MeetingWord(text: "private", start: 5.2, end: 5.6, speakerId: "SPEAKER_00"),
+            MeetingWord(text: "dictation", start: 5.7, end: 6.2, speakerId: "SPEAKER_00"),
+            MeetingWord(text: "back", start: 10.0, end: 10.4, speakerId: "SPEAKER_01"),
+        ]
+        let filtered = MeetingFinalizer.filterExcludedWords(words, excludedSpans: [(5.0, 6.5)])
+        XCTAssertEqual(filtered.map(\.text), ["hello", "back"])
+    }
+
+    func testMeetingIPCServerAuthenticatedRoundtrip() throws {
+        let sockURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-ipc-\(UUID().uuidString.prefix(8)).sock")
+        defer { unlink(sockURL.path) }
+
+        let server = MeetingIPCServer(socketURL: sockURL) { req, reply in
+            reply(MeetingIPCResponse(ok: true, sessionId: "sess-123", message: "got \(req.command)", error: nil))
+        }
+        server.start()
+        defer { server.stop() }
+
+        let resp = MeetingIPC.send(
+            MeetingIPCRequest(command: "start", title: "Sync", mode: nil, lang: nil),
+            socketURL: sockURL,
+            timeoutSeconds: 3.0
+        )
+        XCTAssertNotNil(resp)
+        XCTAssertTrue(resp?.ok == true)
+        XCTAssertEqual(resp?.sessionId, "sess-123")
+        XCTAssertEqual(resp?.message, "got start")
+    }
+}

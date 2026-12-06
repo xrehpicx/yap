@@ -46,6 +46,24 @@ final class AppStore: ObservableObject {
     /// Set to scroll Settings to the Updates section; cleared once it has scrolled.
     @Published var focusUpdatesPending = false
 
+    // Meeting Notetaker state
+    @Published var isRecordingMeeting: Bool = false
+    @Published var isFinalizingMeeting: Bool = false
+    @Published var activeMeetingId: String? = nil
+    @Published var finalizingMeetingIds: Set<String> = []
+    @Published var meetingActiveTitle: String = ""
+    @Published var meetingElapsedSeconds: Double = 0
+    @Published var meetingStatusMessage: String? = nil
+    @Published var meetingSystemAudioWarning: Bool = false
+    @Published var meetingLiveSegments: [MeetingSegment] = []
+    @Published var activeMeetingNotes: String = ""
+    @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
+    @Published var selectedMeetingId: String? = nil
+    @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
+    @Published var selectedMeetingNotes: String = ""
+    private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
+    private var meetingLoadGeneration: UInt64 = 0
+
     private static let dismissedUpdateKey = "yap.updater.dismissedTag"
 
     /// Pins the walkthrough's demo to one moment, for rendering previews.
@@ -65,6 +83,15 @@ final class AppStore: ObservableObject {
     var onInstallUpdate: (() -> Void)?
     var onOpenReleaseNotes: (() -> Void)?
     var levelProvider: (() -> Float)?
+    var meetingMicLevelProvider: (() -> Float)?
+    var meetingSystemLevelProvider: (() -> Float)?
+    var onStartMeeting: ((String?) -> Void)?
+    var onStopMeeting: (() -> Void)?
+    var onDeleteMeeting: ((String) -> Void)?
+    var onRefinalizeMeeting: ((String) -> Void)?
+    var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
+    var onRenameMeetingTitle: ((String, String) -> Void)?
+    var onSaveMeetingNotes: ((String, String) -> Void)?
 
     init(config: Config, state: DaemonState) {
         self.config = config
@@ -89,6 +116,64 @@ final class AppStore: ObservableObject {
 
     func reloadHistory() {
         setHistory(History.entries(limit: 200))
+    }
+
+    func reloadMeetings() {
+        meetingLoadGeneration &+= 1
+        let gen = meetingLoadGeneration
+        let activeId = activeMeetingId
+        let finalizingIds = finalizingMeetingIds
+        let currentSel = selectedMeetingId
+
+        meetingIOQueue.async { [weak self] in
+            let sessions = MeetingStore.listSessions(
+                activeSessionId: activeId,
+                activeFinalizingIds: finalizingIds
+            )
+            let doc: MeetingTranscriptDocument?
+            let notes: String
+            if let currentSel {
+                let dir = MeetingStore.sessionDirectory(id: currentSel)
+                doc = MeetingStore.loadTranscript(in: dir)
+                notes = MeetingStore.loadNotes(in: dir)
+            } else {
+                doc = nil
+                notes = ""
+            }
+            DispatchQueue.main.async {
+                guard let self, self.meetingLoadGeneration == gen else { return }
+                if sessions != self.meetingSessions {
+                    self.meetingSessions = sessions
+                }
+                if self.selectedMeetingId == currentSel {
+                    self.selectedMeetingDocument = doc
+                    if currentSel != nil {
+                        self.selectedMeetingNotes = notes
+                    }
+                }
+            }
+        }
+    }
+
+    func selectMeeting(id: String?) {
+        meetingLoadGeneration &+= 1
+        let gen = meetingLoadGeneration
+        selectedMeetingId = id
+        guard let id else {
+            selectedMeetingDocument = nil
+            selectedMeetingNotes = ""
+            return
+        }
+        meetingIOQueue.async { [weak self] in
+            let dir = MeetingStore.sessionDirectory(id: id)
+            let doc = MeetingStore.loadTranscript(in: dir)
+            let notes = MeetingStore.loadNotes(in: dir)
+            DispatchQueue.main.async {
+                guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
+                self.selectedMeetingDocument = doc
+                self.selectedMeetingNotes = notes
+            }
+        }
     }
 
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
@@ -320,6 +405,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let tab { store.selectedTab = tab }
         store.refreshSystemChecks()
         store.reloadHistory()
+        store.reloadMeetings()
 
         if let window {
             onVisibilityChange(true)
@@ -391,6 +477,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         store.refreshSystemChecks()
         store.reloadHistory()
+        store.reloadMeetings()
     }
 }
 
@@ -416,7 +503,7 @@ private struct VisualEffectSurface: NSViewRepresentable {
 
 /// Charcoal glass in dark mode, warm paper in light mode. Everything else is a tint of
 /// white or black laid over that, so the vibrancy keeps showing through.
-private enum Surface {
+enum Surface {
     static func windowTint(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(white: 0.135).opacity(0.72) : Palette.paper(.light).opacity(0.88)
     }
@@ -541,7 +628,7 @@ private struct CaretMark: View {
 
 // MARK: - Controls
 
-private struct MatteButtonStyle: ButtonStyle {
+struct MatteButtonStyle: ButtonStyle {
     var prominent = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -620,7 +707,7 @@ private struct Keycap: View {
 }
 
 /// A quiet button with no chrome until the pointer is over it.
-private struct QuietButtonStyle: ButtonStyle {
+struct QuietButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         QuietButtonBody(configuration: configuration)
     }
@@ -645,7 +732,7 @@ private struct QuietButtonBody: View {
 }
 
 /// A small selectable chip, for the hotkey presets.
-private struct ChipButtonStyle: ButtonStyle {
+struct ChipButtonStyle: ButtonStyle {
     var selected: Bool
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1195,16 +1282,27 @@ private struct HomeView: View {
         }
     }
 
+    private var showsNotetaker: Bool {
+        if store.isRecordingMeeting || store.isFinalizingMeeting { return true }
+        guard status == .ready else { return false }
+        return !store.historyEntries.isEmpty || !store.meetingSessions.isEmpty
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            ZStack {
-                Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
-                    action.padding(.top, 5)
+            VStack(spacing: 0) {
+                if showsNotetaker {
+                    HomeNotetakerView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
+                        action.padding(.top, 5)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.bottom, 30)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                bottomBar
             }
-            .overlay(alignment: .bottom) { bottomBar }
+            .animation(.snappy(duration: 0.24), value: showsNotetaker)
             .animation(.snappy(duration: 0.28), value: title)
 
             Stage {

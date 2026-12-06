@@ -250,6 +250,301 @@ case "batch-transcribe":
 case "lab":
     labMain(Array(arguments.dropFirst()))
 
+case "meeting-bench":
+    // meeting-bench --audio <wav> [--mic <wav> --sys <wav>] [--asr <id>] [--diarizer <id>]
+    //               [--strategy word-viterbi|turn-transcribe] [--diarize-only] [--asr-only]
+    //               [--out-dir <dir>] [--id <uri>] [--compute ane|gpu]
+    let rest = Array(arguments.dropFirst())
+    let audioPath = value(of: "--audio", in: rest)
+    let micPath = value(of: "--mic", in: rest)
+    let sysPath = value(of: "--sys", in: rest)
+    guard audioPath != nil || (micPath != nil && sysPath != nil) else {
+        fail("usage: meeting-bench --audio <wav> | (--mic <wav> --sys <wav>) [--asr id] [--diarizer id] [--diarize-only] [--asr-only] [--out-dir dir]")
+    }
+    let asrName = value(of: "--asr", in: rest) ?? Config.load().meetingASRModel
+    guard let asrEngine = MeetingASREngineID(rawValue: asrName) else {
+        fail("unknown meeting ASR engine \"\(asrName)\"")
+    }
+    let diarizerName = value(of: "--diarizer", in: rest) ?? Config.load().meetingDiarizer
+    guard let diarizerEngine = MeetingDiarizerID(rawValue: diarizerName) else {
+        fail("unknown meeting diarizer \"\(diarizerName)\"")
+    }
+    let langMode = value(of: "--lang", in: rest).flatMap(MeetingLanguageMode.init(rawValue:)) ?? .auto
+    let strategy = value(of: "--strategy", in: rest) ?? "word-viterbi"
+    let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
+    let diarizeOnly = rest.contains("--diarize-only")
+    let asrOnly = rest.contains("--asr-only")
+    let outDirPath = value(of: "--out-dir", in: rest)
+    let uri = value(of: "--id", in: rest) ?? URL(fileURLWithPath: audioPath ?? sysPath!).deletingPathExtension().lastPathComponent
+
+    runAsync {
+        if diarizeOnly, let audioPath {
+            let url = URL(fileURLWithPath: audioPath)
+            let samples = try AudioConverter().resampleAudioFile(path: audioPath)
+            let duration = Double(samples.count) / 16_000.0
+            let out = try await MeetingDiarizerRunner.run(
+                engine: diarizerEngine, audio: samples, audioFileURL: url, computeUnits: compute.coreML
+            ) { msg in Log.info(msg) }
+            let rttmLines = out.segments.map { seg in
+                String(format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> %@ <NA> <NA>", uri, seg.start, max(0.01, seg.end - seg.start), seg.speakerId)
+            }
+            let rttm = rttmLines.joined(separator: "\n") + (rttmLines.isEmpty ? "" : "\n")
+            if let outDirPath {
+                let dir = URL(fileURLWithPath: outDirPath, isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try Data(rttm.utf8).write(to: dir.appendingPathComponent("\(uri).rttm"))
+            }
+            printJSON([
+                "id": uri,
+                "diarizer": diarizerEngine.rawValue,
+                "durationSeconds": duration,
+                "processingSeconds": out.processingSeconds,
+                "rtfx": out.processingSeconds > 0 ? duration / out.processingSeconds : 0,
+                "peakMemoryMB": ProcessMemory.peakPhysicalFootprintMB(),
+                "speakerCount": Set(out.segments.map(\.speakerId)).count,
+                "segmentCount": out.segments.count,
+                "rttm": rttm,
+            ])
+        } else if asrOnly, let audioPath {
+            let samples = try AudioConverter().resampleAudioFile(path: audioPath)
+            let duration = Double(samples.count) / 16_000.0
+            let res = try await MeetingASRRunner.transcribeLongForm(
+                engine: asrEngine, audio: samples, channel: .mixed, computeUnits: compute.coreML
+            ) { msg in Log.info(msg) }
+            let text = MeetingSpeakerAttribution.joinWords(res.words.map(\.text))
+            printJSON([
+                "id": uri,
+                "asr": asrEngine.rawValue,
+                "durationSeconds": duration,
+                "processingSeconds": res.processingSeconds,
+                "rtfx": res.processingSeconds > 0 ? duration / res.processingSeconds : 0,
+                "peakMemoryMB": ProcessMemory.peakPhysicalFootprintMB(),
+                "wordCount": res.words.count,
+                "text": text,
+                "words": res.words.map { ["text": $0.text, "start": $0.start, "end": $0.end, "conf": $0.confidence] },
+            ])
+        } else {
+            var opts = MeetingFinalizer.Options()
+            opts.asrEngine = asrEngine
+            opts.diarizerEngine = diarizerEngine
+            opts.languageMode = langMode
+            opts.strategy = strategy
+            opts.computeUnits = compute.coreML
+            let doc: MeetingTranscriptDocument
+            if let micPath, let sysPath {
+                doc = try await MeetingFinalizer.processDualChannel(
+                    id: uri, title: uri,
+                    micURL: URL(fileURLWithPath: micPath),
+                    sysURL: URL(fileURLWithPath: sysPath),
+                    options: opts
+                ) { msg in Log.info(msg) }
+            } else {
+                doc = try await MeetingFinalizer.processSingleChannel(
+                    id: uri, title: uri,
+                    audioURL: URL(fileURLWithPath: audioPath!),
+                    options: opts
+                ) { msg in Log.info(msg) }
+            }
+            if let outDirPath {
+                let dir = URL(fileURLWithPath: outDirPath, isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(doc).write(to: dir.appendingPathComponent("\(uri).json"))
+                try Data(doc.renderRTTM(fileID: uri).utf8).write(to: dir.appendingPathComponent("\(uri).rttm"))
+                try Data(doc.renderCTM(fileID: uri).utf8).write(to: dir.appendingPathComponent("\(uri).ctm"))
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(doc)
+            print(String(decoding: data, as: UTF8.self))
+        }
+    }
+
+case "meeting-finalize":
+    // meeting-finalize --session <dir> [--asr id] [--diarizer id] [--lang auto|en|multilingual] [--include-dictation]
+    let rest = Array(arguments.dropFirst())
+    guard let sessionPath = value(of: "--session", in: rest) else {
+        fail("usage: meeting-finalize --session <dir> [--asr id] [--diarizer id]")
+    }
+    var opts = MeetingFinalizer.Options()
+    if let asrName = value(of: "--asr", in: rest), let asr = MeetingASREngineID(rawValue: asrName) {
+        opts.asrEngine = asr
+    }
+    if let diarName = value(of: "--diarizer", in: rest), let diar = MeetingDiarizerID(rawValue: diarName) {
+        opts.diarizerEngine = diar
+    }
+    if let langName = value(of: "--lang", in: rest), let lang = MeetingLanguageMode(rawValue: langName) {
+        opts.languageMode = lang
+    }
+    if rest.contains("--include-dictation") {
+        opts.excludeDictationSpans = false
+    }
+    if let strat = value(of: "--strategy", in: rest) {
+        opts.strategy = strat
+    }
+    runAsync {
+        let doc = try await MeetingFinalizer.finalizeSession(at: URL(fileURLWithPath: sessionPath), options: opts) { msg in
+            Log.info(msg)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(doc)
+        print(String(decoding: data, as: UTF8.self))
+    }
+
+case "meeting-preview":
+    // Isolated off-ANE (.cpuAndGPU / .cpuOnly) live preview worker spawned by MeetingController.
+    // Reads newline-delimited JSON `{"wavPath":"..."}` on stdin and writes `{"text":"..."}` on stdout.
+    runAsync {
+        struct PreviewReq: Decodable { let wavPath: String }
+        struct PreviewResp: Encodable { let text: String }
+        let manager = try await MeetingASRRunner.loadPreviewManager()
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        while let line = readLine(strippingNewline: true) {
+            guard !line.isEmpty,
+                  let req = try? decoder.decode(PreviewReq.self, from: Data(line.utf8))
+            else { continue }
+            var outText = ""
+            if let samples = try? PCM16WAVFile.readFloats(from: URL(fileURLWithPath: req.wavPath)),
+               !samples.isEmpty
+            {
+                var padded = samples
+                if padded.count < 16_000 {
+                    padded.append(contentsOf: [Float](repeating: 0, count: 16_000 - padded.count))
+                }
+                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+                if let res = try? await manager.transcribe(padded, decoderState: &state) {
+                    outText = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if let data = try? encoder.encode(PreviewResp(text: outText)) {
+                print(String(decoding: data, as: UTF8.self))
+                fflush(stdout)
+            }
+        }
+    }
+
+case "meeting":
+    // meeting <start|stop|list|show|rename|recover>
+    let rest = Array(arguments.dropFirst())
+    let sub = rest.first ?? ""
+    func resolveUniqueSession(_ prefix: String, in sessions: [MeetingSessionRecord]) -> MeetingSessionRecord {
+        if let exact = sessions.first(where: { $0.id == prefix }) {
+            return exact
+        }
+        let matches = sessions.filter { $0.id.hasPrefix(prefix) }
+        if matches.isEmpty {
+            fail("no meeting found matching \"\(prefix)\"")
+        }
+        if matches.count > 1 {
+            let ids = matches.prefix(5).map(\.id).joined(separator: ", ")
+            fail("ambiguous meeting prefix \"\(prefix)\" matches \(matches.count) sessions (\(ids))")
+        }
+        return matches[0]
+    }
+    switch sub {
+    case "start":
+        let req = MeetingIPCRequest(
+            command: "start",
+            title: value(of: "--title", in: rest),
+            mode: value(of: "--mode", in: rest),
+            lang: value(of: "--lang", in: rest)
+        )
+        guard let resp = MeetingIPC.send(req) else {
+            fail("Yap is not running. Launch Yap first (`yap start`) before starting a meeting.")
+        }
+        guard resp.ok else {
+            fail(resp.error ?? "Yap refused to start meeting recording.")
+        }
+        printJSON([
+            "started": true,
+            "sessionId": resp.sessionId ?? "",
+            "message": resp.message ?? "Started meeting recording.",
+        ])
+
+    case "stop":
+        let req = MeetingIPCRequest(command: "stop", title: nil, mode: nil, lang: nil)
+        guard let resp = MeetingIPC.send(req) else {
+            fail("Yap is not running.")
+        }
+        guard resp.ok else {
+            fail(resp.error ?? "No meeting is currently recording.")
+        }
+        printJSON([
+            "stopped": true,
+            "sessionId": resp.sessionId ?? "",
+            "message": resp.message ?? "Stopped meeting recording and queued finalization.",
+        ])
+
+    case "list":
+        let sessions = MeetingStore.listSessions()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try! encoder.encode(sessions)
+        print(String(decoding: data, as: UTF8.self))
+
+    case "show":
+        let argsAfter = Array(rest.dropFirst())
+        guard let prefix = argsAfter.first, !prefix.hasPrefix("--") else {
+            fail("usage: meeting show <id> [--format markdown|json|rttm]")
+        }
+        let format = value(of: "--format", in: argsAfter) ?? "markdown"
+        let sessions = MeetingStore.listSessions()
+        let match = resolveUniqueSession(prefix, in: sessions)
+        guard let doc = MeetingStore.loadTranscript(in: URL(fileURLWithPath: match.directoryPath)) else {
+            fail("meeting \"\(match.id)\" has not been finalized yet (run `yap meeting recover`)")
+        }
+        if format == "json" {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try! encoder.encode(doc)
+            print(String(decoding: data, as: UTF8.self))
+        } else if format == "rttm" {
+            printJSON(["id": doc.id, "format": "rttm", "content": doc.renderRTTM()])
+        } else {
+            printJSON(["id": doc.id, "format": "markdown", "content": doc.renderMarkdown()])
+        }
+
+    case "rename":
+        let argsAfter = Array(rest.dropFirst())
+        guard argsAfter.count >= 3 else {
+            fail("usage: meeting rename <id> <speaker-id> <new-name>")
+        }
+        let prefix = argsAfter[0]
+        let speakerId = argsAfter[1]
+        let newName = argsAfter.dropFirst(2).joined(separator: " ")
+        let sessions = MeetingStore.listSessions()
+        let match = resolveUniqueSession(prefix, in: sessions)
+        do {
+            _ = try MeetingStore.renameSpeaker(id: match.id, speakerId: speakerId, displayName: newName)
+            printJSON(["id": match.id, "speakerId": speakerId, "displayName": newName])
+        } catch {
+            fail(error.localizedDescription)
+        }
+
+    case "recover":
+        let cfg = Config.load()
+        let dirs = MeetingStore.recoverInterruptedSessions()
+        runAsync {
+            var recovered: [String] = []
+            var opts = MeetingFinalizer.Options()
+            opts.asrEngine = MeetingASREngineID(rawValue: cfg.meetingASRModel) ?? .fluidPro
+            opts.diarizerEngine = MeetingDiarizerID(rawValue: cfg.meetingDiarizer) ?? .nemotron3Rolling
+            opts.languageMode = cfg.meetingLanguage
+            opts.excludeDictationSpans = cfg.meetingExcludeDictation
+            for dir in dirs {
+                _ = try await MeetingFinalizer.finalizeSession(at: dir, options: opts) { msg in Log.info(msg) }
+                recovered.append(dir.lastPathComponent)
+            }
+            printJSON(["recovered": recovered])
+        }
+
+    default:
+        fail("usage: meeting <start|stop|list|show|rename|recover>")
+    }
+
 case "download":
     let model = resolveModel(Array(arguments.dropFirst()))
     runAsync {

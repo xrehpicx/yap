@@ -10,6 +10,8 @@ final class HUD {
         case transcribing
         /// Reading text aloud via local TTS. Shows live output waveform + stop button.
         case speaking
+        /// Recording a long meeting. Shows subtle red indicator, live waveform, elapsed clock, and stop button.
+        case meeting(elapsed: String, dualChannel: Bool)
         case message(symbol: String, title: String, detail: String? = nil)
     }
 
@@ -24,6 +26,19 @@ final class HUD {
         get { model.onStop }
         set { model.onStop = newValue }
     }
+
+    /// Called when the user clicks the meeting pill body (outside the stop button) to open Yap.
+    var onOpenMeeting: (() -> Void)? {
+        get { model.onOpenMeeting }
+        set { model.onOpenMeeting = newValue }
+    }
+
+    /// Called after a temporary `flash(...)` message finishes hiding, so persistent states
+    /// (like an active meeting recording pill) can restore without cutting off the flash.
+    var onFlashEnded: (() -> Void)?
+
+    /// True while a temporary `flash(...)` message is on screen.
+    private(set) var isFlashing: Bool = false
 
     private let model = HUDModel()
     private let panel: NSPanel
@@ -48,6 +63,11 @@ final class HUD {
 
     func show(_ content: Content) {
         hideWorkItem?.cancel()
+        if case .message = content {
+            isFlashing = true
+        } else {
+            isFlashing = false
+        }
         if !panel.isVisible {
             // Follow the pointer to whichever display the user is working on.
             let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -55,8 +75,15 @@ final class HUD {
             panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6))
             panel.orderFrontRegardless()
         }
-        // Clicks pass through the pill except when it has a stop button.
-        panel.ignoresMouseEvents = content != .listening(handsFree: true) && content != .speaking
+        // Clicks pass through the pill except when it has interactive controls.
+        let isInteractive: Bool
+        switch content {
+        case .listening(handsFree: true), .speaking, .meeting:
+            isInteractive = true
+        default:
+            isInteractive = false
+        }
+        panel.ignoresMouseEvents = !isInteractive
         model.content = content
     }
 
@@ -70,8 +97,13 @@ final class HUD {
         hideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            let wasFlashing = self.isFlashing
+            self.isFlashing = false
             self.panel.ignoresMouseEvents = true
             self.model.content = nil
+            if wasFlashing {
+                self.onFlashEnded?()
+            }
             // Let the exit animation finish before taking the window off screen.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 if self.model.content == nil { self.panel.orderOut(nil) }
@@ -98,6 +130,7 @@ final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     var levelProvider: (() -> Float)?
     var onStop: (() -> Void)?
+    var onOpenMeeting: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
 }
@@ -159,6 +192,30 @@ private struct Pill: View {
                         .padding(.trailing, -8)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
+            case .meeting(let elapsed, let dualChannel):
+                Button {
+                    model.onOpenMeeting?()
+                } label: {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                        Image(systemName: dualChannel ? "person.2.wave.2.fill" : "mic.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(ink.opacity(0.7))
+                        Waveform(model: model, busy: false, ink: ink)
+                            .frame(width: Waveform.width, height: 18)
+                        Text(elapsed)
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(ink.opacity(0.85))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open Meeting Notetaker")
+                StopButton(ink: ink) { model.onStop?() }
+                    .padding(.leading, 2)
+                    .padding(.trailing, -8)
             case .message(let symbol, let title, let detail):
                 Image(systemName: symbol)
                     .font(.system(size: 11.5, weight: .semibold))

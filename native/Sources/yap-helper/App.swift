@@ -47,11 +47,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var state = DaemonState()
     private let recorder = Recorder()
     private let speaker = Speaker()
+    private let meetingController = MeetingController()
+    private var meetingIPCServer: MeetingIPCServer?
+    private var meetingStartedExternally = false
     private let hud = HUD()
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
     private var transcriber: Transcriber!
+    private var dictationSpanStartUptime: TimeInterval?
+    private var ttsSpanStartUptime: TimeInterval?
     private var loadTask: Task<Void, Error>?
     private var loadGeneration = 0
     private var hotkey: HotkeyMonitor!
@@ -65,8 +70,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var configError: String?
     private var phase = Phase.idle {
         didSet {
+            if case .recording = phase, oldValue.isIdle {
+                dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
+            }
             // A staged update waits for this, so it never cuts off a take.
-            if phase.isIdle && !oldValue.isIdle { onUpdater { $0.notifyIdle() } }
+            if phase.isIdle && !oldValue.isIdle {
+                if let start = dictationSpanStartUptime {
+                    dictationSpanStartUptime = nil
+                    meetingController.recordExcludedSpan(
+                        startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.restoreMeetingHUDIfNeeded()
+                }
+                onUpdater { $0.notifyIdle() }
+            }
         }
     }
     private var hotkeyDownAt = Date.distantPast
@@ -115,21 +133,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         transcriber = Transcriber(model: model)
         hud.levelProvider = { [weak self] in
             guard let self else { return 0 }
-            return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
+            if self.speaker.isSpeaking { return self.speaker.level }
+            if !self.phase.isIdle { return self.recorder.level }
+            if self.meetingController.isRecording { return self.meetingController.level }
+            return self.recorder.level
         }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
+        hud.onOpenMeeting = { [weak self] in
+            self?.store?.selectedMeetingId = nil
+            self?.openSettings(tab: .home)
+        }
+        hud.onFlashEnded = { [weak self] in self?.restoreMeetingHUDIfNeeded() }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             if speaking {
+                self.ttsSpanStartUptime = ProcessInfo.processInfo.systemUptime
                 if self.config.hud && self.phase.isIdle { self.hud.show(.speaking) }
-            } else if self.phase.isIdle {
-                self.hud.hide()
+            } else {
+                if let start = self.ttsSpanStartUptime {
+                    self.ttsSpanStartUptime = nil
+                    self.meetingController.recordExcludedSpan(
+                        startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
+                }
+                if self.phase.isIdle {
+                    if self.meetingController.isRecording {
+                        self.restoreMeetingHUDIfNeeded()
+                    } else {
+                        self.hud.hide()
+                    }
+                }
             }
         }
         speaker.onStatusMessage = { [weak self] symbol, title, detail in
             guard let self, self.config.hud, self.phase.isIdle else { return }
             self.hud.flash(symbol: symbol, title, detail: detail, for: 2.2)
         }
+        setupMeetingController()
 
         setupStoreAndWindow()
         setupUpdater()
@@ -157,6 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
+        startMeetingIPCServer()
+        meetingController.scanRecoverableSessions(autoQueueConfig: config)
         refresh()
 
         let launchedAsLoginItem =
@@ -181,6 +222,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        meetingIPCServer?.stop()
+        meetingController.stopForShutdown(
+            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
         speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
     }
@@ -206,6 +250,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onInstallUpdate = { [weak self] in self?.onUpdater { $0.installAvailableUpdate() } }
         store.onOpenReleaseNotes = { [weak self] in self?.onUpdater { $0.openReleaseNotes() } }
         store.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
+        store.meetingMicLevelProvider = { [weak self] in self?.meetingController.micLevel ?? 0 }
+        store.meetingSystemLevelProvider = { [weak self] in self?.meetingController.systemLevel ?? 0 }
+        store.onStartMeeting = { [weak self] title in self?.startMeetingRecording(title: title) }
+        store.onStopMeeting = { [weak self] in self?.stopMeetingRecording() }
+        store.onDeleteMeeting = { [weak self] id in self?.deleteMeetingSession(id: id) }
+        store.onRefinalizeMeeting = { [weak self] id in self?.refinalizeMeetingSession(id: id) }
+        store.onRenameMeetingSpeaker = { [weak self] id, spk, name in
+            self?.renameMeetingSpeaker(id: id, speakerId: spk, displayName: name)
+        }
+        store.onRenameMeetingTitle = { [weak self] id, title in
+            self?.renameMeetingTitle(id: id, title: title)
+        }
+        store.onSaveMeetingNotes = { [weak self] id, notes in
+            self?.saveMeetingNotes(id: id, notes: notes)
+        }
         self.store = store
 
         windowController = SettingsWindowController(store: store) { isOpen in
@@ -608,6 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { [weak self] in
+                self?.meetingController.stopForShutdown()
                 self?.recorder.discard()
                 self?.speaker.shutdown()
                 try? FileManager.default.removeItem(at: Paths.state)
@@ -769,8 +829,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             speaker.stop()
             return
         }
-        guard case .recording = phase else { return }
-        finishRecording()
+        if case .recording = phase {
+            finishRecording()
+            return
+        }
+        if meetingController.isRecording {
+            stopMeetingRecording()
+        }
     }
 
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
@@ -1462,12 +1527,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Publishes the current state to the menu bar icon, the Settings UI, and `state.json`.
     /// The menu itself is built when it opens.
     private func refresh() {
+        state.meetingRecording = meetingController.isRecording
+        state.meetingId = meetingController.activeSessionID
+        state.meetingTitle = meetingController.isRecording ? meetingController.activeTitle : nil
+        state.meetingElapsedSeconds = meetingController.isRecording ? meetingController.elapsedSeconds : nil
+        state.meetingPhase = meetingController.isRecording
+            ? "recording"
+            : (meetingController.isFinalizing ? "finalizing" : "idle")
         state.write()
         let icon: MenuBarIcon.State
         switch phase {
         case .recording: icon = .recording
         case .transcribing: icon = .transcribing
-        case .idle: icon = config.paused ? .off : isReady ? .idle : .attention
+        case .idle:
+            if meetingController.isRecording { icon = .recording }
+            else if meetingController.isFinalizing { icon = .transcribing }
+            else { icon = config.paused ? .off : isReady ? .idle : .attention }
         }
         statusItem?.button?.image = MenuBarIcon.image(for: icon)
 
@@ -1492,6 +1567,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.hotkeyIsModifierOnly, hotkey.primary.isModifierOnly)
             publish(\.isRecordingDictation, recording)
             publish(\.isTranscribing, transcribing)
+            publish(\.isRecordingMeeting, meetingController.isRecording)
+            publish(\.isFinalizingMeeting, meetingController.isFinalizing)
+            publish(\.activeMeetingId, meetingController.activeSessionID)
+            publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
+            publish(\.meetingActiveTitle, meetingController.activeTitle)
+            publish(\.meetingElapsedSeconds, meetingController.elapsedSeconds)
+            publish(\.meetingStatusMessage, meetingController.statusMessage)
+            publish(\.meetingSystemAudioWarning, meetingController.systemAudioWarning)
+            publish(\.meetingLiveSegments, meetingController.liveSegments)
         }
     }
 
@@ -1500,6 +1584,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .recording: return ("Listening…", .systemRed)
         case .transcribing: return ("Transcribing…", .systemBlue)
         case .idle: break
+        }
+        if meetingController.isRecording {
+            return ("Meeting · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemRed)
+        }
+        if meetingController.isFinalizing {
+            return ("Finalizing Meeting…", .systemBlue)
         }
         if config.paused { return ("Off", .systemGray) }
         if state.error != nil && !state.modelReady { return ("Model failed to load", .systemRed) }
@@ -1535,6 +1625,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(update)
             menu.addItem(.separator())
         }
+
+        // Streamlined Meeting Notetaker control (one compact item)
+        if meetingController.isRecording {
+            let stopMeeting = menuItem(
+                "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))",
+                symbol: "stop.circle.fill",
+                action: #selector(stopMeetingFromMenu))
+            menu.addItem(stopMeeting)
+        } else if meetingController.isFinalizing {
+            let fin = menuItem(meetingController.statusMessage ?? "Finalizing Meeting…", symbol: "sparkles")
+            fin.isEnabled = false
+            menu.addItem(fin)
+        } else {
+            let startMeeting = menuItem(
+                "Record Meeting",
+                symbol: config.meetingCaptureMode == .dualChannel ? "person.2.wave.2" : "mic.circle",
+                action: #selector(startMeetingFromMenu))
+            if #available(macOS 14.4, *) {
+                startMeeting.subtitle =
+                    config.meetingCaptureMode == .dualChannel
+                    ? "Online Call · Mic + Call Audio"
+                    : "Room Mic · Single Microphone"
+            }
+            startMeeting.toolTip = "Start a meeting note with speaker diarization (change mode in Yap Home)"
+            menu.addItem(startMeeting)
+        }
+        menu.addItem(.separator())
 
         if speaker.isSpeaking {
             menu.addItem(menuItem("Stop Reading", symbol: "stop.circle.fill", action: #selector(stopReading)))
@@ -1780,6 +1897,211 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func openKeyboardSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - Meeting Mode
+
+    private func setupMeetingController() {
+        meetingController.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.refresh()
+            self.updateStatusItems()
+            self.restoreMeetingHUDIfNeeded()
+        }
+        // Lightweight 1 Hz UI tick: updates elapsed clock, live preview segments, and HUD without
+        // rewriting state.json on main every second.
+        meetingController.onTick = { [weak self] in
+            guard let self else { return }
+            if let store = self.store {
+                if store.meetingElapsedSeconds != self.meetingController.elapsedSeconds {
+                    store.meetingElapsedSeconds = self.meetingController.elapsedSeconds
+                }
+                if store.meetingStatusMessage != self.meetingController.statusMessage {
+                    store.meetingStatusMessage = self.meetingController.statusMessage
+                }
+                if store.meetingLiveSegments != self.meetingController.liveSegments {
+                    store.meetingLiveSegments = self.meetingController.liveSegments
+                }
+            }
+            self.updateStatusItems()
+            self.restoreMeetingHUDIfNeeded()
+        }
+        meetingController.onSessionFinalized = { [weak self] doc in
+            guard let self else { return }
+            self.store?.reloadMeetings()
+            self.store?.selectMeeting(id: doc.id)
+            if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                self.hud.flash(
+                    symbol: "checkmark.circle.fill",
+                    "Meeting Ready",
+                    detail: "\(doc.speakers.count) speakers · \(doc.metrics.wordCount) words",
+                    for: 2.8)
+            }
+            self.refresh()
+        }
+        meetingController.onError = { [weak self] msg in
+            guard let self else { return }
+            Log.info("meeting error: \(msg)")
+            if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                self.hud.flash(symbol: "exclamationmark.triangle.fill", "Meeting Error", detail: msg, for: 3.0)
+            }
+        }
+    }
+
+    private func startMeetingIPCServer() {
+        let server = MeetingIPCServer { [weak self] req, reply in
+            DispatchQueue.main.async {
+                guard let self else {
+                    reply(MeetingIPCResponse(ok: false, sessionId: nil, message: nil, error: "Yap daemon is shutting down."))
+                    return
+                }
+                switch req.command {
+                case "start":
+                    let mode = req.mode.flatMap(MeetingCaptureMode.init(rawValue:))
+                    let lang = req.lang.flatMap(MeetingLanguageMode.init(rawValue:))
+                    let result = self.startMeetingRecording(
+                        title: req.title, modeOverride: mode, languageOverride: lang, fromExternalIPC: true)
+                    switch result {
+                    case .success(let id):
+                        reply(MeetingIPCResponse(
+                            ok: true, sessionId: id,
+                            message: "Started meeting recording (\(id)).", error: nil))
+                    case .failure(let error):
+                        reply(MeetingIPCResponse(
+                            ok: false, sessionId: nil, message: nil,
+                            error: error.localizedDescription))
+                    }
+                case "stop":
+                    guard self.meetingController.isRecording else {
+                        reply(MeetingIPCResponse(
+                            ok: false, sessionId: nil, message: nil,
+                            error: "No meeting is currently recording."))
+                        return
+                    }
+                    let id = self.meetingController.activeSessionID
+                    self.stopMeetingRecording()
+                    reply(MeetingIPCResponse(
+                        ok: true, sessionId: id,
+                        message: "Stopped meeting recording and queued finalization.", error: nil))
+                default:
+                    reply(MeetingIPCResponse(
+                        ok: false, sessionId: self.meetingController.activeSessionID,
+                        message: self.meetingController.isRecording ? "recording" : "idle", error: nil))
+                }
+            }
+        }
+        server.start()
+        meetingIPCServer = server
+    }
+
+    private func restoreMeetingHUDIfNeeded() {
+        guard !hud.isFlashing, phase.isIdle, !speaker.isSpeaking else { return }
+        guard config.hud || meetingStartedExternally else { return }
+        if meetingController.isRecording {
+            hud.show(.meeting(
+                elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
+                dualChannel: meetingController.activeCaptureMode == .dualChannel))
+        }
+    }
+
+    @objc private func startMeetingFromMenu() {
+        _ = startMeetingRecording(title: nil)
+    }
+
+    @objc private func stopMeetingFromMenu() {
+        stopMeetingRecording()
+    }
+
+    @discardableResult
+    private func startMeetingRecording(
+        title: String? = nil,
+        modeOverride: MeetingCaptureMode? = nil,
+        languageOverride: MeetingLanguageMode? = nil,
+        fromExternalIPC: Bool = false
+    ) -> Result<String, Error> {
+        guard state.microphone == "granted" else {
+            hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
+            return .failure(NSError(
+                domain: "Yap", code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "Microphone access is required before starting a meeting."]))
+        }
+        let mode = modeOverride ?? config.meetingCaptureMode
+        let lang = languageOverride ?? config.meetingLanguage
+        do {
+            try meetingController.start(title: title, captureMode: mode, languageMode: lang)
+            meetingStartedExternally = fromExternalIPC
+            store?.selectedMeetingId = nil
+            store?.activeMeetingNotes = ""
+            refresh()
+            store?.reloadMeetings()
+            restoreMeetingHUDIfNeeded()
+            return .success(meetingController.activeSessionID ?? "")
+        } catch {
+            Log.info("meeting start failed: \(error.localizedDescription)")
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Could not start meeting", detail: error.localizedDescription, for: 2.8)
+            return .failure(error)
+        }
+    }
+
+    private func stopMeetingRecording() {
+        guard meetingController.isRecording else { return }
+        if let activeId = meetingController.activeSessionID, let notes = store?.activeMeetingNotes {
+            MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: activeId))
+        }
+        meetingStartedExternally = false
+        if phase.isIdle && !speaker.isSpeaking && !hud.isFlashing {
+            hud.hide()
+        }
+        meetingController.stop(
+            config: config,
+            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
+        refresh()
+        store?.reloadMeetings()
+    }
+
+    private func deleteMeetingSession(id: String) {
+        if id == meetingController.activeSessionID || meetingController.pendingFinalizingSessionIds.contains(id) {
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Meeting is active", detail: "Stop or wait for finalization first.", for: 2.2)
+            return
+        }
+        do {
+            try MeetingStore.deleteSession(id: id, activeSessionId: meetingController.activeSessionID)
+            if store?.selectedMeetingId == id {
+                store?.selectMeeting(id: nil)
+            }
+            store?.reloadMeetings()
+        } catch {
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Could not delete", detail: error.localizedDescription, for: 2.5)
+        }
+    }
+
+    private func refinalizeMeetingSession(id: String) {
+        if id == meetingController.activeSessionID {
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Meeting is still recording", for: 2.2)
+            return
+        }
+        let dir = MeetingStore.sessionDirectory(id: id)
+        meetingController.finalizeSessionDirectory(dir, config: config)
+        refresh()
+        store?.reloadMeetings()
+    }
+
+    private func renameMeetingSpeaker(id: String, speakerId: String, displayName: String) {
+        if let updated = try? MeetingStore.renameSpeaker(id: id, speakerId: speakerId, displayName: displayName) {
+            store?.reloadMeetings()
+            store?.selectMeeting(id: updated.id)
+        }
+    }
+
+    private func renameMeetingTitle(id: String, title: String) {
+        if let updated = try? MeetingStore.renameTitle(id: id, title: title) {
+            store?.reloadMeetings()
+            store?.selectMeeting(id: updated.id)
+        }
+    }
+
+    private func saveMeetingNotes(id: String, notes: String) {
+        MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: id))
     }
 
     @objc private func openHomeTab() {

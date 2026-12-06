@@ -181,6 +181,16 @@ struct Config: Codable, Equatable {
     /// Log extra detail, including the words picked from the screen. Off by default.
     var debug = false
     var replacements: [String: String] = [:]
+    /// Meeting recording capture mode ("dual-channel" = mic + system audio, "single-mic" = room meeting).
+    var meetingCaptureMode = MeetingCaptureMode.dualChannel
+    /// Meeting language mode ("auto", "en", or "multilingual" for Hinglish / code-switching).
+    var meetingLanguage = MeetingLanguageMode.auto
+    /// ASR model used when finalizing meeting recordings.
+    var meetingASRModel = MeetingASREngineID.fluidPro.rawValue
+    /// Speaker diarizer used when finalizing meeting recordings.
+    var meetingDiarizer = MeetingDiarizerID.nemotron3Rolling.rawValue
+    /// Exclude private hold-to-talk dictations made during a meeting from the "You" transcript.
+    var meetingExcludeDictation = true
 
     init() {}
 
@@ -217,6 +227,11 @@ struct Config: Codable, Equatable {
         vocabulary = decode([String].self, forKey: .vocabulary, default: vocabulary)
         debug = decode(Bool.self, forKey: .debug, default: debug)
         replacements = decode([String: String].self, forKey: .replacements, default: replacements)
+        meetingCaptureMode = decode(MeetingCaptureMode.self, forKey: .meetingCaptureMode, default: meetingCaptureMode)
+        meetingLanguage = decode(MeetingLanguageMode.self, forKey: .meetingLanguage, default: meetingLanguage)
+        meetingASRModel = decode(String.self, forKey: .meetingASRModel, default: meetingASRModel)
+        meetingDiarizer = decode(String.self, forKey: .meetingDiarizer, default: meetingDiarizer)
+        meetingExcludeDictation = decode(Bool.self, forKey: .meetingExcludeDictation, default: meetingExcludeDictation)
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }
@@ -295,6 +310,11 @@ struct DaemonState: Codable, Equatable {
     var accessibility = false
     var microphone = "unknown"
     var error: String?
+    var meetingRecording = false
+    var meetingId: String?
+    var meetingTitle: String?
+    var meetingElapsedSeconds: Double?
+    var meetingPhase: String?
 
     func write() {
         let encoder = JSONEncoder()
