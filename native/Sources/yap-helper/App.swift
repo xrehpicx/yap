@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let minimumTail: TimeInterval = 0.05
     /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
     private static let adaptiveSilenceThreshold: TimeInterval = 0.10
+    /// R&D: held silence after which a speculative final transcript is computed.
+    static let speculateAfterSilence: TimeInterval = 0.06
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -78,6 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var streamingTakeID: UInt64 = 0
     private var activeStreamingTakeID: UInt64?
     private var streamingTranscriber: Transcriber?
+    /// R&D: speculative final transcript computed during held silence (YAP_LAB_SPECULATE=1).
+    private let speculation = SpeculationBox()
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
 
@@ -824,6 +828,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard await transcriber.beginStreaming(generation: takeID) else { return }
             for await (mono, rate) in stream {
                 await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
+                guard Transcriber.labSpeculate else { continue }
+                // Speculative pre-flush: once the user has gone quiet (fn still held), compute the
+                // final transcript + formatting now. Key-up then only has to paste it.
+                let marker = self.recorder.speechMarker
+                guard marker.heard, ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence,
+                    !self.speculation.covers(take: takeID, marker: marker.last)
+                else { continue }
+                let t0 = Date()
+                guard let raw = await transcriber.speculate(generation: takeID) else { continue }
+                let (shouldFormat, screen, frontBundleID) = await MainActor.run {
+                    (self.config.format, self.screenVocabulary, NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                }
+                let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
+                let text = Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: inline)
+                self.speculation.store(take: takeID, marker: marker.last, raw: raw, text: text, ms: Self.milliseconds(since: t0))
             }
         }
         recorder.setChunkHandler { mono, rate in
@@ -910,6 +929,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let usedStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
         let capturedStreamTranscriber = streamingTranscriber
         let capturedStreamTakeID = activeStreamingTakeID
+
+        // R&D fast path: a speculative result computed during the held silence is still valid
+        // (no speech since), so skip the tail, the flush and formatting entirely.
+        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID,
+            let spec = speculation.result(take: takeID)
+        {
+            let marker = recorder.speechMarker
+            if marker.heard, marker.last == spec.marker,
+                ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
+            {
+                let feedTask = streamingFeedTask
+                streamingTakeActive = false
+                activeStreamingTakeID = nil
+                streamingTranscriber = nil
+                stopLiveStreaming(cancel: false)
+                // Retire the live stream behind the feed task so the next take's begin cannot race it.
+                streamingFeedTask = Task.detached(priority: .utility) {
+                    await feedTask?.value
+                    await capturedStreamTranscriber?.cancelStreaming(generation: takeID)
+                }
+                let readyMs = Self.milliseconds(since: keyUpAt)
+                let raw = recorder.stopRaw()
+                let audioSeconds = raw.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
+                screenVocabulary = nil
+                Log.info("speculative hit: text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms during silence)")
+                deliver(spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
+                        keyUpMs: Self.milliseconds(since: keyUpAt), targetFocus: targetFocus)
+                playSound(Click.release)
+                phase = .idle
+                refresh()
+                DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
+                return
+            }
+        }
         if !usedStreaming {
             Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
         }
@@ -1483,4 +1536,30 @@ final class MenuSwitchRow: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     @objc private func changed() { onChange(toggle.state == .on) }
+}
+
+
+/// R&D: latest speculative result for the live take. Thread-safe.
+final class SpeculationBox: @unchecked Sendable {
+    struct Result { let take: UInt64; let marker: TimeInterval; let raw: String; let text: String; let ms: Int }
+    private let lock = NSLock()
+    private var latest: Result?
+    private var attempted: (take: UInt64, marker: TimeInterval)?
+
+    func covers(take: UInt64, marker: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let a = attempted, a.take == take, a.marker == marker { return true }
+        attempted = (take, marker)
+        return false
+    }
+
+    func store(take: UInt64, marker: TimeInterval, raw: String, text: String, ms: Int) {
+        lock.lock(); defer { lock.unlock() }
+        latest = Result(take: take, marker: marker, raw: raw, text: text, ms: ms)
+    }
+
+    func result(take: UInt64) -> Result? {
+        lock.lock(); defer { lock.unlock() }
+        return latest?.take == take ? latest : nil
+    }
 }

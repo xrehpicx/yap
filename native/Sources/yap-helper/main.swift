@@ -225,6 +225,9 @@ case "batch-transcribe":
         printJSON(results)
     }
 
+case "lab":
+    labMain(Array(arguments.dropFirst()))
+
 case "download":
     let model = resolveModel(Array(arguments.dropFirst()))
     runAsync {

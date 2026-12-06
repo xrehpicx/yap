@@ -79,6 +79,14 @@ final class Recorder {
         return max(0, ProcessInfo.processInfo.systemUptime - last)
     }
 
+    /// (heard speech this take, uptime of the last speech frame). Identifies "the same silence" across
+    /// calls: if `last` is unchanged, no new speech has arrived. Safe to read from any thread.
+    var speechMarker: (heard: Bool, last: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (heardSpeech, lastSpeechUptime)
+    }
+
     /// Sets or clears a live audio chunk callback for streaming ASR while recording.
     func setChunkHandler(_ handler: (([Float], Double) -> Void)?) {
         lock.lock()

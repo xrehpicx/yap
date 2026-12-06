@@ -149,6 +149,10 @@ actor Transcriber {
     /// Live streaming ASR engine (`parakeet-unified-1120ms` [70, 7, 7]): decodes incrementally
     /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
     private var streaming: StreamingUnifiedAsrManager?
+    /// R&D (YAP_LAB_SPECULATE=1): forkable streaming engine with native Accelerate RNNT, so a final
+    /// flush can be computed speculatively while the hotkey is still held.
+    static let labSpeculate = ProcessInfo.processInfo.environment["YAP_LAB_SPECULATE"] == "1"
+    private var lab: LabStream?
     private var streamingGeneration: UInt64 = 0
     private var activeStreamingGeneration: UInt64?
     private let streamResampler = StreamingResampler()
@@ -196,6 +200,16 @@ actor Transcriber {
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
             tdt = manager
+        } else if model == .unifiedStreaming && Self.labSpeculate {
+            let engine = try LabStream(shape: .init(left: 70, chunk: 7, right: 7))
+            engine.nativeDec = try NativeRNNT(dir: LabStream.modelDir)
+            engine.append([Float](repeating: 0, count: Transcriber.minimumSamples * 2))
+            try engine.process()
+            _ = try engine.speculativeFinish()
+            _ = try engine.finish()
+            engine.reset()
+            lab = engine
+            return
         } else if model == .unifiedStreaming {
             let manager = StreamingUnifiedAsrManager(
                 config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7))
@@ -303,21 +317,28 @@ actor Transcriber {
 
     // MARK: - Live Streaming ASR
 
-    var supportsStreaming: Bool { streaming != nil }
+    var supportsStreaming: Bool { streaming != nil || lab != nil }
 
     func beginStreaming(generation: UInt64) async -> Bool {
-        guard let streaming, generation >= streamingGeneration else { return false }
+        guard streaming != nil || lab != nil, generation >= streamingGeneration else { return false }
         streamingGeneration = generation
         activeStreamingGeneration = generation
         streamResampler.reset()
-        try? await streaming.reset()
+        lab?.reset()
+        try? await streaming?.reset()
         return activeStreamingGeneration == generation
     }
 
     func feedStreamingAudio(_ mono: [Float], sampleRate: Double, generation: UInt64) async {
-        guard activeStreamingGeneration == generation, let streaming, !mono.isEmpty else { return }
+        guard activeStreamingGeneration == generation, !mono.isEmpty else { return }
         let samples16k = streamResampler.process(mono, sampleRate: sampleRate)
         guard !samples16k.isEmpty else { return }
+        if let lab {
+            lab.append(samples16k)
+            do { try lab.process() } catch { Log.info("lab streaming error: \(error.localizedDescription)") }
+            return
+        }
+        guard let streaming else { return }
         do {
             try await streaming.appendAudio(Self.makePCMBuffer(samples16k))
             guard activeStreamingGeneration == generation else { return }
@@ -327,7 +348,23 @@ actor Transcriber {
         }
     }
 
+    /// R&D: the transcript `finishStreaming` would return if the take ended now (+silence),
+    /// without disturbing the live stream.
+    func speculate(generation: UInt64) -> String? {
+        guard activeStreamingGeneration == generation, let lab else { return nil }
+        return (try? lab.speculativeFinish(extraSilence: 4_800))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func finishStreaming(generation: UInt64) async throws -> Transcript {
+        if let lab {
+            guard activeStreamingGeneration == generation else { throw CancellationError() }
+            let tail = streamResampler.flush()
+            if !tail.isEmpty { lab.append(tail) }
+            let text = try lab.finish().trimmingCharacters(in: .whitespacesAndNewlines)
+            activeStreamingGeneration = nil
+            lastInferenceAt = Date()
+            return Transcript(text: text)
+        }
         guard let streaming else { throw ASRError.notInitialized }
         guard activeStreamingGeneration == generation else { throw CancellationError() }
         // Drain any remaining polyphase filter tail from the continuous take resampler.
@@ -353,6 +390,7 @@ actor Transcriber {
             activeStreamingGeneration = nil
         }
         streamResampler.reset()
+        lab?.reset()
         if let streaming { try? await streaming.reset() }
     }
 
