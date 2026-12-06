@@ -149,9 +149,9 @@ actor Transcriber {
     /// Live streaming ASR engine (`parakeet-unified-1120ms` [70, 7, 7]): decodes incrementally
     /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
     private var streaming: StreamingUnifiedAsrManager?
-    /// R&D (YAP_LAB_SPECULATE=1): forkable streaming engine with native Accelerate RNNT, so a final
-    /// flush can be computed speculatively while the hotkey is still held.
-    static let labSpeculate = ProcessInfo.processInfo.environment["YAP_LAB_SPECULATE"] == "1"
+    /// Forkable streaming engine with native Accelerate RNNT so a final flush can be computed
+    /// speculatively while the hotkey is still held. Enabled by default; set `YAP_LAB_SPECULATE=0` to disable.
+    static let labSpeculate = ProcessInfo.processInfo.environment["YAP_LAB_SPECULATE"] != "0"
     private var lab: LabStream?
     private var streamingGeneration: UInt64 = 0
     private var activeStreamingGeneration: UInt64?
