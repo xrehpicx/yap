@@ -5,8 +5,9 @@ import SwiftUI
 /// appearance: ink on paper in light mode, paper on ink in dark mode, with Yap's orange caret.
 final class HUD {
     enum Content: Equatable {
-        /// Recording. Hands-free recording shows a stop button.
-        case listening(handsFree: Bool)
+        /// Recording. Hands-free recording shows a stop button and, when no meeting is active,
+        /// a button to seamlessly continue the take as a meeting note.
+        case listening(handsFree: Bool, canSwitchToMeeting: Bool = false)
         case transcribing
         /// Reading text aloud via local TTS. Shows live output waveform + stop button.
         case speaking
@@ -23,6 +24,12 @@ final class HUD {
     var onStop: (() -> Void)? {
         get { model.onStop }
         set { model.onStop = newValue }
+    }
+
+    /// Called when the "Meeting" button is clicked on a hands-free take to continue it as a meeting note.
+    var onSwitchToMeeting: (() -> Void)? {
+        get { model.onSwitchToMeeting }
+        set { model.onSwitchToMeeting = newValue }
     }
 
     private let model = HUDModel()
@@ -55,8 +62,15 @@ final class HUD {
             panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6))
             panel.orderFrontRegardless()
         }
-        // Clicks pass through the pill except when it has a stop button.
-        panel.ignoresMouseEvents = content != .listening(handsFree: true) && content != .speaking
+        // Clicks pass through the pill except when it has interactive buttons.
+        let isInteractive: Bool
+        switch content {
+        case .listening(handsFree: true, _), .speaking:
+            isInteractive = true
+        case .listening(handsFree: false, _), .transcribing, .message:
+            isInteractive = false
+        }
+        panel.ignoresMouseEvents = !isInteractive
         model.content = content
     }
 
@@ -98,6 +112,7 @@ final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     var levelProvider: (() -> Float)?
     var onStop: (() -> Void)?
+    var onSwitchToMeeting: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
 }
@@ -144,6 +159,14 @@ private struct Pill: View {
         HStack(spacing: 8) {
             switch content {
             case .listening, .transcribing, .speaking:
+                let isHandsFree: Bool = {
+                    if case .listening(let hf, _) = content { return hf }
+                    return false
+                }()
+                let canSwitchToMeeting: Bool = {
+                    if case .listening(true, let canSwitch) = content { return canSwitch }
+                    return false
+                }()
                 if content == .speaking {
                     Image(systemName: "speaker.wave.2.fill")
                         .font(.system(size: 11, weight: .semibold))
@@ -153,9 +176,17 @@ private struct Pill: View {
                 Waveform(model: model, busy: content == .transcribing, ink: ink)
                     .frame(width: Waveform.width, height: 18)
                     .transition(.opacity)
-                if content == .listening(handsFree: true) || content == .speaking {
+                if canSwitchToMeeting {
+                    Rectangle()
+                        .fill(ink.opacity(0.14))
+                        .frame(width: 0.5, height: 14)
+                        .transition(.opacity)
+                    ContinueAsMeetingButton(ink: ink) { model.onSwitchToMeeting?() }
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                }
+                if isHandsFree || content == .speaking {
                     StopButton(ink: ink) { model.onStop?() }
-                        .padding(.leading, 2)
+                        .padding(.leading, canSwitchToMeeting ? -2 : 2)
                         .padding(.trailing, -8)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
@@ -179,6 +210,34 @@ private struct Pill: View {
             Capsule().strokeBorder(scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.16), radius: 12, y: 5)
+    }
+}
+
+/// Promotes an in-progress hands-free dictation take into a live meeting note without losing audio.
+private struct ContinueAsMeetingButton: View {
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hovering ? Palette.accent : ink.opacity(0.75))
+                Text("Meeting")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ink.opacity(hovering ? 0.96 : 0.84))
+            }
+            .padding(.horizontal, 8.5)
+            .frame(height: 22)
+            .background(ink.opacity(hovering ? 0.16 : 0.08), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Continue recording as a Meeting Note")
+        .accessibilityLabel("Continue as meeting note")
     }
 }
 

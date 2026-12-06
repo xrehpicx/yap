@@ -742,9 +742,9 @@ final class MeetingMicCapture: @unchecked Sendable {
 final class MeetingRecorder: @unchecked Sendable {
     static let targetSampleRate = 16_000.0
     static let chunkDurationSeconds = 60.0
-    private static let chunkTargetFrames: Int64 = Int64(targetSampleRate * chunkDurationSeconds)
+    static let chunkTargetFrames: Int64 = Int64(targetSampleRate * chunkDurationSeconds)
 
-    private final class ChannelWriter {
+    final class ChannelWriter {
         let channel: MeetingChannel
         let directory: URL
         let resampler = StreamingResampler(targetSampleRate: MeetingRecorder.targetSampleRate)
@@ -805,6 +805,46 @@ final class MeetingRecorder: @unchecked Sendable {
 
             if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
                 try rotateChunk(sessionDir: sessionDir)
+            }
+        }
+
+        /// Writes pre-rolled 16 kHz mono samples (e.g. when continuing a hands-free dictation
+        /// take into a meeting), rotating cleanly across 60 s chunk boundaries.
+        func appendPreRoll(samples16k: [Float], sessionDir: URL) throws {
+            guard !samples16k.isEmpty else { return }
+            try openChunkIfNeeded()
+            var offset = 0
+            while offset < samples16k.count {
+                try openChunkIfNeeded()
+                guard let file = currentFile else { return }
+                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
+                let step = min(samples16k.count - offset, room)
+                let slice = Array(samples16k[offset..<(offset + step)])
+                try file.append(floats: slice)
+                totalSamplesWritten += Int64(step)
+                offset += step
+                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
+                    try rotateChunk(sessionDir: sessionDir)
+                }
+            }
+        }
+
+        /// Writes aligned leading silence for a secondary channel matching a primary channel's
+        /// pre-roll frame count (without emitting a `.gap` dropout event).
+        func appendPreRollSilence(frames: Int, sessionDir: URL) throws {
+            guard frames > 0 else { return }
+            var remaining = frames
+            while remaining > 0 {
+                try openChunkIfNeeded()
+                guard let file = currentFile else { return }
+                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
+                let step = min(remaining, room)
+                try file.appendSilence(frames: step)
+                totalSamplesWritten += Int64(step)
+                remaining -= step
+                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
+                    try rotateChunk(sessionDir: sessionDir)
+                }
             }
         }
 
@@ -888,6 +928,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private var _languageMode: MeetingLanguageMode = .auto
     private var startUptime: TimeInterval = 0
     private var startHostTime: UInt64 = 0
+    private var preRollSeconds: Double = 0
     private var recordingLockFD: Int32 = -1
 
     private let micRing = SPSCFloatRingBuffer()
@@ -959,11 +1000,15 @@ final class MeetingRecorder: @unchecked Sendable {
     }
 
     /// Starts a new meeting recording session on disk. Safe to call off the main thread.
+    /// Optional `initialMicSamples` (16 kHz mono) seeds the start of the recording when promoting
+    /// an in-progress hands-free dictation into a meeting, padding `sys/` with matching leading
+    /// silence in dual-channel mode so both channels remain sample-aligned.
     @discardableResult
     func start(
         title: String? = nil,
         captureMode: MeetingCaptureMode = .dualChannel,
         languageMode: MeetingLanguageMode = .auto,
+        initialMicSamples: [Float] = [],
         root: URL = MeetingStore.rootDirectory
     ) throws -> (id: String, directory: URL, title: String) {
         guard !isRecording else {
@@ -1002,6 +1047,7 @@ final class MeetingRecorder: @unchecked Sendable {
 
         // Start CoreAudio Process Tap if dual-channel on macOS 14.2+.
         var tapStarted = false
+        var activeTap: AnyObject?
         if captureMode == .dualChannel {
             if #available(macOS 14.2, *) {
                 do {
@@ -1010,11 +1056,34 @@ final class MeetingRecorder: @unchecked Sendable {
                         self?.padChannelGap(channel: .system, gapSeconds: gapSec)
                     }
                     try tap.start()
-                    tapCaptureStorage = tap
+                    activeTap = tap
                     tapStarted = true
                 } catch {
                     Log.info("meeting: system audio tap unavailable (\(error.localizedDescription)); continuing with mic only")
                 }
+            }
+        }
+
+        let preRollFrames = initialMicSamples.count
+        let preRollSec = Double(preRollFrames) / Self.targetSampleRate
+
+        // Seed any pre-rolled audio synchronously on writerQueue BEFORE live draining starts so
+        // pre-roll samples occupy indices 0..<preRollFrames and live capture appends seamlessly after.
+        if preRollFrames > 0 {
+            do {
+                try writerQueue.sync {
+                    try micW.appendPreRoll(samples16k: initialMicSamples, sessionDir: created.directory)
+                    if tapStarted {
+                        try sysW.appendPreRollSilence(frames: preRollFrames, sessionDir: created.directory)
+                    }
+                }
+            } catch {
+                micCap.stop()
+                if #available(macOS 14.2, *), let tap = activeTap as? CoreAudioProcessTapCapture {
+                    tap.stop()
+                }
+                cleanupOnFailure()
+                throw error
             }
         }
 
@@ -1031,10 +1100,12 @@ final class MeetingRecorder: @unchecked Sendable {
         _micLevel = 0
         _systemLevel = 0
         _systemAudioPermissionWarning = false
-        startUptime = nowUptime
+        startUptime = nowUptime - preRollSec
         startHostTime = nowHost
+        preRollSeconds = preRollSec
         recordingLockFD = lockFD
         micCapture = micCap
+        tapCaptureStorage = activeTap
         micWriter = micW
         sysWriter = tapStarted ? sysW : nil
         lock.unlock()
@@ -1047,7 +1118,13 @@ final class MeetingRecorder: @unchecked Sendable {
         }
 
         startDrainTimer()
-        Log.info("meeting: started session \(created.id) mode=\(tapStarted ? "dual-channel" : "single-mic")")
+        if preRollFrames > 0 {
+            Log.info(String(
+                format: "meeting: started session %@ mode=%@ (%.1f s pre-roll)",
+                created.id, tapStarted ? "dual-channel" : "single-mic", preRollSec))
+        } else {
+            Log.info("meeting: started session \(created.id) mode=\(tapStarted ? "dual-channel" : "single-mic")")
+        }
         return (created.id, created.directory, created.title)
     }
 
@@ -1170,11 +1247,12 @@ final class MeetingRecorder: @unchecked Sendable {
     private func drainOnce(sessionDir: URL, sessionSeconds: Double) {
         lock.lock()
         let baseHostTime = startHostTime
+        let preRollOffset = preRollSeconds
         lock.unlock()
 
         if let micW = micWriter {
             let (firstHT, sr, dropped) = micRing.drain(into: &scratchDrain)
-            let anchorSec = firstHT != 0 ? MeetingClock.seconds(from: baseHostTime, to: firstHT) : sessionSeconds
+            let anchorSec = firstHT != 0 ? (preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT)) : sessionSeconds
             if dropped > 0 {
                 let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
                 try? micW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
@@ -1194,7 +1272,7 @@ final class MeetingRecorder: @unchecked Sendable {
 
         if let sysW = sysWriter {
             let (firstHT, sr, dropped) = sysRing.drain(into: &scratchDrain)
-            let anchorSec = firstHT != 0 ? MeetingClock.seconds(from: baseHostTime, to: firstHT) : sessionSeconds
+            let anchorSec = firstHT != 0 ? (preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT)) : sessionSeconds
             if dropped > 0 {
                 let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
                 try? sysW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)

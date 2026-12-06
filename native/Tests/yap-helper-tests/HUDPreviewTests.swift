@@ -13,6 +13,7 @@ final class HUDPreviewTests: XCTestCase {
         let states: [(String, HUD.Content)] = [
             ("recording", .listening(handsFree: false)),
             ("hands-free", .listening(handsFree: true)),
+            ("hands-free-meeting", .listening(handsFree: true, canSwitchToMeeting: true)),
             ("transcribing", .transcribing),
             ("copied", .message(symbol: "doc.on.clipboard.fill", title: "Copied", detail: "⌘V to paste")),
             ("no-speech", .message(symbol: "waveform.slash", title: "Didn’t catch that")),

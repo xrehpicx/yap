@@ -508,17 +508,24 @@ final class MeetingController: @unchecked Sendable {
     func start(
         title: String? = nil,
         captureMode: MeetingCaptureMode,
-        languageMode: MeetingLanguageMode
+        languageMode: MeetingLanguageMode,
+        initialMicSamples: [Float] = []
     ) throws {
         guard !isRecording else {
             throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
         }
-        let started = try recorder.start(title: title, captureMode: captureMode, languageMode: languageMode)
+        let started = try recorder.start(
+            title: title,
+            captureMode: captureMode,
+            languageMode: languageMode,
+            initialMicSamples: initialMicSamples
+        )
+        let preRollSec = Double(initialMicSamples.count) / MeetingRecorder.targetSampleRate
         isRecording = true
         activeSessionID = started.id
         activeTitle = started.title
         activeCaptureMode = recorder.activeCaptureMode
-        elapsedSeconds = 0
+        elapsedSeconds = preRollSec
         systemAudioWarning = false
         liveSegments = []
         statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
@@ -527,9 +534,15 @@ final class MeetingController: @unchecked Sendable {
         previewLock.lock()
         previewSysRing.reset()
         previewMicRing.reset()
+        if !initialMicSamples.isEmpty {
+            previewMicRing.append(initialMicSamples, sessionSeconds: preRollSec)
+        }
         previewLock.unlock()
 
         startTimers()
+        if initialMicSamples.count >= 16_000 {
+            scheduleLivePreviewPass()
+        }
         if !MeetingModelsSetup.isReady {
             ensureModelsReadyInBackground()
         }

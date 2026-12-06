@@ -135,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
         }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
+        hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
         meetingHUD.levelProvider = { [weak self] in self?.meetingController.level ?? 0 }
         meetingHUD.onOpen = { [weak self] in
             self?.store?.selectedMeetingId = nil
@@ -835,7 +836,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard case .recording(let since, handsFree: false) = phase else { return }
         phase = .recording(since: since, handsFree: true)
         Log.info("hands-free on")
-        if config.hud { hud.show(.listening(handsFree: true)) }
+        if config.hud {
+            hud.show(.listening(handsFree: true, canSwitchToMeeting: !meetingController.isRecording))
+        }
         scheduleHandsFreeLimit()
     }
 
@@ -846,6 +849,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         guard case .recording = phase else { return }
         finishRecording()
+    }
+
+    /// Promotes an in-progress hands-free dictation take into a live meeting recording without
+    /// losing the audio already captured since the take started.
+    private func switchHandsFreeToMeeting() {
+        guard case .recording(_, handsFree: true) = phase, !meetingController.isRecording else { return }
+        guard state.microphone == "granted" else {
+            hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
+            return
+        }
+        handsFreeLimitWork?.cancel()
+        handsFreeLimitWork = nil
+        pendingHandsFreeStop = false
+        Inserter.disarm(preparedDelivery)
+        preparedDelivery = nil
+        screenVocabulary = nil
+        stopLiveStreaming(cancel: true)
+        take += 1
+
+        let rawSegments = recorder.stopRaw()
+        let initialSamples = Recorder.resample(rawSegments)
+
+        // Clear dictationSpanStartUptime before returning to .idle so the promoted audio is
+        // never recorded as an excluded dictation span.
+        dictationSpanStartUptime = nil
+        phase = .idle
+        hud.hide()
+
+        let result = startMeetingRecording(title: nil, initialMicSamples: initialSamples)
+        if case .success = result {
+            playSound(Click.latch)
+            let preRollSec = Double(initialSamples.count) / MeetingRecorder.targetSampleRate
+            Log.info(String(format: "meeting: continued hands-free take as meeting (%.1f s pre-roll)", preRollSec))
+        }
+        refresh()
+        DispatchQueue.main.async { [weak self] in
+            self?.recorder.prepare()
+        }
     }
 
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
@@ -904,7 +945,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         phase = .recording(since: Date(), handsFree: handsFree)
         if handsFree { scheduleHandsFreeLimit() }
         if click { playSound(Click.press) }
-        if config.hud { hud.show(.listening(handsFree: handsFree)) }
+        if config.hud {
+            hud.show(.listening(handsFree: handsFree, canSwitchToMeeting: handsFree && !meetingController.isRecording))
+        }
         refresh()
         prepareVocabulary()
         if Transcriber.labSpeculate {
@@ -1920,6 +1963,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.refresh()
             self.updateStatusItems()
             self.restoreMeetingHUDIfNeeded()
+            if self.config.hud, case .recording(_, handsFree: true) = self.phase {
+                self.hud.show(.listening(handsFree: true, canSwitchToMeeting: !self.meetingController.isRecording))
+            }
         }
         // Lightweight 1 Hz UI tick: updates elapsed clock, live preview segments, and HUD without
         // rewriting state.json on main every second.
@@ -2045,6 +2091,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         title: String? = nil,
         modeOverride: MeetingCaptureMode? = nil,
         languageOverride: MeetingLanguageMode? = nil,
+        initialMicSamples: [Float] = [],
         fromExternalIPC: Bool = false
     ) -> Result<String, Error> {
         guard state.microphone == "granted" else {
@@ -2056,7 +2103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let mode = modeOverride ?? config.meetingCaptureMode
         let lang = languageOverride ?? config.meetingLanguage
         do {
-            try meetingController.start(title: title, captureMode: mode, languageMode: lang)
+            try meetingController.start(
+                title: title,
+                captureMode: mode,
+                languageMode: lang,
+                initialMicSamples: initialMicSamples
+            )
             meetingStartedExternally = fromExternalIPC
             store?.selectedMeetingId = nil
             store?.activeMeetingNotes = ""

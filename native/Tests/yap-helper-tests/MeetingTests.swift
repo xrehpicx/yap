@@ -530,4 +530,85 @@ final class MeetingTests: XCTestCase {
         try Data([0x01, 0x02, 0x03]).write(to: nested.appendingPathComponent("coremldata.bin"))
         XCTAssertTrue(MeetingModelsSetup.hasCompiledModel(in: root))
     }
+
+    func testPreRollSeedingAlignsMicAndSystemChannelsAndRotatesChunks() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-preroll-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Continued Note", captureMode: .dualChannel, languageMode: .auto, root: root)
+        let micDir = created.directory.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = created.directory.appendingPathComponent("sys", isDirectory: true)
+
+        let micWriter = MeetingRecorder.ChannelWriter(channel: .mic, directory: micDir)
+        let sysWriter = MeetingRecorder.ChannelWriter(channel: .system, directory: sysDir)
+
+        // 61 seconds of pre-roll (> 60 s chunk boundary) to verify clean multi-chunk rotation.
+        let preRollFrames = Int(MeetingRecorder.chunkTargetFrames) + 16_000
+        let preRollSec = Double(preRollFrames) / MeetingRecorder.targetSampleRate
+        var preRoll = [Float](repeating: 0, count: preRollFrames)
+        for i in stride(from: 0, to: preRollFrames, by: 1) {
+            preRoll[i] = sin(Float(i) * 0.05) * 0.4
+        }
+
+        try micWriter.appendPreRoll(samples16k: preRoll, sessionDir: created.directory)
+        try sysWriter.appendPreRollSilence(frames: preRollFrames, sessionDir: created.directory)
+
+        XCTAssertEqual(micWriter.totalSamplesWritten, Int64(preRollFrames))
+        XCTAssertEqual(sysWriter.totalSamplesWritten, Int64(preRollFrames))
+
+        // Append two live batches after pre-roll so live anchors verify seamless timeline mapping.
+        let liveBatch = [Float](repeating: 0.25, count: 16_000)
+        try micWriter.append(
+            samples16k: liveBatch,
+            firstHostTime: 100,
+            anchorSessionSeconds: preRollSec,
+            sessionDir: created.directory)
+        try micWriter.append(
+            samples16k: liveBatch,
+            firstHostTime: 200,
+            anchorSessionSeconds: preRollSec + 1.0,
+            sessionDir: created.directory)
+        try sysWriter.append(
+            samples16k: [Float](repeating: 0.1, count: 32_000),
+            firstHostTime: 100,
+            anchorSessionSeconds: preRollSec,
+            sessionDir: created.directory)
+
+        micWriter.flushAndClose(sessionDir: created.directory, sessionSeconds: preRollSec + 2.0)
+        sysWriter.flushAndClose(sessionDir: created.directory, sessionSeconds: preRollSec + 2.0)
+
+        // Verify chunk records & zero spurious `.gap` events.
+        let events = MeetingStore.readManifest(in: created.directory)
+        let gapEvents = events.filter {
+            if case .gap = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(gapEvents.isEmpty, "Pre-roll silence alignment must not emit dropout .gap events")
+
+        var micAnchors: [MeetingTimeAnchor] = []
+        for event in events {
+            if case .chunkClosed(let rec) = event, rec.channel == .mic {
+                micAnchors.append(contentsOf: rec.anchors)
+            }
+        }
+        let mapper = MeetingTimelineMapper(anchors: micAnchors)
+        XCTAssertEqual(mapper.sessionTime(forSampleIndex: 0), 0.0, accuracy: 0.01)
+        XCTAssertEqual(mapper.sessionTime(forSampleIndex: Int64(preRollFrames)), preRollSec, accuracy: 0.01)
+
+        // Verify concatenated WAV samples match on both channels.
+        let mic0 = try PCM16WAVFile.readFloats(from: micDir.appendingPathComponent("000000.wav"))
+        let mic1 = try PCM16WAVFile.readFloats(from: micDir.appendingPathComponent("000001.wav"))
+        let sys0 = try PCM16WAVFile.readFloats(from: sysDir.appendingPathComponent("000000.wav"))
+        let sys1 = try PCM16WAVFile.readFloats(from: sysDir.appendingPathComponent("000001.wav"))
+
+        XCTAssertEqual(mic0.count, Int(MeetingRecorder.chunkTargetFrames))
+        XCTAssertEqual(mic1.count, 16_000 + 32_000)
+        XCTAssertEqual(sys0.count, Int(MeetingRecorder.chunkTargetFrames))
+        XCTAssertEqual(sys1.count, 16_000 + 32_000)
+        XCTAssertEqual(mic0[100], preRoll[100], accuracy: 0.001)
+        XCTAssertEqual(sys0[100], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(sys1[16_000 + 10], 0.1, accuracy: 0.001)
+    }
 }
