@@ -173,20 +173,23 @@ private struct Pill: View {
                         .foregroundStyle(Palette.accent)
                         .transition(.opacity)
                 }
+                if isHandsFree {
+                    StopButton(ink: ink) { model.onStop?() }
+                        .padding(.leading, -8)
+                        .padding(.trailing, 2)
+                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+                }
                 Waveform(model: model, busy: content == .transcribing, ink: ink)
                     .frame(width: Waveform.width, height: 18)
                     .transition(.opacity)
                 if canSwitchToMeeting {
-                    Rectangle()
-                        .fill(ink.opacity(0.14))
-                        .frame(width: 0.5, height: 14)
-                        .transition(.opacity)
                     ContinueAsMeetingButton(ink: ink) { model.onSwitchToMeeting?() }
-                        .transition(.scale(scale: 0.7).combined(with: .opacity))
-                }
-                if isHandsFree || content == .speaking {
+                        .padding(.leading, 2)
+                        .padding(.trailing, -8)
+                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+                } else if content == .speaking {
                     StopButton(ink: ink) { model.onStop?() }
-                        .padding(.leading, canSwitchToMeeting ? -2 : 2)
+                        .padding(.leading, 2)
                         .padding(.trailing, -8)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
@@ -221,22 +224,18 @@ private struct ContinueAsMeetingButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4.5) {
+            ZStack {
+                Circle().fill(ink.opacity(hovering ? 0.16 : 0.08))
                 Image(systemName: "note.text")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(hovering ? Palette.accent : ink.opacity(0.75))
-                Text("Meeting")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ink.opacity(hovering ? 0.96 : 0.84))
+                    .foregroundStyle(hovering ? Palette.accent : ink.opacity(0.82))
             }
-            .padding(.horizontal, 8.5)
-            .frame(height: 22)
-            .background(ink.opacity(hovering ? 0.16 : 0.08), in: Capsule())
-            .contentShape(Capsule())
+            .frame(width: 22, height: 22)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("Continue recording as a Meeting Note")
+        .help("Continue as Meeting Note")
         .accessibilityLabel("Continue as meeting note")
     }
 }
