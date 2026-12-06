@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.13
+
+- **Home-integrated Meeting Notetaker & Speaker Diarization:** Record full online calls (`Online Call` dual-channel mic + CoreAudio system audio tap) or in-person discussions (`Room Mic`) directly from the **Home** tab with a live transcript, a Granola-style **Notes** scratchpad (`notes.md`), inline title & speaker renaming, transcript search, one-click Markdown/transcript copy, crash-resilient 60 s WAV chunking, and offline NVIDIA Nemotron 3 + WeSpeaker diarization.
+- **Continue hands-free dictation into a Meeting Note:** When locked into hands-free dictation (`fn + Space` or double-tap `fn`), the bottom HUD pill now includes a one-click **Meeting** button that seamlessly promotes your in-progress recording into a live Meeting Note — preserving all audio already spoken, sample-aligning dual-channel capture, continuing the timer seamlessly on the floating meeting chip, and populating live transcript immediately.
+- **Independent draggable Meeting Chip, global hotkey, voiceprint memory, & model setup:** Adds a separate draggable top-right `MeetingHUD` chip so hold-to-talk `fn` dictation keeps working simultaneously during meetings, a customizable global **Meeting toggle** shortcut in Settings → Hotkey, automatic cross-meeting speaker recognition via enrolled WeSpeaker voiceprints (`voiceprints.json`), and a one-click Home setup banner + background pre-download for diarization models (`yap-helper meeting-setup`).
+- **Redesigned Settings → Speech Model & layout polish:** Groups speech models into **Speed & Accuracy** presets (**Instant**, **Fast & Light**, **Most Accurate**) with visual latency/accuracy metrics and live on-Mac median speed from your history, removes the redundant `Use` button on cached models, and fixes Settings & History scroll views to span the full window width.
+- **Spoken `"dot"` filename snapping:** Spoken filenames like *"core ml data dot bin"* now snap cleanly to visible on-screen code/model filenames (`.bin`, `.mlmodelc`, `.wav`, `.log`, `.p8`, etc.).
+- **Release & notarization docs (`RELEASING.md`) + 200 passing Swift tests.**
+
 ## 0.1.12
 
 - **Dictation accuracy & reliability overhaul:** Fixed streaming cold-start blank-output deadlocks (`LabNativeRNNT` / `LabStream`, gated by voiced-speech detection with zero no-speech hallucinations), replaced wall-clock speculative validity checks with a sample-clock `CaptureTimeline` + noise-floor-anchored quiet-speech threshold (`App` / `Recorder`), and added speculative pre-transcription during held silence for `fluid-speech-pro` and `fluid-speech-mini` (up to 15 s takes).
