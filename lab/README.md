@@ -57,4 +57,4 @@ YAP_LAB_SPECULATE=1 [YAP_LAB_AUHAL=1] dist/Yap.app/Contents/MacOS/Yap
 tail -f ~/Library/Logs/yap/yap.log | grep -E "speculative (hit|join)|from key-up"
 ```
 
-Requires the `parakeet-unified-streaming` model. Because `dist/Yap.app` is ad-hoc signed, macOS will ask for Microphone and Accessibility again. Re-run the benches with `yap-helper lab e2e --native --lag 150 [--spec-silence 30]`, then summarize with `python3 lab/summ.py out.jsonl`. Other modes: `lab rnnt|format|audio|paste|apple|livetype`.
+Requires the `parakeet-unified-streaming` model. If `dist/Yap.app` is ad-hoc signed (no Developer ID on the machine), macOS will ask for Microphone and Accessibility again. Re-run the benches with `yap-helper lab e2e --native --lag 150 [--spec-silence 30]`, then summarize with `python3 lab/summ.py out.jsonl`. Other modes: `lab rnnt|format|audio|paste|apple|livetype`.
