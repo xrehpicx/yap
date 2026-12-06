@@ -35,6 +35,23 @@ final class HUDPreviewTests: XCTestCase {
                 try png.write(to: directory.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png"))
             }
         }
+        for scheme in [ColorScheme.light, .dark] {
+            let meetingModel = MeetingHUDModel()
+            meetingModel.visible = true
+            meetingModel.elapsed = "01:24"
+            meetingModel.dualChannel = true
+            meetingModel.levelProvider = { 0.55 }
+            let meetingView = MeetingHUDView(model: meetingModel)
+                .environment(\.colorScheme, scheme)
+                .frame(width: 264, height: 48)
+                .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.95))
+            let meetingRenderer = ImageRenderer(content: meetingView)
+            meetingRenderer.scale = 2
+            let meetingImg = try XCTUnwrap(meetingRenderer.cgImage, "meeting-chip")
+            XCTAssertEqual(meetingImg.width, 528)
+            let meetingPng = try XCTUnwrap(NSBitmapImageRep(cgImage: meetingImg).representation(using: .png, properties: [:]))
+            try meetingPng.write(to: directory.appendingPathComponent("meeting-chip-\(scheme == .dark ? "dark" : "light").png"))
+        }
         print("HUD previews: \(directory.path)")
     }
 }

@@ -611,4 +611,34 @@ final class MeetingTests: XCTestCase {
         XCTAssertEqual(sys0[100], 0.0, accuracy: 0.0001)
         XCTAssertEqual(sys1[16_000 + 10], 0.1, accuracy: 0.001)
     }
+
+    func testMeetingHUDClampsOriginAcrossDisplaysAndOffScreenRecovery() {
+        let primary = NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let secondary = NSRect(x: 1512, y: 0, width: 1920, height: 1055)
+        let panelSize = NSSize(width: 264, height: 48)
+
+        // Free dragging onto a secondary display preserves the target coordinates.
+        let movedToSecondary = MeetingHUD.clampedOrigin(
+            NSPoint(x: 2000, y: 500),
+            panelSize: panelSize,
+            visibleFrames: [primary, secondary])
+        XCTAssertEqual(movedToSecondary.x, 2000)
+        XCTAssertEqual(movedToSecondary.y, 500)
+
+        // Unplugging the secondary display clamps the saved origin back inside the primary display.
+        let recovered = MeetingHUD.clampedOrigin(
+            movedToSecondary,
+            panelSize: panelSize,
+            visibleFrames: [primary])
+        XCTAssertEqual(recovered.x, primary.maxX - panelSize.width)
+        XCTAssertEqual(recovered.y, 500)
+
+        // Dragging above the menu bar clamps cleanly to the top visible edge.
+        let clampedTop = MeetingHUD.clampedOrigin(
+            NSPoint(x: -50, y: 1200),
+            panelSize: panelSize,
+            visibleFrames: [primary])
+        XCTAssertEqual(clampedTop.x, 0)
+        XCTAssertEqual(clampedTop.y, primary.maxY - panelSize.height)
+    }
 }

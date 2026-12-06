@@ -361,13 +361,24 @@ final class MeetingHUD {
         set { model.onStop = newValue }
     }
 
+    var onMinimize: (() -> Void)? {
+        get { model.onMinimize }
+        set { model.onMinimize = newValue }
+    }
+
+    private static let savedOriginXKey = "yap.meetingHUD.originX"
+    private static let savedOriginYKey = "yap.meetingHUD.originY"
+
     private let model = MeetingHUDModel()
     private let panel: NSPanel
-    private var hasPositionedOnce = false
+    private var savedOrigin: NSPoint?
+    private var dragStartMouse: NSPoint?
+    private var dragStartOrigin: NSPoint?
+    private var didDrag = false
 
     init() {
         panel = MeetingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 224, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: 264, height: 48),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -375,12 +386,29 @@ final class MeetingHUD {
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = true
+        // Handled explicitly via screen-coordinate drag gesture so click-to-open and smooth drag never conflict.
+        panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.savedOriginXKey) != nil,
+           defaults.object(forKey: Self.savedOriginYKey) != nil
+        {
+            savedOrigin = NSPoint(
+                x: defaults.double(forKey: Self.savedOriginXKey),
+                y: defaults.double(forKey: Self.savedOriginYKey))
+        }
 
         let host = FirstClickHostingView(rootView: MeetingHUDView(model: model))
         host.sizingOptions = []
         panel.contentView = host
+
+        model.onDragChanged = { [weak self] mouse in
+            self?.handleDragChanged(mouseLocation: mouse)
+        }
+        model.onDragEnded = { [weak self] mouse in
+            self?.handleDragEnded(mouseLocation: mouse)
+        }
     }
 
     func show(elapsed: String, dualChannel: Bool, title: String) {
@@ -390,26 +418,95 @@ final class MeetingHUD {
         model.visible = true
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
-            if !hasPositionedOnce {
+            let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+            if let origin = savedOrigin {
+                let clamped = Self.clampedOrigin(origin, panelSize: panel.frame.size, visibleFrames: visibleFrames)
+                panel.setFrameOrigin(clamped)
+            } else {
                 let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
                 let visible = screen?.visibleFrame ?? .zero
-                panel.setFrameOrigin(NSPoint(
+                let defaultOrigin = NSPoint(
                     x: visible.maxX - panel.frame.width - 14,
-                    y: visible.maxY - panel.frame.height - 10))
-                hasPositionedOnce = true
+                    y: visible.maxY - panel.frame.height - 10)
+                panel.setFrameOrigin(Self.clampedOrigin(defaultOrigin, panelSize: panel.frame.size, visibleFrames: visibleFrames))
             }
             panel.orderFrontRegardless()
         }
     }
 
     func hide() {
+        dragStartMouse = nil
+        dragStartOrigin = nil
+        didDrag = false
         model.visible = false
         panel.ignoresMouseEvents = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, !self.model.visible else { return }
             self.panel.orderOut(nil)
-            self.hasPositionedOnce = false
         }
+    }
+
+    private func handleDragChanged(mouseLocation: NSPoint) {
+        if dragStartMouse == nil {
+            dragStartMouse = mouseLocation
+            dragStartOrigin = panel.frame.origin
+            didDrag = false
+            return
+        }
+        guard let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
+        let dx = mouseLocation.x - startMouse.x
+        let dy = mouseLocation.y - startMouse.y
+        if !didDrag && hypot(dx, dy) >= 4 {
+            didDrag = true
+        }
+        if didDrag {
+            let candidate = NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy)
+            let clamped = Self.clampedOrigin(
+                candidate,
+                panelSize: panel.frame.size,
+                visibleFrames: NSScreen.screens.map(\.visibleFrame))
+            panel.setFrameOrigin(clamped)
+        }
+    }
+
+    private func handleDragEnded(mouseLocation: NSPoint) {
+        let wasDragging = didDrag
+        dragStartMouse = nil
+        dragStartOrigin = nil
+        didDrag = false
+        if wasDragging {
+            let finalOrigin = panel.frame.origin
+            savedOrigin = finalOrigin
+            UserDefaults.standard.set(Double(finalOrigin.x), forKey: Self.savedOriginXKey)
+            UserDefaults.standard.set(Double(finalOrigin.y), forKey: Self.savedOriginYKey)
+        } else {
+            model.onOpen?()
+        }
+    }
+
+    /// Clamps a floating panel origin onto the nearest connected display's visible frame so
+    /// dragging across monitors works freely while preventing off-screen loss on display changes.
+    static func clampedOrigin(_ origin: NSPoint, panelSize: NSSize, visibleFrames: [NSRect]) -> NSPoint {
+        guard !visibleFrames.isEmpty else { return origin }
+        let center = NSPoint(x: origin.x + panelSize.width / 2, y: origin.y + panelSize.height / 2)
+        let targetFrame: NSRect = visibleFrames.first { $0.contains(center) }
+            ?? visibleFrames.min { a, b in
+                distanceSquared(from: center, to: a) < distanceSquared(from: center, to: b)
+            }
+            ?? visibleFrames[0]
+        let maxX = max(targetFrame.minX, targetFrame.maxX - panelSize.width)
+        let maxY = max(targetFrame.minY, targetFrame.maxY - panelSize.height)
+        return NSPoint(
+            x: min(max(origin.x, targetFrame.minX), maxX),
+            y: min(max(origin.y, targetFrame.minY), maxY))
+    }
+
+    private static func distanceSquared(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let cx = min(max(point.x, rect.minX), rect.maxX)
+        let cy = min(max(point.y, rect.minY), rect.maxY)
+        let dx = point.x - cx
+        let dy = point.y - cy
+        return dx * dx + dy * dy
     }
 }
 
@@ -426,6 +523,9 @@ final class MeetingHUDModel: ObservableObject {
     var levelProvider: (() -> Float)?
     var onOpen: (() -> Void)?
     var onStop: (() -> Void)?
+    var onMinimize: (() -> Void)?
+    var onDragChanged: ((NSPoint) -> Void)?
+    var onDragEnded: ((NSPoint) -> Void)?
 }
 
 struct MeetingHUDView: View {
@@ -449,59 +549,88 @@ struct MeetingHUDView: View {
 private struct MeetingChip: View {
     @ObservedObject var model: MeetingHUDModel
     @Environment(\.colorScheme) private var scheme
+    @State private var bodyHovering = false
+    @State private var minimizeHovering = false
     @State private var stopHovering = false
 
     var body: some View {
         let ink = Palette.ink(scheme)
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        HStack(spacing: 8) {
-            Button {
-                model.onOpen?()
-            } label: {
-                HStack(spacing: 7) {
-                    TimelineView(.animation(minimumInterval: 0.5)) { ctx in
-                        let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
-                        Circle()
-                            .fill(Color.red.opacity(pulse))
-                            .frame(width: 7, height: 7)
-                    }
-                    Image(systemName: model.dualChannel ? "person.2.wave.2.fill" : "mic.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(ink.opacity(0.72))
-                    MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink)
-                    Text(model.elapsed)
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(ink.opacity(0.9))
+        HStack(spacing: 7) {
+            HStack(spacing: 6.5) {
+                DragGrip(ink: ink, highlighted: bodyHovering)
+                TimelineView(.animation(minimumInterval: 0.5)) { ctx in
+                    let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
+                    Circle()
+                        .fill(Color.red.opacity(pulse))
+                        .frame(width: 7, height: 7)
                 }
-                .contentShape(Rectangle())
+                Image(systemName: model.dualChannel ? "person.2.wave.2.fill" : "mic.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(ink.opacity(0.72))
+                MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink)
+                Text(model.elapsed)
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(ink.opacity(0.9))
             }
-            .buttonStyle(.plain)
-            .help(model.title.isEmpty ? "Open Meeting Note (drag chip to move)" : "\(model.title) · Click to open, drag to move")
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onHover { bodyHovering = $0 }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        model.onDragChanged?(NSEvent.mouseLocation)
+                    }
+                    .onEnded { _ in
+                        model.onDragEnded?(NSEvent.mouseLocation)
+                    }
+            )
+            .help(model.title.isEmpty ? "Drag to move · Click to open Meeting Note" : "\(model.title) · Drag to move, click to open")
 
             Rectangle()
                 .fill(ink.opacity(0.14))
                 .frame(width: 0.5, height: 14)
 
-            Button {
-                model.onStop?()
-            } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(Color.red)
-                        .frame(width: 8, height: 8)
+            HStack(spacing: 4) {
+                Button {
+                    model.onMinimize?()
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(ink.opacity(minimizeHovering ? 0.16 : 0.08))
+                        Image(systemName: "minus")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(ink.opacity(minimizeHovering ? 0.92 : 0.68))
+                    }
+                    .frame(width: 21, height: 21)
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 21, height: 21)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .onHover { minimizeHovering = $0 }
+                .help("Minimize to Menu Bar")
+                .accessibilityLabel("Minimize Meeting Indicator to Menu Bar")
+
+                Button {
+                    model.onStop?()
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                    }
+                    .frame(width: 21, height: 21)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { stopHovering = $0 }
+                .help("Stop Meeting Recording")
+                .accessibilityLabel("Stop Meeting Recording")
             }
-            .buttonStyle(.plain)
-            .onHover { stopHovering = $0 }
-            .help("Stop Meeting Recording")
-            .accessibilityLabel("Stop Meeting Recording")
         }
-        .padding(.leading, 11)
-        .padding(.trailing, 7)
+        .padding(.leading, 9)
+        .padding(.trailing, 6.5)
         .frame(height: 32)
         .background(Palette.paper(scheme), in: shape)
         .overlay(
@@ -511,6 +640,23 @@ private struct MeetingChip: View {
             )
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.38 : 0.16), radius: 10, y: 4)
+    }
+}
+
+private struct DragGrip: View {
+    let ink: Color
+    let highlighted: Bool
+
+    var body: some View {
+        VStack(spacing: 2.2) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 2.2) {
+                    Circle().fill(ink.opacity(highlighted ? 0.55 : 0.26)).frame(width: 2, height: 2)
+                    Circle().fill(ink.opacity(highlighted ? 0.55 : 0.26)).frame(width: 2, height: 2)
+                }
+            }
+        }
+        .padding(.trailing, 1)
     }
 }
 

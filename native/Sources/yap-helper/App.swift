@@ -50,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let meetingController = MeetingController()
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
+    private var meetingHUDMinimized = false
+    private var meetingHUDExplicitlyShown = false
     private let hud = HUD()
     private let meetingHUD = MeetingHUD()
     private let editObserver = EditObserver()
@@ -110,6 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var preparedDelivery: Inserter.PreparedDelivery?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
+    private weak var stopMeetingMenuItem: NSMenuItem?
+    private weak var toggleMeetingHUDMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("Yap starting (pid \(state.pid))")
@@ -142,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.openSettings(tab: .home)
         }
         meetingHUD.onStop = { [weak self] in self?.stopMeetingRecording() }
+        meetingHUD.onMinimize = { [weak self] in self?.minimizeMeetingHUD() }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             if speaking {
@@ -1598,6 +1603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             else { icon = config.paused ? .off : isReady ? .idle : .attention }
         }
         statusItem?.button?.image = MenuBarIcon.image(for: icon)
+        updateMeetingStatusBarButton()
 
         if let store {
             // Only what changed is published, so an open window redraws no more than it must.
@@ -1682,13 +1688,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(.separator())
         }
 
-        // Streamlined Meeting Notetaker control (one compact item)
+        // Streamlined Meeting Notetaker controls in the status menu.
+        stopMeetingMenuItem = nil
+        toggleMeetingHUDMenuItem = nil
         if meetingController.isRecording {
+            let openMeeting = menuItem(
+                "Open Meeting Note",
+                symbol: "note.text",
+                action: #selector(openActiveMeetingFromMenu))
+            if #available(macOS 14.4, *) {
+                let modeLabel = meetingController.activeCaptureMode == .dualChannel ? "Online Call" : "Room Mic"
+                let title = meetingController.activeTitle.isEmpty ? "Active Recording" : meetingController.activeTitle
+                openMeeting.subtitle = "\(Self.truncated(title, to: 30)) · \(modeLabel)"
+            }
+            menu.addItem(openMeeting)
+
+            let showingChip = shouldShowMeetingHUD
+            let hudToggle = menuItem(
+                showingChip ? "Minimize Indicator to Menu Bar" : "Show Floating Indicator",
+                symbol: showingChip ? "menubar.arrow.up.rectangle" : "menubar.arrow.down.rectangle",
+                action: #selector(toggleMeetingHUDMinimized))
+            menu.addItem(hudToggle)
+            toggleMeetingHUDMenuItem = hudToggle
+
             let stopMeeting = menuItem(
                 "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))",
                 symbol: "stop.circle.fill",
                 action: #selector(stopMeetingFromMenu))
             menu.addItem(stopMeeting)
+            stopMeetingMenuItem = stopMeeting
         } else if meetingController.isFinalizing {
             let fin = menuItem(meetingController.statusMessage ?? "Finalizing Meeting…", symbol: "sparkles")
             fin.isEnabled = false
@@ -1811,6 +1839,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             status.subtitle = hint
         } else {
             hintMenuItem?.title = hint
+        }
+        if meetingController.isRecording {
+            stopMeetingMenuItem?.title = "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
+            let showingChip = shouldShowMeetingHUD
+            toggleMeetingHUDMenuItem?.title = showingChip
+                ? "Minimize Indicator to Menu Bar"
+                : "Show Floating Indicator"
+            toggleMeetingHUDMenuItem?.image = NSImage(
+                systemSymbolName: showingChip ? "menubar.arrow.up.rectangle" : "menubar.arrow.down.rectangle",
+                accessibilityDescription: nil)
         }
     }
 
@@ -2053,19 +2091,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingIPCServer = server
     }
 
+    private var shouldShowMeetingHUD: Bool {
+        guard meetingController.isRecording else { return false }
+        if meetingHUDMinimized { return false }
+        return config.hud || meetingStartedExternally || meetingHUDExplicitlyShown
+    }
+
     private func restoreMeetingHUDIfNeeded() {
-        guard meetingController.isRecording else {
+        if shouldShowMeetingHUD {
+            meetingHUD.show(
+                elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
+                dualChannel: meetingController.activeCaptureMode == .dualChannel,
+                title: meetingController.activeTitle)
+        } else {
             meetingHUD.hide()
-            return
         }
-        guard config.hud || meetingStartedExternally else {
-            meetingHUD.hide()
-            return
+        updateMeetingStatusBarButton()
+    }
+
+    private func updateMeetingStatusBarButton() {
+        guard let statusItem, let button = statusItem.button else { return }
+        if meetingController.isRecording && !shouldShowMeetingHUD {
+            let clock = MeetingFormatting.clock(meetingController.elapsedSeconds)
+            statusItem.length = NSStatusItem.variableLength
+            button.imagePosition = .imageLeading
+            let attr = NSMutableAttributedString(
+                string: " ● ",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 9, weight: .bold),
+                    .foregroundColor: NSColor.systemRed,
+                    .baselineOffset: 1.0,
+                ])
+            attr.append(NSAttributedString(
+                string: clock,
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: NSColor.labelColor,
+                ]))
+            button.attributedTitle = attr
+            button.toolTip = "Yap — Recording Meeting (\(clock)). Click for controls."
+        } else {
+            statusItem.length = NSStatusItem.squareLength
+            button.attributedTitle = NSAttributedString(string: "")
+            button.title = ""
+            button.toolTip = meetingController.isRecording
+                ? "Yap — Recording Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
+                : "Yap"
         }
-        meetingHUD.show(
-            elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
-            dualChannel: meetingController.activeCaptureMode == .dualChannel,
-            title: meetingController.activeTitle)
+    }
+
+    private func minimizeMeetingHUD() {
+        guard meetingController.isRecording else { return }
+        meetingHUDMinimized = true
+        meetingHUDExplicitlyShown = false
+        restoreMeetingHUDIfNeeded()
+        updateStatusItems()
+    }
+
+    @objc private func toggleMeetingHUDMinimized() {
+        guard meetingController.isRecording else { return }
+        if meetingHUDMinimized || !shouldShowMeetingHUD {
+            meetingHUDMinimized = false
+            meetingHUDExplicitlyShown = true
+        } else {
+            meetingHUDMinimized = true
+            meetingHUDExplicitlyShown = false
+        }
+        restoreMeetingHUDIfNeeded()
+        updateStatusItems()
+    }
+
+    @objc private func openActiveMeetingFromMenu() {
+        store?.selectedMeetingId = nil
+        openSettings(tab: .home)
     }
 
     private func toggleMeetingRecording() {
@@ -2110,6 +2208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 initialMicSamples: initialMicSamples
             )
             meetingStartedExternally = fromExternalIPC
+            meetingHUDMinimized = false
+            meetingHUDExplicitlyShown = false
             store?.selectedMeetingId = nil
             store?.activeMeetingNotes = ""
             refresh()
@@ -2129,10 +2229,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: activeId))
         }
         meetingStartedExternally = false
+        meetingHUDMinimized = false
+        meetingHUDExplicitlyShown = false
         meetingHUD.hide()
         meetingController.stop(
             config: config,
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
+        updateMeetingStatusBarButton()
         refresh()
         store?.reloadMeetings()
     }
