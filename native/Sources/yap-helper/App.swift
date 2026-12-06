@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
     private static let adaptiveSilenceThreshold: TimeInterval = 0.10
     /// R&D: held silence after which a speculative final transcript is computed.
-    static let speculateAfterSilence: TimeInterval = 0.06
+    static let speculateAfterSilence: TimeInterval = 0.03
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -82,6 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var streamingTranscriber: Transcriber?
     /// R&D: speculative final transcript computed during held silence (YAP_LAB_SPECULATE=1).
     private let speculation = SpeculationBox()
+    /// AX focus + clipboard snapshot captured at key-down (and maybe pre-armed with a speculative
+    /// transcript) so key-up delivery skips the AX IPC and pasteboard snapshot.
+    private var preparedDelivery: Inserter.PreparedDelivery?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
 
@@ -781,6 +784,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if config.hud { hud.show(.listening(handsFree: handsFree)) }
         refresh()
         prepareVocabulary()
+        if Transcriber.labSpeculate {
+            Inserter.disarm(preparedDelivery)
+            preparedDelivery = Inserter.prepare(config: config)
+        }
     }
 
     /// Streams audio chunks in strict serial FIFO order into `Transcriber` off the main actor
@@ -846,6 +853,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
                 let text = Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: inline)
                 self.speculation.store(take: takeID, marker: marker.last, raw: raw, text: text, ms: Self.milliseconds(since: t0))
+                // Stage the speculative text on the clipboard now, so key-up is a bare ⌘V.
+                await MainActor.run {
+                    guard self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery else { return }
+                    let final = self.applyReplacements(to: text)
+                    guard !final.isEmpty else { return }
+                    let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    Inserter.preArm(final, prepared: prepared, config: self.config, pressReturn: self.config.sendsReturn(in: bundle))
+                }
             }
         }
         recorder.setChunkHandler { mono, rate in
@@ -907,6 +922,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishCancellingRecording() {
+        Inserter.disarm(preparedDelivery)
+        preparedDelivery = nil
         stopLiveStreaming(cancel: true)
         recorder.discard()
         hud.hide()
@@ -941,10 +958,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
             }
 
-            let tailEarliest = keyUpAt.addingTimeInterval(Self.minimumTail)
+            // With low-latency capture, in-flight audio is ~captureLatency, not a 1024-frame tap.
+            let minimumTail = recorder.isLowLatencyActive
+                ? max(0.01, recorder.captureLatencySeconds + 0.005) : Self.minimumTail
+            let tailEarliest = keyUpAt.addingTimeInterval(minimumTail)
             let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
             waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
                 if self.config.paused || self.take != thisTake {
+                    Inserter.disarm(self.preparedDelivery)
+                    self.preparedDelivery = nil
                     self.stopLiveStreaming(cancel: true)
                     self.recorder.discard()
                     self.phase = .idle
@@ -993,6 +1015,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.
                         guard !self.config.paused, self.take == thisTake else {
+                        Inserter.disarm(self.preparedDelivery)
+                        self.preparedDelivery = nil
                             self.phase = .idle
                             self.hud.hide()
                             self.refresh()
@@ -1007,6 +1031,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
                         }.value
                         guard !self.config.paused, self.take == thisTake else {
+                        Inserter.disarm(self.preparedDelivery)
+                        self.preparedDelivery = nil
                             self.phase = .idle
                             self.hud.hide()
                             self.refresh()
@@ -1090,7 +1116,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         targetFocus: Inserter.FocusSnapshot?
     ) {
         let text = applyReplacements(to: formatted)
+        let prepared = preparedDelivery
+        preparedDelivery = nil
         guard !text.isEmpty else {
+            Inserter.disarm(prepared)
             Log.info(String(format: "no speech in %.1f s of audio (%d ms, %d ms from key-up)", audioSeconds, transcribeMs, keyUpMs))
             hud.flash(symbol: "waveform.slash", "Didn’t catch that")
             return
@@ -1099,7 +1128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
         let send = config.sendsReturn(in: sendBundleID)
-        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus)
+        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared)
         let delivery = result.delivery
         let sent = result.sent
         Log.info(

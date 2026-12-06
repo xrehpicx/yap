@@ -21,9 +21,10 @@ final class Recorder {
     /// Target AUHAL hardware I/O buffer size in frames (64 frames = 1.33 ms @ 48 kHz).
     static let lowLatencyTargetFrames: UInt32 = 64
 
-    /// When true (default), attempts direct CoreAudio AUHAL 64-frame capture before falling back
-    /// to `AVAudioEngine`.
-    var prefersLowLatencyCapture = true
+    /// When true, attempts direct CoreAudio AUHAL 64-frame capture before falling back to
+    /// `AVAudioEngine`. R&D opt-in (`YAP_LAB_AUHAL=1`): it changes the input device's global I/O
+    /// buffer size while recording and has not yet been verified with live microphone takes.
+    var prefersLowLatencyCapture = ProcessInfo.processInfo.environment["YAP_LAB_AUHAL"] == "1"
 
     private var halCapture: LowLatencyAudioUnit?
     private var engine: AVAudioEngine?
@@ -45,6 +46,11 @@ final class Recorder {
     private var noiseFloorRMS: Float = .infinity
     private var peakRMS: Float = 0
     private var observedFrames = 0
+    /// VAD integrates RMS over ~20 ms windows whatever the capture buffer size, so a 64-frame AUHAL
+    /// callback behaves like the 1024-frame tap: clicks don't count as speech, and per-window peaks
+    /// (which set the relative threshold) stay comparable.
+    private var vadSumSq: Float = 0
+    private var vadCount = 0
     /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
     private var chunkHandler: (([Float], Double) -> Void)?
 
@@ -214,6 +220,8 @@ final class Recorder {
         noiseFloorRMS = .infinity
         peakRMS = 0
         observedFrames = 0
+        vadSumSq = 0
+        vadCount = 0
         lock.unlock()
     }
 
@@ -364,20 +372,24 @@ final class Recorder {
         samples.append(contentsOf: mono)
         // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
         currentLevel = min(1, rms * 8)
-        observedFrames += 1
-        // With 64-frame (1.33 ms) callbacks, seed ambient floor over the first ~100 ms (~75 frames)
-        // rather than only 5 callbacks (6.6 ms), keeping parity with 1024-frame (~106 ms = 5 callbacks).
-        let seedCallbacks = max(5, Int((0.10 * rate) / Double(max(1, mono.count))))
-        if observedFrames <= seedCallbacks {
-            noiseFloorRMS = min(noiseFloorRMS, rms)
-        } else if rms < noiseFloorRMS * 2.0 {
-            noiseFloorRMS = noiseFloorRMS * 0.9 + rms * 0.1
-        }
-        if rms > peakRMS { peakRMS = rms }
-        let threshold = Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS)
-        if rms >= threshold {
-            heardSpeech = true
-            lastSpeechUptime = ProcessInfo.processInfo.systemUptime
+        vadSumSq += rms * rms * Float(mono.count)
+        vadCount += mono.count
+        if vadCount >= Int(rate * 0.02) {
+            let windowRMS = (vadSumSq / Float(vadCount)).squareRoot()
+            vadSumSq = 0
+            vadCount = 0
+            observedFrames += 1
+            if observedFrames <= 5 {
+                noiseFloorRMS = min(noiseFloorRMS, windowRMS)
+            } else if windowRMS < noiseFloorRMS * 2.0 {
+                noiseFloorRMS = noiseFloorRMS * 0.9 + windowRMS * 0.1
+            }
+            if windowRMS > peakRMS { peakRMS = windowRMS }
+            let threshold = Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS)
+            if windowRMS >= threshold {
+                heardSpeech = true
+                lastSpeechUptime = ProcessInfo.processInfo.systemUptime
+            }
         }
         let handler = chunkHandler
         lock.unlock()
