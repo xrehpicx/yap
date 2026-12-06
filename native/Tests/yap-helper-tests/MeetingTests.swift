@@ -515,4 +515,19 @@ final class MeetingTests: XCTestCase {
         XCTAssertTrue(monitor.handle(type: .keyUp, event: keyUp))
         XCTAssertEqual(toggled, 1)
     }
+
+    func testMeetingModelsSetupDetectsNestedCompiledCoreMLBundles() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-model-check-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertFalse(MeetingModelsSetup.hasCompiledModel(in: root))
+        let nested = root.appendingPathComponent("monolithic/v2/Nemotron3Diarizer_offline.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        // Directory without coremldata.bin is not yet valid.
+        XCTAssertFalse(MeetingModelsSetup.hasCompiledModel(in: root))
+        // Non-empty coremldata.bin marks the nested model bundle as ready.
+        try Data([0x01, 0x02, 0x03]).write(to: nested.appendingPathComponent("coremldata.bin"))
+        XCTAssertTrue(MeetingModelsSetup.hasCompiledModel(in: root))
+    }
 }

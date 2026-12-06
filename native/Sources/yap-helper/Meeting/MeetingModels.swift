@@ -1147,9 +1147,24 @@ enum MeetingModelsSetup {
         return missing
     }
 
-    private static func hasCompiledModel(in dir: URL) -> Bool {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
-        return items.contains { $0.hasSuffix(".mlmodelc") }
+    static func hasCompiledModel(in dir: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path),
+              let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.isDirectoryKey])
+        else { return false }
+        for case let url as URL in enumerator {
+            if url.pathExtension == "mlmodelc" {
+                let dataFile = url.appendingPathComponent("coremldata.bin").path
+                if let attrs = try? fm.attributesOfItem(atPath: dataFile),
+                   let size = attrs[.size] as? NSNumber,
+                   size.int64Value > 0
+                {
+                    return true
+                }
+                enumerator.skipDescendants()
+            }
+        }
+        return false
     }
 }
 

@@ -975,9 +975,9 @@ struct HomeNotetakerView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Set up speaker diarization")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("Pre-download models now so meetings finalize fast after Stop.")
+                    Text(store.meetingSetupMessage ?? "Pre-download models now so meetings finalize fast after Stop.")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(store.meetingSetupMessage == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
