@@ -1861,6 +1861,7 @@ private struct HistoryView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 12)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background {
@@ -2041,24 +2042,27 @@ private struct SettingsView: View {
     ]
 
     var body: some View {
-        ScrollViewReader { proxy in
-            Form {
-                hotkeySection
-                modelSection
-                textSection
-                feedbackSection
-                autoSendSection
-                vocabularySection
-                replacementsSection
-                updatesSection.id(Self.updatesAnchor)
-                appSection
+        GeometryReader { geo in
+            let horizontalInset = max(0, (geo.size.width - 640) / 2)
+            ScrollViewReader { proxy in
+                Form {
+                    hotkeySection
+                    modelSection
+                    textSection
+                    feedbackSection
+                    autoSendSection
+                    vocabularySection
+                    replacementsSection
+                    updatesSection.id(Self.updatesAnchor)
+                    appSection
+                }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+                .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear { scrollToUpdatesIfAsked(proxy) }
+                .onChange(of: store.focusUpdatesPending) { scrollToUpdatesIfAsked(proxy) }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(maxWidth: 640)
-            .frame(maxWidth: .infinity)
-            .onAppear { scrollToUpdatesIfAsked(proxy) }
-            .onChange(of: store.focusUpdatesPending) { scrollToUpdatesIfAsked(proxy) }
         }
     }
 

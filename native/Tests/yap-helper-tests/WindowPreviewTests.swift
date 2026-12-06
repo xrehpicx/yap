@@ -114,6 +114,17 @@ final class WindowPreviewTests: XCTestCase {
             let rect = sv.convert(sv.bounds, to: nil)
             XCTAssertLessThanOrEqual(rect.maxY, maxTopY, "ScrollView bled into the top bar")
         }
+
+        // Resizing wider must keep the scroll view spanning the full window width so scrolling
+        // works in the side margins as well as over the centered form column.
+        window.setContentSize(NSSize(width: 1040, height: 600))
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        let wideScrollViews = findScrollViews(hosting.view)
+        XCTAssertTrue(
+            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 1039 },
+            "Expected Settings NSScrollView to span the full 1040pt window width"
+        )
     }
 
     func testHistoryIsGroupedByDay() throws {
