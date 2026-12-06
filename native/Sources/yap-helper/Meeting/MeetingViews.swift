@@ -101,7 +101,13 @@ struct HomeNotetakerView: View {
             composerCard
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
-                .padding(.bottom, 10)
+                .padding(.bottom, store.meetingModelsReady ? 10 : 8)
+
+            if !store.meetingModelsReady {
+                meetingSetupBanner
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
 
             let savedSessions = store.meetingSessions.filter {
                 $0.id != store.activeMeetingId && $0.status != .recording
@@ -174,6 +180,10 @@ struct HomeNotetakerView: View {
                 }
                 .buttonStyle(MatteButtonStyle(prominent: true))
                 .disabled(store.isFinalizingMeeting)
+                .help(
+                    store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
+                        ?? "Start recording a meeting (set a shortcut in Settings → Hotkey)"
+                )
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -236,6 +246,7 @@ struct HomeNotetakerView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .tint(.secondary)
                 .fixedSize()
                 .help("English uses fast Core ML. Hinglish / Multi uses Qwen3-ASR for code-switched speech.")
@@ -538,11 +549,12 @@ struct HomeNotetakerView: View {
                         )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .tint(.secondary)
                 .fixedSize()
             }
             .padding(.horizontal, 12)
-            .padding(.top, 8)
+            .padding(.top, 12)
             .padding(.bottom, 6)
 
             // Title (click to rename inline) + Metadata
@@ -679,7 +691,7 @@ struct HomeNotetakerView: View {
                                                 .padding(.leading, 2)
                                         }
                                         .buttonStyle(.plain)
-                                        .help("Rename \(doc.resolvedLabel(for: spk.id))")
+                                        .help("Rename \(doc.resolvedLabel(for: spk.id)) (saved for future meetings)")
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
@@ -944,6 +956,41 @@ struct HomeNotetakerView: View {
             }
             .frame(width: 28, height: 4.5)
         }
+    }
+
+    private var meetingSetupBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: 8) {
+            if store.isSettingUpMeetingModels {
+                ProgressView().controlSize(.small)
+                Text(store.meetingSetupMessage ?? "Setting up meeting diarization models…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            } else {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Palette.accent)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Set up speaker diarization")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("Pre-download models now so meetings finalize fast after Stop.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("Set Up") {
+                    store.onSetupMeetingModels?()
+                }
+                .buttonStyle(ChipButtonStyle(selected: true))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(shape.fill(Surface.control(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
     private var permissionWarningBanner: some View {

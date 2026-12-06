@@ -463,6 +463,8 @@ final class MeetingController: @unchecked Sendable {
 
     private(set) var isRecording = false
     private(set) var isFinalizing = false
+    private(set) var isSettingUpModels = false
+    private(set) var setupStatusMessage: String?
     private(set) var statusMessage: String?
     private(set) var elapsedSeconds: Double = 0
     private(set) var systemAudioWarning = false
@@ -470,6 +472,7 @@ final class MeetingController: @unchecked Sendable {
     private(set) var activeSessionID: String?
     private(set) var activeTitle: String = ""
     private(set) var activeCaptureMode: MeetingCaptureMode = .dualChannel
+    private var activeSetupProcess: Process?
 
     /// IDs of sessions currently finalizing or waiting in the FIFO queue.
     var pendingFinalizingSessionIds: Set<String> {
@@ -527,7 +530,63 @@ final class MeetingController: @unchecked Sendable {
         previewLock.unlock()
 
         startTimers()
+        if !MeetingModelsSetup.isReady {
+            ensureModelsReadyInBackground()
+        }
         onStateChange?()
+    }
+
+    /// Downloads & compiles meeting diarization/ASR models in an isolated child process so
+    /// stopping a meeting doesn't stall on first-time model downloads.
+    func ensureModelsReadyInBackground() {
+        guard !isSettingUpModels, !MeetingModelsSetup.isReady else { return }
+        guard let exe = Bundle.main.executableURL ?? URL(string: "file://\(CommandLine.arguments[0])") else {
+            return
+        }
+        isSettingUpModels = true
+        setupStatusMessage = "Downloading diarization & voiceprint models…"
+        onStateChange?()
+
+        let proc = Process()
+        proc.executableURL = exe
+        proc.arguments = ["meeting-setup"]
+        let errPipe = Pipe()
+        proc.standardOutput = Pipe()
+        proc.standardError = errPipe
+        activeSetupProcess = proc
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
+            let trimmed = line.split(separator: "\n").last.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let range = trimmed.range(of: "meeting-setup: ") else { return }
+            let msg = String(trimmed[range.upperBound...])
+            DispatchQueue.main.async {
+                guard let self, self.isSettingUpModels else { return }
+                self.setupStatusMessage = msg
+                self.onStateChange?()
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeSetupProcess = nil
+                self.isSettingUpModels = false
+                self.setupStatusMessage = p.terminationStatus == 0 ? nil : "Setup failed (try again)"
+                self.onStateChange?()
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            activeSetupProcess = nil
+            isSettingUpModels = false
+            setupStatusMessage = nil
+            onStateChange?()
+        }
     }
 
     func stop(config: Config, pendingExcludedSpanStart: TimeInterval? = nil) {
@@ -566,6 +625,9 @@ final class MeetingController: @unchecked Sendable {
         finalizationQueue.removeAll()
         if let proc = activeFinalizeProcess, proc.isRunning {
             proc.terminate()
+        }
+        if let setup = activeSetupProcess, setup.isRunning {
+            setup.terminate()
         }
     }
 

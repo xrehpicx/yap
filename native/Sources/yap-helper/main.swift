@@ -361,6 +361,17 @@ case "meeting-bench":
         }
     }
 
+case "meeting-setup":
+    runAsync {
+        try await MeetingFinalizer.prepareModels { msg in
+            Log.info("meeting-setup: \(msg)")
+        }
+        printJSON([
+            "ready": MeetingModelsSetup.isReady,
+            "missing": MeetingModelsSetup.missingComponents,
+        ])
+    }
+
 case "meeting-finalize":
     // meeting-finalize --session <dir> [--asr id] [--diarizer id] [--lang auto|en|multilingual] [--include-dictation]
     let rest = Array(arguments.dropFirst())

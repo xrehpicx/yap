@@ -47,6 +47,7 @@ const DEFAULTS = {
   meetingASRModel: 'fluid-speech-pro',
   meetingDiarizer: 'nemotron3-rolling',
   meetingExcludeDictation: true,
+  meetingHotkey: null,
 }
 const CHOICES = {
   mode: ['hold', 'toggle'],

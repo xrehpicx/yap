@@ -191,6 +191,8 @@ struct Config: Codable, Equatable {
     var meetingDiarizer = MeetingDiarizerID.nemotron3Rolling.rawValue
     /// Exclude private hold-to-talk dictations made during a meeting from the "You" transcript.
     var meetingExcludeDictation = true
+    /// Optional global shortcut to start/stop meeting recording (e.g. "ctrl+opt+m", "f19").
+    var meetingHotkey: String? = nil
 
     init() {}
 
@@ -232,6 +234,12 @@ struct Config: Codable, Equatable {
         meetingASRModel = decode(String.self, forKey: .meetingASRModel, default: meetingASRModel)
         meetingDiarizer = decode(String.self, forKey: .meetingDiarizer, default: meetingDiarizer)
         meetingExcludeDictation = decode(Bool.self, forKey: .meetingExcludeDictation, default: meetingExcludeDictation)
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .meetingHotkey) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            meetingHotkey = trimmed.isEmpty ? nil : trimmed
+        } else {
+            meetingHotkey = nil
+        }
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }

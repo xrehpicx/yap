@@ -57,6 +57,9 @@ final class AppStore: ObservableObject {
     @Published var meetingSystemAudioWarning: Bool = false
     @Published var meetingLiveSegments: [MeetingSegment] = []
     @Published var activeMeetingNotes: String = ""
+    @Published var meetingModelsReady: Bool = MeetingModelsSetup.isReady
+    @Published var isSettingUpMeetingModels: Bool = false
+    @Published var meetingSetupMessage: String? = nil
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var selectedMeetingId: String? = nil
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
@@ -92,6 +95,7 @@ final class AppStore: ObservableObject {
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
     var onRenameMeetingTitle: ((String, String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
+    var onSetupMeetingModels: (() -> Void)?
 
     init(config: Config, state: DaemonState) {
         self.config = config
@@ -247,6 +251,37 @@ final class AppStore: ObservableObject {
     }
 
     var canAddHotkey: Bool { config.hotkeys.count < Config.maxHotkeys }
+
+    var meetingHotkeyDisplay: String? {
+        guard let raw = config.meetingHotkey?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return (try? HotkeySpec.parse(raw))?.displayName ?? raw
+    }
+
+    func setMeetingHotkey(_ spec: String) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearMeetingHotkey()
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different meeting shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0.meetingHotkey = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearMeetingHotkey() {
+        hotkeyError = nil
+        updateConfig { $0.meetingHotkey = nil }
+    }
 
     func hasHotkey(_ spec: String) -> Bool {
         config.hotkeys.contains { HotkeySpec.same($0, spec) }
@@ -2215,6 +2250,21 @@ private struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: store.meetingHotkeyDisplay.map { [$0] } ?? [],
+                    canAdd: store.meetingHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set shortcut…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingHotkey(spec) },
+                    onRemove: { _ in store.clearMeetingHotkey() }
+                )
+            } label: {
+                Text("Meeting toggle")
+                Text("Start or stop recording a meeting from any app")
+            }
         } header: {
             Text("Hotkey")
         } footer: {
@@ -2915,6 +2965,8 @@ private struct HotkeyKeysField: View {
     /// Display names, the main key first.
     let keys: [String]
     let canAdd: Bool
+    var allowEmpty: Bool = false
+    var emptyAddLabel: String? = nil
     let onSuspend: (Bool) -> Void
     /// A recorded hotkey for slot `index`, or a new one when `index` is nil.
     let onRecorded: (String, Int?) -> Void
@@ -2930,7 +2982,7 @@ private struct HotkeyKeysField: View {
     var body: some View {
         HStack(spacing: 0) {
             if let target {
-                Text(target == nil ? "Press a key or mouse button to add" : "Press a new key or mouse button")
+                Text(target == nil ? "Press a key or mouse button" : "Press a new key or mouse button")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.accent)
                     .padding(.trailing, 8)
@@ -2940,7 +2992,7 @@ private struct HotkeyKeysField: View {
                 ForEach(Array(keys.enumerated()), id: \.offset) { index, label in
                     HotkeyToken(
                         label: label,
-                        removable: keys.count > 1,
+                        removable: allowEmpty || keys.count > 1,
                         onChange: { startRecording(index) },
                         onRemove: { onRemove(index) }
                     )
@@ -2949,13 +3001,18 @@ private struct HotkeyKeysField: View {
                     Button {
                         startRecording(nil)
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .semibold))
+                        if keys.isEmpty, let emptyAddLabel {
+                            Text(emptyAddLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                        } else {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .padding(.leading, 3)
-                    .help("Add another key, shortcut, or middle or side mouse button")
-                    .accessibilityLabel("Add another dictation key")
+                    .padding(.leading, keys.isEmpty ? 0 : 3)
+                    .help(keys.isEmpty ? "Record a keyboard shortcut or mouse button" : "Add another key, shortcut, or middle or side mouse button")
+                    .accessibilityLabel(keys.isEmpty ? "Set shortcut" : "Add another dictation key")
                 }
             }
         }

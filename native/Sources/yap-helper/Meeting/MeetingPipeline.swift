@@ -2035,6 +2035,25 @@ enum MeetingFinalizer {
         doc.createdAt = createdAt
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
+
+        // Auto-match speakers against voiceprints enrolled from earlier meetings (never overriding
+        // "You" or explicit per-meeting renames from manifest.jsonl).
+        var embBySpeaker: [String: [Float]] = [:]
+        for spk in doc.speakers where !spk.isYou {
+            if let emb = spk.embedding, !emb.isEmpty {
+                embBySpeaker[spk.id] = emb
+            }
+        }
+        if !embBySpeaker.isEmpty {
+            MeetingStore.saveSpeakerEmbeddings(embBySpeaker, in: sessionDir)
+            let enrolled = SpeakerVoiceprintStore.load(root: sessionDir.deletingLastPathComponent())
+            let autoMatches = SpeakerVoiceprintStore.match(embeddings: embBySpeaker, against: enrolled)
+            for (spkId, name) in autoMatches where speakerRenames[spkId] == nil {
+                speakerRenames[spkId] = name
+                Log.info("meeting voiceprint matched \(spkId) -> \(name)")
+            }
+        }
+
         doc.speakerRenames = speakerRenames
         for i in doc.speakers.indices {
             if let r = speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
@@ -2045,5 +2064,25 @@ enum MeetingFinalizer {
 
         try MeetingStore.saveTranscript(doc, in: sessionDir)
         return doc
+    }
+
+    /// Pre-downloads and compiles the Core ML models used for meeting finalization so stopping a
+    /// meeting never blocks on first-time model downloads.
+    static func prepareModels(progress: (@Sendable (String) -> Void)? = nil) async throws {
+        if !MeetingModelsSetup.isNemotronDiarizerCached {
+            progress?("Downloading NVIDIA Nemotron 3 diarizer…")
+            _ = try await Nemotron3Models.loadFromHuggingFace(
+                config: .offline, computeUnits: .cpuAndNeuralEngine)
+        }
+        if !MeetingModelsSetup.isWeSpeakerCached {
+            progress?("Downloading WeSpeaker voiceprint embedder…")
+            let embedManager = OfflineDiarizerManager(config: .default)
+            try await embedManager.prepareModels()
+        }
+        if !MeetingModelsSetup.isFluidProCached {
+            progress?("Downloading Fluid Speech Pro ASR…")
+            try await Transcriber(model: .fluidPro).load { msg in progress?(msg) }
+        }
+        progress?("Meeting models ready")
     }
 }

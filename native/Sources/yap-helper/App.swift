@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private let hud = HUD()
+    private let meetingHUD = MeetingHUD()
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
@@ -79,9 +80,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     dictationSpanStartUptime = nil
                     meetingController.recordExcludedSpan(
                         startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
-                }
-                DispatchQueue.main.async { [weak self] in
-                    self?.restoreMeetingHUDIfNeeded()
                 }
                 onUpdater { $0.notifyIdle() }
             }
@@ -122,7 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         config.hotkeys = config.hotkeys
         let specs = parseHotkeys(config.hotkeys)
         setHotkeyState(specs)
-        hotkey = makeHotkeyMonitor(specs: specs)
+        let meetingSpec = parseMeetingHotkey(config.meetingHotkey, against: specs)
+        hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -133,17 +132,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         transcriber = Transcriber(model: model)
         hud.levelProvider = { [weak self] in
             guard let self else { return 0 }
-            if self.speaker.isSpeaking { return self.speaker.level }
-            if !self.phase.isIdle { return self.recorder.level }
-            if self.meetingController.isRecording { return self.meetingController.level }
-            return self.recorder.level
+            return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
         }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
-        hud.onOpenMeeting = { [weak self] in
+        meetingHUD.levelProvider = { [weak self] in self?.meetingController.level ?? 0 }
+        meetingHUD.onOpen = { [weak self] in
             self?.store?.selectedMeetingId = nil
             self?.openSettings(tab: .home)
         }
-        hud.onFlashEnded = { [weak self] in self?.restoreMeetingHUDIfNeeded() }
+        meetingHUD.onStop = { [weak self] in self?.stopMeetingRecording() }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             if speaking {
@@ -156,11 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
                 }
                 if self.phase.isIdle {
-                    if self.meetingController.isRecording {
-                        self.restoreMeetingHUDIfNeeded()
-                    } else {
-                        self.hud.hide()
-                    }
+                    self.hud.hide()
                 }
             }
         }
@@ -264,6 +257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onSaveMeetingNotes = { [weak self] id, notes in
             self?.saveMeetingNotes(id: id, notes: notes)
+        }
+        store.onSetupMeetingModels = { [weak self] in
+            self?.meetingController.ensureModelsReadyInBackground()
         }
         self.store = store
 
@@ -407,12 +403,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.hotkeys = specs.map(\.description)
     }
 
-    private func makeHotkeyMonitor(specs: [HotkeySpec]) -> HotkeyMonitor {
-        let monitor = HotkeyMonitor(specs: specs)
+    private func parseMeetingHotkey(_ raw: String?, against dictationSpecs: [HotkeySpec]) -> HotkeySpec? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        do {
+            let spec = try HotkeySpec.parse(raw)
+            if dictationSpecs.contains(where: { $0.sameKeys(as: spec) }) {
+                Log.info("config: meetingHotkey \"\(raw)\" duplicates a dictation hotkey; ignoring")
+                return nil
+            }
+            return spec
+        } catch {
+            Log.info("config: invalid meetingHotkey \"\(raw)\": \(error)")
+            return nil
+        }
+    }
+
+    private func makeHotkeyMonitor(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil) -> HotkeyMonitor {
+        let monitor = HotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
         monitor.onDown = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyDown(spec) } }
         monitor.onUp = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyUp(spec) } }
+        monitor.onMeetingToggle = { [weak self] in DispatchQueue.main.async { self?.toggleMeetingRecording() } }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -432,17 +446,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             setPaused(normalized.paused)
         }
 
-        if previous.hotkeys != normalized.hotkeys {
+        if previous.hotkeys != normalized.hotkeys || previous.meetingHotkey != normalized.meetingHotkey {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
+            let meetingSpec = parseMeetingHotkey(normalized.meetingHotkey, against: specs)
             let wasRunning = hotkey.isRunning
             hotkey.stop()
-            hotkey = makeHotkeyMonitor(specs: specs)
+            hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
             }
-            Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", "))")
+            Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", ")) (meeting: \(meetingSpec?.description ?? "none"))")
         }
 
         if previous.model != normalized.model, let model = ModelID(rawValue: normalized.model) {
@@ -829,13 +844,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             speaker.stop()
             return
         }
-        if case .recording = phase {
-            finishRecording()
-            return
-        }
-        if meetingController.isRecording {
-            stopMeetingRecording()
-        }
+        guard case .recording = phase else { return }
+        finishRecording()
     }
 
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
@@ -1576,6 +1586,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.meetingStatusMessage, meetingController.statusMessage)
             publish(\.meetingSystemAudioWarning, meetingController.systemAudioWarning)
             publish(\.meetingLiveSegments, meetingController.liveSegments)
+            publish(\.meetingModelsReady, MeetingModelsSetup.isReady)
+            publish(\.isSettingUpMeetingModels, meetingController.isSettingUpModels)
+            publish(\.meetingSetupMessage, meetingController.setupStatusMessage)
         }
     }
 
@@ -1995,12 +2008,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func restoreMeetingHUDIfNeeded() {
-        guard !hud.isFlashing, phase.isIdle, !speaker.isSpeaking else { return }
-        guard config.hud || meetingStartedExternally else { return }
+        guard meetingController.isRecording else {
+            meetingHUD.hide()
+            return
+        }
+        guard config.hud || meetingStartedExternally else {
+            meetingHUD.hide()
+            return
+        }
+        meetingHUD.show(
+            elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
+            dualChannel: meetingController.activeCaptureMode == .dualChannel,
+            title: meetingController.activeTitle)
+    }
+
+    private func toggleMeetingRecording() {
         if meetingController.isRecording {
-            hud.show(.meeting(
-                elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
-                dualChannel: meetingController.activeCaptureMode == .dualChannel))
+            playSound(Click.release)
+            stopMeetingRecording()
+        } else if !meetingController.isFinalizing {
+            playSound(Click.press)
+            _ = startMeetingRecording(title: nil)
         }
     }
 
@@ -2049,9 +2077,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: activeId))
         }
         meetingStartedExternally = false
-        if phase.isIdle && !speaker.isSpeaking && !hud.isFlashing {
-            hud.hide()
-        }
+        meetingHUD.hide()
         meetingController.stop(
             config: config,
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)

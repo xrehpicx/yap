@@ -775,7 +775,8 @@ enum MeetingStore {
         }
     }
 
-    /// Renames a speaker in both the append-only manifest and saved transcript files.
+    /// Renames a speaker in both the append-only manifest and saved transcript files,
+    /// and enrolls their saved WeSpeaker voiceprint so future meetings recognize them automatically.
     static func renameSpeaker(
         id: String, speakerId: String, displayName: String, root: URL = rootDirectory
     ) throws -> MeetingTranscriptDocument? {
@@ -792,7 +793,34 @@ enum MeetingStore {
             doc.segments[i].speakerLabel = clean
         }
         try saveTranscript(doc, in: dir)
+
+        // Enroll voiceprint across meetings when we have a WeSpeaker embedding for this speaker
+        // and the user gave a real person name (not generic "Speaker 1" or "You").
+        let lower = clean.lowercased()
+        let isGeneric = lower == "you" || lower.hasPrefix("speaker ") || lower == "remote"
+        let emb =
+            doc.speakers.first(where: { $0.id == speakerId })?.embedding
+            ?? loadSpeakerEmbeddings(in: dir)[speakerId]
+        if !isGeneric, let emb, !emb.isEmpty {
+            SpeakerVoiceprintStore.enroll(name: clean, embedding: emb, root: root)
+        }
         return doc
+    }
+
+    static func saveSpeakerEmbeddings(_ embeddings: [String: [Float]], in sessionDir: URL) {
+        guard !embeddings.isEmpty else { return }
+        let url = sessionDir.appendingPathComponent("embeddings.json")
+        if let data = try? JSONEncoder().encode(embeddings) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func loadSpeakerEmbeddings(in sessionDir: URL) -> [String: [Float]] {
+        let url = sessionDir.appendingPathComponent("embeddings.json")
+        guard let data = try? Data(contentsOf: url),
+              let map = try? JSONDecoder().decode([String: [Float]].self, from: data)
+        else { return [:] }
+        return map
     }
 
     /// Renames a saved meeting's title in `transcript.json` and `transcript.md`.
@@ -1084,5 +1112,161 @@ final class PCM16WAVFile {
             out.removeLast(totalFrames - writeOffset)
         }
         return out
+    }
+}
+
+// MARK: - Meeting Model Setup Readiness
+
+enum MeetingModelsSetup {
+    private static var modelsRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/FluidAudio/Models", isDirectory: true)
+    }
+
+    static var isNemotronDiarizerCached: Bool {
+        hasCompiledModel(in: modelsRoot.appendingPathComponent("nemotron-3-diarization", isDirectory: true))
+    }
+
+    static var isWeSpeakerCached: Bool {
+        hasCompiledModel(in: modelsRoot.appendingPathComponent("speaker-diarization", isDirectory: true))
+    }
+
+    static var isFluidProCached: Bool {
+        ModelID.fluidPro.isCached
+    }
+
+    static var isReady: Bool {
+        isNemotronDiarizerCached && isWeSpeakerCached && isFluidProCached
+    }
+
+    static var missingComponents: [String] {
+        var missing: [String] = []
+        if !isNemotronDiarizerCached { missing.append("Nemotron 3 diarizer") }
+        if !isWeSpeakerCached { missing.append("WeSpeaker voiceprints") }
+        if !isFluidProCached { missing.append("Fluid Speech Pro") }
+        return missing
+    }
+
+    private static func hasCompiledModel(in dir: URL) -> Bool {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
+        return items.contains { $0.hasSuffix(".mlmodelc") }
+    }
+}
+
+// MARK: - Cross-Meeting Speaker Voiceprint Memory
+
+/// Persists L2-normalized WeSpeaker voice centroids (`voiceprints.json`) whenever a user names
+/// a speaker in any meeting, and matches speakers in future meetings with high-confidence 1-to-1
+/// cosine similarity + margin gating.
+enum SpeakerVoiceprintStore {
+    struct Entry: Codable, Equatable {
+        var name: String
+        var centroid: [Float]
+        var sampleCount: Int
+        var updatedAt: String
+    }
+
+    static func fileURL(root: URL = MeetingStore.rootDirectory) -> URL {
+        root.appendingPathComponent("voiceprints.json")
+    }
+
+    static func load(root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        let url = fileURL(root: root)
+        guard let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([Entry].self, from: data)
+        else { return [] }
+        return entries
+    }
+
+    static func save(_ entries: [Entry], root: URL = MeetingStore.rootDirectory) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: root.path) {
+            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(entries) {
+            try? data.write(to: fileURL(root: root), options: .atomic)
+        }
+    }
+
+    static func normalize(_ v: [Float]) -> [Float] {
+        var sumSq: Float = 0
+        for x in v { sumSq += x * x }
+        let norm = sqrt(sumSq)
+        guard norm > 1e-6 else { return [] }
+        return v.map { $0 / norm }
+    }
+
+    static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return -1 }
+        var dot: Float = 0
+        for i in 0..<a.count { dot += a[i] * b[i] }
+        return dot
+    }
+
+    /// Enrolls or refines a speaker's voiceprint centroid using a weighted running average.
+    static func enroll(name: String, embedding: [Float], root: URL = MeetingStore.rootDirectory) {
+        let unit = normalize(embedding)
+        guard !unit.isEmpty else { return }
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let now = ISO8601DateFormatter().string(from: Date())
+        var entries = load(root: root)
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }),
+           entries[idx].centroid.count == unit.count
+        {
+            let count = min(entries[idx].sampleCount, 12)
+            let wOld = Float(count) / Float(count + 1)
+            let wNew = 1.0 / Float(count + 1)
+            let merged = zip(entries[idx].centroid, unit).map { wOld * $0 + wNew * $1 }
+            let mergedUnit = normalize(merged)
+            if !mergedUnit.isEmpty {
+                entries[idx].name = clean
+                entries[idx].centroid = mergedUnit
+                entries[idx].sampleCount = entries[idx].sampleCount + 1
+                entries[idx].updatedAt = now
+            }
+        } else {
+            entries.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+            entries.append(Entry(name: clean, centroid: unit, sampleCount: 1, updatedAt: now))
+        }
+        save(entries, root: root)
+    }
+
+    /// High-confidence 1-to-1 matching from meeting `speakerId -> embedding` to enrolled speaker names.
+    static func match(
+        embeddings: [String: [Float]],
+        against entries: [Entry],
+        minCosine: Float = 0.62,
+        minMargin: Float = 0.06
+    ) -> [String: String] {
+        guard !embeddings.isEmpty, !entries.isEmpty else { return [:] }
+        var candidates: [(speakerId: String, name: String, score: Float)] = []
+        for (spkId, rawEmb) in embeddings {
+            let unit = normalize(rawEmb)
+            guard !unit.isEmpty else { continue }
+            var scored: [(name: String, score: Float)] = []
+            for entry in entries where entry.centroid.count == unit.count {
+                scored.append((entry.name, cosine(unit, entry.centroid)))
+            }
+            scored.sort { $0.score > $1.score }
+            guard let best = scored.first, best.score >= minCosine else { continue }
+            let second = scored.count > 1 ? scored[1].score : -1
+            if best.score - second >= minMargin {
+                candidates.append((spkId, best.name, best.score))
+            }
+        }
+        candidates.sort { $0.score > $1.score }
+        var matched: [String: String] = [:]
+        var usedNames: Set<String> = []
+        for c in candidates {
+            let key = c.name.lowercased()
+            if matched[c.speakerId] == nil && !usedNames.contains(key) {
+                matched[c.speakerId] = c.name
+                usedNames.insert(key)
+            }
+        }
+        return matched
     }
 }

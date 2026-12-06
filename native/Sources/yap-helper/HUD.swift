@@ -10,8 +10,6 @@ final class HUD {
         case transcribing
         /// Reading text aloud via local TTS. Shows live output waveform + stop button.
         case speaking
-        /// Recording a long meeting. Shows subtle red indicator, live waveform, elapsed clock, and stop button.
-        case meeting(elapsed: String, dualChannel: Bool)
         case message(symbol: String, title: String, detail: String? = nil)
     }
 
@@ -26,19 +24,6 @@ final class HUD {
         get { model.onStop }
         set { model.onStop = newValue }
     }
-
-    /// Called when the user clicks the meeting pill body (outside the stop button) to open Yap.
-    var onOpenMeeting: (() -> Void)? {
-        get { model.onOpenMeeting }
-        set { model.onOpenMeeting = newValue }
-    }
-
-    /// Called after a temporary `flash(...)` message finishes hiding, so persistent states
-    /// (like an active meeting recording pill) can restore without cutting off the flash.
-    var onFlashEnded: (() -> Void)?
-
-    /// True while a temporary `flash(...)` message is on screen.
-    private(set) var isFlashing: Bool = false
 
     private let model = HUDModel()
     private let panel: NSPanel
@@ -63,11 +48,6 @@ final class HUD {
 
     func show(_ content: Content) {
         hideWorkItem?.cancel()
-        if case .message = content {
-            isFlashing = true
-        } else {
-            isFlashing = false
-        }
         if !panel.isVisible {
             // Follow the pointer to whichever display the user is working on.
             let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -75,15 +55,8 @@ final class HUD {
             panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6))
             panel.orderFrontRegardless()
         }
-        // Clicks pass through the pill except when it has interactive controls.
-        let isInteractive: Bool
-        switch content {
-        case .listening(handsFree: true), .speaking, .meeting:
-            isInteractive = true
-        default:
-            isInteractive = false
-        }
-        panel.ignoresMouseEvents = !isInteractive
+        // Clicks pass through the pill except when it has a stop button.
+        panel.ignoresMouseEvents = content != .listening(handsFree: true) && content != .speaking
         model.content = content
     }
 
@@ -97,13 +70,8 @@ final class HUD {
         hideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let wasFlashing = self.isFlashing
-            self.isFlashing = false
             self.panel.ignoresMouseEvents = true
             self.model.content = nil
-            if wasFlashing {
-                self.onFlashEnded?()
-            }
             // Let the exit animation finish before taking the window off screen.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 if self.model.content == nil { self.panel.orderOut(nil) }
@@ -130,7 +98,6 @@ final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     var levelProvider: (() -> Float)?
     var onStop: (() -> Void)?
-    var onOpenMeeting: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
 }
@@ -192,30 +159,6 @@ private struct Pill: View {
                         .padding(.trailing, -8)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
-            case .meeting(let elapsed, let dualChannel):
-                Button {
-                    model.onOpenMeeting?()
-                } label: {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                        Image(systemName: dualChannel ? "person.2.wave.2.fill" : "mic.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(ink.opacity(0.7))
-                        Waveform(model: model, busy: false, ink: ink)
-                            .frame(width: Waveform.width, height: 18)
-                        Text(elapsed)
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(ink.opacity(0.85))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Open Meeting Notetaker")
-                StopButton(ink: ink) { model.onStop?() }
-                    .padding(.leading, 2)
-                    .padding(.trailing, -8)
             case .message(let symbol, let title, let detail):
                 Image(systemName: symbol)
                     .font(.system(size: 11.5, weight: .semibold))
@@ -336,6 +279,202 @@ private struct Waveform: View {
             let tau = target > level ? 0.05 : 0.16
             level += (target - level) * (1 - exp(-delta / tau))
             busy += ((isBusy ? 1 : 0) - busy) * (1 - exp(-delta / 0.12))
+        }
+    }
+}
+
+// MARK: - Meeting Floating Chip (Independent from Dictation Pill)
+
+/// Separate, draggable floating chip for active meeting recordings so hold-to-talk dictation
+/// keeps the bottom-center pill completely free and works simultaneously during a meeting.
+final class MeetingHUD {
+    var levelProvider: (() -> Float)? {
+        get { model.levelProvider }
+        set { model.levelProvider = newValue }
+    }
+
+    var onOpen: (() -> Void)? {
+        get { model.onOpen }
+        set { model.onOpen = newValue }
+    }
+
+    var onStop: (() -> Void)? {
+        get { model.onStop }
+        set { model.onStop = newValue }
+    }
+
+    private let model = MeetingHUDModel()
+    private let panel: NSPanel
+    private var hasPositionedOnce = false
+
+    init() {
+        panel = MeetingHUDPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 224, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .statusBar
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        let host = FirstClickHostingView(rootView: MeetingHUDView(model: model))
+        host.sizingOptions = []
+        panel.contentView = host
+    }
+
+    func show(elapsed: String, dualChannel: Bool, title: String) {
+        model.elapsed = elapsed
+        model.dualChannel = dualChannel
+        model.title = title
+        model.visible = true
+        panel.ignoresMouseEvents = false
+        if !panel.isVisible {
+            if !hasPositionedOnce {
+                let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+                let visible = screen?.visibleFrame ?? .zero
+                panel.setFrameOrigin(NSPoint(
+                    x: visible.maxX - panel.frame.width - 14,
+                    y: visible.maxY - panel.frame.height - 10))
+                hasPositionedOnce = true
+            }
+            panel.orderFrontRegardless()
+        }
+    }
+
+    func hide() {
+        model.visible = false
+        panel.ignoresMouseEvents = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, !self.model.visible else { return }
+            self.panel.orderOut(nil)
+            self.hasPositionedOnce = false
+        }
+    }
+}
+
+private final class MeetingHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class MeetingHUDModel: ObservableObject {
+    @Published var visible = false
+    @Published var elapsed = "00:00"
+    @Published var dualChannel = true
+    @Published var title = ""
+    var levelProvider: (() -> Float)?
+    var onOpen: (() -> Void)?
+    var onStop: (() -> Void)?
+}
+
+struct MeetingHUDView: View {
+    @ObservedObject var model: MeetingHUDModel
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if model.visible {
+                MeetingChip(model: model)
+                    .transition(.scale(scale: 0.86, anchor: .topTrailing).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: model.visible)
+    }
+}
+
+private struct MeetingChip: View {
+    @ObservedObject var model: MeetingHUDModel
+    @Environment(\.colorScheme) private var scheme
+    @State private var stopHovering = false
+
+    var body: some View {
+        let ink = Palette.ink(scheme)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        HStack(spacing: 8) {
+            Button {
+                model.onOpen?()
+            } label: {
+                HStack(spacing: 7) {
+                    TimelineView(.animation(minimumInterval: 0.5)) { ctx in
+                        let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
+                        Circle()
+                            .fill(Color.red.opacity(pulse))
+                            .frame(width: 7, height: 7)
+                    }
+                    Image(systemName: model.dualChannel ? "person.2.wave.2.fill" : "mic.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ink.opacity(0.72))
+                    MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink)
+                    Text(model.elapsed)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(ink.opacity(0.9))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(model.title.isEmpty ? "Open Meeting Note (drag chip to move)" : "\(model.title) · Click to open, drag to move")
+
+            Rectangle()
+                .fill(ink.opacity(0.14))
+                .frame(width: 0.5, height: 14)
+
+            Button {
+                model.onStop?()
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+                }
+                .frame(width: 21, height: 21)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { stopHovering = $0 }
+            .help("Stop Meeting Recording")
+            .accessibilityLabel("Stop Meeting Recording")
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 7)
+        .frame(height: 32)
+        .background(Palette.paper(scheme), in: shape)
+        .overlay(
+            shape.strokeBorder(
+                Color.red.opacity(scheme == .dark ? 0.36 : 0.28),
+                lineWidth: 0.75
+            )
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.38 : 0.16), radius: 10, y: 4)
+    }
+}
+
+private struct MeetingMiniMeter: View {
+    let levelProvider: (() -> Float)?
+    let ink: Color
+    private let weights: [CGFloat] = [0.45, 0.85, 1.0, 0.75, 0.5]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+            let raw = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 2) {
+                ForEach(0..<weights.count, id: \.self) { i in
+                    let wave = 0.65 + 0.35 * CGFloat(sin(t * 7.5 + Double(i) * 1.1))
+                    let h = max(3, min(14, 3 + 11 * raw * weights[i] * wave))
+                    Capsule()
+                        .fill(ink.opacity(raw > 0.03 ? 0.72 : 0.28))
+                        .frame(width: 2, height: h)
+                }
+            }
+            .frame(height: 14)
         }
     }
 }

@@ -452,4 +452,67 @@ final class MeetingTests: XCTestCase {
         XCTAssertEqual(resp?.sessionId, "sess-123")
         XCTAssertEqual(resp?.message, "got start")
     }
+
+    func testSpeakerVoiceprintEnrollAndCrossMeetingMatch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-vp-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Design Sync", captureMode: .singleMic, languageMode: .english, root: root)
+        let aliceEmb: [Float] = [1.0, 0.0, 0.0, 0.0]
+        let bobEmb: [Float] = [0.0, 1.0, 0.0, 0.0]
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt, endedAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .english,
+            speakers: [
+                MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", totalSpeakingSeconds: 10, turnCount: 1, wordCount: 5, embedding: aliceEmb),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 2", totalSpeakingSeconds: 10, turnCount: 1, wordCount: 5, embedding: bobEmb),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0, end: 5, text: "Hi team"),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Speaker 2", start: 5, end: 10, text: "Hey Alice"),
+            ]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+
+        // Renaming Speaker 1 -> Alice enrolls her voiceprint automatically.
+        _ = try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_00", displayName: "Alice", root: root)
+        _ = try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_01", displayName: "Bob", root: root)
+
+        let enrolled = SpeakerVoiceprintStore.load(root: root)
+        XCTAssertEqual(Set(enrolled.map(\.name)), Set(["Alice", "Bob"]))
+
+        // In a new meeting with rotated speaker IDs and slight noise, 1-to-1 matching identifies both.
+        let nextEmbeddings: [String: [Float]] = [
+            "REMOTE_00": [0.05, 0.98, 0.02, 0.0],   // Bob
+            "REMOTE_01": [0.97, 0.04, 0.0, 0.01],   // Alice
+            "REMOTE_02": [0.0, 0.0, 1.0, 0.0],      // Unknown stranger -> must stay unmatched
+        ]
+        let matches = SpeakerVoiceprintStore.match(embeddings: nextEmbeddings, against: enrolled)
+        XCTAssertEqual(matches["REMOTE_00"], "Bob")
+        XCTAssertEqual(matches["REMOTE_01"], "Alice")
+        XCTAssertNil(matches["REMOTE_02"])
+    }
+
+    func testMeetingHotkeyTogglesWithoutDisturbingDictation() throws {
+        let fnSpec = try HotkeySpec.parse("fn")
+        let meetingSpec = try HotkeySpec.parse("ctrl+opt+m")
+        let monitor = HotkeyMonitor(specs: [fnSpec], meetingSpec: meetingSpec)
+        var toggled = 0
+        var dictationDown = 0
+        monitor.onMeetingToggle = { toggled += 1 }
+        monitor.onDown = { _ in dictationDown += 1 }
+
+        let keyDown = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 46, keyDown: true))
+        keyDown.flags = [.maskControl, .maskAlternate]
+        XCTAssertTrue(monitor.handle(type: .keyDown, event: keyDown))
+        XCTAssertEqual(toggled, 1)
+        XCTAssertEqual(dictationDown, 0)
+
+        let keyUp = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 46, keyDown: false))
+        keyUp.flags = [.maskControl, .maskAlternate]
+        XCTAssertTrue(monitor.handle(type: .keyUp, event: keyUp))
+        XCTAssertEqual(toggled, 1)
+    }
 }

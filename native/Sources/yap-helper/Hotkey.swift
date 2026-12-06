@@ -201,9 +201,13 @@ final class HotkeyMonitor {
 
     /// The hotkeys, the main one first. Never empty.
     let specs: [HotkeySpec]
+    /// Optional separate hotkey that toggles Meeting Recording start/stop.
+    let meetingSpec: HotkeySpec?
     /// Called with the hotkey that was pressed, and later with the same one when it is released.
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
+    /// Called when `meetingSpec` is pressed to start or stop a meeting recording.
+    var onMeetingToggle: (() -> Void)?
     /// A different key was pressed while a modifier-only hotkey was held.
     var onOtherKey: (() -> Void)?
     /// Escape was pressed. Return true to swallow it.
@@ -216,13 +220,23 @@ final class HotkeyMonitor {
     private var source: CFRunLoopSource?
     /// The hotkey being held, if any.
     private var held: HotkeySpec?
+    /// Active key/mouse/modifier tracking for `meetingSpec`, kept independent from dictation `held`.
+    private var meetingHeldKeyCode: Int64?
+    private var meetingHeldMouseButton: Int64?
+    private var meetingModifierPending = false
     /// The modifiers down at the last flagsChanged event.
     private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
 
-    init(specs: [HotkeySpec]) {
+    init(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil) {
         precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
         self.specs = specs
+        // Never allow meetingSpec to duplicate a dictation hotkey.
+        if let meetingSpec, !specs.contains(where: { $0.sameKeys(as: meetingSpec) }) {
+            self.meetingSpec = meetingSpec
+        } else {
+            self.meetingSpec = nil
+        }
     }
 
     /// The main hotkey, the one menus and hints name.
@@ -244,7 +258,7 @@ final class HotkeyMonitor {
             (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
         // Mouse buttons are watched only when one is a hotkey, so clicks never pass through Yap otherwise.
-        if specs.contains(where: { $0.mouseButton != nil }) {
+        if specs.contains(where: { $0.mouseButton != nil }) || meetingSpec?.mouseButton != nil {
             mask |= (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
         }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
@@ -281,6 +295,9 @@ final class HotkeyMonitor {
         self.tap = nil
         source = nil
         held = nil
+        meetingHeldKeyCode = nil
+        meetingHeldMouseButton = nil
+        meetingModifierPending = false
         lastPressed = 0
         swallowSpaceUp = false
         swallowedFnDown = false
@@ -292,6 +309,9 @@ final class HotkeyMonitor {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             swallowedFnDown = false
             swallowSpaceUp = false
+            meetingHeldKeyCode = nil
+            meetingHeldMouseButton = nil
+            meetingModifierPending = false
             lastPressed = 0
             // If macOS disabled the tap while the hotkey was held and we missed the release,
             // check the real HID state so the microphone is never left stuck recording.
@@ -340,6 +360,14 @@ final class HotkeyMonitor {
                 swallowedFnDown = false
                 shouldSwallowFn = true
             }
+            if meetingModifierPending, let meetingSpec, meetingSpec.isModifierOnly {
+                if !meetingSpec.modifiersMatch(event.flags) {
+                    meetingModifierPending = false
+                    if !pressedMore {
+                        onMeetingToggle?()
+                    }
+                }
+            }
             // Only a modifier going down starts a take. Adding ⌥ to a held ⌃ moves on to a ⌃⌥ hotkey,
             // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
             guard pressedMore else { return shouldSwallowFn }
@@ -350,10 +378,21 @@ final class HotkeyMonitor {
                     swallowedFnDown = true
                     return true
                 }
+            } else if held == nil, let meetingSpec, meetingSpec.isModifierOnly, meetingSpec.modifiersMatch(event.flags) {
+                meetingModifierPending = true
             }
             return shouldSwallowFn
 
         case .keyDown:
+            if meetingModifierPending { meetingModifierPending = false }
+            if let meetingHeldKeyCode {
+                if keyCode == meetingHeldKeyCode { return true }
+            }
+            if let meetingSpec, meetingSpec.keyCode == keyCode, meetingSpec.modifiersMatch(event.flags) {
+                meetingHeldKeyCode = keyCode
+                onMeetingToggle?()
+                return true
+            }
             if keyCode == 53, onEscape?() == true { return true }
             if let held {
                 if !held.isModifierOnly {
@@ -375,6 +414,10 @@ final class HotkeyMonitor {
             return true
 
         case .keyUp:
+            if let meetingHeldKeyCode, keyCode == meetingHeldKeyCode {
+                self.meetingHeldKeyCode = nil
+                return true
+            }
             if keyCode == 49, swallowSpaceUp {
                 swallowSpaceUp = false
                 return true
@@ -385,7 +428,14 @@ final class HotkeyMonitor {
             return true
 
         case .otherMouseDown:
+            if meetingModifierPending { meetingModifierPending = false }
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            if let meetingHeldMouseButton, meetingHeldMouseButton == button { return true }
+            if let meetingSpec, meetingSpec.mouseButton == button, meetingSpec.modifiersMatch(event.flags) {
+                meetingHeldMouseButton = button
+                onMeetingToggle?()
+                return true
+            }
             if let held { return held.mouseButton == button }
             guard let match = specs.first(where: { $0.mouseButton == button && $0.modifiersMatch(event.flags) }) else {
                 return false
@@ -396,6 +446,10 @@ final class HotkeyMonitor {
 
         case .otherMouseUp:
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            if let meetingHeldMouseButton, meetingHeldMouseButton == button {
+                self.meetingHeldMouseButton = nil
+                return true
+            }
             guard let held, held.mouseButton == button else { return false }
             self.held = nil
             onUp?(held)
