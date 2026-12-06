@@ -23,8 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let minimumHold: TimeInterval = 0.25
     /// A modifier-only hotkey toggles when it is pressed and released within this window.
     private static let tapWindow: TimeInterval = 0.5
-    /// Keep the microphone open this long after release so the last word is not clipped.
+    /// Keep the microphone open at most this long after release so the last word is not clipped.
     private static let tail: TimeInterval = 0.15
+    /// Minimum tail after release before adaptive VAD can finish early, guaranteeing in-flight
+    /// hardware audio buffers (~20–45 ms) arrive before `stopRaw()`.
+    private static let minimumTail: TimeInterval = 0.05
+    /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
+    private static let adaptiveSilenceThreshold: TimeInterval = 0.10
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -66,6 +71,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Counts takes, so a vocabulary prepared for an old take is not used for a new one.
     private var take = 0
     private var screenVocabulary: ScreenVocabulary?
+    /// Ordered live audio stream fed to streaming ASR engines while the hotkey is held.
+    private var streamingContinuation: AsyncStream<([Float], Double)>.Continuation?
+    private var streamingFeedTask: Task<Void, Never>?
+    private var streamingTakeActive = false
+    private var streamingTakeID: UInt64 = 0
+    private var activeStreamingTakeID: UInt64?
+    private var streamingTranscriber: Transcriber?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
 
@@ -446,8 +458,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func loadVocabularySupport() {
         guard config.usesVocabulary else { return }
         let transcriber = self.transcriber!
-        // Parakeet Unified does not use CTC acoustic rescoring; skip downloading/loading 106 MB CTC.
-        guard transcriber.model != .unified else { return }
+        // Parakeet Unified (offline and streaming) does not use CTC acoustic rescoring; skip 106 MB CTC.
+        guard transcriber.model != .unified && transcriber.model != .unifiedStreaming else { return }
         // Not .utility: macOS throttles Core ML's model compiler at that priority (31 s instead of ~0.5 s).
         Task.detached(priority: .userInitiated) {
             Vocabulary.warmUp()
@@ -743,10 +755,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
             return
         }
+        // Install live streaming chunk tap before starting the microphone so the very first
+        // audio buffer is never dropped before the stream is attached.
+        startLiveStreamingIfSupported()
         let started = Date()
         do {
             try recorder.start()
         } catch {
+            stopLiveStreaming(cancel: true)
             Log.info("recorder: \(error.localizedDescription)")
             hud.flash(symbol: "mic.slash.fill", "No microphone found")
             return
@@ -763,6 +779,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         prepareVocabulary()
     }
 
+    /// Streams audio chunks in strict serial FIFO order into `Transcriber` off the main actor
+    /// while the hotkey is held so key-up only flushes the trailing audio.
+    private func startLiveStreamingIfSupported() {
+        recorder.setChunkHandler(nil)
+        streamingContinuation?.finish()
+        streamingContinuation = nil
+        let previousTask = streamingFeedTask
+        let previousTranscriber = streamingTranscriber
+        let previousTakeID = activeStreamingTakeID
+
+        streamingTakeActive = false
+        activeStreamingTakeID = nil
+        streamingTranscriber = nil
+
+        guard let transcriber, transcriber.model.isStreaming, state.modelReady else {
+            if let previousTranscriber, let previousTakeID {
+                streamingFeedTask = Task.detached(priority: .userInitiated) {
+                    await previousTask?.value
+                    await previousTranscriber.cancelStreaming(generation: previousTakeID)
+                }
+            } else {
+                streamingFeedTask = previousTask
+            }
+            return
+        }
+
+        streamingTakeID &+= 1
+        let takeID = streamingTakeID
+        var continuation: AsyncStream<([Float], Double)>.Continuation!
+        let stream = AsyncStream<([Float], Double)> { continuation = $0 }
+        streamingContinuation = continuation
+        streamingTakeActive = true
+        activeStreamingTakeID = takeID
+        streamingTranscriber = transcriber
+
+        // Chain strictly onto `previousTask` so any prior take's cancel/feed finishes before
+        // `beginStreaming(generation:)` resets the engine — eliminating cancel/begin races.
+        streamingFeedTask = Task.detached(priority: .userInitiated) {
+            await previousTask?.value
+            if let previousTranscriber, previousTranscriber !== transcriber, let previousTakeID {
+                await previousTranscriber.cancelStreaming(generation: previousTakeID)
+            }
+            guard await transcriber.beginStreaming(generation: takeID) else { return }
+            for await (mono, rate) in stream {
+                await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
+            }
+        }
+        recorder.setChunkHandler { mono, rate in
+            continuation.yield((mono, rate))
+        }
+    }
+
+    private func stopLiveStreaming(cancel: Bool) {
+        recorder.setChunkHandler(nil)
+        streamingContinuation?.finish()
+        streamingContinuation = nil
+        if cancel {
+            let previousTask = streamingFeedTask
+            let capturedTranscriber = streamingTranscriber
+            let capturedTakeID = activeStreamingTakeID
+            streamingTakeActive = false
+            activeStreamingTakeID = nil
+            streamingTranscriber = nil
+            if let capturedTranscriber, let capturedTakeID {
+                streamingFeedTask = Task.detached(priority: .userInitiated) {
+                    await previousTask?.value
+                    await capturedTranscriber.cancelStreaming(generation: capturedTakeID)
+                }
+            } else {
+                streamingFeedTask = previousTask
+            }
+        }
+    }
+
+    /// Adaptive VAD tail: always waits at least `minimumTail` (50 ms) so in-flight hardware
+    /// audio buffers flush into `Recorder`, then polls in 15 ms steps until `adaptiveSilenceThreshold`
+    /// (100 ms) of continuous silence has been observed, capped at `tail` (150 ms).
+    private func waitForAdaptiveTail(earliest: Date, deadline: Date, completion: @escaping () -> Void) {
+        let now = Date()
+        if now >= earliest, let silence = recorder.silenceDuration, silence >= Self.adaptiveSilenceThreshold {
+            completion()
+            return
+        }
+        let remaining = deadline.timeIntervalSince(now)
+        guard remaining > 0.005 else {
+            completion()
+            return
+        }
+        let untilEarliest = earliest.timeIntervalSince(now)
+        let step = untilEarliest > 0.005 ? min(untilEarliest, remaining) : min(0.015, remaining)
+        DispatchQueue.main.asyncAfter(deadline: .now() + step) { [weak self] in
+            guard let self else { return }
+            self.waitForAdaptiveTail(earliest: earliest, deadline: deadline, completion: completion)
+        }
+    }
+
     private func cancelRecording() {
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
@@ -773,6 +885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishCancellingRecording() {
+        stopLiveStreaming(cancel: true)
         recorder.discard()
         hud.hide()
         refresh()
@@ -788,18 +901,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         phase = .transcribing
         if config.hud { hud.show(.transcribing) }
         refresh()
-        let transcriber = self.transcriber!
+        let fallbackTranscriber = self.transcriber!
         let thisTake = self.take
+        let keyUpAt = Date()
         // Capture intended target app and focused element right when dictation ends so auto-send
         // never submits into a different app/chat if the user switches windows mid-transcription.
         let targetFocus = Inserter.captureFocusSnapshot()
-        Task(priority: .userInitiated) { await transcriber.prewarm() }
+        let usedStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
+        let capturedStreamTranscriber = streamingTranscriber
+        let capturedStreamTakeID = activeStreamingTakeID
+        if !usedStreaming {
+            Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
+        }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tail) { [self] in
+        let tailEarliest = keyUpAt.addingTimeInterval(Self.minimumTail)
+        let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
+        waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
+            if self.config.paused || self.take != thisTake {
+                self.stopLiveStreaming(cancel: true)
+                self.recorder.discard()
+                self.phase = .idle
+                self.hud.hide()
+                self.refresh()
+                return
+            }
+
+            let feedTask = self.streamingFeedTask
+            self.streamingFeedTask = nil
+            self.streamingTakeActive = false
+            self.activeStreamingTakeID = nil
+            self.streamingTranscriber = nil
+            self.stopLiveStreaming(cancel: false)
+
             let rawSegments = recorder.stopRaw()
             playSound(Click.release)
-            if loadTask == nil { loadModel() }
-            let loadTask = self.loadTask
+            if !usedStreaming, loadTask == nil { loadModel() }
+            let loadTask = usedStreaming ? nil : self.loadTask
             // Whatever vocabulary is ready now; a take never waits for the screen to be read.
             let screen = screenVocabulary
             screenVocabulary = nil
@@ -807,13 +944,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let shouldFormat = self.config.format
             Task { @MainActor in
                 do {
-                    let samples = await Task.detached(priority: .userInitiated) {
-                        Recorder.resample(rawSegments)
-                    }.value
-                    let audioSeconds = Double(samples.count) / Recorder.targetSampleRate
-                    try await loadTask?.value
-                    let started = Date()
-                    let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
+                    let transcript: Transcriber.Transcript
+                    let audioSeconds: Double
+                    let started: Date
+                    if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
+                        let streamTakeID = capturedStreamTakeID
+                    {
+                        // Drain final in-flight live audio chunk, then flush only the trailing audio.
+                        await feedTask?.value
+                        started = Date()
+                        audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
+                        transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
+                    } else {
+                        let samples = await Task.detached(priority: .userInitiated) {
+                            Recorder.resample(rawSegments)
+                        }.value
+                        audioSeconds = Double(samples.count) / Recorder.targetSampleRate
+                        try await loadTask?.value
+                        started = Date()
+                        transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
+                    }
                     // Abort delivery if the user paused Yap or started a newer take while transcribing.
                     guard !self.config.paused, self.take == thisTake else {
                         self.phase = .idle
@@ -836,12 +986,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         return
                     }
                     let elapsed = Self.milliseconds(since: started)
+                    let keyUpMs = Self.milliseconds(since: keyUpAt)
                     if transcript.checkedVocabulary {
                         Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
                     }
                     self.deliver(
                         text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
-                        targetFocus: targetFocus)
+                        keyUpMs: keyUpMs, targetFocus: targetFocus)
+                } catch is CancellationError {
+                    Log.info("transcription cancelled")
                 } catch {
                     Log.info("transcription failed: \(error.localizedDescription)")
                     self.hud.flash(symbol: "exclamationmark.triangle.fill", "Couldn’t transcribe")
@@ -855,12 +1008,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func deliver(
-        _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int,
+        _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpMs: Int,
         targetFocus: Inserter.FocusSnapshot?
     ) {
         let text = applyReplacements(to: formatted)
         guard !text.isEmpty else {
-            Log.info(String(format: "no speech in %.1f s of audio (%d ms)", audioSeconds, transcribeMs))
+            Log.info(String(format: "no speech in %.1f s of audio (%d ms, %d ms from key-up)", audioSeconds, transcribeMs, keyUpMs))
             hud.flash(symbol: "waveform.slash", "Didn’t catch that")
             return
         }
@@ -873,8 +1026,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let sent = result.sent
         Log.info(
             String(
-                format: "%d chars from %.1f s of audio in %d ms → %@%@", text.count, audioSeconds, transcribeMs,
-                delivery.rawValue, sent ? ", sent" : ""))
+                format: "%d chars from %.1f s of audio in %d ms (%d ms from key-up) → %@%@",
+                text.count, audioSeconds, transcribeMs, keyUpMs, delivery.rawValue, sent ? ", sent" : ""))
         if config.history {
             History.append(
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),

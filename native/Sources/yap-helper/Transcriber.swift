@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreML
 import FluidAudio
 import Foundation
@@ -8,9 +9,17 @@ enum ModelID: String, CaseIterable {
     case v3 = "parakeet-v3"
     case ultra = "parakeet-ultra"
     case unified = "parakeet-unified"
+    case unifiedStreaming = "parakeet-unified-streaming"
+    case fluidMini = "fluid-speech-mini"
 
     static let fluidProDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-pro-coreml", isDirectory: true)
+    static let fluidMiniDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-mini-coreml", isDirectory: true)
+
+    /// True when this model transcribes live audio chunks while the hotkey is held,
+    /// leaving only the trailing audio to flush at key release.
+    var isStreaming: Bool { self == .unifiedStreaming }
 
     var displayName: String {
         switch self {
@@ -19,6 +28,8 @@ enum ModelID: String, CaseIterable {
         case .v3: return "Parakeet v3"
         case .ultra: return "Parakeet Ultra"
         case .unified: return "Parakeet Unified"
+        case .unifiedStreaming: return "Parakeet Unified Streaming"
+        case .fluidMini: return "Fluid Speech Mini"
         }
     }
 
@@ -29,18 +40,22 @@ enum ModelID: String, CaseIterable {
         case .v3: return "25 European languages"
         case .ultra: return "25 European languages. Post-trained v3, more accurate at the same speed"
         case .unified: return "English only, FastConformer-RNNT with punctuation and capitalization"
+        case .unifiedStreaming: return "English only. Streams live while you talk for faster paste at key-up"
+        case .fluidMini: return "English only. Compact 253 MB model, fast on Apple Silicon"
         }
     }
 
     var languages: String {
         switch self {
-        case .v2, .unified: return "English"
+        case .v2, .unified, .unifiedStreaming, .fluidMini: return "English"
         case .fluidPro, .v3, .ultra: return "25 European languages"
         }
     }
 
     var downloadSize: String {
         switch self {
+        case .unifiedStreaming: return "~570 MB"
+        case .fluidMini: return "~253 MB"
         case .fluidPro: return "~652 MB"
         case .v2: return "~450 MB"
         case .v3: return "~480 MB"
@@ -71,8 +86,8 @@ enum ModelID: String, CaseIterable {
     ]
 
     var isCached: Bool {
-        if self == .fluidPro {
-            let dir = Self.fluidProDirectory
+        if self == .fluidPro || self == .fluidMini {
+            let dir = self == .fluidPro ? Self.fluidProDirectory : Self.fluidMiniDirectory
             return Self.fluidProRequiredFiles.allSatisfy { rel in
                 let path = dir.appendingPathComponent(rel).path
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
@@ -85,17 +100,28 @@ enum ModelID: String, CaseIterable {
             return AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version)
         } else {
             let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .parakeetUnified)
-            return FileManager.default.fileExists(atPath: directory.path)
+            let encoderBundle =
+                self == .unifiedStreaming
+                ? "parakeet_unified_encoder_streaming_70_7_7_int8.mlmodelc/coremldata.bin"
+                : "parakeet_unified_encoder_int8.mlmodelc/coremldata.bin"
+            let required = [
+                encoderBundle,
+                "parakeet_unified_decoder.mlmodelc/coremldata.bin",
+                "parakeet_unified_joint_decision_single_step.mlmodelc/coremldata.bin",
+                "vocab.json",
+            ]
+            return required.allSatisfy { rel in
+                FileManager.default.fileExists(atPath: directory.appendingPathComponent(rel).path)
+            }
         }
     }
 
     fileprivate var tdtVersion: AsrModelVersion? {
         switch self {
-        case .fluidPro: return nil
+        case .fluidPro, .fluidMini, .unified, .unifiedStreaming: return nil
         case .v2: return .v2
         case .v3: return .v3
         case .ultra: return .ultra
-        case .unified: return nil
         }
     }
 }
@@ -120,6 +146,12 @@ actor Transcriber {
     private let compute: ComputeUnits
     private var tdt: AsrManager?
     private var unified: UnifiedAsrManager?
+    /// Live streaming ASR engine (`parakeet-unified-1120ms` [70, 7, 7]): decodes incrementally
+    /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
+    private var streaming: StreamingUnifiedAsrManager?
+    private var streamingGeneration: UInt64 = 0
+    private var activeStreamingGeneration: UInt64?
+    private let streamResampler = StreamingResampler()
     /// Parakeet CTC 110M, used to check vocabulary terms against the audio.
     private var ctcModels: CtcModels?
     private var ctcTokenizer: CtcTokenizer?
@@ -151,17 +183,31 @@ actor Transcriber {
             if filter.isNew(message) { progress?(message) }
         }
 
-        if model == .fluidPro {
-            let dir = ModelID.fluidProDirectory
+        if model == .fluidPro || model == .fluidMini {
+            let isPro = model == .fluidPro
+            let dir = isPro ? ModelID.fluidProDirectory : ModelID.fluidMiniDirectory
+            let repo = isPro ? "FluidVoice-Labs/fluid-speech-pro-coreml" : "FluidVoice-Labs/fluid-speech-mini-coreml"
             if !model.isCached {
                 progress?("downloading model 0%")
-                try await Self.downloadFluidPro(to: dir, progress: progress)
+                try await Self.downloadFluidRepo(repo, to: dir, progress: progress)
             }
             progress?("optimizing model")
             let models = try Self.loadFluidProModels(from: dir, encoderComputeUnits: compute.coreML)
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
             tdt = manager
+        } else if model == .unifiedStreaming {
+            let manager = StreamingUnifiedAsrManager(
+                config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7))
+            try await manager.loadModels(progressHandler: handler)
+            streaming = manager
+            // Warm up Core ML specialization with a 1 s silence stream.
+            let silence = Self.makePCMBuffer([Float](repeating: 0, count: Transcriber.minimumSamples))
+            try await manager.appendAudio(silence)
+            try await manager.processBufferedAudio()
+            _ = try? await manager.finish()
+            try? await manager.reset()
+            return
         } else if let version = model.tdtVersion {
             let models = try await AsrModels.downloadAndLoad(
                 version: version, encoderComputeUnits: compute.coreML, progressHandler: handler)
@@ -203,11 +249,13 @@ actor Transcriber {
             configuration: decConfig, vocabulary: vocabulary, version: .v3)
     }
 
-    private static func downloadFluidPro(to dir: URL, progress: (@Sendable (String) -> Void)? = nil) async throws {
+    private static func downloadFluidRepo(
+        _ repo: String, to dir: URL, progress: (@Sendable (String) -> Void)? = nil
+    ) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let files = ModelID.fluidProRequiredFiles
-        let base = "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/"
+        let base = "https://huggingface.co/\(repo)/resolve/main/"
         let total = max(files.count, 1)
         for (idx, rel) in files.enumerated() {
             let dest = dir.appendingPathComponent(rel)
@@ -253,13 +301,80 @@ actor Transcriber {
         _ = try? await transcribe([Float](repeating: 0, count: Transcriber.minimumSamples))
     }
 
+    // MARK: - Live Streaming ASR
+
+    var supportsStreaming: Bool { streaming != nil }
+
+    func beginStreaming(generation: UInt64) async -> Bool {
+        guard let streaming, generation >= streamingGeneration else { return false }
+        streamingGeneration = generation
+        activeStreamingGeneration = generation
+        streamResampler.reset()
+        try? await streaming.reset()
+        return activeStreamingGeneration == generation
+    }
+
+    func feedStreamingAudio(_ mono: [Float], sampleRate: Double, generation: UInt64) async {
+        guard activeStreamingGeneration == generation, let streaming, !mono.isEmpty else { return }
+        let samples16k = streamResampler.process(mono, sampleRate: sampleRate)
+        guard !samples16k.isEmpty else { return }
+        do {
+            try await streaming.appendAudio(Self.makePCMBuffer(samples16k))
+            guard activeStreamingGeneration == generation else { return }
+            try await streaming.processBufferedAudio()
+        } catch {
+            Log.info("streaming chunk error: \(error.localizedDescription)")
+        }
+    }
+
+    func finishStreaming(generation: UInt64) async throws -> Transcript {
+        guard let streaming else { throw ASRError.notInitialized }
+        guard activeStreamingGeneration == generation else { throw CancellationError() }
+        // Drain any remaining polyphase filter tail from the continuous take resampler.
+        let resamplerTail = streamResampler.flush()
+        if !resamplerTail.isEmpty {
+            try? await streaming.appendAudio(Self.makePCMBuffer(resamplerTail))
+        }
+        // Append a 160 ms trailing silence pad so terminal punctuation settles cleanly.
+        let pad = Self.makePCMBuffer([Float](repeating: 0, count: 2_560))
+        try? await streaming.appendAudio(pad)
+        try? await streaming.processBufferedAudio()
+        guard activeStreamingGeneration == generation else { throw CancellationError() }
+        let text = try await streaming.finish().trimmingCharacters(in: .whitespacesAndNewlines)
+        activeStreamingGeneration = nil
+        lastInferenceAt = Date()
+        return Transcript(text: text)
+    }
+
+    func cancelStreaming(generation: UInt64) async {
+        guard generation >= streamingGeneration else { return }
+        streamingGeneration = generation
+        if activeStreamingGeneration == generation || activeStreamingGeneration != nil {
+            activeStreamingGeneration = nil
+        }
+        streamResampler.reset()
+        if let streaming { try? await streaming.reset() }
+    }
+
+    private static func makePCMBuffer(_ samples: [Float]) -> AVAudioPCMBuffer {
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count))!
+        buf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                buf.floatChannelData![0].update(from: base, count: samples.count)
+            }
+        }
+        return buf
+    }
+
     // MARK: - Vocabulary
 
-    var supportsVocabulary: Bool { model != .unified && ctcModels != nil }
+    var supportsVocabulary: Bool { model != .unified && model != .unifiedStreaming && ctcModels != nil }
 
     /// Loads the small CTC model that vocabulary boosting needs (106 MB, downloaded once).
     func loadVocabularySupport() async throws {
-        guard model != .unified else { return }
+        guard model != .unified && model != .unifiedStreaming else { return }
         guard ctcModels == nil else { return }
         if let existing = ctcLoadTask {
             try await existing.value
@@ -375,6 +490,12 @@ actor Transcriber {
             }
         } else if let unified {
             transcript.text = try await unified.transcribe(samples)
+            lastInferenceAt = Date()
+        } else if let streaming {
+            try await streaming.reset()
+            try await streaming.appendAudio(Self.makePCMBuffer(samples))
+            try await streaming.processBufferedAudio()
+            transcript.text = try await streaming.finish()
             lastInferenceAt = Date()
         } else {
             throw ASRError.notInitialized

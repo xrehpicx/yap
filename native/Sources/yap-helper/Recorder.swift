@@ -24,6 +24,25 @@ final class Recorder {
     private var samples: [Float] = []
     private var sampleRate = 48_000.0
     private var currentLevel: Float = 0
+    /// Monotonic uptime seconds of the most recent speech frame above the dynamic floor (for adaptive tail).
+    private var lastSpeechUptime: TimeInterval = 0
+    private var heardSpeech = false
+    /// Ambient noise floor and peak RMS observed during the current take (used to compute a
+    /// relative speech threshold so quiet mics and soft trailing fricatives are not clipped).
+    private var noiseFloorRMS: Float = .infinity
+    private var peakRMS: Float = 0
+    private var observedFrames = 0
+    /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
+    private var chunkHandler: (([Float], Double) -> Void)?
+
+    /// Computes a relative speech RMS threshold from the take's ambient noise floor and peak level.
+    /// Bounded to `[0.004, 0.015]` so quiet/distant mics still register soft endings while loud
+    /// room fans do not falsely count as speech.
+    static func speechThreshold(noiseFloor: Float, peakRMS: Float) -> Float {
+        let floorEstimate = noiseFloor.isFinite ? noiseFloor : 0.003
+        let relative = max(floorEstimate * 2.5, peakRMS * 0.12)
+        return min(0.015, max(0.004, relative))
+    }
 
     init() {
         // A prepared engine is bound to the input device it was built for.
@@ -47,6 +66,24 @@ final class Recorder {
         lock.lock()
         defer { lock.unlock() }
         return currentLevel
+    }
+
+    /// Seconds elapsed since the last audio buffer exceeded the speech floor, or `nil` if no
+    /// speech has been detected yet in the current take. Safe to read from any thread.
+    var silenceDuration: TimeInterval? {
+        lock.lock()
+        let heard = heardSpeech
+        let last = lastSpeechUptime
+        lock.unlock()
+        guard heard else { return nil }
+        return max(0, ProcessInfo.processInfo.systemUptime - last)
+    }
+
+    /// Sets or clears a live audio chunk callback for streaming ASR while recording.
+    func setChunkHandler(_ handler: (([Float], Double) -> Void)?) {
+        lock.lock()
+        chunkHandler = handler
+        lock.unlock()
     }
 
     var isRecording: Bool { engine != nil }
@@ -198,6 +235,11 @@ final class Recorder {
         samples.removeAll(keepingCapacity: true)
         sampleRate = engine.inputNode.outputFormat(forBus: 0).sampleRate
         currentLevel = 0
+        heardSpeech = false
+        lastSpeechUptime = 0
+        noiseFloorRMS = .infinity
+        peakRMS = 0
+        observedFrames = 0
         lock.unlock()
         try engine.start()
     }
@@ -225,11 +267,133 @@ final class Recorder {
             sumOfSquares += mono[i] * mono[i]
         }
         let rms = (sumOfSquares / Float(frames)).squareRoot()
+        let rate = buffer.format.sampleRate
 
         lock.lock()
         samples.append(contentsOf: mono)
         // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
         currentLevel = min(1, rms * 8)
+        observedFrames += 1
+        if observedFrames <= 5 {
+            noiseFloorRMS = min(noiseFloorRMS, rms)
+        } else if rms < noiseFloorRMS * 2.0 {
+            noiseFloorRMS = noiseFloorRMS * 0.9 + rms * 0.1
+        }
+        if rms > peakRMS { peakRMS = rms }
+        let threshold = Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS)
+        if rms >= threshold {
+            heardSpeech = true
+            lastSpeechUptime = ProcessInfo.processInfo.systemUptime
+        }
+        let handler = chunkHandler
         lock.unlock()
+
+        handler?(mono, rate)
+    }
+}
+
+/// Stateful per-take resampler to 16 kHz mono float32 using a single persistent `AVAudioConverter`.
+/// Keeps the polyphase filter state and fractional sample phase continuous across tap buffers,
+/// flushing the filter tail only when `flush()` is called (or if the input sample rate changes).
+final class StreamingResampler {
+    private var converter: AVAudioConverter?
+    private var inputFormat: AVAudioFormat?
+    private var inputRate: Double = 0
+    private let outputFormat: AVAudioFormat
+
+    init(targetSampleRate: Double = Recorder.targetSampleRate) {
+        self.outputFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate, channels: 1, interleaved: false)!
+    }
+
+    func process(_ samples: [Float], sampleRate: Double) -> [Float] {
+        guard !samples.isEmpty, sampleRate > 0 else { return [] }
+        if sampleRate == outputFormat.sampleRate {
+            if converter != nil {
+                var out = flush()
+                out.append(contentsOf: samples)
+                return out
+            }
+            return samples
+        }
+
+        var output: [Float] = []
+        if converter == nil || inputRate != sampleRate {
+            if converter != nil {
+                output.append(contentsOf: flush())
+            }
+            guard let inFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+                let conv = AVAudioConverter(from: inFmt, to: outputFormat)
+            else { return output }
+            converter = conv
+            inputFormat = inFmt
+            inputRate = sampleRate
+        }
+
+        guard let converter, let inputFormat,
+            let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return output }
+        inBuf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                inBuf.floatChannelData![0].update(from: base, count: samples.count)
+            }
+        }
+
+        let ratio = outputFormat.sampleRate / sampleRate
+        let outCap = AVAudioFrameCount(max(256, Int(ceil(Double(samples.count) * ratio)) + 64))
+        var consumed = false
+
+        while true {
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outCap) else { break }
+            var error: NSError?
+            let status = converter.convert(to: outBuf, error: &error) { _, outStatus in
+                if !consumed {
+                    consumed = true
+                    outStatus.pointee = .haveData
+                    return inBuf
+                }
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            let produced = Int(outBuf.frameLength)
+            if produced > 0, let channel = outBuf.floatChannelData?[0] {
+                output.append(contentsOf: UnsafeBufferPointer(start: channel, count: produced))
+            }
+            if status != .haveData || produced == 0 { break }
+        }
+        return output
+    }
+
+    func flush() -> [Float] {
+        guard let converter else { return [] }
+        defer {
+            self.converter = nil
+            self.inputFormat = nil
+            self.inputRate = 0
+        }
+        var output: [Float] = []
+        let outCap: AVAudioFrameCount = 512
+        while true {
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outCap) else { break }
+            var error: NSError?
+            let status = converter.convert(to: outBuf, error: &error) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            let produced = Int(outBuf.frameLength)
+            if produced > 0, let channel = outBuf.floatChannelData?[0] {
+                output.append(contentsOf: UnsafeBufferPointer(start: channel, count: produced))
+            }
+            if status == .endOfStream || status == .error || produced == 0 { break }
+        }
+        return output
+    }
+
+    func reset() {
+        converter = nil
+        inputFormat = nil
+        inputRate = 0
     }
 }
