@@ -56,7 +56,14 @@ case "transcribe":
         try await transcriber.load { message in Log.info(message) }
         let loadMs = Date().timeIntervalSince(loadStarted) * 1000
 
-        let format = !rest.contains("--raw") && Config.load().format
+        let loadedConfig = Config.load()
+        let format = !rest.contains("--raw") && loadedConfig.format
+        let localPolish =
+            !rest.contains("--raw") && !rest.contains("--no-polish")
+            && (rest.contains("--polish") || loadedConfig.localPolish)
+        if localPolish {
+            _ = await DictationRewriter.warmUp()
+        }
         let terms = (value(of: "--vocab", in: rest) ?? "").split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
@@ -79,8 +86,11 @@ case "transcribe":
             let transcript = try await transcriber.transcribe(samples, plan: plan)
             raw = transcript.text
             fixes = transcript.fixes
-            text = Dictation.text(from: raw, format: format, screen: screen)
+            text = await Dictation.finalize(from: raw, format: format, localPolish: localPolish, screen: screen)
             timings.append((Date().timeIntervalSince(started) * 10_000).rounded() / 10)
+        }
+        if localPolish {
+            await SpeechRewriter.shared.shutdown()
         }
         printJSON([
             "text": text,
@@ -107,6 +117,7 @@ case "batch-eval":
     let model = resolveModel(rest)
     let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
     let format = !rest.contains("--raw")
+    let localPolish = rest.contains("--polish")
     let useFDT = !rest.contains("--no-fdt")
     let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
     runAsync {
@@ -115,6 +126,9 @@ case "batch-eval":
         Vocabulary.warmUp()
         if format && useFDT && DisfluencyCleaner.shared.isAvailable {
             DisfluencyCleaner.shared.warmUp()
+        }
+        if localPolish {
+            _ = await DictationRewriter.warmUp()
         }
         func milliseconds(since start: Date) -> Double { (Date().timeIntervalSince(start) * 10_000).rounded() / 10 }
 
@@ -125,6 +139,7 @@ case "batch-eval":
             }
             let screenTexts = take["screen"] as? [String] ?? []
             let always = take["vocabulary"] as? [String] ?? []
+            let bundleID = take["bundleId"] as? String
             var output: [String: Any] = ["id": take["id"] ?? NSNull()]
 
             var screen: ScreenVocabulary?
@@ -136,7 +151,9 @@ case "batch-eval":
             if let transcript = take["transcript"] as? String {
                 let started = Date()
                 output["raw"] = transcript
-                output["text"] = Dictation.text(from: transcript, format: format, useFDT: useFDT, screen: screen)
+                output["text"] = await Dictation.finalize(
+                    from: transcript, format: format, localPolish: localPolish, useFDT: useFDT,
+                    screen: screen, bundleIdentifier: bundleID)
                 output["formatMs"] = milliseconds(since: started)
             } else if let path = take["wav"] as? String {
                 if !loaded {
@@ -159,7 +176,9 @@ case "batch-eval":
                     let started = Date()
                     let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
                     let formatStarted = Date()
-                    let text = Dictation.text(from: transcript.text, format: format, useFDT: useFDT, screen: screen)
+                    let text = await Dictation.finalize(
+                        from: transcript.text, format: format, localPolish: localPolish, useFDT: useFDT,
+                        screen: screen, bundleIdentifier: bundleID)
                     output["formatMs"] = milliseconds(since: formatStarted)
                     fastest = min(fastest, milliseconds(since: started))
                     output["raw"] = transcript.text
@@ -175,6 +194,9 @@ case "batch-eval":
             }
             let encoded = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
             FileHandle.standardOutput.write(encoded + Data("\n".utf8))
+        }
+        if localPolish {
+            await SpeechRewriter.shared.shutdown()
         }
     }
 

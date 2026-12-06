@@ -244,6 +244,26 @@ final class VocabularyTests: XCTestCase {
         }
     }
 
+    func testNearHomophoneDistractorsNeverCorruptEverydayWords() {
+        let distractors = ["Stuart", "Linux", "Andrew", "Seedream", "better auth", "Typecheck", "orgThreads", "OrgChatInput"]
+        let screen = ScreenVocabulary(texts: distractors, always: ["Seedream", "better auth"])
+        for said in [
+            "Start the server and check the start button.",
+            "Open the links in the sidebar.",
+            "Stream the audio to the model.",
+            "Check the battery, it is low.",
+            "Commit and re-release the package.",
+            "Run type check on the repo.",
+            "List the org threads now.",
+            "Update the Org Chat input styling.",
+        ] {
+            XCTAssertEqual(Dictation.text(from: said, format: false, screen: screen), said, said)
+        }
+        // Explicit user-vocabulary single-capital brands ("Datadog", "Cloudflare") must still snap.
+        let userBrands = ScreenVocabulary(texts: [], always: ["Datadog", "Cloudflare", "Dropbox", "Windsurf"])
+        XCTAssertEqual(Dictation.text(from: "Check data dog and cloud flare logs.", format: false, screen: userBrands), "Check Datadog and Cloudflare logs.")
+    }
+
     func testNearMissCheckIsFast() {
         let terms = (0..<100).map { "Term\($0)Name" }
         let transcript = String(repeating: "we should ship the new release to production tomorrow morning ", count: 10)

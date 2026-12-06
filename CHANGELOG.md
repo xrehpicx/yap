@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.12
+
+- **Dictation accuracy & reliability overhaul:** Fixed streaming cold-start blank-output deadlocks (`LabNativeRNNT` / `LabStream`, gated by voiced-speech detection with zero no-speech hallucinations), replaced wall-clock speculative validity checks with a sample-clock `CaptureTimeline` + noise-floor-anchored quiet-speech threshold (`App` / `Recorder`), and added speculative pre-transcription during held silence for `fluid-speech-pro` and `fluid-speech-mini` (up to 15 s takes).
+- **Safer text cleanup & vocabulary snapping:** Hardened `Formatter.restarts()`, `Formatter.fragments()`, `DisfluencyCleaner`, and `SentenceRepairer` against clause deletions, polarity flips, broken `"an"`/`"a"` articles, and code-switching word drops; stopped unverified screen-context distractors from overwriting everyday English words (`"start"` → `"Stuart"`, `"links"` → `"Linux"`) while keeping explicit user dictionary terms intact.
+- **Opt-in local AI polish & formatting (`localPolish`):** Added a **Polish & format with local AI** toggle in Settings → Text and the menu bar (off by default) backed by the shared local `LFM2.5-1.2B` `llama-server` (`DictationRewriter`), with app-aware tone (`casual chat`, `email`, `technical`, `standard`), raw-speech formatting support, speculative pre-polish, and deterministic safety guardrails against chatbot drift, negation flips, or dropped numbers/code tokens.
+- **Expanded test coverage:** 175 passing Swift tests covering speculative invariants, formatter safety, vocabulary snapping, and local AI rewrite guardrails.
+
 ## 0.1.11
 
 - **Sub-millisecond speculative streaming dictation (`parakeet-unified-streaming`):** Streams audio live via `Parakeet Unified 0.6B Streaming` with a forkable virtual-pad engine, Native Accelerate RNNT decoder, Apple Silicon AMX formatters (zero ANE contention), pre-armed `⌘V`, and speculative pre-flush during held silence so key-up → paste drops from ~350–450 ms to ~0–2 ms on normal pauses (~18 ms on tight releases).

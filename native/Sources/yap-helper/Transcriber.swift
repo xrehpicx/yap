@@ -583,6 +583,8 @@ struct VocabularyPlan: Sendable {
 struct ScreenVocabulary: Sendable {
     /// Unusual words, checked against the audio when the transcript has a near miss.
     var terms: [String]
+    /// Explicit user-configured vocabulary/dictionary entries (exempt from screen-noise compound guards).
+    var alwaysTerms: Set<String>
     /// Keys such as RE-727, matched by their letters and digits.
     var identifiers: [String]
     /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
@@ -598,6 +600,7 @@ struct ScreenVocabulary: Sendable {
     /// `texts` is what is on screen; `always` are the words the user always wants listened for.
     init(texts: [String], always: [String], supportsInlineCode: Bool = false) {
         terms = Vocabulary.terms(in: texts, always: always)
+        alwaysTerms = Set(always.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         identifiers = Vocabulary.identifiers(in: texts)
         phrases = Vocabulary.phraseIndex(from: texts + always)
         filePaths = Vocabulary.filePaths(in: texts)
@@ -632,11 +635,31 @@ enum Dictation {
         }
         if let screen {
             text = Vocabulary.snapPaths(text, to: screen.filePaths)
-            text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)
+            text = Vocabulary.snap(text, to: screen.identifiers + screen.terms, always: screen.alwaysTerms)
             text = Vocabulary.soundAlike(text, phrases: screen.phrases)
         }
         if format, (inlineCode ?? screen?.supportsInlineCode ?? false) {
             text = Formatter.formatInlineCode(text, screenCodeTokens: screen?.codeTokens ?? [])
+        }
+        return text
+    }
+
+    /// Full async dictation post-processing pipeline: deterministic formatting + vocabulary snapping,
+    /// optionally followed by guarded local LLM formatting & polishing (`DictationRewriter`).
+    static func finalize(
+        from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
+        screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil
+    ) async -> String {
+        let wantsInlineCode = inlineCode ?? screen?.supportsInlineCode ?? false
+        var text = Self.text(
+            from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode)
+        guard localPolish else { return text }
+        let style = DictationStyle.forApp(bundleIdentifier: bundleIdentifier)
+        let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format)
+        if polished != text {
+            text = wantsInlineCode
+                ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])
+                : polished
         }
         return text
     }

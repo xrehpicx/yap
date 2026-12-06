@@ -38,7 +38,7 @@ Requires macOS 14+ on Apple Silicon.
 
 ### Download the macOS app (recommended)
 
-Grab the latest signed and Apple-notarized Apple Silicon DMG from [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.11-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
+Grab the latest signed and Apple-notarized Apple Silicon DMG from [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.12-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
 
 The DMG bundles both the 65M Core ML formatting tagger and the 22M uncued sentence self-repair model inside `Yap.app`. On first launch, Yap downloads the default speech model (**Fluid Speech Pro**, ~652 MB, 25 European languages) and asks for two permissions:
 
@@ -189,6 +189,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |
 | `format` | `true` | Apply the formatting rules above |
+| `localPolish` | `false` | Use the local `LFM2.5-1.2B` language model (`llama-server`) for grammar, formatting, and app-aware tone |
 | `sendApps` | `[]` | Bundle IDs of apps where Yap presses Return after pasting; `"*"` means every app |
 | `screenContext` | `true` | Listen for unusual words visible on screen (see [Screen context](#screen-context)) |
 | `vocabulary` | `[]` | Words to always listen for, such as names |

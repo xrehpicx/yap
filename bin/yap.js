@@ -28,6 +28,7 @@ const DEFAULTS = {
   model: 'fluid-speech-pro',
   paste: 'auto',
   format: true,
+  localPolish: false,
   restoreClipboard: true,
   trailingSpace: true,
   sounds: true,

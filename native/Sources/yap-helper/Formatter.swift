@@ -252,6 +252,16 @@ enum Formatter {
         "vs", "we", "ya", "ye", "yo",
     ]
 
+    /// Pure consonant clusters that appear as spoken word cut-offs ("I think th if...").
+    /// Two-letter tokens with a vowel (like code-switched "ki", "na", "de", "el", "se", "tu")
+    /// or tech abbreviations ("pb", "cn", "li", "vr", "sh") are kept unless they match the prefix
+    /// of a following word or sit directly between a repeated phrase.
+    private static let cutOffTwoLetterClusters: Set<String> = [
+        "th", "wh", "ch", "tr", "cr", "br", "dr", "gr", "fr", "pl", "cl", "fl", "sl",
+        "sp", "sc", "sk", "sm", "sn", "sw", "bl", "gl", "wr", "kn",
+    ]
+    private static let cutOffSyllableStubs: Set<String> = ["ta", "da", "ca", "ba", "fa", "ga", "ka", "pa", "wa"]
+
     /// Drops the stub of a word the speaker cut off, which Parakeet writes as given:
     /// "so I think th if you give" → "so I think if you give", "to t test alerts" → "to test alerts".
     /// A lone letter goes only when the next word or the one after starts with it, so "plan b"
@@ -273,7 +283,21 @@ enum Formatter {
                 !next.contains(where: \.isNumber), index == 0 || !input[tokens[index - 1]].contains(where: \.isNumber)
             else { continue }
             if token.count == 2 {
-                guard !twoLetterWords.contains(String(token)) else { continue }
+                let tokStr = String(token)
+                guard !twoLetterWords.contains(tokStr) else { continue }
+                let following = [next] + (index + 2 < tokens.count ? [input[tokens[index + 2]]] : [])
+                let matchesNextPrefix = following.contains(where: { $0.count > 2 && $0.lowercased().hasPrefix(tokStr) })
+                let isConsonantStub = cutOffTwoLetterClusters.contains(tokStr)
+                let bridgesRestart: Bool = {
+                    guard cutOffSyllableStubs.contains(tokStr), index >= 2, index + 2 < tokens.count else { return false }
+                    let nextLow = next.lowercased()
+                    let lookbackStart = max(0, index - 6)
+                    for prev in lookbackStart..<index where input[tokens[prev]].lowercased() == nextLow {
+                        return true
+                    }
+                    return false
+                }()
+                guard isConsonantStub || matchesNextPrefix || bridgesRestart else { continue }
             } else {
                 guard !"aio".contains(token) else { continue }
                 let following = [next] + (index + 2 < tokens.count ? [input[tokens[index + 2]]] : [])
@@ -285,6 +309,10 @@ enum Formatter {
     }
 
     private static let alternatives: Set<String> = ["or", "and", "but", "nor", "then", "versus", "not"]
+    private static let restartGapWords: Set<String> = [
+        "the", "a", "an", "to", "of", "that", "it", "uh", "um", "like",
+        "i", "you", "we", "they", "he", "she", "this", "just", "actually", "basically", "well", "so",
+    ]
     private static let numberWordSet: Set<String> = Set(digitWords.keys).union(teenWords.keys).union(tensWords.keys)
     /// "The the", "a an": the speaker changed article; the second is the one they meant.
     private static let articleSwitch = regex(#"\b(?:the|a|an)\s+(the|a|an)\b(?=\s+\w)"#)
@@ -298,8 +326,9 @@ enum Formatter {
     /// Keeps the second attempt when the speaker starts a phrase twice:
     /// "you should you should still store it" → "you should still store it",
     /// "enable it for the enable it for the workspace" → "enable it for the workspace".
-    /// A run of two or more words said twice in a row is a restart; three or more may have a
-    /// word or two of the abandoned attempt in between.
+    /// A run of two or more words said twice in a row is a restart; a 1–2 word gap is allowed
+    /// ONLY when every gap word is a short function/disfluency stub (never content words or
+    /// clause-separating commas/parentheses, which indicate parallel clauses or lists).
     private static func restarts(_ input: String) -> String {
         var text = input
         var changed = true
@@ -318,18 +347,18 @@ enum Formatter {
                         let second = index + length + gap
                         guard second + length <= tokens.count,
                             words[index..<(index + length)] == words[second..<(second + length)],
-                            // For a 2-word repeat with a 1-word gap ("what files the what files"),
-                            // only allow a short function/article word in the gap.
-                            !(length == 2 && gap == 1 && !["the", "a", "an", "to", "of", "that", "it", "uh", "um"].contains(words[index + length])),
+                            // Any words in the gap between repeats must be short function/disfluency stubs,
+                            // never content words ("align the sides of the Popover with the sides of the Chat input").
+                            gap == 0 || words[(index + length)..<second].allSatisfy({ restartGapWords.contains($0) }),
                             // "this one or this one first" offers two things, and "on and on and on"
                             // is said on purpose; nothing was abandoned.
                             !words[(index + length)..<second].contains(where: { alternatives.contains($0) }),
-                            length > 2 || !words[index..<(index + length)].contains(where: { alternatives.contains($0) }),
+                            (length > 2 && gap == 0) || !words[index..<(index + length)].contains(where: { alternatives.contains($0) }),
                             // Counting aloud is not a restart: "one two one two".
                             !words[index..<(index + length)].contains(where: { numberWordSet.contains($0) || $0.first!.isNumber }),
-                            // A restart stays within a sentence, and a pair of words within a clause.
+                            // A restart stays within a single unpunctuated clause (never across commas, parens, or quotes).
                             !text[tokens[index].upperBound..<tokens[second + length - 1].lowerBound].contains(where: {
-                                ".!?;:\n".contains($0) || (length == 2 && $0 == ",")
+                                ".!?;:,\n()[]\"“”".contains($0)
                             })
                         else { continue }
                         removals.append(tokens[index].lowerBound..<tokens[second].lowerBound)
@@ -1466,18 +1495,22 @@ enum Formatter {
         return text
     }
 
-    /// "a external" -> "an external", "a opt-in" -> "an opt-in". Skips words pronounced with /j/ or /w/ ("a user", "a USB"),
-    /// and NEVER converts mid-sentence capital labels ("Track A and Track B", "Model A outperformed").
+    /// "a external" -> "an external", "a opt-in" -> "an opt-in", and "an better" -> "a better"
+    /// (e.g. after neural filler deletion turns "an actually better way" into "an better way").
+    /// Skips words pronounced with /j/ or /w/ ("a user", "a USB"), silent-h words ("an hour", "an honest"),
+    /// vowel-sound initialisms ("an HTML", "an LLM", "an SQL", "an M4"), and mid-sentence capital labels.
     private static let aBeforeVowel = regex(#"\b(a|A)[ \t]+([aeiouAEIOU][a-zA-Z-]{2,})\b"#, caseSensitive: true)
+    private static let anBeforeConsonant = regex(#"\b(an|An)[ \t]+([bcdfghjklmnpqrstvwxyz][a-z-]{1,})\b"#, caseSensitive: true)
     private static let consonantSoundPrefixes = ["uni", "use", "usu", "uti", "uro", "eur", "one", "onc", "oui", "ubiq", "u-turn", "uturn"]
     private static let consonantSoundWords: Set<String> = ["ui", "ux", "url", "urls", "utc", "uuid", "usb", "uri", "udp", "uk"]
+    private static let silentHPrefixes = ["hour", "honest", "honor", "honour", "heir", "herb", "homage", "hors"]
     private static let letterLabelBeforeA: Set<String> = [
         "vitamin", "grade", "plan", "type", "option", "part", "section", "group", "class", "level", "tier", "appendix", "model", "track",
     ]
 
-    private static func indefiniteArticles(_ input: String) -> String {
+    static func indefiniteArticles(_ input: String) -> String {
         var text = input
-        for match in aBeforeVowel.matches(in: input, range: input.fullRange).reversed() {
+        for match in aBeforeVowel.matches(in: text, range: text.fullRange).reversed() {
             guard let aRange = Range(match.range(at: 1), in: text),
                 let nextRange = Range(match.range(at: 2), in: text)
             else { continue }
@@ -1496,6 +1529,20 @@ enum Formatter {
             }
             let replacement = isUpperA ? "An" : "an"
             text.replaceSubrange(aRange, with: replacement)
+        }
+        for match in anBeforeConsonant.matches(in: text, range: text.fullRange).reversed() {
+            guard let anRange = Range(match.range(at: 1), in: text),
+                let nextRange = Range(match.range(at: 2), in: text)
+            else { continue }
+            let nextWord = String(text[nextRange])
+            // Only rewrite "an" -> "a" before lowercase everyday English words ("an better way" -> "a better way").
+            // This naturally preserves vowel-sound brands ("an Xcode project", "an Nvidia GPU", "an Xbox"),
+            // names ("An Nguyen"), and technical acronyms ("an ml model", "an rpc call", "an nginx server", "an sqlite db")
+            // without any brittle hard-coded acronym list.
+            if silentHPrefixes.contains(where: { nextWord.hasPrefix($0) }) { continue }
+            guard Vocabulary.isEveryday(nextWord) else { continue }
+            let replacement = text[anRange] == "An" ? "A" : "a"
+            text.replaceSubrange(anRange, with: replacement)
         }
         return text
     }
@@ -1942,7 +1989,7 @@ enum Formatter {
             guard let word = Range(match.range(at: 1), in: text) else { continue }
             text.replaceSubrange(word, with: capitalizedFirst(String(text[word])))
         }
-        return text
+        return indefiniteArticles(text)
     }
 
     // MARK: - Spoken code names & Markdown inline code

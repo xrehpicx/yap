@@ -7,6 +7,10 @@ import Foundation
 ///
 /// Falls back cleanly to deterministic `SpeechFormatter` if `llama-server` is not installed.
 actor SpeechRewriter {
+    /// Shared loopback `llama-server` instance so Read Aloud (`Speaker`) and Dictation Polish
+    /// (`DictationRewriter`) share one warmed model in memory instead of spawning two servers.
+    static let shared = SpeechRewriter()
+
     static let modelFileName = "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf"
     static let modelDownloadURL = URL(
         string:
@@ -26,7 +30,50 @@ actor SpeechRewriter {
     private var serverReady = false
     private var startupTask: Task<Bool, Never>?
 
+    static var isLlamaServerInstalled: Bool { locateLlamaServer() != nil }
+
     var isBinaryAvailable: Bool { Self.locateLlamaServer() != nil }
+
+    /// Non-streaming chat completion against the shared loopback `llama-server`.
+    /// Returns `nil` if the server is not ready, errors, or times out.
+    func complete(
+        messages: [[String: String]],
+        maxTokens: Int,
+        temperature: Double = 0.0,
+        timeoutSeconds: Double = 3.0
+    ) async -> String? {
+        guard serverReady, serverPort != 0,
+            let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions")
+        else { return nil }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": "local",
+            "stream": false,
+            "temperature": temperature,
+            "max_tokens": maxTokens,
+            "cache_prompt": true,
+            "messages": messages,
+        ]
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        request.httpBody = httpBody
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let choices = json["choices"] as? [[String: Any]],
+                let message = choices.first?["message"] as? [String: Any],
+                let content = message["content"] as? String
+            else { return nil }
+            return content
+        } catch {
+            return nil
+        }
+    }
 
     /// Ensures the GGUF model is present and the local loopback `llama-server` is running and warmed.
     /// Returns `false` if `llama-server` is unavailable or fails to start (caller falls back to rules).

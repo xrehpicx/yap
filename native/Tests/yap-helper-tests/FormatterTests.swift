@@ -605,6 +605,48 @@ final class FormatterTests: XCTestCase {
         assertFormats("I think um we should go.", "I think we should go.")
     }
 
+    func testPreservesParallelClausesCodeSwitchingAndBidirectionalArticles() {
+        // Parallel clauses and contrast structures must NEVER be collapsed by `restarts()`.
+        let preserved = [
+            "Also for this name I don't want to use the workspace slug, I want to use the workspace name.",
+            "Checked when I gave merge access to zender God and removed merge access to zender God and gave it back.",
+            "And align the sides of the Popover with the sides of the Chat input.",
+            "In the timeline view clicking on the priority selector is opening the priority selector popover on the top left.",
+            "Review this PR, take care of any findings, take care of any merge conflicts that it may have.",
+            "At least the response is after the steer message before the steer message.",
+            "Multiply it with the CTC of the model (actual cost of the model usage).",
+            "Mr Harry Creswell and his sister, John Taylor and his sister, and Mr Charles Smith.",
+            "Test the feature in the same route, in the same thread.",
+            "Going on and on and generating more assets.",
+        ]
+        for sentence in preserved {
+            XCTAssertEqual(Formatter.format(sentence), sentence)
+        }
+
+        // Two-letter code-switched words and tech abbreviations must not be deleted as cut-off stubs.
+        XCTAssertEqual(Formatter.format("For one second, ki bolchi and that gap."), "For one second, ki bolchi and that gap.")
+        XCTAssertEqual(Formatter.format("Reduce the padding bottom, pb that's it."), "Reduce the padding bottom, pb that's it.")
+
+        // Bidirectional indefinite article agreement (including post-deletion tidy).
+        XCTAssertEqual(Formatter.tidy("Please think of an better way to simplify it."), "Please think of a better way to simplify it.")
+        XCTAssertEqual(Formatter.tidy("It is an simple fix."), "It is a simple fix.")
+        XCTAssertEqual(Formatter.tidy("An better option exists."), "A better option exists.")
+        for keepAn in [
+            "Wait an hour.", "Be an honest engineer.", "Use an HTML parser.", "Run an LLM locally.",
+            "Use an M4 Max.", "Run an SQL query.", "Open an Xcode project.", "Use an Nvidia GPU.",
+            "Plug in an Xbox controller.", "Train an ml model.", "Make an rpc call.", "Deploy an nginx server.",
+            "Open an mdx file.", "Build an lru cache.", "Check an sqlite database.", "Ask An Nguyen.",
+        ] {
+            XCTAssertEqual(Formatter.tidy(keepAn), keepAn, keepAn)
+        }
+
+        // Overview/summary sentences before enumerations must survive SentenceRepairer.
+        if SentenceRepairer.shared.isAvailable {
+            let summary = "I have been to Scotland twice. I have been to Edinburgh once, and I have been to Glasgow once."
+            XCTAssertEqual(SentenceRepairer.shared.repair(summary), summary)
+        }
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()

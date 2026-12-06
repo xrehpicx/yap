@@ -34,7 +34,7 @@ final class Speaker: @unchecked Sendable {
         return _level
     }
 
-    private let rewriter = SpeechRewriter()
+    private let rewriter = SpeechRewriter.shared
     private var activeTask: Task<Void, Never>?
     private var activeSession: AnyObject?
 

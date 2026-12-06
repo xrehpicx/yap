@@ -306,13 +306,14 @@ enum Vocabulary {
     /// differently: "Re 727" → RE-727, "Fluid Audio" → FluidAudio. Identifiers are matched
     /// regardless of case; plain words only when the spacing differs, never for case alone.
     /// Needs no audio check, so it costs nothing.
-    static func snap(_ text: String, to terms: [String]) -> String {
+    static func snap(_ text: String, to terms: [String], always: Set<String> = []) -> String {
         var targets: [[UInt8]: String] = [:]
         for term in terms {
             let key = normalized(term)
             if key.count >= 3, targets[key] == nil { targets[key] = term }
         }
         guard !targets.isEmpty else { return text }
+        let alwaysKeys = Set(always.map(normalized))
 
         let tokens = alphanumeric.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             Range($0.range, in: text)
@@ -332,10 +333,23 @@ enum Vocabulary {
                 let surface = String(text[range])
                 guard length == 1 || surface.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" })
                 else { continue }
-                guard let term = targets[normalized(surface)], surface != term else { continue }
+                let normKey = normalized(surface)
+                guard let term = targets[normKey], surface != term else { continue }
                 let isIdentifier = term.contains(where: \.isNumber)
+                let isUserAlways = alwaysKeys.contains(normKey)
                 guard isIdentifier || length > 1 || (surface.lowercased() != term.lowercased() && surface.count != term.count)
                 else { continue }
+                if length > 1 && !isIdentifier && !isUserAlways {
+                    // Never collapse spoken prose into lowercase-initial camelCase code variables
+                    // ("org threads" -> "orgThreads") or 3+ hump UI component names ("Org Chat input" -> "OrgChatInput").
+                    let isCamelCaseCode = term.first?.isLowercase == true && term.dropFirst().contains(where: \.isUppercase)
+                    if isCamelCaseCode { continue }
+                    let upperCount = term.filter(\.isUppercase).count
+                    if length >= 3 && upperCount >= 3 { continue }
+                    // Never merge everyday English words into a single-capitalized screen compound ("type check" -> "Typecheck"),
+                    // while explicit user-vocabulary brands ("data dog" -> "Datadog", "cloud flare" -> "Cloudflare") still snap.
+                    if upperCount == 1 && term.first?.isUppercase == true && span.allSatisfy({ isEveryday(String(text[$0])) }) { continue }
+                }
                 // "ACME server" is not the "acmeserver" in a URL: the capitals were heard.
                 guard !losesAcronym(span.map { text[$0] }, in: term) else { continue }
                 output += text[cursor..<range.lowerBound] + term
@@ -658,6 +672,9 @@ enum Vocabulary {
             var matched = false
             for length in stride(from: min(3, tokens.count - index), through: 1, by: -1) {
                 let range = tokens[index].lowerBound..<tokens[index + length - 1].upperBound
+                // Never slice across the middle of a hyphenated compound ("and re-release" -> "Andrew-release").
+                if range.lowerBound > text.startIndex, text[text.index(before: range.lowerBound)] == "-" { continue }
+                if range.upperBound < text.endIndex, text[range.upperBound] == "-" { continue }
                 let surface = text[range]
                 // Words may be split by a comma Parakeet added ("Yeah, plugs"), not by a sentence end.
                 guard !surface.contains(where: { ".!?;:".contains($0) }) else { continue }
@@ -790,6 +807,10 @@ enum Vocabulary {
         guard !heardWords.isEmpty, !screenWords.isEmpty,
             !screenWords.contains(where: { $0.contains(where: \.isNumber) })
         else { return false }
+        // Never swap spoken prose into a lowercase-initial camelCase code variable ("subconscious thread" -> "subconsciousThreadId").
+        if screenWords.contains(where: { $0.first?.isLowercase == true && $0.dropFirst().contains(where: \.isUppercase) }) {
+            return false
+        }
 
         let screenKey = normalized(screenWords.joined())
         // "a message" is not iMessage: one of the words is nearly the term already, and the
@@ -802,18 +823,44 @@ enum Vocabulary {
         let closeness = similarity(normalized(heardWords.joined()), screenKey)
         let heardOrdinary = heardWords.allSatisfy(isEveryday)
         let screenOrdinary = screenWords.allSatisfy(isEveryday)
-        // Never turn a short everyday single word ("is", "in", "to", "at") into a screen term ("iOS").
-        if heardWords.count == 1 && heardOrdinary && heardWords[0].count <= 3 {
+        // Never turn an everyday single English word ("start", "links", "stream", "is", "in") into a
+        // proper noun or screen term ("Stuart", "Linux", "Seedream", "iOS") without CTC acoustic verification.
+        if heardWords.count == 1 && heardOrdinary {
             return false
         }
         if heardOrdinary && screenOrdinary {
-            return heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6
+            guard heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6 else { return false }
+            return zip(heardWords, screenWords).allSatisfy {
+                similarity(normalized($0), normalized($1)) >= 0.45
+            }
         }
         // A name or product on screen for ordinary words, or a real word for one the model made
         // up. Folding several words into fewer, or the reverse, needs much closer letters:
-        // "clawd does not" is not "Claude Sonnet".
-        guard heardWords.count == screenWords.count else { return closeness >= 0.7 }
-        return closeness >= (heardOrdinary ? 0.6 : 0.5)
+        // "clawd does not" is not "Claude Sonnet", "and re" is not "Andrew".
+        if heardWords.count != screenWords.count {
+            let fusionStopWords: Set<String> = [
+                "and", "or", "but", "the", "a", "an", "to", "of", "in", "on", "for", "with", "from",
+                "is", "are", "was", "were", "be", "by", "at", "as", "if", "so", "no", "not", "it",
+                "my", "we", "he", "me", "you", "they", "this", "that",
+            ]
+            if heardWords.count > screenWords.count,
+                heardWords.contains(where: { fusionStopWords.contains($0.lowercased()) })
+            {
+                return false
+            }
+            if heardOrdinary {
+                return !heard.contains(",") && !heard.contains("-") && closeness >= 0.85
+            }
+            return closeness >= 0.7
+        }
+        if heardWords.count >= 2 {
+            // Require every differing word pair to have minimal orthographic resemblance so
+            // "battery, it" never becomes "better auth" ("it" vs "auth" = 0.25).
+            guard zip(heardWords, screenWords).allSatisfy({
+                similarity(normalized($0), normalized($1)) >= 0.45
+            }) else { return false }
+        }
+        return closeness >= (heardOrdinary ? 0.65 : 0.5)
     }
 
     private static func words(in text: String) -> [String] {

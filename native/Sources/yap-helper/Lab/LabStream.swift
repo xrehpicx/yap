@@ -36,6 +36,12 @@ final class LabStream {
     private var decodedFrames = 0
     private var state: DecState
     private(set) var text = ""
+    /// Retained 16 kHz audio for cold-start blank-deadlock rescue when `finish()` returns empty
+    /// on clearly voiced speech. Capped at 30 s (~1.9 MB) and cleared on `reset()`.
+    private var rescueSamples: [Float] = []
+    private static let rescueMaxSamples = 30 * 16_000
+    /// Start-state blank logit penalty used only during cold-start rescue passes (`0` normally).
+    private var activeStartBlankPenalty: Float = 0
 
     // Instrumentation.
     var encoderMs: [Double] = []
@@ -85,11 +91,13 @@ final class LabStream {
 
     func reset() {
         samples.removeAll(keepingCapacity: true)
+        rescueSamples.removeAll(keepingCapacity: false)
         samplesGlobalStart = 0
         consumed = 0
         decodedFrames = 0
         state = try! Self.zeroState()
         text = ""
+        activeStartBlankPenalty = 0
     }
 
     var totalSamples: Int { samplesGlobalStart + samples.count }
@@ -107,7 +115,13 @@ final class LabStream {
         text = s.text
     }
 
-    func append(_ s: [Float]) { samples.append(contentsOf: s) }
+    func append(_ s: [Float]) {
+        samples.append(contentsOf: s)
+        if activeStartBlankPenalty == 0 && rescueSamples.count < Self.rescueMaxSamples {
+            let take = min(s.count, Self.rescueMaxSamples - rescueSamples.count)
+            if take > 0 { rescueSamples.append(contentsOf: s.prefix(take)) }
+        }
+    }
 
     /// Process every complete chunk (committed, with right-context holdback).
     func process() throws {
@@ -131,6 +145,11 @@ final class LabStream {
     /// The real key-up flush (mutates). ONE encoder pass over the last window with a *virtual*
     /// silence pad: appending real zeros and calling `process()` first can cross a chunk seam and
     /// cost a second encoder pass (the p90 spikes in the stock path).
+    ///
+    /// Cold-start blank-deadlock rescue: if the RNNT decoder never left its start state (`text` is
+    /// empty) despite clearly voiced, dynamic speech audio, replays once with a start-state blank
+    /// penalty (which turns off immediately after the first token is emitted). Zero cost on all
+    /// normal takes and zero hallucination on silence/stationary noise.
     func finish(padSamples: Int = LabStream.finalPadSamples) throws -> String {
         let end = totalSamples + padSamples
         let (tokens, newState, newDecoded) = try runWindow(end: end, holdback: 0, from: decodedFrames, state: state, virtualPad: padSamples)
@@ -138,7 +157,65 @@ final class LabStream {
         decodedFrames = newDecoded
         consumed = totalSamples
         text += tokens
+        let result = text.trimmingCharacters(in: .whitespaces)
+        if result.isEmpty, activeStartBlankPenalty == 0, nativeDec != nil, Self.hasVoicedSpeech(rescueSamples) {
+            let saved = rescueSamples
+            if let rescued = try? runColdStartRescue(saved, padSamples: padSamples, penalty: 2.0), !rescued.isEmpty {
+                Log.info("LabStream: cold-start blank-deadlock rescue recovered \(rescued.count) chars")
+                return rescued
+            }
+        }
+        return result
+    }
+
+    private func runColdStartRescue(_ audio: [Float], padSamples: Int, penalty: Float) throws -> String {
+        samples.removeAll(keepingCapacity: true)
+        samplesGlobalStart = 0
+        consumed = 0
+        decodedFrames = 0
+        state = try Self.zeroState()
+        text = ""
+        activeStartBlankPenalty = penalty
+        defer { activeStartBlankPenalty = 0 }
+        samples.append(contentsOf: audio)
+        try process()
+        let end = totalSamples + padSamples
+        let (tokens, newState, newDecoded) = try runWindow(end: end, holdback: 0, from: decodedFrames, state: state, virtualPad: padSamples)
+        state = newState
+        decodedFrames = newDecoded
+        consumed = totalSamples
+        text += tokens
         return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Distinguishes real speech from silence, steady room hum, white noise, or brief clicks so
+    /// cold-start rescue never hallucinates on non-speech takes.
+    static func hasVoicedSpeech(_ audio: [Float]) -> Bool {
+        let hop = 320  // 20 ms @ 16 kHz
+        guard audio.count >= hop * 12 else { return false }  // >= 240 ms
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity(audio.count / hop)
+        var peak: Float = 0
+        var idx = 0
+        while idx + hop <= audio.count {
+            var ss: Float = 0
+            for j in idx..<(idx + hop) {
+                let v = audio[j]
+                let a = abs(v)
+                if a > peak { peak = a }
+                ss += v * v
+            }
+            frameRMS.append((ss / Float(hop)).squareRoot())
+            idx += hop
+        }
+        guard peak >= 0.035, !frameRMS.isEmpty else { return false }
+        let loudFrames = frameRMS.filter { $0 >= 0.012 }.count
+        guard loudFrames >= 10 else { return false }  // >= 200 ms above speech RMS
+        // Stationary noise/hum has nearly constant RMS across frames; speech has strong amplitude modulation.
+        let sorted = frameRMS.sorted()
+        let p20 = sorted[Int(Double(sorted.count - 1) * 0.20)]
+        let p90 = sorted[Int(Double(sorted.count - 1) * 0.90)]
+        return p90 >= max(0.015, p20 * 1.6)
     }
 
     /// Speculative flush: exactly what `finish()` would return if the take ended right now.
@@ -187,7 +264,9 @@ final class LabStream {
         let (tokens, st): (String, DecState)
         if let nd = nativeDec {
             let src = enc.dataPointer.bindMemory(to: Float.self, capacity: enc.count)
-            let r = nd.decode(enc: src, s1: enc.strides[1].intValue, s2: enc.strides[2].intValue, range: ls..<le, state: state.native)
+            let r = nd.decode(
+                enc: src, s1: enc.strides[1].intValue, s2: enc.strides[2].intValue,
+                range: ls..<le, state: state.native, startBlankPenalty: activeStartBlankPenalty)
             var ns = state
             ns.native = r.state
             tokens = r.tokens.map { vocab[$0] ?? "" }.joined()

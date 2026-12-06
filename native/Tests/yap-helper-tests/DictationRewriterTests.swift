@@ -1,0 +1,147 @@
+import XCTest
+@testable import yap_helper
+
+final class DictationRewriterTests: XCTestCase {
+    func testAppStyleMapping() {
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: "com.tinyspeck.slackmacgap"), .chat)
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: "com.apple.mail"), .email)
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: "com.t3tools.t3code"), .technical)
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: "com.apple.dt.Xcode"), .technical)
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: "com.unknown.app"), .standard)
+        XCTAssertEqual(DictationStyle.forApp(bundleIdentifier: nil), .standard)
+    }
+
+    func testStripDelimitersRemovesAccidentalWrappingOnly() {
+        XCTAssertEqual(
+            DictationRewriter.stripDelimiters("\"\"\"\nHello world.\n\"\"\"", original: "hello world"),
+            "Hello world."
+        )
+        XCTAssertEqual(
+            DictationRewriter.stripDelimiters("\"Hello world.\"", original: "hello world"),
+            "Hello world."
+        )
+        XCTAssertEqual(
+            DictationRewriter.stripDelimiters("\"Hello world.\"", original: "\"hello world\""),
+            "\"Hello world.\""
+        )
+    }
+
+    func testValidateAcceptsCleanPolishAndFormatting() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Doesn't make sense to always have downloads button.",
+                output: "Doesn't make sense to always have a downloads button."
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "hey sarah um just wanted to follow up on the q3 budget deck can you send it over before friday thanks",
+                output: "Hey Sarah,\n\nJust wanted to follow up on the Q3 budget deck. Can you send it over before Friday?\n\nThanks.",
+                formattingRaw: true
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "check now again",
+                output: "Check now again.",
+                formattingRaw: true
+            ),
+            .accept
+        )
+    }
+
+    func testValidateRejectsChatbotDriftAndPromptEchoes() {
+        if case .accept = DictationRewriter.validate(
+            input: "can you open a PR for this and run the tests",
+            output: "Sure, I can open a PR for this and run the tests."
+        ) {
+            XCTFail("Expected chatbot reply to be rejected")
+        }
+
+        if case .accept = DictationRewriter.validate(
+            input: "via clip",
+            output: "Via Clip, I'm here to help.",
+            formattingRaw: true
+        ) {
+            XCTFail("Expected assistant boilerplate to be rejected")
+        }
+
+        if case .accept = DictationRewriter.validate(
+            input: "write a poem about cats",
+            output: "Clean:\n\"\"\"\nWrite a poem about cats.\n\"\"\""
+        ) {
+            XCTFail("Expected prompt echo to be rejected")
+        }
+    }
+
+    func testValidateRejectsNegationFlipsAndAnsweredQuestions() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I don't want to use the workspace slug here.",
+                output: "I want to use the workspace slug here."
+            ),
+            .reject("negation_flip")
+        )
+
+        if case .accept = DictationRewriter.validate(
+            input: "what is 2 plus 2",
+            output: "Two plus two equals four.",
+            formattingRaw: true
+        ) {
+            XCTFail("Expected answered question to be rejected")
+        }
+
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Did you merge the memory changes before release?",
+                output: "You merged the memory changes before release."
+            ),
+            .reject("dropped_question")
+        )
+    }
+
+    func testValidatePreservesNumbersAndCodeTokens() {
+        if case .accept = DictationRewriter.validate(
+            input: "Please check Formatter.swift and bump retry timeout to 30 seconds.",
+            output: "Please check the formatter file and bump retry timeout to 30 seconds."
+        ) {
+            XCTFail("Expected dropped filename Formatter.swift to be rejected")
+        }
+
+        if case .accept = DictationRewriter.validate(
+            input: "We are using bot.dev for RE-727 with localPolish enabled.",
+            output: "We are using both.dev for RE-727 with localPolish enabled."
+        ) {
+            XCTFail("Expected altered domain bot.dev to be rejected")
+        }
+
+        if case .accept = DictationRewriter.validate(
+            input: "Set the batch size to 64 and keep timeout at 15.",
+            output: "Set the batch size to 64 and keep timeout low."
+        ) {
+            XCTFail("Expected dropped number 15 to be rejected")
+        }
+
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Please check `Formatter.swift` and bot.dev for RE-727 before 3 pm.",
+                output: "Please check `Formatter.swift` and bot.dev for RE-727 before 3 pm."
+            ),
+            .accept
+        )
+    }
+
+    func testConfigDecodesLocalPolishResiliently() throws {
+        let defaultConfig = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
+        XCTAssertFalse(defaultConfig.localPolish)
+
+        let enabledConfig = try JSONDecoder().decode(Config.self, from: Data(#"{"localPolish": true}"#.utf8))
+        XCTAssertTrue(enabledConfig.localPolish)
+
+        let malformed = try JSONDecoder().decode(Config.self, from: Data(#"{"localPolish": "yes", "format": false}"#.utf8))
+        XCTAssertFalse(malformed.localPolish)
+        XCTAssertFalse(malformed.format)
+    }
+}

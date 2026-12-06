@@ -30,8 +30,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let minimumTail: TimeInterval = 0.05
     /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
     private static let adaptiveSilenceThreshold: TimeInterval = 0.10
-    /// R&D: held silence after which a speculative final transcript is computed.
-    static let speculateAfterSilence: TimeInterval = 0.03
+    /// Held silence (sample-clock) after which speculative pre-flush runs (matches `adaptiveSilenceThreshold`
+    /// so every launched speculative pass is immediately eligible for `canAccept`, with zero wasted passes).
+    static let speculateAfterSilence: TimeInterval = adaptiveSilenceThreshold
+    /// Maximum audio duration (seconds) eligible for single-pass offline speculative pre-transcription.
+    static let offlineSpeculateMaxSeconds: TimeInterval = 15.0
+    /// Re-speculate whenever this much additional quiet audio arrives after the last speculation,
+    /// ensuring `coveredEndSeconds` stays within `<= 100 ms` of `totalSeconds` at key-up.
+    static let speculateRefreshInterval: TimeInterval = 0.10
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -387,6 +393,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if !previous.usesVocabulary && normalized.usesVocabulary {
             loadVocabularySupport()
         }
+        if !previous.localPolish && normalized.localPolish {
+            warmLocalPolish()
+        }
         if !normalized.learnFromEdits {
             editObserver.cancel()
         }
@@ -464,6 +473,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 } else {
                     self.loadVocabularySupport()
                 }
+                if self.config.localPolish {
+                    self.warmLocalPolish()
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -474,6 +486,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.loadTask = nil
             }
             self.refresh()
+        }
+    }
+
+    /// Pre-warms the shared local LLM server in the background when Local AI Polish is enabled,
+    /// so the very first dictation does not wait on server startup or model download.
+    private func warmLocalPolish() {
+        guard config.localPolish else { return }
+        Task.detached(priority: .utility) {
+            _ = await DictationRewriter.warmUp()
         }
     }
 
@@ -831,7 +852,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         activeStreamingTakeID = nil
         streamingTranscriber = nil
 
-        guard let transcriber, transcriber.model.isStreaming, state.modelReady else {
+        guard let transcriber, state.modelReady else {
+            if let previousTranscriber, let previousTakeID {
+                streamingFeedTask = Task.detached(priority: .userInitiated) {
+                    await previousTask?.value
+                    await previousTranscriber.cancelStreaming(generation: previousTakeID)
+                }
+            } else {
+                streamingFeedTask = previousTask
+            }
+            return
+        }
+
+        let isStreamingModel = transcriber.model.isStreaming
+        let supportsOfflineSpeculation = transcriber.model == .fluidPro || transcriber.model == .fluidMini
+        // For evaluated fast offline models (`fluid-speech-pro` / `fluid-speech-mini`), attach a chunk tap when
+        // speculative pre-transcription is enabled so short/medium takes (<=15s) finish during held silence.
+        guard isStreamingModel || (Transcriber.labSpeculate && supportsOfflineSpeculation) else {
             if let previousTranscriber, let previousTakeID {
                 streamingFeedTask = Task.detached(priority: .userInitiated) {
                     await previousTask?.value
@@ -848,9 +885,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         var continuation: AsyncStream<([Float], Double)>.Continuation!
         let stream = AsyncStream<([Float], Double)> { continuation = $0 }
         streamingContinuation = continuation
-        streamingTakeActive = true
+        streamingTakeActive = isStreamingModel
         activeStreamingTakeID = takeID
-        streamingTranscriber = transcriber
+        streamingTranscriber = isStreamingModel ? transcriber : nil
 
         // Chain strictly onto `previousTask` so any prior take's cancel/feed finishes before
         // `beginStreaming(generation:)` resets the engine — eliminating cancel/begin races.
@@ -859,37 +896,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if let previousTranscriber, previousTranscriber !== transcriber, let previousTakeID {
                 await previousTranscriber.cancelStreaming(generation: previousTakeID)
             }
-            guard await transcriber.beginStreaming(generation: takeID) else { return }
+            if isStreamingModel {
+                guard await transcriber.beginStreaming(generation: takeID) else { return }
+            }
+            var fedEndSeconds: Double = 0
             for await (mono, rate) in stream {
-                await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
-                guard Transcriber.labSpeculate else { continue }
-                // Speculative pre-flush: once the user has gone quiet (fn still held), compute the
-                // final transcript + formatting now. Key-up then only has to paste it.
-                let marker = self.recorder.speechMarker
-                guard marker.heard, ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence,
-                    !self.speculation.covers(take: takeID, marker: marker.last)
-                else { continue }
-                let t0 = Date()
-                guard let raw = await transcriber.speculate(generation: takeID) else {
-                    self.speculation.fail(take: takeID, marker: marker.last)
-                    continue
+                fedEndSeconds += Double(mono.count) / max(1, rate)
+                if isStreamingModel {
+                    await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
                 }
-                let (shouldFormat, screen, frontBundleID) = await MainActor.run {
-                    (self.config.format, self.screenVocabulary, NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                guard Transcriber.labSpeculate else { continue }
+                // Sample-clock speculative pre-flush: trigger ONLY once ingested quiet audio meets
+                // `speculateStopSilence` (so every launched pass can actually pass `canAccept`), and
+                // stop immediately once key-up seals speculation for this take.
+                let timeline = self.recorder.captureTimeline
+                guard timeline.heard, timeline.noiseFloorReady else { continue }
+                let covered = isStreamingModel ? fedEndSeconds : timeline.totalSeconds
+                let stopSilence = Self.speculateAfterSilence + (self.recorder.isLowLatencyActive ? 0 : self.recorder.captureLatencySeconds)
+                guard covered - timeline.loudEndSeconds >= stopSilence else { continue }
+                if !isStreamingModel && covered > Self.offlineSpeculateMaxSeconds { continue }
+                guard self.speculation.shouldAttempt(
+                    take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: covered,
+                    refreshInterval: Self.speculateRefreshInterval)
+                else { continue }
+
+                let t0 = Date()
+                let (shouldFormat, shouldPolish, screen, frontBundleID) = await MainActor.run {
+                    (
+                        self.config.format, self.config.localPolish, self.screenVocabulary,
+                        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    )
+                }
+                let raw: String
+                let actualCoveredEnd: Double
+                if isStreamingModel {
+                    guard let specRaw = await transcriber.speculate(generation: takeID) else {
+                        self.speculation.fail(take: takeID)
+                        continue
+                    }
+                    raw = specRaw
+                    actualCoveredEnd = covered
+                } else {
+                    let snap = self.recorder.snapshotRaw()
+                    guard snap.endSeconds <= Self.offlineSpeculateMaxSeconds else {
+                        self.speculation.fail(take: takeID)
+                        continue
+                    }
+                    let samples16k = Recorder.resample(snap.segments)
+                    guard !samples16k.isEmpty,
+                        let transcript = try? await transcriber.transcribe(samples16k, plan: screen?.plan)
+                    else {
+                        self.speculation.fail(take: takeID)
+                        continue
+                    }
+                    raw = transcript.text
+                    actualCoveredEnd = snap.endSeconds
                 }
                 let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                let text = Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: inline)
-                self.speculation.store(take: takeID, marker: marker.last, raw: raw, text: text, ms: Self.milliseconds(since: t0))
-                // Stage the speculative text on the clipboard now (hold-to-talk only, where the
-                // user's hand is holding fn and not copying elsewhere), so key-up is a bare ⌘V.
-                await MainActor.run {
-                    guard case .recording(_, handsFree: false) = self.phase,
-                        self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
-                    else { return }
-                    let final = self.applyReplacements(to: text)
-                    guard !final.isEmpty else { return }
-                    let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                    Inserter.preArm(final, prepared: prepared, config: self.config, pressReturn: self.config.sendsReturn(in: bundle))
+                let text = await Dictation.finalize(
+                    from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
+                    bundleIdentifier: frontBundleID, inlineCode: inline)
+                self.speculation.store(
+                    take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: actualCoveredEnd,
+                    raw: raw, text: text, ms: Self.milliseconds(since: t0))
+                // Stage the speculative text on the clipboard only when it already satisfies the
+                // sample-clock acceptance invariant (hold-to-talk only), so key-up is a bare ⌘V.
+                let postTimeline = self.recorder.captureTimeline
+                if let latest = self.speculation.result(take: takeID),
+                    SpeculationBox.canAccept(
+                        spec: latest, take: takeID, timeline: postTimeline,
+                        stopSilenceSeconds: stopSilence,
+                        maxUncoveredSeconds: Self.speculateRefreshInterval)
+                {
+                    await MainActor.run {
+                        guard case .recording(_, handsFree: false) = self.phase,
+                            self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
+                        else { return }
+                        let final = self.applyReplacements(to: text)
+                        guard !final.isEmpty else { return }
+                        let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        Inserter.preArm(final, prepared: prepared, config: self.config, pressReturn: self.config.sendsReturn(in: bundle))
+                    }
                 }
             }
         }
@@ -899,6 +986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func stopLiveStreaming(cancel: Bool) {
+        if let id = activeStreamingTakeID { speculation.seal(take: id) }
         recorder.setChunkHandler(nil)
         streamingContinuation?.finish()
         streamingContinuation = nil
@@ -992,12 +1080,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return Inserter.captureFocusSnapshot()
         }
 
-        // R&D fast path (YAP_LAB_SPECULATE=1): check for an already-ready speculative result
-        // BEFORE flashing `.transcribing` HUD, writing state.json, or stopping the audio engine!
-        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
-            let marker = recorder.speechMarker
-            let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
-            if quiet, let spec = speculation.result(take: takeID), spec.marker == marker.last {
+        let requiredStopSilence = Self.adaptiveSilenceThreshold + (lowLatencyAudio ? 0 : recorder.captureLatencySeconds)
+
+        // Sample-clock speculative fast path (for both streaming and <=15s offline models):
+        // accept BEFORE flashing `.transcribing` HUD or tearing down audio ONLY when the
+        // sample-indexed invariant proves the engine saw every loud sample + full stop silence.
+        if Transcriber.labSpeculate, let takeID = capturedStreamTakeID {
+            let timeline = recorder.captureTimeline
+            if let spec = speculation.result(take: takeID),
+                SpeculationBox.canAccept(
+                    spec: spec, take: takeID, timeline: timeline,
+                    stopSilenceSeconds: requiredStopSilence,
+                    maxUncoveredSeconds: Self.speculateRefreshInterval)
+            {
+                speculation.seal(take: takeID)
                 deliverSpeculation(
                     spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
                     streamTranscriber: capturedStreamTranscriber, joined: false,
@@ -1054,6 +1150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 screenVocabulary = nil
 
                 let shouldFormat = self.config.format
+                let shouldPolish = self.config.localPolish
                 Task { @MainActor in
                     do {
                         let transcript: Transcriber.Transcript
@@ -1092,10 +1189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         // Decide Markdown inline-code eligibility against the actual delivery app, not a stale start app.
                         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                         let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                        // Run formatting & neural inference off the main actor so long notes never stall the UI.
+                        // Run formatting, neural inference, and optional local AI polish off the main actor.
                         let formatStart = Date()
                         let text = await Task.detached(priority: .userInitiated) {
-                            Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
+                            await Dictation.finalize(
+                                from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
+                                bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode)
                         }.value
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
@@ -1135,13 +1234,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
-        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
-            let marker = recorder.speechMarker
-            let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
-            if quiet, speculation.isPending(take: takeID, marker: marker.last) {
+        if Transcriber.labSpeculate, let takeID = capturedStreamTakeID {
+            let timeline = recorder.captureTimeline
+            // Seal speculation for this take immediately so the feed loop launches zero post-key-up passes,
+            // while still joining an already in-flight pass ONLY if its coverage can satisfy `canAccept`.
+            speculation.seal(take: takeID)
+            if timeline.heard, timeline.noiseFloorReady,
+                speculation.canJoinPending(take: takeID, timeline: timeline, stopSilenceSeconds: requiredStopSilence)
+            {
                 Task { @MainActor [self] in
-                    let joined = await speculation.wait(take: takeID, marker: marker.last, timeout: 0.08)
-                    if let spec = joined, self.take == thisTake, self.recorder.speechMarker.last == spec.marker {
+                    let joined = await speculation.wait(take: takeID, timeout: 0.08)
+                    let postTimeline = self.recorder.captureTimeline
+                    if let spec = joined, self.take == thisTake,
+                        SpeculationBox.canAccept(
+                            spec: spec, take: takeID, timeline: postTimeline,
+                            stopSilenceSeconds: requiredStopSilence,
+                            maxUncoveredSeconds: Self.speculateRefreshInterval)
+                    {
                         self.deliverSpeculation(
                             spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
                             streamTranscriber: capturedStreamTranscriber, joined: true,
@@ -1472,6 +1581,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         format.state = config.format ? .on : .off
         format.toolTip = "Remove filler words, handle “new line” and “scratch that”, and turn spoken lists into numbered lists"
         menu.addItem(format)
+        let polish = menuItem("Polish with Local AI", symbol: "sparkles", action: #selector(toggleLocalPolish))
+        polish.state = config.localPolish ? .on : .off
+        polish.toolTip = "Use a local language model (LFM2.5) to polish grammar, formatting, and app-aware tone"
+        menu.addItem(polish)
         menu.addItem(autoSendItem())
         let context = menuItem("Use Screen Context", symbol: "text.viewfinder", action: #selector(toggleScreenContext))
         context.state = config.screenContext ? .on : .off
@@ -1568,6 +1681,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func toggleFormat() {
         config.format.toggle()
         Config.persist("format", config.format)
+        refresh()
+    }
+
+    @objc private func toggleLocalPolish() {
+        config.localPolish.toggle()
+        Config.persist("localPolish", config.localPolish)
+        if config.localPolish {
+            warmLocalPolish()
+        }
         refresh()
     }
 
@@ -1731,48 +1853,102 @@ final class MenuSwitchRow: NSView {
 }
 
 
-/// R&D: latest speculative result for the live take. Thread-safe.
+/// Latest speculative result for the live take, keyed strictly by sample-clock coverage
+/// rather than wall-clock timestamps so feed lag, soft post-pause speech, and tight key-up
+/// releases can never accept a truncated transcript. Thread-safe.
 final class SpeculationBox: @unchecked Sendable {
-    struct Result { let take: UInt64; let marker: TimeInterval; let raw: String; let text: String; let ms: Int }
+    struct Result: Sendable {
+        let take: UInt64
+        let loudEndAtSpec: Double
+        let coveredEndSeconds: Double
+        let raw: String
+        let text: String
+        let ms: Int
+    }
     private let lock = NSLock()
     private var latest: Result?
-    private var attempted: (take: UInt64, marker: TimeInterval)?
-    private var failed: (take: UInt64, marker: TimeInterval)?
+    private var pending: (take: UInt64, loudEnd: Double, coveredEnd: Double)?
+    private var lastAttempted: (take: UInt64, loudEnd: Double, coveredEnd: Double)?
+    /// Sealed takes (after key-up or cancel) refuse any new speculative passes so the feed loop
+    /// never launches wasted post-key-up work or contends with the normal path.
+    private var sealedTake: UInt64 = 0
 
-    func covers(take: UInt64, marker: TimeInterval) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if let a = attempted, a.take == take, a.marker == marker { return true }
-        attempted = (take, marker)
-        return false
+    /// Pure sample-clock acceptance invariant:
+    /// 1) `spec.take == take`, speech was heard, and the ambient noise floor was established.
+    /// 2) `spec.text` is non-empty.
+    /// 3) `timeline.loudEndSeconds + stopSilenceSeconds <= spec.coveredEndSeconds`: the model
+    ///    ingested every loud sample plus full stop silence (rejects feed lag, quiet post-pause
+    ///    resumption, and early/mid-word release).
+    /// 4) `timeline.totalSeconds - spec.coveredEndSeconds <= maxUncoveredSeconds`: no large tail
+    ///    of un-examined audio arrived after speculation ran.
+    static func canAccept(
+        spec: Result, take: UInt64, timeline: Recorder.CaptureTimeline,
+        stopSilenceSeconds: Double, maxUncoveredSeconds: Double
+    ) -> Bool {
+        guard spec.take == take, timeline.heard, timeline.noiseFloorReady else { return false }
+        guard !spec.text.isEmpty else { return false }
+        guard timeline.loudEndSeconds + stopSilenceSeconds <= spec.coveredEndSeconds + 1e-6 else { return false }
+        guard timeline.totalSeconds - spec.coveredEndSeconds <= maxUncoveredSeconds + 1e-6 else { return false }
+        return true
     }
 
-    func store(take: UInt64, marker: TimeInterval, raw: String, text: String, ms: Int) {
+    /// Prevents any further speculative passes from starting for `take` once key-up has occurred.
+    func seal(take: UInt64) {
         lock.lock(); defer { lock.unlock() }
-        latest = Result(take: take, marker: marker, raw: raw, text: text, ms: ms)
+        if take > sealedTake { sealedTake = take }
     }
 
-    /// A speculation for exactly this silence was started and has not finished or failed.
-    func isPending(take: UInt64, marker: TimeInterval) -> Bool {
+    /// Decides whether to launch a new speculation pass at `(loudEnd, coveredEnd)`.
+    /// Caller already enforces `coveredEnd - loudEnd >= stopSilence`, so every pass is eligible
+    /// for acceptance; refreshes at most once per `refreshInterval` of continued silence.
+    func shouldAttempt(take: UInt64, loudEnd: Double, coveredEnd: Double, refreshInterval: Double) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let a = attempted, a.take == take, a.marker == marker else { return false }
-        if let l = latest, l.take == take, l.marker == marker { return false }
-        return !(failed?.take == take && failed?.marker == marker)
+        guard take > sealedTake else { return false }
+        if let prev = lastAttempted, prev.take == take {
+            let sameSpeech = abs(prev.loudEnd - loudEnd) < 1e-6
+            if sameSpeech, coveredEnd - prev.coveredEnd < refreshInterval - 1e-6 {
+                return false
+            }
+        }
+        lastAttempted = (take, loudEnd, coveredEnd)
+        pending = (take, loudEnd, coveredEnd)
+        return true
     }
 
-    func fail(take: UInt64, marker: TimeInterval) {
+    func store(take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int) {
         lock.lock(); defer { lock.unlock() }
-        failed = (take, marker)
+        latest = Result(take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw, text: text, ms: ms)
+        if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
+            pending = nil
+        }
+    }
+
+    func isPending(take: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pending?.take == take
+    }
+
+    /// True only when an in-flight speculation for `take` has enough coverage (`coveredEnd >= loudEnd + stopSilence`)
+    /// to pass `canAccept` once it finishes — avoiding futile key-up joins.
+    func canJoinPending(take: UInt64, timeline: Recorder.CaptureTimeline, stopSilenceSeconds: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let p = pending, p.take == take else { return false }
+        return timeline.loudEndSeconds + stopSilenceSeconds <= p.coveredEnd + 1e-6
+    }
+
+    func fail(take: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if pending?.take == take { pending = nil }
     }
 
     /// Joins an in-flight speculation (polls at 0.25 ms; returns nil on failure or timeout).
-    func wait(take: UInt64, marker: TimeInterval, timeout: TimeInterval) async -> Result? {
+    func wait(take: UInt64, timeout: TimeInterval) async -> Result? {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while ProcessInfo.processInfo.systemUptime < deadline {
-            if let r = result(take: take), r.marker == marker { return r }
-            if !isPending(take: take, marker: marker) { return nil }
+            if !isPending(take: take) { return result(take: take) }
             try? await Task.sleep(nanoseconds: 250_000)
         }
-        return nil
+        return result(take: take)
     }
 
     func result(take: UInt64) -> Result? {

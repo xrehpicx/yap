@@ -154,6 +154,31 @@ final class SentenceRepairer: @unchecked Sendable {
         if w2.prefix(4).contains(where: { ["also", "then", "next", "separately"].contains($0) }) { return false }
         if let last2 = w2.last, ["too", "instead", "either"].contains(last2) { return false }
         if w2.count >= 2 && w2.suffix(2) == ["as", "well"] { return false }
+        // Guard against dropping an overview/summary sentence followed by an elaboration/enumeration
+        // ("I have been to Scotland twice. I have been to Edinburgh once, and I have been to Glasgow once.").
+        let summaryQuantifiers: Set<String> = ["twice", "both", "several", "multiple", "many", "few", "two", "three", "four", "five"]
+        let elaborationMarkers: Set<String> = ["once", "first", "second", "one", "another", "other"]
+        if w1.contains(where: { summaryQuantifiers.contains($0) }),
+            w2.contains("and") || w2.contains(where: { elaborationMarkers.contains($0) })
+        {
+            return false
+        }
+        // Guard against dropping a sentence that introduces a unique number or non-initial proper noun
+        // missing from S2 unless S1 and S2 share an opening prefix (genuine slot repair).
+        let raw1 = s1.split(whereSeparator: { $0.isWhitespace }).map { String($0).trimmingCharacters(in: .punctuationCharacters) }
+        let w2Set = Set(w2)
+        let sharesOpeningPrefix = w1.count >= 2 && w2.count >= 2 && w1[0] == w2[0] && w1[1] == w2[1]
+        if !sharesOpeningPrefix {
+            for (idx, tok) in raw1.enumerated() where !tok.isEmpty {
+                let low = tok.lowercased().replacingOccurrences(of: "’", with: "'")
+                let isPronounI = low == "i" || low.hasPrefix("i'")
+                let isMidProper = idx > 0 && tok.first?.isUppercase == true && tok.count >= 3 && !isPronounI
+                let hasDigit = tok.contains(where: \.isNumber)
+                if (isMidProper || hasDigit) && !w2Set.contains(low) {
+                    return false
+                }
+            }
+        }
         return true
     }
 

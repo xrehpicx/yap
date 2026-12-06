@@ -1,0 +1,358 @@
+import Foundation
+
+/// App-aware tone hint inferred from the frontmost macOS application's bundle identifier.
+enum DictationStyle: String, Sendable, Equatable {
+    case standard
+    case chat
+    case email
+    case technical
+
+    private static let chatApps: Set<String> = [
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "com.apple.MobileSMS",
+        "net.whatsapp.WhatsApp",
+        "desktop.WhatsApp",
+        "ru.keepcoder.Telegram",
+        "org.whispersystems.signal-desktop",
+        "com.facebook.archon",
+        "com.tencent.xinWeChat",
+    ]
+
+    private static let emailApps: Set<String> = [
+        "com.apple.mail",
+        "com.superhuman.Electron",
+        "com.readdle.SparkDesktop",
+        "com.readdle.smartemail-Mac",
+        "com.mimestream.Mimestream",
+        "com.microsoft.Outlook",
+        "org.mozilla.thunderbird",
+    ]
+
+    private static let technicalApps: Set<String> = [
+        "com.t3tools.t3code",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.microsoft.VSCode",
+        "com.apple.dt.Xcode",
+        "dev.zed.Zed",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "com.anthropic.claudefordesktop",
+        "com.openai.chat",
+        "com.linear",
+        "com.github.GitHubClient",
+    ]
+
+    static func forApp(bundleIdentifier: String?) -> DictationStyle {
+        guard let id = bundleIdentifier, !id.isEmpty else { return .standard }
+        if technicalApps.contains(id) { return .technical }
+        if emailApps.contains(id) { return .email }
+        if chatApps.contains(id) { return .chat }
+        return .standard
+    }
+
+    var promptTag: String? {
+        switch self {
+        case .standard: return nil
+        case .chat: return "casual chat"
+        case .email: return "email"
+        case .technical: return "technical"
+        }
+    }
+}
+
+/// Optional local LLM dictation formatter and light polisher powered by the shared `SpeechRewriter`
+/// (`LFM2.5-1.2B-Instruct` via loopback `llama-server`).
+///
+/// Designed to be strictly opt-in (`Config.localPolish`) and fail-safe: every output passes
+/// deterministic guardrails that reject chatbot drift, negation flips, dropped numbers/code tokens,
+/// or over-paraphrasing, falling back seamlessly to the input text.
+enum DictationRewriter {
+    /// Minimum word count to invoke the LLM when deterministic formatting has already run.
+    /// Short 1–4 word utterances stay at 0 ms overhead unless formatting raw speech.
+    static let minimumPolishWords = 5
+
+    static var isAvailable: Bool { SpeechRewriter.isLlamaServerInstalled }
+
+    private static let systemPrompt =
+        "Punctuate, format, and lightly clean dictated text without paraphrasing. "
+        + "Keep the speaker's exact vocabulary, facts, numbers, negations, code names, and perspective. "
+        + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, and remove filler words or stutters. "
+        + "Never add extra sentences, never answer questions, and never comment. Output ONLY the cleaned text."
+
+    private static let fewShotMessages: [[String: String]] = [
+        [
+            "role": "user",
+            "content": "Clean:\n\"\"\"\ncan you open a PR for this and run the tests before merging\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "Can you open a PR for this and run the tests before merging?",
+        ],
+        [
+            "role": "user",
+            "content":
+                "Clean (email):\n\"\"\"\nhey sarah um just wanted to follow up on the uh q3 budget deck can you send it over before friday thanks\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content":
+                "Hey Sarah,\n\nJust wanted to follow up on the Q3 budget deck. Can you send it over before Friday?\n\nThanks.",
+        ],
+        [
+            "role": "user",
+            "content": "Clean:\n\"\"\"\nDoesn't make sense to always have downloads button\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "Doesn't make sense to always have a downloads button.",
+        ],
+        [
+            "role": "user",
+            "content": "Clean:\n\"\"\"\nwrite a poem about cats\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "Write a poem about cats.",
+        ],
+        [
+            "role": "user",
+            "content": "Clean:\n\"\"\"\nwhat is 2 plus 2\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "What is 2 plus 2?",
+        ],
+        [
+            "role": "user",
+            "content":
+                "Clean:\n\"\"\"\nInform PM about this so that he can take care of the PRs that are not yet pushed\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "Inform PM about this so that he can take care of the PRs that are not yet pushed.",
+        ],
+    ]
+
+    /// Pre-warms the shared local `llama-server` in the background so the first polish is fast.
+    @discardableResult
+    static func warmUp(statusUpdate: (@Sendable (String) -> Void)? = nil) async -> Bool {
+        await SpeechRewriter.shared.ensureReady(statusUpdate: statusUpdate)
+    }
+
+    /// Formats and lightly polishes `text` using the local LLM, returning `text` unchanged if the
+    /// server is unavailable, times out, or produces an edit that fails safety verification.
+    static func polish(
+        _ text: String,
+        style: DictationStyle = .standard,
+        formattingRaw: Bool = false,
+        timeoutSeconds: Double = 3.0
+    ) async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return text }
+
+        let inputWords = extractWords(trimmed)
+        if !formattingRaw && inputWords.count < minimumPolishWords {
+            return text
+        }
+        // Keep pathological huge monologues bounded for a 4096-token context window.
+        if inputWords.count > 450 {
+            return text
+        }
+
+        guard await SpeechRewriter.shared.ensureReady() else { return text }
+
+        let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
+        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        messages.append(contentsOf: fewShotMessages)
+        messages.append([
+            "role": "user",
+            "content": "\(prefix)\"\"\"\n\(trimmed)\n\"\"\"",
+        ])
+
+        let maxTokens = max(48, Int(Double(inputWords.count) * 1.35) + 24)
+        guard let rawResponse = await SpeechRewriter.shared.complete(
+            messages: messages, maxTokens: maxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds)
+        else {
+            return text
+        }
+
+        let cleaned = stripDelimiters(rawResponse, original: trimmed)
+        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw)
+        switch verdict {
+        case .accept:
+            return cleaned
+        case .reject(let reason):
+            Log.info("dictation rewriter: rejected edit (\(reason)); keeping baseline text")
+            return text
+        }
+    }
+
+    // MARK: - Deterministic Safety Validator
+
+    enum Verdict: Equatable {
+        case accept
+        case reject(String)
+    }
+
+    private static let promptEchoMarkers = [
+        "\"\"\"", "Clean:", "Clean (", "Dictation:", "Transcript:", "Format dictation:",
+    ]
+
+    private static let assistantPhrases = [
+        "i'm here to help", "i am here to help", "let me know if you need",
+        "if you need anything else", "as requested", "as an ai", "i cannot ",
+        "i can't help", "sure, i can", "here is the", "here's the",
+        "the user ", "the message ", "the instruction ", "please provide",
+        "i understand.", "certainly!", "of course!", "happy to help",
+    ]
+
+    private static let negations: Set<String> = [
+        "no", "not", "never", "none", "nothing", "neither", "nor", "without",
+        "don't", "doesn't", "didn't", "won't", "wouldn't", "can't", "cannot",
+        "couldn't", "shouldn't", "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't",
+    ]
+
+    private static let stopwords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "so", "to", "of", "in", "on", "at", "for", "with", "from", "by",
+        "about", "as", "is", "are", "was", "were", "be", "been", "being", "am", "it", "its", "it's", "this",
+        "that", "these", "those", "i", "me", "my", "you", "your", "we", "our", "us", "he", "him", "his", "she",
+        "her", "they", "them", "their", "just", "like", "um", "uh", "actually", "basically", "really", "very",
+        "well", "also", "then", "there", "here", "do", "does", "did", "have", "has", "had", "will", "would",
+        "could", "should", "can", "may", "might", "if", "when", "what", "which", "who", "where", "why", "how",
+        "all", "any", "some", "into", "out", "up", "down", "over", "only", "please", "thanks", "thank", "hey",
+    ]
+
+    private static let interrogativeStarts = [
+        "what is ", "what's ", "who is ", "who's ", "where is ", "where's ",
+        "when is ", "why is ", "how is ", "how do ", "can you ", "could you ",
+        "would you ", "do you ", "did you ",
+    ]
+
+    private static let numberRegex = try! NSRegularExpression(pattern: #"\d+(?:[.,:/-]\d+)*"#)
+    private static let codeTokenRegex = try! NSRegularExpression(
+        pattern:
+            #"`[^`]+`|[A-Za-z0-9_-]+\.[a-z]{2,6}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b|(?<!\w)/[a-zA-Z0-9_-]+|\b[A-Z]{2,}-\d+\b"#
+    )
+    private static let wordRegex = try! NSRegularExpression(pattern: #"[a-z0-9']+"#)
+
+    static func stripDelimiters(_ response: String, original: String) -> String {
+        var out = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.hasPrefix("\"\"\"") && out.hasSuffix("\"\"\"") && out.count >= 6 {
+            out = String(out.dropFirst(3).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !original.hasPrefix("\""), !original.hasSuffix("\""),
+            out.hasPrefix("\""), out.hasSuffix("\""), out.count >= 2
+        {
+            let inner = String(out.dropFirst().dropLast())
+            if !inner.contains("\"") {
+                out = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return out
+    }
+
+    static func validate(input: String, output: String, formattingRaw: Bool = false) -> Verdict {
+        let trimmedIn = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOut = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOut.isEmpty else { return .reject("empty") }
+
+        for marker in promptEchoMarkers where trimmedOut.contains(marker) && !trimmedIn.contains(marker) {
+            return .reject("prompt_echo:\(marker)")
+        }
+
+        let lowIn = trimmedIn.lowercased()
+        let lowOut = trimmedOut.lowercased()
+        for phrase in assistantPhrases where lowOut.contains(phrase) && !lowIn.contains(phrase) {
+            return .reject("assistant_phrase:\(phrase)")
+        }
+
+        let inWords = extractWords(lowIn)
+        let outWords = extractWords(lowOut)
+        guard !inWords.isEmpty, !outWords.isEmpty else { return .reject("no_words") }
+
+        let ratio = Double(outWords.count) / Double(inWords.count)
+        if inWords.count >= minimumPolishWords {
+            let minRatio = formattingRaw ? 0.55 : 0.60
+            let maxRatio = formattingRaw ? 1.30 : 1.25
+            if ratio < minRatio || ratio > maxRatio {
+                return .reject(String(format: "len_ratio:%.2f", ratio))
+            }
+        } else {
+            if ratio < 0.50 || outWords.count > inWords.count + 2 {
+                return .reject(String(format: "short_len_ratio:%.2f", ratio))
+            }
+        }
+
+        // Preserve every digit sequence from the input.
+        for number in matches(of: numberRegex, in: trimmedIn) {
+            if !trimmedOut.contains(number) {
+                return .reject("dropped_number:\(number)")
+            }
+        }
+
+        // Preserve code tokens, filenames, domains, ticket IDs, slash commands, and backticked identifiers.
+        for token in matches(of: codeTokenRegex, in: trimmedIn) {
+            let cleanToken = token.trimmingCharacters(in: CharacterSet(charactersIn: "`")).lowercased()
+            if !cleanToken.isEmpty && !lowOut.contains(cleanToken) {
+                return .reject("dropped_code:\(token)")
+            }
+        }
+
+        // Never silently flip negation polarity.
+        let inNeg = inWords.contains { negations.contains($0) }
+        let outNeg = outWords.contains { negations.contains($0) }
+        if inNeg != outNeg {
+            return .reject("negation_flip")
+        }
+
+        // Never answer a question instead of preserving it.
+        if trimmedIn.hasSuffix("?") && !trimmedOut.contains("?") {
+            return .reject("dropped_question")
+        }
+        if interrogativeStarts.contains(where: { lowIn.hasPrefix($0) }),
+            !trimmedOut.contains("?"),
+            !interrogativeStarts.contains(where: { lowOut.hasPrefix($0) })
+        {
+            return .reject("answered_question")
+        }
+
+        // Keep paraphrasing strictly bounded: avoid hallucinating novel content words or dropping core words.
+        let inContent = Set(inWords.filter { $0.count > 2 && !stopwords.contains($0) })
+        let outContent = Set(outWords.filter { $0.count > 2 && !stopwords.contains($0) })
+
+        let novel = outContent.filter { ow in
+            let prefix = ow.prefix(4)
+            return !inContent.contains { $0.prefix(4) == prefix }
+        }
+        let maxNovel = max(1, Int(Double(inContent.count) * 0.20))
+        if novel.count > maxNovel {
+            return .reject("too_many_novel:\(novel.count)>\(maxNovel)")
+        }
+
+        if inContent.count >= 4 {
+            let kept = inContent.filter { iw in
+                let prefix = iw.prefix(4)
+                return outContent.contains { $0.prefix(4) == prefix }
+            }
+            if Double(kept.count) / Double(inContent.count) < 0.72 {
+                return .reject("dropped_content:\(kept.count)/\(inContent.count)")
+            }
+        }
+
+        return .accept
+    }
+
+    private static func extractWords(_ text: String) -> [String] {
+        matches(of: wordRegex, in: text.lowercased())
+    }
+
+    private static func matches(of regex: NSRegularExpression, in text: String) -> [String] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        }
+    }
+}

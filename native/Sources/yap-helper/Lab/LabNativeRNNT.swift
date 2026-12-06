@@ -114,10 +114,16 @@ final class NativeRNNT {
     }
 
     /// argmax over joint logits for one (encProj frame, predProj) pair.
-    func jointArgmax(encP: UnsafePointer<Float>, predP: [Float], scratch: inout [Float], logits: inout [Float]) -> Int {
+    /// When `blankPenalty > 0` (used ONLY while the decoder is in its initial blank start state
+    /// during cold-start deadlock rescue), subtracts `blankPenalty` from `logits[1024]`.
+    func jointArgmax(
+        encP: UnsafePointer<Float>, predP: [Float], scratch: inout [Float], logits: inout [Float],
+        blankPenalty: Float = 0
+    ) -> Int {
         for k in 0..<640 { scratch[k] = max(0, encP[k] + predP[k]) }
         logits = outB
         cblas_sgemv(CblasRowMajor, CblasNoTrans, 1025, 640, 1, outW, 640, scratch, 1, 1, &logits, 1)
+        if blankPenalty != 0 { logits[1024] -= blankPenalty }
         var maxV: Float = 0
         var idx: vDSP_Length = 0
         vDSP_maxvi(logits, 1, &maxV, &idx, 1025)
@@ -125,7 +131,12 @@ final class NativeRNNT {
     }
 
     /// Greedy RNNT decode with state semantics identical to UnifiedRnntDecoder.
-    func decode(enc: UnsafePointer<Float>, s1: Int, s2: Int, range: Range<Int>, state: State, maxSymbols: Int = 10)
+    /// `startBlankPenalty` applies ONLY while `tok == 1024` (the utterance start state);
+    /// once the first non-blank token is emitted, decoding proceeds with zero penalty.
+    func decode(
+        enc: UnsafePointer<Float>, s1: Int, s2: Int, range: Range<Int>, state: State,
+        maxSymbols: Int = 10, startBlankPenalty: Float = 0
+    )
         -> (tokens: [Int], state: State)
     {
         var tok = state.lastToken
@@ -140,7 +151,10 @@ final class NativeRNNT {
         encP.withUnsafeBufferPointer { ep in
             for ti in 0..<range.count {
                 for _ in 0..<maxSymbols {
-                    let id = jointArgmax(encP: ep.baseAddress! + ti * 640, predP: pred, scratch: &scratch, logits: &logits)
+                    let penalty: Float = (tok == 1024) ? startBlankPenalty : 0
+                    let id = jointArgmax(
+                        encP: ep.baseAddress! + ti * 640, predP: pred, scratch: &scratch, logits: &logits,
+                        blankPenalty: penalty)
                     if id == 1024 { break }
                     out.append(id)
                     tok = id

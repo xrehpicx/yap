@@ -158,6 +158,9 @@ struct Config: Codable, Equatable {
     var model = ModelID.fluidPro.rawValue
     var paste = Paste.auto
     var format = true
+    /// Use the local language model (LFM2.5 via llama-server) to format and polish dictation
+    /// with app-aware tone. Off by default to preserve ~0–20 ms instant paste.
+    var localPolish = false
     var restoreClipboard = true
     var trailingSpace = true
     var sounds = true
@@ -200,6 +203,7 @@ struct Config: Codable, Equatable {
         model = decode(String.self, forKey: .model, default: model)
         paste = decode(Paste.self, forKey: .paste, default: paste)
         format = decode(Bool.self, forKey: .format, default: format)
+        localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
         restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
         trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)

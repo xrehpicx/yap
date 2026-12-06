@@ -46,11 +46,28 @@ final class Recorder {
     /// Monotonic uptime seconds of the most recent speech frame above the dynamic floor (for adaptive tail).
     private var lastSpeechUptime: TimeInterval = 0
     private var heardSpeech = false
+    /// Sample-accurate capture timeline for speculative pre-flush acceptance (never wall-clock).
+    struct CaptureTimeline: Sendable {
+        /// Total audio duration ingested by `Recorder` in this take (seconds).
+        let totalSeconds: Double
+        /// Sample-accurate end time (seconds from take start) of the latest audio exceeding the
+        /// noise-floor acceptance threshold.
+        let loudEndSeconds: Double
+        /// True once speech above `speechThreshold` has been detected in this take.
+        let heard: Bool
+        /// True once enough initial frames have been observed to estimate the ambient noise floor.
+        let noiseFloorReady: Bool
+    }
+
     /// Ambient noise floor and peak RMS observed during the current take (used to compute a
     /// relative speech threshold so quiet mics and soft trailing fricatives are not clipped).
     private var noiseFloorRMS: Float = .infinity
     private var peakRMS: Float = 0
     private var observedFrames = 0
+    /// Sample-accurate cumulative audio duration ingested in this take (seconds).
+    private var ingestedSeconds: Double = 0
+    /// Sample-accurate end time (seconds) of the latest window above `acceptanceThreshold`.
+    private var loudEndSeconds: Double = 0
     /// VAD integrates RMS over ~20 ms windows whatever the capture buffer size, so a 64-frame AUHAL
     /// callback behaves like the 1024-frame tap: clicks don't count as speech, and per-window peaks
     /// (which set the relative threshold) stay comparable.
@@ -66,6 +83,14 @@ final class Recorder {
         let floorEstimate = noiseFloor.isFinite ? noiseFloor : 0.003
         let relative = max(floorEstimate * 2.5, peakRMS * 0.12)
         return min(0.015, max(0.004, relative))
+    }
+
+    /// Noise-floor-anchored acceptance threshold for speculative pre-flush validation.
+    /// Deliberately independent of `peakRMS` so soft post-pause speech or quiet trailing consonants
+    /// after a loud word are never invisible to the speculative acceptance gate.
+    static func acceptanceThreshold(noiseFloor: Float) -> Float {
+        let floorEstimate = noiseFloor.isFinite ? noiseFloor : 0.003
+        return min(0.012, max(0.004, floorEstimate * 2.0))
     }
 
     init() {
@@ -110,6 +135,34 @@ final class Recorder {
         lock.lock()
         defer { lock.unlock() }
         return (heardSpeech, lastSpeechUptime)
+    }
+
+    /// Sample-accurate timeline of ingested audio and last loud audio for speculative validation.
+    var captureTimeline: CaptureTimeline {
+        lock.lock()
+        defer { lock.unlock() }
+        return CaptureTimeline(
+            totalSeconds: ingestedSeconds,
+            loudEndSeconds: loudEndSeconds,
+            heard: heardSpeech,
+            noiseFloorReady: observedFrames >= 2 && noiseFloorRMS.isFinite)
+    }
+
+    /// Non-destructive snapshot of audio captured so far plus its exact end time (seconds),
+    /// allowing offline models like `fluid-speech-pro` to speculate during held silence without
+    /// stopping capture. Rotates `samples` into `segments` and allocates a fresh `samples` buffer
+    /// so the real-time audio callback never triggers a multi-MB copy-on-write on the next append.
+    func snapshotRaw() -> (segments: [(samples: [Float], sampleRate: Double)], endSeconds: Double) {
+        lock.lock()
+        if !samples.isEmpty {
+            segments.append((samples: samples, sampleRate: sampleRate))
+            samples = []
+            samples.reserveCapacity(4096)
+        }
+        let all = segments
+        let endSec = ingestedSeconds
+        lock.unlock()
+        return (all, endSec)
     }
 
     /// Estimated hardware + I/O buffer capture latency in seconds for the active capture backend.
@@ -235,6 +288,8 @@ final class Recorder {
         noiseFloorRMS = .infinity
         peakRMS = 0
         observedFrames = 0
+        ingestedSeconds = 0
+        loudEndSeconds = 0
         vadSumSq = 0
         vadCount = 0
         recordingEndHostTime = nil
@@ -323,6 +378,8 @@ final class Recorder {
             segments.append((samples: samples, sampleRate: sampleRate))
             samples.removeAll(keepingCapacity: false)
         }
+        // Clear the stop host-time marker set by `stopCapture()` so post-recovery buffers aren't trimmed to zero.
+        recordingEndHostTime = nil
         lock.unlock()
         if prefersLowLatencyCapture {
             do {
@@ -432,10 +489,17 @@ final class Recorder {
 
         lock.lock()
         samples.append(contentsOf: mono)
+        ingestedSeconds += Double(mono.count) / max(1, rate)
         // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
         currentLevel = min(1, rms * 8)
         vadSumSq += rms * rms * Float(mono.count)
         vadCount += mono.count
+        // Check even the open partial window against the noise-floor acceptance threshold so
+        // soft post-pause speech or trailing consonants advance `loudEndSeconds` immediately.
+        let acceptFloor = Self.acceptanceThreshold(noiseFloor: noiseFloorRMS)
+        if observedFrames >= 2 && rms >= acceptFloor {
+            loudEndSeconds = ingestedSeconds
+        }
         if vadCount >= Int(rate * 0.02) {
             let windowRMS = (vadSumSq / Float(vadCount)).squareRoot()
             vadSumSq = 0
@@ -451,6 +515,9 @@ final class Recorder {
             if windowRMS >= threshold {
                 heardSpeech = true
                 lastSpeechUptime = ProcessInfo.processInfo.systemUptime
+                loudEndSeconds = ingestedSeconds
+            } else if windowRMS >= Self.acceptanceThreshold(noiseFloor: noiseFloorRMS) {
+                loudEndSeconds = ingestedSeconds
             }
         }
         let handler = chunkHandler

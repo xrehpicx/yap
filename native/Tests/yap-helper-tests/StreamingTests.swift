@@ -88,4 +88,58 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(ModelID(rawValue: "parakeet-unified-streaming"), .unifiedStreaming)
         XCTAssertEqual(ModelID(rawValue: "fluid-speech-mini"), .fluidMini)
     }
+
+    func testSpeculationSampleClockInvariantRejectsLagSoftResumeAndEarlyRelease() {
+        let spec = SpeculationBox.Result(
+            take: 7, loudEndAtSpec: 2.00, coveredEndSeconds: 2.12,
+            raw: "Hello world.", text: "Hello world.", ms: 18)
+
+        // 1) Clean quiet hit: loudEnd + 0.10 <= coveredEnd (2.10 <= 2.12) and total - coveredEnd <= 0.10.
+        let clean = Recorder.CaptureTimeline(totalSeconds: 2.18, loudEndSeconds: 2.00, heard: true, noiseFloorReady: true)
+        XCTAssertTrue(SpeculationBox.canAccept(spec: spec, take: 7, timeline: clean, stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // 2) Feed lag: recorder captured speech through 3.50s while speculation only covered 2.12s.
+        let lagged = Recorder.CaptureTimeline(totalSeconds: 3.65, loudEndSeconds: 3.50, heard: true, noiseFloorReady: true)
+        XCTAssertFalse(SpeculationBox.canAccept(spec: spec, take: 7, timeline: lagged, stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // 3) Quiet post-pause resume: speaker paused at 2.00s, then resumed softly at 2.08s.
+        let resumed = Recorder.CaptureTimeline(totalSeconds: 2.20, loudEndSeconds: 2.08, heard: true, noiseFloorReady: true)
+        XCTAssertFalse(SpeculationBox.canAccept(spec: spec, take: 7, timeline: resumed, stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // 4) Too much unexamined trailing audio (>100 ms past coveredEnd).
+        let stale = Recorder.CaptureTimeline(totalSeconds: 2.35, loudEndSeconds: 2.00, heard: true, noiseFloorReady: true)
+        XCTAssertFalse(SpeculationBox.canAccept(spec: spec, take: 7, timeline: stale, stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // 5) Noise floor unknown -> fail closed.
+        let noFloor = Recorder.CaptureTimeline(totalSeconds: 2.18, loudEndSeconds: 2.00, heard: true, noiseFloorReady: false)
+        XCTAssertFalse(SpeculationBox.canAccept(spec: spec, take: 7, timeline: noFloor, stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // 6) Acceptance threshold is anchored to noise floor, independent of loud peaks.
+        XCTAssertEqual(Recorder.acceptanceThreshold(noiseFloor: 0.001), 0.004, accuracy: 0.0001)
+        XCTAssertEqual(Recorder.acceptanceThreshold(noiseFloor: 0.004), 0.008, accuracy: 0.0001)
+
+        // 7) Sealing stops post-key-up attempts, and `fail(take:)` always clears pending.
+        let box = SpeculationBox()
+        XCTAssertTrue(box.shouldAttempt(take: 9, loudEnd: 1.0, coveredEnd: 1.12, refreshInterval: 0.10))
+        XCTAssertTrue(box.isPending(take: 9))
+        box.fail(take: 9)
+        XCTAssertFalse(box.isPending(take: 9))
+        box.seal(take: 9)
+        XCTAssertFalse(box.shouldAttempt(take: 9, loudEnd: 1.0, coveredEnd: 1.30, refreshInterval: 0.10))
+    }
+
+    func testVoicedSpeechDetectorDistinguishesSpeechFromSilenceAndStationaryNoise() {
+        // Pure silence -> false
+        XCTAssertFalse(LabStream.hasVoicedSpeech([Float](repeating: 0, count: 16_000)))
+        // Steady 60 Hz hum (constant RMS, no speech modulation) -> false
+        let hum: [Float] = (0..<32_000).map { Float(0.03 * sin(2.0 * .pi * 60.0 * Double($0) / 16_000.0)) }
+        XCTAssertFalse(LabStream.hasVoicedSpeech(hum))
+        // Modulated speech-like bursts (alternating 400 ms loud / 200 ms quiet) -> true
+        let speechLike: [Float] = (0..<32_000).map { i in
+            let phase = (i / 3200) % 3
+            let amp: Float = phase < 2 ? 0.08 : 0.002
+            return amp * Float(sin(2.0 * .pi * 220.0 * Double(i) / 16_000.0))
+        }
+        XCTAssertTrue(LabStream.hasVoicedSpeech(speechLike))
+    }
 }

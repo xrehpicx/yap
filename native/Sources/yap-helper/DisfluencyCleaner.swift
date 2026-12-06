@@ -199,6 +199,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         // or revert partial non-filler deletions so we never emit a half-deleted garbled fragment.
         if isJointModel {
             applySentenceAtomicRepairGate(words: words, preds: &preds)
+            applyDeletionSafetyVetoes(words: words, preds: &preds)
         }
 
         // 1) Filter kept words and apply action head (KEEP / DELETE / STRIP_COMMA / CAPITALIZE).
@@ -325,6 +326,40 @@ final class DisfluencyCleaner: @unchecked Sendable {
                     if !Self.atomicSkipFillers.contains(bare) {
                         preds[i].action = 0
                     }
+                }
+            }
+        }
+    }
+
+    private static let protectedNegations: Set<String> = [
+        "not", "never", "no", "don't", "doesn't", "didn't", "won't", "can't", "cannot",
+        "shouldn't", "wouldn't", "couldn't", "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+    ]
+
+    /// Post-condition safety vetoes on single-word neural deletions:
+    /// 1) Never drop a negation or numeric token outside an atomic whole-sentence drop.
+    /// 2) Never drop a word if doing so creates a brand-new adjacent duplicate ("going on and on" -> "going on on").
+    private func applyDeletionSafetyVetoes(words: [String], preds: inout [WordPrediction]) {
+        for i in 0..<words.count where preds[i].action == 1 {
+            // Leave multi-word contiguous deletions (e.g. whole-sentence atomic drops) alone.
+            let prevDeleted = i > 0 && preds[i - 1].action == 1
+            let nextDeleted = i + 1 < words.count && preds[i + 1].action == 1
+            if prevDeleted || nextDeleted { continue }
+
+            let bare = words[i].lowercased()
+                .replacingOccurrences(of: "’", with: "'")
+                .trimmingCharacters(in: .punctuationCharacters)
+            if Self.protectedNegations.contains(bare) || bare.contains(where: \.isNumber) {
+                preds[i].action = 0
+                continue
+            }
+            if i > 0 && i + 1 < words.count {
+                let prevBare = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                let nextBare = words[i + 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                // Allow dropping pure speech fillers ("that, like, that" -> "that that" for stutter cleanup),
+                // but never drop a real conjunction/word ("going on and on" -> "going on on").
+                if !prevBare.isEmpty && prevBare == nextBare && bare != prevBare && !Self.atomicSkipFillers.contains(bare) {
+                    preds[i].action = 0
                 }
             }
         }

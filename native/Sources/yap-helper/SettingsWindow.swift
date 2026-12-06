@@ -2167,6 +2167,10 @@ private struct SettingsView: View {
                 Text("Tidy up what I say")
                 Text("Drops filler words, follows “new line” and “scratch that”, and numbers spoken lists.")
             }
+            Toggle(isOn: binding(\.localPolish)) {
+                Text("Polish & format with local AI")
+                Text(localPolishNote)
+            }
             Toggle(isOn: binding(\.screenContext)) {
                 Text("Use what’s on screen")
                 Text("Reads the names and terms in front of you, so they come out spelled right.")
@@ -2178,6 +2182,13 @@ private struct SettingsView: View {
             Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
             Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
         }
+    }
+
+    private var localPolishNote: String {
+        if DictationRewriter.isAvailable {
+            return "Uses a local language model (LFM2.5) for grammar, formatting, and app-aware tone. Adds ~150 ms."
+        }
+        return "Needs llama-server (brew install llama.cpp). Falls back cleanly to standard formatting when unavailable."
     }
 
     private var deliveryNote: String {
