@@ -706,4 +706,85 @@ final class MeetingTests: XCTestCase {
         let afterDelete = SpeakerVoiceprintStore.deleteProfile(name: "Apo", root: root)
         XCTAssertFalse(afterDelete.contains { $0.name == "Apo" })
     }
+
+    func testMultiSampleVoiceSignaturesAndInMeetingSpeakerMerge() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-multisample-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Associate TWO distinct voice signatures (e.g. AirPods vs Studio Mic) to one speaker ("Pooja").
+        SpeakerVoiceprintStore.enroll(
+            name: "Pooja",
+            embedding: [1, 0, 0, 0],
+            sourceLabel: "Laptop mic",
+            root: root)
+        let enrolled = SpeakerVoiceprintStore.enroll(
+            name: "Pooja",
+            embedding: [0, 1, 0, 0],
+            sourceLabel: "AirPods call",
+            root: root)
+        let pooja = try XCTUnwrap(enrolled.first { $0.name == "Pooja" })
+        XCTAssertEqual(pooja.samples.count, 2)
+        XCTAssertEqual(pooja.sampleCount, 2)
+
+        // Matching against a clip close to EITHER signature recognizes "Pooja" cleanly.
+        let matchAirPods = SpeakerVoiceprintStore.match(
+            embeddings: ["SPK_A": [0.05, 0.99, 0.0, 0.0]],
+            against: enrolled)
+        XCTAssertEqual(matchAirPods["SPK_A"], "Pooja")
+
+        let matchLaptop = SpeakerVoiceprintStore.match(
+            embeddings: ["SPK_B": [0.99, 0.05, 0.0, 0.0]],
+            against: enrolled)
+        XCTAssertEqual(matchLaptop["SPK_B"], "Pooja")
+
+        // Removing one individual voice sample leaves the other intact.
+        let sampleToRemove = try XCTUnwrap(pooja.samples.first { $0.label == "AirPods call" })
+        let afterRemove = SpeakerVoiceprintStore.removeVoiceSample(
+            from: "Pooja", sampleId: sampleToRemove.id, root: root)
+        let remaining = try XCTUnwrap(afterRemove.first { $0.name == "Pooja" })
+        XCTAssertEqual(remaining.samples.count, 1)
+        XCTAssertEqual(remaining.samples.first?.label, "Laptop mic")
+
+        // Renaming SPEAKER_01 to match SPEAKER_00 in the same meeting merges them cleanly into one speaker.
+        let created = try MeetingStore.createSession(
+            title: "Sync", captureMode: .singleMic, languageMode: .english, root: root)
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .english,
+            speakers: [
+                MeetingSpeaker(id: "SPEAKER_00", displayName: "Pooja", totalSpeakingSeconds: 10, turnCount: 1, wordCount: 4, embedding: [1, 0, 0, 0]),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 2", totalSpeakingSeconds: 8, turnCount: 1, wordCount: 3, embedding: [0, 0, 1, 0]),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Pooja", start: 0, end: 5, text: "First part"),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Speaker 2", start: 5, end: 10, text: "Second part"),
+            ]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+        let merged = try XCTUnwrap(
+            try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_01", displayName: "Pooja", root: root)
+        )
+        XCTAssertEqual(merged.speakers.count, 1)
+        XCTAssertEqual(merged.speakers.first?.totalSpeakingSeconds, 18)
+        XCTAssertEqual(merged.segments.map(\.speakerId), ["SPEAKER_00", "SPEAKER_00"])
+        XCTAssertEqual(merged.segments.map(\.speakerLabel), ["Pooja", "Pooja"])
+    }
+
+    func testHistorySingleEntryDelete() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-history-del-\(UUID().uuidString.prefix(8)).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        History.append(text: "First note", raw: nil, audioSeconds: 1.0, transcribeMs: 40, delivery: "pasted", to: url)
+        History.append(text: "Secret password", raw: nil, audioSeconds: 1.0, transcribeMs: 40, delivery: "pasted", to: url)
+        History.append(text: "Third note", raw: nil, audioSeconds: 1.0, transcribeMs: 40, delivery: "pasted", to: url)
+
+        let before = History.entries(limit: 10, from: url)
+        XCTAssertEqual(before.count, 3)
+        let secret = try XCTUnwrap(before.first { $0.text == "Secret password" })
+        History.delete(secret, at: url)
+        let after = History.entries(limit: 10, from: url)
+        XCTAssertEqual(after.map(\.text), ["Third note", "First note"])
+    }
 }

@@ -649,6 +649,14 @@ final class MeetingController: @unchecked Sendable {
         recorder.recordExcludedSpan(startUptime: startUptime, endUptime: endUptime)
     }
 
+    func renameActiveTitle(_ newTitle: String) {
+        let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isRecording, !clean.isEmpty, let dir = recorder.activeSessionDirectory else { return }
+        activeTitle = clean
+        MeetingStore.saveTitleOverride(clean, in: dir)
+        onStateChange?()
+    }
+
     /// Enqueues a session directory for isolated child-process finalization (deduplicated, FIFO).
     /// Refuses to finalize a session that is currently recording.
     func finalizeSessionDirectory(_ dir: URL, config: Config) {

@@ -372,6 +372,20 @@ case "meeting-setup":
         ])
     }
 
+case "speaker-embed":
+    // speaker-embed --wav <path>
+    let rest = Array(arguments.dropFirst())
+    guard let wavPath = value(of: "--wav", in: rest) else {
+        fail("usage: speaker-embed --wav <path>")
+    }
+    runAsync {
+        let emb = try await MeetingFinalizer.extractVoiceprintEmbedding(
+            fromWAV: URL(fileURLWithPath: wavPath))
+        struct EmbedOut: Encodable { let embedding: [Float] }
+        let data = try JSONEncoder().encode(EmbedOut(embedding: emb))
+        print(String(decoding: data, as: UTF8.self))
+    }
+
 case "meeting-finalize":
     // meeting-finalize --session <dir> [--asr id] [--diarizer id] [--lang auto|en|multilingual] [--include-dictation]
     let rest = Array(arguments.dropFirst())

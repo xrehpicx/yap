@@ -52,6 +52,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
     private var meetingHUDExplicitlyShown = false
+    private var voiceSampleRecorder: Recorder?
+    private var voiceSampleTargetName: String?
+    private var voiceSampleAutoStopWork: DispatchWorkItem?
+    private var pendingNotesSaveWork: DispatchWorkItem?
+    private var pendingNotesSavePayload: (id: String, notes: String)?
+    private let notesIOQueue = DispatchQueue(label: "yap.meeting.notes.io", qos: .utility)
     private let hud = HUD()
     private let meetingHUD = MeetingHUD()
     private let editObserver = EditObserver()
@@ -142,8 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
         meetingHUD.levelProvider = { [weak self] in self?.meetingController.level ?? 0 }
         meetingHUD.onOpen = { [weak self] in
-            self?.store?.selectedMeetingId = nil
-            self?.openSettings(tab: .home)
+            self?.openActiveMeetingFromMenu()
         }
         meetingHUD.onStop = { [weak self] in self?.stopMeetingRecording() }
         meetingHUD.onMinimize = { [weak self] in self?.minimizeMeetingHUD() }
@@ -221,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        flushPendingNotesSave()
         meetingIPCServer?.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
@@ -261,6 +267,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onRenameMeetingTitle = { [weak self] id, title in
             self?.renameMeetingTitle(id: id, title: title)
         }
+        store.onRenameActiveMeetingTitle = { [weak self] title in
+            self?.meetingController.renameActiveTitle(title)
+        }
         store.onSaveMeetingNotes = { [weak self] id, notes in
             self?.saveMeetingNotes(id: id, notes: notes)
         }
@@ -275,6 +284,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onDeleteSpeakerProfile = { [weak self] name in
             self?.deleteSpeakerProfile(name: name)
+        }
+        store.onRemoveSpeakerVoiceSample = { [weak self] speakerName, sampleId in
+            self?.removeSpeakerVoiceSample(speakerName: speakerName, sampleId: sampleId)
+        }
+        store.onAttachMeetingSpeakerSample = { [weak self] speakerName, candidate, renameInMeeting in
+            self?.attachMeetingSpeakerSample(speakerName: speakerName, candidate: candidate, renameInMeeting: renameInMeeting)
+        }
+        store.onToggleRecordVoiceSample = { [weak self] speakerName in
+            self?.toggleRecordVoiceSample(for: speakerName)
+        }
+        store.onDeleteHistoryEntry = { [weak self] entry in
+            History.delete(entry)
+            self?.store?.reloadHistory()
         }
         self.store = store
 
@@ -1640,6 +1662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.activeMeetingId, meetingController.activeSessionID)
             publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
             publish(\.meetingActiveTitle, meetingController.activeTitle)
+            publish(\.meetingActiveCaptureMode, meetingController.activeCaptureMode)
             publish(\.meetingElapsedSeconds, meetingController.elapsedSeconds)
             publish(\.meetingStatusMessage, meetingController.statusMessage)
             publish(\.meetingSystemAudioWarning, meetingController.systemAudioWarning)
@@ -1720,19 +1743,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(hudToggle)
             toggleMeetingHUDMenuItem = hudToggle
 
+            menu.addItem(.separator())
+
             let stopMeeting = menuItem(
                 "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))",
                 symbol: "stop.circle.fill",
                 action: #selector(stopMeetingFromMenu))
             menu.addItem(stopMeeting)
             stopMeetingMenuItem = stopMeeting
-        } else if meetingController.isFinalizing {
-            let fin = menuItem(meetingController.statusMessage ?? "Finalizing Meeting…", symbol: "sparkles")
-            fin.isEnabled = false
-            menu.addItem(fin)
         } else {
+            let hotkeySuffix = store?.meetingHotkeyDisplay.map { " (\($0))" } ?? ""
             let startMeeting = menuItem(
-                "Record Meeting",
+                "Record Meeting\(hotkeySuffix)",
                 symbol: config.meetingCaptureMode == .dualChannel ? "person.2.wave.2" : "mic.circle",
                 action: #selector(startMeetingFromMenu))
             if #available(macOS 14.4, *) {
@@ -1743,6 +1765,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             startMeeting.toolTip = "Start a meeting note with speaker diarization (change mode in Yap Home)"
             menu.addItem(startMeeting)
+
+            if meetingController.isFinalizing {
+                let fin = menuItem(meetingController.statusMessage ?? "Finalizing previous meeting…", symbol: "sparkles")
+                fin.isEnabled = false
+                menu.addItem(fin)
+            }
+        }
+
+        let recentMeetings = (store?.meetingSessions ?? []).filter { $0.status == .completed }.prefix(5)
+        if !recentMeetings.isEmpty {
+            let mSub = NSMenu()
+            for session in recentMeetings {
+                let item = menuItem(
+                    Self.truncated(session.title, to: 42),
+                    symbol: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic",
+                    action: #selector(openMeetingFromMenu(_:)))
+                item.representedObject = session.id
+                if #available(macOS 14.4, *) {
+                    let stamp = MeetingFormatting.shortDateTime(session.createdAt)
+                    item.subtitle = "\(stamp) · \(MeetingFormatting.clock(session.durationSeconds))"
+                }
+                mSub.addItem(item)
+            }
+            let recentItem = menuItem("Recent Meetings", symbol: "note.text")
+            recentItem.submenu = mSub
+            menu.addItem(recentItem)
         }
         menu.addItem(.separator())
 
@@ -1895,7 +1943,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func copyTextToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        hud.flash(symbol: "doc.on.clipboard.fill", "Copied")
+        // Never overwrite an active dictation/hands-free pill or flash redundantly while Yap's window is active.
+        if config.hud && phase.isIdle && !speaker.isSpeaking && !NSApp.isActive {
+            hud.flash(symbol: "doc.on.clipboard.fill", "Copied")
+        }
     }
 
     @objc private func toggleFormat() {
@@ -2035,7 +2086,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingController.onSessionFinalized = { [weak self] doc in
             guard let self else { return }
             self.store?.reloadMeetings()
-            self.store?.selectMeeting(id: doc.id)
+            // Only auto-open the finalized transcript if the user is waiting on this exact meeting
+            // (never yank them away from another meeting or a new live recording).
+            if self.store?.selectedMeetingId == doc.id {
+                self.store?.selectMeeting(id: doc.id)
+            }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
                 self.hud.flash(
                     symbol: "checkmark.circle.fill",
@@ -2111,7 +2166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingHUD.show(
                 elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
                 dualChannel: meetingController.activeCaptureMode == .dualChannel,
-                title: meetingController.activeTitle)
+                title: meetingController.activeTitle,
+                systemAudioWarning: meetingController.systemAudioWarning)
         } else {
             meetingHUD.hide()
         }
@@ -2171,7 +2227,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc private func openActiveMeetingFromMenu() {
+        store?.showingSpeakerProfiles = false
         store?.selectedMeetingId = nil
+        store?.viewingLiveMeeting = meetingController.isRecording
+        openSettings(tab: .home)
+    }
+
+    @objc private func openMeetingFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        store?.showingSpeakerProfiles = false
+        store?.viewingLiveMeeting = false
+        store?.selectMeeting(id: id)
         openSettings(tab: .home)
     }
 
@@ -2179,7 +2245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if meetingController.isRecording {
             playSound(Click.release)
             stopMeetingRecording()
-        } else if !meetingController.isFinalizing {
+        } else {
             playSound(Click.press)
             _ = startMeetingRecording(title: nil)
         }
@@ -2219,7 +2285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingStartedExternally = fromExternalIPC
             meetingHUDMinimized = false
             meetingHUDExplicitlyShown = false
+            store?.showingSpeakerProfiles = false
             store?.selectedMeetingId = nil
+            store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = ""
             refresh()
             store?.reloadMeetings()
@@ -2234,8 +2302,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func stopMeetingRecording() {
         guard meetingController.isRecording else { return }
-        if let activeId = meetingController.activeSessionID, let notes = store?.activeMeetingNotes {
-            MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: activeId))
+        flushPendingNotesSave()
+        let stoppedId = meetingController.activeSessionID
+        let savedNotes = store?.activeMeetingNotes ?? ""
+        if let stoppedId {
+            MeetingStore.saveNotes(savedNotes, in: MeetingStore.sessionDirectory(id: stoppedId))
         }
         meetingStartedExternally = false
         meetingHUDMinimized = false
@@ -2244,6 +2315,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingController.stop(
             config: config,
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
+        store?.viewingLiveMeeting = false
+        if let stoppedId {
+            // Keep the just-stopped meeting open so the user can keep tidying notes while diarization runs.
+            store?.selectedMeetingNotes = savedNotes
+            store?.selectMeeting(id: stoppedId)
+        }
         updateMeetingStatusBarButton()
         refresh()
         store?.reloadMeetings()
@@ -2291,7 +2368,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func saveMeetingNotes(id: String, notes: String) {
-        MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: id))
+        pendingNotesSaveWork?.cancel()
+        pendingNotesSavePayload = (id, notes)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let payload = self.pendingNotesSavePayload else { return }
+            self.pendingNotesSavePayload = nil
+            let dir = MeetingStore.sessionDirectory(id: payload.id)
+            self.notesIOQueue.async {
+                MeetingStore.saveNotes(payload.notes, in: dir)
+            }
+        }
+        pendingNotesSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private func flushPendingNotesSave() {
+        pendingNotesSaveWork?.cancel()
+        pendingNotesSaveWork = nil
+        guard let payload = pendingNotesSavePayload else { return }
+        pendingNotesSavePayload = nil
+        MeetingStore.saveNotes(payload.notes, in: MeetingStore.sessionDirectory(id: payload.id))
     }
 
     private func saveSpeakerProfile(oldName: String?, newName: String, role: String?, notes: String?) {
@@ -2316,6 +2412,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func deleteSpeakerProfile(name: String) {
         SpeakerVoiceprintStore.deleteProfile(name: name)
         store?.reloadMeetings()
+    }
+
+    private func removeSpeakerVoiceSample(speakerName: String, sampleId: String) {
+        SpeakerVoiceprintStore.removeVoiceSample(from: speakerName, sampleId: sampleId)
+        store?.reloadMeetings()
+    }
+
+    private func attachMeetingSpeakerSample(
+        speakerName: String,
+        candidate: MeetingStore.MeetingSpeakerEmbeddingCandidate,
+        renameInMeeting: Bool
+    ) {
+        let label = "\(candidate.meetingTitle) · \(candidate.speakerLabel)"
+        SpeakerVoiceprintStore.enroll(
+            name: speakerName,
+            embedding: candidate.embedding,
+            sourceLabel: label,
+            meetingId: candidate.meetingId,
+            speakerId: candidate.speakerId)
+        if renameInMeeting {
+            _ = try? MeetingStore.renameSpeaker(
+                id: candidate.meetingId,
+                speakerId: candidate.speakerId,
+                displayName: speakerName)
+        }
+        store?.reloadMeetings()
+    }
+
+    private func toggleRecordVoiceSample(for speakerName: String) {
+        if let activeRec = voiceSampleRecorder {
+            finishVoiceSampleRecording(recorder: activeRec)
+            return
+        }
+        guard state.microphone == "granted" else {
+            store?.voiceSampleStatusMessage = "Microphone access is required to record a voice sample."
+            return
+        }
+        guard store?.isProcessingVoiceSample != true else { return }
+        let rec = Recorder()
+        rec.keepsPrepared = false
+        do {
+            try rec.start()
+        } catch {
+            store?.voiceSampleStatusMessage = "Could not start microphone: \(error.localizedDescription)"
+            return
+        }
+        voiceSampleRecorder = rec
+        voiceSampleTargetName = speakerName
+        store?.isRecordingVoiceSample = true
+        store?.voiceSampleStatusMessage = "Speak naturally for 3–8 seconds, then click Stop…"
+
+        let stopWork = DispatchWorkItem { [weak self] in
+            guard let self, let activeRec = self.voiceSampleRecorder else { return }
+            self.finishVoiceSampleRecording(recorder: activeRec)
+        }
+        voiceSampleAutoStopWork?.cancel()
+        voiceSampleAutoStopWork = stopWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: stopWork)
+    }
+
+    private func finishVoiceSampleRecording(recorder rec: Recorder) {
+        voiceSampleAutoStopWork?.cancel()
+        voiceSampleAutoStopWork = nil
+        let targetName = voiceSampleTargetName ?? ""
+        voiceSampleRecorder = nil
+        voiceSampleTargetName = nil
+        store?.isRecordingVoiceSample = false
+
+        let raw = rec.stopRaw()
+        let samples16k = Recorder.resample(raw)
+        let dur = Double(samples16k.count) / MeetingRecorder.targetSampleRate
+        guard !targetName.isEmpty, dur >= 1.5 else {
+            store?.voiceSampleStatusMessage = "Too short — please speak for at least 2 seconds."
+            return
+        }
+        store?.isProcessingVoiceSample = true
+        store?.voiceSampleStatusMessage = "Extracting voice signature…"
+
+        let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let tmpWav = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yap-voice-sample-\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: tmpWav) }
+            do {
+                let wav = try PCM16WAVFile(creating: tmpWav, sampleRate: 16_000)
+                try wav.append(floats: samples16k)
+                wav.close(sync: false)
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = ["speaker-embed", "--wav", tmpWav.path]
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+
+                struct EmbedOut: Decodable { let embedding: [Float] }
+                guard proc.terminationStatus == 0,
+                      let decoded = try? JSONDecoder().decode(EmbedOut.self, from: outData),
+                      !decoded.embedding.isEmpty
+                else {
+                    let errStr = String(decoding: errData, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw NSError(
+                        domain: "Yap", code: 25,
+                        userInfo: [NSLocalizedDescriptionKey: errStr.isEmpty ? "Could not extract voice signature." : errStr])
+                }
+
+                let label = String(format: "Recorded sample (%.0f s)", dur)
+                SpeakerVoiceprintStore.enroll(
+                    name: targetName,
+                    embedding: decoded.embedding,
+                    sourceLabel: label)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.store?.isProcessingVoiceSample = false
+                    self.store?.voiceSampleStatusMessage = nil
+                    self.store?.reloadMeetings()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.store?.isProcessingVoiceSample = false
+                    self.store?.voiceSampleStatusMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     @objc private func openHomeTab() {

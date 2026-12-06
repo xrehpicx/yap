@@ -46,6 +46,7 @@ final class HUD {
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
+        panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let host = FirstClickHostingView(rootView: HUDView(model: model))
@@ -198,12 +199,21 @@ private struct Pill: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(Palette.accent)
                 HStack(spacing: 6) {
-                    Text(title).fontWeight(.semibold)
-                    if let detail { Text(detail).foregroundStyle(ink.opacity(0.5)) }
+                    Text(title)
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let detail {
+                        Text(detail)
+                            .foregroundStyle(ink.opacity(0.5))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(ink)
-                .fixedSize()
+                .frame(maxWidth: 300, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 14)
@@ -257,6 +267,7 @@ private struct StopButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .help("Stop and paste")
         .accessibilityLabel("Stop and paste")
     }
 }
@@ -378,7 +389,7 @@ final class MeetingHUD {
 
     init() {
         panel = MeetingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 264, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: 296, height: 48),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -386,6 +397,7 @@ final class MeetingHUD {
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
+        panel.allowsToolTipsWhenApplicationIsInactive = true
         // Handled explicitly via screen-coordinate drag gesture so click-to-open and smooth drag never conflict.
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -411,10 +423,11 @@ final class MeetingHUD {
         }
     }
 
-    func show(elapsed: String, dualChannel: Bool, title: String) {
+    func show(elapsed: String, dualChannel: Bool, title: String, systemAudioWarning: Bool = false) {
         model.elapsed = elapsed
         model.dualChannel = dualChannel
         model.title = title
+        model.systemAudioWarning = systemAudioWarning
         model.visible = true
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
@@ -425,9 +438,10 @@ final class MeetingHUD {
             } else {
                 let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
                 let visible = screen?.visibleFrame ?? .zero
+                // Sit slightly below top-right macOS Notification Center banners.
                 let defaultOrigin = NSPoint(
                     x: visible.maxX - panel.frame.width - 14,
-                    y: visible.maxY - panel.frame.height - 10)
+                    y: visible.maxY - panel.frame.height - 68)
                 panel.setFrameOrigin(Self.clampedOrigin(defaultOrigin, panelSize: panel.frame.size, visibleFrames: visibleFrames))
             }
             panel.orderFrontRegardless()
@@ -520,6 +534,7 @@ final class MeetingHUDModel: ObservableObject {
     @Published var elapsed = "00:00"
     @Published var dualChannel = true
     @Published var title = ""
+    @Published var systemAudioWarning = false
     var levelProvider: (() -> Float)?
     var onOpen: (() -> Void)?
     var onStop: (() -> Void)?
@@ -552,18 +567,27 @@ private struct MeetingChip: View {
     @State private var bodyHovering = false
     @State private var minimizeHovering = false
     @State private var stopHovering = false
+    @State private var confirmingStop = false
+    @State private var stopResetWork: DispatchWorkItem?
 
     var body: some View {
         let ink = Palette.ink(scheme)
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let borderAccent = model.systemAudioWarning ? Color.orange : Color.red
         HStack(spacing: 7) {
             HStack(spacing: 6.5) {
                 DragGrip(ink: ink, highlighted: bodyHovering)
-                TimelineView(.animation(minimumInterval: 0.5)) { ctx in
-                    let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
-                    Circle()
-                        .fill(Color.red.opacity(pulse))
-                        .frame(width: 7, height: 7)
+                if model.systemAudioWarning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.orange)
+                } else {
+                    TimelineView(.animation(minimumInterval: 0.5)) { ctx in
+                        let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
+                        Circle()
+                            .fill(Color.red.opacity(pulse))
+                            .frame(width: 7, height: 7)
+                    }
                 }
                 Image(systemName: model.dualChannel ? "person.2.wave.2.fill" : "mic.fill")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -585,14 +609,21 @@ private struct MeetingChip: View {
                         model.onDragEnded?(NSEvent.mouseLocation)
                     }
             )
-            .help(model.title.isEmpty ? "Drag to move · Click to open Meeting Note" : "\(model.title) · Drag to move, click to open")
+            .help(
+                model.systemAudioWarning
+                    ? "Call audio is silent — click to fix permission or drag to move"
+                    : (model.title.isEmpty
+                        ? "Drag to move · Click to open Meeting Note"
+                        : "\(model.title) · Drag to move, click to open")
+            )
 
             Rectangle()
                 .fill(ink.opacity(0.14))
                 .frame(width: 0.5, height: 14)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Button {
+                    cancelStopConfirm()
                     model.onMinimize?()
                 } label: {
                     ZStack {
@@ -611,22 +642,41 @@ private struct MeetingChip: View {
                 .accessibilityLabel("Minimize Meeting Indicator to Menu Bar")
 
                 Button {
-                    model.onStop?()
-                } label: {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(Color.red)
-                            .frame(width: 8, height: 8)
+                    if confirmingStop {
+                        cancelStopConfirm()
+                        model.onStop?()
+                    } else {
+                        armStopConfirm()
                     }
-                    .frame(width: 21, height: 21)
+                } label: {
+                    Group {
+                        if confirmingStop {
+                            Text("Stop?")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .frame(height: 21)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color.red)
+                                )
+                        } else {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                            }
+                            .frame(width: 21, height: 21)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { stopHovering = $0 }
-                .help("Stop Meeting Recording")
-                .accessibilityLabel("Stop Meeting Recording")
+                .help(confirmingStop ? "Click again to stop recording" : "Stop Meeting Recording (click twice to confirm)")
+                .accessibilityLabel(confirmingStop ? "Confirm stop meeting recording" : "Stop Meeting Recording")
             }
         }
         .padding(.leading, 9)
@@ -635,11 +685,31 @@ private struct MeetingChip: View {
         .background(Palette.paper(scheme), in: shape)
         .overlay(
             shape.strokeBorder(
-                Color.red.opacity(scheme == .dark ? 0.36 : 0.28),
+                borderAccent.opacity(scheme == .dark ? 0.40 : 0.30),
                 lineWidth: 0.75
             )
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.38 : 0.16), radius: 10, y: 4)
+        .animation(.snappy(duration: 0.18), value: confirmingStop)
+        .onChange(of: model.visible) { _, visible in
+            if !visible { cancelStopConfirm() }
+        }
+    }
+
+    private func armStopConfirm() {
+        confirmingStop = true
+        stopResetWork?.cancel()
+        let work = DispatchWorkItem {
+            confirmingStop = false
+        }
+        stopResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func cancelStopConfirm() {
+        stopResetWork?.cancel()
+        stopResetWork = nil
+        confirmingStop = false
     }
 }
 

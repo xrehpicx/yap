@@ -43,8 +43,9 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(dismissedUpdateTag, forKey: AppStore.dismissedUpdateKey)
         }
     }
-    /// Set to scroll Settings to the Updates section; cleared once it has scrolled.
+    /// Set to scroll Settings to a specific section; cleared once it has scrolled.
     @Published var focusUpdatesPending = false
+    @Published var focusSettingsAnchor: String? = nil
 
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
@@ -52,19 +53,26 @@ final class AppStore: ObservableObject {
     @Published var activeMeetingId: String? = nil
     @Published var finalizingMeetingIds: Set<String> = []
     @Published var meetingActiveTitle: String = ""
+    @Published var meetingActiveCaptureMode: MeetingCaptureMode = .dualChannel
     @Published var meetingElapsedSeconds: Double = 0
     @Published var meetingStatusMessage: String? = nil
     @Published var meetingSystemAudioWarning: Bool = false
     @Published var meetingLiveSegments: [MeetingSegment] = []
     @Published var activeMeetingNotes: String = ""
+    @Published var viewingLiveMeeting: Bool = false
+    @Published var showingSpeakerProfiles: Bool = false
     @Published var meetingModelsReady: Bool = MeetingModelsSetup.isReady
     @Published var isSettingUpMeetingModels: Bool = false
     @Published var meetingSetupMessage: String? = nil
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []
     @Published private(set) var speakerMeetingCounts: [String: Int] = [:]
+    @Published var isRecordingVoiceSample: Bool = false
+    @Published var isProcessingVoiceSample: Bool = false
+    @Published var voiceSampleStatusMessage: String? = nil
     @Published var selectedMeetingId: String? = nil
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
+    @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
     @Published var selectedMeetingNotes: String = ""
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     private var meetingLoadGeneration: UInt64 = 0
@@ -96,11 +104,16 @@ final class AppStore: ObservableObject {
     var onRefinalizeMeeting: ((String) -> Void)?
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
     var onRenameMeetingTitle: ((String, String) -> Void)?
+    var onRenameActiveMeetingTitle: ((String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
     var onSetupMeetingModels: (() -> Void)?
     var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?) -> Void)?
     var onClearSpeakerVoiceprint: ((_ name: String) -> Void)?
     var onDeleteSpeakerProfile: ((_ name: String) -> Void)?
+    var onRemoveSpeakerVoiceSample: ((_ speakerName: String, _ sampleId: String) -> Void)?
+    var onAttachMeetingSpeakerSample: ((_ speakerName: String, _ candidate: MeetingStore.MeetingSpeakerEmbeddingCandidate, _ renameInMeeting: Bool) -> Void)?
+    var onToggleRecordVoiceSample: ((_ speakerName: String) -> Void)?
+    var onDeleteHistoryEntry: ((HistoryEntry) -> Void)?
 
     init(config: Config, state: DaemonState) {
         self.config = config
@@ -154,13 +167,16 @@ final class AppStore: ObservableObject {
             }
             let doc: MeetingTranscriptDocument?
             let notes: String
+            let liveSegs: [MeetingSegment]
             if let currentSel {
                 let dir = MeetingStore.sessionDirectory(id: currentSel)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
+                liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
             } else {
                 doc = nil
                 notes = ""
+                liveSegs = []
             }
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
@@ -175,8 +191,11 @@ final class AppStore: ObservableObject {
                 }
                 if self.selectedMeetingId == currentSel {
                     self.selectedMeetingDocument = doc
-                    if currentSel != nil {
+                    self.selectedMeetingLiveSegments = liveSegs
+                    if currentSel != nil && self.selectedMeetingNotes.isEmpty && !notes.isEmpty {
                         self.selectedMeetingNotes = notes
+                    } else if currentSel == nil {
+                        self.selectedMeetingNotes = ""
                     }
                 }
             }
@@ -192,12 +211,28 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func availableSpeakerEmbeddingCandidates(
+        completion: @escaping ([MeetingStore.MeetingSpeakerEmbeddingCandidate]) -> Void
+    ) {
+        meetingIOQueue.async {
+            let candidates = MeetingStore.availableSpeakerEmbeddingCandidates()
+            DispatchQueue.main.async {
+                completion(candidates)
+            }
+        }
+    }
+
     func selectMeeting(id: String?) {
         meetingLoadGeneration &+= 1
         let gen = meetingLoadGeneration
         selectedMeetingId = id
+        if id != nil {
+            viewingLiveMeeting = false
+            showingSpeakerProfiles = false
+        }
         guard let id else {
             selectedMeetingDocument = nil
+            selectedMeetingLiveSegments = []
             selectedMeetingNotes = ""
             return
         }
@@ -205,9 +240,11 @@ final class AppStore: ObservableObject {
             let dir = MeetingStore.sessionDirectory(id: id)
             let doc = MeetingStore.loadTranscript(in: dir)
             let notes = MeetingStore.loadNotes(in: dir)
+            let liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
                 self.selectedMeetingDocument = doc
+                self.selectedMeetingLiveSegments = liveSegs
                 self.selectedMeetingNotes = notes
             }
         }
@@ -491,7 +528,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         hosting.safeAreaRegions = []
         window.contentViewController = hosting
         window.contentMinSize = NSSize(width: 580, height: 340)
-        window.contentMaxSize = NSSize(width: 920, height: 640)
+        window.contentMaxSize = NSSize(width: 1280, height: 900)
         window.setContentSize(Self.defaultSize)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -1351,16 +1388,31 @@ private struct HomeView: View {
     }
 
     private var showsNotetaker: Bool {
-        if store.isRecordingMeeting || store.isFinalizingMeeting { return true }
-        guard status == .ready else { return false }
-        return !store.historyEntries.isEmpty || !store.meetingSessions.isEmpty
+        if store.isRecordingMeeting || store.isFinalizingMeeting || store.selectedMeetingId != nil || store.showingSpeakerProfiles {
+            return true
+        }
+        switch status {
+        case .needsAccessibility, .needsMicrophone, .fnKeyTaken, .modelFailed:
+            return false
+        case .ready, .listening, .transcribing, .loading, .off:
+            return !store.historyEntries.isEmpty || !store.meetingSessions.isEmpty
+        }
+    }
+
+    /// True when the user is actively inside a meeting (live recording, finalizing, or reviewing
+    /// a saved transcript) so the right pane upgrades from dictation stats to a side-by-side Notes pad.
+    private var isInMeetingFocusWorkspace: Bool {
+        guard showsNotetaker, !store.showingSpeakerProfiles else { return false }
+        if store.isRecordingMeeting && store.viewingLiveMeeting { return true }
+        if store.selectedMeetingId != nil { return true }
+        return false
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 if showsNotetaker {
-                    HomeNotetakerView(store: store)
+                    HomeNotetakerView(store: store, sideBySideNotesActive: isInMeetingFocusWorkspace)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
@@ -1368,25 +1420,35 @@ private struct HomeView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                bottomBar
+                if !isInMeetingFocusWorkspace {
+                    bottomBar
+                }
             }
             .animation(.snappy(duration: 0.24), value: showsNotetaker)
             .animation(.snappy(duration: 0.28), value: title)
 
-            Stage {
-                if store.needsPermission {
-                    PermissionsStage(store: store, leads: false).transition(.opacity)
-                } else if store.historyEntries.isEmpty {
-                    DictationStage(store: store, scripted: false).transition(.opacity)
-                } else {
-                    RecentStage(store: store).transition(.opacity)
+            if isInMeetingFocusWorkspace {
+                MeetingSideNotesPane(store: store)
+                    .frame(width: 288)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .transition(.opacity)
+            } else {
+                Stage {
+                    if store.needsPermission {
+                        PermissionsStage(store: store, leads: false).transition(.opacity)
+                    } else if store.historyEntries.isEmpty {
+                        DictationStage(store: store, scripted: false).transition(.opacity)
+                    } else {
+                        RecentStage(store: store).transition(.opacity)
+                    }
                 }
+                .frame(width: 288)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+                .animation(.snappy(duration: 0.3), value: store.needsPermission)
+                .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
             }
-            .frame(width: 288)
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
-            .animation(.snappy(duration: 0.3), value: store.needsPermission)
-            .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
         }
     }
 
@@ -1427,6 +1489,7 @@ private struct HomeView: View {
     private var bottomBar: some View {
         HStack(spacing: 8) {
             Button {
+                store.focusSettingsAnchor = "hotkey"
                 store.selectedTab = .settings
             } label: {
                 HStack(spacing: 7) {
@@ -1442,6 +1505,7 @@ private struct HomeView: View {
             Spacer(minLength: 4)
 
             Button {
+                store.focusSettingsAnchor = "model"
                 store.selectedTab = .settings
             } label: {
                 HStack(spacing: 6) {
@@ -2011,16 +2075,25 @@ private struct HistoryView: View {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
+                    LazyVStack(alignment: .leading, spacing: 1, pinnedViews: [.sectionHeaders]) {
                         ForEach(days) { day in
-                            Text(day.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 10)
-                                .padding(.top, day.id == days.first?.id ? 2 : 14)
-                                .padding(.bottom, 4)
-                            ForEach(day.items) { item in
-                                HistoryRow(item: item) { store.onCopyText?($0) }
+                            Section {
+                                ForEach(day.items) { item in
+                                    HistoryRow(
+                                        item: item,
+                                        onCopy: { store.onCopyText?($0) },
+                                        onDelete: { store.onDeleteHistoryEntry?(item.entry) }
+                                    )
+                                }
+                            } header: {
+                                Text(day.title)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, 10)
+                                    .padding(.top, day.id == days.first?.id ? 2 : 12)
+                                    .padding(.bottom, 4)
+                                    .background(Surface.windowTint(scheme))
                             }
                         }
                     }
@@ -2114,6 +2187,7 @@ private struct HistoryView: View {
 private struct HistoryRow: View {
     let item: HistoryItem
     let onCopy: (String) -> Void
+    let onDelete: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
     @State private var copied = false
@@ -2150,19 +2224,35 @@ private struct HistoryRow: View {
                     .foregroundStyle(.tertiary)
             }
 
-            Button {
-                copy(item.entry.text)
-            } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(copied ? Palette.accent : Color.secondary)
-                    .frame(width: 22, height: 20)
-                    .contentShape(Rectangle())
+            HStack(spacing: 2) {
+                Button {
+                    copy(item.entry.text)
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(copied ? Palette.accent : Color.secondary)
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Copy")
+                .accessibilityLabel("Copy")
+
+                Button {
+                    onDelete()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete dictation")
+                .accessibilityLabel("Delete dictation")
             }
-            .buttonStyle(.plain)
             .opacity(hovering || copied ? 1 : 0)
-            .help("Copy")
-            .accessibilityLabel("Copy")
+            .allowsHitTesting(hovering || copied)
         }
         .padding(.leading, 10)
         .padding(.trailing, 6)
@@ -2179,6 +2269,8 @@ private struct HistoryRow: View {
             if let raw = item.entry.raw, raw != item.entry.text {
                 Button("Copy What Was Heard") { copy(raw) }
             }
+            Divider()
+            Button("Delete", role: .destructive) { onDelete() }
         }
     }
 
@@ -2212,8 +2304,9 @@ private struct SettingsView: View {
             let horizontalInset = max(0, (geo.size.width - 640) / 2)
             ScrollViewReader { proxy in
                 Form {
-                    hotkeySection
-                    modelSection
+                    hotkeySection.id("hotkey")
+                    modelSection.id("model")
+                    meetingsSection.id("meetings")
                     textSection
                     feedbackSection
                     autoSendSection
@@ -2226,20 +2319,79 @@ private struct SettingsView: View {
                 .scrollContentBackground(.hidden)
                 .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onAppear { scrollToUpdatesIfAsked(proxy) }
-                .onChange(of: store.focusUpdatesPending) { scrollToUpdatesIfAsked(proxy) }
+                .onAppear { scrollToPendingSection(proxy) }
+                .onChange(of: store.focusUpdatesPending) { scrollToPendingSection(proxy) }
+                .onChange(of: store.focusSettingsAnchor) { scrollToPendingSection(proxy) }
             }
         }
     }
 
     private static let updatesAnchor = "updates"
 
-    private func scrollToUpdatesIfAsked(_ proxy: ScrollViewProxy) {
-        guard store.focusUpdatesPending else { return }
+    private func scrollToPendingSection(_ proxy: ScrollViewProxy) {
+        let target: String?
+        if store.focusUpdatesPending {
+            target = Self.updatesAnchor
+        } else {
+            target = store.focusSettingsAnchor
+        }
+        guard let target else { return }
         // After this layout pass, so the section has a place to scroll to.
         DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(Self.updatesAnchor, anchor: .top) }
+            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
             store.focusUpdatesPending = false
+            store.focusSettingsAnchor = nil
+        }
+    }
+
+    private var meetingsSection: some View {
+        Section {
+            Picker("Default capture mode", selection: Binding(
+                get: { store.config.meetingCaptureMode },
+                set: { mode in store.updateConfig { $0.meetingCaptureMode = mode } }
+            )) {
+                Text("Online Call (Mic + Call Audio)").tag(MeetingCaptureMode.dualChannel)
+                Text("Room Mic (Single Microphone)").tag(MeetingCaptureMode.singleMic)
+            }
+
+            Picker("Transcription language", selection: Binding(
+                get: { store.config.meetingLanguage },
+                set: { lang in store.updateConfig { $0.meetingLanguage = lang } }
+            )) {
+                Text("Auto").tag(MeetingLanguageMode.auto)
+                Text("English").tag(MeetingLanguageMode.english)
+                Text("Hinglish / Multilingual").tag(MeetingLanguageMode.multilingual)
+            }
+
+            Toggle(isOn: binding(\.meetingExcludeDictation)) {
+                Text("Keep my dictations out of transcripts")
+                Text("Automatically excludes words you dictate with \(store.hotkeyDisplay) during a meeting.")
+            }
+
+            LabeledContent {
+                if store.meetingModelsReady {
+                    Label("Ready", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.green)
+                } else if store.isSettingUpMeetingModels {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(store.meetingSetupMessage ?? "Downloading…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button("Download Models") {
+                        store.onSetupMeetingModels?()
+                    }
+                    .buttonStyle(MatteButtonStyle())
+                }
+            } label: {
+                Text("Speaker diarization models")
+                Text("NVIDIA Nemotron 3 + WeSpeaker voiceprints run locally on this Mac.")
+            }
+        } header: {
+            Text("Meetings")
         }
     }
 
@@ -2427,7 +2579,10 @@ private struct SettingsView: View {
 
     private var feedbackSection: some View {
         Section("Feedback") {
-            Toggle("Show the pill while dictating", isOn: binding(\.hud))
+            Toggle(isOn: binding(\.hud)) {
+                Text("Show floating indicators")
+                Text("Shows the dictation pill and the draggable meeting recording chip.")
+            }
             Toggle("Play sounds", isOn: binding(\.sounds))
             Toggle(isOn: binding(\.history)) {
                 Text("Keep a history")

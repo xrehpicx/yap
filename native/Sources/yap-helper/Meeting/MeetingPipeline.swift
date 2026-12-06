@@ -296,11 +296,25 @@ enum MeetingDiarizerRunner {
                 probs: offProbs, frameCount: offFrames, totalSpeakers: cfg.numSpeakers,
                 activeSlots: offActiveSlots, frameDurationSeconds: dt)
             var embMap: [String: [Float]] = [:]
-            if hasEmbedder && matrix.numSpeakers >= 2 {
-                let verified = await verifyLongTurnsWithEmbeddings(
-                    audio: audio, matrix: matrix, embedManager: embedManager)
-                matrix = verified.matrix
-                embMap = verified.embeddings
+            if hasEmbedder {
+                if matrix.numSpeakers >= 2 {
+                    let verified = await verifyLongTurnsWithEmbeddings(
+                        audio: audio, matrix: matrix, embedManager: embedManager)
+                    matrix = verified.matrix
+                    embMap = verified.embeddings
+                } else if matrix.numSpeakers == 1 {
+                    let clean = extractCleanConcatenatedSpeech(
+                        audio: audio,
+                        probs: matrix.probabilities,
+                        frameCount: matrix.numFrames,
+                        numSpeakers: 1,
+                        targetSlot: 0,
+                        frameSeconds: matrix.frameDurationSeconds,
+                        maxSeconds: 12.0)
+                    if let emb = await embedConcatenatedAudio(clean.samples, using: embedManager) {
+                        embMap[String(format: "SPEAKER_%02d", 0)] = emb
+                    }
+                }
             }
             let segs = extractHysteresisSegments(from: matrix)
             return MeetingDiarizationOutput(
@@ -2001,6 +2015,9 @@ enum MeetingFinalizer {
                 break
             }
         }
+        if let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir) {
+            title = overrideTitle
+        }
 
         var resolvedOpts = options
         resolvedOpts.languageMode = languageMode
@@ -2084,5 +2101,39 @@ enum MeetingFinalizer {
             try await Transcriber(model: .fluidPro).load { msg in progress?(msg) }
         }
         progress?("Meeting models ready")
+    }
+
+    /// Extracts an L2-normalized WeSpeaker voiceprint embedding from a 16 kHz mono WAV clip
+    /// (used by `yap-helper speaker-embed` when adding a recorded voice signature sample).
+    static func extractVoiceprintEmbedding(fromWAV wavURL: URL) async throws -> [Float] {
+        let samples = try PCM16WAVFile.readFloats(from: wavURL)
+        let dur = Double(samples.count) / 16_000.0
+        guard dur >= 1.5 else {
+            throw NSError(
+                domain: "Yap", code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "Voice sample is too short (\(String(format: "%.1f", dur)) s). Please speak for at least 2 seconds."])
+        }
+        guard MeetingASRRunner.hasSpeechEnergy(samples, thresholdRMS: 0.006) else {
+            throw NSError(
+                domain: "Yap", code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "No clear speech detected in the voice sample. Check your microphone and try again."])
+        }
+        let embedManager = OfflineDiarizerManager(config: .default)
+        try await embedManager.prepareModels()
+        let embs = try await embedManager.embedSpans(
+            audioSource: ArrayAudioSampleSource(samples: samples),
+            spans: [0.0..<min(dur, 12.0)])
+        guard let first = embs.first, !first.isEmpty else {
+            throw NSError(
+                domain: "Yap", code: 23,
+                userInfo: [NSLocalizedDescriptionKey: "Could not extract a voice signature from that clip."])
+        }
+        let unit = SpeakerVoiceprintStore.normalize(first)
+        guard !unit.isEmpty else {
+            throw NSError(
+                domain: "Yap", code: 24,
+                userInfo: [NSLocalizedDescriptionKey: "Voice signature was degenerate; please try recording again."])
+        }
+        return unit
     }
 }

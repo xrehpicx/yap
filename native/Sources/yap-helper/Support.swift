@@ -468,6 +468,26 @@ enum History {
         try? FileManager.default.removeItem(at: url)
     }
 
+    /// Deletes a single matching dictation entry from `history.jsonl` cleanly.
+    static func delete(_ entry: HistoryEntry, at url: URL = Paths.history) {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let decoder = JSONDecoder()
+        var removed = false
+        let kept = text.split(separator: "\n", omittingEmptySubsequences: true).filter { line in
+            if removed { return true }
+            if let decoded = try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)),
+               decoded.at == entry.at && decoded.text == entry.text
+            {
+                removed = true
+                return false
+            }
+            return true
+        }
+        guard removed else { return }
+        let out = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+        try? Data(out.utf8).write(to: url, options: .atomic)
+    }
+
     /// `raw` is the model's output, recorded only when formatting changed it.
     static func append(
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,

@@ -1,14 +1,92 @@
 import AppKit
 import SwiftUI
 
-/// Native SwiftUI Meeting Notetaker workspace rendered directly inside Yap's Home left canvas:
-/// - Sleek quick-start composer card (optional title, Online Call vs Room Mic, Auto/English/Hinglish)
-/// - Full-width scrollable saved meeting library with crash-recovery badges and delete confirmation
-/// - Live recording view with audio meters, auto-scrolling provisional transcript, and Granola-style Notes scratchpad
-/// - Saved meeting detail view with inline title editing, speaker filter/rename chips (auto-focused + Esc cancel),
-///   search with match count, hover-to-copy turns, Notes tab, and Markdown copy / Finder reveal
+/// Side-by-side Notes scratchpad rendered in HomeView's right pane while a meeting is live,
+/// finalizing, or open for review — so you can read the transcript and write/dictate notes together.
+struct MeetingSideNotesPane: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    private var isLive: Bool {
+        store.isRecordingMeeting && store.viewingLiveMeeting
+    }
+
+    private var notesBinding: Binding<String> {
+        if isLive {
+            return Binding(
+                get: { store.activeMeetingNotes },
+                set: { next in
+                    store.activeMeetingNotes = next
+                    if let id = store.activeMeetingId {
+                        store.onSaveMeetingNotes?(id, next)
+                    }
+                }
+            )
+        }
+        return Binding(
+            get: { store.selectedMeetingNotes },
+            set: { next in
+                store.selectedMeetingNotes = next
+                if let id = store.selectedMeetingId {
+                    store.onSaveMeetingNotes?(id, next)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("Notes")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("Auto-saved")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: notesBinding)
+                    .font(.system(size: 12.5))
+                    .scrollContentBackground(.hidden)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if notesBinding.wrappedValue.isEmpty {
+                    Text(
+                        isLive
+                            ? "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
+                            : "Add notes, decisions, or action items for this meeting…"
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(shape.fill(Surface.card(scheme)))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+    }
+}
+
+/// Native SwiftUI Meeting Notetaker workspace rendered directly inside Yap's Home left canvas.
 struct HomeNotetakerView: View {
     @ObservedObject var store: AppStore
+    var sideBySideNotesActive: Bool = false
     @Environment(\.colorScheme) private var scheme
 
     private enum LivePane: String, CaseIterable {
@@ -22,10 +100,12 @@ struct HomeNotetakerView: View {
     }
 
     @State private var newTitle = ""
+    @State private var librarySearchQuery = ""
     @State private var livePane: LivePane = .transcript
     @State private var detailPane: DetailPane = .transcript
 
     @State private var searchQuery = ""
+    @FocusState private var transcriptSearchFocused: Bool
     @State private var selectedSpeakerFilter: String? = nil
 
     @State private var editingSpeakerId: String? = nil
@@ -33,7 +113,6 @@ struct HomeNotetakerView: View {
     @State private var highlightedSuggestionIndex: Int = -1
     @FocusState private var speakerFieldFocused: Bool
 
-    @State private var showingSpeakerProfiles = false
     @State private var selectedProfileName: String? = nil
     @State private var profileReturnMeetingId: String? = nil
     @State private var isCreatingNewProfile = false
@@ -44,12 +123,22 @@ struct HomeNotetakerView: View {
     @State private var profileMeetings: [MeetingSessionRecord] = []
     @State private var hoveredProfileId: String? = nil
     @State private var pendingDeleteProfileName: String? = nil
+    @State private var pendingResetVoiceprint: SpeakerVoiceprintStore.Entry? = nil
+    @State private var confirmUnsavedProfileExit = false
+    @State private var profileSavedFlash = false
+    @State private var showAddSampleFromMeeting = false
+    @State private var sampleCandidates: [MeetingStore.MeetingSpeakerEmbeddingCandidate] = []
+    @State private var renameCandidateInMeeting = true
+    @FocusState private var profileNameFocused: Bool
 
     @State private var editingTitle = false
+    @State private var editingLiveTitle = false
     @State private var draftTitle = ""
     @FocusState private var titleFieldFocused: Bool
 
+    @State private var copiedMeetingFeedback = false
     @State private var pendingDeleteSession: MeetingSessionRecord? = nil
+    @State private var pendingRetranscribeId: String? = nil
     @State private var hoveredMeetingId: String? = nil
     @State private var hoveredSegmentId: String? = nil
 
@@ -69,9 +158,9 @@ struct HomeNotetakerView: View {
                 permissionWarningBanner
             }
 
-            if store.isRecordingMeeting && (store.selectedMeetingId == nil || store.selectedMeetingId == store.activeMeetingId) && !showingSpeakerProfiles {
+            if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
                 liveRecordingCanvas
-            } else if showingSpeakerProfiles {
+            } else if store.showingSpeakerProfiles {
                 if selectedProfileName != nil || isCreatingNewProfile {
                     speakerProfileEditorCanvas
                 } else {
@@ -96,7 +185,7 @@ struct HomeNotetakerView: View {
             store.reloadMeetings()
         }
         .alert(
-            "Delete meeting note?",
+            "Move meeting note to Trash?",
             isPresented: Binding(
                 get: { pendingDeleteSession != nil },
                 set: { if !$0 { pendingDeleteSession = nil } }
@@ -104,12 +193,28 @@ struct HomeNotetakerView: View {
             presenting: pendingDeleteSession
         ) { session in
             Button("Cancel", role: .cancel) { pendingDeleteSession = nil }
-            Button("Delete", role: .destructive) {
+            Button("Move to Trash", role: .destructive) {
                 store.onDeleteMeeting?(session.id)
                 pendingDeleteSession = nil
             }
         } message: { session in
-            Text("“\(session.title)” along with its recorded audio, transcript, and notes will be permanently removed from this Mac.")
+            Text("“\(session.title)” (audio, transcript, and notes) will be moved to the Trash.")
+        }
+        .alert(
+            "Re-transcribe this meeting?",
+            isPresented: Binding(
+                get: { pendingRetranscribeId != nil },
+                set: { if !$0 { pendingRetranscribeId = nil } }
+            ),
+            presenting: pendingRetranscribeId
+        ) { meetingId in
+            Button("Cancel", role: .cancel) { pendingRetranscribeId = nil }
+            Button("Re-transcribe") {
+                store.onRefinalizeMeeting?(meetingId)
+                pendingRetranscribeId = nil
+            }
+        } message: { _ in
+            Text("Re-runs diarization and speech recognition on the saved audio using your current language settings. Your Notes scratchpad is kept.")
         }
         .alert(
             "Delete speaker profile?",
@@ -129,7 +234,35 @@ struct HomeNotetakerView: View {
                 pendingDeleteProfileName = nil
             }
         } message: { profileName in
-            Text("“\(profileName)” and their saved voiceprint will be removed. Existing meeting transcripts keep their labels.")
+            Text("“\(profileName)” and all saved voice signatures will be removed. Existing meeting transcripts keep their labels.")
+        }
+        .alert(
+            "Reset all voice signatures?",
+            isPresented: Binding(
+                get: { pendingResetVoiceprint != nil },
+                set: { if !$0 { pendingResetVoiceprint = nil } }
+            ),
+            presenting: pendingResetVoiceprint
+        ) { entry in
+            Button("Cancel", role: .cancel) { pendingResetVoiceprint = nil }
+            Button("Reset All", role: .destructive) {
+                store.onClearSpeakerVoiceprint?(entry.name)
+                pendingResetVoiceprint = nil
+            }
+        } message: { entry in
+            Text("Clears all \(entry.sampleCount) saved voice \(entry.sampleCount == 1 ? "signature" : "signatures") for “\(entry.name)”. Profile name, role, and notes are kept.")
+        }
+        .alert("Save changes to speaker profile?", isPresented: $confirmUnsavedProfileExit) {
+            Button("Save") {
+                saveCurrentSpeakerProfile()
+                exitSpeakerProfileEditor()
+            }
+            Button("Discard", role: .destructive) {
+                exitSpeakerProfileEditor()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You have unsaved edits to this speaker’s profile.")
         }
     }
 
@@ -137,10 +270,46 @@ struct HomeNotetakerView: View {
 
     private var libraryCanvas: some View {
         VStack(alignment: .leading, spacing: 0) {
-            composerCard
+            if store.isRecordingMeeting {
+                // Active recording return banner when browsing past meetings mid-call.
+                Button {
+                    store.selectedMeetingId = nil
+                    store.viewingLiveMeeting = true
+                } label: {
+                    let bannerShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    HStack(spacing: 8) {
+                        Circle().fill(Color.red).frame(width: 7, height: 7)
+                        Text("Recording \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        if !store.meetingActiveTitle.isEmpty {
+                            Text("· \(store.meetingActiveTitle)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text("Return")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Palette.accent)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Palette.accent)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(bannerShape.fill(Color.red.opacity(scheme == .dark ? 0.16 : 0.09)))
+                    .overlay(bannerShape.strokeBorder(Color.red.opacity(0.32), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
-                .padding(.bottom, store.meetingModelsReady ? 10 : 8)
+                .padding(.bottom, 8)
+            } else {
+                composerCard
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, store.meetingModelsReady ? 10 : 8)
+            }
 
             if !store.meetingModelsReady {
                 meetingSetupBanner
@@ -150,6 +319,12 @@ struct HomeNotetakerView: View {
 
             let savedSessions = store.meetingSessions.filter {
                 $0.id != store.activeMeetingId && $0.status != .recording
+            }
+            let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let visibleSessions = libQuery.isEmpty ? savedSessions : savedSessions.filter { rec in
+                rec.title.localizedCaseInsensitiveContains(libQuery)
+                    || rec.previewText.localizedCaseInsensitiveContains(libQuery)
+                    || MeetingFormatting.shortDateTime(rec.createdAt).localizedCaseInsensitiveContains(libQuery)
             }
 
             if savedSessions.isEmpty {
@@ -197,10 +372,51 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
 
+                if savedSessions.count >= 3 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        TextField("Search meetings…", text: $librarySearchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .onExitCommand { librarySearchQuery = "" }
+                        if !librarySearchQuery.isEmpty {
+                            Button {
+                                librarySearchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Surface.control(scheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                }
+
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        ForEach(savedSessions) { session in
-                            meetingLibraryRow(session)
+                        if visibleSessions.isEmpty {
+                            Text("No meetings match “\(libQuery)”.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 20)
+                        } else {
+                            ForEach(visibleSessions) { session in
+                                meetingLibraryRow(session)
+                            }
                         }
                     }
                     .padding(.horizontal, 12)
@@ -219,7 +435,7 @@ struct HomeNotetakerView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("New meeting note…", text: $newTitle)
+                TextField("Meeting title (optional)", text: $newTitle)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .onSubmit { startMeeting() }
@@ -235,7 +451,6 @@ struct HomeNotetakerView: View {
                     }
                 }
                 .buttonStyle(MatteButtonStyle(prominent: true))
-                .disabled(store.isFinalizingMeeting)
                 .help(
                     store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
                         ?? "Start recording a meeting (set a shortcut in Settings → Hotkey)"
@@ -319,71 +534,79 @@ struct HomeNotetakerView: View {
     private func meetingLibraryRow(_ session: MeetingSessionRecord) -> some View {
         let hovered = hoveredMeetingId == session.id
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return HStack(spacing: 10) {
-            Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Surface.control(scheme))
-                )
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 6) {
-                    Text(session.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    if session.status == .finalizing {
-                        statusPill("Finalizing", color: Palette.accent)
-                    } else if session.status == .interrupted {
-                        statusPill("Recover", color: .orange)
-                    }
-                }
-                HStack(spacing: 5) {
-                    Text(MeetingFormatting.clock(session.durationSeconds))
-                        .monospacedDigit()
-                    Text("·")
-                    Text("\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")")
-                    if session.wordCount > 0 {
-                        Text("·")
-                        Text("\(session.wordCount) words")
-                    }
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .opacity(hovered ? 1 : 0.45)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            shape.fill(hovered ? Surface.wash(scheme) : Color.clear)
-        )
-        .overlay(
-            shape.strokeBorder(hovered ? Surface.faintHairline(scheme) : Color.clear, lineWidth: 0.5)
-        )
-        .contentShape(shape)
-        .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
-        .onTapGesture {
+        let stamp = MeetingFormatting.shortDateTime(session.createdAt)
+        return Button {
             openMeeting(session.id)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Surface.control(scheme))
+                    )
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 6) {
+                        Text(session.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if session.status == .finalizing {
+                            statusPill("Finalizing", color: Palette.accent)
+                        } else if session.status == .interrupted {
+                            statusPill("Recover", color: .orange)
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        if !stamp.isEmpty {
+                            Text(stamp)
+                            Text("·")
+                        }
+                        Text(MeetingFormatting.clock(session.durationSeconds))
+                            .monospacedDigit()
+                        Text("·")
+                        Text("\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")")
+                        if session.wordCount > 0 {
+                            Text("·")
+                            Text("\(session.wordCount) words")
+                        }
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .opacity(hovered ? 1 : 0.45)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                shape.fill(hovered ? Surface.wash(scheme) : Color.clear)
+            )
+            .overlay(
+                shape.strokeBorder(hovered ? Surface.faintHairline(scheme) : Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(shape)
         }
+        .buttonStyle(.plain)
+        .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         .contextMenu {
             if session.status != .recording && session.status != .finalizing {
                 if session.status == .interrupted || session.status == .failed {
-                    Button("Recover & Finalize") {
+                    Button("Recover & Transcribe") {
                         store.onRefinalizeMeeting?(session.id)
                     }
                 } else {
-                    Button("Re-finalize Transcript") {
-                        store.onRefinalizeMeeting?(session.id)
+                    Button("Re-transcribe…") {
+                        pendingRetranscribeId = session.id
                     }
                 }
             }
@@ -392,7 +615,7 @@ struct HomeNotetakerView: View {
             }
             if session.status != .recording && session.status != .finalizing {
                 Divider()
-                Button("Delete Meeting…", role: .destructive) {
+                Button("Move to Trash…", role: .destructive) {
                     pendingDeleteSession = session
                 }
             }
@@ -436,62 +659,136 @@ struct HomeNotetakerView: View {
 
     private var liveRecordingCanvas: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Compact live header
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
+            // Compact live header with Back to Meetings, elapsed pill, live meters, and red Stop
+            HStack(spacing: 8) {
+                Button {
+                    store.viewingLiveMeeting = false
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Meetings")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(QuietButtonStyle())
+                .help("Browse saved meetings while recording continues")
+
+                HStack(spacing: 5) {
                     Circle()
                         .fill(Color.red)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
                     Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.primary)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
                 .background(Color.red.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.meetingActiveTitle.isEmpty ? "Recording Meeting" : store.meetingActiveTitle)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text(store.meetingStatusMessage ?? "Streaming safely to disk · full diarization runs on Stop")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
 
                 Spacer(minLength: 4)
 
                 liveLevelMeters
 
-                Button("Stop") {
+                Button {
                     store.onStopMeeting?()
+                } label: {
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(Color.white)
+                            .frame(width: 7, height: 7)
+                        Text("Stop")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 25)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.red))
                 }
-                .buttonStyle(MatteButtonStyle(prominent: true))
+                .buttonStyle(.plain)
+                .help("Stop recording and run speaker diarization")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            // Clickable live meeting title + active capture mode subtitle
+            VStack(alignment: .leading, spacing: 2) {
+                if editingLiveTitle {
+                    HStack(spacing: 6) {
+                        TextField("Meeting title", text: $draftTitle)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14, weight: .semibold))
+                            .focused($titleFieldFocused)
+                            .onSubmit { commitLiveTitleRename() }
+                            .onExitCommand { editingLiveTitle = false }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Surface.control(scheme))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Palette.accent.opacity(0.6), lineWidth: 0.75)
+                            )
+                        Button("Save") { commitLiveTitleRename() }
+                            .buttonStyle(ChipButtonStyle(selected: true))
+                        Button("Cancel") { editingLiveTitle = false }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                } else {
+                    Button {
+                        draftTitle = store.meetingActiveTitle
+                        editingLiveTitle = true
+                        titleFieldFocused = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(store.meetingActiveTitle.isEmpty ? "Recording Meeting" : store.meetingActiveTitle)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Image(systemName: "pencil")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to rename meeting")
+                }
+
+                HStack(spacing: 5) {
+                    Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + Call" : "Room Mic")
+                    Text("·")
+                    Text("Live preview (full diarization runs on Stop)")
+                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
             .padding(.bottom, 8)
 
-            // Live pane switcher
-            HStack(spacing: 5) {
-                ForEach(LivePane.allCases, id: \.self) { pane in
-                    Button(pane.rawValue) {
-                        livePane = pane
+            // Only show Transcript/Notes tab switcher if Notes isn't already visible side-by-side.
+            if !sideBySideNotesActive {
+                HStack(spacing: 5) {
+                    ForEach(LivePane.allCases, id: \.self) { pane in
+                        Button(pane.rawValue) {
+                            livePane = pane
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: livePane == pane))
                     }
-                    .buttonStyle(ChipButtonStyle(selected: livePane == pane))
+                    Spacer()
                 }
-                Spacer()
-                Text(store.config.meetingCaptureMode == .dualChannel ? "Mic + Call" : "Room Mic")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 8)
 
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
-            if livePane == .transcript {
+            if sideBySideNotesActive || livePane == .transcript {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
@@ -502,14 +799,15 @@ struct HomeNotetakerView: View {
                                     .padding(.top, 20)
                             }
                             ForEach(store.meetingLiveSegments) { seg in
+                                let segColor = speakerColor(forLabel: seg.speakerLabel, fallbackIndex: 1, isYou: seg.speakerId == "YOU")
                                 VStack(alignment: .leading, spacing: 2.5) {
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(seg.speakerId == "YOU" ? Palette.accent : speakerPalette[1])
+                                            .fill(segColor)
                                             .frame(width: 6, height: 6)
                                         Text(seg.speakerLabel)
                                             .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(seg.speakerId == "YOU" ? Palette.accent : speakerPalette[1])
+                                            .foregroundStyle(segColor)
                                         Text(MeetingFormatting.clock(seg.start))
                                             .font(.system(size: 10.5).monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -582,9 +880,16 @@ struct HomeNotetakerView: View {
                 Spacer(minLength: 4)
 
                 Menu {
-                    Button("Copy Transcript Only") {
-                        store.onCopyText?(doc.renderMarkdown())
+                    Button("Copy Markdown (Notes + Transcript)") {
+                        copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
                     }
+                    Button("Copy Plain Text") {
+                        copyMeetingContent(plainTextExport(for: doc, notes: store.selectedMeetingNotes))
+                    }
+                    Button("Copy Transcript Only") {
+                        copyMeetingContent(doc.renderMarkdown())
+                    }
+                    Divider()
                     Button("Manage Speakers…") {
                         openSpeakerProfilesList(returnToMeetingId: doc.id)
                     }
@@ -592,11 +897,11 @@ struct HomeNotetakerView: View {
                         let dir = MeetingStore.sessionDirectory(id: doc.id).path
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir)
                     }
-                    Button("Re-finalize Transcript") {
-                        store.onRefinalizeMeeting?(doc.id)
+                    Button("Re-transcribe…") {
+                        pendingRetranscribeId = doc.id
                     }
                     Divider()
-                    Button("Delete Meeting…", role: .destructive) {
+                    Button("Move to Trash…", role: .destructive) {
                         if let rec = store.meetingSessions.first(where: { $0.id == doc.id }) {
                             pendingDeleteSession = rec
                         }
@@ -620,16 +925,26 @@ struct HomeNotetakerView: View {
                 .tint(.secondary)
                 .fixedSize()
 
-                Button("Copy MD") {
-                    store.onCopyText?(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
+                Button {
+                    copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
+                } label: {
+                    HStack(spacing: 4) {
+                        if copiedMeetingFeedback {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Palette.accent)
+                        }
+                        Text(copiedMeetingFeedback ? "Copied" : "Copy")
+                    }
                 }
                 .buttonStyle(MatteButtonStyle())
+                .help("Copy Notes & Transcript as Markdown")
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 6)
 
-            // Title (click to rename inline) + Metadata
+            // Title (click text to rename inline) + Date & Metadata
             VStack(alignment: .leading, spacing: 2) {
                 if editingTitle {
                     HStack(spacing: 6) {
@@ -655,29 +970,32 @@ struct HomeNotetakerView: View {
                             .buttonStyle(ChipButtonStyle(selected: false))
                     }
                 } else {
-                    HStack(spacing: 6) {
-                        Text(doc.title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .lineLimit(1)
-                        Button {
-                            draftTitle = doc.title
-                            editingTitle = true
-                            titleFieldFocused = true
-                        } label: {
+                    Button {
+                        draftTitle = doc.title
+                        editingTitle = true
+                        titleFieldFocused = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(doc.title)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
                             Image(systemName: "pencil")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.tertiary)
                         }
-                        .buttonStyle(.plain)
-                        .help("Rename meeting")
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help("Click to rename meeting")
                 }
 
+                let stamp = MeetingFormatting.shortDateTime(doc.createdAt)
                 Text(
-                    "\(MeetingFormatting.clock(doc.metrics.durationSeconds)) · "
+                    (stamp.isEmpty ? "" : "\(stamp) · ")
+                        + "\(MeetingFormatting.clock(doc.metrics.durationSeconds)) · "
                         + "\(doc.speakers.count) \(doc.speakers.count == 1 ? "speaker" : "speakers") · "
-                        + "\(doc.metrics.wordCount) words · "
-                        + "\(String(format: "%.1f×", doc.metrics.rtfx)) RT"
+                        + "\(doc.metrics.wordCount) words"
                 )
                 .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -686,25 +1004,27 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            // Pane switcher (Transcript | Notes) + Speaker chips
-            HStack(spacing: 5) {
-                ForEach(DetailPane.allCases, id: \.self) { pane in
-                    Button(pane.rawValue) {
-                        detailPane = pane
+            // Only show Transcript/Notes switcher if Notes isn't already open side-by-side.
+            if !sideBySideNotesActive {
+                HStack(spacing: 5) {
+                    ForEach(DetailPane.allCases, id: \.self) { pane in
+                        Button(pane.rawValue) {
+                            detailPane = pane
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: detailPane == pane))
                     }
-                    .buttonStyle(ChipButtonStyle(selected: detailPane == pane))
+                    Spacer()
+                    if detailPane == .transcript && (!query.isEmpty || selectedSpeakerFilter != nil) {
+                        Text("\(filteredSegments.count) of \(doc.segments.count)")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Spacer()
-                if detailPane == .transcript && (!query.isEmpty || selectedSpeakerFilter != nil) {
-                    Text("\(filteredSegments.count) of \(doc.segments.count)")
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 7)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 7)
 
-            if detailPane == .transcript {
+            if sideBySideNotesActive || detailPane == .transcript {
                 // Speaker chips (filter + inline rename with autocomplete dropdown & profile navigation)
                 if !doc.speakers.isEmpty {
                     let suggestions = SpeakerVoiceprintStore.suggestions(
@@ -715,9 +1035,9 @@ struct HomeNotetakerView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(doc.speakers.enumerated()), id: \.element.id) { idx, spk in
-                                let color = speakerColor(index: idx, isYou: spk.isYou)
-                                let active = selectedSpeakerFilter == spk.id
                                 let label = doc.resolvedLabel(for: spk.id)
+                                let color = speakerColor(forLabel: label, fallbackIndex: idx, isYou: spk.isYou)
+                                let active = selectedSpeakerFilter == spk.id
                                 let matchedProfile = store.speakerProfiles.first {
                                     $0.name.caseInsensitiveCompare(label) == .orderedSame
                                 }
@@ -886,7 +1206,7 @@ struct HomeNotetakerView: View {
                     }
                 }
 
-                // Search bar
+                // Search bar (⌘F focuses, Esc clears)
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
@@ -894,6 +1214,16 @@ struct HomeNotetakerView: View {
                     TextField("Search transcript…", text: $searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                        .focused($transcriptSearchFocused)
+                        .onExitCommand {
+                            searchQuery = ""
+                            transcriptSearchFocused = false
+                        }
+                    if !query.isEmpty || selectedSpeakerFilter != nil {
+                        Text("\(filteredSegments.count)/\(doc.segments.count)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
@@ -913,10 +1243,16 @@ struct HomeNotetakerView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                        .strokeBorder(transcriptSearchFocused ? Palette.accent.opacity(0.65) : Surface.hairline(scheme), lineWidth: transcriptSearchFocused ? 0.9 : 0.5)
                 )
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
+                .background {
+                    Button("Search Transcript") { transcriptSearchFocused = true }
+                        .keyboardShortcut("f", modifiers: .command)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                }
 
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
@@ -943,14 +1279,44 @@ struct HomeNotetakerView: View {
                             ForEach(filteredSegments) { seg in
                                 let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
                                 let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
-                                let color = speakerColor(index: spkIdx, isYou: isYou)
+                                let spkLabel = doc.resolvedLabel(for: seg.speakerId)
+                                let color = speakerColor(forLabel: spkLabel, fallbackIndex: spkIdx, isYou: isYou)
                                 let hovered = hoveredSegmentId == seg.id
+                                let segProfile = store.speakerProfiles.first {
+                                    $0.name.caseInsensitiveCompare(spkLabel) == .orderedSame
+                                }
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Circle().fill(color).frame(width: 6, height: 6)
-                                        Text(doc.resolvedLabel(for: seg.speakerId))
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            .foregroundStyle(color)
+                                        Menu {
+                                            Button("Rename \(spkLabel)…") {
+                                                editingSpeakerId = seg.speakerId
+                                                editingSpeakerName = spkLabel
+                                                highlightedSuggestionIndex = -1
+                                                speakerFieldFocused = true
+                                            }
+                                            if let segProfile {
+                                                Button("Open \(segProfile.name)’s Profile…") {
+                                                    openSpeakerProfile(segProfile, returnToMeetingId: doc.id)
+                                                }
+                                            }
+                                            Button(selectedSpeakerFilter == seg.speakerId ? "Show All Speakers" : "Filter to \(spkLabel)") {
+                                                selectedSpeakerFilter = selectedSpeakerFilter == seg.speakerId ? nil : seg.speakerId
+                                            }
+                                            Divider()
+                                            Button("Copy Turn") {
+                                                store.onCopyText?("\(spkLabel): \(seg.text)")
+                                            }
+                                        } label: {
+                                            Text(spkLabel)
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(color)
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .menuIndicator(.hidden)
+                                        .fixedSize()
+                                        .help("Click to rename, filter, or open speaker profile")
+
                                         Text(MeetingFormatting.clock(seg.start))
                                             .font(.system(size: 10.5).monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -958,19 +1324,22 @@ struct HomeNotetakerView: View {
                                             statusPill("overlap", color: .orange)
                                         }
                                         Spacer()
-                                        if hovered {
-                                            Button {
-                                                let line = "\(doc.resolvedLabel(for: seg.speakerId)): \(seg.text)"
-                                                store.onCopyText?(line)
-                                            } label: {
-                                                Image(systemName: "doc.on.doc")
-                                                    .font(.system(size: 10))
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .help("Copy turn")
+                                        Button {
+                                            let line = "\(spkLabel): \(seg.text)"
+                                            store.onCopyText?(line)
+                                        } label: {
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 20, height: 14)
+                                                .contentShape(Rectangle())
                                         }
+                                        .buttonStyle(.plain)
+                                        .opacity(hovered ? 1 : 0)
+                                        .allowsHitTesting(hovered)
+                                        .help("Copy turn")
                                     }
+                                    .frame(minHeight: 16)
                                     Text(seg.text)
                                         .font(.system(size: 12.5))
                                         .foregroundStyle(.primary)
@@ -1025,21 +1394,70 @@ struct HomeNotetakerView: View {
                 }
                 .buttonStyle(QuietButtonStyle())
                 Spacer()
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Finalizing…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 8)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
 
-            VStack(spacing: 10) {
-                ProgressView().controlSize(.regular)
+            VStack(alignment: .leading, spacing: 2) {
                 Text(rec.title)
                     .font(.system(size: 14, weight: .semibold))
-                Text(store.meetingStatusMessage ?? "Diarizing speakers and finalizing transcript…")
-                    .font(.system(size: 12))
+                    .lineLimit(1)
+                Text(store.meetingStatusMessage ?? "Diarizing speakers and refining transcript… Keep editing notes on the right.")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 320)
+                    .lineLimit(2)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+
+            Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+            if store.selectedMeetingLiveSegments.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    ProgressView().controlSize(.regular)
+                    Text("Preparing speaker-labeled transcript…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        Text("PROVISIONAL PREVIEW")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .tracking(0.5)
+                            .foregroundStyle(.tertiary)
+                        ForEach(store.selectedMeetingLiveSegments) { seg in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(seg.speakerLabel)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(MeetingFormatting.clock(seg.start))
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Text(seg.text)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.primary.opacity(0.85))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
@@ -1108,7 +1526,7 @@ struct HomeNotetakerView: View {
         TimelineView(.animation(minimumInterval: 0.1)) { _ in
             HStack(spacing: 8) {
                 meterPill(label: "Mic", value: store.meetingMicLevelProvider?() ?? 0)
-                if store.config.meetingCaptureMode == .dualChannel {
+                if store.meetingActiveCaptureMode == .dualChannel {
                     meterPill(label: "Call", value: store.meetingSystemLevelProvider?() ?? 0)
                 }
             }
@@ -1116,15 +1534,18 @@ struct HomeNotetakerView: View {
     }
 
     private func meterPill(label: String, value: Float) -> some View {
-        HStack(spacing: 4) {
+        let clamped = CGFloat(min(1, max(0, value)))
+        return HStack(spacing: 4) {
             Text(label)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.1))
-                    Capsule().fill(Palette.accent)
-                        .frame(width: max(3, geo.size.width * CGFloat(min(1, max(0, value)))))
+                    if clamped > 0.015 {
+                        Capsule().fill(Palette.accent)
+                            .frame(width: max(3, geo.size.width * clamped))
+                    }
                 }
             }
             .frame(width: 28, height: 4.5)
@@ -1478,8 +1899,8 @@ struct HomeNotetakerView: View {
                                     openSpeakerProfile(entry, returnToMeetingId: profileReturnMeetingId)
                                 }
                                 if entry.hasVoiceprint {
-                                    Button("Reset Voiceprint") {
-                                        store.onClearSpeakerVoiceprint?(entry.name)
+                                    Button("Reset Voice Signatures…") {
+                                        pendingResetVoiceprint = entry
                                     }
                                 }
                                 Divider()
@@ -1513,13 +1934,16 @@ struct HomeNotetakerView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    selectedProfileName = nil
-                    isCreatingNewProfile = false
+                    if isDirty {
+                        confirmUnsavedProfileExit = true
+                    } else {
+                        exitSpeakerProfileEditor()
+                    }
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("Speakers")
+                        Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Speakers")
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -1528,12 +1952,33 @@ struct HomeNotetakerView: View {
 
                 Spacer()
 
+                if profileSavedFlash {
+                    Label("Saved", systemImage: "checkmark")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.green)
+                        .transition(.opacity)
+                }
+
                 if let existing {
-                    Button {
-                        pendingDeleteProfileName = existing.name
+                    Menu {
+                        if profileReturnMeetingId != nil {
+                            Button("All Speakers") {
+                                selectedProfileName = nil
+                                isCreatingNewProfile = false
+                            }
+                        }
+                        if existing.hasVoiceprint {
+                            Button("Reset All Voice Signatures…") {
+                                pendingResetVoiceprint = existing
+                            }
+                        }
+                        Divider()
+                        Button("Delete Profile…", role: .destructive) {
+                            pendingDeleteProfileName = existing.name
+                        }
                     } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 26, height: 26)
                             .background(
@@ -1545,19 +1990,23 @@ struct HomeNotetakerView: View {
                                     .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
                             )
                     }
-                    .buttonStyle(.plain)
-                    .help("Delete profile")
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .tint(.secondary)
+                    .fixedSize()
                 }
 
                 Button(isCreatingNewProfile ? "Add Speaker" : "Save Changes") {
                     saveCurrentSpeakerProfile()
                 }
                 .buttonStyle(MatteButtonStyle(prominent: true))
+                .keyboardShortcut("s", modifiers: .command)
                 .disabled(trimmedDraft.isEmpty || !isDirty)
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 8)
+            .animation(.easeOut(duration: 0.16), value: profileSavedFlash)
 
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
@@ -1571,8 +2020,8 @@ struct HomeNotetakerView: View {
                                 .font(.system(size: 14.5, weight: .semibold))
                             if let existing {
                                 Text(existing.hasVoiceprint
-                                    ? "Voiceprint active · enrolled from \(existing.sampleCount) \(existing.sampleCount == 1 ? "meeting sample" : "meeting samples")"
-                                    : "No voiceprint enrolled yet")
+                                    ? "Voiceprint active · \(existing.sampleCount) \(existing.sampleCount == 1 ? "voice signature" : "voice signatures")"
+                                    : "No voice signature enrolled yet")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                             }
@@ -1588,6 +2037,12 @@ struct HomeNotetakerView: View {
                             TextField("Full name", text: $profileDraftName)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5))
+                                .focused($profileNameFocused)
+                                .onSubmit {
+                                    if !trimmedDraft.isEmpty && isDirty {
+                                        saveCurrentSpeakerProfile()
+                                    }
+                                }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(
@@ -1612,6 +2067,11 @@ struct HomeNotetakerView: View {
                             TextField("e.g. Product Designer · Acme", text: $profileDraftRole)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5))
+                                .onSubmit {
+                                    if !trimmedDraft.isEmpty && isDirty {
+                                        saveCurrentSpeakerProfile()
+                                    }
+                                }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(
@@ -1633,7 +2093,7 @@ struct HomeNotetakerView: View {
                                 .scrollContentBackground(.hidden)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 5)
-                                .frame(height: 68)
+                                .frame(height: 64)
                                 .background(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .fill(Surface.control(scheme))
@@ -1645,34 +2105,9 @@ struct HomeNotetakerView: View {
                         }
                     }
 
-                    // Voiceprint management card
+                    // Multi-sample Voice Signatures card
                     if let existing {
-                        let cardShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        HStack(spacing: 10) {
-                            Image(systemName: existing.hasVoiceprint ? "waveform.badge.checkmark" : "waveform")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(existing.hasVoiceprint ? .green : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(existing.hasVoiceprint ? "Voiceprint Enrolled" : "No Voiceprint Yet")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(existing.hasVoiceprint
-                                    ? "Used to automatically label \(existing.name) in future meetings."
-                                    : "Assign \(existing.name) to a speaker in any finalized meeting to learn their voice.")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 4)
-                            if existing.hasVoiceprint {
-                                Button("Reset") {
-                                    store.onClearSpeakerVoiceprint?(existing.name)
-                                }
-                                .buttonStyle(ChipButtonStyle(selected: false))
-                                .help("Clear saved voice embedding while keeping profile details")
-                            }
-                        }
-                        .padding(10)
-                        .background(cardShape.fill(Surface.control(scheme)))
-                        .overlay(cardShape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+                        voiceSignaturesCard(for: existing)
                     }
 
                     // Meetings featuring this speaker
@@ -1683,8 +2118,9 @@ struct HomeNotetakerView: View {
                                 .tracking(0.5)
                                 .foregroundStyle(.secondary)
                             ForEach(profileMeetings) { session in
+                                let stamp = MeetingFormatting.shortDateTime(session.createdAt)
                                 Button {
-                                    showingSpeakerProfiles = false
+                                    store.showingSpeakerProfiles = false
                                     selectedProfileName = nil
                                     isCreatingNewProfile = false
                                     profileReturnMeetingId = nil
@@ -1699,9 +2135,12 @@ struct HomeNotetakerView: View {
                                                 .font(.system(size: 12, weight: .semibold))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
-                                            Text("\(MeetingFormatting.clock(session.durationSeconds)) · \(session.wordCount) words")
-                                                .font(.system(size: 10.5).monospacedDigit())
-                                                .foregroundStyle(.secondary)
+                                            Text(
+                                                (stamp.isEmpty ? "" : "\(stamp) · ")
+                                                    + "\(MeetingFormatting.clock(session.durationSeconds)) · \(session.wordCount) words"
+                                            )
+                                            .font(.system(size: 10.5).monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                         }
                                         Spacer()
                                         Image(systemName: "chevron.right")
@@ -1730,6 +2169,200 @@ struct HomeNotetakerView: View {
         }
     }
 
+    private func voiceSignaturesCard(for entry: SpeakerVoiceprintStore.Entry) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: entry.hasVoiceprint ? "waveform.badge.checkmark" : "waveform")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(entry.hasVoiceprint ? .green : .secondary)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(entry.hasVoiceprint
+                        ? "Voice Signatures (\(entry.samples.count))"
+                        : "Voice Signatures")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Associate multiple mics, rooms, or meeting clips to recognize \(entry.name) reliably.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+
+            // Action row: Record live sample + Add from existing meeting
+            HStack(spacing: 6) {
+                Button {
+                    store.onToggleRecordVoiceSample?(entry.name)
+                } label: {
+                    HStack(spacing: 5) {
+                        if store.isRecordingVoiceSample {
+                            Circle().fill(Color.red).frame(width: 6.5, height: 6.5)
+                            Text("Stop & Save Sample")
+                        } else if store.isProcessingVoiceSample {
+                            ProgressView().controlSize(.mini)
+                            Text("Extracting…")
+                        } else {
+                            Image(systemName: "mic.badge.plus")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("Record Sample")
+                        }
+                    }
+                }
+                .buttonStyle(ChipButtonStyle(selected: store.isRecordingVoiceSample))
+                .disabled(store.isProcessingVoiceSample)
+                .help("Record a 3–8 second microphone clip to add as a voice signature for \(entry.name)")
+
+                Button {
+                    showAddSampleFromMeeting.toggle()
+                    if showAddSampleFromMeeting {
+                        store.availableSpeakerEmbeddingCandidates { cands in
+                            sampleCandidates = cands
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Add from Meeting")
+                    }
+                }
+                .buttonStyle(ChipButtonStyle(selected: showAddSampleFromMeeting))
+                .help("Attach another speaker’s voice signature from a saved meeting to \(entry.name)")
+
+                Spacer(minLength: 4)
+            }
+
+            if let msg = store.voiceSampleStatusMessage, !msg.isEmpty {
+                HStack(spacing: 6) {
+                    if store.isRecordingVoiceSample || store.isProcessingVoiceSample {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                    }
+                    Text(msg)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Surface.wash(scheme)))
+            }
+
+            // Inline picker of saved meeting speakers with embeddings
+            if showAddSampleFromMeeting {
+                let existingPairs = Set(entry.samples.compactMap { s -> String? in
+                    guard let mid = s.meetingId, let sid = s.speakerId else { return nil }
+                    return "\(mid)::\(sid)"
+                })
+                let available = sampleCandidates.filter { !existingPairs.contains($0.id) }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("PICK A SPEAKER FROM A SAVED MEETING")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .tracking(0.4)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Toggle("Also rename in meeting", isOn: $renameCandidateInMeeting)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if available.isEmpty {
+                        Text("No additional speaker voice samples available in saved meetings yet.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        VStack(spacing: 3) {
+                            ForEach(available.prefix(8)) { cand in
+                                Button {
+                                    store.onAttachMeetingSpeakerSample?(entry.name, cand, renameCandidateInMeeting)
+                                    sampleCandidates.removeAll { $0.id == cand.id }
+                                    store.meetingsForSpeaker(named: entry.name) { records in
+                                        self.profileMeetings = records
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Palette.accent)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("\(cand.speakerLabel) · \(cand.meetingTitle)")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text("\(MeetingFormatting.shortDateTime(cand.createdAt)) · \(MeetingFormatting.clock(cand.speakingSeconds)) spoken")
+                                                .font(.system(size: 9.5).monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(Surface.card(scheme))
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Surface.wash(scheme)))
+            }
+
+            // Enrolled individual voice signature samples list
+            if !entry.samples.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(entry.samples) { sample in
+                        HStack(spacing: 7) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.green)
+                            Text(sample.label)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if !sample.createdAt.isEmpty {
+                                Text(MeetingFormatting.shortDateTime(sample.createdAt))
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Button {
+                                store.onRemoveSpeakerVoiceSample?(entry.name, sample.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove this voice sample")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Surface.card(scheme))
+                        )
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(cardShape.fill(Surface.control(scheme)))
+        .overlay(cardShape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+    }
+
     private func speakerAvatarBadge(name: String, size: CGFloat) -> some View {
         let parts = name.split(whereSeparator: \.isWhitespace)
         let initials: String = {
@@ -1738,8 +2371,7 @@ struct HomeNotetakerView: View {
             }
             return String(name.prefix(2)).uppercased()
         }()
-        let hash = abs(name.lowercased().utf8.reduce(0) { ($0 &* 31) &+ Int($1) })
-        let color = speakerPalette[hash % speakerPalette.count]
+        let color = speakerColor(forLabel: name, fallbackIndex: 0, isYou: false)
         return ZStack {
             Circle().fill(color.opacity(scheme == .dark ? 0.28 : 0.18))
             Text(initials.isEmpty ? "?" : initials)
@@ -1755,8 +2387,10 @@ struct HomeNotetakerView: View {
         profileReturnMeetingId = returnToMeetingId
         selectedProfileName = nil
         isCreatingNewProfile = false
+        showAddSampleFromMeeting = false
         profileSearchQuery = ""
-        showingSpeakerProfiles = true
+        store.voiceSampleStatusMessage = nil
+        store.showingSpeakerProfiles = true
         store.reloadMeetings()
     }
 
@@ -1766,11 +2400,13 @@ struct HomeNotetakerView: View {
         profileReturnMeetingId = returnToMeetingId
         selectedProfileName = entry.name
         isCreatingNewProfile = false
+        showAddSampleFromMeeting = false
         profileDraftName = entry.name
         profileDraftRole = entry.role ?? ""
         profileDraftNotes = entry.notes ?? ""
         profileMeetings = []
-        showingSpeakerProfiles = true
+        store.voiceSampleStatusMessage = nil
+        store.showingSpeakerProfiles = true
         store.meetingsForSpeaker(named: entry.name) { records in
             if self.selectedProfileName?.caseInsensitiveCompare(entry.name) == .orderedSame {
                 self.profileMeetings = records
@@ -1781,16 +2417,32 @@ struct HomeNotetakerView: View {
     private func openNewSpeakerProfile() {
         selectedProfileName = nil
         isCreatingNewProfile = true
+        showAddSampleFromMeeting = false
         profileDraftName = ""
         profileDraftRole = ""
         profileDraftNotes = ""
         profileMeetings = []
+        store.voiceSampleStatusMessage = nil
+        profileNameFocused = true
+    }
+
+    private func exitSpeakerProfileEditor() {
+        showAddSampleFromMeeting = false
+        store.voiceSampleStatusMessage = nil
+        if profileReturnMeetingId != nil {
+            closeSpeakerProfiles()
+        } else {
+            selectedProfileName = nil
+            isCreatingNewProfile = false
+        }
     }
 
     private func closeSpeakerProfiles() {
-        showingSpeakerProfiles = false
+        store.showingSpeakerProfiles = false
         selectedProfileName = nil
         isCreatingNewProfile = false
+        showAddSampleFromMeeting = false
+        store.voiceSampleStatusMessage = nil
         if let returnId = profileReturnMeetingId {
             profileReturnMeetingId = nil
             store.selectMeeting(id: returnId)
@@ -1804,6 +2456,10 @@ struct HomeNotetakerView: View {
         store.onSaveSpeakerProfile?(oldName, newName, profileDraftRole, profileDraftNotes)
         selectedProfileName = newName
         isCreatingNewProfile = false
+        profileSavedFlash = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            profileSavedFlash = false
+        }
         store.meetingsForSpeaker(named: newName) { records in
             self.profileMeetings = records
         }
@@ -1835,9 +2491,16 @@ struct HomeNotetakerView: View {
         }
     }
 
-    private func speakerColor(index: Int, isYou: Bool) -> Color {
+    /// Consistent speaker colour keyed by resolved person name (falling back to slot index for
+    /// generic `"Speaker N"` labels) so a speaker keeps the same colour across chips, turns, and profile.
+    private func speakerColor(forLabel label: String, fallbackIndex: Int, isYou: Bool) -> Color {
         if isYou { return Palette.accent }
-        return speakerPalette[(index + 1) % speakerPalette.count]
+        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote" || lower == "remote (live)" || lower == "room (live)" {
+            return speakerPalette[(fallbackIndex + 1) % speakerPalette.count]
+        }
+        let hash = abs(lower.utf8.reduce(0) { ($0 &* 31) &+ Int($1) })
+        return speakerPalette[hash % speakerPalette.count]
     }
 
     private func startMeeting() {
@@ -1878,6 +2541,36 @@ struct HomeNotetakerView: View {
         editingTitle = false
         guard !title.isEmpty else { return }
         store.onRenameMeetingTitle?(docId, title)
+    }
+
+    private func commitLiveTitleRename() {
+        let title = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        editingLiveTitle = false
+        guard !title.isEmpty else { return }
+        store.onRenameActiveMeetingTitle?(title)
+    }
+
+    private func copyMeetingContent(_ text: String) {
+        store.onCopyText?(text)
+        copiedMeetingFeedback = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            copiedMeetingFeedback = false
+        }
+    }
+
+    private func plainTextExport(for doc: MeetingTranscriptDocument, notes: String) -> String {
+        var lines: [String] = [doc.title, ""]
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNotes.isEmpty {
+            lines.append("Notes:")
+            lines.append(trimmedNotes)
+            lines.append("")
+            lines.append("Transcript:")
+        }
+        for seg in doc.segments {
+            lines.append("[\(MeetingFormatting.clock(seg.start))] \(doc.resolvedLabel(for: seg.speakerId)): \(seg.text)")
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     private func combinedMarkdown(for doc: MeetingTranscriptDocument, notes: String) -> String {
