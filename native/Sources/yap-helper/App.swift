@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let minimumTail: TimeInterval = 0.05
     /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
     private static let adaptiveSilenceThreshold: TimeInterval = 0.10
+    /// R&D: held silence after which a speculative final transcript is computed.
+    static let speculateAfterSilence: TimeInterval = 0.03
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -78,6 +80,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var streamingTakeID: UInt64 = 0
     private var activeStreamingTakeID: UInt64?
     private var streamingTranscriber: Transcriber?
+    /// R&D: speculative final transcript computed during held silence (YAP_LAB_SPECULATE=1).
+    private let speculation = SpeculationBox()
+    /// AX focus + clipboard snapshot captured at key-down (and maybe pre-armed with a speculative
+    /// transcript) so key-up delivery skips the AX IPC and pasteboard snapshot.
+    private var preparedDelivery: Inserter.PreparedDelivery?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
 
@@ -777,6 +784,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if config.hud { hud.show(.listening(handsFree: handsFree)) }
         refresh()
         prepareVocabulary()
+        if Transcriber.labSpeculate {
+            Inserter.disarm(preparedDelivery)
+            preparedDelivery = Inserter.prepare(config: config)
+        }
     }
 
     /// Streams audio chunks in strict serial FIFO order into `Transcriber` off the main actor
@@ -824,6 +835,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard await transcriber.beginStreaming(generation: takeID) else { return }
             for await (mono, rate) in stream {
                 await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
+                guard Transcriber.labSpeculate else { continue }
+                // Speculative pre-flush: once the user has gone quiet (fn still held), compute the
+                // final transcript + formatting now. Key-up then only has to paste it.
+                let marker = self.recorder.speechMarker
+                guard marker.heard, ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence,
+                    !self.speculation.covers(take: takeID, marker: marker.last)
+                else { continue }
+                let t0 = Date()
+                guard let raw = await transcriber.speculate(generation: takeID) else {
+                    self.speculation.fail(take: takeID, marker: marker.last)
+                    continue
+                }
+                let (shouldFormat, screen, frontBundleID) = await MainActor.run {
+                    (self.config.format, self.screenVocabulary, NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                }
+                let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
+                let text = Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: inline)
+                self.speculation.store(take: takeID, marker: marker.last, raw: raw, text: text, ms: Self.milliseconds(since: t0))
+                // Stage the speculative text on the clipboard now (hold-to-talk only, where the
+                // user's hand is holding fn and not copying elsewhere), so key-up is a bare ⌘V.
+                await MainActor.run {
+                    guard case .recording(_, handsFree: false) = self.phase,
+                        self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
+                    else { return }
+                    let final = self.applyReplacements(to: text)
+                    guard !final.isEmpty else { return }
+                    let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    Inserter.preArm(final, prepared: prepared, config: self.config, pressReturn: self.config.sendsReturn(in: bundle))
+                }
             }
         }
         recorder.setChunkHandler { mono, rate in
@@ -885,6 +925,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishCancellingRecording() {
+        Inserter.disarm(preparedDelivery)
+        preparedDelivery = nil
         stopLiveStreaming(cancel: true)
         recorder.discard()
         hud.hide()
@@ -895,116 +937,200 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishRecording() {
+        let keyUpAt = Date()
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
         pendingHandsFreeStop = false
-        phase = .transcribing
-        if config.hud { hud.show(.transcribing) }
-        refresh()
         let fallbackTranscriber = self.transcriber!
         let thisTake = self.take
-        let keyUpAt = Date()
-        // Capture intended target app and focused element right when dictation ends so auto-send
-        // never submits into a different app/chat if the user switches windows mid-transcription.
-        let targetFocus = Inserter.captureFocusSnapshot()
         let usedStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
         let capturedStreamTranscriber = streamingTranscriber
         let capturedStreamTakeID = activeStreamingTakeID
-        if !usedStreaming {
-            Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
+
+        // Reuse keyDown focus snapshot when the frontmost app hasn't changed, avoiding an AX IPC
+        // round-trip on the key-up critical path (especially on 0 ms speculative hits).
+        let resolveTargetFocus = { [self] () -> Inserter.FocusSnapshot? in
+            if let prepared = self.preparedDelivery, let snap = prepared.targetSnapshot,
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == snap.pid
+            {
+                return snap
+            }
+            return Inserter.captureFocusSnapshot()
         }
 
-        let tailEarliest = keyUpAt.addingTimeInterval(Self.minimumTail)
-        let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
-        waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
-            if self.config.paused || self.take != thisTake {
-                self.stopLiveStreaming(cancel: true)
-                self.recorder.discard()
-                self.phase = .idle
-                self.hud.hide()
-                self.refresh()
+        // R&D fast path (YAP_LAB_SPECULATE=1): check for an already-ready speculative result
+        // BEFORE flashing `.transcribing` HUD, writing state.json, or stopping the audio engine!
+        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
+            let marker = recorder.speechMarker
+            let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
+            if quiet, let spec = speculation.result(take: takeID), spec.marker == marker.last {
+                deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
+                                   streamTranscriber: capturedStreamTranscriber, joined: false)
                 return
             }
+        }
 
-            let feedTask = self.streamingFeedTask
-            self.streamingFeedTask = nil
-            self.streamingTakeActive = false
-            self.activeStreamingTakeID = nil
-            self.streamingTranscriber = nil
-            self.stopLiveStreaming(cancel: false)
+        phase = .transcribing
+        if config.hud { hud.show(.transcribing) }
+        refresh()
+        // Capture intended target app and focused element right when dictation ends so auto-send
+        // never submits into a different app/chat if the user switches windows mid-transcription.
+        let targetFocus = resolveTargetFocus()
 
-            let rawSegments = recorder.stopRaw()
-            playSound(Click.release)
-            if !usedStreaming, loadTask == nil { loadModel() }
-            let loadTask = usedStreaming ? nil : self.loadTask
-            // Whatever vocabulary is ready now; a take never waits for the screen to be read.
-            let screen = screenVocabulary
-            screenVocabulary = nil
+        // R&D normal path (tail + flush + format) used on miss or failed join.
+        let normalPath = { [self] in
+            if !usedStreaming {
+                Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
+            }
 
-            let shouldFormat = self.config.format
-            Task { @MainActor in
-                do {
-                    let transcript: Transcriber.Transcript
-                    let audioSeconds: Double
-                    let started: Date
-                    if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
-                        let streamTakeID = capturedStreamTakeID
-                    {
-                        // Drain final in-flight live audio chunk, then flush only the trailing audio.
-                        await feedTask?.value
-                        started = Date()
-                        audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
-                        transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
-                    } else {
-                        let samples = await Task.detached(priority: .userInitiated) {
-                            Recorder.resample(rawSegments)
-                        }.value
-                        audioSeconds = Double(samples.count) / Recorder.targetSampleRate
-                        try await loadTask?.value
-                        started = Date()
-                        transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
-                    }
-                    // Abort delivery if the user paused Yap or started a newer take while transcribing.
-                    guard !self.config.paused, self.take == thisTake else {
-                        self.phase = .idle
-                        self.hud.hide()
-                        self.refresh()
-                        return
-                    }
-                    let raw = transcript.text
-                    // Decide Markdown inline-code eligibility against the actual delivery app, not a stale start app.
-                    let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                    let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                    // Run formatting & neural inference off the main actor so long notes never stall the UI.
-                    let text = await Task.detached(priority: .userInitiated) {
-                        Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
-                    }.value
-                    guard !self.config.paused, self.take == thisTake else {
-                        self.phase = .idle
-                        self.hud.hide()
-                        self.refresh()
-                        return
-                    }
-                    let elapsed = Self.milliseconds(since: started)
-                    let keyUpMs = Self.milliseconds(since: keyUpAt)
-                    if transcript.checkedVocabulary {
-                        Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
-                    }
-                    self.deliver(
-                        text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
-                        keyUpMs: keyUpMs, targetFocus: targetFocus)
-                } catch is CancellationError {
-                    Log.info("transcription cancelled")
-                } catch {
-                    Log.info("transcription failed: \(error.localizedDescription)")
-                    self.hud.flash(symbol: "exclamationmark.triangle.fill", "Couldn’t transcribe")
+            // With low-latency capture, in-flight audio is ~captureLatency, not a 1024-frame tap.
+            let minimumTail = recorder.isLowLatencyActive
+                ? max(0.01, recorder.captureLatencySeconds + 0.005) : Self.minimumTail
+            let tailEarliest = keyUpAt.addingTimeInterval(minimumTail)
+            let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
+            waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
+                if self.config.paused || self.take != thisTake {
+                    Inserter.disarm(self.preparedDelivery)
+                    self.preparedDelivery = nil
+                    self.stopLiveStreaming(cancel: true)
+                    self.recorder.discard()
+                    self.phase = .idle
+                    self.hud.hide()
+                    self.refresh()
+                    return
                 }
-                self.phase = .idle
-                self.refresh()
-                // Only now, with the text delivered, spend main-thread time on the next take.
-                self.recorder.prepare()
+
+                let feedTask = self.streamingFeedTask
+                self.streamingFeedTask = nil
+                self.streamingTakeActive = false
+                self.activeStreamingTakeID = nil
+                self.streamingTranscriber = nil
+                self.stopLiveStreaming(cancel: false)
+
+                let rawSegments = recorder.stopRaw()
+                playSound(Click.release)
+                if !usedStreaming, loadTask == nil { loadModel() }
+                let loadTask = usedStreaming ? nil : self.loadTask
+                // Whatever vocabulary is ready now; a take never waits for the screen to be read.
+                let screen = screenVocabulary
+                screenVocabulary = nil
+
+                let shouldFormat = self.config.format
+                Task { @MainActor in
+                    do {
+                        let transcript: Transcriber.Transcript
+                        let audioSeconds: Double
+                        let started: Date
+                        if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
+                            let streamTakeID = capturedStreamTakeID
+                        {
+                            // Drain final in-flight live audio chunk, then flush only the trailing audio.
+                            await feedTask?.value
+                            started = Date()
+                            audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
+                            transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
+                        } else {
+                            let samples = await Task.detached(priority: .userInitiated) {
+                                Recorder.resample(rawSegments)
+                            }.value
+                            audioSeconds = Double(samples.count) / Recorder.targetSampleRate
+                            try await loadTask?.value
+                            started = Date()
+                            transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
+                        }
+                        // Abort delivery if the user paused Yap or started a newer take while transcribing.
+                        guard !self.config.paused, self.take == thisTake else {
+                        Inserter.disarm(self.preparedDelivery)
+                        self.preparedDelivery = nil
+                            self.phase = .idle
+                            self.hud.hide()
+                            self.refresh()
+                            return
+                        }
+                        let raw = transcript.text
+                        // Decide Markdown inline-code eligibility against the actual delivery app, not a stale start app.
+                        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
+                        // Run formatting & neural inference off the main actor so long notes never stall the UI.
+                        let text = await Task.detached(priority: .userInitiated) {
+                            Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
+                        }.value
+                        guard !self.config.paused, self.take == thisTake else {
+                        Inserter.disarm(self.preparedDelivery)
+                        self.preparedDelivery = nil
+                            self.phase = .idle
+                            self.hud.hide()
+                            self.refresh()
+                            return
+                        }
+                        let elapsed = Self.milliseconds(since: started)
+                        let keyUpMs = Self.milliseconds(since: keyUpAt)
+                        if transcript.checkedVocabulary {
+                            Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
+                        }
+                        self.deliver(
+                            text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
+                            keyUpMs: keyUpMs, targetFocus: targetFocus)
+                    } catch is CancellationError {
+                        Log.info("transcription cancelled")
+                    } catch {
+                        Log.info("transcription failed: \(error.localizedDescription)")
+                        self.hud.flash(symbol: "exclamationmark.triangle.fill", "Couldn’t transcribe")
+                    }
+                    self.phase = .idle
+                    self.refresh()
+                    // Only now, with the text delivered, spend main-thread time on the next take.
+                    self.recorder.prepare()
+                }
             }
         }
+        if Transcriber.labSpeculate, usedStreaming, let takeID = capturedStreamTakeID {
+            let marker = recorder.speechMarker
+            let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
+            if quiet, speculation.isPending(take: takeID, marker: marker.last) {
+                Task { @MainActor [self] in
+                    let joined = await speculation.wait(take: takeID, marker: marker.last, timeout: 0.08)
+                    if let spec = joined, self.take == thisTake, self.recorder.speechMarker.last == spec.marker {
+                        self.deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
+                                                streamTranscriber: capturedStreamTranscriber, joined: true)
+                    } else {
+                        normalPath()
+                    }
+                }
+                return
+            }
+        }
+        normalPath()
+    }
+
+    /// R&D: paste a speculative result at key-up FIRST, then tear down audio & retire the stream
+    /// so synchronous `AVAudioEngine.stop()` / `AudioOutputUnitStop()` (5–25 ms) never delays paste.
+    private func deliverSpeculation(
+        _ spec: SpeculationBox.Result, takeID: UInt64, keyUpAt: Date, targetFocus: Inserter.FocusSnapshot?,
+        streamTranscriber: Transcriber?, joined: Bool
+    ) {
+        let readyMs = Self.milliseconds(since: keyUpAt)
+        let audioSeconds = recorder.recordedSeconds
+        screenVocabulary = nil
+        Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
+        deliver(spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
+                keyUpMs: Self.milliseconds(since: keyUpAt), targetFocus: targetFocus)
+
+        // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
+        let feedTask = streamingFeedTask
+        streamingTakeActive = false
+        activeStreamingTakeID = nil
+        streamingTranscriber = nil
+        stopLiveStreaming(cancel: false)
+        recorder.discard()
+        streamingFeedTask = Task.detached(priority: .utility) {
+            await feedTask?.value
+            await streamTranscriber?.cancelStreaming(generation: takeID)
+        }
+        playSound(Click.release)
+        phase = .idle
+        refresh()
+        DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
     }
 
     private func deliver(
@@ -1012,7 +1138,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         targetFocus: Inserter.FocusSnapshot?
     ) {
         let text = applyReplacements(to: formatted)
+        let prepared = preparedDelivery
+        preparedDelivery = nil
         guard !text.isEmpty else {
+            Inserter.disarm(prepared)
             Log.info(String(format: "no speech in %.1f s of audio (%d ms, %d ms from key-up)", audioSeconds, transcribeMs, keyUpMs))
             hud.flash(symbol: "waveform.slash", "Didn’t catch that")
             return
@@ -1021,7 +1150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
         let send = config.sendsReturn(in: sendBundleID)
-        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus)
+        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared)
         let delivery = result.delivery
         let sent = result.sent
         Log.info(
@@ -1483,4 +1612,55 @@ final class MenuSwitchRow: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     @objc private func changed() { onChange(toggle.state == .on) }
+}
+
+
+/// R&D: latest speculative result for the live take. Thread-safe.
+final class SpeculationBox: @unchecked Sendable {
+    struct Result { let take: UInt64; let marker: TimeInterval; let raw: String; let text: String; let ms: Int }
+    private let lock = NSLock()
+    private var latest: Result?
+    private var attempted: (take: UInt64, marker: TimeInterval)?
+    private var failed: (take: UInt64, marker: TimeInterval)?
+
+    func covers(take: UInt64, marker: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let a = attempted, a.take == take, a.marker == marker { return true }
+        attempted = (take, marker)
+        return false
+    }
+
+    func store(take: UInt64, marker: TimeInterval, raw: String, text: String, ms: Int) {
+        lock.lock(); defer { lock.unlock() }
+        latest = Result(take: take, marker: marker, raw: raw, text: text, ms: ms)
+    }
+
+    /// A speculation for exactly this silence was started and has not finished or failed.
+    func isPending(take: UInt64, marker: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let a = attempted, a.take == take, a.marker == marker else { return false }
+        if let l = latest, l.take == take, l.marker == marker { return false }
+        return !(failed?.take == take && failed?.marker == marker)
+    }
+
+    func fail(take: UInt64, marker: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        failed = (take, marker)
+    }
+
+    /// Joins an in-flight speculation (polls at 0.25 ms; returns nil on failure or timeout).
+    func wait(take: UInt64, marker: TimeInterval, timeout: TimeInterval) async -> Result? {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if let r = result(take: take), r.marker == marker { return r }
+            if !isPending(take: take, marker: marker) { return nil }
+            try? await Task.sleep(nanoseconds: 250_000)
+        }
+        return nil
+    }
+
+    func result(take: UInt64) -> Result? {
+        lock.lock(); defer { lock.unlock() }
+        return latest?.take == take ? latest : nil
+    }
 }
