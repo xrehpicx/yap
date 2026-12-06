@@ -267,6 +267,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onSetupMeetingModels = { [weak self] in
             self?.meetingController.ensureModelsReadyInBackground()
         }
+        store.onSaveSpeakerProfile = { [weak self] oldName, newName, role, notes in
+            self?.saveSpeakerProfile(oldName: oldName, newName: newName, role: role, notes: notes)
+        }
+        store.onClearSpeakerVoiceprint = { [weak self] name in
+            self?.clearSpeakerVoiceprint(name: name)
+        }
+        store.onDeleteSpeakerProfile = { [weak self] name in
+            self?.deleteSpeakerProfile(name: name)
+        }
         self.store = store
 
         windowController = SettingsWindowController(store: store) { isOpen in
@@ -2283,6 +2292,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func saveMeetingNotes(id: String, notes: String) {
         MeetingStore.saveNotes(notes, in: MeetingStore.sessionDirectory(id: id))
+    }
+
+    private func saveSpeakerProfile(oldName: String?, newName: String, role: String?, notes: String?) {
+        if let oldName, !oldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            SpeakerVoiceprintStore.updateProfile(
+                oldName: oldName,
+                newName: newName,
+                role: role,
+                notes: notes,
+                propagateToMeetings: true)
+        } else {
+            SpeakerVoiceprintStore.ensureProfile(name: newName, role: role, notes: notes)
+        }
+        store?.reloadMeetings()
+    }
+
+    private func clearSpeakerVoiceprint(name: String) {
+        SpeakerVoiceprintStore.clearVoiceprint(name: name)
+        store?.reloadMeetings()
+    }
+
+    private func deleteSpeakerProfile(name: String) {
+        SpeakerVoiceprintStore.deleteProfile(name: name)
+        store?.reloadMeetings()
     }
 
     @objc private func openHomeTab() {

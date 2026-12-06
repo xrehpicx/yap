@@ -61,6 +61,8 @@ final class AppStore: ObservableObject {
     @Published var isSettingUpMeetingModels: Bool = false
     @Published var meetingSetupMessage: String? = nil
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
+    @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []
+    @Published private(set) var speakerMeetingCounts: [String: Int] = [:]
     @Published var selectedMeetingId: String? = nil
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
     @Published var selectedMeetingNotes: String = ""
@@ -96,6 +98,9 @@ final class AppStore: ObservableObject {
     var onRenameMeetingTitle: ((String, String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
     var onSetupMeetingModels: (() -> Void)?
+    var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?) -> Void)?
+    var onClearSpeakerVoiceprint: ((_ name: String) -> Void)?
+    var onDeleteSpeakerProfile: ((_ name: String) -> Void)?
 
     init(config: Config, state: DaemonState) {
         self.config = config
@@ -134,6 +139,19 @@ final class AppStore: ObservableObject {
                 activeSessionId: activeId,
                 activeFinalizingIds: finalizingIds
             )
+            let profiles = SpeakerVoiceprintStore.load()
+            var counts: [String: Int] = [:]
+            if !profiles.isEmpty {
+                let profileKeys = Set(profiles.map { $0.name.lowercased() })
+                for session in sessions where session.status == .completed {
+                    let dir = URL(fileURLWithPath: session.directoryPath, isDirectory: true)
+                    guard let transcript = MeetingStore.loadTranscript(in: dir) else { continue }
+                    let seen = Set(transcript.speakers.map { transcript.resolvedLabel(for: $0.id).lowercased() })
+                    for key in seen where profileKeys.contains(key) {
+                        counts[key, default: 0] += 1
+                    }
+                }
+            }
             let doc: MeetingTranscriptDocument?
             let notes: String
             if let currentSel {
@@ -149,12 +167,27 @@ final class AppStore: ObservableObject {
                 if sessions != self.meetingSessions {
                     self.meetingSessions = sessions
                 }
+                if profiles != self.speakerProfiles {
+                    self.speakerProfiles = profiles
+                }
+                if counts != self.speakerMeetingCounts {
+                    self.speakerMeetingCounts = counts
+                }
                 if self.selectedMeetingId == currentSel {
                     self.selectedMeetingDocument = doc
                     if currentSel != nil {
                         self.selectedMeetingNotes = notes
                     }
                 }
+            }
+        }
+    }
+
+    func meetingsForSpeaker(named name: String, completion: @escaping ([MeetingSessionRecord]) -> Void) {
+        meetingIOQueue.async {
+            let records = MeetingStore.meetingsFeaturingSpeaker(named: name)
+            DispatchQueue.main.async {
+                completion(records)
             }
         }
     }

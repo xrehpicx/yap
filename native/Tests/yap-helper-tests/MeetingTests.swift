@@ -641,4 +641,69 @@ final class MeetingTests: XCTestCase {
         XCTAssertEqual(clampedTop.x, 0)
         XCTAssertEqual(clampedTop.y, primary.maxY - panelSize.height)
     }
+
+    func testSpeakerProfilesAutocompleteEditMergeAndPropagation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-profiles-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Create a saved meeting with two speakers + WeSpeaker embeddings.
+        let created = try MeetingStore.createSession(
+            title: "Design Review", captureMode: .singleMic, languageMode: .english, root: root)
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .english,
+            speakers: [
+                MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", totalSpeakingSeconds: 12, turnCount: 1, wordCount: 4, embedding: [1, 0, 0, 0]),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 2", totalSpeakingSeconds: 10, turnCount: 1, wordCount: 3, embedding: [0, 1, 0, 0]),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0, end: 5, text: "Hello team"),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Speaker 2", start: 5, end: 10, text: "Looks great"),
+            ]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+
+        _ = try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_00", displayName: "Pooja", root: root)
+        _ = try MeetingStore.renameSpeaker(id: created.id, speakerId: "SPEAKER_01", displayName: "Rohan", root: root)
+        SpeakerVoiceprintStore.ensureProfile(name: "Apo", role: "Product Lead", notes: "Design partner", root: root)
+
+        let loaded = SpeakerVoiceprintStore.load(root: root)
+        // Autocomplete: prefix match ("Pooja") must rank before substring match ("Apo").
+        let poMatches = SpeakerVoiceprintStore.suggestions(matching: "po", in: loaded)
+        XCTAssertEqual(poMatches.first?.name, "Pooja")
+        XCTAssertTrue(poMatches.contains { $0.name == "Apo" })
+        // Generic default label ("Speaker 1") returns all saved speakers.
+        XCTAssertEqual(SpeakerVoiceprintStore.suggestions(matching: "Speaker 1", in: loaded).count, 3)
+
+        // Updating profile name + role + notes propagates rename into saved meeting transcript & keeps voiceprint.
+        let afterEdit = SpeakerVoiceprintStore.updateProfile(
+            oldName: "Pooja",
+            newName: "Pooja Sharma",
+            role: "Staff Engineer",
+            notes: "Platform lead",
+            propagateToMeetings: true,
+            root: root)
+        let pooja = try XCTUnwrap(afterEdit.first { $0.name == "Pooja Sharma" })
+        XCTAssertEqual(pooja.role, "Staff Engineer")
+        XCTAssertEqual(pooja.notes, "Platform lead")
+        XCTAssertTrue(pooja.hasVoiceprint)
+
+        let reloadedDoc = try XCTUnwrap(MeetingStore.loadTranscript(in: created.directory))
+        XCTAssertEqual(reloadedDoc.resolvedLabel(for: "SPEAKER_00"), "Pooja Sharma")
+        XCTAssertEqual(reloadedDoc.segments.first?.speakerLabel, "Pooja Sharma")
+
+        let appearances = MeetingStore.meetingsFeaturingSpeaker(named: "Pooja Sharma", root: root)
+        XCTAssertEqual(appearances.map(\.id), [created.id])
+
+        // Clearing voiceprint preserves name/role/notes.
+        let afterClear = SpeakerVoiceprintStore.clearVoiceprint(name: "Pooja Sharma", root: root)
+        let cleared = try XCTUnwrap(afterClear.first { $0.name == "Pooja Sharma" })
+        XCTAssertFalse(cleared.hasVoiceprint)
+        XCTAssertEqual(cleared.role, "Staff Engineer")
+
+        // Deleting removes the profile cleanly.
+        let afterDelete = SpeakerVoiceprintStore.deleteProfile(name: "Apo", root: root)
+        XCTAssertFalse(afterDelete.contains { $0.name == "Apo" })
+    }
 }

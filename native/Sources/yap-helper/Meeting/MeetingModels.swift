@@ -801,10 +801,91 @@ enum MeetingStore {
         let emb =
             doc.speakers.first(where: { $0.id == speakerId })?.embedding
             ?? loadSpeakerEmbeddings(in: dir)[speakerId]
-        if !isGeneric, let emb, !emb.isEmpty {
-            SpeakerVoiceprintStore.enroll(name: clean, embedding: emb, root: root)
+        if !isGeneric {
+            if let emb, !emb.isEmpty {
+                SpeakerVoiceprintStore.enroll(name: clean, embedding: emb, root: root)
+            } else {
+                SpeakerVoiceprintStore.ensureProfile(name: clean, root: root)
+            }
         }
         return doc
+    }
+
+    /// Propagates a speaker profile rename across all saved meeting transcripts on disk.
+    @discardableResult
+    static func propagateSpeakerProfileRename(
+        from oldName: String,
+        to newName: String,
+        root: URL = rootDirectory
+    ) -> Int {
+        let oldClean = oldName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newClean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !oldClean.isEmpty, !newClean.isEmpty,
+              oldClean.caseInsensitiveCompare(newClean) != .orderedSame
+        else { return 0 }
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var updatedCount = 0
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  var doc = loadTranscript(in: dir)
+            else { continue }
+            var changed = false
+            var matchedSpeakerIds: Set<String> = []
+            for i in doc.speakers.indices {
+                let resolved = doc.resolvedLabel(for: doc.speakers[i].id)
+                if resolved.caseInsensitiveCompare(oldClean) == .orderedSame {
+                    matchedSpeakerIds.insert(doc.speakers[i].id)
+                    doc.speakers[i].displayName = newClean
+                    doc.speakerRenames[doc.speakers[i].id] = newClean
+                    changed = true
+                }
+            }
+            for i in doc.segments.indices {
+                if matchedSpeakerIds.contains(doc.segments[i].speakerId)
+                    || doc.segments[i].speakerLabel.caseInsensitiveCompare(oldClean) == .orderedSame
+                {
+                    doc.segments[i].speakerLabel = newClean
+                    changed = true
+                }
+            }
+            if changed {
+                for spkId in matchedSpeakerIds {
+                    try? appendManifestEvent(.speakerRenamed(speakerId: spkId, displayName: newClean), in: dir)
+                }
+                try? saveTranscript(doc, in: dir)
+                updatedCount += 1
+            }
+        }
+        return updatedCount
+    }
+
+    /// Returns all saved meetings in which a speaker with `speakerName` appears (newest first).
+    static func meetingsFeaturingSpeaker(
+        named speakerName: String,
+        root: URL = rootDirectory
+    ) -> [MeetingSessionRecord] {
+        let target = speakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return [] }
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var matches: [MeetingSessionRecord] = []
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  let doc = loadTranscript(in: dir)
+            else { continue }
+            let appears = doc.speakers.contains {
+                doc.resolvedLabel(for: $0.id).caseInsensitiveCompare(target) == .orderedSame
+            }
+            if appears {
+                matches.append(summaryRecord(for: doc, directoryPath: dir.path))
+            }
+        }
+        return matches.sorted { $0.createdAt > $1.createdAt }
     }
 
     static func saveSpeakerEmbeddings(_ embeddings: [String: [Float]], in sessionDir: URL) {
@@ -1170,15 +1251,54 @@ enum MeetingModelsSetup {
 
 // MARK: - Cross-Meeting Speaker Voiceprint Memory
 
-/// Persists L2-normalized WeSpeaker voice centroids (`voiceprints.json`) whenever a user names
-/// a speaker in any meeting, and matches speakers in future meetings with high-confidence 1-to-1
-/// cosine similarity + margin gating.
+/// Persists speaker profiles and L2-normalized WeSpeaker voice centroids (`voiceprints.json`)
+/// whenever a user names a speaker in any meeting, powering instant autocomplete when assigning
+/// speaker names, profile management/editing, and automatic cross-meeting recognition.
 enum SpeakerVoiceprintStore {
-    struct Entry: Codable, Equatable {
+    struct Entry: Codable, Equatable, Identifiable {
+        var id: String
         var name: String
+        var role: String?
+        var notes: String?
         var centroid: [Float]
         var sampleCount: Int
         var updatedAt: String
+
+        var hasVoiceprint: Bool { !centroid.isEmpty && sampleCount > 0 }
+
+        init(
+            id: String = UUID().uuidString,
+            name: String,
+            role: String? = nil,
+            notes: String? = nil,
+            centroid: [Float] = [],
+            sampleCount: Int = 0,
+            updatedAt: String = ISO8601DateFormatter().string(from: Date())
+        ) {
+            self.id = id
+            self.name = name
+            self.role = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.centroid = centroid
+            self.sampleCount = sampleCount
+            self.updatedAt = updatedAt
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, role, notes, centroid, sampleCount, updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let decodedName = try c.decode(String.self, forKey: .name)
+            self.name = decodedName
+            self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? decodedName.lowercased()
+            self.role = try c.decodeIfPresent(String.self, forKey: .role)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.notes = try c.decodeIfPresent(String.self, forKey: .notes)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.centroid = try c.decodeIfPresent([Float].self, forKey: .centroid) ?? []
+            self.sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? (self.centroid.isEmpty ? 0 : 1)
+            self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        }
     }
 
     static func fileURL(root: URL = MeetingStore.rootDirectory) -> URL {
@@ -1190,7 +1310,10 @@ enum SpeakerVoiceprintStore {
         guard let data = try? Data(contentsOf: url),
               let entries = try? JSONDecoder().decode([Entry].self, from: data)
         else { return [] }
-        return entries
+        return entries.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 
     static func save(_ entries: [Entry], root: URL = MeetingStore.rootDirectory) {
@@ -1220,7 +1343,33 @@ enum SpeakerVoiceprintStore {
         return dot
     }
 
-    /// Enrolls or refines a speaker's voiceprint centroid using a weighted running average.
+    /// Ensures a speaker profile exists (even when a meeting had no WeSpeaker embedding) without
+    /// clobbering any existing voiceprint, role, or notes.
+    @discardableResult
+    static func ensureProfile(
+        name: String,
+        role: String? = nil,
+        notes: String? = nil,
+        root: URL = MeetingStore.rootDirectory
+    ) -> [Entry] {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return load(root: root) }
+        let now = ISO8601DateFormatter().string(from: Date())
+        var entries = load(root: root)
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            entries[idx].name = clean
+            if let role { entries[idx].role = role.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            if let notes { entries[idx].notes = notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            entries[idx].updatedAt = now
+        } else {
+            entries.append(Entry(name: clean, role: role, notes: notes, centroid: [], sampleCount: 0, updatedAt: now))
+        }
+        save(entries, root: root)
+        return load(root: root)
+    }
+
+    /// Enrolls or refines a speaker's voiceprint centroid using a weighted running average while
+    /// preserving any existing profile role/notes.
     static func enroll(name: String, embedding: [Float], root: URL = MeetingStore.rootDirectory) {
         let unit = normalize(embedding)
         guard !unit.isEmpty else { return }
@@ -1228,25 +1377,146 @@ enum SpeakerVoiceprintStore {
         guard !clean.isEmpty else { return }
         let now = ISO8601DateFormatter().string(from: Date())
         var entries = load(root: root)
-        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }),
-           entries[idx].centroid.count == unit.count
-        {
-            let count = min(entries[idx].sampleCount, 12)
-            let wOld = Float(count) / Float(count + 1)
-            let wNew = 1.0 / Float(count + 1)
-            let merged = zip(entries[idx].centroid, unit).map { wOld * $0 + wNew * $1 }
-            let mergedUnit = normalize(merged)
-            if !mergedUnit.isEmpty {
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            if entries[idx].centroid.count == unit.count && entries[idx].sampleCount > 0 {
+                let count = min(entries[idx].sampleCount, 12)
+                let wOld = Float(count) / Float(count + 1)
+                let wNew = 1.0 / Float(count + 1)
+                let merged = zip(entries[idx].centroid, unit).map { wOld * $0 + wNew * $1 }
+                let mergedUnit = normalize(merged)
+                if !mergedUnit.isEmpty {
+                    entries[idx].name = clean
+                    entries[idx].centroid = mergedUnit
+                    entries[idx].sampleCount = entries[idx].sampleCount + 1
+                    entries[idx].updatedAt = now
+                }
+            } else {
                 entries[idx].name = clean
-                entries[idx].centroid = mergedUnit
-                entries[idx].sampleCount = entries[idx].sampleCount + 1
+                entries[idx].centroid = unit
+                entries[idx].sampleCount = 1
                 entries[idx].updatedAt = now
             }
         } else {
-            entries.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
             entries.append(Entry(name: clean, centroid: unit, sampleCount: 1, updatedAt: now))
         }
         save(entries, root: root)
+    }
+
+    /// Updates a saved speaker's profile (name, role, notes). If `newName` matches another existing
+    /// profile, merges both profiles and their voiceprints cleanly. Optionally propagates renames
+    /// across saved meeting transcripts.
+    @discardableResult
+    static func updateProfile(
+        oldName: String,
+        newName: String,
+        role: String?,
+        notes: String?,
+        propagateToMeetings: Bool = true,
+        root: URL = MeetingStore.rootDirectory
+    ) -> [Entry] {
+        let oldClean = oldName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newClean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !oldClean.isEmpty, !newClean.isEmpty else { return load(root: root) }
+        let cleanRole = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let now = ISO8601DateFormatter().string(from: Date())
+
+        var entries = load(root: root)
+        guard let srcIdx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(oldClean) == .orderedSame }) else {
+            return ensureProfile(name: newClean, role: cleanRole, notes: cleanNotes, root: root)
+        }
+        var updated = entries[srcIdx]
+        updated.name = newClean
+        updated.role = cleanRole
+        updated.notes = cleanNotes
+        updated.updatedAt = now
+
+        // Merge cleanly if renaming into an already-existing different speaker profile.
+        if let dstIdx = entries.firstIndex(where: {
+            $0.name.caseInsensitiveCompare(newClean) == .orderedSame
+                && $0.name.caseInsensitiveCompare(oldClean) != .orderedSame
+        }) {
+            let other = entries[dstIdx]
+            if updated.hasVoiceprint && other.hasVoiceprint && updated.centroid.count == other.centroid.count {
+                let w1 = Float(max(1, updated.sampleCount))
+                let w2 = Float(max(1, other.sampleCount))
+                let merged = zip(updated.centroid, other.centroid).map { ($0 * w1 + $1 * w2) / (w1 + w2) }
+                let unit = normalize(merged)
+                if !unit.isEmpty {
+                    updated.centroid = unit
+                    updated.sampleCount = updated.sampleCount + other.sampleCount
+                }
+            } else if !updated.hasVoiceprint && other.hasVoiceprint {
+                updated.centroid = other.centroid
+                updated.sampleCount = other.sampleCount
+            }
+            if updated.role == nil { updated.role = other.role }
+            if updated.notes == nil { updated.notes = other.notes }
+            entries[dstIdx] = updated
+            entries.remove(at: srcIdx)
+        } else {
+            entries[srcIdx] = updated
+        }
+
+        save(entries, root: root)
+        if propagateToMeetings && oldClean.caseInsensitiveCompare(newClean) != .orderedSame {
+            MeetingStore.propagateSpeakerProfileRename(from: oldClean, to: newClean, root: root)
+        }
+        return load(root: root)
+    }
+
+    /// Clears a profile's enrolled voiceprint embedding while keeping its name, role, and notes.
+    @discardableResult
+    static func clearVoiceprint(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var entries = load(root: root)
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            entries[idx].centroid = []
+            entries[idx].sampleCount = 0
+            entries[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+            save(entries, root: root)
+        }
+        return load(root: root)
+    }
+
+    /// Deletes a saved speaker profile from `voiceprints.json`.
+    @discardableResult
+    static func deleteProfile(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var entries = load(root: root)
+        entries.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        save(entries, root: root)
+        return load(root: root)
+    }
+
+    /// Ranks saved speaker profiles for inline autocomplete:
+    /// - Empty query or generic default labels (`"Speaker 1"`, `"Remote"`) return all recent profiles.
+    /// - Prefix matches rank ahead of substring/role matches, breaking ties by recency and sample count.
+    static func suggestions(
+        matching query: String,
+        in entries: [Entry],
+        limit: Int = 6
+    ) -> [Entry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let isGenericPlaceholder = lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote"
+        if isGenericPlaceholder {
+            return Array(entries.prefix(limit))
+        }
+        var prefixMatches: [Entry] = []
+        var containsMatches: [Entry] = []
+        for entry in entries {
+            let nameLower = entry.name.lowercased()
+            if nameLower.hasPrefix(lower) {
+                prefixMatches.append(entry)
+            } else if nameLower.contains(lower)
+                || (entry.role?.lowercased().contains(lower) == true)
+            {
+                containsMatches.append(entry)
+            }
+        }
+        let ordered = prefixMatches + containsMatches
+        return Array(ordered.prefix(limit))
     }
 
     /// High-confidence 1-to-1 matching from meeting `speakerId -> embedding` to enrolled speaker names.
@@ -1262,7 +1532,7 @@ enum SpeakerVoiceprintStore {
             let unit = normalize(rawEmb)
             guard !unit.isEmpty else { continue }
             var scored: [(name: String, score: Float)] = []
-            for entry in entries where entry.centroid.count == unit.count {
+            for entry in entries where entry.hasVoiceprint && entry.centroid.count == unit.count {
                 scored.append((entry.name, cosine(unit, entry.centroid)))
             }
             scored.sort { $0.score > $1.score }
@@ -1284,4 +1554,8 @@ enum SpeakerVoiceprintStore {
         }
         return matched
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
