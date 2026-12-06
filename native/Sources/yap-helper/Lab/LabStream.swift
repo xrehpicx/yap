@@ -124,12 +124,16 @@ final class LabStream {
         }
     }
 
-    /// The real key-up flush (mutates). Mirrors the windower's final logic closely enough.
-    func finish(padSamples: Int = 2560) throws -> String {
-        if padSamples > 0 { append([Float](repeating: 0, count: padSamples)) }
-        // Emit any full non-final chunks first, as the windower would.
-        try process()
-        let (tokens, newState, newDecoded) = try runWindow(end: totalSamples, holdback: 0, from: decodedFrames, state: state)
+    /// Silence appended (virtually) after the take for the final flush: 160 ms pad + 300 ms, which
+    /// settles terminal punctuation and makes speculative and real flushes agree.
+    static let finalPadSamples = 2_560 + 4_800
+
+    /// The real key-up flush (mutates). ONE encoder pass over the last window with a *virtual*
+    /// silence pad: appending real zeros and calling `process()` first can cross a chunk seam and
+    /// cost a second encoder pass (the p90 spikes in the stock path).
+    func finish(padSamples: Int = LabStream.finalPadSamples) throws -> String {
+        let end = totalSamples + padSamples
+        let (tokens, newState, newDecoded) = try runWindow(end: end, holdback: 0, from: decodedFrames, state: state, virtualPad: padSamples)
         state = newState
         decodedFrames = newDecoded
         consumed = totalSamples
@@ -137,13 +141,11 @@ final class LabStream {
         return text.trimmingCharacters(in: .whitespaces)
     }
 
-    /// Speculative flush: "what would finish() return if the take ended right now (+pad)?"
-    /// Runs one encoder pass over the last window, decodes with a *forked* decoder state.
-    /// Committed state is untouched.
-    func speculativeFinish(padSamples: Int = 2560, extraSilence: Int = 0) throws -> String {
-        let pad = padSamples + extraSilence
-        let end = totalSamples + pad
-        let (tokens, _, _) = try runWindow(end: end, holdback: 0, from: decodedFrames, state: state, virtualPad: pad)
+    /// Speculative flush: exactly what `finish()` would return if the take ended right now.
+    /// Same single encoder pass, decoded with a *forked* decoder state; committed state is untouched.
+    func speculativeFinish(padSamples: Int = LabStream.finalPadSamples) throws -> String {
+        let end = totalSamples + padSamples
+        let (tokens, _, _) = try runWindow(end: end, holdback: 0, from: decodedFrames, state: state, virtualPad: padSamples)
         return (text + tokens).trimmingCharacters(in: .whitespaces)
     }
 
@@ -168,8 +170,11 @@ final class LabStream {
         let t0 = CFAbsoluteTimeGetCurrent()
         let (melArr, lenArr) = try features(window: window, validCount: validCount)
         let t1 = CFAbsoluteTimeGetCurrent()
-        let out = try encoder.prediction(
-            from: try MLDictionaryFeatureProvider(dictionary: ["mel": melArr, "mel_length": lenArr]))
+        // autoreleasepool: tight Core ML loops on background threads otherwise accumulate
+        // IOSurface-backed outputs until the E5RT surface pool runs dry.
+        let out = try autoreleasepool {
+            try encoder.prediction(from: try MLDictionaryFeatureProvider(dictionary: ["mel": melArr, "mel_length": lenArr]))
+        }
         let t2 = CFAbsoluteTimeGetCurrent()
         melMs.append((t1 - t0) * 1000)
         encoderMs.append((t2 - t1) * 1000)

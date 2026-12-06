@@ -352,7 +352,7 @@ actor Transcriber {
     /// without disturbing the live stream.
     func speculate(generation: UInt64) -> String? {
         guard activeStreamingGeneration == generation, let lab else { return nil }
-        return (try? lab.speculativeFinish(extraSilence: 4_800))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? lab.speculativeFinish())?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func finishStreaming(generation: UInt64) async throws -> Transcript {

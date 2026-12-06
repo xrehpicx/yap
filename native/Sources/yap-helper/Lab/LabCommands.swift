@@ -178,7 +178,7 @@ enum Lab {
                         spec.lastSpeechAtSpec = ls
                         spec.coveredSample = endSample
                         spec.count += 1
-                        let raw = (try? eng.speculativeFinish(extraSilence: specExtra)) ?? ""
+                        let raw = (try? eng.speculativeFinish(padSamples: specExtra > 0 ? 2560 + specExtra : LabStream.finalPadSamples)) ?? ""
                         spec.raw = raw
                         spec.text = nil
                         spec.group.enter()
