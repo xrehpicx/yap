@@ -49,6 +49,7 @@ final class AppStore: ObservableObject {
 
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
+    @Published var isMeetingPaused: Bool = false
     @Published var isFinalizingMeeting: Bool = false
     @Published var activeMeetingId: String? = nil
     @Published var finalizingMeetingIds: Set<String> = []
@@ -100,6 +101,7 @@ final class AppStore: ObservableObject {
     var meetingSystemLevelProvider: (() -> Float)?
     var onStartMeeting: ((String?) -> Void)?
     var onStopMeeting: (() -> Void)?
+    var onTogglePauseMeeting: (() -> Void)?
     var onDeleteMeeting: ((String) -> Void)?
     var onRefinalizeMeeting: ((String) -> Void)?
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?

@@ -277,9 +277,10 @@ struct HomeNotetakerView: View {
                     store.viewingLiveMeeting = true
                 } label: {
                     let bannerShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    let tint: Color = store.isMeetingPaused ? .orange : .red
                     HStack(spacing: 8) {
-                        Circle().fill(Color.red).frame(width: 7, height: 7)
-                        Text("Recording \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                        Circle().fill(tint).frame(width: 7, height: 7)
+                        Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         if !store.meetingActiveTitle.isEmpty {
                             Text("· \(store.meetingActiveTitle)")
@@ -297,8 +298,8 @@ struct HomeNotetakerView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(bannerShape.fill(Color.red.opacity(scheme == .dark ? 0.16 : 0.09)))
-                    .overlay(bannerShape.strokeBorder(Color.red.opacity(0.32), lineWidth: 0.6))
+                    .background(bannerShape.fill(tint.opacity(scheme == .dark ? 0.16 : 0.09)))
+                    .overlay(bannerShape.strokeBorder(tint.opacity(0.32), lineWidth: 0.6))
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 14)
@@ -675,21 +676,61 @@ struct HomeNotetakerView: View {
                 .buttonStyle(QuietButtonStyle())
                 .help("Browse saved meetings while recording continues")
 
+                let badgeTint: Color = store.isMeetingPaused ? .orange : .red
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color.red)
+                        .fill(badgeTint)
                         .frame(width: 6.5, height: 6.5)
-                    Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
+                    if store.isMeetingPaused {
+                        Text("Paused · \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.orange)
+                    } else {
+                        Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
-                .background(Color.red.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
+                .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
 
                 Spacer(minLength: 4)
 
                 liveLevelMeters
+
+                Button {
+                    store.onTogglePauseMeeting?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(store.isMeetingPaused ? "Resume" : "Pause")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
+                    .padding(.horizontal, 9)
+                    .frame(height: 25)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                store.isMeetingPaused
+                                    ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
+                                    : Surface.control(scheme)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                store.isMeetingPaused
+                                    ? Color.orange.opacity(0.45)
+                                    : Surface.hairline(scheme),
+                                lineWidth: 0.6
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
 
                 Button {
                     store.onStopMeeting?()
@@ -793,7 +834,11 @@ struct HomeNotetakerView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             if store.meetingLiveSegments.isEmpty {
-                                Text("Listening… Live preview updates every few seconds while raw audio streams safely to disk.")
+                                Text(
+                                    store.isMeetingPaused
+                                        ? "Recording paused — click Resume when you’re ready to continue."
+                                        : "Listening… Live preview updates every few seconds while raw audio streams safely to disk."
+                                )
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .padding(.top, 20)

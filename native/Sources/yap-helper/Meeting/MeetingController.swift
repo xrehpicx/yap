@@ -462,6 +462,7 @@ final class MeetingController: @unchecked Sendable {
     private let previewMicRing = PreviewFloatRing()
 
     private(set) var isRecording = false
+    private(set) var isPaused = false
     private(set) var isFinalizing = false
     private(set) var isSettingUpModels = false
     private(set) var setupStatusMessage: String?
@@ -522,6 +523,7 @@ final class MeetingController: @unchecked Sendable {
         )
         let preRollSec = Double(initialMicSamples.count) / MeetingRecorder.targetSampleRate
         isRecording = true
+        isPaused = false
         activeSessionID = started.id
         activeTitle = started.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -602,6 +604,29 @@ final class MeetingController: @unchecked Sendable {
         }
     }
 
+    func setPaused(_ paused: Bool) {
+        guard isRecording, isPaused != paused else { return }
+        recorder.setPaused(paused)
+        isPaused = paused
+        elapsedSeconds = recorder.elapsedSeconds
+        if paused {
+            activePreviewTask?.cancel()
+            activePreviewTask = nil
+            previewLock.lock()
+            previewSysRing.reset()
+            previewMicRing.reset()
+            previewLock.unlock()
+            statusMessage = "Paused"
+        } else {
+            statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
+        }
+        onStateChange?()
+    }
+
+    func togglePause() {
+        setPaused(!isPaused)
+    }
+
     func stop(config: Config, pendingExcludedSpanStart: TimeInterval? = nil) {
         guard isRecording else { return }
         stopTimers()
@@ -611,10 +636,12 @@ final class MeetingController: @unchecked Sendable {
 
         guard let stopped = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart) else {
             isRecording = false
+            isPaused = false
             onStateChange?()
             return
         }
         isRecording = false
+        isPaused = false
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds
@@ -633,6 +660,7 @@ final class MeetingController: @unchecked Sendable {
         if isRecording {
             _ = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart)
             isRecording = false
+            isPaused = false
             activeSessionID = nil
         }
         finalizationQueue.removeAll()
@@ -825,7 +853,7 @@ final class MeetingController: @unchecked Sendable {
             self.elapsedSeconds = self.recorder.elapsedSeconds
             self.onTick?()
             // Kick off lightweight out-of-process off-ANE preview every ~7 seconds if dictation isn't active.
-            if Int(self.elapsedSeconds) > 0 && Int(self.elapsedSeconds) % 7 == 0 {
+            if !self.isPaused && Int(self.elapsedSeconds) > 0 && Int(self.elapsedSeconds) % 7 == 0 {
                 self.scheduleLivePreviewPass()
             }
         }
@@ -852,7 +880,7 @@ final class MeetingController: @unchecked Sendable {
     }
 
     private func scheduleLivePreviewPass() {
-        guard isRecording, activePreviewTask == nil, !isDictationActive() else { return }
+        guard isRecording, !isPaused, activePreviewTask == nil, !isDictationActive() else { return }
         guard let sessionDir = recorder.activeSessionDirectory,
               let sessionId = activeSessionID
         else { return }

@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var preparedDelivery: Inserter.PreparedDelivery?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
+    private weak var pauseMeetingMenuItem: NSMenuItem?
     private weak var stopMeetingMenuItem: NSMenuItem?
     private weak var toggleMeetingHUDMenuItem: NSMenuItem?
 
@@ -152,6 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         meetingHUD.onStop = { [weak self] in self?.stopMeetingRecording() }
         meetingHUD.onMinimize = { [weak self] in self?.minimizeMeetingHUD() }
+        meetingHUD.onTogglePause = { [weak self] in self?.togglePauseMeetingRecording() }
+        meetingHUD.onNotesChange = { [weak self] notes in
+            guard let self, let activeId = self.meetingController.activeSessionID else { return }
+            if self.store?.activeMeetingNotes != notes {
+                self.store?.activeMeetingNotes = notes
+            }
+            self.saveMeetingNotes(id: activeId, notes: notes)
+        }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             if speaking {
@@ -259,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.meetingSystemLevelProvider = { [weak self] in self?.meetingController.systemLevel ?? 0 }
         store.onStartMeeting = { [weak self] title in self?.startMeetingRecording(title: title) }
         store.onStopMeeting = { [weak self] in self?.stopMeetingRecording() }
+        store.onTogglePauseMeeting = { [weak self] in self?.togglePauseMeetingRecording() }
         store.onDeleteMeeting = { [weak self] id in self?.deleteMeetingSession(id: id) }
         store.onRefinalizeMeeting = { [weak self] id in self?.refinalizeMeetingSession(id: id) }
         store.onRenameMeetingSpeaker = { [weak self] id, spk, name in
@@ -1621,7 +1631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.meetingTitle = meetingController.isRecording ? meetingController.activeTitle : nil
         state.meetingElapsedSeconds = meetingController.isRecording ? meetingController.elapsedSeconds : nil
         state.meetingPhase = meetingController.isRecording
-            ? "recording"
+            ? (meetingController.isPaused ? "paused" : "recording")
             : (meetingController.isFinalizing ? "finalizing" : "idle")
         state.write()
         let icon: MenuBarIcon.State
@@ -1629,7 +1639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .recording: icon = .recording
         case .transcribing: icon = .transcribing
         case .idle:
-            if meetingController.isRecording { icon = .recording }
+            if meetingController.isRecording { icon = meetingController.isPaused ? .attention : .recording }
             else if meetingController.isFinalizing { icon = .transcribing }
             else { icon = config.paused ? .off : isReady ? .idle : .attention }
         }
@@ -1658,6 +1668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.isRecordingDictation, recording)
             publish(\.isTranscribing, transcribing)
             publish(\.isRecordingMeeting, meetingController.isRecording)
+            publish(\.isMeetingPaused, meetingController.isPaused)
             publish(\.isFinalizingMeeting, meetingController.isFinalizing)
             publish(\.activeMeetingId, meetingController.activeSessionID)
             publish(\.finalizingMeetingIds, meetingController.pendingFinalizingSessionIds)
@@ -1680,6 +1691,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .idle: break
         }
         if meetingController.isRecording {
+            if meetingController.isPaused {
+                return ("Meeting Paused · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemOrange)
+            }
             return ("Meeting · \(MeetingFormatting.clock(meetingController.elapsedSeconds))", .systemRed)
         }
         if meetingController.isFinalizing {
@@ -1721,6 +1735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
 
         // Streamlined Meeting Notetaker controls in the status menu.
+        pauseMeetingMenuItem = nil
         stopMeetingMenuItem = nil
         toggleMeetingHUDMenuItem = nil
         if meetingController.isRecording {
@@ -1744,6 +1759,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             toggleMeetingHUDMenuItem = hudToggle
 
             menu.addItem(.separator())
+
+            let isPaused = meetingController.isPaused
+            let pauseMeeting = menuItem(
+                isPaused ? "Resume Meeting" : "Pause Meeting",
+                symbol: isPaused ? "play.circle" : "pause.circle",
+                action: #selector(togglePauseMeetingFromMenu))
+            menu.addItem(pauseMeeting)
+            pauseMeetingMenuItem = pauseMeeting
 
             let stopMeeting = menuItem(
                 "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))",
@@ -1898,6 +1921,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             hintMenuItem?.title = hint
         }
         if meetingController.isRecording {
+            let isPaused = meetingController.isPaused
+            pauseMeetingMenuItem?.title = isPaused ? "Resume Meeting" : "Pause Meeting"
+            pauseMeetingMenuItem?.image = NSImage(
+                systemSymbolName: isPaused ? "play.circle" : "pause.circle",
+                accessibilityDescription: nil)
             stopMeetingMenuItem?.title = "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
             let showingChip = shouldShowMeetingHUD
             toggleMeetingHUDMenuItem?.title = showingChip
@@ -2167,7 +2195,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 elapsed: MeetingFormatting.clock(meetingController.elapsedSeconds),
                 dualChannel: meetingController.activeCaptureMode == .dualChannel,
                 title: meetingController.activeTitle,
-                systemAudioWarning: meetingController.systemAudioWarning)
+                isPaused: meetingController.isPaused,
+                systemAudioWarning: meetingController.systemAudioWarning,
+                notes: store?.activeMeetingNotes)
         } else {
             meetingHUD.hide()
         }
@@ -2178,13 +2208,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard let statusItem, let button = statusItem.button else { return }
         if meetingController.isRecording && !shouldShowMeetingHUD {
             let clock = MeetingFormatting.clock(meetingController.elapsedSeconds)
+            let isPaused = meetingController.isPaused
             statusItem.length = NSStatusItem.variableLength
             button.imagePosition = .imageLeading
             let attr = NSMutableAttributedString(
-                string: " ● ",
+                string: isPaused ? " ⏸ " : " ● ",
                 attributes: [
                     .font: NSFont.systemFont(ofSize: 9, weight: .bold),
-                    .foregroundColor: NSColor.systemRed,
+                    .foregroundColor: isPaused ? NSColor.systemOrange : NSColor.systemRed,
                     .baselineOffset: 1.0,
                 ])
             attr.append(NSAttributedString(
@@ -2194,13 +2225,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     .foregroundColor: NSColor.labelColor,
                 ]))
             button.attributedTitle = attr
-            button.toolTip = "Yap — Recording Meeting (\(clock)). Click for controls."
+            button.toolTip = isPaused
+                ? "Yap — Meeting Paused (\(clock)). Click for controls."
+                : "Yap — Recording Meeting (\(clock)). Click for controls."
         } else {
             statusItem.length = NSStatusItem.squareLength
             button.attributedTitle = NSAttributedString(string: "")
             button.title = ""
             button.toolTip = meetingController.isRecording
-                ? "Yap — Recording Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
+                ? (meetingController.isPaused
+                    ? "Yap — Meeting Paused (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
+                    : "Yap — Recording Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))")
                 : "Yap"
         }
     }
@@ -2259,6 +2294,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         stopMeetingRecording()
     }
 
+    @objc private func togglePauseMeetingFromMenu() {
+        togglePauseMeetingRecording()
+    }
+
+    private func togglePauseMeetingRecording() {
+        guard meetingController.isRecording else { return }
+        meetingController.togglePause()
+        playSound(meetingController.isPaused ? Click.release : Click.press)
+    }
+
     @discardableResult
     private func startMeetingRecording(
         title: String? = nil,
@@ -2289,6 +2334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.selectedMeetingId = nil
             store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = ""
+            meetingHUD.syncNotes("")
+            meetingHUD.setNotesExpanded(false)
             refresh()
             store?.reloadMeetings()
             restoreMeetingHUDIfNeeded()
@@ -2368,6 +2415,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func saveMeetingNotes(id: String, notes: String) {
+        if id == meetingController.activeSessionID {
+            meetingHUD.syncNotes(notes)
+        }
         pendingNotesSaveWork?.cancel()
         pendingNotesSavePayload = (id, notes)
         let work = DispatchWorkItem { [weak self] in

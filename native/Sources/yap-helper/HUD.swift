@@ -377,11 +377,23 @@ final class MeetingHUD {
         set { model.onMinimize = newValue }
     }
 
+    var onTogglePause: (() -> Void)? {
+        get { model.onTogglePause }
+        set { model.onTogglePause = newValue }
+    }
+
+    var onNotesChange: ((String) -> Void)? {
+        get { model.onNotesChange }
+        set { model.onNotesChange = newValue }
+    }
+
     private static let savedOriginXKey = "yap.meetingHUD.originX"
     private static let savedOriginYKey = "yap.meetingHUD.originY"
+    static let compactPanelSize = NSSize(width: 318, height: 48)
+    static let expandedPanelSize = NSSize(width: 324, height: 274)
 
     private let model = MeetingHUDModel()
-    private let panel: NSPanel
+    private let panel: MeetingHUDPanel
     private var savedOrigin: NSPoint?
     private var dragStartMouse: NSPoint?
     private var dragStartOrigin: NSPoint?
@@ -389,7 +401,7 @@ final class MeetingHUD {
 
     init() {
         panel = MeetingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 296, height: 48),
+            contentRect: NSRect(origin: .zero, size: Self.compactPanelSize),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -401,6 +413,9 @@ final class MeetingHUD {
         // Handled explicitly via screen-coordinate drag gesture so click-to-open and smooth drag never conflict.
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.onEscapeKey = { [weak self] in
+            self?.setNotesExpanded(false)
+        }
 
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.savedOriginXKey) != nil,
@@ -421,30 +436,93 @@ final class MeetingHUD {
         model.onDragEnded = { [weak self] mouse in
             self?.handleDragEnded(mouseLocation: mouse)
         }
+        model.onToggleNotesExpanded = { [weak self] in
+            guard let self else { return }
+            self.setNotesExpanded(!self.model.notesExpanded)
+        }
+        model.onCollapseNotes = { [weak self] in
+            self?.setNotesExpanded(false)
+        }
     }
 
-    func show(elapsed: String, dualChannel: Bool, title: String, systemAudioWarning: Bool = false) {
+    func show(
+        elapsed: String,
+        dualChannel: Bool,
+        title: String,
+        isPaused: Bool = false,
+        systemAudioWarning: Bool = false,
+        notes: String? = nil
+    ) {
         model.elapsed = elapsed
         model.dualChannel = dualChannel
         model.title = title
+        model.isPaused = isPaused
         model.systemAudioWarning = systemAudioWarning
+        if let notes, model.notes != notes {
+            model.notes = notes
+        }
         model.visible = true
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
             let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-            if let origin = savedOrigin {
-                let clamped = Self.clampedOrigin(origin, panelSize: panel.frame.size, visibleFrames: visibleFrames)
-                panel.setFrameOrigin(clamped)
+            let size = model.notesExpanded ? Self.expandedPanelSize : Self.compactPanelSize
+            if let compactOrigin = savedOrigin {
+                let targetOrigin = NSPoint(
+                    x: compactOrigin.x + Self.compactPanelSize.width - size.width,
+                    y: compactOrigin.y + Self.compactPanelSize.height - size.height)
+                let clamped = Self.clampedOrigin(targetOrigin, panelSize: size, visibleFrames: visibleFrames)
+                panel.setFrame(NSRect(origin: clamped, size: size), display: true)
             } else {
                 let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
                 let visible = screen?.visibleFrame ?? .zero
                 // Sit slightly below top-right macOS Notification Center banners.
                 let defaultOrigin = NSPoint(
-                    x: visible.maxX - panel.frame.width - 14,
-                    y: visible.maxY - panel.frame.height - 68)
-                panel.setFrameOrigin(Self.clampedOrigin(defaultOrigin, panelSize: panel.frame.size, visibleFrames: visibleFrames))
+                    x: visible.maxX - size.width - 14,
+                    y: visible.maxY - size.height - 68)
+                let clamped = Self.clampedOrigin(defaultOrigin, panelSize: size, visibleFrames: visibleFrames)
+                panel.setFrame(NSRect(origin: clamped, size: size), display: true)
             }
-            panel.orderFrontRegardless()
+            if model.notesExpanded {
+                panel.allowsKeyFocus = true
+                panel.makeKeyAndOrderFront(nil)
+            } else {
+                panel.allowsKeyFocus = false
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    /// Synchronizes external note edits (e.g. from the main Yap window) into the floating HUD overlay.
+    func syncNotes(_ text: String) {
+        if model.notes != text {
+            model.notes = text
+        }
+    }
+
+    func setNotesExpanded(_ expanded: Bool) {
+        guard model.notesExpanded != expanded else { return }
+        let oldFrame = panel.frame
+        let newSize = expanded ? Self.expandedPanelSize : Self.compactPanelSize
+        let anchoredOrigin = NSPoint(
+            x: oldFrame.maxX - newSize.width,
+            y: oldFrame.maxY - newSize.height)
+        let clamped = Self.clampedOrigin(
+            anchoredOrigin,
+            panelSize: newSize,
+            visibleFrames: NSScreen.screens.map(\.visibleFrame))
+
+        model.notesExpanded = expanded
+        panel.allowsKeyFocus = expanded
+        panel.setFrame(NSRect(origin: clamped, size: newSize), display: true)
+
+        if expanded {
+            panel.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.model.notesExpanded else { return }
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+        } else {
+            panel.resignKey()
         }
     }
 
@@ -452,6 +530,10 @@ final class MeetingHUD {
         dragStartMouse = nil
         dragStartOrigin = nil
         didDrag = false
+        if model.notesExpanded {
+            setNotesExpanded(false)
+        }
+        panel.allowsKeyFocus = false
         model.visible = false
         panel.ignoresMouseEvents = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -489,10 +571,15 @@ final class MeetingHUD {
         dragStartOrigin = nil
         didDrag = false
         if wasDragging {
-            let finalOrigin = panel.frame.origin
-            savedOrigin = finalOrigin
-            UserDefaults.standard.set(Double(finalOrigin.x), forKey: Self.savedOriginXKey)
-            UserDefaults.standard.set(Double(finalOrigin.y), forKey: Self.savedOriginYKey)
+            // Persist as the compact-panel origin anchored to the top-right corner so expanding
+            // or collapsing quick notes never shifts the chip bar across sessions.
+            let frame = panel.frame
+            let compactOrigin = NSPoint(
+                x: frame.maxX - Self.compactPanelSize.width,
+                y: frame.maxY - Self.compactPanelSize.height)
+            savedOrigin = compactOrigin
+            UserDefaults.standard.set(Double(compactOrigin.x), forKey: Self.savedOriginXKey)
+            UserDefaults.standard.set(Double(compactOrigin.y), forKey: Self.savedOriginYKey)
         } else {
             model.onOpen?()
         }
@@ -525,8 +612,22 @@ final class MeetingHUD {
 }
 
 private final class MeetingHUDPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowsKeyFocus = false
+    var onEscapeKey: (() -> Void)?
+    override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscapeKey?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscapeKey?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 }
 
 final class MeetingHUDModel: ObservableObject {
@@ -534,11 +635,18 @@ final class MeetingHUDModel: ObservableObject {
     @Published var elapsed = "00:00"
     @Published var dualChannel = true
     @Published var title = ""
+    @Published var isPaused = false
     @Published var systemAudioWarning = false
+    @Published var notesExpanded = false
+    @Published var notes = ""
     var levelProvider: (() -> Float)?
     var onOpen: (() -> Void)?
     var onStop: (() -> Void)?
     var onMinimize: (() -> Void)?
+    var onTogglePause: (() -> Void)?
+    var onNotesChange: ((String) -> Void)?
+    var onToggleNotesExpanded: (() -> Void)?
+    var onCollapseNotes: (() -> Void)?
     var onDragChanged: ((NSPoint) -> Void)?
     var onDragEnded: ((NSPoint) -> Void)?
 }
@@ -548,15 +656,16 @@ struct MeetingHUDView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        ZStack(alignment: .trailing) {
+        ZStack(alignment: .topTrailing) {
             if model.visible {
                 MeetingChip(model: model)
                     .transition(.scale(scale: 0.86, anchor: .topTrailing).combined(with: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
+        .padding(.bottom, 12)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: model.visible)
     }
 }
@@ -565,123 +674,263 @@ private struct MeetingChip: View {
     @ObservedObject var model: MeetingHUDModel
     @Environment(\.colorScheme) private var scheme
     @State private var bodyHovering = false
+    @State private var pauseHovering = false
+    @State private var notesHovering = false
     @State private var minimizeHovering = false
     @State private var stopHovering = false
     @State private var confirmingStop = false
     @State private var stopResetWork: DispatchWorkItem?
+    @FocusState private var notesFocused: Bool
 
     var body: some View {
         let ink = Palette.ink(scheme)
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let borderAccent = model.systemAudioWarning ? Color.orange : Color.red
-        HStack(spacing: 7) {
+        let shape = RoundedRectangle(cornerRadius: model.notesExpanded ? 12 : 11, style: .continuous)
+        let borderAccent: Color = (model.systemAudioWarning || model.isPaused) ? .orange : .red
+        let hasNotes = !model.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6.5) {
-                DragGrip(ink: ink, highlighted: bodyHovering)
-                if model.systemAudioWarning {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.orange)
-                } else {
-                    TimelineView(.animation(minimumInterval: 0.5)) { ctx in
-                        let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
-                        Circle()
-                            .fill(Color.red.opacity(pulse))
-                            .frame(width: 7, height: 7)
-                    }
-                }
-                Image(systemName: model.dualChannel ? "person.2.wave.2.fill" : "mic.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ink.opacity(0.72))
-                MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink)
-                Text(model.elapsed)
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(ink.opacity(0.9))
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onHover { bodyHovering = $0 }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        model.onDragChanged?(NSEvent.mouseLocation)
-                    }
-                    .onEnded { _ in
-                        model.onDragEnded?(NSEvent.mouseLocation)
-                    }
-            )
-            .help(
-                model.systemAudioWarning
-                    ? "Call audio is silent — click to fix permission or drag to move"
-                    : (model.title.isEmpty
-                        ? "Drag to move · Click to open Meeting Note"
-                        : "\(model.title) · Drag to move, click to open")
-            )
-
-            Rectangle()
-                .fill(ink.opacity(0.14))
-                .frame(width: 0.5, height: 14)
-
-            HStack(spacing: 5) {
-                Button {
-                    cancelStopConfirm()
-                    model.onMinimize?()
-                } label: {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(ink.opacity(minimizeHovering ? 0.16 : 0.08))
-                        Image(systemName: "minus")
+                HStack(spacing: 6.5) {
+                    DragGrip(ink: ink, highlighted: bodyHovering)
+                    if model.systemAudioWarning {
+                        Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(ink.opacity(minimizeHovering ? 0.92 : 0.68))
-                    }
-                    .frame(width: 21, height: 21)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { minimizeHovering = $0 }
-                .help("Minimize to Menu Bar")
-                .accessibilityLabel("Minimize Meeting Indicator to Menu Bar")
-
-                Button {
-                    if confirmingStop {
-                        cancelStopConfirm()
-                        model.onStop?()
+                            .foregroundStyle(.orange)
+                    } else if model.isPaused {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
                     } else {
-                        armStopConfirm()
-                    }
-                } label: {
-                    Group {
-                        if confirmingStop {
-                            Text("Stop?")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .frame(height: 21)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(Color.red)
-                                )
-                        } else {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(Color.red)
-                                    .frame(width: 8, height: 8)
-                            }
-                            .frame(width: 21, height: 21)
+                        TimelineView(.animation(minimumInterval: 0.5)) { ctx in
+                            let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
+                            Circle()
+                                .fill(Color.red.opacity(pulse))
+                                .frame(width: 7, height: 7)
                         }
                     }
-                    .contentShape(Rectangle())
+                    MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink, paused: model.isPaused)
+                    Text(model.elapsed)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(ink.opacity(model.isPaused ? 0.62 : 0.9))
                 }
-                .buttonStyle(.plain)
-                .onHover { stopHovering = $0 }
-                .help(confirmingStop ? "Click again to stop recording" : "Stop Meeting Recording (click twice to confirm)")
-                .accessibilityLabel(confirmingStop ? "Confirm stop meeting recording" : "Stop Meeting Recording")
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onHover { bodyHovering = $0 }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            model.onDragChanged?(NSEvent.mouseLocation)
+                        }
+                        .onEnded { _ in
+                            model.onDragEnded?(NSEvent.mouseLocation)
+                        }
+                )
+                .help(
+                    model.systemAudioWarning
+                        ? "Call audio is silent — click to fix permission or drag to move"
+                        : (model.isPaused
+                            ? "Recording paused · Drag to move, click to open Meeting Note"
+                            : (model.title.isEmpty
+                                ? "Drag to move · Click to open Meeting Note"
+                                : "\(model.title) · Drag to move, click to open"))
+                )
+
+                if model.notesExpanded {
+                    Spacer(minLength: 4)
+                }
+
+                Rectangle()
+                    .fill(ink.opacity(0.14))
+                    .frame(width: 0.5, height: 14)
+
+                HStack(spacing: 4.5) {
+                    Button {
+                        cancelStopConfirm()
+                        model.onTogglePause?()
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(
+                                    model.isPaused
+                                        ? Color.orange.opacity(pauseHovering ? 0.28 : 0.18)
+                                        : ink.opacity(pauseHovering ? 0.16 : 0.08)
+                                )
+                            Image(systemName: model.isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(
+                                    model.isPaused
+                                        ? Color.orange
+                                        : ink.opacity(pauseHovering ? 0.92 : 0.72)
+                                )
+                        }
+                        .frame(width: 21, height: 21)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { pauseHovering = $0 }
+                    .help(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
+                    .accessibilityLabel(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
+
+                    Button {
+                        cancelStopConfirm()
+                        model.onToggleNotesExpanded?()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(
+                                        model.notesExpanded
+                                            ? Palette.accent.opacity(notesHovering ? 0.28 : 0.18)
+                                            : ink.opacity(notesHovering ? 0.16 : 0.08)
+                                    )
+                                Image(systemName: "note.text")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(
+                                        model.notesExpanded
+                                            ? Palette.accent
+                                            : ink.opacity(notesHovering ? 0.92 : 0.72)
+                                    )
+                            }
+                            .frame(width: 21, height: 21)
+                            if hasNotes && !model.notesExpanded {
+                                Circle()
+                                    .fill(Palette.accent)
+                                    .frame(width: 4, height: 4)
+                                    .offset(x: -1.5, y: 1.5)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { notesHovering = $0 }
+                    .help(model.notesExpanded ? "Hide Quick Notes (Esc)" : "Quick Notes Overlay")
+                    .accessibilityLabel(model.notesExpanded ? "Hide Quick Notes" : "Open Quick Notes Overlay")
+
+                    Button {
+                        cancelStopConfirm()
+                        model.onMinimize?()
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(ink.opacity(minimizeHovering ? 0.16 : 0.08))
+                            Image(systemName: "minus")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(ink.opacity(minimizeHovering ? 0.92 : 0.68))
+                        }
+                        .frame(width: 21, height: 21)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { minimizeHovering = $0 }
+                    .help("Minimize to Menu Bar")
+                    .accessibilityLabel("Minimize Meeting Indicator to Menu Bar")
+
+                    Button {
+                        if confirmingStop {
+                            cancelStopConfirm()
+                            model.onStop?()
+                        } else {
+                            armStopConfirm()
+                        }
+                    } label: {
+                        Group {
+                            if confirmingStop {
+                                Text("Stop?")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 21)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(Color.red)
+                                    )
+                            } else {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(Color.red)
+                                        .frame(width: 8, height: 8)
+                                }
+                                .frame(width: 21, height: 21)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { stopHovering = $0 }
+                    .help(confirmingStop ? "Click again to stop recording" : "Stop Meeting Recording (click twice to confirm)")
+                    .accessibilityLabel(confirmingStop ? "Confirm stop meeting recording" : "Stop Meeting Recording")
+                }
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 6.5)
+            .frame(height: 32)
+
+            if model.notesExpanded {
+                Rectangle()
+                    .fill(ink.opacity(0.10))
+                    .frame(height: 0.5)
+
+                ZStack(alignment: .topLeading) {
+                    if model.notes.isEmpty {
+                        Text("Jot quick notes… (synced to meeting)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(ink.opacity(0.36))
+                            .padding(.top, 9)
+                            .padding(.leading, 13)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: Binding(
+                        get: { model.notes },
+                        set: { newValue in
+                            if model.notes != newValue {
+                                model.notes = newValue
+                                model.onNotesChange?(newValue)
+                            }
+                        }
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(ink.opacity(0.92))
+                    .scrollContentBackground(.hidden)
+                    .focused($notesFocused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .onKeyPress(.escape) {
+                        model.onCollapseNotes?()
+                        return .handled
+                    }
+                }
+                .frame(height: 195)
+
+                Rectangle()
+                    .fill(ink.opacity(0.08))
+                    .frame(height: 0.5)
+
+                HStack(spacing: 8) {
+                    Text(hasNotes ? "Auto-saved · Esc to hide" : "Esc to hide")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(ink.opacity(0.45))
+                    Spacer(minLength: 4)
+                    Button {
+                        model.onOpen?()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Open Meeting")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open full Meeting Note window")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
             }
         }
-        .padding(.leading, 9)
-        .padding(.trailing, 6.5)
-        .frame(height: 32)
+        .frame(width: model.notesExpanded ? 312 : nil, alignment: .leading)
         .background(Palette.paper(scheme), in: shape)
         .overlay(
             shape.strokeBorder(
@@ -692,7 +941,19 @@ private struct MeetingChip: View {
         .shadow(color: .black.opacity(scheme == .dark ? 0.38 : 0.16), radius: 10, y: 4)
         .animation(.snappy(duration: 0.18), value: confirmingStop)
         .onChange(of: model.visible) { _, visible in
-            if !visible { cancelStopConfirm() }
+            if !visible {
+                cancelStopConfirm()
+                notesFocused = false
+            }
+        }
+        .onChange(of: model.notesExpanded) { _, expanded in
+            if expanded {
+                DispatchQueue.main.async {
+                    notesFocused = true
+                }
+            } else {
+                notesFocused = false
+            }
         }
     }
 
@@ -733,22 +994,34 @@ private struct DragGrip: View {
 private struct MeetingMiniMeter: View {
     let levelProvider: (() -> Float)?
     let ink: Color
+    var paused: Bool = false
     private let weights: [CGFloat] = [0.45, 0.85, 1.0, 0.75, 0.5]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
-            let raw = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
-            let t = ctx.date.timeIntervalSinceReferenceDate
+        if paused {
             HStack(spacing: 2) {
-                ForEach(0..<weights.count, id: \.self) { i in
-                    let wave = 0.65 + 0.35 * CGFloat(sin(t * 7.5 + Double(i) * 1.1))
-                    let h = max(3, min(14, 3 + 11 * raw * weights[i] * wave))
+                ForEach(0..<weights.count, id: \.self) { _ in
                     Capsule()
-                        .fill(ink.opacity(raw > 0.03 ? 0.72 : 0.28))
-                        .frame(width: 2, height: h)
+                        .fill(Color.orange.opacity(0.45))
+                        .frame(width: 2, height: 3)
                 }
             }
             .frame(height: 14)
+        } else {
+            TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+                let raw = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
+                let t = ctx.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 2) {
+                    ForEach(0..<weights.count, id: \.self) { i in
+                        let wave = 0.65 + 0.35 * CGFloat(sin(t * 7.5 + Double(i) * 1.1))
+                        let h = max(3, min(14, 3 + 11 * raw * weights[i] * wave))
+                        Capsule()
+                            .fill(ink.opacity(raw > 0.03 ? 0.72 : 0.28))
+                            .frame(width: 2, height: h)
+                    }
+                }
+                .frame(height: 14)
+            }
         }
     }
 }

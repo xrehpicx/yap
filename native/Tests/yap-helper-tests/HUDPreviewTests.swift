@@ -36,21 +36,62 @@ final class HUDPreviewTests: XCTestCase {
             }
         }
         for scheme in [ColorScheme.light, .dark] {
+            let suffix = scheme == .dark ? "dark" : "light"
+            let bg = scheme == .dark ? Color(white: 0.16) : Color(white: 0.95)
+
+            // 1. Active recording compact chip (no mic icon, Pause + Notes + Minimize + Stop)
             let meetingModel = MeetingHUDModel()
             meetingModel.visible = true
-            meetingModel.elapsed = "01:24"
+            meetingModel.elapsed = "02:18"
             meetingModel.dualChannel = true
             meetingModel.levelProvider = { 0.55 }
             let meetingView = MeetingHUDView(model: meetingModel)
                 .environment(\.colorScheme, scheme)
-                .frame(width: 264, height: 48)
-                .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.95))
+                .frame(width: 318, height: 48)
+                .background(bg)
             let meetingRenderer = ImageRenderer(content: meetingView)
             meetingRenderer.scale = 2
             let meetingImg = try XCTUnwrap(meetingRenderer.cgImage, "meeting-chip")
-            XCTAssertEqual(meetingImg.width, 528)
+            XCTAssertEqual(meetingImg.width, 636)
             let meetingPng = try XCTUnwrap(NSBitmapImageRep(cgImage: meetingImg).representation(using: .png, properties: [:]))
-            try meetingPng.write(to: directory.appendingPathComponent("meeting-chip-\(scheme == .dark ? "dark" : "light").png"))
+            try meetingPng.write(to: directory.appendingPathComponent("meeting-chip-\(suffix).png"))
+
+            // 2. Paused recording compact chip (with non-empty notes dot indicator)
+            let pausedModel = MeetingHUDModel()
+            pausedModel.visible = true
+            pausedModel.elapsed = "02:18"
+            pausedModel.isPaused = true
+            pausedModel.notes = "- Follow up with design team"
+            let pausedView = MeetingHUDView(model: pausedModel)
+                .environment(\.colorScheme, scheme)
+                .frame(width: 318, height: 48)
+                .background(bg)
+            let pausedRenderer = ImageRenderer(content: pausedView)
+            pausedRenderer.scale = 2
+            let pausedImg = try XCTUnwrap(pausedRenderer.cgImage, "meeting-chip-paused")
+            XCTAssertEqual(pausedImg.width, 636)
+            let pausedPng = try XCTUnwrap(NSBitmapImageRep(cgImage: pausedImg).representation(using: .png, properties: [:]))
+            try pausedPng.write(to: directory.appendingPathComponent("meeting-chip-paused-\(suffix).png"))
+
+            // 3. Expanded quick-notes overlay inside MeetingHUD (rendered via NSHostingView so TextEditor snapshots cleanly)
+            let expandedModel = MeetingHUDModel()
+            expandedModel.visible = true
+            expandedModel.elapsed = "02:18"
+            expandedModel.notesExpanded = true
+            expandedModel.notes = "- Ship pause/mute button in HUD + live canvas\n- Quick notes drawer stays synced to notes.md"
+            expandedModel.levelProvider = { 0.45 }
+            let expandedView = MeetingHUDView(model: expandedModel)
+                .environment(\.colorScheme, scheme)
+                .frame(width: 324, height: 274)
+                .background(bg)
+            let host = NSHostingView(rootView: expandedView)
+            host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            host.frame = NSRect(x: 0, y: 0, width: 324, height: 274)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds), "meeting-chip-notes")
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let expandedPng = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try expandedPng.write(to: directory.appendingPathComponent("meeting-chip-notes-\(suffix).png"))
         }
         print("HUD previews: \(directory.path)")
     }

@@ -787,4 +787,26 @@ final class MeetingTests: XCTestCase {
         let after = History.entries(limit: 10, from: url)
         XCTAssertEqual(after.map(\.text), ["Third note", "First note"])
     }
+
+    func testMeetingRecorderPauseWhenIdleIsNoOp() {
+        let recorder = MeetingRecorder()
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertFalse(recorder.isPaused)
+        recorder.setPaused(true)
+        XCTAssertFalse(recorder.isPaused)
+        XCTAssertEqual(recorder.elapsedSeconds, 0)
+    }
+
+    func testMeetingHUDExpandClampsInsideVisibleScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Compact chip sitting near the bottom-right corner; expanding downward must clamp inside screen.
+        let expandedOrigin = NSPoint(x: 1120, y: -150)
+        let clamped = MeetingHUD.clampedOrigin(
+            expandedOrigin,
+            panelSize: MeetingHUD.expandedPanelSize,
+            visibleFrames: [screen]
+        )
+        XCTAssertGreaterThanOrEqual(clamped.y, screen.minY)
+        XCTAssertLessThanOrEqual(clamped.x + MeetingHUD.expandedPanelSize.width, screen.maxX)
+    }
 }

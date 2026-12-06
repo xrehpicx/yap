@@ -918,6 +918,7 @@ final class MeetingRecorder: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _isRecording = false
+    private var _isPaused = false
     private var _micLevel: Float = 0
     private var _systemLevel: Float = 0
     private var _systemAudioPermissionWarning = false
@@ -929,6 +930,10 @@ final class MeetingRecorder: @unchecked Sendable {
     private var startUptime: TimeInterval = 0
     private var startHostTime: UInt64 = 0
     private var preRollSeconds: Double = 0
+    private var pausedAtUptime: TimeInterval?
+    private var accumulatedPausedSeconds: Double = 0
+    private var pausedAtHostTime: UInt64?
+    private var accumulatedPausedHostSeconds: Double = 0
     private var recordingLockFD: Int32 = -1
 
     private let micRing = SPSCFloatRingBuffer()
@@ -956,6 +961,11 @@ final class MeetingRecorder: @unchecked Sendable {
         return _isRecording
     }
 
+    var isPaused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isRecording && _isPaused
+    }
+
     var micLevel: Float {
         lock.lock(); defer { lock.unlock() }
         return _micLevel
@@ -970,13 +980,47 @@ final class MeetingRecorder: @unchecked Sendable {
         max(micLevel, systemLevel)
     }
 
+    private func activeElapsedLocked(atUptime now: TimeInterval) -> Double {
+        let effectiveNow = pausedAtUptime ?? now
+        return max(0, effectiveNow - startUptime - accumulatedPausedSeconds)
+    }
+
     var elapsedSeconds: Double {
         lock.lock()
         let active = _isRecording
-        let start = startUptime
+        let elapsed = active ? activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime) : 0
         lock.unlock()
-        guard active else { return 0 }
-        return max(0, ProcessInfo.processInfo.systemUptime - start)
+        return elapsed
+    }
+
+    /// Pauses or resumes audio capture into the active meeting without losing channel alignment
+    /// or injecting paused dead air into the saved WAV timeline.
+    func setPaused(_ paused: Bool) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowHost = mach_absolute_time()
+        lock.lock()
+        guard _isRecording, _isPaused != paused else {
+            lock.unlock()
+            return
+        }
+        if paused {
+            _isPaused = true
+            pausedAtUptime = nowUptime
+            pausedAtHostTime = nowHost
+            _micLevel = 0
+            _systemLevel = 0
+        } else {
+            if let pUptime = pausedAtUptime {
+                accumulatedPausedSeconds += max(0, nowUptime - pUptime)
+            }
+            if let pHost = pausedAtHostTime {
+                accumulatedPausedHostSeconds += MeetingClock.seconds(from: pHost, to: nowHost)
+            }
+            pausedAtUptime = nil
+            pausedAtHostTime = nil
+            _isPaused = false
+        }
+        lock.unlock()
     }
 
     var activeSessionDirectory: URL? {
@@ -1092,6 +1136,7 @@ final class MeetingRecorder: @unchecked Sendable {
 
         lock.lock()
         _isRecording = true
+        _isPaused = false
         _sessionID = created.id
         _sessionDir = created.directory
         _title = created.title
@@ -1103,6 +1148,10 @@ final class MeetingRecorder: @unchecked Sendable {
         startUptime = nowUptime - preRollSec
         startHostTime = nowHost
         preRollSeconds = preRollSec
+        pausedAtUptime = nil
+        accumulatedPausedSeconds = 0
+        pausedAtHostTime = nil
+        accumulatedPausedHostSeconds = 0
         recordingLockFD = lockFD
         micCapture = micCap
         tapCaptureStorage = activeTap
@@ -1132,12 +1181,13 @@ final class MeetingRecorder: @unchecked Sendable {
     /// dual-channel and room-mode transcripts during finalization.
     func recordExcludedSpan(startUptime spanStart: TimeInterval, endUptime spanEnd: TimeInterval) {
         lock.lock()
-        guard _isRecording, let dir = _sessionDir else { lock.unlock(); return }
+        guard _isRecording, !_isPaused, let dir = _sessionDir else { lock.unlock(); return }
         let base = self.startUptime
+        let pausedOffset = self.accumulatedPausedSeconds
         lock.unlock()
 
-        let s0 = max(0, spanStart - base)
-        let s1 = max(s0, spanEnd - base)
+        let s0 = max(0, spanStart - base - pausedOffset)
+        let s1 = max(s0, spanEnd - base - pausedOffset)
         guard s1 - s0 > 0.05 else { return }
         writerQueue.async {
             try? MeetingStore.appendManifestEvent(
@@ -1156,9 +1206,16 @@ final class MeetingRecorder: @unchecked Sendable {
             lock.unlock()
             return nil
         }
-        _isRecording = false
+        let wasPaused = _isPaused
         let baseStart = startUptime
-        let duration = max(0, stopUptime - baseStart)
+        let pausedOffset = accumulatedPausedSeconds
+        let duration = activeElapsedLocked(atUptime: stopUptime)
+        _isRecording = false
+        _isPaused = false
+        pausedAtUptime = nil
+        pausedAtHostTime = nil
+        accumulatedPausedSeconds = 0
+        accumulatedPausedHostSeconds = 0
         let micCap = micCapture
         let tapObj = tapCaptureStorage
         let lockFD = recordingLockFD
@@ -1179,16 +1236,23 @@ final class MeetingRecorder: @unchecked Sendable {
 
         // Drain final ring buffer contents synchronously on writerQueue so no trailing words are lost.
         writerQueue.sync {
-            if let spanStart = pendingExcludedSpanStart {
-                let s0 = max(0, spanStart - baseStart)
-                let s1 = max(s0, stopUptime - baseStart)
+            if !wasPaused, let spanStart = pendingExcludedSpanStart {
+                let s0 = max(0, spanStart - baseStart - pausedOffset)
+                let s1 = max(s0, duration)
                 if s1 - s0 > 0.05 {
                     try? MeetingStore.appendManifestEvent(
                         .dictationSpan(MeetingDictationSpan(startSessionSeconds: s0, endSessionSeconds: s1)),
                         in: dir)
                 }
             }
-            self.drainOnce(sessionDir: dir, sessionSeconds: duration)
+            if wasPaused {
+                _ = self.micRing.drain(into: &self.scratchDrain)
+                if self.sysWriter != nil {
+                    _ = self.sysRing.drain(into: &self.scratchDrain)
+                }
+            } else {
+                self.drainOnce(sessionDir: dir, sessionSeconds: duration)
+            }
             self.micWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)
             self.sysWriter?.flushAndClose(sessionDir: dir, sessionSeconds: duration)
             self.micWriter = nil
@@ -1213,8 +1277,8 @@ final class MeetingRecorder: @unchecked Sendable {
         writerQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            guard self._isRecording, let dir = self._sessionDir else { self.lock.unlock(); return }
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - self.startUptime)
+            guard self._isRecording, !self._isPaused, let dir = self._sessionDir else { self.lock.unlock(); return }
+            let elapsed = self.activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime)
             self.lock.unlock()
 
             let frames = Int((gapSeconds * Self.targetSampleRate).rounded())
@@ -1234,7 +1298,7 @@ final class MeetingRecorder: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             guard self._isRecording, let dir = self._sessionDir else { self.lock.unlock(); return }
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - self.startUptime)
+            let elapsed = self.activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime)
             self.lock.unlock()
             self.drainOnce(sessionDir: dir, sessionSeconds: elapsed)
         }
@@ -1246,13 +1310,26 @@ final class MeetingRecorder: @unchecked Sendable {
 
     private func drainOnce(sessionDir: URL, sessionSeconds: Double) {
         lock.lock()
+        let paused = _isPaused
         let baseHostTime = startHostTime
         let preRollOffset = preRollSeconds
+        let pausedHostOffset = accumulatedPausedHostSeconds
         lock.unlock()
+
+        if paused {
+            // Drain rings while paused so lock-free buffers never overflow, discarding muted audio.
+            _ = micRing.drain(into: &scratchDrain)
+            if sysWriter != nil {
+                _ = sysRing.drain(into: &scratchDrain)
+            }
+            return
+        }
 
         if let micW = micWriter {
             let (firstHT, sr, dropped) = micRing.drain(into: &scratchDrain)
-            let anchorSec = firstHT != 0 ? (preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT)) : sessionSeconds
+            let anchorSec = firstHT != 0
+                ? max(0, preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT) - pausedHostOffset)
+                : sessionSeconds
             if dropped > 0 {
                 let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
                 try? micW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
@@ -1272,7 +1349,9 @@ final class MeetingRecorder: @unchecked Sendable {
 
         if let sysW = sysWriter {
             let (firstHT, sr, dropped) = sysRing.drain(into: &scratchDrain)
-            let anchorSec = firstHT != 0 ? (preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT)) : sessionSeconds
+            let anchorSec = firstHT != 0
+                ? max(0, preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT) - pausedHostOffset)
+                : sessionSeconds
             if dropped > 0 {
                 let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
                 try? sysW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
