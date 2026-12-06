@@ -619,85 +619,87 @@ final class DisfluencyCleaner: @unchecked Sendable {
         let empty = [WordPrediction](repeating: WordPrediction(), count: words.count)
         guard seqLen >= 2 else { return (empty, max(1, encodedWords)) }
 
-        guard
-            let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-            let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-            let posArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
-        else { return (empty, encodedWords) }
+        return autoreleasepool {
+            guard
+                let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                let posArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
+            else { return (empty, encodedWords) }
 
-        let idsPtr = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        let maskPtr = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        let posPtr = posArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        for i in 0..<seqLen {
-            idsPtr[i] = tokenIDs[i]
-            maskPtr[i] = 1
-            posPtr[i] = Int32(i)
+            let idsPtr = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            let maskPtr = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            let posPtr = posArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            for i in 0..<seqLen {
+                idsPtr[i] = tokenIDs[i]
+                maskPtr[i] = 1
+                posPtr[i] = Int32(i)
+            }
+
+            guard
+                let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                    "input_ids": MLFeatureValue(multiArray: idsArray),
+                    "attention_mask": MLFeatureValue(multiArray: maskArray),
+                    "position_ids": MLFeatureValue(multiArray: posArray),
+                ]),
+                let out = try? model.prediction(from: provider)
+            else { return (empty, encodedWords) }
+
+            let actionLogits = (out.featureValue(for: "action_logits") ?? out.featureValue(for: "logits"))?.multiArrayValue
+            guard let actionLogits, hasShape(actionLogits, seqLen: seqLen, minClasses: 4) else { return (empty, encodedWords) }
+            let rawBoundary = out.featureValue(for: "boundary_logits")?.multiArrayValue
+            let boundaryLogits = rawBoundary.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
+            let rawQuote = out.featureValue(for: "quote_logits")?.multiArrayValue
+            let quoteLogits = rawQuote.flatMap { hasShape($0, seqLen: seqLen, minClasses: 4) ? $0 : nil }
+            let rawEdit = out.featureValue(for: "edit_logits")?.multiArrayValue
+            let editLogits = rawEdit.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
+
+            var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
+            var seen = [Bool](repeating: false, count: words.count)
+            let aStrideSeq = actionLogits.strides[1].intValue
+            let aStrideCls = actionLogits.strides[2].intValue
+            let bStrideSeq = boundaryLogits?.strides[1].intValue ?? 0
+            let bStrideCls = boundaryLogits?.strides[2].intValue ?? 0
+            let qStrideSeq = quoteLogits?.strides[1].intValue ?? 0
+            let qStrideCls = quoteLogits?.strides[2].intValue ?? 0
+            let eStrideSeq = editLogits?.strides[1].intValue ?? 0
+            let eStrideCls = editLogits?.strides[2].intValue ?? 0
+
+            for ti in 0..<seqLen {
+                guard let wid = wordIDs[ti], !seen[wid] else { continue }
+                seen[wid] = true
+
+                var pred = WordPrediction()
+                let aProbs = softmaxProbs(actionLogits, base: ti * aStrideSeq, stride: aStrideCls, count: 4)
+                var aBest = 0
+                for c in 1..<4 where aProbs[c] > aProbs[aBest] { aBest = c }
+                pred.action = aBest
+                pred.deleteProb = aProbs[1]
+
+                if let boundaryLogits {
+                    let probs = softmaxProbs(boundaryLogits, base: ti * bStrideSeq, stride: bStrideCls, count: 5)
+                    var bestIdx = 0
+                    for c in 1..<5 where probs[c] > probs[bestIdx] { bestIdx = c }
+                    pred.boundaryClass = bestIdx
+                    pred.boundaryProb = probs[bestIdx]
+                    pred.paraProb = probs[4]
+                }
+
+                if let quoteLogits {
+                    let (qBest, qProb) = softmaxArgmax(quoteLogits, base: ti * qStrideSeq, stride: qStrideCls, count: 4)
+                    pred.quoteClass = qBest
+                    pred.quoteProb = qProb
+                }
+
+                if let editLogits {
+                    let (eBest, eProb) = softmaxArgmax(editLogits, base: ti * eStrideSeq, stride: eStrideCls, count: 5)
+                    pred.editClass = eBest
+                    pred.editProb = eProb
+                }
+
+                preds[wid] = pred
+            }
+            return (preds, encodedWords)
         }
-
-        guard
-            let provider = try? MLDictionaryFeatureProvider(dictionary: [
-                "input_ids": MLFeatureValue(multiArray: idsArray),
-                "attention_mask": MLFeatureValue(multiArray: maskArray),
-                "position_ids": MLFeatureValue(multiArray: posArray),
-            ]),
-            let out = try? model.prediction(from: provider)
-        else { return (empty, encodedWords) }
-
-        let actionLogits = (out.featureValue(for: "action_logits") ?? out.featureValue(for: "logits"))?.multiArrayValue
-        guard let actionLogits, hasShape(actionLogits, seqLen: seqLen, minClasses: 4) else { return (empty, encodedWords) }
-        let rawBoundary = out.featureValue(for: "boundary_logits")?.multiArrayValue
-        let boundaryLogits = rawBoundary.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
-        let rawQuote = out.featureValue(for: "quote_logits")?.multiArrayValue
-        let quoteLogits = rawQuote.flatMap { hasShape($0, seqLen: seqLen, minClasses: 4) ? $0 : nil }
-        let rawEdit = out.featureValue(for: "edit_logits")?.multiArrayValue
-        let editLogits = rawEdit.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
-
-        var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
-        var seen = [Bool](repeating: false, count: words.count)
-        let aStrideSeq = actionLogits.strides[1].intValue
-        let aStrideCls = actionLogits.strides[2].intValue
-        let bStrideSeq = boundaryLogits?.strides[1].intValue ?? 0
-        let bStrideCls = boundaryLogits?.strides[2].intValue ?? 0
-        let qStrideSeq = quoteLogits?.strides[1].intValue ?? 0
-        let qStrideCls = quoteLogits?.strides[2].intValue ?? 0
-        let eStrideSeq = editLogits?.strides[1].intValue ?? 0
-        let eStrideCls = editLogits?.strides[2].intValue ?? 0
-
-        for ti in 0..<seqLen {
-            guard let wid = wordIDs[ti], !seen[wid] else { continue }
-            seen[wid] = true
-
-            var pred = WordPrediction()
-            let aProbs = softmaxProbs(actionLogits, base: ti * aStrideSeq, stride: aStrideCls, count: 4)
-            var aBest = 0
-            for c in 1..<4 where aProbs[c] > aProbs[aBest] { aBest = c }
-            pred.action = aBest
-            pred.deleteProb = aProbs[1]
-
-            if let boundaryLogits {
-                let probs = softmaxProbs(boundaryLogits, base: ti * bStrideSeq, stride: bStrideCls, count: 5)
-                var bestIdx = 0
-                for c in 1..<5 where probs[c] > probs[bestIdx] { bestIdx = c }
-                pred.boundaryClass = bestIdx
-                pred.boundaryProb = probs[bestIdx]
-                pred.paraProb = probs[4]
-            }
-
-            if let quoteLogits {
-                let (qBest, qProb) = softmaxArgmax(quoteLogits, base: ti * qStrideSeq, stride: qStrideCls, count: 4)
-                pred.quoteClass = qBest
-                pred.quoteProb = qProb
-            }
-
-            if let editLogits {
-                let (eBest, eProb) = softmaxArgmax(editLogits, base: ti * eStrideSeq, stride: eStrideCls, count: 5)
-                pred.editClass = eBest
-                pred.editProb = eProb
-            }
-
-            preds[wid] = pred
-        }
-        return (preds, encodedWords)
     }
 
     private func hasShape(_ array: MLMultiArray, seqLen: Int, minClasses: Int) -> Bool {
@@ -776,7 +778,13 @@ final class DisfluencyCleaner: @unchecked Sendable {
             else { continue }
 
             let config = MLModelConfiguration()
+            // On Apple Silicon, CPU/AMX runs YapFormatter-65M in ~1.9 ms (identical to ANE,
+            // 0/218 label diffs) with zero ANE contention against the streaming ASR encoder!
+            #if arch(arm64)
+            config.computeUnits = .cpuOnly
+            #else
             config.computeUnits = .cpuAndNeuralEngine
+            #endif
             guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: config) else { continue }
 
             var map: [String: Int32] = [:]

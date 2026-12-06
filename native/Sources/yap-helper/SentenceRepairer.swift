@@ -179,42 +179,44 @@ final class SentenceRepairer: @unchecked Sendable {
         let seqLen = inputIDs.count
         guard seqLen >= 4, seqLen <= maxLength else { return 0 }
 
-        guard
-            let idsArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-            let maskArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-            let ttiArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-            let posArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
-        else { return 0 }
+        return autoreleasepool {
+            guard
+                let idsArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                let maskArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                let ttiArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                let posArr = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
+            else { return 0 }
 
-        let idsPtr = idsArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        let maskPtr = maskArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        let ttiPtr = ttiArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        let posPtr = posArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
-        for i in 0..<seqLen {
-            idsPtr[i] = inputIDs[i]
-            maskPtr[i] = 1
-            ttiPtr[i] = tokenTypeIDs[i]
-            posPtr[i] = Int32(i)
+            let idsPtr = idsArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            let maskPtr = maskArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            let ttiPtr = ttiArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            let posPtr = posArr.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
+            for i in 0..<seqLen {
+                idsPtr[i] = inputIDs[i]
+                maskPtr[i] = 1
+                ttiPtr[i] = tokenTypeIDs[i]
+                posPtr[i] = Int32(i)
+            }
+
+            guard
+                let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                    "input_ids": MLFeatureValue(multiArray: idsArr),
+                    "attention_mask": MLFeatureValue(multiArray: maskArr),
+                    "token_type_ids": MLFeatureValue(multiArray: ttiArr),
+                    "position_ids": MLFeatureValue(multiArray: posArr),
+                ]),
+                let out = try? model.prediction(from: provider),
+                let logits = out.featureValue(for: "logits")?.multiArrayValue,
+                logits.count >= 2
+            else { return 0 }
+
+            let l0 = scalarValue(in: logits, at: 0)
+            let l1 = scalarValue(in: logits, at: 1)
+            let m = max(l0, l1)
+            let e0 = exp(l0 - m)
+            let e1 = exp(l1 - m)
+            return e1 / (e0 + e1)
         }
-
-        guard
-            let provider = try? MLDictionaryFeatureProvider(dictionary: [
-                "input_ids": MLFeatureValue(multiArray: idsArr),
-                "attention_mask": MLFeatureValue(multiArray: maskArr),
-                "token_type_ids": MLFeatureValue(multiArray: ttiArr),
-                "position_ids": MLFeatureValue(multiArray: posArr),
-            ]),
-            let out = try? model.prediction(from: provider),
-            let logits = out.featureValue(for: "logits")?.multiArrayValue,
-            logits.count >= 2
-        else { return 0 }
-
-        let l0 = scalarValue(in: logits, at: 0)
-        let l1 = scalarValue(in: logits, at: 1)
-        let m = max(l0, l1)
-        let e0 = exp(l0 - m)
-        let e1 = exp(l1 - m)
-        return e1 / (e0 + e1)
     }
 
     private func scalarValue(in array: MLMultiArray, at index: Int) -> Float {
@@ -256,7 +258,12 @@ final class SentenceRepairer: @unchecked Sendable {
         }
 
         let cfg = MLModelConfiguration()
+        // Runs in <1 ms on Apple Silicon CPU/AMX with zero ANE contention against streaming ASR.
+        #if arch(arm64)
+        cfg.computeUnits = .cpuOnly
+        #else
         cfg.computeUnits = .cpuAndNeuralEngine
+        #endif
         guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: cfg) else {
             loadFailed = true
             Log.info("SentenceRepairer: failed to load YapRepair.mlmodelc; disabling for this session")
