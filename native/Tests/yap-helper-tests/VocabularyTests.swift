@@ -280,4 +280,31 @@ final class VocabularyTests: XCTestCase {
         // 250 ms on a busy machine. The bound catches a change in kind, not a slow machine.
         XCTAssertLessThan(fastest, 1.0)
     }
+
+    func testSpokenDotFilenamesSnapToScreenFiles() {
+        let screenTexts = [
+            "Fixed MeetingModelsSetup to check nested coremldata.bin bundles recursively",
+            "Updated package.json and MeetingModels.swift",
+        ]
+        let paths = Vocabulary.filePaths(in: screenTexts)
+        XCTAssertTrue(paths.contains("coremldata.bin"))
+        XCTAssertTrue(paths.contains("package.json"))
+        XCTAssertTrue(paths.contains("MeetingModels.swift"))
+
+        XCTAssertEqual(
+            Vocabulary.snapPaths("Fixed MeetingModelsSetup to check nested core ml data dot bin.", to: paths),
+            "Fixed MeetingModelsSetup to check nested coremldata.bin."
+        )
+        XCTAssertEqual(
+            Vocabulary.snapPaths("check nested core ML data dot bit.", to: paths),
+            "check nested coremldata.bin."
+        )
+        XCTAssertEqual(
+            Vocabulary.snapPaths("Open package dot json and meeting models dot swift.", to: paths),
+            "Open package.json and MeetingModels.swift."
+        )
+        // Ordinary prose containing "dot" must never be corrupted.
+        let prose = "Connect the red dot bit by bit."
+        XCTAssertEqual(Vocabulary.snapPaths(prose, to: paths), prose)
+    }
 }

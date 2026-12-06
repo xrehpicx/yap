@@ -65,13 +65,15 @@ enum Vocabulary {
     private static let screenFilePath = try! NSRegularExpression(
         pattern: #"(?:~/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,10}\b"#)
     private static let screenCodeFilename = try! NSRegularExpression(
-        pattern: #"\b[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
+        pattern: #"\b[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|c|h|m|mm|php|lua|zig|nix|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock|bin|mlmodelc|mlpackage|wav|mp3|m4a|png|jpg|jpeg|svg|pdf|log|p8|p12|dylib|zip|tar|gz)\b"#)
     /// Spoken path candidate in transcript (segments separated by `/`, allowing spaces inside ASR-split segments).
     private static let spokenPathSpan = try! NSRegularExpression(
         pattern: #"\b[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?(?:/[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?)+(?:\.[A-Za-z0-9]{1,10})?\b"#)
     /// Standalone filename candidate with optional preceding word split by ASR (`formatter test.swift`).
     private static let spokenFileSpan = try! NSRegularExpression(
-        pattern: #"\b(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
+        pattern: #"\b(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|c|h|m|mm|php|lua|zig|nix|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock|bin|mlmodelc|mlpackage|wav|mp3|m4a|png|jpg|jpeg|svg|pdf|log|p8|p12|dylib|zip|tar|gz)\b"#)
+    /// Spoken "dot" filename candidate (`core ml data dot bin`, `package dot json`, `app dot swift`).
+    private static let spokenDotRegex = try! NSRegularExpression(pattern: #"\bdot\b"#, options: .caseInsensitive)
 
     /// Extracts file paths, all of their trailing sub-paths, and standalone code filenames visible on screen.
     /// Strips `http(s)://` URLs first so web URLs never leak fake local file paths (`doc/install.md`).
@@ -258,6 +260,84 @@ enum Vocabulary {
                 }
                 if let best = bestTarget, fullSurface != best.raw {
                     out.replaceSubrange(fullRange, with: best.raw)
+                }
+            }
+
+            // 3) Snap spoken "<stem words> dot <ext>" to standalone filenames visible on screen
+            //    (e.g. "core ml data dot bin" / "core ML data dot bit" -> "coremldata.bin").
+            if spokenDotRegex.firstMatch(in: out, range: NSRange(out.startIndex..., in: out)) != nil {
+                let wordMatches = spokenWord.matches(in: out, range: NSRange(out.startIndex..., in: out))
+                struct WordTok {
+                    let text: String
+                    let lower: String
+                    let range: Range<String.Index>
+                }
+                let toks: [WordTok] = wordMatches.compactMap { m in
+                    guard let r = Range(m.range, in: out) else { return nil }
+                    let s = String(out[r])
+                    return WordTok(text: s, lower: s.lowercased(), range: r)
+                }
+                struct FileStemTarget {
+                    let raw: String
+                    let stemNorm: [UInt8]
+                    let ext: String
+                    let extBytes: [UInt8]
+                }
+                let stemTargets: [FileStemTarget] = fileTargets.compactMap { t in
+                    guard let dotIdx = t.raw.lastIndex(of: ".") else { return nil }
+                    let stem = String(t.raw[..<dotIdx])
+                    let stemNorm = normalized(stem)
+                    guard stemNorm.count >= 3, !t.ext.isEmpty else { return nil }
+                    return FileStemTarget(raw: t.raw, stemNorm: stemNorm, ext: t.ext, extBytes: Array(t.ext.utf8))
+                }
+                var replacements: [(range: Range<String.Index>, text: String)] = []
+                var idx = 1
+                while idx < toks.count - 1 {
+                    guard toks[idx].lower == "dot" else { idx += 1; continue }
+                    let extTok = toks[idx + 1]
+                    // Must be separated from "dot" by simple spaces (no punctuation/newline break).
+                    let betweenDotAndExt = out[toks[idx].range.upperBound..<extTok.range.lowerBound]
+                    guard betweenDotAndExt.allSatisfy({ $0 == " " }) else { idx += 1; continue }
+                    let extBytes = Array(extTok.lower.utf8)
+
+                    var best: (startIdx: Int, target: FileStemTarget, score: Double)?
+                    let maxBack = min(4, idx)
+                    for count in 1...maxBack {
+                        let startIdx = idx - count
+                        // Reject spans crossing sentence punctuation or leading with prose verbs/prepositions.
+                        if pathLeadBlockers.contains(toks[startIdx].lower) { continue }
+                        let spanBetween = out[toks[startIdx].range.lowerBound..<toks[idx].range.lowerBound]
+                        if spanBetween.contains(where: { ",.!?;:\n/".contains($0) }) { break }
+
+                        let stemJoined = toks[startIdx..<idx].map(\.lower).joined()
+                        let stemNorm = normalized(stemJoined)
+                        guard stemNorm.count >= 3 else { continue }
+
+                        for target in stemTargets {
+                            let exactExt = extTok.lower == target.ext
+                            let closeExt = !exactExt && target.extBytes.count >= 3
+                                && abs(extBytes.count - target.extBytes.count) <= 1
+                                && similarity(extBytes, target.extBytes, scratch: &scratch) >= 0.65
+                            guard exactExt || closeExt else { continue }
+                            let stemScore = similarity(stemNorm, target.stemNorm, scratch: &scratch)
+                            let threshold = exactExt ? 0.85 : 0.92
+                            guard stemScore >= threshold else { continue }
+                            let totalScore = stemScore + (exactExt ? 0.05 : 0)
+                            if best == nil || totalScore > best!.score {
+                                best = (startIdx, target, totalScore)
+                            }
+                        }
+                    }
+                    if let hit = best {
+                        let span = toks[hit.startIdx].range.lowerBound..<extTok.range.upperBound
+                        replacements.append((span, hit.target.raw))
+                        idx += 2
+                    } else {
+                        idx += 1
+                    }
+                }
+                for rep in replacements.reversed() {
+                    out.replaceSubrange(rep.range, with: rep.text)
                 }
             }
         }
