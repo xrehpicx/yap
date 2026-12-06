@@ -114,4 +114,36 @@ final class SpeedFrontendTests: XCTestCase {
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded(markerURL: tmpMarker)
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmpMarker.path))
     }
+
+    func testFluidVoiceAudioEngineRetirementDrainBarrierAndHostTimeTrim() {
+        // 1) Off-main retirement drain barrier waits for queued teardown in strict serial order.
+        let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-drain")
+        var completed = false
+        drain.scheduleCleanup {
+            Thread.sleep(forTimeInterval: 0.02)
+            completed = true
+        }
+        drain.waitForScheduledReleasesSync()
+        XCTAssertTrue(completed)
+
+        // 2) Host-time boundary trimming (1:1 nanosecond timebase for deterministic math).
+        let tb = mach_timebase_info_data_t(numer: 1, denom: 1)
+        // 10 ms into a 48 kHz buffer of 1024 frames = 480 frames.
+        let trimmed = Recorder.trimFrameCount(
+            bufferFrames: 1024, bufferStartHostTime: 1_000_000_000,
+            endHostTime: 1_010_000_000, sampleRate: 48_000, timebase: tb)
+        XCTAssertEqual(trimmed, 480)
+        // Buffer entirely after endHostTime yields 0 frames.
+        XCTAssertEqual(
+            Recorder.trimFrameCount(
+                bufferFrames: 1024, bufferStartHostTime: 2_000_000_000,
+                endHostTime: 1_000_000_000, sampleRate: 48_000, timebase: tb),
+            0)
+        // Buffer entirely before endHostTime keeps all 1024 frames.
+        XCTAssertEqual(
+            Recorder.trimFrameCount(
+                bufferFrames: 1024, bufferStartHostTime: 1_000_000_000,
+                endHostTime: 2_000_000_000, sampleRate: 48_000, timebase: tb),
+            1024)
+    }
 }

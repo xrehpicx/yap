@@ -63,6 +63,7 @@ enum Inserter {
         let initialChangeCount: Int
         fileprivate var armedText: String?
         fileprivate var armedChangeCount: Int?
+        fileprivate var armedOwner: PromisedPasteOwner?
 
         fileprivate init(
             trusted: Bool, focus: Focus, targetSnapshot: FocusSnapshot?,
@@ -94,6 +95,8 @@ enum Inserter {
     /// Captures AX focus + clipboard snapshot at `keyDown` (off the key-up latency path).
     /// Must be called on the main thread.
     static func prepare(config: Config) -> PreparedDelivery {
+        // Settle any prior pending promised-paste transaction before snapshotting the clipboard.
+        PromisedPasteCoordinator.flushPending()
         let pasteboard = NSPasteboard.general
         let trusted = AXIsProcessTrusted()
         let snapshot = captureFocusSnapshot()
@@ -138,7 +141,14 @@ enum Inserter {
         if prepared.armedText == pasted, prepared.armedChangeCount == currentCount {
             return true
         }
-        write(pasted, to: pasteboard, transient: prepared.pasteboardSnapshot != nil)
+        if prepared.pasteboardSnapshot != nil {
+            let owner = PromisedPasteOwner(text: pasted)
+            owner.publish(to: pasteboard)
+            prepared.armedOwner = owner
+        } else {
+            prepared.armedOwner = nil
+            write(pasted, to: pasteboard, transient: false)
+        }
         prepared.armedText = pasted
         prepared.armedChangeCount = pasteboard.changeCount
         return true
@@ -148,10 +158,12 @@ enum Inserter {
     /// cancelled (`Esc`), paused, or produced empty text.
     static func disarm(_ prepared: PreparedDelivery?) {
         guard let prepared, let armedCount = prepared.armedChangeCount else { return }
+        let owner = prepared.armedOwner
         prepared.armedText = nil
         prepared.armedChangeCount = nil
+        prepared.armedOwner = nil
         let pasteboard = NSPasteboard.general
-        guard pasteboard.changeCount == armedCount else { return }
+        guard !(owner?.ownershipLost ?? false), pasteboard.changeCount == armedCount else { return }
         if let snapshot = prepared.pasteboardSnapshot {
             snapshot.restore(to: pasteboard)
         }
@@ -198,16 +210,23 @@ enum Inserter {
         // Fast path 1: Pre-Armed clipboard already contains the exact payload (~0.064 ms total!).
         let snapshot: PasteboardSnapshot?
         let changeCount: Int
+        let promisedOwner: PromisedPasteOwner?
         if sameApp, let prepared,
             prepared.armedText == pasted,
             let armedCount = prepared.armedChangeCount,
-            pasteboard.changeCount == armedCount
+            !(prepared.armedOwner?.ownershipLost ?? false),
+            pasteboard.changeCount == armedCount,
+            (restore && prepared.pasteboardSnapshot != nil) || prepared.armedOwner == nil
         {
             snapshot = restore ? prepared.pasteboardSnapshot : nil
             changeCount = armedCount
+            promisedOwner = prepared.armedOwner
             prepared.armedText = nil
             prepared.armedChangeCount = nil
+            prepared.armedOwner = nil
         } else {
+            // Settle any prior pending promised paste before taking a fresh snapshot.
+            PromisedPasteCoordinator.flushPending()
             // Fast path 2: Reuse keyDown clipboard snapshot if clipboard wasn't modified mid-take.
             if let prepared, restore,
                 (pasteboard.changeCount == prepared.initialChangeCount
@@ -219,16 +238,40 @@ enum Inserter {
             }
             prepared?.armedText = nil
             prepared?.armedChangeCount = nil
-            write(pasted, to: pasteboard, transient: snapshot != nil)
+            prepared?.armedOwner = nil
+            if snapshot != nil {
+                let owner = PromisedPasteOwner(text: pasted)
+                owner.publish(to: pasteboard)
+                promisedOwner = owner
+            } else {
+                promisedOwner = nil
+                write(pasted, to: pasteboard, transient: false)
+            }
             changeCount = pasteboard.changeCount
         }
 
+        // Mark injection time so only receipts AFTER Cmd+V trigger settle/auto-submit.
+        promisedOwner?.markInjected()
         postKey(keyCodeForV(), flags: .maskCommand)
+
+        let expectedFocus = canSend ? (effectiveTarget ?? captureFocusSnapshot()) : nil
+        if let snapshot, let promisedOwner {
+            // Event-driven restore + receipt-aware auto-send via promised pasteboard.
+            // Adapted from Handy (https://github.com/cjpais/Handy, src-tauri/src/paste_tx/macos.rs, MIT).
+            PromisedPasteCoordinator.track(
+                owner: promisedOwner,
+                pasteboard: pasteboard,
+                changeCount: changeCount,
+                snapshot: snapshot,
+                sendReturn: canSend,
+                expectedFocus: expectedFocus)
+            return (.pasted, canSend)
+        }
+
         if canSend {
-            let expected = effectiveTarget ?? captureFocusSnapshot()
-            // Give the app time to insert the paste; Electron apps handle it asynchronously.
+            // Non-restoring paste: give target app time to insert before Return.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                if let expected, !matchesFocusSnapshot(expected) {
+                if let expectedFocus, !matchesFocusSnapshot(expectedFocus) {
                     Log.info("auto-send suppressed: focus moved before Return")
                     return
                 }
@@ -237,7 +280,7 @@ enum Inserter {
         }
 
         if let snapshot {
-            // The target app reads the pasteboard asynchronously, so wait before restoring.
+            // Fallback fixed timer when not using promised pasteboard.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 guard pasteboard.changeCount == changeCount else { return }
                 snapshot.restore(to: pasteboard)
@@ -295,12 +338,178 @@ enum Inserter {
 
     // MARK: - Pasteboard
 
+    /// Concealment markers declared alongside transient promised pastes so clipboard managers
+    /// (Maccy, Paste, Raycast) skip dictation text.
+    /// Adapted from Handy (https://github.com/cjpais/Handy, src-tauri/src/paste_tx/macos.rs, MIT).
+    private static let concealmentTypes: [NSPasteboard.PasteboardType] = [
+        NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+        NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+        NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"),
+    ]
+
+    /// Informal `NSPasteboardOwner` that publishes a lazy string promise on the general pasteboard.
+    /// When the target app actually consumes `Cmd+V`, AppKit invokes `pasteboard(_:provideDataForType:)`
+    /// on the main run loop — giving us an exact read receipt so clipboard restoration and auto-send
+    /// do not rely on blind fixed timers.
+    /// Adapted from Handy (https://github.com/cjpais/Handy, src-tauri/src/paste_tx/macos.rs, MIT).
+    fileprivate final class PromisedPasteOwner: NSObject {
+        let text: String
+        private(set) var ownershipLost = false
+        private(set) var injectedAt: TimeInterval?
+        private(set) var receiptAfterInjection = false
+        var onTextReceipt: (() -> Void)?
+
+        init(text: String) {
+            self.text = text
+        }
+
+        func publish(to pasteboard: NSPasteboard) {
+            let types = [NSPasteboard.PasteboardType.string] + Inserter.concealmentTypes
+            pasteboard.declareTypes(types, owner: self)
+        }
+
+        func markInjected() {
+            injectedAt = ProcessInfo.processInfo.systemUptime
+        }
+
+        @objc func pasteboard(_ sender: NSPasteboard, provideDataForType type: NSPasteboard.PasteboardType) {
+            if type == .string {
+                sender.setString(text, forType: .string)
+                if injectedAt != nil {
+                    receiptAfterInjection = true
+                    onTextReceipt?()
+                }
+            } else {
+                sender.setData(Data(), forType: type)
+            }
+        }
+
+        @objc func pasteboardChangedOwner(_ sender: NSPasteboard) {
+            ownershipLost = true
+        }
+    }
+
+    /// Coordinates one active promised-paste transaction on the main thread:
+    /// restores the user's previous clipboard shortly after the target app reads `.string`
+    /// (60 ms quiet window) or at a 1.0 s safety ceiling, guarded by `changeCount`.
+    /// Adapted from Handy (https://github.com/cjpais/Handy, src-tauri/src/paste_tx/macos.rs, MIT).
+    fileprivate enum PromisedPasteCoordinator {
+        private final class Pending {
+            let owner: PromisedPasteOwner
+            let pasteboard: NSPasteboard
+            let changeCount: Int
+            let snapshot: PasteboardSnapshot
+            let sendReturn: Bool
+            let expectedFocus: FocusSnapshot?
+            var settled = false
+            var returnSent = false
+            var settleWork: DispatchWorkItem?
+            var deadlineWork: DispatchWorkItem?
+            var returnWork: DispatchWorkItem?
+
+            init(
+                owner: PromisedPasteOwner, pasteboard: NSPasteboard, changeCount: Int,
+                snapshot: PasteboardSnapshot, sendReturn: Bool, expectedFocus: FocusSnapshot?
+            ) {
+                self.owner = owner
+                self.pasteboard = pasteboard
+                self.changeCount = changeCount
+                self.snapshot = snapshot
+                self.sendReturn = sendReturn
+                self.expectedFocus = expectedFocus
+            }
+        }
+
+        private static var current: Pending?
+
+        static func flushPending() {
+            guard let pending = current else { return }
+            settle(pending)
+        }
+
+        static func track(
+            owner: PromisedPasteOwner, pasteboard: NSPasteboard, changeCount: Int,
+            snapshot: PasteboardSnapshot, sendReturn: Bool, expectedFocus: FocusSnapshot?
+        ) {
+            flushPending()
+            let pending = Pending(
+                owner: owner, pasteboard: pasteboard, changeCount: changeCount,
+                snapshot: snapshot, sendReturn: sendReturn, expectedFocus: expectedFocus)
+            current = pending
+
+            owner.onTextReceipt = { [weak pending] in
+                guard let pending, !pending.settled else { return }
+                // Target app read the pasted string: schedule Return (if enabled) and quick restore.
+                if pending.sendReturn && !pending.returnSent {
+                    pending.returnWork?.cancel()
+                    let rw = DispatchWorkItem { [weak pending] in
+                        guard let pending, !pending.returnSent else { return }
+                        pending.returnSent = true
+                        if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
+                            Log.info("auto-send suppressed: focus moved before Return")
+                            return
+                        }
+                        Inserter.postKey(CGKeyCode(kVK_Return), flags: [])
+                    }
+                    pending.returnWork = rw
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: rw)
+                }
+                pending.settleWork?.cancel()
+                let sw = DispatchWorkItem { [weak pending] in
+                    guard let pending else { return }
+                    settle(pending)
+                }
+                pending.settleWork = sw
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: sw)
+            }
+
+            // Fallback Return timer if target app does not trigger a lazy receipt cleanly.
+            if sendReturn {
+                let rw = DispatchWorkItem { [weak pending] in
+                    guard let pending, !pending.returnSent else { return }
+                    pending.returnSent = true
+                    if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
+                        Log.info("auto-send suppressed: focus moved before Return")
+                        return
+                    }
+                    Inserter.postKey(CGKeyCode(kVK_Return), flags: [])
+                }
+                pending.returnWork = rw
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: rw)
+            }
+
+            // Safety ceiling (1.0 s) so slow Electron apps finish pasting without hanging restore.
+            let dw = DispatchWorkItem { [weak pending] in
+                guard let pending else { return }
+                settle(pending)
+            }
+            pending.deadlineWork = dw
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: dw)
+        }
+
+        private static func settle(_ pending: Pending) {
+            guard !pending.settled else { return }
+            pending.settled = true
+            pending.settleWork?.cancel()
+            pending.deadlineWork?.cancel()
+            pending.owner.onTextReceipt = nil
+            if current === pending { current = nil }
+
+            let stillOurs = !pending.owner.ownershipLost && pending.pasteboard.changeCount == pending.changeCount
+            if stillOurs {
+                pending.snapshot.restore(to: pending.pasteboard)
+            }
+        }
+    }
+
     private static func write(_ text: String, to pasteboard: NSPasteboard, transient: Bool) {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         if transient {
             // nspasteboard.org marker: clipboard managers skip entries that are about to be replaced.
-            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            for type in concealmentTypes {
+                pasteboard.setData(Data(), forType: type)
+            }
         }
     }
 

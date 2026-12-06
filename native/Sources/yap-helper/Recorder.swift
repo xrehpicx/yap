@@ -29,8 +29,13 @@ final class Recorder {
     private var halCapture: LowLatencyAudioUnit?
     private var engine: AVAudioEngine?
     private var prepared: AVAudioEngine?
+    private let retirementDrain = AudioEngineRetirementDrain()
     private var configObserver: NSObjectProtocol?
     private let lock = NSLock()
+    /// Exact `mach_absolute_time()` boundary when recording ends so straddling hardware packets
+    /// preserve the last phoneme without leaking post-stop audio.
+    /// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice, ASRService.swift, MIT).
+    private var recordingEndHostTime: UInt64?
     /// Prior segments recorded before a mid-take audio device/format change.
     private var segments: [(samples: [Float], sampleRate: Double)] = []
     private var samples: [Float] = []
@@ -232,8 +237,37 @@ final class Recorder {
         observedFrames = 0
         vadSumSq = 0
         vadCount = 0
+        recordingEndHostTime = nil
         lock.unlock()
     }
+
+    /// Freezes an exact `mach_absolute_time()` boundary before hardware teardown so any final
+    /// buffer straddling stop is trimmed cleanly to the last spoken frame.
+    /// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice, ASRService.swift, MIT).
+    func markRecordingEnd(atHostTime hostTime: UInt64 = mach_absolute_time()) {
+        lock.lock()
+        recordingEndHostTime = hostTime
+        lock.unlock()
+    }
+
+    /// Pure helper for host-time packet boundary trimming (exposed for unit tests).
+    static func trimFrameCount(
+        bufferFrames: Int, bufferStartHostTime: UInt64, endHostTime: UInt64, sampleRate: Double,
+        timebase: mach_timebase_info_data_t = hostTimebase
+    ) -> Int {
+        guard bufferFrames > 0, sampleRate > 0 else { return 0 }
+        guard bufferStartHostTime < endHostTime else { return 0 }
+        let deltaTicks = endHostTime - bufferStartHostTime
+        let deltaNs = Double(deltaTicks) * Double(timebase.numer) / Double(max(1, timebase.denom))
+        let allowedFrames = Int((deltaNs * 1e-9 * sampleRate).rounded(.up))
+        return max(0, min(bufferFrames, allowedFrames))
+    }
+
+    private static let hostTimebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
 
     private func startAVAudioEngine() throws {
         var engine = try prepared ?? makeEngine()
@@ -251,6 +285,7 @@ final class Recorder {
     }
 
     private func stopCapture() {
+        markRecordingEnd()
         if let hal = halCapture {
             hal.stop()
             halCapture = nil
@@ -260,9 +295,12 @@ final class Recorder {
             configObserver = nil
         }
         if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
             self.engine = nil
+            // Detach the tap synchronously so no further callbacks fire, then stop and release
+            // AVAudioEngine off the main thread so Bluetooth A2DP recovers without stalling UI/paste.
+            // Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice, AudioEngineRetirementDrain.swift, MIT).
+            engine.inputNode.removeTap(onBus: 0)
+            retirementDrain.schedule(engine)
         }
     }
 
@@ -320,12 +358,14 @@ final class Recorder {
     }
 
     private func makeEngine() throws -> AVAudioEngine {
+        // Ensure any off-main AVAudioEngine stop/dealloc finishes before opening a new audio graph.
+        retirementDrain.waitForScheduledReleasesSync()
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.append(buffer)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
+            self?.append(buffer, when: when)
         }
         engine.prepare()
         return engine
@@ -341,15 +381,27 @@ final class Recorder {
     }
 
     private func discardPrepared() {
-        prepared?.inputNode.removeTap(onBus: 0)
-        prepared = nil
+        guard let prepared else { return }
+        self.prepared = nil
+        prepared.inputNode.removeTap(onBus: 0)
+        retirementDrain.schedule(prepared)
     }
 
-    private func append(_ buffer: AVAudioPCMBuffer) {
+    private func append(_ buffer: AVAudioPCMBuffer, when: AVAudioTime) {
         guard let channels = buffer.floatChannelData else { return }
-        let frames = Int(buffer.frameLength)
+        var frames = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
         guard frames > 0 else { return }
+
+        lock.lock()
+        let endHostTime = recordingEndHostTime
+        lock.unlock()
+        if let endHostTime, when.isHostTimeValid {
+            frames = Self.trimFrameCount(
+                bufferFrames: frames, bufferStartHostTime: when.hostTime,
+                endHostTime: endHostTime, sampleRate: buffer.format.sampleRate)
+            guard frames > 0 else { return }
+        }
 
         var mono = [Float](repeating: 0, count: frames)
         if channelCount == 1 {
@@ -930,5 +982,61 @@ final class StreamingResampler {
         converter = nil
         inputFormat = nil
         inputRate = 0
+    }
+}
+
+/// Serializes off-main `AVAudioEngine` stop and deallocation and provides a zero-overhead barrier
+/// before creating the next capture graph. `-[AVAudioEngine dealloc]` can wait on AVAudioIOUnit's
+/// internal queue (5–25 ms), so retiring off the main thread keeps paste/UI snappy and lets
+/// Bluetooth headsets return to stereo A2DP promptly.
+///
+/// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice,
+/// `Sources/Fluid/Services/AudioEngineRetirementDrain.swift`, MIT).
+final class AudioEngineRetirementDrain: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let stateLock = NSLock()
+    private var scheduledReleaseCount = 0
+
+    init(label: String = "com.yap-dictate.audio-engine-retirement") {
+        self.queue = DispatchQueue(label: label, qos: .utility)
+    }
+
+    func schedule(_ engine: AVAudioEngine) {
+        scheduleCleanup {
+            engine.stop()
+        }
+    }
+
+    /// Schedules an arbitrary teardown closure on the serial retirement queue (also used by tests).
+    func scheduleCleanup(_ work: @escaping () -> Void) {
+        stateLock.lock()
+        scheduledReleaseCount += 1
+        queue.async { [self] in
+            work()
+            self.completeScheduledRelease()
+        }
+        stateLock.unlock()
+    }
+
+    /// Blocks only when an off-main retirement is currently in flight, preserving barrier ordering
+    /// with zero queue hop when idle.
+    func waitForScheduledReleasesSync() {
+        stateLock.lock()
+        guard scheduledReleaseCount > 0 else {
+            stateLock.unlock()
+            return
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        queue.async {
+            semaphore.signal()
+        }
+        stateLock.unlock()
+        semaphore.wait()
+    }
+
+    private func completeScheduledRelease() {
+        stateLock.lock()
+        scheduledReleaseCount -= 1
+        stateLock.unlock()
     }
 }

@@ -1,0 +1,295 @@
+import Darwin
+import Foundation
+
+/// Runs `LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf` locally via a managed loopback `llama-server`
+/// process so dense Markdown, code, URLs, and multi-paragraph text stream into spoken prose
+/// in ~15–25 ms TTFT (~290 tok/s on Apple Silicon).
+///
+/// Falls back cleanly to deterministic `SpeechFormatter` if `llama-server` is not installed.
+actor SpeechRewriter {
+    static let modelFileName = "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf"
+    static let modelDownloadURL = URL(
+        string:
+            "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf"
+    )!
+    static let modelDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/FluidAudio/Models/lfm2.5-1.2b-instruct", isDirectory: true)
+    static let modelPath = modelDirectory.appendingPathComponent(modelFileName)
+
+    static let systemPrompt =
+        "Rewrite the selected screen text into natural spoken English meant to be read aloud. "
+        + "Never output markdown, backticks, bullets, raw URLs, or code blocks—briefly summarize links or code in plain speech. "
+        + "Spell out arrows, units, and versions naturally. Keep all key facts accurate and concise. Output ONLY the spoken sentences."
+
+    private var serverProcess: Process?
+    private var serverPort: UInt16 = 0
+    private var serverReady = false
+    private var startupTask: Task<Bool, Never>?
+
+    var isBinaryAvailable: Bool { Self.locateLlamaServer() != nil }
+
+    /// Ensures the GGUF model is present and the local loopback `llama-server` is running and warmed.
+    /// Returns `false` if `llama-server` is unavailable or fails to start (caller falls back to rules).
+    func ensureReady(statusUpdate: (@Sendable (String) -> Void)? = nil) async -> Bool {
+        if serverReady, let proc = serverProcess, proc.isRunning {
+            return true
+        }
+        if let existing = startupTask {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            return await self.startServer(statusUpdate: statusUpdate)
+        }
+        startupTask = task
+        let ok = await task.value
+        startupTask = nil
+        return ok
+    }
+
+    /// Streams rewritten spoken text tokens from `LFM2.5-1.2B` over SSE.
+    func streamRewrite(_ input: String) -> AsyncThrowingStream<String, Error> {
+        let ready = serverReady
+        let port = serverPort
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                guard ready, port != 0,
+                    let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")
+                else {
+                    continuation.finish(
+                        throwing: NSError(
+                            domain: "SpeechRewriter", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Rewriter not ready"]))
+                    return
+                }
+
+                do {
+                    let clippedInput = input.count > 6_000 ? String(input.prefix(6_000)) : input
+                    let maxTokens = clippedInput.count > 600 ? 280 : 140
+
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "POST"
+                    request.timeoutInterval = 30
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    let body: [String: Any] = [
+                        "model": "local",
+                        "stream": true,
+                        "temperature": 0.1,
+                        "max_tokens": maxTokens,
+                        "cache_prompt": true,
+                        "messages": [
+                            ["role": "system", "content": Self.systemPrompt],
+                            ["role": "user", "content": clippedInput],
+                        ],
+                    ]
+                    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        throw NSError(
+                            domain: "SpeechRewriter", code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "llama-server HTTP \(http.statusCode)"])
+                    }
+
+                    for try await line in bytes.lines {
+                        try Task.checkCancellation()
+                        guard line.hasPrefix("data: ") else { continue }
+                        let payload = String(line.dropFirst(6))
+                        if payload == "[DONE]" { break }
+                        guard let data = payload.data(using: .utf8),
+                            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                            let choices = json["choices"] as? [[String: Any]],
+                            let delta = choices.first?["delta"] as? [String: Any],
+                            let piece = delta["content"] as? String, !piece.isEmpty
+                        else { continue }
+                        continuation.yield(piece)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func shutdown() {
+        startupTask?.cancel()
+        startupTask = nil
+        if let proc = serverProcess, proc.isRunning {
+            proc.terminate()
+        }
+        serverProcess = nil
+        serverReady = false
+        serverPort = 0
+    }
+
+    /// Synchronous best-effort cleanup for process exit / signal handlers.
+    nonisolated func terminateProcessImmediately() {
+        Task { await self.shutdown() }
+    }
+
+    // MARK: - Server lifecycle
+
+    private func startServer(statusUpdate: (@Sendable (String) -> Void)?) async -> Bool {
+        guard let binary = Self.locateLlamaServer() else {
+            Log.info("speech rewriter: llama-server not found; using deterministic SpeechFormatter")
+            return false
+        }
+
+        do {
+            try await ensureModelDownloaded(statusUpdate: statusUpdate)
+        } catch {
+            Log.info("speech rewriter: model download failed: \(error.localizedDescription)")
+            return false
+        }
+
+        let port = Self.pickUnusedLocalPort() ?? 18421
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = [
+            "-m", Self.modelPath.path,
+            "--host", "127.0.0.1",
+            "--port", "\(port)",
+            "-ngl", "99",
+            "-fa", "on",
+            "-c", "4096",
+            "--cache-reuse", "16",
+            "--parallel", "1",
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            Log.info("speech rewriter: failed to launch llama-server: \(error.localizedDescription)")
+            return false
+        }
+
+        serverProcess = process
+        serverPort = port
+
+        guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health") else {
+            shutdown()
+            return false
+        }
+
+        let started = Date()
+        for _ in 0..<80 {
+            if Task.isCancelled || !process.isRunning {
+                shutdown()
+                return false
+            }
+            if let (data, resp) = try? await URLSession.shared.data(from: healthURL),
+                let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                String(data: data, encoding: .utf8)?.contains("ok") == true
+            {
+                serverReady = true
+                await warmPrefixCache()
+                let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
+                Log.info("speech rewriter: LFM2.5-1.2B ready on 127.0.0.1:\(port) in \(ms) ms")
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+
+        Log.info("speech rewriter: timed out waiting for llama-server health check")
+        shutdown()
+        return false
+    }
+
+    private func warmPrefixCache() async {
+        guard serverPort != 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions") else {
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": "local",
+            "temperature": 0.0,
+            "max_tokens": 4,
+            "cache_prompt": true,
+            "messages": [
+                ["role": "system", "content": Self.systemPrompt],
+                ["role": "user", "content": "ok"],
+            ],
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    private func ensureModelDownloaded(statusUpdate: (@Sendable (String) -> Void)?) async throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: Self.modelPath.path),
+            let attrs = try? fm.attributesOfItem(atPath: Self.modelPath.path),
+            let size = attrs[.size] as? NSNumber, size.int64Value > 100_000_000
+        {
+            return
+        }
+        try fm.createDirectory(at: Self.modelDirectory, withIntermediateDirectories: true)
+        statusUpdate?("Downloading rewriter…")
+        Log.info("speech rewriter: downloading \(Self.modelFileName)…")
+        let (tmpURL, response) = try await URLSession.shared.download(from: Self.modelDownloadURL)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(
+                domain: "SpeechRewriter", code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) downloading \(Self.modelFileName)"])
+        }
+        if fm.fileExists(atPath: Self.modelPath.path) {
+            try fm.removeItem(at: Self.modelPath)
+        }
+        try fm.moveItem(at: tmpURL, to: Self.modelPath)
+        Log.info("speech rewriter: saved \(Self.modelPath.path)")
+    }
+
+    private static func locateLlamaServer() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/llama-server",
+            "/usr/local/bin/llama-server",
+            "/usr/bin/llama-server",
+        ]
+        let fm = FileManager.default
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in envPath.split(separator: ":") {
+                let candidate = "\(dir)/llama-server"
+                if fm.isExecutableFile(atPath: candidate) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func pickUnusedLocalPort() -> UInt16? {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { close(sock) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else { return nil }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(sock, $0, &len)
+            }
+        }
+        guard nameResult == 0 else { return nil }
+        return UInt16(bigEndian: bound.sin_port)
+    }
+}

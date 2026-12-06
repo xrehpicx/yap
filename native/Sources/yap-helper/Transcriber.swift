@@ -201,6 +201,13 @@ actor Transcriber {
             try await manager.loadModels(models)
             tdt = manager
         } else if model == .unifiedStreaming && Self.labSpeculate {
+            if !cached {
+                // Download the required Parakeet Unified streaming bundles via FluidAudio first.
+                let downloader = StreamingUnifiedAsrManager(
+                    config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7))
+                try await downloader.loadModels(progressHandler: handler)
+            }
+            progress?("optimizing model")
             let engine = try LabStream(shape: .init(left: 70, chunk: 7, right: 7))
             engine.nativeDec = try NativeRNNT(dir: LabStream.modelDir)
             engine.append([Float](repeating: 0, count: Transcriber.minimumSamples * 2))
@@ -528,6 +535,12 @@ actor Transcriber {
             }
         } else if let unified {
             transcript.text = try await unified.transcribe(samples)
+            lastInferenceAt = Date()
+        } else if let lab {
+            lab.reset()
+            lab.append(samples)
+            try lab.process()
+            transcript.text = try lab.finish()
             lastInferenceAt = Date()
         } else if let streaming {
             try await streaming.reset()

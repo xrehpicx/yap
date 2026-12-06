@@ -300,6 +300,22 @@ struct DaemonState: Codable, Equatable {
     }
 }
 
+struct HistoryTelemetry: Equatable, Sendable {
+    var model: String?
+    var path: String?
+    var keyUpMs: Double?
+    var tailMs: Double?
+    var asrMs: Double?
+    var formatMs: Double?
+    var insertMs: Double?
+    var speculateMs: Double?
+    var silenceAtKeyUpMs: Double?
+    var appBundleID: String?
+    var handsFree: Bool?
+    var lowLatencyAudio: Bool?
+    var sent: Bool?
+}
+
 struct HistoryEntry: Codable, Identifiable, Equatable {
     let at: String
     let text: String
@@ -307,6 +323,47 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let audioSeconds: Double?
     let transcribeMs: Double?
     let delivery: String
+    let model: String?
+    let path: String?
+    let keyUpMs: Double?
+    let tailMs: Double?
+    let asrMs: Double?
+    let formatMs: Double?
+    let insertMs: Double?
+    let speculateMs: Double?
+    let silenceAtKeyUpMs: Double?
+    let appBundleID: String?
+    let handsFree: Bool?
+    let lowLatencyAudio: Bool?
+    let sent: Bool?
+
+    init(
+        at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
+        model: String? = nil, path: String? = nil, keyUpMs: Double? = nil, tailMs: Double? = nil,
+        asrMs: Double? = nil, formatMs: Double? = nil, insertMs: Double? = nil, speculateMs: Double? = nil,
+        silenceAtKeyUpMs: Double? = nil, appBundleID: String? = nil, handsFree: Bool? = nil,
+        lowLatencyAudio: Bool? = nil, sent: Bool? = nil
+    ) {
+        self.at = at
+        self.text = text
+        self.raw = raw
+        self.audioSeconds = audioSeconds
+        self.transcribeMs = transcribeMs
+        self.delivery = delivery
+        self.model = model
+        self.path = path
+        self.keyUpMs = keyUpMs
+        self.tailMs = tailMs
+        self.asrMs = asrMs
+        self.formatMs = formatMs
+        self.insertMs = insertMs
+        self.speculateMs = speculateMs
+        self.silenceAtKeyUpMs = silenceAtKeyUpMs
+        self.appBundleID = appBundleID
+        self.handsFree = handsFree
+        self.lowLatencyAudio = lowLatencyAudio
+        self.sent = sent
+    }
 
     var id: String { "\(at)-\(text.prefix(24))" }
 
@@ -382,11 +439,12 @@ enum History {
     /// `raw` is the model's output, recorded only when formatting changed it.
     static func append(
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
-        to url: URL = Paths.history
+        telemetry: HistoryTelemetry? = nil, to url: URL = Paths.history
     ) {
         timestampLock.lock()
         let at = timestampFormatter.string(from: Date())
         timestampLock.unlock()
+        let round1: (Double) -> Double = { ($0 * 10).rounded() / 10 }
         var entry: [String: Any] = [
             "at": at,
             "text": text,
@@ -395,6 +453,21 @@ enum History {
             "delivery": delivery,
         ]
         if let raw, raw != text { entry["raw"] = raw }
+        if let t = telemetry {
+            if let v = t.model { entry["model"] = v }
+            if let v = t.path { entry["path"] = v }
+            if let v = t.keyUpMs { entry["keyUpMs"] = round1(v) }
+            if let v = t.tailMs { entry["tailMs"] = round1(v) }
+            if let v = t.asrMs { entry["asrMs"] = round1(v) }
+            if let v = t.formatMs { entry["formatMs"] = round1(v) }
+            if let v = t.insertMs { entry["insertMs"] = round1(v) }
+            if let v = t.speculateMs { entry["speculateMs"] = round1(v) }
+            if let v = t.silenceAtKeyUpMs { entry["silenceAtKeyUpMs"] = round1(v) }
+            if let v = t.appBundleID { entry["appBundleID"] = v }
+            if let v = t.handsFree { entry["handsFree"] = v }
+            if let v = t.lowLatencyAudio { entry["lowLatencyAudio"] = v }
+            if let v = t.sent { entry["sent"] = v }
+        }
         guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return }
         data.append(0x0A)
         if let handle = try? FileHandle(forWritingTo: url) {

@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var config = Config.load()
     private var state = DaemonState()
     private let recorder = Recorder()
+    private let speaker = Speaker()
     private let hud = HUD()
     private let editObserver = EditObserver()
     private let updater = Updater()
@@ -106,8 +107,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         state.model = model.rawValue
         transcriber = Transcriber(model: model)
-        hud.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
+        hud.levelProvider = { [weak self] in
+            guard let self else { return 0 }
+            return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
+        }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
+        speaker.onStateChange = { [weak self] speaking in
+            guard let self else { return }
+            if speaking {
+                if self.config.hud && self.phase.isIdle { self.hud.show(.speaking) }
+            } else if self.phase.isIdle {
+                self.hud.hide()
+            }
+        }
+        speaker.onStatusMessage = { [weak self] symbol, title, detail in
+            guard let self, self.config.hud, self.phase.isIdle else { return }
+            self.hud.flash(symbol: symbol, title, detail: detail, for: 2.2)
+        }
 
         setupStoreAndWindow()
         setupUpdater()
@@ -159,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        speaker.shutdown()
         onUpdater { $0.installOnQuitIfReady() }
     }
 
@@ -571,6 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { [weak self] in
                 self?.recorder.discard()
+                self?.speaker.shutdown()
                 try? FileManager.default.removeItem(at: Paths.state)
                 exit(0)
             }
@@ -726,6 +744,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func stopButtonClicked() {
+        if speaker.isSpeaking {
+            speaker.stop()
+            return
+        }
         guard case .recording = phase else { return }
         finishRecording()
     }
@@ -733,6 +755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
     /// the tap on AVAudioEngine teardown or preparation.
     private func escapePressed() -> Bool {
+        if speaker.isSpeaking {
+            DispatchQueue.main.async { [weak self] in self?.speaker.stop() }
+            return true
+        }
         guard case .recording = phase else { return false }
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
@@ -756,6 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Dictation
 
     private func beginRecording(click: Bool = true) {
+        if speaker.isSpeaking { speaker.stop() }
         editObserver.cancel()
         guard state.microphone == "granted" else {
             Log.info("hotkey pressed but microphone access is \(state.microphone)")
@@ -938,6 +965,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func finishRecording() {
         let keyUpAt = Date()
+        let wasHandsFree: Bool = {
+            if case .recording(_, let hf) = phase { return hf }
+            return false
+        }()
+        let silenceAtKeyUpMs = recorder.silenceDuration.map { $0 * 1000.0 }
+        let lowLatencyAudio = recorder.isLowLatencyActive
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
         pendingHandsFreeStop = false
@@ -946,6 +979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let usedStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
         let capturedStreamTranscriber = streamingTranscriber
         let capturedStreamTakeID = activeStreamingTakeID
+        let activeModelID = (usedStreaming ? capturedStreamTranscriber?.model : fallbackTranscriber.model)?.rawValue ?? state.model
 
         // Reuse keyDown focus snapshot when the frontmost app hasn't changed, avoiding an AX IPC
         // round-trip on the key-up critical path (especially on 0 ms speculative hits).
@@ -964,8 +998,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let marker = recorder.speechMarker
             let quiet = marker.heard && ProcessInfo.processInfo.systemUptime - marker.last >= Self.speculateAfterSilence
             if quiet, let spec = speculation.result(take: takeID), spec.marker == marker.last {
-                deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
-                                   streamTranscriber: capturedStreamTranscriber, joined: false)
+                deliverSpeculation(
+                    spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
+                    streamTranscriber: capturedStreamTranscriber, joined: false,
+                    modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
+                    handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
                 return
             }
         }
@@ -999,6 +1036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.refresh()
                     return
                 }
+                let tailMs = max(0, Date().timeIntervalSince(keyUpAt) * 1000.0)
 
                 let feedTask = self.streamingFeedTask
                 self.streamingFeedTask = nil
@@ -1021,6 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let transcript: Transcriber.Transcript
                         let audioSeconds: Double
                         let started: Date
+                        let asrMs: Double
                         if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
                             let streamTakeID = capturedStreamTakeID
                         {
@@ -1029,6 +1068,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             started = Date()
                             audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
                             transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
+                            asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
                         } else {
                             let samples = await Task.detached(priority: .userInitiated) {
                                 Recorder.resample(rawSegments)
@@ -1037,11 +1077,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             try await loadTask?.value
                             started = Date()
                             transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
+                            asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.
                         guard !self.config.paused, self.take == thisTake else {
-                        Inserter.disarm(self.preparedDelivery)
-                        self.preparedDelivery = nil
+                            Inserter.disarm(self.preparedDelivery)
+                            self.preparedDelivery = nil
                             self.phase = .idle
                             self.hud.hide()
                             self.refresh()
@@ -1052,25 +1093,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                         let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
                         // Run formatting & neural inference off the main actor so long notes never stall the UI.
+                        let formatStart = Date()
                         let text = await Task.detached(priority: .userInitiated) {
                             Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
                         }.value
+                        let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
-                        Inserter.disarm(self.preparedDelivery)
-                        self.preparedDelivery = nil
+                            Inserter.disarm(self.preparedDelivery)
+                            self.preparedDelivery = nil
                             self.phase = .idle
                             self.hud.hide()
                             self.refresh()
                             return
                         }
                         let elapsed = Self.milliseconds(since: started)
-                        let keyUpMs = Self.milliseconds(since: keyUpAt)
                         if transcript.checkedVocabulary {
                             Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
                         }
+                        let telemetry = HistoryTelemetry(
+                            model: activeModelID,
+                            path: usedStreaming ? "streaming" : "offline",
+                            tailMs: tailMs,
+                            asrMs: asrMs,
+                            formatMs: formatMs,
+                            silenceAtKeyUpMs: silenceAtKeyUpMs,
+                            handsFree: wasHandsFree,
+                            lowLatencyAudio: lowLatencyAudio)
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
-                            keyUpMs: keyUpMs, targetFocus: targetFocus)
+                            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry)
                     } catch is CancellationError {
                         Log.info("transcription cancelled")
                     } catch {
@@ -1091,8 +1142,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 Task { @MainActor [self] in
                     let joined = await speculation.wait(take: takeID, marker: marker.last, timeout: 0.08)
                     if let spec = joined, self.take == thisTake, self.recorder.speechMarker.last == spec.marker {
-                        self.deliverSpeculation(spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
-                                                streamTranscriber: capturedStreamTranscriber, joined: true)
+                        self.deliverSpeculation(
+                            spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
+                            streamTranscriber: capturedStreamTranscriber, joined: true,
+                            modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
+                            handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
                     } else {
                         normalPath()
                     }
@@ -1107,14 +1161,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// so synchronous `AVAudioEngine.stop()` / `AudioOutputUnitStop()` (5–25 ms) never delays paste.
     private func deliverSpeculation(
         _ spec: SpeculationBox.Result, takeID: UInt64, keyUpAt: Date, targetFocus: Inserter.FocusSnapshot?,
-        streamTranscriber: Transcriber?, joined: Bool
+        streamTranscriber: Transcriber?, joined: Bool, modelID: String,
+        silenceAtKeyUpMs: Double?, handsFree: Bool, lowLatencyAudio: Bool
     ) {
         let readyMs = Self.milliseconds(since: keyUpAt)
         let audioSeconds = recorder.recordedSeconds
         screenVocabulary = nil
         Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
-        deliver(spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
-                keyUpMs: Self.milliseconds(since: keyUpAt), targetFocus: targetFocus)
+        let telemetry = HistoryTelemetry(
+            model: modelID,
+            path: joined ? "speculative_join" : "speculative_hit",
+            tailMs: 0,
+            asrMs: 0,
+            formatMs: 0,
+            speculateMs: Double(spec.ms),
+            silenceAtKeyUpMs: silenceAtKeyUpMs,
+            handsFree: handsFree,
+            lowLatencyAudio: lowLatencyAudio)
+        deliver(
+            spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
+            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry)
 
         // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
         let feedTask = streamingFeedTask
@@ -1134,14 +1200,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func deliver(
-        _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpMs: Int,
-        targetFocus: Inserter.FocusSnapshot?
+        _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpAt: Date,
+        targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry
     ) {
         let text = applyReplacements(to: formatted)
         let prepared = preparedDelivery
         preparedDelivery = nil
         guard !text.isEmpty else {
             Inserter.disarm(prepared)
+            let keyUpMs = Self.milliseconds(since: keyUpAt)
             Log.info(String(format: "no speech in %.1f s of audio (%d ms, %d ms from key-up)", audioSeconds, transcribeMs, keyUpMs))
             hud.flash(symbol: "waveform.slash", "Didn’t catch that")
             return
@@ -1150,17 +1217,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
         let send = config.sendsReturn(in: sendBundleID)
+        let insertStart = CFAbsoluteTimeGetCurrent()
         let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared)
+        let insertMs = max(0, (CFAbsoluteTimeGetCurrent() - insertStart) * 1000.0)
+        let keyUpTotalMs = max(0, Date().timeIntervalSince(keyUpAt) * 1000.0)
         let delivery = result.delivery
         let sent = result.sent
         Log.info(
             String(
-                format: "%d chars from %.1f s of audio in %d ms (%d ms from key-up) → %@%@",
-                text.count, audioSeconds, transcribeMs, keyUpMs, delivery.rawValue, sent ? ", sent" : ""))
+                format: "%d chars from %.1f s of audio in %d ms (%.1f ms from key-up, insert %.1f ms, %@) → %@%@",
+                text.count, audioSeconds, transcribeMs, keyUpTotalMs, insertMs,
+                telemetry.path ?? "unknown", delivery.rawValue, sent ? ", sent" : ""))
         if config.history {
+            var enriched = telemetry
+            enriched.keyUpMs = keyUpTotalMs
+            enriched.insertMs = insertMs
+            enriched.appBundleID = sendBundleID
+            enriched.sent = sent
             History.append(
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
-                delivery: delivery.rawValue)
+                delivery: delivery.rawValue, telemetry: enriched)
         }
         // A closed window re-reads the history when it opens, so a take never pays for it.
         if windowController?.isVisible == true {
@@ -1351,6 +1427,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(.separator())
         }
 
+        if speaker.isSpeaking {
+            menu.addItem(menuItem("Stop Reading", symbol: "stop.circle.fill", action: #selector(stopReading)))
+        } else {
+            let clipboardText = NSPasteboard.general.string(forType: .string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasClipboard = !clipboardText.isEmpty
+            let speak = menuItem("Read Clipboard", symbol: "waveform", action: #selector(readClipboard))
+            speak.isEnabled = hasClipboard
+            if #available(macOS 14.4, *) {
+                speak.subtitle = hasClipboard ? Self.truncated(clipboardText, to: 44) : "Clipboard is empty"
+            }
+            speak.toolTip =
+                hasClipboard
+                ? "Reword for speech (LFM2.5) and read aloud with Phonon 31M"
+                : "Copy some text first, then click to read it aloud"
+            menu.addItem(speak)
+
+            if hasClipboard {
+                let verbatim = menuItem(
+                    "Read Clipboard (Verbatim)", symbol: "text.quote", action: #selector(readClipboardVerbatim))
+                verbatim.toolTip = "Read cleaned clipboard text verbatim with Phonon 31M (~10 ms)"
+                menu.addItem(verbatim)
+            }
+        }
+        menu.addItem(.separator())
+
         let recent = History.recent(5)
         if !recent.isEmpty {
             let submenu = NSMenu()
@@ -1436,6 +1538,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static func truncated(_ text: String, to length: Int) -> String {
         let line = text.replacingOccurrences(of: "\n", with: " ")
         return line.count <= length ? line : line.prefix(length - 1).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    @objc private func readClipboard() {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        speaker.speak(text, mode: .smart)
+    }
+
+    @objc private func readClipboardVerbatim() {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        speaker.speak(text, mode: .verbatim)
+    }
+
+    @objc private func stopReading() {
+        speaker.stop()
     }
 
     @objc private func copyDictation(_ sender: NSMenuItem) {

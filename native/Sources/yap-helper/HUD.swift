@@ -8,6 +8,8 @@ final class HUD {
         /// Recording. Hands-free recording shows a stop button.
         case listening(handsFree: Bool)
         case transcribing
+        /// Reading text aloud via local TTS. Shows live output waveform + stop button.
+        case speaking
         case message(symbol: String, title: String, detail: String? = nil)
     }
 
@@ -54,7 +56,7 @@ final class HUD {
             panel.orderFrontRegardless()
         }
         // Clicks pass through the pill except when it has a stop button.
-        panel.ignoresMouseEvents = content != .listening(handsFree: true)
+        panel.ignoresMouseEvents = content != .listening(handsFree: true) && content != .speaking
         model.content = content
     }
 
@@ -141,11 +143,17 @@ private struct Pill: View {
         let ink = Palette.ink(scheme)
         HStack(spacing: 8) {
             switch content {
-            case .listening, .transcribing:
+            case .listening, .transcribing, .speaking:
+                if content == .speaking {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                        .transition(.opacity)
+                }
                 Waveform(model: model, busy: content == .transcribing, ink: ink)
                     .frame(width: Waveform.width, height: 18)
                     .transition(.opacity)
-                if content == .listening(handsFree: true) {
+                if content == .listening(handsFree: true) || content == .speaking {
                     StopButton(ink: ink) { model.onStop?() }
                         .padding(.leading, 2)
                         .padding(.trailing, -8)

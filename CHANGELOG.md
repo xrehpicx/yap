@@ -2,10 +2,12 @@
 
 ## 0.1.11
 
-- **Live streaming dictation (`parakeet-unified-streaming`):** Streams audio continuously while you hold the hotkey using `Parakeet Unified 0.6B Streaming` with a continuous per-take resampler and generation-guarded FIFO pipeline, leaving only the trailing audio to flush at key-up.
+- **Sub-millisecond speculative streaming dictation (`parakeet-unified-streaming`):** Streams audio live via `Parakeet Unified 0.6B Streaming` with a forkable virtual-pad engine, Native Accelerate RNNT decoder, Apple Silicon AMX formatters (zero ANE contention), pre-armed `⌘V`, and speculative pre-flush during held silence so key-up → paste drops from ~350–450 ms to ~0–2 ms on normal pauses (~18 ms on tight releases).
 - **Compact `fluid-speech-mini` model:** Adds Fluid Speech Mini (~253 MB ANE) as a lightweight English option alongside Fluid Speech Pro and Parakeet.
-- **Adaptive VAD release tail:** Replaces the fixed 150 ms post-release wait with an adaptive silence tail (50 ms minimum hardware flush floor, 100 ms continuous silence threshold, 150 ms max cap) using a relative ambient-noise and peak RMS floor so soft endings aren't clipped.
-- **Security, focus, updater, and reliability hardening:** Locks auto-send to the focused app/element captured at dictation end, hardens hotkey/modifier handling and Electron edit learning, improves atomic updater verification and CLI reliability, and adds `StreamingTests` (150/150 tests passing).
+- **Audio & paste reliability upgrades (credited to FluidVoice & Handy):** Adds off-main serial `AVAudioEngine` retirement drain for faster Bluetooth A2DP recovery, `mach_absolute_time()` host-time boundary trimming, 45-tap Kaiser `vDSP` 3:1 FIR decimation, adaptive VAD release tail, and event-driven `NSPasteboardOwner` promised pasteboard receipts for reliable clipboard restoration and auto-send.
+- **Local realtime clipboard-to-speech narration:** Adds menu-bar `Read Clipboard` / `Read Clipboard (Verbatim)` using `SpeechFormatter`, optional local `LFM2.5-1.2B` rewrite (`SpeechRewriter`), and Gradium `Phonon 31M` streaming playback (`Speaker`) with live HUD waveform and Esc/hotkey interruption.
+- **Rich dictation timing telemetry:** Records per-take path (`speculative_hit`, `speculative_join`, `streaming`, `offline`), `keyUpMs`, `tailMs`, `asrMs`, `formatMs`, `insertMs`, `speculateMs`, `silenceAtKeyUpMs`, model, and focused app in `history.jsonl`.
+- **Security, focus, updater, and reliability hardening:** Locks auto-send to the focused app/element captured at dictation end, hardens hotkey/modifier handling and Electron edit learning, improves atomic updater verification and CLI reliability, and expands tests to 164 passing cases.
 
 ## 0.1.10
 

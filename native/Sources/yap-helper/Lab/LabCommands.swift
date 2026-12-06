@@ -328,12 +328,11 @@ func labMain(_ args: [String]) -> Never {
         switch cmd {
         case "e2e": try Lab.e2e(rest)
         case "paste": LabPaste.run(rest)
-        case "apple": if #available(macOS 26.0, *) { LabApple.run(rest) }
         case "format": try LabFormat.run(rest)
         case "livetype": try LabLiveType.run(rest)
         case "rnnt": try Lab.rnntCheck(rest)
         case "audio": LabAudio.run(rest)
-        default: fail("lab: e2e | paste | apple | format | livetype")
+        default: fail("lab: e2e | paste | format | livetype | rnnt | audio")
         }
     } catch {
         fail("lab: \(error)")

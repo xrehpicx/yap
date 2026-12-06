@@ -59,6 +59,54 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(History.entries(from: file).isEmpty)
     }
 
+    func testHistoryTelemetryRoundTripAndLegacyCompatibility() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let file = tempDir.appendingPathComponent("history.jsonl")
+
+        // 1) Legacy row with no telemetry fields must still decode cleanly.
+        History.append(text: "Legacy row.", raw: nil, audioSeconds: 1.2, transcribeMs: 55, delivery: "pasted", to: file)
+        // 2) Enriched row with full timing & context telemetry.
+        let telemetry = HistoryTelemetry(
+            model: "parakeet-unified-streaming",
+            path: "speculative_hit",
+            keyUpMs: 0.44,
+            tailMs: 0,
+            asrMs: 0,
+            formatMs: 0,
+            insertMs: 0.16,
+            speculateMs: 18.2,
+            silenceAtKeyUpMs: 142.6,
+            appBundleID: "com.t3.code",
+            handsFree: false,
+            lowLatencyAudio: false,
+            sent: true)
+        History.append(
+            text: "Instant row.", raw: "um instant row", audioSeconds: 2.34, transcribeMs: 0,
+            delivery: "pasted", telemetry: telemetry, to: file)
+
+        let entries = History.entries(from: file)
+        XCTAssertEqual(entries.count, 2)
+        // Newest first
+        let rich = entries[0]
+        XCTAssertEqual(rich.model, "parakeet-unified-streaming")
+        XCTAssertEqual(rich.path, "speculative_hit")
+        XCTAssertEqual(rich.keyUpMs ?? -1, 0.4, accuracy: 0.05)
+        XCTAssertEqual(rich.tailMs ?? -1, 0.0, accuracy: 0.05)
+        XCTAssertEqual(rich.insertMs ?? -1, 0.2, accuracy: 0.05)
+        XCTAssertEqual(rich.speculateMs ?? -1, 18.2, accuracy: 0.05)
+        XCTAssertEqual(rich.silenceAtKeyUpMs ?? -1, 142.6, accuracy: 0.05)
+        XCTAssertEqual(rich.appBundleID, "com.t3.code")
+        XCTAssertEqual(rich.handsFree, false)
+        XCTAssertEqual(rich.lowLatencyAudio, false)
+        XCTAssertEqual(rich.sent, true)
+
+        let legacy = entries[1]
+        XCTAssertEqual(legacy.text, "Legacy row.")
+        XCTAssertNil(legacy.path)
+        XCTAssertNil(legacy.keyUpMs)
+    }
+
     func testHotkeyReverseTokenLookups() {
         XCTAssertEqual(HotkeySpec.modifierToken(for: 63), "fn")
         XCTAssertEqual(HotkeySpec.modifierToken(for: 61), "right_option")
