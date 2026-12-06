@@ -64,6 +64,132 @@ enum ModelID: String, CaseIterable {
         }
     }
 
+    /// Structured speed, accuracy, and footprint data shown in Settings -> Speed & Accuracy.
+    struct SpeedProfile: Equatable {
+        /// Primary speed-option label (e.g. "Instant", "Fast & Light", "Most Accurate").
+        let title: String
+        /// Optional short highlight tag next to the title (e.g. "Live", "Smallest", "25 langs").
+        let badge: String?
+        /// Typical key-up to paste latency on Apple Silicon.
+        let keyUpLatency: String
+        /// Clean / accented accuracy numbers from Yap's multi-accent benchmark & Open ASR.
+        let accuracySummary: String
+        /// Short WER or benchmark highlight shown in the stat strip.
+        let benchmarkTag: String
+        /// Relative speed rating in 0...1 (higher = faster at key-up).
+        let speedScore: Double
+        /// Relative accuracy rating in 0...1 (higher = more accurate across accents & noise).
+        let accuracyScore: Double
+        /// Compact language label ("English" or "25 langs").
+        let languageTag: String
+        /// Compact download / memory footprint label.
+        let sizeTag: String
+        /// Plain-English trade-off note.
+        let note: String
+    }
+
+    /// Primary speed-first choices shown at the top of Settings (fastest -> balanced -> most accurate).
+    static let speedPresets: [ModelID] = [.unifiedStreaming, .fluidMini, .fluidPro]
+
+    /// Additional Parakeet models tucked under an expandable "More models" disclosure.
+    static let otherModels: [ModelID] = [.v2, .ultra, .unified, .v3]
+
+    var speedProfile: SpeedProfile {
+        switch self {
+        case .unifiedStreaming:
+            return SpeedProfile(
+                title: "Instant",
+                badge: "Live",
+                keyUpLatency: "~2–18 ms",
+                accuracySummary: "99.3% clean · 90% accents",
+                benchmarkTag: "14.9% hard WER",
+                speedScore: 1.0,
+                accuracyScore: 0.84,
+                languageTag: "English",
+                sizeTag: "570 MB",
+                note: "Streams live while you talk so text lands almost instantly at key-up."
+            )
+        case .fluidMini:
+            return SpeedProfile(
+                title: "Fast & Light",
+                badge: "Smallest",
+                keyUpLatency: "~45 ms",
+                accuracySummary: "94.2% clean · 92.3% accents",
+                benchmarkTag: "13.7% hard WER",
+                speedScore: 0.86,
+                accuracyScore: 0.91,
+                languageTag: "English",
+                sizeTag: "253 MB",
+                note: "Half the download & RAM with stronger accent accuracy and speculative pre-run on pauses."
+            )
+        case .fluidPro:
+            return SpeedProfile(
+                title: "Most Accurate",
+                badge: "25 langs",
+                keyUpLatency: "~48 ms",
+                accuracySummary: "98.9% clean · 92.5% accents",
+                benchmarkTag: "6.06 WER · #1 <1B",
+                speedScore: 0.82,
+                accuracyScore: 1.0,
+                languageTag: "25 langs",
+                sizeTag: "652 MB",
+                note: "Best overall accuracy on accents, technical terms, and 25 European languages."
+            )
+        case .v2:
+            return SpeedProfile(
+                title: "Parakeet v2",
+                badge: "English",
+                keyUpLatency: "~45 ms",
+                accuracySummary: "98.0% clean",
+                benchmarkTag: "2.0% LibriSpeech WER",
+                speedScore: 0.85,
+                accuracyScore: 0.93,
+                languageTag: "English",
+                sizeTag: "450 MB",
+                note: "Classic English-only Parakeet with strong developer and technical vocabulary."
+            )
+        case .ultra:
+            return SpeedProfile(
+                title: "Parakeet Ultra",
+                badge: "25 langs",
+                keyUpLatency: "~51 ms",
+                accuracySummary: "Post-trained v3",
+                benchmarkTag: "Multilingual",
+                speedScore: 0.78,
+                accuracyScore: 0.94,
+                languageTag: "25 langs",
+                sizeTag: "630 MB",
+                note: "Moondream post-trained multilingual Parakeet with higher accuracy at v3 speed."
+            )
+        case .unified:
+            return SpeedProfile(
+                title: "Parakeet Unified",
+                badge: "Offline",
+                keyUpLatency: "~54 ms",
+                accuracySummary: "94.3% clean · 93.2% accents",
+                benchmarkTag: "14.4% hard WER",
+                speedScore: 0.76,
+                accuracyScore: 0.90,
+                languageTag: "English",
+                sizeTag: "600 MB",
+                note: "Full-utterance FastConformer-RNNT with built-in punctuation and capitalization."
+            )
+        case .v3:
+            return SpeedProfile(
+                title: "Parakeet v3",
+                badge: "25 langs",
+                keyUpLatency: "~50 ms",
+                accuracySummary: "Multilingual base",
+                benchmarkTag: "25 European langs",
+                speedScore: 0.80,
+                accuracyScore: 0.88,
+                languageTag: "25 langs",
+                sizeTag: "480 MB",
+                note: "Original NVIDIA multilingual Parakeet release."
+            )
+        }
+    }
+
     static let fluidProRequiredFiles: [String] = [
         "config.json",
         "parakeet_v3_vocab.json",

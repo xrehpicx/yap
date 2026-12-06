@@ -89,6 +89,38 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(ModelID(rawValue: "fluid-speech-mini"), .fluidMini)
     }
 
+    func testSpeedPresetsPartitionAllModelsAndMeasuredStatsComputeMedian() {
+        let combined = ModelID.speedPresets + ModelID.otherModels
+        XCTAssertEqual(Set(combined), Set(ModelID.allCases))
+        XCTAssertEqual(combined.count, ModelID.allCases.count)
+        XCTAssertEqual(ModelID.speedPresets, [.unifiedStreaming, .fluidMini, .fluidPro])
+
+        for model in ModelID.allCases {
+            let p = model.speedProfile
+            XCTAssertFalse(p.title.isEmpty)
+            XCTAssertFalse(p.keyUpLatency.isEmpty)
+            XCTAssertFalse(p.accuracySummary.isEmpty)
+            XCTAssertFalse(p.sizeTag.isEmpty)
+            XCTAssertGreaterThan(p.speedScore, 0)
+            XCTAssertLessThanOrEqual(p.speedScore, 1)
+            XCTAssertGreaterThan(p.accuracyScore, 0)
+            XCTAssertLessThanOrEqual(p.accuracyScore, 1)
+        }
+
+        let entries = [
+            HistoryEntry(at: "2026-12-06T00:00:00Z", text: "a", raw: nil, audioSeconds: 2, transcribeMs: 80, delivery: "pasted", model: ModelID.unifiedStreaming.rawValue, keyUpMs: 12),
+            HistoryEntry(at: "2026-12-06T00:01:00Z", text: "b", raw: nil, audioSeconds: 2, transcribeMs: 90, delivery: "pasted", model: ModelID.unifiedStreaming.rawValue, keyUpMs: 24),
+            HistoryEntry(at: "2026-12-06T00:02:00Z", text: "c", raw: nil, audioSeconds: 2, transcribeMs: 70, delivery: "pasted", model: ModelID.unifiedStreaming.rawValue, keyUpMs: 6),
+            HistoryEntry(at: "2026-12-06T00:03:00Z", text: "d", raw: nil, audioSeconds: 2, transcribeMs: 44, delivery: "pasted", model: ModelID.fluidPro.rawValue, keyUpMs: nil),
+            HistoryEntry(at: "2026-12-06T00:04:00Z", text: "e", raw: nil, audioSeconds: 2, transcribeMs: 52, delivery: "pasted", model: ModelID.fluidPro.rawValue, keyUpMs: nil),
+        ]
+        let stats = ModelMeasuredStats.compute(from: entries)
+        XCTAssertEqual(stats[ModelID.unifiedStreaming.rawValue]?.takeCount, 3)
+        XCTAssertEqual(stats[ModelID.unifiedStreaming.rawValue]?.medianKeyUpMs ?? -1, 12.0, accuracy: 0.001)
+        XCTAssertEqual(stats[ModelID.fluidPro.rawValue]?.takeCount, 2)
+        XCTAssertEqual(stats[ModelID.fluidPro.rawValue]?.medianKeyUpMs ?? -1, 48.0, accuracy: 0.001)
+    }
+
     func testSpeculationSampleClockInvariantRejectsLagSoftResumeAndEarlyRelease() {
         let spec = SpeculationBox.Result(
             take: 7, loudEndAtSpec: 2.00, coveredEndSeconds: 2.12,

@@ -26,6 +26,7 @@ final class AppStore: ObservableObject {
     /// The history grouped by day, with dates parsed once rather than on every redraw.
     @Published private(set) var historyDays: [HistoryDay] = []
     @Published private(set) var stats = DictationStats()
+    @Published private(set) var modelMeasuredStats: [String: ModelMeasuredStats] = [:]
     /// The latest take, kept only in memory so the window can show it landing.
     @Published var lastDictation: LastDictation?
     @Published var hotkeyDisplay: String = "fn"
@@ -93,7 +94,10 @@ final class AppStore: ObservableObject {
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
     func setHistory(_ entries: [HistoryEntry], now: Date = Date()) {
         let days = HistoryDay.group(entries, now: now)
-        if entries != historyEntries { historyEntries = entries }
+        if entries != historyEntries {
+            historyEntries = entries
+            modelMeasuredStats = ModelMeasuredStats.compute(from: entries)
+        }
         if days != historyDays {
             historyDays = days
             stats = DictationStats(days: days)
@@ -2025,6 +2029,7 @@ private struct SettingsView: View {
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
+    @State private var showMoreModels = false
 
     private let presets: [(label: String, spec: String)] = [
         ("fn", "fn"),
@@ -2131,21 +2136,57 @@ private struct SettingsView: View {
     private var modelSection: some View {
         Section {
             let _ = store.modelCacheStamp
-            ForEach(ModelID.allCases, id: \.self) { model in
+            let selectedOther = ModelID.otherModels.contains { $0.rawValue == store.config.model }
+            ForEach(ModelID.speedPresets, id: \.self) { model in
                 ModelRow(
                     model: model,
+                    showUnderlyingModelName: true,
                     selected: store.config.model == model.rawValue,
                     ready: store.state.modelReady,
                     failed: store.state.error != nil && !store.state.modelReady,
-                    phase: store.state.phase
+                    phase: store.state.phase,
+                    measured: store.modelMeasuredStats[model.rawValue]
                 ) {
                     store.onSelectModel?(model)
                 }
             }
+
+            DisclosureGroup(
+                isExpanded: Binding(
+                    get: { showMoreModels || selectedOther },
+                    set: { showMoreModels = $0 }
+                )
+            ) {
+                ForEach(ModelID.otherModels, id: \.self) { model in
+                    ModelRow(
+                        model: model,
+                        showUnderlyingModelName: false,
+                        selected: store.config.model == model.rawValue,
+                        ready: store.state.modelReady,
+                        failed: store.state.error != nil && !store.state.modelReady,
+                        phase: store.state.phase,
+                        measured: store.modelMeasuredStats[model.rawValue]
+                    ) {
+                        store.onSelectModel?(model)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("More models")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("\(ModelID.otherModels.count)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+            }
         } header: {
-            Text("Speech Model")
+            Text("Speed & Accuracy")
         } footer: {
-            footnote("Models run entirely on this Mac. Switching takes effect straight away.")
+            footnote("Models run locally on Apple Silicon. Speed shows warm key-up → paste latency; accuracy comes from Yap's multi-accent benchmark & Open ASR. Switching takes effect straight away.")
         }
     }
 
@@ -2484,28 +2525,117 @@ private struct UpdateStatusRow: View {
     }
 }
 
+struct ModelMeasuredStats: Equatable {
+    let takeCount: Int
+    let medianKeyUpMs: Double
+
+    static func compute(from entries: [HistoryEntry]) -> [String: ModelMeasuredStats] {
+        var buckets: [String: [Double]] = [:]
+        for entry in entries {
+            guard let model = entry.model, !model.isEmpty else { continue }
+            guard let ms = entry.keyUpMs ?? entry.transcribeMs, ms.isFinite, ms >= 0 else { continue }
+            buckets[model, default: []].append(ms)
+        }
+        var out: [String: ModelMeasuredStats] = [:]
+        for (model, values) in buckets where !values.isEmpty {
+            let sorted = values.sorted()
+            let mid = sorted.count / 2
+            let median = sorted.count.isMultiple(of: 2)
+                ? (sorted[mid - 1] + sorted[mid]) / 2.0
+                : sorted[mid]
+            out[model] = ModelMeasuredStats(takeCount: values.count, medianKeyUpMs: median)
+        }
+        return out
+    }
+}
+
 private struct ModelRow: View {
     let model: ModelID
+    let showUnderlyingModelName: Bool
     let selected: Bool
     let ready: Bool
     let failed: Bool
     let phase: String
+    let measured: ModelMeasuredStats?
     let onSelect: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let cached = model.isCached
-        HStack(spacing: 10) {
+        let profile = model.speedProfile
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                 .font(.system(size: 14))
                 .foregroundStyle(selected ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.tertiary))
+                .padding(.top, 2)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.displayName)
-                Text(model.summary + (cached ? "" : " · \(model.downloadSize)"))
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(profile.title)
+                        .font(.system(size: 13, weight: .semibold))
+
+                    if let badge = profile.badge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(selected ? Palette.accent : Color.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule().fill(
+                                    selected
+                                        ? Palette.accent.opacity(scheme == .dark ? 0.2 : 0.14)
+                                        : Surface.control(scheme)
+                                )
+                            )
+                    }
+
+                    if showUnderlyingModelName {
+                        Text(model.displayName)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Text(profile.note)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                // Speed & Accuracy bars + real numbers
+                VStack(alignment: .leading, spacing: 3.5) {
+                    metricBarRow(
+                        label: "Speed",
+                        score: profile.speedScore,
+                        value: "\(profile.keyUpLatency) key-up",
+                        tint: selected ? Palette.accent : Color.primary.opacity(0.65)
+                    )
+                    metricBarRow(
+                        label: "Accuracy",
+                        score: profile.accuracyScore,
+                        value: profile.accuracySummary,
+                        tint: selected ? Palette.accent.opacity(0.85) : Color.primary.opacity(0.55)
+                    )
+                }
+                .padding(.top, 1)
+
+                // Useful secondary numbers: WER, languages, disk footprint, live on-Mac median
+                HStack(spacing: 8) {
+                    statChip(symbol: "chart.bar", text: profile.benchmarkTag)
+                    statChip(symbol: "globe", text: profile.languageTag)
+                    statChip(
+                        symbol: cached ? "checkmark.circle" : "arrow.down.circle",
+                        text: cached ? "\(profile.sizeTag) · Ready" : profile.sizeTag
+                    )
+                    if let measured {
+                        statChip(
+                            symbol: "gauge.with.dots.needle.67percent",
+                            text: "Yours: \(Int(measured.medianKeyUpMs.rounded())) ms (\(measured.takeCount))"
+                        )
+                    }
+                }
+                .padding(.top, 1)
             }
 
             Spacer(minLength: 8)
@@ -2526,9 +2656,42 @@ private struct ModelRow: View {
                 Button(cached ? "Use" : "Download", action: onSelect).controlSize(.small)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func metricBarRow(label: String, score: Double, value: String, tint: Color) -> some View {
+        HStack(spacing: 7) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.12 : 0.09))
+                    Capsule().fill(tint)
+                        .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, score)))))
+                }
+            }
+            .frame(width: 58, height: 4.5)
+            Text(value)
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.primary.opacity(0.85))
+                .lineLimit(1)
+        }
+    }
+
+    private func statChip(symbol: String, text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+            Text(text)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 }
 
