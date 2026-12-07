@@ -395,10 +395,21 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
+                if store.collabRoom.mergeSuggestion != nil {
+                    SmartMergeBanner(store: store)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
             } else {
+                if showsNearbyRoomBanner {
+                    NearbyRoomBanner(store: store)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                }
                 composerCard
                     .padding(.horizontal, 14)
-                    .padding(.top, 10)
+                    .padding(.top, showsNearbyRoomBanner ? 8 : 10)
                     .padding(.bottom, store.meetingModelsReady ? 10 : 8)
             }
 
@@ -519,6 +530,24 @@ struct HomeNotetakerView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    /// A nearby Yapper is recording or hosting (and wasn't waved off with "Record Solo").
+    private var showsNearbyRoomBanner: Bool {
+        if case .failed = store.roomJoinPhase { return true }
+        if store.roomJoinPhase != .idle { return true }
+        return store.nearbyRooms.contains { !store.dismissedNearbyRoomIds.contains($0.id) }
+    }
+
+    private var collabSubtitle: String {
+        let room = store.collabRoom
+        let count = room.participants.count
+        let who = "\(count) \(count == 1 ? "Yapper" : "Yappers")"
+        switch room.phase {
+        case .hosting: return "Room · \(who) · You’re hosting"
+        case .standbyHost: return "Room · \(who) · Standby host"
+        default: return "Room · \(who)\(room.hostName.map { " · Hosted by \($0)" } ?? "")"
         }
     }
 
@@ -818,38 +847,40 @@ struct HomeNotetakerView: View {
                     liveLevelMeters
                 }
 
-                Button {
-                    store.onTogglePauseMeeting?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text(store.isMeetingPaused ? "Resume" : "Pause")
-                            .font(.system(size: 11.5, weight: .semibold))
+                if !store.collabRoom.isInLiveRoom {
+                    Button {
+                        store.onTogglePauseMeeting?()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(store.isMeetingPaused ? "Resume" : "Pause")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(
+                                    store.isMeetingPaused
+                                        ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
+                                        : Surface.control(scheme)
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    store.isMeetingPaused
+                                        ? Color.orange.opacity(0.45)
+                                        : Surface.hairline(scheme),
+                                    lineWidth: 0.6
+                                )
+                        )
                     }
-                    .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
-                    .padding(.horizontal, 9)
-                    .frame(height: 25)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(
-                                store.isMeetingPaused
-                                    ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
-                                    : Surface.control(scheme)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(
-                                store.isMeetingPaused
-                                    ? Color.orange.opacity(0.45)
-                                    : Surface.hairline(scheme),
-                                lineWidth: 0.6
-                            )
-                    )
+                    .buttonStyle(.plain)
+                    .help(store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
                 }
-                .buttonStyle(.plain)
-                .help(store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
 
                 Button {
                     store.onStopMeeting?()
@@ -858,7 +889,7 @@ struct HomeNotetakerView: View {
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                             .fill(Color.white)
                             .frame(width: 7, height: 7)
-                        Text("Stop")
+                        Text(stopLabel)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
                     }
@@ -867,7 +898,7 @@ struct HomeNotetakerView: View {
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.red))
                 }
                 .buttonStyle(.plain)
-                .help("Stop recording and run speaker diarization")
+                .help(stopHelp)
             }
             .padding(.leading, windowChrome?.leadingInset ?? 12)
             .padding(.trailing, 12)
@@ -922,9 +953,13 @@ struct HomeNotetakerView: View {
                 }
 
                 HStack(spacing: 5) {
-                    Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + System" : "Room Mic")
+                    if store.collabRoom.isInLiveRoom {
+                        Text(collabSubtitle)
+                    } else {
+                        Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + System" : "Room Mic")
+                    }
                     Text("·")
-                    Text("Auto-saved to notes.md")
+                    Text(store.collabRoom.isInLiveRoom ? "Your notes stay on this Mac" : "Auto-saved to notes.md")
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
@@ -932,6 +967,16 @@ struct HomeNotetakerView: View {
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+
+            if store.collabRoom.isInLiveRoom {
+                CollabParticipantBar(store: store)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            } else if store.collabRoom.mergeSuggestion != nil {
+                SmartMergeBanner(store: store)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
 
             // Only show Notes/Transcript tab switcher if the quiet live transcript rail isn't open side-by-side.
             if !sideBySideNotesActive {
@@ -1065,6 +1110,22 @@ struct HomeNotetakerView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var stopLabel: String {
+        switch store.collabRoom.phase {
+        case .hosting: return "End Room"
+        case .standbyHost, .peer: return "Leave"
+        default: return "Stop"
+        }
+    }
+
+    private var stopHelp: String {
+        switch store.collabRoom.phase {
+        case .hosting: return "End the room for everyone; Yap builds one transcript from every mic and shares it"
+        case .standbyHost, .peer: return "Leave the room; your recording is kept and upgrades to the full transcript when it’s ready"
+        default: return "Stop recording and run speaker diarization"
         }
     }
 
@@ -1251,6 +1312,12 @@ struct HomeNotetakerView: View {
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+
+            if doc.collab != nil && !store.selectedMeetingRoomVoiceIDs.isEmpty {
+                RoomVoiceIDSaveBanner(store: store, meetingId: doc.id)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
 
             // Only show Transcript/Notes switcher if Notes isn't already open side-by-side.
             if !sideBySideNotesActive {

@@ -559,6 +559,7 @@ private struct NearbyPeerRow: View {
         case .idle: return "Available · name appears after connecting"
         case .room: return "In a room meeting"
         case .sync: return "Syncing with another Mac"
+        case .solo: return "Recording a meeting"
         }
     }
 }

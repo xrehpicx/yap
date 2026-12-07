@@ -495,6 +495,34 @@ final class MeetingController: @unchecked Sendable {
     /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
     var currentSessionSeconds: Double { isRecording ? recorder.elapsedSeconds : elapsedSeconds }
 
+    // MARK: Collaborative rooms
+
+    /// The app-lifetime room engine (nil when Nearby is off). Set by `AppDelegate`.
+    var collabManager: CollabSessionManager? {
+        didSet { oldValue?.isSessionBusy = nil; collabManager?.isSessionBusy = { [weak self] id in self?.isBusy(id) ?? false } }
+    }
+    /// Latest room state, mirrored from the engine on the main thread.
+    private(set) var collabSnapshot = CollabRoomSnapshot.idle
+    private(set) var isCollabMuted = false
+    private let busyLock = NSLock()
+    private var busyIds: Set<String> = []
+
+    var isInCollabRoom: Bool { collabSnapshot.isInLiveRoom }
+
+    private func isBusy(_ id: String) -> Bool {
+        busyLock.lock()
+        defer { busyLock.unlock() }
+        return busyIds.contains(id)
+    }
+
+    private func refreshBusyIds() {
+        var ids = pendingFinalizingSessionIds
+        if let active = activeSessionID { ids.insert(active) }
+        busyLock.lock()
+        busyIds = ids
+        busyLock.unlock()
+    }
+
     var level: Float { recorder.combinedLevel }
     var micLevel: Float { recorder.micLevel }
     var systemLevel: Float { recorder.systemLevel }
@@ -547,6 +575,7 @@ final class MeetingController: @unchecked Sendable {
         previewLock.unlock()
 
         startTimers()
+        attachCollab(sessionId: started.id)
         if initialMicSamples.count >= 16_000 {
             scheduleLivePreviewPass()
         }
@@ -595,6 +624,7 @@ final class MeetingController: @unchecked Sendable {
         previewLock.unlock()
 
         startTimers()
+        attachCollab(sessionId: resumed.id)
         if !MeetingModelsSetup.isReady {
             ensureModelsReadyInBackground()
         }
@@ -656,6 +686,11 @@ final class MeetingController: @unchecked Sendable {
     }
 
     func setPaused(_ paused: Bool) {
+        // In a room the shared timeline must keep running: Pause becomes "mute my mic".
+        if isInCollabRoom {
+            setCollabMuted(paused)
+            return
+        }
         guard isRecording, isPaused != paused else { return }
         recorder.setPaused(paused)
         isPaused = paused
@@ -675,7 +710,75 @@ final class MeetingController: @unchecked Sendable {
     }
 
     func togglePause() {
-        setPaused(!isPaused)
+        setPaused(isInCollabRoom ? !isCollabMuted : !isPaused)
+    }
+
+    // MARK: - Collaborative Room Controls
+
+    private func attachCollab(sessionId: String) {
+        refreshBusyIds()
+        isCollabMuted = false
+        recorder.sourceZeroGate.setMuted(false)
+        recorder.sourceZeroGate.setArmed(false)
+        guard let manager = collabManager, let dir = recorder.activeSessionDirectory else {
+            recorder.onCapturedPCM = nil
+            return
+        }
+        recorder.onCapturedPCM = { [weak manager] channel, samples, start, ns in
+            manager?.ingestLocal(channel: channel, samples: samples, startSampleIndex: start, monotonicNanos: ns)
+        }
+        manager.beginLocalSession(
+            sessionId: sessionId, directory: dir, originNanos: recorder.sessionOriginMonotonicNanos, startedAt: Date())
+    }
+
+    /// Engine → controller (main thread): arms source-zeroing only while in a live room.
+    func collabSnapshotChanged(_ snapshot: CollabRoomSnapshot) {
+        let wasLive = collabSnapshot.isInLiveRoom
+        collabSnapshot = snapshot
+        recorder.sourceZeroGate.setArmed(isRecording && snapshot.isInLiveRoom)
+        if wasLive != snapshot.isInLiveRoom {
+            if snapshot.isInLiveRoom && isPaused {
+                recorder.setPaused(false)
+                isPaused = false
+            }
+            statusMessage = isRecording
+                ? (snapshot.isInLiveRoom ? "Recording room" : "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))")
+                : statusMessage
+            onStateChange?()
+        }
+    }
+
+    /// The participant bar's Mute chip: zeroes this Mac's mic at the source (disk and network).
+    func setCollabMuted(_ muted: Bool) {
+        guard isRecording, isCollabMuted != muted else { return }
+        isCollabMuted = muted
+        recorder.sourceZeroGate.setMuted(muted)
+        collabManager?.setMuted(muted)
+        onStateChange?()
+    }
+
+    /// Hold-to-talk dictation started/ended. In a room the mic is zeroed at the source for the
+    /// span; outside rooms this is a no-op (solo meetings exclude dictation at finalize instead).
+    /// Cheap enough for the hotkey path: one uncontended lock and one async enqueue.
+    func setDictationActive(_ active: Bool) {
+        guard isRecording, isInCollabRoom || !active else { return }
+        recorder.sourceZeroGate.setDictating(active)
+        collabManager?.setDictationActive(active)
+    }
+
+    /// A caption broadcast by the room's host (peers only).
+    func appendRoomCaption(_ segment: MeetingSegment) {
+        guard isRecording else { return }
+        liveSegments.append(segment)
+        onTick?()
+    }
+
+    /// Lid closing: leave the room gracefully (a host hands off to its standby) and flush every
+    /// WAV. The caller then stops the local recording, which finalizes a local snapshot and
+    /// leaves the session awaiting the room's final package.
+    func prepareForSleep() {
+        guard isInCollabRoom else { return }
+        collabManager?.prepareForSleep()
     }
 
     /// Stops recording and queues finalization. Returns `false` if the recording was discarded
@@ -692,7 +795,20 @@ final class MeetingController: @unchecked Sendable {
         activePreviewTask = nil
         previewWorker.stop()
 
-        guard let stopped = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart) else {
+        // Stop capture first: its final drain reaches the room engine before we leave/end, so
+        // the last words still stream to the host and standby.
+        let stoppedResult = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart)
+        recorder.sourceZeroGate.setArmed(false)
+        if let manager = collabManager {
+            switch collabSnapshot.phase {
+            case .hosting: manager.endRoom()
+            case .standbyHost, .peer: manager.leaveRoom()
+            default: break
+            }
+        }
+        guard let stopped = stoppedResult else {
+            recorder.onCapturedPCM = nil
+            collabManager?.endLocalSession()
             isRecording = false
             isPaused = false
             onStateChange?()
@@ -705,8 +821,14 @@ final class MeetingController: @unchecked Sendable {
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds
+        recorder.onCapturedPCM = nil
+        collabManager?.endLocalSession()
+        isCollabMuted = false
+        refreshBusyIds()
 
-        if !wasResumed && stopped.durationSeconds < 0.8 && !hasNotes {
+        if !wasResumed && stopped.durationSeconds < 0.8 && !hasNotes
+            && CollabSessionState.load(in: stopped.directory) == nil
+        {
             MeetingStore.discardSessionDirectory(stopped.directory)
             statusMessage = nil
             Log.info(String(format: "meeting: discarded empty short session %@ (%.2f s)", stopped.id, stopped.durationSeconds))
@@ -728,11 +850,14 @@ final class MeetingController: @unchecked Sendable {
         activePreviewTask = nil
         previewWorker.stop()
         if isRecording {
+            collabManager?.prepareForSleep()
             _ = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart)
+            recorder.onCapturedPCM = nil
             isRecording = false
             isPaused = false
             activeSessionID = nil
         }
+        collabManager?.shutdown()
         finalizationQueue.removeAll()
         if let proc = activeFinalizeProcess, proc.isRunning {
             proc.terminate()
@@ -761,6 +886,10 @@ final class MeetingController: @unchecked Sendable {
         let id = dir.lastPathComponent
         if id == activeSessionID || MeetingStore.isSessionLocked(dir) {
             onError?("Cannot finalize a meeting while it is actively recording.")
+            return
+        }
+        if CollabSessionState.blocksLocalFinalize(dir) {
+            onError?("This room meeting already has the host’s full transcript; re-transcribing this Mac’s partial audio would replace it.")
             return
         }
         enqueueFinalization(sessionDir: dir, config: config)
@@ -799,8 +928,19 @@ final class MeetingController: @unchecked Sendable {
         if activeFinalizingSessionId == id || finalizationQueue.contains(where: { $0.dir.lastPathComponent == id }) {
             return
         }
+        // Never clobber a room package that already replaced this Mac's partial recording.
+        if CollabSessionState.blocksLocalFinalize(sessionDir) { return }
         finalizationQueue.append((sessionDir, config))
+        refreshBusyIds()
         drainFinalizationQueue()
+    }
+
+    /// After a local finalize: a room this Mac hosted (or took over) is packaged and delivered.
+    private func publishRoomPackageIfHost(_ sessionDir: URL) {
+        guard let manager = collabManager, let state = CollabSessionState.load(in: sessionDir),
+              state.role == .host, state.phase == .live || state.phase == .hostFinal
+        else { return }
+        manager.publishFinalPackage(sessionId: sessionDir.lastPathComponent)
     }
 
     private func drainFinalizationQueue() {
@@ -815,6 +955,7 @@ final class MeetingController: @unchecked Sendable {
             isFinalizing = false
             activeFinalizingSessionId = nil
             statusMessage = nil
+            refreshBusyIds()
             onStateChange?()
             return
         }
@@ -891,11 +1032,14 @@ final class MeetingController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     self.activeFinalizeProcess = nil
                     self.activeFinalizingSessionId = nil
+                    self.refreshBusyIds()
                     if proc.terminationStatus == 0,
                        let doc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: outData)
                     {
+                        self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(doc)
                     } else if let saved = MeetingStore.loadTranscript(in: sessionDir) {
+                        self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(saved)
                     } else {
                         self.onError?("Meeting finalization failed (exit \(proc.terminationStatus)). Audio is safely saved on disk; click Recover to retry.")
@@ -936,6 +1080,31 @@ final class MeetingController: @unchecked Sendable {
         tickTimer = nil
     }
 
+    /// Host: transcribes the cleanest active room mic (1.5 s hysteresis) with the same isolated
+    /// off-ANE worker and broadcasts the caption to every peer.
+    private func scheduleRoomCaptionPass(sessionId: String) {
+        guard let manager = collabManager else { return }
+        previewLock.lock()
+        previewSysRing.reset()
+        previewMicRing.reset()
+        previewLock.unlock()
+        let worker = previewWorker
+        activePreviewTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { DispatchQueue.main.async { self.activePreviewTask = nil } }
+            guard !Task.isCancelled, !self.isDictationActive() else { return }
+            let segment = manager.runCaptionPass { samples in
+                self.isDictationActive() ? nil : worker.transcribe(samples16k: samples)
+            }
+            guard let segment, !Task.isCancelled else { return }
+            await MainActor.run {
+                guard self.isRecording, self.activeSessionID == sessionId else { return }
+                self.liveSegments.append(segment)
+                self.onTick?()
+            }
+        }
+    }
+
     private func ingestLivePreviewAudio(channel: MeetingChannel, samples: [Float], sessionSeconds: Double) {
         previewLock.lock()
         defer { previewLock.unlock() }
@@ -954,6 +1123,20 @@ final class MeetingController: @unchecked Sendable {
         guard let sessionDir = recorder.activeSessionDirectory,
               let sessionId = activeSessionID
         else { return }
+        switch collabSnapshot.phase {
+        case .standbyHost, .peer:
+            // Peers show the host's shared captions instead of running their own preview.
+            previewLock.lock()
+            previewSysRing.reset()
+            previewMicRing.reset()
+            previewLock.unlock()
+            return
+        case .hosting:
+            scheduleRoomCaptionPass(sessionId: sessionId)
+            return
+        default:
+            break
+        }
 
         previewLock.lock()
         let (sysBuf, sysStart) = previewSysRing.drain()

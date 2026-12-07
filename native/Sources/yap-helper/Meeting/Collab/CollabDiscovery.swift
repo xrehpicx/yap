@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -6,6 +7,8 @@ enum NearbyStatus: String, Codable, Sendable {
     case idle
     case room
     case sync
+    /// Recording a meeting on its own (a Smart Merge candidate; others may ask to join).
+    case solo
 }
 
 /// One nearby Yap Mac as seen over Bonjour. `id` is the peer's opaque rotating token, so it
@@ -15,6 +18,9 @@ struct NearbyPeer: Identifiable, Equatable, Sendable {
     var id: String
     var status: NearbyStatus
     var protocolVersion: Int
+    /// `H(staticPublicKey ‖ token)`, recognizable only by Macs that already know this Mac's key
+    /// (Trusted Macs and earlier room-mates). Rotates with the token, so it is unlinkable to others.
+    var tag: String? = nil
     var isCompatible: Bool { protocolVersion == CollabProtocolConstants.version }
 }
 
@@ -42,6 +48,10 @@ final class CollabDiscovery: @unchecked Sendable {
         /// open, so an idle Mac never hops Wi-Fi channels in the background during calls.
         var peerToPeer = false
         var status = NearbyStatus.idle
+        /// This Mac's Noise static key, for the recognizable-only-by-friends `hk` tag.
+        var staticPublicKey: Data? = nil
+        /// Keep the advertised name stable while in a room (members dial the standby by it).
+        var freezeToken = false
     }
 
     static let tokenRotationInterval: TimeInterval = 15 * 60
@@ -97,7 +107,9 @@ final class CollabDiscovery: @unchecked Sendable {
             guard running else { return }
             if previous.peerToPeer != settings.peerToPeer {
                 restartLocked()
-            } else if previous.visible != settings.visible || previous.status != settings.status {
+            } else if previous.visible != settings.visible || previous.status != settings.status
+                || previous.staticPublicKey != settings.staticPublicKey
+            {
                 restartListenerLocked()
             }
         }
@@ -135,8 +147,22 @@ final class CollabDiscovery: @unchecked Sendable {
         return "yap-" + bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func txtRecord(token: String, status: NearbyStatus) -> NWTXTRecord {
-        NWTXTRecord(["v": String(CollabProtocolConstants.version), "id": token, "st": status.rawValue])
+    static func txtRecord(token: String, status: NearbyStatus, staticPublicKey: Data? = nil) -> NWTXTRecord {
+        var txt = ["v": String(CollabProtocolConstants.version), "id": token, "st": status.rawValue]
+        if let staticPublicKey { txt["hk"] = tag(staticPublicKey: staticPublicKey, token: token) }
+        return NWTXTRecord(txt)
+    }
+
+    /// 12 hex chars of `SHA-256("yap-host-tag-v1" ‖ staticKey ‖ token)`.
+    static func tag(staticPublicKey: Data, token: String) -> String {
+        let digest = SHA256.hash(data: Data("yap-host-tag-v1".utf8) + staticPublicKey + Data(token.utf8))
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Which known Mac (by device id) advertises `peer`, if any.
+    static func recognize(_ peer: NearbyPeer, among keys: [String: Data]) -> String? {
+        guard let tag = peer.tag else { return nil }
+        return keys.first { tag == Self.tag(staticPublicKey: $0.value, token: peer.id) }?.key
     }
 
     /// Parses one browse result's TXT record; nil for anything that is not a usable Yap peer.
@@ -146,7 +172,8 @@ final class CollabDiscovery: @unchecked Sendable {
         guard !ownTokens.contains(id), !ownTokens.contains(serviceName) else { return nil }
         let version = Int(txt["v"] ?? "") ?? 0
         let status = NearbyStatus(rawValue: txt["st"] ?? "") ?? .idle
-        return NearbyPeer(id: id, status: status, protocolVersion: version)
+        let tag = txt["hk"].flatMap { $0.count == 12 && $0.allSatisfy(\.isHexDigit) ? $0.lowercased() : nil }
+        return NearbyPeer(id: id, status: status, protocolVersion: version, tag: tag)
     }
 
     /// When two Macs dial each other at once, the connection opened by the lower device id wins.
@@ -233,7 +260,7 @@ final class CollabDiscovery: @unchecked Sendable {
             let listener = try NWListener(using: parameters())
             listener.service = NWListener.Service(
                 name: token, type: CollabProtocolConstants.serviceType, domain: nil,
-                txtRecord: Self.txtRecord(token: token, status: settings.status))
+                txtRecord: Self.txtRecord(token: token, status: settings.status, staticPublicKey: settings.staticPublicKey))
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
                 switch state {
@@ -268,7 +295,7 @@ final class CollabDiscovery: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.tokenRotationInterval, repeating: Self.tokenRotationInterval, leeway: .seconds(30))
         timer.setEventHandler { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.running, !self.settings.freezeToken else { return }
             self.token = Self.makeToken()
             self.ownTokens = Array(([self.token] + self.ownTokens).prefix(3))
             self.restartListenerLocked()

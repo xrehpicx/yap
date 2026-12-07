@@ -962,6 +962,21 @@ final class MeetingRecorder: @unchecked Sendable {
 
     /// Called on the writer queue with each 16 kHz mono audio batch `(channel, samples16k, sessionSeconds)`.
     var onLiveAudio: ((MeetingChannel, [Float], Double) -> Void)?
+    /// Collaborative rooms: called on the writer queue with exactly what was just written to disk
+    /// `(channel, samples16k, startSampleIndex, monotonicNanos)`. Must not block (the room engine
+    /// copies into a bounded buffer and returns).
+    var onCapturedPCM: ((MeetingChannel, [Float], Int64, UInt64) -> Void)?
+    /// Mute + hold-to-talk dictation in rooms: zeroes the mic **before** the disk write and the
+    /// network tap, so private dictation can never reach anyone's room audio.
+    let sourceZeroGate = CollabSourceZeroGate()
+
+    /// Local monotonic nanoseconds at session second 0 (pre-roll and paused time accounted for).
+    var sessionOriginMonotonicNanos: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        let startNs = Int64(bitPattern: CollabMonotonicClock.nanoseconds(fromMachTicks: startHostTime))
+        let shift = Int64(((preRollSeconds - accumulatedPausedHostSeconds) * 1e9).rounded())
+        return UInt64(bitPattern: startNs &- shift)
+    }
     /// Called on the main thread when system audio tap delivers exact zeros while another app is outputting audio.
     var onSystemAudioPermissionWarning: ((Bool) -> Void)?
 
@@ -1465,6 +1480,12 @@ final class MeetingRecorder: @unchecked Sendable {
 
     private var scratchDrain: [Float] = []
 
+    private static func monotonicNanos(firstHostTime: UInt64) -> UInt64 {
+        firstHostTime != 0
+            ? CollabMonotonicClock.nanoseconds(fromMachTicks: firstHostTime)
+            : CollabMonotonicClock.nowNanoseconds()
+    }
+
     private func drainOnce(sessionDir: URL, sessionSeconds: Double) {
         lock.lock()
         let paused = _isPaused
@@ -1492,7 +1513,9 @@ final class MeetingRecorder: @unchecked Sendable {
                 try? micW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
             }
             if !scratchDrain.isEmpty {
-                let s16 = micW.resampler.process(scratchDrain, sampleRate: sr)
+                var s16 = micW.resampler.process(scratchDrain, sampleRate: sr)
+                sourceZeroGate.apply(&s16)
+                let startIndex = micW.totalSamplesWritten
                 try? micW.append(
                     samples16k: s16,
                     firstHostTime: firstHT,
@@ -1500,7 +1523,12 @@ final class MeetingRecorder: @unchecked Sendable {
                     sessionDir: sessionDir
                 )
                 lock.lock(); _micLevel = micW.level; lock.unlock()
-                if !s16.isEmpty { onLiveAudio?(.mic, s16, anchorSec) }
+                if !s16.isEmpty {
+                    onLiveAudio?(.mic, s16, anchorSec)
+                    if let tap = onCapturedPCM {
+                        tap(.mic, s16, startIndex, Self.monotonicNanos(firstHostTime: firstHT))
+                    }
+                }
             }
         }
 
@@ -1522,6 +1550,7 @@ final class MeetingRecorder: @unchecked Sendable {
                 }
 
                 let s16 = sysW.resampler.process(scratchDrain, sampleRate: sr)
+                let sysStartIndex = sysW.totalSamplesWritten
                 try? sysW.append(
                     samples16k: s16,
                     firstHostTime: firstHT,
@@ -1529,7 +1558,12 @@ final class MeetingRecorder: @unchecked Sendable {
                     sessionDir: sessionDir
                 )
                 lock.lock(); _systemLevel = sysW.level; lock.unlock()
-                if !s16.isEmpty { onLiveAudio?(.system, s16, anchorSec) }
+                if !s16.isEmpty {
+                    onLiveAudio?(.system, s16, anchorSec)
+                    if let tap = onCapturedPCM {
+                        tap(.system, s16, sysStartIndex, Self.monotonicNanos(firstHostTime: firstHT))
+                    }
+                }
 
                 if #available(macOS 14.2, *) {
                     if rawMaxAbs > 0 {

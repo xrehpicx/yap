@@ -669,6 +669,9 @@ struct MeetingCollabInfo: Codable, Equatable, Sendable {
     /// The Mac this copy of the meeting was recorded on.
     var localDeviceId: String
     var role: CollabRole
+    /// Smart Merge: host session seconds at this Mac's local session second 0 (session folders are
+    /// never renamed; the shared timeline is recorded here instead).
+    var roomOffsetSeconds: Double? = nil
 }
 
 /// A clock-offset measurement between the host Mac and a peer (see `CollabClockSync`).
@@ -1732,11 +1735,19 @@ enum MeetingStore {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             if excluded.contains(dir.lastPathComponent) || isSessionLocked(dir) { continue }
             guard loadTranscript(in: dir) == nil else { continue }
+            // A room session upgraded to (or being upgraded to) the host's final package must never
+            // be re-finalized from this Mac's partial audio.
+            if CollabSessionState.blocksLocalFinalize(dir) { continue }
             let events = readManifest(in: dir)
             guard case .sessionStart(let id, _, _, _, _, _) = events.first else { continue }
             if excluded.contains(id) { continue }
-            // Repair any unclosed/truncated WAV headers in mic/ and sys/
-            for sub in ["mic", "sys"] {
+            // Repair any unclosed/truncated WAV headers in mic/, sys/ and streamed peers/<uuid>/(sys/).
+            var subDirs = ["mic", "sys"]
+            for (peerId, _) in MeetingCollabSessionLayout.peerDirectories(in: dir) {
+                subDirs.append("peers/\(peerId)")
+                subDirs.append("peers/\(peerId)/sys")
+            }
+            for sub in subDirs {
                 let subDir = dir.appendingPathComponent(sub, isDirectory: true)
                 guard let files = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: nil) else { continue }
                 for file in files where file.pathExtension.lowercased() == "wav" {
@@ -1748,18 +1759,29 @@ enum MeetingStore {
         return recoverable
     }
 
+    /// One `write(2)` on an `O_APPEND` descriptor: the kernel positions every line atomically, so the
+    /// recorder's writer queue and the collab session queue can append to the same manifest
+    /// concurrently without a shared lock (and without either ever waiting on the other).
     private static func appendAtomicLine(_ data: Data, to url: URL, sync: Bool) throws {
         let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let dir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        _ = try handle.seekToEnd()
-        try handle.write(contentsOf: data)
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+        }
+        defer { close(fd) }
+        let written = data.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return write(fd, base, raw.count)
+        }
+        guard written == data.count else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+        }
         if sync {
-            try? handle.synchronize()
+            _ = fsync(fd)
         }
     }
 }
@@ -1798,6 +1820,18 @@ final class PCM16WAVFile {
         let data = pcm.withUnsafeBytes { Data($0) }
         try handle.write(contentsOf: data)
         framesWritten += Int64(floats.count)
+    }
+
+    /// Appends already-quantized samples verbatim (lossless room PCM from another Mac).
+    func append(int16 samples: [Int16]) throws {
+        guard !samples.isEmpty, let handle else { return }
+        let data = samples.withUnsafeBufferPointer { buf -> Data in
+            var out = Data(capacity: buf.count * 2)
+            for s in buf { withUnsafeBytes(of: s.littleEndian) { out.append(contentsOf: $0) } }
+            return out
+        }
+        try handle.write(contentsOf: data)
+        framesWritten += Int64(samples.count)
     }
 
     func appendSilence(frames: Int) throws {

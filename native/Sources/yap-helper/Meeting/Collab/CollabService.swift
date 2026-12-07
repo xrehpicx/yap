@@ -48,6 +48,32 @@ struct VoiceprintSyncReview: Equatable {
     var selfProfileId: String?
 }
 
+/// Joining a nearby Yapper's room from the Meetings banner (PIN entry happens inline).
+enum RoomJoinPhase: Equatable {
+    case idle
+    case connecting(peerId: String)
+    case enterCode(peerId: String, CollabCodePrompt)
+    case waitingForApproval(peerId: String, peerName: String)
+    case failed(String)
+
+    var peerId: String? {
+        switch self {
+        case .connecting(let p), .enterCode(let p, _), .waitingForApproval(let p, _): return p
+        default: return nil
+        }
+    }
+}
+
+/// A nearby Yapper that is recording (solo) or hosting a room, for the Meetings banner.
+struct NearbyRoomAnnouncement: Identifiable, Equatable, Sendable {
+    /// The peer's rotating Bonjour token.
+    var id: String
+    /// Known only for Trusted Macs and earlier room-mates (recognized by their tag).
+    var hostName: String?
+    var isTrusted: Bool
+    var isHostingRoom: Bool
+}
+
 /// The "Sync with Nearby Mac" sheet, from picking a Mac to the result.
 enum VoiceprintSyncPhase: Equatable {
     case idle
@@ -89,6 +115,23 @@ final class CollabService: @unchecked Sendable {
     private var hostChannels: [String: CollabSecureChannel] = [:]
     private var pendingApproval: (id: String, continuation: CheckedContinuation<CollabApproval, Never>)?
 
+    // Live rooms (main thread)
+    private(set) var roomManager: CollabSessionManager?
+    var onRoomManagerReady: ((CollabSessionManager) -> Void)?
+    var onRoomSnapshot: ((CollabRoomSnapshot) -> Void)?
+    var onRoomLiveSegment: ((MeetingSegment) -> Void)?
+    var onRoomEnded: ((String) -> Void)?
+    var onRoomPackageImported: ((String, MeetingTranscriptDocument) -> Void)?
+    /// Called once a room link is up and this Mac must be recording to join (main thread).
+    var ensureRecordingForRoom: (() -> Bool)?
+    private var roomSnapshot = CollabRoomSnapshot.idle
+    private var roomJoinTask: Task<Void, Never>?
+    private var roomCodeContinuation: CheckedContinuation<String?, Never>?
+    private var backgroundDialedAt: [String: Date] = [:]
+    private var memberDialing: Set<String> = []
+    static let catchUpRedialInterval: TimeInterval = 10 * 60
+    static let probeRedialInterval: TimeInterval = 5 * 60
+
     // Joiner side (main thread)
     private var syncTask: Task<Void, Never>?
     private var syncChannel: CollabSecureChannel?
@@ -98,8 +141,9 @@ final class CollabService: @unchecked Sendable {
     init(directory: URL = CollabStorage.defaultDirectory) {
         self.directory = directory
         discovery.onSnapshot = { [weak self] snapshot in
-            guard let store = self?.store, store.nearbySnapshot != snapshot else { return }
-            store.nearbySnapshot = snapshot
+            guard let self, let store = self.store else { return }
+            if store.nearbySnapshot != snapshot { store.nearbySnapshot = snapshot }
+            self.evaluateNearby(snapshot)
         }
         discovery.onIncomingConnection = { [weak self] connection in
             DispatchQueue.main.async { self?.acceptInbound(connection) }
@@ -127,6 +171,7 @@ final class CollabService: @unchecked Sendable {
     func apply(config: Config, discoveryAllowed: Bool) {
         self.config = config
         self.discoveryAllowed = discoveryAllowed
+        roomManager?.update(displayName: config.resolvedCollabDisplayName, shareSystemAudio: config.collabShareSystemAudio)
         reconcileDiscovery()
     }
 
@@ -139,10 +184,22 @@ final class CollabService: @unchecked Sendable {
     }
 
     private var discoverySettings: CollabDiscovery.Settings {
-        CollabDiscovery.Settings(
+        let status: NearbyStatus
+        if syncTask != nil {
+            status = .sync
+        } else if roomSnapshot.isHost {
+            status = .room
+        } else if roomSnapshot.isRecording && roomSnapshot.phase == .idle {
+            status = .solo
+        } else {
+            status = .idle
+        }
+        return CollabDiscovery.Settings(
             visible: config.collabVisible,
             peerToPeer: !peerToPeerDemands.isEmpty,
-            status: syncTask != nil ? .sync : .idle)
+            status: status,
+            staticPublicKey: identity?.staticPublicKey,
+            freezeToken: roomSnapshot.isInLiveRoom)
     }
 
     private func reconcileDiscovery() {
@@ -155,6 +212,7 @@ final class CollabService: @unchecked Sendable {
                 } else {
                     self.discoveryRunning = true
                     self.discovery.start(self.discoverySettings)
+                    self.makeRoomManagerIfNeeded()
                     Log.info("collab: nearby discovery on")
                 }
             }
@@ -199,6 +257,273 @@ final class CollabService: @unchecked Sendable {
         }
     }
 
+    // MARK: Live rooms
+
+    private func makeRoomManagerIfNeeded() {
+        guard roomManager == nil, let identity else { return }
+        var cfg = CollabSessionManager.Configuration(
+            identity: identity, displayName: config.resolvedCollabDisplayName, storageDirectory: directory)
+        cfg.shareSystemAudio = config.collabShareSystemAudio
+        cfg.serviceToken = discovery.currentToken
+        let manager = CollabSessionManager(configuration: cfg)
+        manager.onSnapshot = { [weak self] snapshot in self?.roomSnapshotChanged(snapshot) }
+        manager.onNeedLink = { [weak self] entry in self?.dialRoomMember(entry) }
+        manager.onLiveSegment = { [weak self] seg in self?.onRoomLiveSegment?(seg) }
+        manager.onRoomEnded = { [weak self] roomId in self?.onRoomEnded?(roomId) }
+        manager.onPackageImported = { [weak self] id, doc in self?.onRoomPackageImported?(id, doc) }
+        roomManager = manager
+        refreshSelfVoiceCard()
+        onRoomManagerReady?(manager)
+    }
+
+    /// Re-reads "Your Voice ID" (off the main thread) so it auto-shares when joining a room.
+    func refreshSelfVoiceCard() {
+        guard let manager = roomManager else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let card = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load())
+                .flatMap { $0.hasVoiceprint ? VoiceprintSyncCard(entry: $0).sanitized() : nil }
+            manager.update(voiceCard: .some(card))
+        }
+    }
+
+    private func roomSnapshotChanged(_ snapshot: CollabRoomSnapshot) {
+        let wasLive = roomSnapshot.isInLiveRoom
+        roomSnapshot = snapshot
+        onRoomSnapshot?(snapshot)
+        if wasLive != snapshot.isInLiveRoom {
+            // AWDL only while a live room needs it.
+            setPeerToPeerDemand("room", active: snapshot.isInLiveRoom)
+            roomManager?.update(serviceToken: .some(discovery.currentToken))
+        }
+        reconcileStatus()
+    }
+
+    /// Nearby rooms for the banner, plus background catch-up and Smart Merge probe dials.
+    private func evaluateNearby(_ snapshot: NearbySnapshot) {
+        guard let store, let manager = roomManager else { return }
+        let trusted = trustedPeers?.all ?? []
+        var keys: [String: Data] = [:]
+        for t in trusted { keys[t.deviceId] = t.staticPublicKey }
+        let counterparts = manager.ledger.counterpartKeys
+        keys.merge(counterparts) { a, _ in a }
+
+        var rooms: [NearbyRoomAnnouncement] = []
+        for peer in snapshot.peers where peer.isCompatible && (peer.status == .room || peer.status == .solo) {
+            let known = CollabDiscovery.recognize(peer, among: keys)
+            let name = known.flatMap { id in trusted.first { $0.deviceId == id }?.displayName }
+            rooms.append(NearbyRoomAnnouncement(
+                id: peer.id, hostName: name, isTrusted: known.map { id in trusted.contains { $0.deviceId == id } } ?? false,
+                isHostingRoom: peer.status == .room))
+        }
+        if store.nearbyRooms != rooms { store.nearbyRooms = rooms }
+
+        let now = Date()
+        let ownToken = discovery.currentToken
+        for peer in snapshot.peers where peer.isCompatible {
+            guard let deviceId = CollabDiscovery.recognize(peer, among: keys), !manager.isLinked(deviceId) else { continue }
+            let last = backgroundDialedAt[deviceId] ?? .distantPast
+            let wantsCatchUp = counterparts[deviceId] != nil
+                && now.timeIntervalSince(last) >= Self.catchUpRedialInterval
+            // Smart Merge: two solo recordings, both Trusted; only the lower token dials.
+            let wantsProbe = peer.status == .solo && roomSnapshot.isRecording && roomSnapshot.phase == .idle
+                && trusted.contains { $0.deviceId == deviceId } && ownToken < peer.id
+                && now.timeIntervalSince(last) >= Self.probeRedialInterval
+            guard wantsCatchUp || wantsProbe else { continue }
+            backgroundDialedAt[deviceId] = now
+            dialBackground(peerId: peer.id, expectDeviceId: deviceId)
+        }
+    }
+
+    private func dial(peerId: String) -> NWCollabConnection? {
+        guard let endpoint = discovery.endpoint(for: peerId) else { return nil }
+        return NWCollabConnection(connection: NWConnection(to: endpoint, using: NWCollabConnection.parameters(peerToPeer: true)))
+    }
+
+    /// Silent link (no prompts on either Mac) for catch-up delivery and Smart Merge probes.
+    private func dialBackground(peerId: String, expectDeviceId: String) {
+        guard let identity, let trustedPeers, let manager = roomManager, let transport = dial(peerId: peerId) else { return }
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        Task {
+            do {
+                try await transport.start()
+                let channel = try await CollabSecureChannel.establish(role: .initiator, transport: transport, staticKey: identity.staticKey)
+                let peer = try await channel.exchangeHello(identity: identity, displayName: displayName, intent: .catchUp, appVersion: appVersion)
+                guard peer.deviceId == expectDeviceId else {
+                    await channel.close()
+                    return
+                }
+                _ = try await CollabPairing.join(
+                    channel: channel, peer: peer, trustedPeers: trustedPeers,
+                    enterCode: { _ in nil }, awaitingApproval: {})
+                manager.attach(CollabChannelRoomLink(channel: channel, remote: peer), canJoin: false)
+            } catch {
+                transport.close()
+            }
+        }
+    }
+
+    /// Links this Mac to a roster member it must stream to (the standby, or a new host).
+    private func dialRoomMember(_ entry: CollabRosterEntry) {
+        guard let identity, let trustedPeers, let manager = roomManager, !memberDialing.contains(entry.deviceId),
+              let token = entry.serviceToken, let transport = dial(peerId: token)
+        else { return }
+        memberDialing.insert(entry.deviceId)
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        Task { [self] in
+            defer { DispatchQueue.main.async { self.memberDialing.remove(entry.deviceId) } }
+            do {
+                try await transport.start()
+                let channel = try await CollabSecureChannel.establish(role: .initiator, transport: transport, staticKey: identity.staticKey)
+                let peer = try await channel.exchangeHello(identity: identity, displayName: displayName, intent: .joinRoom, appVersion: appVersion)
+                // The roster vouches for this Mac: its proven keys must match the signed entry.
+                guard peer.deviceId == entry.deviceId, peer.staticPublicKey == entry.staticPublicKey,
+                      peer.signingPublicKey == entry.signingPublicKey
+                else {
+                    await channel.close()
+                    return
+                }
+                _ = try await CollabPairing.join(
+                    channel: channel, peer: peer, trustedPeers: trustedPeers,
+                    enterCode: { _ in nil }, awaitingApproval: {})
+                manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
+            } catch {
+                transport.close()
+            }
+        }
+    }
+
+    /// From the Nearby Room banner: join a Yapper's room (PIN + approval the first time, one
+    /// click for Trusted Macs). Starts the local recording once the host lets us in.
+    func joinRoom(peerId: String) {
+        cancelRoomJoin()
+        guard let store else { return }
+        guard discoveryRunning, let identity, let trustedPeers, let manager = roomManager else {
+            store.roomJoinPhase = .failed("Turn on Nearby in Settings ▸ Meetings first.")
+            return
+        }
+        guard let transport = dial(peerId: peerId) else {
+            store.roomJoinPhase = .failed("That Yapper is no longer nearby.")
+            return
+        }
+        store.roomJoinPhase = .connecting(peerId: peerId)
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        roomJoinTask = Task { [self] in
+            do {
+                try await transport.start()
+                let channel = try await CollabSecureChannel.establish(role: .initiator, transport: transport, staticKey: identity.staticKey)
+                let peer = try await channel.exchangeHello(identity: identity, displayName: displayName, intent: .joinRoom, appVersion: appVersion)
+                _ = try await CollabPairing.join(
+                    channel: channel, peer: peer, trustedPeers: trustedPeers,
+                    enterCode: { prompt in await self.askForRoomCode(peerId: peerId, prompt) },
+                    awaitingApproval: {
+                        await MainActor.run { self.setRoomJoinPhase(.waitingForApproval(peerId: peerId, peerName: peer.displayName)) }
+                    })
+                let recording = await MainActor.run { () -> Bool in
+                    self.publishTrustedPeers()
+                    return self.ensureRecordingForRoom?() ?? false
+                }
+                guard recording else {
+                    await channel.close()
+                    await MainActor.run { self.setRoomJoinPhase(.failed("Couldn’t start recording on this Mac.")) }
+                    return
+                }
+                manager.update(serviceToken: .some(self.discovery.currentToken))
+                manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
+                manager.requestJoin(hostDeviceId: peer.deviceId)
+                await MainActor.run { self.setRoomJoinPhase(.idle) }
+            } catch {
+                transport.close()
+                let message: String? = {
+                    if case CollabError.cancelled = error { return nil }
+                    return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }()
+                await MainActor.run { self.setRoomJoinPhase(message.map { .failed($0) } ?? .idle) }
+            }
+            await MainActor.run { self.roomJoinTask = nil }
+        }
+    }
+
+    private func setRoomJoinPhase(_ phase: RoomJoinPhase) {
+        if store?.roomJoinPhase != phase { store?.roomJoinPhase = phase }
+    }
+
+    private func askForRoomCode(peerId: String, _ prompt: CollabCodePrompt) async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.roomJoinTask != nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.roomCodeContinuation?.resume(returning: nil)
+                self.roomCodeContinuation = continuation
+                self.setRoomJoinPhase(.enterCode(peerId: peerId, prompt))
+            }
+        }
+    }
+
+    func submitRoomCode(_ code: String) {
+        guard let continuation = roomCodeContinuation else { return }
+        roomCodeContinuation = nil
+        if let peerId = store?.roomJoinPhase.peerId { setRoomJoinPhase(.connecting(peerId: peerId)) }
+        continuation.resume(returning: code)
+    }
+
+    func cancelRoomJoin() {
+        roomCodeContinuation?.resume(returning: nil)
+        roomCodeContinuation = nil
+        roomJoinTask?.cancel()
+        roomJoinTask = nil
+        if store?.roomJoinPhase != .idle { store?.roomJoinPhase = .idle }
+    }
+
+    /// Inbound `.joinRoom` / `.catchUp`: roster members and catch-up counterparts are admitted by
+    /// their proven keys; anyone else must pair (code + Allow) and only while this Mac records.
+    private func serveRoomInbound(
+        channel: CollabSecureChannel, peer: CollabPeerInfo, requestId: String, identity: CollabIdentity,
+        trustedPeers: TrustedPeerStore, autoAcceptTrusted: Bool
+    ) async throws {
+        guard let manager = roomManager else {
+            try? await channel.send(.bye(reason: "Rooms are off on this Mac."))
+            await channel.close()
+            return
+        }
+        let known = manager.isKnownRoomMember(deviceId: peer.deviceId, staticPublicKey: peer.staticPublicKey)
+        let trusted = trustedPeers.isTrusted(
+            deviceId: peer.deviceId, staticPublicKey: peer.staticPublicKey, signingPublicKey: peer.signingPublicKey)
+        if known || (peer.intent == .catchUp && trusted) {
+            try await channel.send(.hostDecision(CollabHostDecision(allowed: true, trusted: trusted, reason: nil)))
+            // A Trusted Mac on a background link may deliver packages or propose a merge, but
+            // joining a room still needs the code-or-Allow flow below.
+            manager.attach(CollabChannelRoomLink(channel: channel, remote: peer), canJoin: known)
+            return
+        }
+        let snapshot = await MainActor.run { self.roomSnapshot }
+        guard peer.intent == .joinRoom, snapshot.isRecording, snapshot.phase == .idle || snapshot.phase == .hosting else {
+            try? await channel.send(.bye(reason: "This Mac isn’t recording a meeting right now."))
+            await channel.close()
+            return
+        }
+        _ = try await CollabPairing.host(
+            channel: channel, peer: peer, trustedPeers: trustedPeers, limiter: limiter,
+            autoAcceptTrusted: autoAcceptTrusted,
+            showCode: { code in
+                await MainActor.run {
+                    self.presentRequest(CollabPairingRequest(
+                        id: requestId, peerName: peer.displayName, fingerprint: peer.fingerprint,
+                        intent: peer.intent, isTrusted: false, stage: .showCode(code)))
+                }
+            },
+            approve: { isTrusted in await self.requestApproval(id: requestId, peer: peer, isTrusted: isTrusted) })
+        await MainActor.run {
+            self.dismissRequest(id: requestId)
+            self.publishTrustedPeers()
+        }
+        manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
+    }
+
     private func publishTrustedPeers() {
         let peers = trustedPeers?.all ?? []
         if store?.trustedPeers != peers { store?.trustedPeers = peers }
@@ -237,8 +562,9 @@ final class CollabService: @unchecked Sendable {
                 let peer = try await channel.exchangeHello(
                     identity: identity, displayName: displayName, intent: .voiceprintSync, appVersion: appVersion)
                 guard peer.intent == .voiceprintSync else {
-                    try? await channel.send(.bye(reason: "This Mac’s Yap can’t join rooms yet. Update both Macs."))
-                    await channel.close()
+                    try await self.serveRoomInbound(
+                        channel: channel, peer: peer, requestId: requestId, identity: identity, trustedPeers: trustedPeers,
+                        autoAcceptTrusted: autoAccept)
                     return
                 }
                 let outcome = try await CollabPairing.host(
@@ -419,6 +745,8 @@ final class CollabService: @unchecked Sendable {
 
     private func reconcileStatus() {
         if discoveryRunning { discovery.update(discoverySettings) }
+        // Members dial the standby by this name, so the engine always advertises the current one.
+        if let roomManager, discoveryRunning { roomManager.update(serviceToken: .some(discovery.currentToken)) }
     }
 
     private func setSyncPhase(_ phase: VoiceprintSyncPhase) {
@@ -489,6 +817,8 @@ final class CollabService: @unchecked Sendable {
 
     func shutdown() {
         cancelVoiceprintSync()
+        cancelRoomJoin()
+        roomManager?.shutdown()
         discovery.stop()
         discoveryRunning = false
     }

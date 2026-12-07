@@ -104,6 +104,87 @@ final class WindowPreviewTests: XCTestCase {
                     existingNotes: "• Cap voice samples at 3–4 per speaker\n• Real audio RMS waveforms in Multitrack\n- [02:21] Keep waveforms inside every clip\n")
                 store.setPreviewMeeting(doc: doc, notes: notes, moments: moments)
             }),
+            ("home-meetings-nearby-room", CGSize(width: 780, height: 500), { store in
+                // Made-up library only (never this Mac's real meetings).
+                let sessions = [("Weekly Planning", 2_710.0, ["Alex", "Priya"]), ("Design Review", 1_840.0, ["Sam", "Alex"])]
+                    .enumerated().map { i, item in
+                        MeetingStore.summaryRecord(
+                            for: MeetingTranscriptDocument(
+                                id: "preview-\(i)", title: item.0,
+                                createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-Double(i + 1) * 5_400)),
+                                captureMode: .singleMic,
+                                speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0) },
+                                metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 900, speakerCount: 2)),
+                            directoryPath: "/nonexistent/preview-\(i)")
+                    }
+                store.setPreviewMeeting(
+                    doc: MeetingTranscriptDocument(id: "preview-0", title: "", createdAt: ""), notes: "", sessions: sessions)
+                store.selectMeeting(id: nil)
+                store.nearbyRooms = [
+                    NearbyRoomAnnouncement(id: "yap-0a1b2c3d4e", hostName: "Raj", isTrusted: true, isHostingRoom: true),
+                ]
+            }),
+            ("home-meeting-live-room", CGSize(width: 820, height: 520), { store in
+                let you = "6f1d2c3b-0000-4000-8000-000000000001"
+                let sam = "6f1d2c3b-0000-4000-8000-000000000002"
+                let priya = "6f1d2c3b-0000-4000-8000-000000000003"
+                store.isRecordingMeeting = true
+                store.viewingLiveMeeting = true
+                store.meetingActiveTitle = "Design Review"
+                store.meetingActiveCaptureMode = .singleMic
+                store.meetingElapsedSeconds = 1_284
+                store.activeMeetingNotes = "• Ship room captions behind the beta flag\n• Priya owns the noise badge copy"
+                var room = CollabRoomSnapshot()
+                room.phase = .hosting
+                room.roomId = "room"
+                room.hostEpoch = 3
+                room.hostDeviceId = you
+                room.localDeviceId = you
+                room.isRecording = true
+                room.activeMicDeviceId = priya
+                room.participants = [
+                    CollabRoomParticipant(deviceId: you, displayName: "Alex", role: .host, isLocal: true, hasVoiceID: true),
+                    CollabRoomParticipant(deviceId: sam, displayName: "Sam", role: .standbyHost, isLocal: false, hasVoiceID: true),
+                    CollabRoomParticipant(deviceId: priya, displayName: "Priya", role: .peer, isLocal: false, hasVoiceID: false),
+                ]
+                store.collabRoom = room
+                func level(_ id: String, _ rms: Float, noisy: Bool = false) -> AudioLevelTelemetry {
+                    AudioLevelTelemetry(
+                        deviceId: id, rmsDB: rms, snrDB: 20, noiseFloorDB: noisy ? -38 : -62, isMuted: false,
+                        isNoisy: noisy, isVoiceActive: rms > -30, monotonicNanos: 0)
+                }
+                let levels = [you: level(you, -44), sam: level(sam, -36, noisy: true), priya: level(priya, -18)]
+                store.collabLevelsProvider = { levels }
+                store.meetingLiveSegments = [
+                    MeetingSegment(speakerId: "ROOM_\(priya)", speakerLabel: "Priya (live)", start: 1_262, end: 1_270, text: "Captions follow whichever mic hears the speaker most clearly."),
+                ]
+            }),
+            ("home-meeting-review-room-voiceids", CGSize(width: 820, height: 540), { store in
+                let doc = MeetingTranscriptDocument(
+                    id: "preview-room", title: "Design Review", createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600)),
+                    status: .completed, captureMode: .singleMic,
+                    speakers: [
+                        MeetingSpeaker(id: "ROOM_a", displayName: "Alex", isYou: true, totalSpeakingSeconds: 40, turnCount: 2, wordCount: 30, deviceId: "a"),
+                        MeetingSpeaker(id: "ROOM_p", displayName: "Priya", totalSpeakingSeconds: 52, turnCount: 2, wordCount: 41, deviceId: "p"),
+                    ],
+                    segments: [
+                        MeetingSegment(speakerId: "ROOM_p", speakerLabel: "Priya", start: 3, end: 12, text: "Captions follow whichever mic hears the speaker most clearly."),
+                        MeetingSegment(speakerId: "ROOM_a", speakerLabel: "Alex", start: 14, end: 22, text: "And everyone gets the same transcript when the room ends."),
+                    ],
+                    metrics: MeetingQualityMetadata(durationSeconds: 1_840, wordCount: 71, speakerCount: 2),
+                    collab: MeetingCollabInfo(
+                        roomId: "room", hostDeviceId: "a", hostEpoch: 2,
+                        participants: [
+                            CollabParticipantInfo(deviceId: "a", displayName: "Alex", role: .host),
+                            CollabParticipantInfo(deviceId: "p", displayName: "Priya", role: .peer),
+                        ],
+                        localDeviceId: "a", role: .host))
+                store.setPreviewMeeting(doc: doc, notes: "• Ship room captions behind the beta flag")
+                store.selectedMeetingRoomVoiceIDs = [
+                    VoiceprintSyncCard(id: "p", name: "Priya", role: "Design", colorHex: nil, centroid: [1, 0], modelVersion: "wespeaker-v1", updatedAt: ""),
+                    VoiceprintSyncCard(id: "s", name: "Sam", role: nil, colorHex: nil, centroid: [0, 1], modelVersion: "wespeaker-v1", updatedAt: ""),
+                ]
+            }),
             ("home-listening", Self.compact, { $0.isRecordingDictation = true; $0.phaseLabel = "Listening…" }),
             ("home-first-run", Self.compact, { $0.setHistory([]); $0.pinnedDemoPhase = .waiting }),
             ("home-needs-access", Self.compact, {

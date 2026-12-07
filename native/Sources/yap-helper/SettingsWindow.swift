@@ -141,6 +141,16 @@ final class AppStore: ObservableObject {
     /// One-line note after another Mac sent Voice IDs here.
     @Published var voiceprintSyncNotice: String? = nil
     @Published var selfVoiceEnrollment: SelfVoiceEnrollmentState = .idle
+    // Live collaborative rooms
+    /// Nearby Yappers recording or hosting a room (drives the Meetings banner).
+    @Published var nearbyRooms: [NearbyRoomAnnouncement] = []
+    @Published var roomJoinPhase: RoomJoinPhase = .idle
+    /// Banner ids the user chose "Record Solo" for (hidden until that Yapper stops).
+    @Published var dismissedNearbyRoomIds: Set<String> = []
+    /// Room membership / roles / merge prompt. Changes only on membership events, never per level.
+    @Published var collabRoom: CollabRoomSnapshot = .idle
+    /// Voice IDs room-mates shared during the open meeting that aren't saved here yet.
+    @Published var selectedMeetingRoomVoiceIDs: [VoiceprintSyncCard] = []
     /// Whether the walkthrough (or Settings) has explained Nearby; discovery waits for it.
     @Published private(set) var nearbyIntroSeen: Bool = UserDefaults.standard.bool(forKey: AppStore.nearbyIntroKey)
     @Published var selectedMeetingId: String? = nil
@@ -176,6 +186,15 @@ final class AppStore: ObservableObject {
     var levelProvider: (() -> Float)?
     var meetingMicLevelProvider: (() -> Float)?
     var meetingSystemLevelProvider: (() -> Float)?
+    /// Pulled by the participant bar's `TimelineView` (never published per frame).
+    var collabLevelsProvider: (() -> [String: AudioLevelTelemetry])?
+    var onJoinNearbyRoom: ((_ peerId: String) -> Void)?
+    var onSubmitRoomJoinCode: ((_ code: String) -> Void)?
+    var onCancelRoomJoin: (() -> Void)?
+    var onToggleCollabMute: (() -> Void)?
+    var onRespondToRoomMerge: ((_ accept: Bool) -> Void)?
+    var onSaveRoomVoiceIDs: ((_ meetingId: String) -> Void)?
+    var onDismissRoomVoiceIDs: ((_ meetingId: String) -> Void)?
     var onStartMeeting: ((String?) -> Void)?
     var onResumeMeeting: ((String) -> Void)?
     var onStopMeeting: (() -> Void)?
@@ -293,17 +312,20 @@ final class AppStore: ObservableObject {
             let notes: String
             let liveSegs: [MeetingSegment]
             let moments: [MeetingMoment]
+            let roomVoiceIDs: [VoiceprintSyncCard]
             if let currentSel {
                 let dir = MeetingStore.sessionDirectory(id: currentSel)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
                 liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
                 moments = MeetingStore.loadMoments(in: dir)
+                roomVoiceIDs = doc?.collab != nil ? CollabRoomVoiceIDs.unsaved(in: dir, local: profiles) : []
             } else {
                 doc = nil
                 notes = ""
                 liveSegs = []
                 moments = []
+                roomVoiceIDs = []
             }
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
@@ -321,6 +343,9 @@ final class AppStore: ObservableObject {
                     self.selectedMeetingLiveSegments = liveSegs
                     if self.selectedMeetingMoments != moments {
                         self.selectedMeetingMoments = moments
+                    }
+                    if self.selectedMeetingRoomVoiceIDs != roomVoiceIDs {
+                        self.selectedMeetingRoomVoiceIDs = roomVoiceIDs
                     }
                     if currentSel != nil && self.selectedMeetingNotes.isEmpty && !notes.isEmpty {
                         self.selectedMeetingNotes = notes

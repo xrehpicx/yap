@@ -98,9 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         didSet {
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
+                // In a room, private dictation is zeroed at the mic source (a lock + an enqueue).
+                meetingController.setDictationActive(true)
             }
             // A staged update waits for this, so it never cuts off a take.
             if phase.isIdle && !oldValue.isIdle {
+                meetingController.setDictationActive(false)
                 if let start = dictationSpanStartUptime {
                     dictationSpanStartUptime = nil
                     meetingController.recordExcludedSpan(
@@ -269,6 +272,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return
             }
             self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
+        }
+        // Lid closing in a room: leave gracefully (a host hands off to its standby), flush every WAV,
+        // and finalize a local snapshot that upgrades to the room package later.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.meetingController.isRecording, self.meetingController.isInCollabRoom else { return }
+            Log.info("collab room: Mac going to sleep; leaving the room cleanly")
+            self.meetingController.prepareForSleep()
+            self.stopMeetingRecording()
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
@@ -441,6 +454,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.collab.setPeerToPeerDemand(reason, active: active)
         }
         store.onNearbyIntroSeen = { [weak self] in self?.applyCollabConfig() }
+        store.onJoinNearbyRoom = { [weak self] peerId in self?.collab.joinRoom(peerId: peerId) }
+        store.onSubmitRoomJoinCode = { [weak self] code in self?.collab.submitRoomCode(code) }
+        store.onCancelRoomJoin = { [weak self] in self?.collab.cancelRoomJoin() }
+        store.onToggleCollabMute = { [weak self] in
+            guard let self else { return }
+            self.meetingController.setCollabMuted(!self.meetingController.isCollabMuted)
+            self.playSound(self.meetingController.isCollabMuted ? Click.release : Click.press)
+        }
+        store.onRespondToRoomMerge = { [weak self] accept in self?.collab.roomManager?.respondToMerge(accept: accept) }
+        store.onSaveRoomVoiceIDs = { [weak self] meetingId in self?.saveRoomVoiceIDs(meetingId: meetingId) }
+        store.onDismissRoomVoiceIDs = { [weak self] meetingId in self?.dismissRoomVoiceIDs(meetingId: meetingId) }
+        collab.onRoomManagerReady = { [weak self, weak store] manager in
+            self?.meetingController.collabManager = manager
+            store?.collabLevelsProvider = { [weak manager] in manager?.levels() ?? [:] }
+        }
+        collab.onRoomSnapshot = { [weak self] snapshot in
+            guard let self else { return }
+            self.meetingController.collabSnapshotChanged(snapshot)
+            if self.store?.collabRoom != snapshot { self.store?.collabRoom = snapshot }
+            self.refresh()
+        }
+        collab.onRoomLiveSegment = { [weak self] segment in self?.meetingController.appendRoomCaption(segment) }
+        collab.onRoomEnded = { [weak self] _ in
+            guard let self, self.meetingController.isRecording else { return }
+            Log.info("collab room: the host ended the room; stopping this Mac's recording")
+            self.stopMeetingRecording()
+        }
+        collab.onRoomPackageImported = { [weak self] id, _ in
+            guard let self else { return }
+            self.store?.reloadMeetings()
+            if self.config.hud && self.phase.isIdle {
+                self.hud.flash(symbol: "checkmark.circle.fill", "Room transcript ready", detail: "Updated with every Yapper's mic", for: 2.4)
+            }
+            Log.info("collab room: session \(id.prefix(8)) upgraded to the full room transcript")
+        }
+        collab.ensureRecordingForRoom = { [weak self] in
+            guard let self else { return false }
+            if self.meetingController.isRecording { return true }
+            if case .success = self.startMeetingRecording(title: nil, modeOverride: .singleMic) { return true }
+            return false
+        }
         self.store = store
         collab.attach(store: store)
         applyCollabConfig()
@@ -2535,7 +2589,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self else { return }
             let dir = MeetingStore.sessionDirectory(id: doc.id)
             let liveDraftNotes = self.store?.selectedMeetingId == doc.id ? (self.store?.selectedMeetingNotes ?? "") : ""
-            if MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes) {
+            // A room session stays even if this Mac heard nothing: the room's package upgrades it.
+            if CollabSessionState.load(in: dir) == nil,
+               MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes) {
                 MeetingStore.discardSessionDirectory(dir)
                 Log.info("meeting: discarded empty session \(doc.id) (0 words, no notes)")
                 if self.store?.selectedMeetingId == doc.id {
@@ -2784,6 +2840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         let mode = modeOverride ?? config.meetingCaptureMode
         let lang = languageOverride ?? config.meetingLanguage
+        collab.refreshSelfVoiceCard()
         do {
             try meetingController.start(
                 title: title,
@@ -2850,6 +2907,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not resume meeting", detail: error.localizedDescription, for: 2.8)
             return .failure(error)
         }
+    }
+
+    /// Saves the Voice IDs room-mates shared during a meeting into `voiceprints.json`.
+    private func saveRoomVoiceIDs(meetingId: String) {
+        let dir = MeetingStore.sessionDirectory(id: meetingId)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let cards = CollabRoomVoiceIDs.unsaved(in: dir, local: SpeakerVoiceprintStore.load())
+            for card in cards { _ = VoiceprintSyncEngine.apply([card], from: card.name) }
+            var stored = CollabRoomVoiceIDs.load(in: dir)
+            stored.dismissed = true
+            stored.save(in: dir)
+            DispatchQueue.main.async {
+                self?.store?.reloadMeetings()
+                if !cards.isEmpty {
+                    self?.hud.flash(symbol: "person.crop.circle.badge.checkmark", "Voice IDs saved", detail: cards.map(\.name).joined(separator: ", "), for: 2.2)
+                }
+            }
+        }
+    }
+
+    private func dismissRoomVoiceIDs(meetingId: String) {
+        let dir = MeetingStore.sessionDirectory(id: meetingId)
+        var stored = CollabRoomVoiceIDs.load(in: dir)
+        stored.dismissed = true
+        stored.save(in: dir)
+        store?.selectedMeetingRoomVoiceIDs = []
     }
 
     private func stopMeetingRecording() {

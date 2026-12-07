@@ -792,6 +792,8 @@ struct CollabFrameReader {
 enum CollabIntent: String, Codable, Sendable {
     case voiceprintSync
     case joinRoom
+    /// Background delivery of a finished room's final package (7-day catch-up).
+    case catchUp
 }
 
 /// Sent by both sides right after the handshake. `channelSignature` is an Ed25519 signature over
@@ -892,6 +894,8 @@ enum CollabMessage: Codable, Equatable, Sendable {
     case mergeRequest(CollabMergeRequest)
     case catchUpRequest(CollabCatchUpRequest)
     case bye(reason: String?)
+    /// Live room traffic (Phase 3).
+    case room(CollabRoomMessage)
 
     var kind: String {
         switch self {
@@ -913,6 +917,7 @@ enum CollabMessage: Codable, Equatable, Sendable {
         case .mergeRequest: return "mergeRequest"
         case .catchUpRequest: return "catchUpRequest"
         case .bye: return "bye"
+        case .room(let m): return "room.\(m.kind)"
         }
     }
 
@@ -943,6 +948,9 @@ struct CollabRosterEntry: Codable, Equatable, Sendable {
     var staticPublicKey: Data
     var signingPublicKey: Data
     var role: CollabRole
+    /// The Bonjour name this Mac advertises while in the room (frozen for the room's lifetime), so
+    /// members can dial the standby directly.
+    var serviceToken: String? = nil
 }
 
 /// Who is in a room for one `hostEpoch`. Signed by the host so peers can trust each other during
