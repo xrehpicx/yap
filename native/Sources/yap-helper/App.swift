@@ -267,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.meetingMicLevelProvider = { [weak self] in self?.meetingController.micLevel ?? 0 }
         store.meetingSystemLevelProvider = { [weak self] in self?.meetingController.systemLevel ?? 0 }
         store.onStartMeeting = { [weak self] title in self?.startMeetingRecording(title: title) }
+        store.onResumeMeeting = { [weak self] id in self?.resumeMeetingRecording(id: id) }
         store.onStopMeeting = { [weak self] in self?.stopMeetingRecording() }
         store.onTogglePauseMeeting = { [weak self] in self?.togglePauseMeetingRecording() }
         store.onDeleteMeeting = { [weak self] id in self?.deleteMeetingSession(id: id) }
@@ -2368,6 +2369,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         } catch {
             Log.info("meeting start failed: \(error.localizedDescription)")
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not start meeting", detail: error.localizedDescription, for: 2.8)
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    private func resumeMeetingRecording(id: String) -> Result<String, Error> {
+        guard state.microphone == "granted" else {
+            hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
+            return .failure(NSError(
+                domain: "Yap", code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "Microphone access is required before resuming a meeting."]))
+        }
+        guard !meetingController.isRecording else {
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Meeting already recording", for: 2.2)
+            return .failure(NSError(
+                domain: "Yap", code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "Stop the current meeting before resuming another."]))
+        }
+        flushPendingNotesSave()
+        let dir = MeetingStore.sessionDirectory(id: id)
+        do {
+            let resumed = try meetingController.resume(sessionDirectory: dir)
+            meetingStartedExternally = false
+            meetingHUDMinimized = false
+            meetingHUDExplicitlyShown = false
+            store?.showingSpeakerProfiles = false
+            store?.selectedMeetingId = nil
+            store?.viewingLiveMeeting = true
+            store?.activeMeetingNotes = resumed.existingNotes
+            meetingHUD.syncNotes(resumed.existingNotes)
+            meetingHUD.setNotesExpanded(false)
+            updateMeetingStatusBarButton()
+            refresh()
+            store?.reloadMeetings()
+            restoreMeetingHUDIfNeeded()
+            return .success(resumed.id)
+        } catch {
+            Log.info("meeting resume failed: \(error.localizedDescription)")
+            hud.flash(symbol: "exclamationmark.triangle.fill", "Could not resume meeting", detail: error.localizedDescription, for: 2.8)
             return .failure(error)
         }
     }

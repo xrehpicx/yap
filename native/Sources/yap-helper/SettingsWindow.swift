@@ -104,6 +104,7 @@ final class AppStore: ObservableObject {
     var meetingMicLevelProvider: (() -> Float)?
     var meetingSystemLevelProvider: (() -> Float)?
     var onStartMeeting: ((String?) -> Void)?
+    var onResumeMeeting: ((String) -> Void)?
     var onStopMeeting: (() -> Void)?
     var onTogglePauseMeeting: (() -> Void)?
     var onDeleteMeeting: ((String) -> Void)?

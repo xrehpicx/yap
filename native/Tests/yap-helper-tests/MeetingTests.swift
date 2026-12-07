@@ -924,4 +924,100 @@ final class MeetingTests: XCTestCase {
         XCTAssertEqual(MeetingAudioPlayer.activeWordIndex(in: words, at: 1.0), 1)
         XCTAssertEqual(MeetingAudioPlayer.activeWordIndex(in: words, at: 1.6), 2)
     }
+
+    func testResumeExistingMeetingInspectionAlignmentAndPlaybackRegeneration() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-resume-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Original Sync", captureMode: .dualChannel, languageMode: .auto, root: root)
+        MeetingStore.saveTitleOverride("IMAI Daily Call", in: created.directory)
+        MeetingStore.saveNotes("- Action item 1", in: created.directory)
+
+        let sr = 16_000
+        let micDir = created.directory.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = created.directory.appendingPathComponent("sys", isDirectory: true)
+
+        // Write 2 chunks on sys (1.5 s total) and 1 chunk on mic (1.0 s total) to simulate slight drift.
+        let mic0 = try PCM16WAVFile(creating: micDir.appendingPathComponent("000000.wav"), sampleRate: sr)
+        try mic0.append(floats: [Float](repeating: 0.2, count: sr))
+        mic0.close(sync: true)
+
+        let sys0 = try PCM16WAVFile(creating: sysDir.appendingPathComponent("000000.wav"), sampleRate: sr)
+        try sys0.append(floats: [Float](repeating: 0.15, count: sr))
+        sys0.close(sync: true)
+        let sys1 = try PCM16WAVFile(creating: sysDir.appendingPathComponent("000001.wav"), sampleRate: sr)
+        try sys1.append(floats: [Float](repeating: 0.15, count: sr / 2))
+        sys1.close(sync: true)
+
+        // Generate initial playback audio (1.5 s).
+        let firstAudio = try XCTUnwrap(MeetingStore.ensurePlaybackAudio(in: created.directory))
+        let firstSize = ((try? FileManager.default.attributesOfItem(atPath: firstAudio.path)[.size]) as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(firstSize, 256)
+
+        // Save a finalized transcript with a speaker rename to verify resume loads existing turns.
+        let doc = MeetingTranscriptDocument(
+            id: created.id,
+            title: "IMAI Daily Call",
+            createdAt: "2026-12-07T01:30:00Z",
+            endedAt: "2026-12-07T01:31:30Z",
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1")],
+            segments: [MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0.2, end: 1.2, text: "Hello Raj")],
+            speakerRenames: ["SPEAKER_00": "Syed"]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+
+        let info = try MeetingStore.inspectSessionForResume(in: created.directory)
+        XCTAssertEqual(info.id, created.id)
+        XCTAssertEqual(info.title, "IMAI Daily Call")
+        XCTAssertEqual(info.captureMode, .dualChannel)
+        XCTAssertEqual(info.micNextChunkIndex, 1)
+        XCTAssertEqual(info.sysNextChunkIndex, 2)
+        XCTAssertEqual(info.micExistingFrames, Int64(sr))
+        XCTAssertEqual(info.sysExistingFrames, Int64(sr + sr / 2))
+        XCTAssertEqual(info.baseFrames, Int64(sr + sr / 2))
+        XCTAssertEqual(info.baseSeconds, 1.5, accuracy: 0.001)
+        XCTAssertEqual(info.existingNotes, "- Action item 1")
+        XCTAssertEqual(info.existingSegments.count, 1)
+        XCTAssertEqual(info.existingSegments.first?.speakerLabel, "Syed")
+
+        // Simulate resumed ChannelWriters aligning mic to sys (padding 0.5 s) then appending 1.0 s more on both.
+        let micWriter = MeetingRecorder.ChannelWriter(
+            channel: .mic, directory: micDir,
+            startingChunkIndex: info.micNextChunkIndex,
+            existingSamples: info.micExistingFrames,
+            lastAnchorSessionSec: info.baseSeconds - 1.0)
+        let sysWriter = MeetingRecorder.ChannelWriter(
+            channel: .system, directory: sysDir,
+            startingChunkIndex: info.sysNextChunkIndex,
+            existingSamples: info.sysExistingFrames,
+            lastAnchorSessionSec: info.baseSeconds - 1.0)
+
+        try micWriter.appendPreRollSilence(frames: Int(info.baseFrames - info.micExistingFrames), sessionDir: created.directory)
+        let extraAudio = (0..<sr).map { Float(sin(2.0 * .pi * 520.0 * Double($0) / Double(sr))) * 0.35 }
+        try micWriter.append(samples16k: extraAudio, firstHostTime: 1000, anchorSessionSeconds: 1.5, sessionDir: created.directory)
+        try sysWriter.append(samples16k: extraAudio, firstHostTime: 1000, anchorSessionSeconds: 1.5, sessionDir: created.directory)
+        try micWriter.rotateChunk(sessionDir: created.directory)
+        try sysWriter.rotateChunk(sessionDir: created.directory)
+
+        // Prior chunks must remain untouched and new chunks must align to exact equal total length (2.5 s).
+        XCTAssertTrue(FileManager.default.fileExists(atPath: micDir.appendingPathComponent("000001.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sysDir.appendingPathComponent("000002.wav").path))
+        let combinedMic = try PCM16WAVFile.loadChunksDirectly(in: micDir)
+        let combinedSys = try PCM16WAVFile.loadChunksDirectly(in: sysDir)
+        XCTAssertEqual(combinedMic.count, sr * 2 + sr / 2)
+        XCTAssertEqual(combinedSys.count, sr * 2 + sr / 2)
+
+        // Regenerating playback audio produces a fresh, larger file covering the full 2.5 s recording.
+        let updatedAudio = try XCTUnwrap(
+            MeetingStore.ensurePlaybackAudio(
+                in: created.directory, micSamples: combinedMic, sysSamples: combinedSys, forceRegenerate: true))
+        let updatedSize = ((try? FileManager.default.attributesOfItem(atPath: updatedAudio.path)[.size]) as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(updatedSize, firstSize)
+    }
 }

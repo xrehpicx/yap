@@ -463,6 +463,7 @@ final class MeetingController: @unchecked Sendable {
 
     private(set) var isRecording = false
     private(set) var isPaused = false
+    private var isResumedSession = false
     private(set) var isFinalizing = false
     private(set) var isSettingUpModels = false
     private(set) var setupStatusMessage: String?
@@ -524,6 +525,7 @@ final class MeetingController: @unchecked Sendable {
         let preRollSec = Double(initialMicSamples.count) / MeetingRecorder.targetSampleRate
         isRecording = true
         isPaused = false
+        isResumedSession = false
         activeSessionID = started.id
         activeTitle = started.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -549,6 +551,52 @@ final class MeetingController: @unchecked Sendable {
             ensureModelsReadyInBackground()
         }
         onStateChange?()
+    }
+
+    /// Resumes recording into an existing meeting folder, preserving its title, notes, and prior
+    /// transcript turns while appending newly captured audio chunks seamlessly.
+    @discardableResult
+    func resume(
+        sessionDirectory: URL,
+        captureModeOverride: MeetingCaptureMode? = nil,
+        languageModeOverride: MeetingLanguageMode? = nil
+    ) throws -> (id: String, title: String, existingNotes: String) {
+        guard !isRecording else {
+            throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
+        }
+        let targetId = sessionDirectory.lastPathComponent
+        guard !pendingFinalizingSessionIds.contains(targetId) else {
+            throw NSError(domain: "Yap", code: 15, userInfo: [NSLocalizedDescriptionKey: "Wait for this meeting to finish finalizing before resuming."])
+        }
+
+        let resumed = try recorder.resume(
+            sessionDirectory: sessionDirectory,
+            captureModeOverride: captureModeOverride,
+            languageModeOverride: languageModeOverride
+        )
+        isRecording = true
+        isPaused = false
+        isResumedSession = true
+        activeSessionID = resumed.id
+        activeTitle = resumed.title
+        activeCaptureMode = recorder.activeCaptureMode
+        elapsedSeconds = resumed.baseSeconds
+        systemAudioWarning = false
+        liveSegments = resumed.existingSegments
+        statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
+
+        previewWorker.resetForNewSession()
+        previewLock.lock()
+        previewSysRing.reset()
+        previewMicRing.reset()
+        previewLock.unlock()
+
+        startTimers()
+        if !MeetingModelsSetup.isReady {
+            ensureModelsReadyInBackground()
+        }
+        onStateChange?()
+        return (resumed.id, resumed.title, resumed.existingNotes)
     }
 
     /// Downloads & compiles meeting diarization/ASR models in an isolated child process so
@@ -647,13 +695,15 @@ final class MeetingController: @unchecked Sendable {
             onStateChange?()
             return false
         }
+        let wasResumed = isResumedSession
         isRecording = false
         isPaused = false
+        isResumedSession = false
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds
 
-        if stopped.durationSeconds < 0.8 && !hasNotes {
+        if !wasResumed && stopped.durationSeconds < 0.8 && !hasNotes {
             MeetingStore.discardSessionDirectory(stopped.directory)
             statusMessage = nil
             Log.info(String(format: "meeting: discarded empty short session %@ (%.2f s)", stopped.id, stopped.durationSeconds))

@@ -218,8 +218,14 @@ struct HomeNotetakerView: View {
             .onChange(of: store.selectedMeetingDocument?.id) { _, _ in
                 syncAudioPlayerToSelectedMeeting()
             }
+            .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
+                syncAudioPlayerToSelectedMeeting()
+            }
+            .onChange(of: store.selectedMeetingDocument?.metrics.durationSeconds) { _, _ in
+                syncAudioPlayerToSelectedMeeting()
+            }
             .onChange(of: store.isRecordingMeeting) { _, isRec in
-                if isRec { audioPlayer.stop() }
+                if isRec { audioPlayer.reset() }
             }
             .alert(
                 "Move meeting note to Trash?",
@@ -621,6 +627,11 @@ struct HomeNotetakerView: View {
         .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         .contextMenu {
             if session.status != .recording && session.status != .finalizing {
+                Button("Resume Recording") {
+                    audioPlayer.reset()
+                    store.onResumeMeeting?(session.id)
+                }
+                .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
                 if session.status == .interrupted || session.status == .failed {
                     Button("Recover & Transcribe") {
                         store.onRefinalizeMeeting?(session.id)
@@ -988,6 +999,11 @@ struct HomeNotetakerView: View {
                     Button("Manage Speakers…") {
                         openSpeakerProfilesList(returnToMeetingId: doc.id)
                     }
+                    Button("Resume Recording") {
+                        audioPlayer.reset()
+                        store.onResumeMeeting?(doc.id)
+                    }
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
                     Button("Reveal in Finder") {
                         let dir = MeetingStore.sessionDirectory(id: doc.id).path
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir)
@@ -1019,6 +1035,21 @@ struct HomeNotetakerView: View {
                 .menuIndicator(.hidden)
                 .tint(.secondary)
                 .fixedSize()
+
+                Button {
+                    audioPlayer.reset()
+                    store.onResumeMeeting?(doc.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color(red: 0.90, green: 0.24, blue: 0.20))
+                            .frame(width: 6, height: 6)
+                        Text("Resume")
+                    }
+                }
+                .buttonStyle(MatteButtonStyle())
+                .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                .help("Continue recording into this meeting (appends new audio & re-transcribes)")
 
                 Button {
                     copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
@@ -1456,11 +1487,27 @@ struct HomeNotetakerView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 310)
-                Button("Recover & Transcribe Now") {
-                    store.onRefinalizeMeeting?(rec.id)
+                HStack(spacing: 8) {
+                    Button {
+                        audioPlayer.reset()
+                        store.onResumeMeeting?(rec.id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color(red: 0.90, green: 0.24, blue: 0.20))
+                                .frame(width: 6.5, height: 6.5)
+                            Text("Resume Recording")
+                        }
+                    }
+                    .buttonStyle(MatteButtonStyle())
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+
+                    Button("Recover & Transcribe Now") {
+                        store.onRefinalizeMeeting?(rec.id)
+                    }
+                    .buttonStyle(MatteButtonStyle(prominent: true))
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
                 }
-                .buttonStyle(MatteButtonStyle(prominent: true))
-                .disabled(store.isFinalizingMeeting)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -2658,7 +2705,13 @@ struct HomeNotetakerView: View {
             return
         }
         let dir = MeetingStore.sessionDirectory(id: doc.id)
-        audioPlayer.load(sessionId: doc.id, directory: dir, fallbackDuration: doc.metrics.durationSeconds)
+        let rev = "\(doc.endedAt ?? "")|\(Int((doc.metrics.durationSeconds * 10).rounded()))"
+        audioPlayer.load(
+            sessionId: doc.id,
+            directory: dir,
+            fallbackDuration: doc.metrics.durationSeconds,
+            revision: rev
+        )
     }
 
     private var meetingAudioPlayerBar: some View {

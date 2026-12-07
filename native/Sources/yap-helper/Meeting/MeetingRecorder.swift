@@ -757,9 +757,18 @@ final class MeetingRecorder: @unchecked Sendable {
         var lastHostTime: UInt64 = 0
         var level: Float = 0
 
-        init(channel: MeetingChannel, directory: URL) {
+        init(
+            channel: MeetingChannel,
+            directory: URL,
+            startingChunkIndex: Int = 0,
+            existingSamples: Int64 = 0,
+            lastAnchorSessionSec: Double = -10
+        ) {
             self.channel = channel
             self.directory = directory
+            self.chunkIndex = startingChunkIndex
+            self.totalSamplesWritten = existingSamples
+            self.lastAnchorSessionSec = lastAnchorSessionSec
         }
 
         func openChunkIfNeeded() throws {
@@ -1175,6 +1184,154 @@ final class MeetingRecorder: @unchecked Sendable {
             Log.info("meeting: started session \(created.id) mode=\(tapStarted ? "dual-channel" : "single-mic")")
         }
         return (created.id, created.directory, created.title)
+    }
+
+    /// Resumes recording into an existing meeting session directory (completed or interrupted),
+    /// repairing any unclosed WAV headers, aligning mic/system sample counts to the same boundary,
+    /// and appending new 60-second chunks starting after the highest existing chunk index.
+    @discardableResult
+    func resume(
+        sessionDirectory: URL,
+        captureModeOverride: MeetingCaptureMode? = nil,
+        languageModeOverride: MeetingLanguageMode? = nil
+    ) throws -> (
+        id: String,
+        directory: URL,
+        title: String,
+        baseSeconds: Double,
+        existingNotes: String,
+        existingSegments: [MeetingSegment]
+    ) {
+        guard !isRecording else {
+            throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
+        }
+        guard !MeetingStore.isSessionLocked(sessionDirectory) else {
+            throw NSError(domain: "Yap", code: 14, userInfo: [NSLocalizedDescriptionKey: "This meeting is already being recorded."])
+        }
+
+        let info = try MeetingStore.inspectSessionForResume(in: sessionDirectory)
+        let resolvedCaptureMode = captureModeOverride ?? info.captureMode
+        let resolvedLanguageMode = languageModeOverride ?? info.languageMode
+
+        let lockFD = MeetingStore.acquireSessionLock(in: sessionDirectory)
+        let releaseLockOnFailure: () -> Void = {
+            MeetingStore.releaseSessionLock(fd: lockFD, in: sessionDirectory)
+        }
+
+        micRing.reset()
+        sysRing.reset()
+
+        let micW = ChannelWriter(
+            channel: .mic,
+            directory: sessionDirectory.appendingPathComponent("mic", isDirectory: true),
+            startingChunkIndex: info.micNextChunkIndex,
+            existingSamples: info.micExistingFrames,
+            lastAnchorSessionSec: info.baseSeconds - 1.0
+        )
+        let sysW = ChannelWriter(
+            channel: .system,
+            directory: sessionDirectory.appendingPathComponent("sys", isDirectory: true),
+            startingChunkIndex: info.sysNextChunkIndex,
+            existingSamples: info.sysExistingFrames,
+            lastAnchorSessionSec: info.baseSeconds - 1.0
+        )
+
+        let micCap = MeetingMicCapture(ringBuffer: micRing)
+        micCap.onRecovered = { [weak self] gapSec in
+            self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
+        }
+        do {
+            try micCap.start()
+        } catch {
+            releaseLockOnFailure()
+            throw error
+        }
+
+        var tapStarted = false
+        var activeTap: AnyObject?
+        if resolvedCaptureMode == .dualChannel {
+            if #available(macOS 14.2, *) {
+                do {
+                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing)
+                    tap.onRebuilt = { [weak self] gapSec in
+                        self?.padChannelGap(channel: .system, gapSeconds: gapSec)
+                    }
+                    try tap.start()
+                    activeTap = tap
+                    tapStarted = true
+                } catch {
+                    Log.info("meeting: system audio tap unavailable on resume (\(error.localizedDescription)); continuing with mic only")
+                }
+            }
+        }
+
+        // Align both channels to `info.baseFrames` before live draining starts so bleed gating
+        // and playback mixing stay sample-locked across the resume boundary.
+        let micPadFrames = Int(max(0, info.baseFrames - info.micExistingFrames))
+        let sysPadFrames = tapStarted ? Int(max(0, info.baseFrames - info.sysExistingFrames)) : 0
+        do {
+            try writerQueue.sync {
+                if micPadFrames > 0 {
+                    try micW.appendPreRollSilence(frames: micPadFrames, sessionDir: sessionDirectory)
+                }
+                if sysPadFrames > 0 {
+                    try sysW.appendPreRollSilence(frames: sysPadFrames, sessionDir: sessionDirectory)
+                }
+                // Remove stale playback files so finalization/playback rebuilds the full extended meeting.
+                let fm = FileManager.default
+                try? fm.removeItem(at: sessionDirectory.appendingPathComponent("audio.m4a"))
+                try? fm.removeItem(at: sessionDirectory.appendingPathComponent("audio.wav"))
+            }
+        } catch {
+            micCap.stop()
+            if #available(macOS 14.2, *), let tap = activeTap as? CoreAudioProcessTapCapture {
+                tap.stop()
+            }
+            releaseLockOnFailure()
+            throw error
+        }
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowHost = mach_absolute_time()
+
+        lock.lock()
+        _isRecording = true
+        _isPaused = false
+        _sessionID = info.id
+        _sessionDir = sessionDirectory
+        _title = info.title
+        _captureMode = tapStarted ? .dualChannel : .singleMic
+        _languageMode = resolvedLanguageMode
+        _micLevel = 0
+        _systemLevel = 0
+        _systemAudioPermissionWarning = false
+        startUptime = nowUptime - info.baseSeconds
+        startHostTime = nowHost
+        preRollSeconds = info.baseSeconds
+        pausedAtUptime = nil
+        accumulatedPausedSeconds = 0
+        pausedAtHostTime = nil
+        accumulatedPausedHostSeconds = 0
+        recordingLockFD = lockFD
+        micCapture = micCap
+        tapCaptureStorage = activeTap
+        micWriter = micW
+        sysWriter = tapStarted ? sysW : nil
+        lock.unlock()
+
+        writerQueue.async { [weak self] in
+            self?.exactZeroTapSeconds = 0
+            self?.hasHeardNonZeroTapAudio = false
+            self?.lastPermissionCheckUptime = 0
+            self?.didWarnPermission = false
+        }
+
+        startDrainTimer()
+        Log.info(String(
+            format: "meeting: resumed session %@ from %.1f s mode=%@ (mic chunk %d, sys chunk %d)",
+            info.id, info.baseSeconds, tapStarted ? "dual-channel" : "single-mic",
+            info.micNextChunkIndex, info.sysNextChunkIndex))
+        return (info.id, sessionDirectory, info.title, info.baseSeconds, info.existingNotes, info.existingSegments)
     }
 
     /// Records a Yap hold-to-talk dictation or TTS playback span so it can be excluded from both

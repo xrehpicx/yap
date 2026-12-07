@@ -719,9 +719,10 @@ enum MeetingStore {
                 records.append(rec)
             } else {
                 let events = readManifest(in: dir)
-                guard case .sessionStart(let id, let title, let createdAt, let mode, let lang, _) = events.first else {
+                guard case .sessionStart(let id, let startTitle, let createdAt, let mode, let lang, _) = events.first else {
                     continue
                 }
+                let title = loadTitleOverride(in: dir) ?? startTitle
                 let liveRecording = isLive || (daemonActive != nil && id == daemonActive)
                 var endedAt: String?
                 var duration = 0.0
@@ -823,24 +824,28 @@ enum MeetingStore {
     /// Returns an existing mixed playback audio file (`audio.m4a` or `audio.wav`) in `sessionDir`,
     /// or builds and caches `audio.m4a` (AAC 16 kHz mono, falling back to `audio.wav`) from the
     /// stored `mic/` and `sys/` WAV chunks so every meeting can be played back directly in the UI.
+    /// Pass `forceRegenerate: true` after finalization/resume so extended recordings rebuild fresh audio.
     @discardableResult
     static func ensurePlaybackAudio(
         in sessionDir: URL,
         micSamples: [Float]? = nil,
-        sysSamples: [Float]? = nil
+        sysSamples: [Float]? = nil,
+        forceRegenerate: Bool = false
     ) -> URL? {
         let fm = FileManager.default
         let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
-        if let attrs = try? fm.attributesOfItem(atPath: m4aURL.path),
-           let size = attrs[.size] as? NSNumber, size.intValue > 256
-        {
-            return m4aURL
-        }
         let wavURL = sessionDir.appendingPathComponent("audio.wav")
-        if let attrs = try? fm.attributesOfItem(atPath: wavURL.path),
-           let size = attrs[.size] as? NSNumber, size.intValue > 44
-        {
-            return wavURL
+        if !forceRegenerate {
+            if let attrs = try? fm.attributesOfItem(atPath: m4aURL.path),
+               let size = attrs[.size] as? NSNumber, size.intValue > 256
+            {
+                return m4aURL
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: wavURL.path),
+               let size = attrs[.size] as? NSNumber, size.intValue > 44
+            {
+                return wavURL
+            }
         }
 
         let mic = micSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))) ?? []
@@ -854,6 +859,7 @@ enum MeetingStore {
         try? fm.removeItem(at: tmpM4A)
         if writeAACPlaybackFile(samples16k: mixed, to: tmpM4A) {
             try? fm.removeItem(at: m4aURL)
+            try? fm.removeItem(at: wavURL)
             if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil {
                 return m4aURL
             }
@@ -867,12 +873,125 @@ enum MeetingStore {
             try? wav.append(floats: mixed)
             wav.close(sync: true)
             try? fm.removeItem(at: wavURL)
+            try? fm.removeItem(at: m4aURL)
             if (try? fm.moveItem(at: tmpWAV, to: wavURL)) != nil {
                 return wavURL
             }
         }
         try? fm.removeItem(at: tmpWAV)
         return nil
+    }
+
+    struct ResumeInspection: Sendable {
+        let id: String
+        let title: String
+        let captureMode: MeetingCaptureMode
+        let languageMode: MeetingLanguageMode
+        let micNextChunkIndex: Int
+        let sysNextChunkIndex: Int
+        let micExistingFrames: Int64
+        let sysExistingFrames: Int64
+        let baseFrames: Int64
+        let baseSeconds: Double
+        let existingNotes: String
+        let existingSegments: [MeetingSegment]
+    }
+
+    /// Inspects an existing meeting directory on disk (completed or interrupted), repairs any
+    /// unclosed WAV chunk headers, and computes safe continuation chunk indices and sample counts
+    /// so new audio appends cleanly without overwriting prior chunks or losing channel alignment.
+    static func inspectSessionForResume(in sessionDir: URL) throws -> ResumeInspection {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sessionDir.path) else {
+            throw NSError(
+                domain: "Yap", code: 13,
+                userInfo: [NSLocalizedDescriptionKey: "Meeting folder not found on disk."])
+        }
+        let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
+        try fm.createDirectory(at: micDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sysDir, withIntermediateDirectories: true)
+
+        let events = readManifest(in: sessionDir)
+        var id = sessionDir.lastPathComponent
+        var title = MeetingFormatting.defaultTitle()
+        var captureMode: MeetingCaptureMode = .dualChannel
+        var languageMode: MeetingLanguageMode = .auto
+        for ev in events {
+            if case .sessionStart(let sid, let t, _, let mode, let lang, _) = ev {
+                id = sid
+                title = t
+                captureMode = mode
+                languageMode = lang
+                break
+            }
+        }
+        let existingDoc = loadTranscript(in: sessionDir)
+        if let doc = existingDoc {
+            title = doc.title
+            captureMode = doc.captureMode
+            languageMode = doc.languageMode
+        }
+        if let overrideTitle = loadTitleOverride(in: sessionDir) {
+            title = overrideTitle
+        }
+
+        func scanChannel(_ dir: URL) -> (nextChunkIndex: Int, existingFrames: Int64) {
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+            else { return (0, 0) }
+            let wavs = entries
+                .filter { $0.pathExtension.lowercased() == "wav" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            var maxIdx = -1
+            var totalFrames: Int64 = 0
+            for url in wavs {
+                PCM16WAVFile.repairHeaderIfNeeded(at: url)
+                let stem = url.deletingPathExtension().lastPathComponent
+                if let parsed = Int(stem), parsed > maxIdx {
+                    maxIdx = parsed
+                }
+                if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                   let size = attrs[.size] as? NSNumber
+                {
+                    let bytes = max(0, size.int64Value - Int64(PCM16WAVFile.headerSize))
+                    totalFrames += bytes / Int64(PCM16WAVFile.bytesPerSample)
+                }
+            }
+            let nextIdx = max(maxIdx + 1, wavs.count)
+            return (nextIdx, totalFrames)
+        }
+
+        let micScan = scanChannel(micDir)
+        let sysScan = scanChannel(sysDir)
+        let baseFrames = max(micScan.existingFrames, sysScan.existingFrames)
+        let baseSeconds = Double(baseFrames) / 16_000.0
+
+        let existingSegments: [MeetingSegment]
+        if let doc = existingDoc, !doc.segments.isEmpty {
+            existingSegments = doc.segments.map { seg in
+                var copy = seg
+                copy.speakerLabel = doc.resolvedLabel(for: seg.speakerId)
+                return copy
+            }
+        } else {
+            existingSegments = readLiveSegments(in: sessionDir)
+        }
+
+        return ResumeInspection(
+            id: id,
+            title: title,
+            captureMode: captureMode,
+            languageMode: languageMode,
+            micNextChunkIndex: micScan.nextChunkIndex,
+            sysNextChunkIndex: sysScan.nextChunkIndex,
+            micExistingFrames: micScan.existingFrames,
+            sysExistingFrames: sysScan.existingFrames,
+            baseFrames: baseFrames,
+            baseSeconds: baseSeconds,
+            existingNotes: loadNotes(in: sessionDir),
+            existingSegments: existingSegments
+        )
     }
 
     /// Mixes mic and system 16 kHz mono buffers into a single balanced track with soft clipping

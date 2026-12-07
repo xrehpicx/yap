@@ -24,6 +24,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var player: AVAudioPlayer?
     private var tickTimer: Timer?
     private var loadGeneration: UInt64 = 0
+    private var loadedRevisionKey: String?
     private let prepQueue = DispatchQueue(label: "yap.meeting.audio.prep", qos: .userInitiated)
 
     deinit {
@@ -31,14 +32,34 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         player?.stop()
     }
 
-    func load(sessionId: String, directory: URL, fallbackDuration: Double) {
-        if self.sessionId == sessionId && (isAvailable || isLoading) {
+    /// Stops playback and clears cached session metadata so the next `load(...)` reloads fresh audio
+    /// and waveforms from disk (e.g., after resuming and re-finalizing an existing meeting).
+    func reset() {
+        stop()
+        loadGeneration &+= 1
+        sessionId = nil
+        loadedRevisionKey = nil
+        isLoading = false
+        isAvailable = false
+        audioURL = nil
+        waveformBins = []
+        micWaveformBins = []
+        sysWaveformBins = []
+        currentTime = 0
+        duration = 0
+        player = nil
+    }
+
+    func load(sessionId: String, directory: URL, fallbackDuration: Double, revision: String = "") {
+        let key = "\(sessionId)|\(revision)"
+        if self.sessionId == sessionId && self.loadedRevisionKey == key && (isAvailable || isLoading) {
             return
         }
         stop()
         loadGeneration &+= 1
         let gen = loadGeneration
         self.sessionId = sessionId
+        self.loadedRevisionKey = key
         self.isLoading = true
         self.isAvailable = false
         self.audioURL = nil
