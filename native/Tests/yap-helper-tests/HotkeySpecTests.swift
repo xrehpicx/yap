@@ -276,6 +276,78 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(modToggles, 1)
     }
 
+    func testDoubleAndTripleTapShortcutsParseAndFire() throws {
+        let doubleCmdC = try HotkeySpec.parse("double:cmd+c")
+        XCTAssertEqual(doubleCmdC.tapCount, 2)
+        XCTAssertEqual(doubleCmdC.description, "double:cmd+c")
+        XCTAssertEqual(doubleCmdC.displayName, "2× ⌘C")
+        XCTAssertEqual(doubleCmdC.withTapCount(1), "cmd+c")
+        XCTAssertEqual(doubleCmdC.withTapCount(3), "triple:cmd+c")
+        XCTAssertFalse(HotkeySpec.same("cmd+c", "double:cmd+c"))
+        XCTAssertTrue(HotkeySpec.same("2x:cmd+c", "double:cmd+c"))
+
+        let doubleRightOpt = try HotkeySpec.parse("double:right_option")
+        XCTAssertEqual(doubleRightOpt.displayName, "2× Right ⌥")
+        let doubleMiddle = try HotkeySpec.parse("double:middle_click")
+        XCTAssertEqual(doubleMiddle.displayName, "2× Middle Click")
+
+        // 2× ⌘C for Read Clipboard: first ⌘C passes through (lets macOS copy!), second ⌘C within 400 ms fires.
+        var clock: TimeInterval = 100.0
+        let monitor = HotkeyMonitor(
+            specs: [try HotkeySpec.parse("fn")],
+            meetingSpec: doubleRightOpt,
+            readClipboardSpec: doubleCmdC)
+        monitor.now = { clock }
+        var readCount = 0
+        var meetingCount = 0
+        monitor.onReadClipboardToggle = { readCount += 1 }
+        monitor.onMeetingToggle = { meetingCount += 1 }
+
+        // 'c' is keyCode 8.
+        XCTAssertFalse(key(monitor, 8, down: true, flags: cmd)) // 1st press passes through!
+        XCTAssertFalse(key(monitor, 8, down: false, flags: cmd))
+        XCTAssertEqual(readCount, 0)
+
+        clock += 0.20
+        XCTAssertTrue(key(monitor, 8, down: true, flags: cmd)) // 2nd press fires & swallows!
+        XCTAssertTrue(key(monitor, 8, down: false, flags: cmd))
+        XCTAssertEqual(readCount, 1)
+
+        // Too slow (> 0.40s) does NOT fire.
+        clock += 1.0
+        XCTAssertFalse(key(monitor, 8, down: true, flags: cmd))
+        clock += 0.55
+        XCTAssertFalse(key(monitor, 8, down: true, flags: cmd))
+        XCTAssertEqual(readCount, 1)
+
+        // Double-tap Right Option for Meeting Toggle.
+        clock += 1.0
+        _ = flagsChanged(monitor, opt | rightOption)
+        _ = flagsChanged(monitor, 0)
+        XCTAssertEqual(meetingCount, 0)
+        clock += 0.18
+        _ = flagsChanged(monitor, opt | rightOption)
+        _ = flagsChanged(monitor, 0)
+        XCTAssertEqual(meetingCount, 1)
+
+        // Double-click Middle Mouse for Dictation.
+        let mouseMonitor = HotkeyMonitor(specs: [doubleMiddle])
+        mouseMonitor.now = { clock }
+        var downs = 0
+        var ups = 0
+        mouseMonitor.onDown = { _ in downs += 1 }
+        mouseMonitor.onUp = { _ in ups += 1 }
+        clock += 1.0
+        XCTAssertFalse(mouse(mouseMonitor, button: 2, down: true, flags: 0))
+        XCTAssertFalse(mouse(mouseMonitor, button: 2, down: false, flags: 0))
+        XCTAssertEqual(downs, 0)
+        clock += 0.15
+        XCTAssertTrue(mouse(mouseMonitor, button: 2, down: true, flags: 0))
+        XCTAssertTrue(mouse(mouseMonitor, button: 2, down: false, flags: 0))
+        XCTAssertEqual(downs, 1)
+        XCTAssertEqual(ups, 1)
+    }
+
     // MARK: - Helpers
 
     private final class Log {

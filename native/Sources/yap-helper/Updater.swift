@@ -633,7 +633,7 @@ final class Updater {
         _ url: URL, to destination: URL, userAgent: String, onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 60
+        request.timeoutInterval = 180
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let box = DownloadBox()
         try await withTaskCancellationHandler {

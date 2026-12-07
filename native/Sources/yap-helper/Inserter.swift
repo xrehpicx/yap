@@ -20,6 +20,10 @@ enum Inserter {
         case pastedAndCopied = "pasted+copied"
         /// Only copied to the clipboard.
         case copied
+        /// No text input was focused and auto-copy is disabled; clipboard was left untouched.
+        case notInserted = "not_inserted"
+        /// Focus was ambiguous: posted Cmd+V with a promised pasteboard to see whether an app reads it.
+        case probing
     }
 
     private static let textRoles: Set<String> = [
@@ -33,17 +37,7 @@ enum Inserter {
     ]
 
     static func focus() -> Focus {
-        guard let element = focusedElement() else { return .unknown }
-        let role = stringAttribute(element, kAXRoleAttribute) ?? ""
-        if textRoles.contains(role) { return .text }
-
-        var settable = DarwinBoolean(false)
-        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success,
-            settable.boolValue
-        {
-            return .text
-        }
-        return ambiguousRoles.contains(role) ? .unknown : .none
+        focus(for: focusedElement(), bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
     struct FocusSnapshot {
@@ -105,13 +99,12 @@ enum Inserter {
         switch config.paste {
         case .clipboard: resolvedFocus = .none
         case .always: resolvedFocus = .text
-        case .auto: resolvedFocus = trusted ? focus(for: snapshot?.element) : .none
+        case .auto: resolvedFocus = trusted ? focus(for: snapshot?.element, bundleID: snapshot?.bundleID) : .none
         }
 
         let initialChangeCount = pasteboard.changeCount
-        let pbSnapshot: PasteboardSnapshot? =
-            (trusted && resolvedFocus == .text && config.restoreClipboard)
-            ? PasteboardSnapshot(pasteboard) : nil
+        let needsSnapshot = trusted && ((resolvedFocus == .text && config.restoreClipboard) || resolvedFocus == .unknown)
+        let pbSnapshot: PasteboardSnapshot? = needsSnapshot ? PasteboardSnapshot(pasteboard) : nil
 
         // Warm the cached 'v' keycode off the key-up path as well.
         _ = keyCodeForV()
@@ -173,9 +166,13 @@ enum Inserter {
     /// focus is still on the captured target app and element (never into a switched app/chat).
     /// When `prepared` was captured at `keyDown` (and optionally pre-armed during speculative flush),
     /// skips redundant AX focus IPC, clipboard snapshotting, and pasteboard writes on key-up.
+    /// When `focus == .unknown` (ambiguous app/window), posts Cmd+V with a promised pasteboard and
+    /// calls `onUnknownOutcome` once we confirm whether the frontmost app consumed the paste or
+    /// fell back to copied / notInserted.
     static func deliver(
         _ text: String, config: Config, pressReturn: Bool = false,
-        targetSnapshot: FocusSnapshot? = nil, prepared: PreparedDelivery? = nil
+        targetSnapshot: FocusSnapshot? = nil, prepared: PreparedDelivery? = nil,
+        onUnknownOutcome: ((Delivery) -> Void)? = nil
     ) -> (delivery: Delivery, sent: Bool) {
         let pasteboard = NSPasteboard.general
         let effectiveTarget = targetSnapshot ?? prepared?.targetSnapshot
@@ -195,8 +192,11 @@ enum Inserter {
 
         guard trusted, focus != .none else {
             disarm(prepared)
-            write(text, to: pasteboard, transient: false)
-            return (.copied, false)
+            if config.paste == .clipboard || config.autoCopyWhenNoField {
+                write(text, to: pasteboard, transient: false)
+                return (.copied, false)
+            }
+            return (.notInserted, false)
         }
 
         let canSend = pressReturn && (effectiveTarget.map(matchesFocusSnapshot) ?? true)
@@ -204,8 +204,48 @@ enum Inserter {
             Log.info("auto-send suppressed: focus moved before paste")
         }
 
-        let restore = focus == .text && config.restoreClipboard
         let pasted = config.trailingSpace && !canSend ? text + " " : text
+
+        // Ambiguous focus (e.g. non-text browser/Electron/desktop window vs terminal):
+        // Probe with a promised pasteboard + Cmd+V so we know for certain whether the frontmost
+        // app actually consumed the paste instead of silently dropping it.
+        if focus == .unknown {
+            PromisedPasteCoordinator.flushPending()
+            let snapshot: PasteboardSnapshot?
+            if let prepared,
+                (pasteboard.changeCount == prepared.initialChangeCount
+                    || (prepared.armedChangeCount != nil && pasteboard.changeCount == prepared.armedChangeCount))
+            {
+                snapshot = prepared.pasteboardSnapshot
+            } else {
+                snapshot = PasteboardSnapshot(pasteboard)
+            }
+            prepared?.armedText = nil
+            prepared?.armedChangeCount = nil
+            prepared?.armedOwner = nil
+
+            let owner = PromisedPasteOwner(text: pasted)
+            owner.publish(to: pasteboard)
+            let changeCount = pasteboard.changeCount
+            owner.markInjected()
+            postKey(keyCodeForV(), flags: .maskCommand)
+
+            let expectedFocus = canSend ? (effectiveTarget ?? captureFocusSnapshot()) : nil
+            PromisedPasteCoordinator.trackUnknownProbe(
+                owner: owner,
+                pasteboard: pasteboard,
+                changeCount: changeCount,
+                snapshot: snapshot,
+                rawText: text,
+                restoreOnPaste: config.restoreClipboard,
+                autoCopyWhenNoField: config.autoCopyWhenNoField,
+                sendReturn: canSend,
+                expectedFocus: expectedFocus,
+                onOutcome: onUnknownOutcome)
+            return (.probing, canSend)
+        }
+
+        let restore = focus == .text && config.restoreClipboard
 
         // Fast path 1: Pre-Armed clipboard already contains the exact payload (~0.064 ms total!).
         let snapshot: PasteboardSnapshot?
@@ -297,8 +337,10 @@ enum Inserter {
         return front.processIdentifier == snapshot.pid
     }
 
-    private static func focus(for element: AXUIElement?) -> Focus {
-        guard let element else { return .unknown }
+    private static func focus(for element: AXUIElement?, bundleID: String? = nil) -> Focus {
+        guard let element else {
+            return bundleID == "com.apple.finder" ? .none : .unknown
+        }
         let role = stringAttribute(element, kAXRoleAttribute) ?? ""
         if textRoles.contains(role) { return .text }
 
@@ -308,6 +350,7 @@ enum Inserter {
         {
             return .text
         }
+        if bundleID == "com.apple.finder" { return .none }
         return ambiguousRoles.contains(role) ? .unknown : .none
     }
 
@@ -394,11 +437,22 @@ enum Inserter {
     /// (60 ms quiet window) or at a 1.0 s safety ceiling, guarded by `changeCount`.
     /// Adapted from Handy (https://github.com/cjpais/Handy, src-tauri/src/paste_tx/macos.rs, MIT).
     fileprivate enum PromisedPasteCoordinator {
+        private enum Mode {
+            case restoreAfterPaste(snapshot: PasteboardSnapshot)
+            case unknownProbe(
+                snapshot: PasteboardSnapshot?,
+                rawText: String,
+                restoreOnPaste: Bool,
+                autoCopyWhenNoField: Bool,
+                onOutcome: ((Delivery) -> Void)?
+            )
+        }
+
         private final class Pending {
             let owner: PromisedPasteOwner
             let pasteboard: NSPasteboard
             let changeCount: Int
-            let snapshot: PasteboardSnapshot
+            let mode: Mode
             let sendReturn: Bool
             let expectedFocus: FocusSnapshot?
             var settled = false
@@ -409,12 +463,12 @@ enum Inserter {
 
             init(
                 owner: PromisedPasteOwner, pasteboard: NSPasteboard, changeCount: Int,
-                snapshot: PasteboardSnapshot, sendReturn: Bool, expectedFocus: FocusSnapshot?
+                mode: Mode, sendReturn: Bool, expectedFocus: FocusSnapshot?
             ) {
                 self.owner = owner
                 self.pasteboard = pasteboard
                 self.changeCount = changeCount
-                self.snapshot = snapshot
+                self.mode = mode
                 self.sendReturn = sendReturn
                 self.expectedFocus = expectedFocus
             }
@@ -434,7 +488,8 @@ enum Inserter {
             flushPending()
             let pending = Pending(
                 owner: owner, pasteboard: pasteboard, changeCount: changeCount,
-                snapshot: snapshot, sendReturn: sendReturn, expectedFocus: expectedFocus)
+                mode: .restoreAfterPaste(snapshot: snapshot),
+                sendReturn: sendReturn, expectedFocus: expectedFocus)
             current = pending
 
             owner.onTextReceipt = { [weak pending] in
@@ -487,6 +542,69 @@ enum Inserter {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: dw)
         }
 
+        static func trackUnknownProbe(
+            owner: PromisedPasteOwner,
+            pasteboard: NSPasteboard,
+            changeCount: Int,
+            snapshot: PasteboardSnapshot?,
+            rawText: String,
+            restoreOnPaste: Bool,
+            autoCopyWhenNoField: Bool,
+            sendReturn: Bool,
+            expectedFocus: FocusSnapshot?,
+            onOutcome: ((Delivery) -> Void)?
+        ) {
+            flushPending()
+            let pending = Pending(
+                owner: owner,
+                pasteboard: pasteboard,
+                changeCount: changeCount,
+                mode: .unknownProbe(
+                    snapshot: snapshot,
+                    rawText: rawText,
+                    restoreOnPaste: restoreOnPaste,
+                    autoCopyWhenNoField: autoCopyWhenNoField,
+                    onOutcome: onOutcome
+                ),
+                sendReturn: sendReturn,
+                expectedFocus: expectedFocus
+            )
+            current = pending
+
+            owner.onTextReceipt = { [weak pending] in
+                guard let pending, !pending.settled else { return }
+                if pending.sendReturn && !pending.returnSent {
+                    pending.returnWork?.cancel()
+                    let rw = DispatchWorkItem { [weak pending] in
+                        guard let pending, !pending.returnSent else { return }
+                        pending.returnSent = true
+                        if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
+                            Log.info("auto-send suppressed: focus moved before Return")
+                            return
+                        }
+                        Inserter.postKey(CGKeyCode(kVK_Return), flags: [])
+                    }
+                    pending.returnWork = rw
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: rw)
+                }
+                pending.settleWork?.cancel()
+                let sw = DispatchWorkItem { [weak pending] in
+                    guard let pending else { return }
+                    settle(pending)
+                }
+                pending.settleWork = sw
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: sw)
+            }
+
+            // If no app reads the promised pasteboard within 180 ms, no text input accepted Cmd+V.
+            let dw = DispatchWorkItem { [weak pending] in
+                guard let pending else { return }
+                settle(pending)
+            }
+            pending.deadlineWork = dw
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: dw)
+        }
+
         private static func settle(_ pending: Pending) {
             guard !pending.settled else { return }
             pending.settled = true
@@ -496,8 +614,38 @@ enum Inserter {
             if current === pending { current = nil }
 
             let stillOurs = !pending.owner.ownershipLost && pending.pasteboard.changeCount == pending.changeCount
-            if stillOurs {
-                pending.snapshot.restore(to: pending.pasteboard)
+            switch pending.mode {
+            case .restoreAfterPaste(let snapshot):
+                if stillOurs {
+                    snapshot.restore(to: pending.pasteboard)
+                }
+            case .unknownProbe(let snapshot, let rawText, let restoreOnPaste, let autoCopyWhenNoField, let onOutcome):
+                if pending.owner.receiptAfterInjection {
+                    if restoreOnPaste, stillOurs, let snapshot {
+                        snapshot.restore(to: pending.pasteboard)
+                    } else if !restoreOnPaste, stillOurs {
+                        // Rewrite cleanly without transient markers so clipboard managers keep it if desired.
+                        Inserter.write(pending.owner.text, to: pending.pasteboard, transient: false)
+                    }
+                    onOutcome?(restoreOnPaste ? .pasted : .pastedAndCopied)
+                } else {
+                    pending.returnWork?.cancel()
+                    if autoCopyWhenNoField {
+                        if stillOurs {
+                            Inserter.write(rawText, to: pending.pasteboard, transient: false)
+                        }
+                        onOutcome?(.copied)
+                    } else {
+                        if stillOurs {
+                            if let snapshot {
+                                snapshot.restore(to: pending.pasteboard)
+                            } else {
+                                pending.pasteboard.clearContents()
+                            }
+                        }
+                        onOutcome?(.notInserted)
+                    }
+                }
             }
         }
     }

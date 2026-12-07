@@ -3,7 +3,8 @@ import Foundation
 
 /// A parsed hotkey: either modifiers alone ("fn", "right_option", "ctrl+opt"),
 /// modifiers plus one key ("ctrl+opt+space", "f18"), or modifiers plus one mouse button
-/// ("middle_click", "cmd+mouse_back").
+/// ("middle_click", "cmd+mouse_back"), optionally prefixed with "double:" or "triple:"
+/// for multi-tap / double-click triggers (e.g. "double:cmd+c", "double:right_option").
 struct HotkeySpec {
     /// Raw flag bits that must all be set. Side-specific modifiers use the
     /// device-dependent bits so left and right can be told apart.
@@ -13,9 +14,29 @@ struct HotkeySpec {
     var keyCode: Int64?
     /// A mouse button number as CGEvent reports it: 2 middle, 3 back, 4 forward.
     var mouseButton: Int64?
+    /// Number of consecutive taps/clicks required to trigger (1 = normal, 2 = double, 3 = triple).
+    var tapCount: Int = 1
     var description = ""
 
     var isModifierOnly: Bool { keyCode == nil && mouseButton == nil }
+    var isMultiTap: Bool { tapCount > 1 }
+
+    /// The shortcut description without any `double:` / `triple:` prefix.
+    var baseDescription: String {
+        if description.hasPrefix("double:") { return String(description.dropFirst("double:".count)) }
+        if description.hasPrefix("triple:") { return String(description.dropFirst("triple:".count)) }
+        return description
+    }
+
+    /// Returns a canonical spec string with the requested `tapCount` (1, 2, or 3).
+    func withTapCount(_ count: Int) -> String {
+        let clamped = min(max(count, 1), 3)
+        switch clamped {
+        case 2: return "double:\(baseDescription)"
+        case 3: return "triple:\(baseDescription)"
+        default: return baseDescription
+        }
+    }
 
     static let modifierMask: UInt64 =
         CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
@@ -94,7 +115,7 @@ struct HotkeySpec {
         }
     }
 
-    /// How the hotkey is written in menus: "fn", "Right ⌥", "⌃⌥Space".
+    /// How the hotkey is written in menus: "fn", "Right ⌥", "⌃⌥Space", "2× ⌘C".
     var displayName: String {
         let symbols: [String: String] = [
             "fn": "fn", "globe": "fn", "ctrl": "⌃", "control": "⌃", "opt": "⌥", "option": "⌥", "alt": "⌥",
@@ -103,7 +124,7 @@ struct HotkeySpec {
             "mouse_back": "Mouse Back", "mouse4": "Mouse Back",
             "mouse_forward": "Mouse Forward", "mouse5": "Mouse Forward",
         ]
-        let parts = description.split(separator: "+").map { token -> String in
+        let parts = baseDescription.split(separator: "+").map { token -> String in
             let name = String(token)
             if let symbol = symbols[name] { return symbol }
             if let side = ["left_", "right_"].first(where: { name.hasPrefix($0) }),
@@ -115,15 +136,21 @@ struct HotkeySpec {
         }
         // Symbol runs like ⌃⌥Space read as one chord; "Right ⌥" and "fn" need spacing.
         let spaced = parts.contains { $0.contains(" ") || $0 == "fn" }
-        return parts.joined(separator: spaced ? " " : "")
+        let base = parts.joined(separator: spaced ? " " : "")
+        return tapCount > 1 ? "\(tapCount)× \(base)" : base
     }
 
     struct ParseError: Error, CustomStringConvertible {
         let description: String
     }
 
-    /// True when both press exactly the same keys, however they are spelled ("fn" and "globe").
+    /// True when both press the same physical keys AND require the same tap count.
     func sameKeys(as other: HotkeySpec) -> Bool {
+        samePhysicalKeys(as: other) && tapCount == other.tapCount
+    }
+
+    /// True when both refer to the same physical key/modifiers/mouse button regardless of tap count.
+    func samePhysicalKeys(as other: HotkeySpec) -> Bool {
         requiredBits == other.requiredBits && keyCode == other.keyCode && mouseButton == other.mouseButton
     }
 
@@ -156,7 +183,17 @@ struct HotkeySpec {
 
     static func parse(_ text: String) throws -> HotkeySpec {
         var spec = HotkeySpec()
-        let tokens = text.lowercased().split(separator: "+").map {
+        var body = text.trimmingCharacters(in: .whitespaces).lowercased()
+        let doublePrefixes = ["double:", "double_tap:", "double-tap:", "2x:"]
+        let triplePrefixes = ["triple:", "triple_tap:", "triple-tap:", "3x:"]
+        if let prefix = doublePrefixes.first(where: { body.hasPrefix($0) }) {
+            spec.tapCount = 2
+            body = String(body.dropFirst(prefix.count))
+        } else if let prefix = triplePrefixes.first(where: { body.hasPrefix($0) }) {
+            spec.tapCount = 3
+            body = String(body.dropFirst(prefix.count))
+        }
+        let tokens = body.split(separator: "+").map {
             $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "-", with: "_")
         }
         guard !tokens.isEmpty else { throw ParseError(description: "hotkey is empty") }
@@ -178,7 +215,12 @@ struct HotkeySpec {
                 throw ParseError(description: "unknown key \"\(token)\" in hotkey \"\(text)\"")
             }
         }
-        spec.description = tokens.joined(separator: "+")
+        let base = tokens.joined(separator: "+")
+        switch spec.tapCount {
+        case 2: spec.description = "double:\(base)"
+        case 3: spec.description = "triple:\(base)"
+        default: spec.description = base
+        }
         return spec
     }
 
@@ -220,18 +262,56 @@ final class HotkeyMonitor {
     /// (Yap uses it to lock into hands-free mode) instead of treating it as another key.
     var onSpaceWhileHeld: (() -> Bool)?
 
+    /// Maximum gap between taps/clicks for `double:` and `triple:` shortcuts.
+    static let multiTapWindow: TimeInterval = 0.40
+    /// Clock used for multi-tap timing; replaceable in unit tests.
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    private struct TapTracker {
+        var count = 0
+        var lastAt: TimeInterval = 0
+
+        mutating func register(at timestamp: TimeInterval, required: Int, window: TimeInterval) -> Bool {
+            guard required > 1 else {
+                count = 0
+                lastAt = timestamp
+                return true
+            }
+            if count > 0, (timestamp - lastAt) <= window {
+                count += 1
+            } else {
+                count = 1
+            }
+            lastAt = timestamp
+            if count >= required {
+                count = 0
+                return true
+            }
+            return false
+        }
+
+        mutating func reset() {
+            count = 0
+            lastAt = 0
+        }
+    }
+
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     /// The hotkey being held, if any.
     private var held: HotkeySpec?
+    /// Multi-tap streaks per dictation hotkey description.
+    private var dictationTaps: [String: TapTracker] = [:]
     /// Active key/mouse/modifier tracking for `meetingSpec`, kept independent from dictation `held`.
     private var meetingHeldKeyCode: Int64?
     private var meetingHeldMouseButton: Int64?
     private var meetingModifierPending = false
+    private var meetingTaps = TapTracker()
     /// Active key/mouse/modifier tracking for `readClipboardSpec`, kept independent from dictation/meeting.
     private var readClipboardHeldKeyCode: Int64?
     private var readClipboardHeldMouseButton: Int64?
     private var readClipboardModifierPending = false
+    private var readClipboardTaps = TapTracker()
     /// The modifiers down at the last flagsChanged event.
     private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
@@ -315,12 +395,15 @@ final class HotkeyMonitor {
         self.tap = nil
         source = nil
         held = nil
+        dictationTaps.removeAll()
         meetingHeldKeyCode = nil
         meetingHeldMouseButton = nil
         meetingModifierPending = false
+        meetingTaps.reset()
         readClipboardHeldKeyCode = nil
         readClipboardHeldMouseButton = nil
         readClipboardModifierPending = false
+        readClipboardTaps.reset()
         lastPressed = 0
         swallowSpaceUp = false
         swallowedFnDown = false
@@ -332,12 +415,15 @@ final class HotkeyMonitor {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             swallowedFnDown = false
             swallowSpaceUp = false
+            dictationTaps.removeAll()
             meetingHeldKeyCode = nil
             meetingHeldMouseButton = nil
             meetingModifierPending = false
+            meetingTaps.reset()
             readClipboardHeldKeyCode = nil
             readClipboardHeldMouseButton = nil
             readClipboardModifierPending = false
+            readClipboardTaps.reset()
             lastPressed = 0
             // If macOS disabled the tap while the hotkey was held and we missed the release,
             // check the real HID state so the microphone is never left stuck recording.
@@ -389,7 +475,10 @@ final class HotkeyMonitor {
             if meetingModifierPending, let meetingSpec, meetingSpec.isModifierOnly {
                 if !meetingSpec.modifiersMatch(event.flags) {
                     meetingModifierPending = false
-                    if !pressedMore {
+                    if !pressedMore,
+                        meetingTaps.register(
+                            at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow)
+                    {
                         onMeetingToggle?()
                     }
                 }
@@ -397,7 +486,10 @@ final class HotkeyMonitor {
             if readClipboardModifierPending, let readClipboardSpec, readClipboardSpec.isModifierOnly {
                 if !readClipboardSpec.modifiersMatch(event.flags) {
                     readClipboardModifierPending = false
-                    if !pressedMore {
+                    if !pressedMore,
+                        readClipboardTaps.register(
+                            at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
+                    {
                         onReadClipboardToggle?()
                     }
                 }
@@ -406,8 +498,14 @@ final class HotkeyMonitor {
             // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
             guard pressedMore else { return shouldSwallowFn }
             if let match = specs.first(where: { $0.isModifierOnly && $0.modifiersMatch(event.flags) }) {
-                held = match
-                onDown?(match)
+                var tracker = dictationTaps[match.description] ?? TapTracker()
+                let triggered = tracker.register(
+                    at: now(), required: match.tapCount, window: Self.multiTapWindow)
+                dictationTaps[match.description] = tracker
+                if triggered {
+                    held = match
+                    onDown?(match)
+                }
                 if match.requiredModifiers == HotkeySpec.fn && isFnKey && otherMods == 0 && swallowsStandaloneFn {
                     swallowedFnDown = true
                     return true
@@ -422,8 +520,15 @@ final class HotkeyMonitor {
             return shouldSwallowFn
 
         case .keyDown:
-            if meetingModifierPending { meetingModifierPending = false }
-            if readClipboardModifierPending { readClipboardModifierPending = false }
+            if meetingModifierPending {
+                meetingModifierPending = false
+                meetingTaps.reset()
+            }
+            if readClipboardModifierPending {
+                readClipboardModifierPending = false
+                readClipboardTaps.reset()
+            }
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             if let meetingHeldKeyCode {
                 if keyCode == meetingHeldKeyCode { return true }
             }
@@ -431,16 +536,29 @@ final class HotkeyMonitor {
                 if keyCode == readClipboardHeldKeyCode { return true }
             }
             if let meetingSpec, meetingSpec.keyCode == keyCode, meetingSpec.modifiersMatch(event.flags) {
-                meetingHeldKeyCode = keyCode
-                onMeetingToggle?()
-                return true
+                if !isRepeat,
+                    meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow)
+                {
+                    meetingHeldKeyCode = keyCode
+                    onMeetingToggle?()
+                    return true
+                }
+                // For multi-tap shortcuts, pass earlier presses through untouched.
+                return meetingSpec.tapCount == 1
             }
             if let readClipboardSpec, readClipboardSpec.keyCode == keyCode,
                 readClipboardSpec.modifiersMatch(event.flags)
             {
-                readClipboardHeldKeyCode = keyCode
-                onReadClipboardToggle?()
-                return true
+                if !isRepeat,
+                    readClipboardTaps.register(
+                        at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
+                {
+                    readClipboardHeldKeyCode = keyCode
+                    onReadClipboardToggle?()
+                    return true
+                }
+                // Lets the first ⌘C in "2× ⌘C" copy normally to the clipboard before the 2nd press reads it.
+                return readClipboardSpec.tapCount == 1
             }
             if keyCode == 53, onEscape?() == true { return true }
             if let held {
@@ -456,11 +574,20 @@ final class HotkeyMonitor {
                 return false
             }
             guard let match = specs.first(where: { $0.keyCode == keyCode && $0.modifiersMatch(event.flags) }) else {
+                // An unrelated key breaks any pending modifier multi-tap streak.
+                dictationTaps.removeAll()
                 return false
             }
-            held = match
-            onDown?(match)
-            return true
+            guard !isRepeat else { return match.tapCount == 1 }
+            var tracker = dictationTaps[match.description] ?? TapTracker()
+            let triggered = tracker.register(at: now(), required: match.tapCount, window: Self.multiTapWindow)
+            dictationTaps[match.description] = tracker
+            if triggered {
+                held = match
+                onDown?(match)
+                return true
+            }
+            return match.tapCount == 1
 
         case .keyUp:
             if let meetingHeldKeyCode, keyCode == meetingHeldKeyCode {
@@ -481,30 +608,50 @@ final class HotkeyMonitor {
             return true
 
         case .otherMouseDown:
-            if meetingModifierPending { meetingModifierPending = false }
-            if readClipboardModifierPending { readClipboardModifierPending = false }
+            if meetingModifierPending {
+                meetingModifierPending = false
+                meetingTaps.reset()
+            }
+            if readClipboardModifierPending {
+                readClipboardModifierPending = false
+                readClipboardTaps.reset()
+            }
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             if let meetingHeldMouseButton, meetingHeldMouseButton == button { return true }
             if let readClipboardHeldMouseButton, readClipboardHeldMouseButton == button { return true }
             if let meetingSpec, meetingSpec.mouseButton == button, meetingSpec.modifiersMatch(event.flags) {
-                meetingHeldMouseButton = button
-                onMeetingToggle?()
-                return true
+                if meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow) {
+                    meetingHeldMouseButton = button
+                    onMeetingToggle?()
+                    return true
+                }
+                return meetingSpec.tapCount == 1
             }
             if let readClipboardSpec, readClipboardSpec.mouseButton == button,
                 readClipboardSpec.modifiersMatch(event.flags)
             {
-                readClipboardHeldMouseButton = button
-                onReadClipboardToggle?()
-                return true
+                if readClipboardTaps.register(
+                    at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
+                {
+                    readClipboardHeldMouseButton = button
+                    onReadClipboardToggle?()
+                    return true
+                }
+                return readClipboardSpec.tapCount == 1
             }
             if let held { return held.mouseButton == button }
             guard let match = specs.first(where: { $0.mouseButton == button && $0.modifiersMatch(event.flags) }) else {
                 return false
             }
-            held = match
-            onDown?(match)
-            return true
+            var tracker = dictationTaps[match.description] ?? TapTracker()
+            let triggered = tracker.register(at: now(), required: match.tapCount, window: Self.multiTapWindow)
+            dictationTaps[match.description] = tracker
+            if triggered {
+                held = match
+                onDown?(match)
+                return true
+            }
+            return match.tapCount == 1
 
         case .otherMouseUp:
             let button = event.getIntegerValueField(.mouseEventButtonNumber)

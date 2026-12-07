@@ -11,6 +11,8 @@ final class HUD {
         case transcribing
         /// Reading text aloud via local TTS. Shows live output waveform + pause/play, speed, and stop controls.
         case speaking(paused: Bool = false, rate: Float = 1.0)
+        /// No text input was focused and auto-copy is off; lets the user copy with one click.
+        case copyPrompt(text: String)
         case message(symbol: String, title: String, detail: String? = nil)
     }
 
@@ -44,12 +46,31 @@ final class HUD {
         set { model.onSwitchToMeeting = newValue }
     }
 
+    /// Called when the user clicks "Copy" on a no-text-field copy prompt pill.
+    var onCopyPromptText: ((String) -> Void)? {
+        get { model.onCopyPromptText }
+        set { model.onCopyPromptText = newValue }
+    }
+
+    /// Called when the user dismisses a no-text-field copy prompt pill.
+    var onDismissCopyPrompt: (() -> Void)? {
+        get { model.onDismissCopyPrompt }
+        set { model.onDismissCopyPrompt = newValue }
+    }
+
     /// Optional content to restore instead of hiding when idle (e.g. an active or paused narration).
     var idleFallback: (() -> Content?)?
 
     var isShowingMessage: Bool {
         if case .message = model.content { return true }
         return false
+    }
+
+    var isShowingOverlay: Bool {
+        switch model.content {
+        case .message, .copyPrompt: return true
+        default: return false
+        }
     }
 
     private let model = HUDModel()
@@ -86,7 +107,7 @@ final class HUD {
         // Clicks pass through the pill except when it has interactive buttons.
         let isInteractive: Bool
         switch content {
-        case .listening(handsFree: true, _), .speaking:
+        case .listening(handsFree: true, _), .speaking, .copyPrompt:
             isInteractive = true
         case .listening(handsFree: false, _), .transcribing, .message:
             isInteractive = false
@@ -98,6 +119,12 @@ final class HUD {
     /// Shows a short message, then fades out.
     func flash(symbol: String, _ title: String, detail: String? = nil, for duration: TimeInterval = 1.6) {
         show(.message(symbol: symbol, title: title, detail: detail))
+        hide(after: duration)
+    }
+
+    /// Shows an interactive one-click Copy chip when no text input is focused and auto-copy is off.
+    func showCopyPrompt(text: String, for duration: TimeInterval = 6.5) {
+        show(.copyPrompt(text: text))
         hide(after: duration)
     }
 
@@ -140,6 +167,8 @@ final class HUDModel: ObservableObject {
     var onToggleSpeakerPause: (() -> Void)?
     var onCycleSpeakerRate: (() -> Void)?
     var onSwitchToMeeting: (() -> Void)?
+    var onCopyPromptText: ((String) -> Void)?
+    var onDismissCopyPrompt: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
 }
@@ -239,6 +268,16 @@ private struct Pill: View {
                     .padding(.trailing, -8)
                     .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
+            case .copyPrompt(let text):
+                HStack(spacing: 5) {
+                    CopyPromptActionButton(text: text) {
+                        model.onCopyPromptText?(text)
+                    }
+                    CopyPromptDismissButton(ink: ink) {
+                        model.onDismissCopyPrompt?()
+                    }
+                }
+                .padding(.horizontal, -8)
             case .message(let symbol, let title, let detail):
                 Image(systemName: symbol)
                     .font(.system(size: 11.5, weight: .semibold))
@@ -292,6 +331,59 @@ private struct ContinueAsMeetingButton: View {
         .onHover { hovering = $0 }
         .help("Continue as Meeting Note")
         .accessibilityLabel("Continue as meeting note")
+    }
+}
+
+/// Copies dictated text on demand when no text field was focused and auto-copy is off.
+private struct CopyPromptActionButton: View {
+    let text: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let preview = text.count > 48 ? String(text.prefix(47)) + "…" : text
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "doc.on.clipboard.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Copy to clipboard")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 22)
+            .background(Capsule().fill(Palette.accent.opacity(hovering ? 0.92 : 1.0)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Copy “\(preview)” to clipboard")
+        .accessibilityLabel("Copy to clipboard")
+    }
+}
+
+private struct CopyPromptDismissButton: View {
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().fill(ink.opacity(hovering ? 0.16 : 0.08))
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(ink.opacity(hovering ? 0.9 : 0.55))
+            }
+            .frame(width: 20, height: 20)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Dismiss")
+        .accessibilityLabel("Dismiss")
     }
 }
 

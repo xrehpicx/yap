@@ -168,6 +168,58 @@ final class ConfigTests: XCTestCase {
         let defaults = try decode("{}")
         XCTAssertNil(defaults.readClipboardHotkey)
         XCTAssertEqual(defaults.speechRate, 1.0, accuracy: 0.001)
+        XCTAssertTrue(defaults.autoCopyWhenNoField)
+
+        let noAutoCopy = try decode(#"{"autoCopyWhenNoField": false}"#)
+        XCTAssertFalse(noAutoCopy.autoCopyWhenNoField)
+    }
+
+    @MainActor
+    func testAppStoreUndoAndRedoForSettingsAndModelChanges() {
+        var applied: [Config] = []
+        var selectedModels: [ModelID] = []
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.onApplyConfig = { applied.append($0) }
+        store.onSelectModel = { model in
+            selectedModels.append(model)
+            store.config.model = model.rawValue
+        }
+
+        // Toggle a setting -> Undo -> Redo.
+        XCTAssertTrue(store.config.format)
+        store.updateConfig { $0.format = false }
+        XCTAssertFalse(store.config.format)
+        XCTAssertTrue(store.undoManager.canUndo)
+
+        store.undoManager.undo()
+        XCTAssertTrue(store.config.format)
+        XCTAssertTrue(store.undoManager.canRedo)
+
+        store.undoManager.redo()
+        XCTAssertFalse(store.config.format)
+        XCTAssertEqual(applied.count, 3)
+
+        // Model switch -> Undo -> Redo.
+        store.selectModel(.fluidMini)
+        XCTAssertEqual(store.config.model, ModelID.fluidMini.rawValue)
+        store.undoManager.undo()
+        XCTAssertEqual(store.config.model, ModelID.fluidPro.rawValue)
+        store.undoManager.redo()
+        XCTAssertEqual(store.config.model, ModelID.fluidMini.rawValue)
+        XCTAssertEqual(selectedModels, [.fluidMini, .fluidPro, .fluidMini])
+
+        // Home stats header style -> Undo -> Redo across all 10 styles.
+        XCTAssertEqual(HomeStatsStyle.allCases.count, 10)
+        let originalStyle = store.homeStatsStyle
+        let nextStyle: HomeStatsStyle = originalStyle == .waveform ? .telemetry : .waveform
+        store.setHomeStatsStyle(nextStyle)
+        XCTAssertEqual(store.homeStatsStyle, nextStyle)
+        store.undoManager.undo()
+        XCTAssertEqual(store.homeStatsStyle, originalStyle)
+        store.undoManager.redo()
+        XCTAssertEqual(store.homeStatsStyle, nextStyle)
+        // Restore UserDefaults so tests leave user preference untouched.
+        store.setHomeStatsStyle(originalStyle)
     }
 
     private func decode(_ json: String) throws -> Config {

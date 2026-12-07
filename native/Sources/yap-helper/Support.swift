@@ -162,6 +162,9 @@ struct Config: Codable, Equatable {
     /// with app-aware tone. Off by default to preserve ~0–20 ms instant paste.
     var localPolish = false
     var restoreClipboard = true
+    /// When no text input is focused in Auto mode, copy dictated text to the clipboard automatically.
+    /// When false, leaves the clipboard untouched and shows an interactive Copy button on the HUD pill.
+    var autoCopyWhenNoField = true
     var trailingSpace = true
     var sounds = true
     var hud = true
@@ -221,6 +224,7 @@ struct Config: Codable, Equatable {
         format = decode(Bool.self, forKey: .format, default: format)
         localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
         restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
+        autoCopyWhenNoField = decode(Bool.self, forKey: .autoCopyWhenNoField, default: autoCopyWhenNoField)
         trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)
         hud = decode(Bool.self, forKey: .hud, default: hud)

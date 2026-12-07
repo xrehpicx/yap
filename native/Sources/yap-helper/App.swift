@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationSpanStartUptime: TimeInterval?
     private var ttsSpanStartUptime: TimeInterval?
     private var narrationInterruption = NarrationInterruptionTracker()
+    private var pendingDeliveryProbeTake: Int?
     private var loadTask: Task<Void, Error>?
     private var loadGeneration = 0
     private var hotkey: HotkeyMonitor!
@@ -155,6 +156,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
+        hud.onCopyPromptText = { [weak self] text in
+            guard let self else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            if self.config.hud {
+                self.hud.flash(symbol: "checkmark.circle.fill", "Copied", detail: "⌘V to paste", for: 1.5)
+            }
+        }
+        hud.onDismissCopyPrompt = { [weak self] in
+            self?.hud.hide()
+        }
         hud.idleFallback = { [weak self] in
             guard let self, self.config.hud, self.phase.isIdle, self.speaker.isSpeaking else { return nil }
             return .speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate)
@@ -261,7 +273,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func setupStoreAndWindow() {
         let store = AppStore(config: config, state: state)
-        store.onTogglePaused = { [weak self] paused in self?.setPaused(paused) }
+        store.onTogglePaused = { [weak self] paused in
+            guard let self else { return }
+            let previous = self.config.paused
+            guard previous != paused else { return }
+            self.store?.undoManager.registerUndo(withTarget: self) { target in
+                target.store?.onTogglePaused?(previous)
+            }
+            self.store?.undoManager.setActionName(paused ? "Turn Yap Off" : "Turn Yap On")
+            self.setPaused(paused)
+        }
         store.onApplyConfig = { [weak self] next in self?.applyConfig(next) }
         store.onSelectModel = { [weak self] model in self?.switchModel(to: model) }
         store.onSuspendHotkey = { [weak self] suspended in self?.setHotkeySuspended(suspended) }
@@ -286,7 +307,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.renameMeetingSpeaker(id: id, speakerId: spk, displayName: name)
         }
         store.onRenameMeetingTitle = { [weak self] id, title in
-            self?.renameMeetingTitle(id: id, title: title)
+            guard let self else { return }
+            let previous = self.store?.meetingSessions.first(where: { $0.id == id })?.title
+                ?? self.store?.selectedMeetingDocument?.title
+            if let previous, previous != title {
+                self.store?.undoManager.registerUndo(withTarget: self) { target in
+                    target.store?.onRenameMeetingTitle?(id, previous)
+                }
+                self.store?.undoManager.setActionName("Rename Meeting")
+            }
+            self.renameMeetingTitle(id: id, title: title)
         }
         store.onGenerateMeetingTitle = { [weak self] id in
             self?.regenerateMeetingTitle(id: id)
@@ -301,7 +331,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.meetingController.ensureModelsReadyInBackground()
         }
         store.onSaveSpeakerProfile = { [weak self] oldName, newName, role, notes, colorHex in
-            self?.saveSpeakerProfile(oldName: oldName, newName: newName, role: role, notes: notes, colorHex: colorHex)
+            guard let self else { return }
+            let existing = oldName.flatMap { targetName in
+                self.store?.speakerProfiles.first(where: {
+                    $0.name.caseInsensitiveCompare(targetName) == .orderedSame
+                })
+            }
+            if let existing {
+                let prevName = existing.name
+                let prevRole = existing.role
+                let prevNotes = existing.notes
+                let prevColor = existing.colorHex
+                self.store?.undoManager.registerUndo(withTarget: self) { target in
+                    target.store?.onSaveSpeakerProfile?(newName, prevName, prevRole, prevNotes, prevColor)
+                }
+                self.store?.undoManager.setActionName("Edit Speaker")
+            }
+            self.saveSpeakerProfile(oldName: oldName, newName: newName, role: role, notes: notes, colorHex: colorHex)
         }
         store.onClearSpeakerVoiceprint = { [weak self] name in
             self?.clearSpeakerVoiceprint(name: name)
@@ -343,7 +389,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 store.updateStatus = status
             }
             updater.onOpenUpdateUI = { [weak self] in self?.revealUpdates() }
-            updater.canInstallNow = { [weak self] in self?.phase.isIdle ?? true }
+            updater.canInstallNow = { [weak self] in
+                guard let self else { return true }
+                return self.phase.isIdle
+                    && !self.meetingController.isRecording
+                    && !self.meetingController.isFinalizing
+            }
             updater.start(checkForUpdates: checks, autoUpdate: auto)
         }
     }
@@ -1553,8 +1604,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
         let send = config.sendsReturn(in: sendBundleID)
+        let deliveryTake = self.take
         let insertStart = CFAbsoluteTimeGetCurrent()
-        let result = Inserter.deliver(text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared)
+        let result = Inserter.deliver(
+            text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared
+        ) { [weak self] resolvedDelivery in
+            guard let self else { return }
+            if self.pendingDeliveryProbeTake == deliveryTake {
+                self.pendingDeliveryProbeTake = nil
+            }
+            Log.info("delivery probe resolved → \(resolvedDelivery.rawValue)")
+            guard self.take == deliveryTake, self.phase.isIdle else { return }
+            switch resolvedDelivery {
+            case .copied:
+                if self.config.hud {
+                    self.hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 2.2)
+                }
+            case .notInserted:
+                if self.config.hud {
+                    self.hud.showCopyPrompt(text: text)
+                }
+            case .pasted, .pastedAndCopied, .probing:
+                self.hud.hide()
+                if self.config.learnFromEdits && !send {
+                    self.editObserver.beginWatching(pastedText: text) { [weak self] corrections in
+                        self?.handleLearnedCorrections(corrections)
+                    }
+                }
+            }
+        }
         let insertMs = max(0, (CFAbsoluteTimeGetCurrent() - insertStart) * 1000.0)
         let keyUpTotalMs = max(0, Date().timeIntervalSince(keyUpAt) * 1000.0)
         let delivery = result.delivery
@@ -1579,9 +1657,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.lastDictation = LastDictation(text: text, at: Date())
             if config.history { store?.reloadHistory() }
         }
-        if delivery == .copied {
-            hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste")
-        } else {
+        switch delivery {
+        case .copied:
+            pendingDeliveryProbeTake = nil
+            if config.hud {
+                hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 2.2)
+            }
+        case .notInserted:
+            pendingDeliveryProbeTake = nil
+            if config.hud {
+                hud.showCopyPrompt(text: text)
+            }
+        case .probing:
+            pendingDeliveryProbeTake = deliveryTake
+        case .pasted, .pastedAndCopied:
+            pendingDeliveryProbeTake = nil
             hud.hide()
             if config.learnFromEdits && !sent {
                 editObserver.beginWatching(pastedText: text) { [weak self] corrections in
@@ -2088,17 +2178,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func restoreNarrationAfterDictation() {
         let action = narrationInterruption.endDictation(isSpeaking: speaker.isSpeaking)
+        let deferHUD = hud.isShowingOverlay || pendingDeliveryProbeTake == self.take
         switch action {
         case .none:
             break
         case .resumePlaying:
             speaker.setPaused(false, notify: false)
             syncTTSSpan()
-            if config.hud && phase.isIdle && !hud.isShowingMessage {
+            if config.hud && phase.isIdle && !deferHUD {
                 hud.show(.speaking(paused: false, rate: speaker.playbackRate))
             }
         case .showPaused:
-            if config.hud && phase.isIdle && !hud.isShowingMessage {
+            if config.hud && phase.isIdle && !deferHUD {
                 hud.show(.speaking(paused: true, rate: speaker.playbackRate))
             }
         }

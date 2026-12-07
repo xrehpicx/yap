@@ -17,6 +17,7 @@ final class HUDPreviewTests: XCTestCase {
             ("transcribing", .transcribing),
             ("speaking", .speaking(paused: false, rate: 1.0)),
             ("speaking-paused-fast", .speaking(paused: true, rate: 1.5)),
+            ("copy-prompt", .copyPrompt(text: "Let's ship v0.1.15 with all the narration and HUD fixes today.")),
             ("copied", .message(symbol: "doc.on.clipboard.fill", title: "Copied", detail: "⌘V to paste")),
             ("no-speech", .message(symbol: "waveform.slash", title: "Didn’t catch that")),
         ]

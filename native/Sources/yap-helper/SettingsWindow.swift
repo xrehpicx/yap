@@ -51,7 +51,7 @@ final class AppStore: ObservableObject {
             case "meetings": return .meetings
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements": return .vocabulary
-            case "updates", "general", "feedback", "app": return .general
+            case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
             default: return nil
             }
         }
@@ -59,6 +59,11 @@ final class AppStore: ObservableObject {
 
     @Published var selectedTab: Tab = .home
     @Published var selectedSettingsCategory: SettingsCategory = .shortcuts
+    @Published var homeStatsStyle: HomeStatsStyle =
+        UserDefaults.standard.string(forKey: HomeStatsStyle.storageKey).flatMap(HomeStatsStyle.init(rawValue:)) ?? .timeline
+    @Published var showsHomeStats: Bool =
+        UserDefaults.standard.object(forKey: HomeStatsStyle.visibilityKey) as? Bool ?? true
+    let undoManager = UndoManager()
     @Published var config: Config
     @Published var state: DaemonState
     @Published var phaseLabel: String = "Starting…"
@@ -344,20 +349,70 @@ final class AppStore: ObservableObject {
     }
 
     func setLoginItem(_ enabled: Bool) {
+        let previous = loginItemEnabled
         if let error = LoginItem.setEnabled(enabled) {
             loginItemNote = error.localizedDescription
         } else {
             loginItemNote = nil
+            if previous != enabled {
+                undoManager.registerUndo(withTarget: self) { target in
+                    target.setLoginItem(previous)
+                }
+                undoManager.setActionName("Start at Login")
+            }
         }
         loginItemEnabled = LoginItem.isEnabled
     }
 
     func updateConfig(_ mutate: (inout Config) -> Void) {
+        let previous = config
         var next = config
         mutate(&next)
-        guard next != config else { return }
+        guard next != previous else { return }
+        applyConfigWithUndo(next, previous: previous)
+    }
+
+    private func applyConfigWithUndo(_ next: Config, previous: Config) {
+        undoManager.registerUndo(withTarget: self) { target in
+            target.applyConfigWithUndo(previous, previous: next)
+        }
+        undoManager.setActionName("Settings Change")
         config = next
         onApplyConfig?(next)
+    }
+
+    func selectModel(_ model: ModelID) {
+        let previous = ModelID(rawValue: config.model)
+        guard previous != model else { return }
+        if let previous {
+            undoManager.registerUndo(withTarget: self) { target in
+                target.selectModel(previous)
+            }
+            undoManager.setActionName("Switch Model")
+        }
+        onSelectModel?(model)
+    }
+
+    func setHomeStatsStyle(_ style: HomeStatsStyle) {
+        let previous = homeStatsStyle
+        guard previous != style else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.setHomeStatsStyle(previous)
+        }
+        undoManager.setActionName("Home Summary Style")
+        homeStatsStyle = style
+        UserDefaults.standard.set(style.rawValue, forKey: HomeStatsStyle.storageKey)
+    }
+
+    func setShowsHomeStats(_ shown: Bool) {
+        let previous = showsHomeStats
+        guard previous != shown else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.setShowsHomeStats(previous)
+        }
+        undoManager.setActionName(shown ? "Show Today’s Summary" : "Hide Today’s Summary")
+        showsHomeStats = shown
+        UserDefaults.standard.set(shown, forKey: HomeStatsStyle.visibilityKey)
     }
 
     /// The banner under the top bar: shown while a release is on offer or on its way in, unless
@@ -659,7 +714,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     /// The bare window: glass all the way to the edges, with the traffic lights over it.
     static func makeWindow() -> NSWindow {
-        let window = NSWindow(
+        let window = YapMainWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -680,6 +735,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return window
     }
 
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
+        store.undoManager
+    }
+
     func windowWillClose(_ notification: Notification) {
         onVisibilityChange(false)
         // Release SwiftUI hosting tree, layers, and history cache while Yap runs in the menu bar.
@@ -695,6 +754,36 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         store.refreshSystemChecks()
         store.reloadHistory()
         store.reloadMeetings()
+    }
+}
+
+/// Main window subclass that routes ⌘Z / ⇧⌘Z to `AppStore.undoManager` whenever a text field
+/// isn't actively handling its own field-editor undo stack.
+private final class YapMainWindow: NSWindow {
+    @objc func undo(_ sender: Any?) {
+        undoManager?.undo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        undoManager?.redo()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(undo(_:)) {
+            guard let um = undoManager else { return false }
+            if let menuItem = item as? NSMenuItem {
+                menuItem.title = um.canUndo ? um.undoMenuItemTitle : "Undo"
+            }
+            return um.canUndo
+        }
+        if item.action == #selector(redo(_:)) {
+            guard let um = undoManager else { return false }
+            if let menuItem = item as? NSMenuItem {
+                menuItem.title = um.canRedo ? um.redoMenuItemTitle : "Redo"
+            }
+            return um.canRedo
+        }
+        return super.validateUserInterfaceItem(item)
     }
 }
 
@@ -1533,15 +1622,16 @@ private struct HomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if showsLibraryDashboard {
-                DayActivityRibbon(store: store) { meetingId in
+            if showsLibraryDashboard && store.showsHomeStats {
+                HomeStatsHeader(store: store, style: store.homeStatsStyle) { meetingId in
                     store.showingSpeakerProfiles = false
                     store.viewingLiveMeeting = false
                     store.selectMeeting(id: meetingId)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .transition(.opacity)
             }
 
             HStack(spacing: 0) {
@@ -1615,6 +1705,8 @@ private struct HomeView: View {
                 bottomBar
             }
         }
+        .animation(.snappy(duration: 0.24), value: store.homeStatsStyle)
+        .animation(.snappy(duration: 0.2), value: store.showsHomeStats)
     }
 
     @ViewBuilder private var action: some View {
@@ -1746,7 +1838,7 @@ private struct HomeModePickerPopover: View {
                         showUnderlyingName: true,
                         selected: store.config.model == model.rawValue
                     ) {
-                        store.onSelectModel?(model)
+                        store.selectModel(model)
                         onDismiss()
                     }
                 }
@@ -1785,7 +1877,7 @@ private struct HomeModePickerPopover: View {
                             showUnderlyingName: false,
                             selected: store.config.model == model.rawValue
                         ) {
-                            store.onSelectModel?(model)
+                            store.selectModel(model)
                             onDismiss()
                         }
                     }
@@ -2657,6 +2749,7 @@ private struct SettingsView: View {
     @State private var newPhrase = ""
     @State private var newReplacement = ""
     @State private var showMoreModels = false
+    @State private var searchQuery = ""
     @Environment(\.colorScheme) private var scheme
 
     private let presets: [(label: String, spec: String)] = [
@@ -2667,6 +2760,49 @@ private struct SettingsView: View {
         ("⌃⌥Space", "ctrl+opt+space"),
         ("F18", "f18"),
     ]
+
+    private struct SearchEntry: Identifiable {
+        let id: String
+        let sectionID: String
+        let title: String
+        let keywords: String
+        let category: AppStore.SettingsCategory
+    }
+
+    private static let searchCatalog: [SearchEntry] = [
+        SearchEntry(id: "hotkey-key", sectionID: "hotkey", title: "Dictation key & presets", keywords: "hotkey shortcut fn option command space f18 trigger hold toggle hands-free", category: .shortcuts),
+        SearchEntry(id: "hotkey-meeting", sectionID: "hotkey", title: "Meeting toggle shortcut", keywords: "meeting record hotkey shortcut keybind", category: .shortcuts),
+        SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
+        SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
+        SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
+        SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections", category: .dictation),
+        SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
+        SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
+        SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
+        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker", category: .meetings),
+        SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
+        SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
+        SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
+        SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
+    ]
+
+    private var trimmedSearch: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var searchMatches: [SearchEntry] {
+        let q = trimmedSearch.lowercased()
+        guard !q.isEmpty else { return [] }
+        let tokens = q.split(separator: " ").map(String.init)
+        return Self.searchCatalog.filter { entry in
+            let hay = "\(entry.title) \(entry.keywords) \(entry.category.title)".lowercased()
+            return tokens.allSatisfy { hay.contains($0) }
+        }
+    }
+
+    private var matchingSectionIDs: Set<String> {
+        Set(searchMatches.map(\.sectionID))
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2680,23 +2816,53 @@ private struct SettingsView: View {
                 let horizontalInset = max(0, (geo.size.width - 560) / 2)
                 ScrollViewReader { proxy in
                     Form {
-                        switch store.selectedSettingsCategory {
-                        case .shortcuts:
-                            hotkeySection.id("hotkey")
-                        case .models:
-                            modelSection.id("model")
-                        case .dictation:
-                            textSection.id("text")
-                            autoSendSection.id("autosend")
-                        case .vocabulary:
-                            vocabularySection.id("vocabulary")
-                            replacementsSection.id("replacements")
-                        case .meetings:
-                            meetingsSection.id("meetings")
-                        case .general:
-                            feedbackSection.id("feedback")
-                            updatesSection.id(Self.updatesAnchor)
-                            appSection.id("app")
+                        if !trimmedSearch.isEmpty {
+                            let ids = matchingSectionIDs
+                            if ids.isEmpty {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 22, weight: .light))
+                                        .foregroundStyle(.tertiary)
+                                    Text("No settings match “\(trimmedSearch)”")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                                .listRowBackground(Color.clear)
+                            } else {
+                                if ids.contains("hotkey") { hotkeySection.id("hotkey") }
+                                if ids.contains("model") { modelSection.id("model") }
+                                if ids.contains("text") { textSection.id("text") }
+                                if ids.contains("autosend") { autoSendSection.id("autosend") }
+                                if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
+                                if ids.contains("replacements") { replacementsSection.id("replacements") }
+                                if ids.contains("meetings") { meetingsSection.id("meetings") }
+                                if ids.contains("homeHeader") { homeSection.id("homeHeader") }
+                                if ids.contains("feedback") { feedbackSection.id("feedback") }
+                                if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
+                                if ids.contains("app") { appSection.id("app") }
+                            }
+                        } else {
+                            switch store.selectedSettingsCategory {
+                            case .shortcuts:
+                                hotkeySection.id("hotkey")
+                            case .models:
+                                modelSection.id("model")
+                            case .dictation:
+                                textSection.id("text")
+                                autoSendSection.id("autosend")
+                            case .vocabulary:
+                                vocabularySection.id("vocabulary")
+                                replacementsSection.id("replacements")
+                            case .meetings:
+                                meetingsSection.id("meetings")
+                            case .general:
+                                homeSection.id("homeHeader")
+                                feedbackSection.id("feedback")
+                                updatesSection.id(Self.updatesAnchor)
+                                appSection.id("app")
+                            }
                         }
                     }
                     .formStyle(.grouped)
@@ -2712,21 +2878,70 @@ private struct SettingsView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(AppStore.SettingsCategory.allCases) { category in
-                SettingsSidebarRow(
-                    category: category,
-                    selected: store.selectedSettingsCategory == category,
-                    badgeCount: badgeCount(for: category),
-                    showAttentionDot: showsAttentionDot(for: category)
-                ) {
-                    store.selectedSettingsCategory = category
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                TextField("Search", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear settings search")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Surface.control(scheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+            )
+
+            if !trimmedSearch.isEmpty {
+                let matchedCategories = Set(searchMatches.map(\.category))
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(AppStore.SettingsCategory.allCases.filter { matchedCategories.contains($0) }) { category in
+                        SettingsSidebarRow(
+                            category: category,
+                            selected: false,
+                            badgeCount: nil,
+                            showAttentionDot: false
+                        ) {
+                            store.selectedSettingsCategory = category
+                            searchQuery = ""
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(AppStore.SettingsCategory.allCases) { category in
+                        SettingsSidebarRow(
+                            category: category,
+                            selected: store.selectedSettingsCategory == category,
+                            badgeCount: badgeCount(for: category),
+                            showAttentionDot: showsAttentionDot(for: category)
+                        ) {
+                            store.selectedSettingsCategory = category
+                        }
+                    }
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .frame(width: 168, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
@@ -2837,6 +3052,7 @@ private struct SettingsView: View {
             LabeledContent {
                 HotkeyKeysField(
                     keys: hotkeys.map { (try? HotkeySpec.parse($0))?.displayName ?? $0 },
+                    rawSpecs: hotkeys,
                     canAdd: store.canAddHotkey,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, index in store.setHotkey(spec, at: index) },
@@ -2875,6 +3091,7 @@ private struct SettingsView: View {
             LabeledContent {
                 HotkeyKeysField(
                     keys: store.meetingHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingHotkey.map { [$0] } ?? [],
                     canAdd: store.meetingHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
@@ -2890,6 +3107,7 @@ private struct SettingsView: View {
             LabeledContent {
                 HotkeyKeysField(
                     keys: store.readClipboardHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.readClipboardHotkey.map { [$0] } ?? [],
                     canAdd: store.readClipboardHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
@@ -2899,7 +3117,7 @@ private struct SettingsView: View {
                 )
             } label: {
                 Text("Read clipboard")
-                Text("Read copied text aloud, or stop if already speaking")
+                Text("Read copied text aloud, or stop if already speaking (try 2× ⌘C)")
             }
         } header: {
             Text("Hotkey")
@@ -2935,7 +3153,7 @@ private struct SettingsView: View {
                     phase: store.state.phase,
                     measured: store.modelMeasuredStats[model.rawValue]
                 ) {
-                    store.onSelectModel?(model)
+                    store.selectModel(model)
                 }
             }
 
@@ -2955,7 +3173,7 @@ private struct SettingsView: View {
                         phase: store.state.phase,
                         measured: store.modelMeasuredStats[model.rawValue]
                     ) {
-                        store.onSelectModel?(model)
+                        store.selectModel(model)
                     }
                 }
             } label: {
@@ -2992,6 +3210,13 @@ private struct SettingsView: View {
                 Text(deliveryNote)
             }
 
+            if store.config.paste == .auto {
+                Toggle(isOn: binding(\.autoCopyWhenNoField)) {
+                    Text("Auto-copy when no text field is focused")
+                    Text("When off, leaves your clipboard untouched and shows a Copy button on the pill.")
+                }
+            }
+
             Toggle(isOn: binding(\.format)) {
                 Text("Tidy up what I say")
                 Text("Drops filler words, follows “new line” and “scratch that”, and numbers spoken lists.")
@@ -3022,9 +3247,34 @@ private struct SettingsView: View {
 
     private var deliveryNote: String {
         switch store.config.paste {
-        case .auto: return "Pastes into text fields, and copies when nothing is being edited."
+        case .auto:
+            return store.config.autoCopyWhenNoField
+                ? "Pastes into text fields, and copies when nothing is being edited."
+                : "Pastes into text fields, and offers a Copy button when nothing is being edited."
         case .always: return "Presses ⌘V wherever you are."
         case .clipboard: return "Copies, and leaves the pasting to you."
+        }
+    }
+
+    private var homeSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { store.showsHomeStats },
+                set: { store.setShowsHomeStats($0) }
+            )) {
+                Text("Show today’s summary")
+                Text("Words, dictations, and meetings above your lists on Home.")
+            }
+            HomeStatsStylePicker(
+                selection: Binding(
+                    get: { store.homeStatsStyle },
+                    set: { store.setHomeStatsStyle($0) }
+                )
+            )
+            .disabled(!store.showsHomeStats)
+            .opacity(store.showsHomeStats ? 1 : 0.45)
+        } header: {
+            Text("Home")
         }
     }
 
@@ -3660,10 +3910,12 @@ private struct AppIconView: View {
 // MARK: - Hotkey recorder
 
 /// Every dictation key on one line, like a shortcut field: click a key to change it, hover it
-/// for × (or right-click it) to remove it, and + to add another.
+/// for × (or right-click it) to remove it or switch 1×/2×/3× tap count, and + to add another.
 private struct HotkeyKeysField: View {
     /// Display names, the main key first.
     let keys: [String]
+    /// Canonical raw spec strings matching `keys`, used to toggle 1× / 2× / 3× via context menu.
+    var rawSpecs: [String] = []
     let canAdd: Bool
     var allowEmpty: Bool = false
     var emptyAddLabel: String? = nil
@@ -3675,25 +3927,47 @@ private struct HotkeyKeysField: View {
     @State private var target: Int??
     @State private var monitor: Any?
     @State private var pendingModifiers: [String] = []
+    @State private var capturedBaseSpec: String?
+    @State private var capturedTapCount: Int = 0
+    @State private var commitWork: DispatchWorkItem?
     @Environment(\.controlActiveState) private var activeState
 
     private var isRecording: Bool { target != nil }
 
+    private var recordingPrompt: String {
+        if let base = capturedBaseSpec {
+            let display = (try? HotkeySpec.parse(base))?.displayName ?? base
+            if capturedTapCount == 1 {
+                return "\(display) — tap again for 2×"
+            } else {
+                return "2× \(display) — tap again for 3×"
+            }
+        }
+        return "Press key or click (tap twice for 2×)"
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            if let target {
-                Text(target == nil ? "Press a key or mouse button" : "Press a new key or mouse button")
-                    .font(.system(size: 12))
+            if target != nil {
+                Text(recordingPrompt)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(Palette.accent)
+                    .lineLimit(1)
                     .padding(.trailing, 8)
                 Button("Cancel") { stopRecording() }
                     .controlSize(.small)
             } else {
                 ForEach(Array(keys.enumerated()), id: \.offset) { index, label in
+                    let raw = index < rawSpecs.count ? rawSpecs[index] : nil
+                    let parsed = raw.flatMap { try? HotkeySpec.parse($0) }
                     HotkeyToken(
                         label: label,
+                        tapCount: parsed?.tapCount ?? 1,
                         removable: allowEmpty || keys.count > 1,
                         onChange: { startRecording(index) },
+                        onSetTapCount: parsed.map { spec in
+                            { count in onRecorded(spec.withTapCount(count), index) }
+                        },
                         onRemove: { onRemove(index) }
                     )
                 }
@@ -3711,7 +3985,7 @@ private struct HotkeyKeysField: View {
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .padding(.leading, keys.isEmpty ? 0 : 3)
-                    .help(keys.isEmpty ? "Record a keyboard shortcut or mouse button" : "Add another key, shortcut, or middle or side mouse button")
+                    .help(keys.isEmpty ? "Record a keyboard shortcut, double-tap, or mouse button" : "Add another key, double-tap, or middle/side mouse button")
                     .accessibilityLabel(keys.isEmpty ? "Set shortcut" : "Add another dictation key")
                 }
             }
@@ -3720,6 +3994,36 @@ private struct HotkeyKeysField: View {
         // Leaving the window mid-recording must never leave the hotkey switched off.
         .onChange(of: activeState) { _, state in
             if state != .key { stopRecording() }
+        }
+    }
+
+    private func recordCandidate(_ baseSpec: String) {
+        commitWork?.cancel()
+        commitWork = nil
+
+        if let existing = capturedBaseSpec, HotkeySpec.same(existing, baseSpec) {
+            capturedTapCount += 1
+            if capturedTapCount >= 3 {
+                finish("triple:\(baseSpec)")
+                return
+            }
+            let work = DispatchWorkItem {
+                guard self.isRecording, let base = self.capturedBaseSpec else { return }
+                let spec = self.capturedTapCount == 2 ? "double:\(base)" : base
+                self.finish(spec)
+            }
+            commitWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+        } else {
+            capturedBaseSpec = baseSpec
+            capturedTapCount = 1
+            let work = DispatchWorkItem {
+                guard self.isRecording, let base = self.capturedBaseSpec else { return }
+                let spec = self.capturedTapCount == 2 ? "double:\(base)" : base
+                self.finish(spec)
+            }
+            commitWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
         }
     }
 
@@ -3734,6 +4038,10 @@ private struct HotkeyKeysField: View {
         guard !isRecording else { return }
         target = .some(index)
         pendingModifiers = []
+        capturedBaseSpec = nil
+        capturedTapCount = 0
+        commitWork?.cancel()
+        commitWork = nil
         onSuspend(true)
 
         // Function keys (f1..f20) automatically set `.function` on macOS, so only include `fn`
@@ -3756,6 +4064,7 @@ private struct HotkeyKeysField: View {
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .otherMouseDown]) { event in
             if event.type == .keyDown {
+                if event.isARepeat { return nil }
                 let mods = event.modifierFlags.intersection([.control, .option, .command, .shift, .function])
                 if event.keyCode == 53 && mods.intersection([.control, .option, .command, .shift]).isEmpty {
                     stopRecording()
@@ -3766,14 +4075,16 @@ private struct HotkeyKeysField: View {
                 let effectiveMods = fnKey ? mods.subtracting(.function) : mods
                 // Never allow binding a bare non-function letter/digit/space globally without a modifier.
                 if effectiveMods.isEmpty && !fnKey { return nil }
-                finish(combo(event.modifierFlags, keyToken, includeFn: !fnKey))
+                pendingModifiers = []
+                recordCandidate(combo(event.modifierFlags, keyToken, includeFn: !fnKey))
                 return nil
             }
 
             // Only the middle and side buttons; left and right clicks keep working (Cancel).
             if event.type == .otherMouseDown {
                 guard let mouseToken = HotkeySpec.mouseToken(for: event.buttonNumber) else { return nil }
-                finish(combo(event.modifierFlags, mouseToken, includeFn: true))
+                pendingModifiers = []
+                recordCandidate(combo(event.modifierFlags, mouseToken, includeFn: true))
                 return nil
             }
 
@@ -3786,7 +4097,9 @@ private struct HotkeyKeysField: View {
                         pendingModifiers.append(token)
                     }
                 } else if !pendingModifiers.isEmpty {
-                    finish(pendingModifiers.joined(separator: "+"))
+                    let recorded = pendingModifiers.joined(separator: "+")
+                    pendingModifiers = []
+                    recordCandidate(recorded)
                 }
                 return nil
             }
@@ -3798,6 +4111,10 @@ private struct HotkeyKeysField: View {
         guard isRecording else { return }
         target = nil
         pendingModifiers = []
+        capturedBaseSpec = nil
+        capturedTapCount = 0
+        commitWork?.cancel()
+        commitWork = nil
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
@@ -3806,12 +4123,14 @@ private struct HotkeyKeysField: View {
     }
 }
 
-/// One dictation key in the field: a keycap that records a replacement when clicked, with a
-/// remove badge on hover.
+/// One shortcut key in the field: a keycap that records a replacement when clicked, with a
+/// remove badge on hover and a right-click menu to toggle Single / Double (2×) / Triple (3×).
 private struct HotkeyToken: View {
     let label: String
+    var tapCount: Int = 1
     let removable: Bool
     let onChange: () -> Void
+    var onSetTapCount: ((Int) -> Void)? = nil
     let onRemove: () -> Void
 
     @State private var hovering = false
@@ -3827,8 +4146,8 @@ private struct HotkeyToken: View {
                         .strokeBorder(Palette.accent.opacity(hovering ? 0.6 : 0), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .help("Click to change")
-        .accessibilityLabel("\(label), dictation key")
+        .help("Click to change · Right-click for 2× / 3× tap")
+        .accessibilityLabel("\(label), shortcut key")
         .accessibilityHint("Records a new key in its place")
         .padding(.horizontal, 3)
         .overlay(alignment: .topTrailing) {
@@ -3852,7 +4171,16 @@ private struct HotkeyToken: View {
         .animation(.easeOut(duration: 0.12), value: hovering || hoveringBadge)
         .contextMenu {
             Button("Change…", action: onChange)
-            if removable { Button("Remove", action: onRemove) }
+            if let onSetTapCount {
+                Divider()
+                Button(tapCount == 1 ? "✓ Single press" : "Single press") { onSetTapCount(1) }
+                Button(tapCount == 2 ? "✓ Double-tap / click (2×)" : "Double-tap / click (2×)") { onSetTapCount(2) }
+                Button(tapCount == 3 ? "✓ Triple-tap / click (3×)" : "Triple-tap / click (3×)") { onSetTapCount(3) }
+            }
+            if removable {
+                Divider()
+                Button("Remove", action: onRemove)
+            }
         }
     }
 }
