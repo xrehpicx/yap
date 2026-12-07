@@ -838,7 +838,8 @@ final class MeetingController: @unchecked Sendable {
     func stop(
         config: Config,
         pendingExcludedSpanStart: TimeInterval? = nil,
-        hasNotes: Bool = false
+        hasNotes: Bool = false,
+        endRoomForAll: Bool = false
     ) -> Bool {
         guard isRecording else { return false }
         stopTimers()
@@ -854,8 +855,16 @@ final class MeetingController: @unchecked Sendable {
         activeSoloPauseEvent = nil
         if let manager = collabManager {
             switch collabSnapshot.phase {
-            case .hosting: manager.endRoom()
-            case .standbyHost, .peer: manager.leaveRoom()
+            case .hosting:
+                // Default for a host with other participants is to leave and hand off host to the
+                // standby so everyone else can keep recording; endRoomForAll ends for everyone.
+                if !endRoomForAll && collabSnapshot.participants.count >= 2 {
+                    manager.leaveRoom(reason: "left")
+                } else {
+                    manager.endRoom()
+                }
+            case .standbyHost, .peer:
+                manager.leaveRoom()
             default: break
             }
         }

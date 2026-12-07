@@ -366,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onStartMeeting = { [weak self] title in self?.startMeetingRecording(title: title) }
         store.onResumeMeeting = { [weak self] id in self?.resumeMeetingRecording(id: id) }
         store.onStopMeeting = { [weak self] in self?.stopMeetingRecording() }
+        store.onEndRoomForAll = { [weak self] in self?.stopMeetingRecording(endRoomForAll: true) }
         store.onTogglePauseMeeting = { [weak self] in self?.togglePauseMeetingRecording() }
         store.onDeleteMeeting = { [weak self] id in self?.deleteMeetingSession(id: id) }
         store.onCombineMeetings = { [weak self] ids, title, trashOriginals, completion in
@@ -2189,12 +2190,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(pauseMeeting)
             pauseMeetingMenuItem = pauseMeeting
 
+            let clockText = MeetingFormatting.clock(meetingController.elapsedSeconds)
+            let isHostingMulti = meetingController.collabSnapshot.phase == .hosting
+                && meetingController.collabSnapshot.participants.count >= 2
+            let stopTitle: String
+            if isHostingMulti || (meetingController.isInCollabRoom && !meetingController.collabSnapshot.isHost) {
+                stopTitle = "Leave Room (\(clockText))"
+            } else if meetingController.isInCollabRoom {
+                stopTitle = "End Room (\(clockText))"
+            } else {
+                stopTitle = "Stop Meeting (\(clockText))"
+            }
             let stopMeeting = menuItem(
-                "Stop Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))",
-                symbol: "stop.circle.fill",
+                stopTitle,
+                symbol: isHostingMulti ? "rectangle.portrait.and.arrow.right" : "stop.circle.fill",
                 action: #selector(stopMeetingFromMenu))
             menu.addItem(stopMeeting)
             stopMeetingMenuItem = stopMeeting
+
+            if isHostingMulti {
+                let endAll = menuItem(
+                    "End Room for Everyone",
+                    symbol: "stop.circle.fill",
+                    action: #selector(endRoomForAllFromMenu))
+                menu.addItem(endAll)
+            }
         } else {
             let hotkeySuffix = store?.meetingHotkeyDisplay.map { " (\($0))" } ?? ""
             let startMeeting = menuItem(
@@ -2855,6 +2875,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         stopMeetingRecording()
     }
 
+    @objc private func endRoomForAllFromMenu() {
+        stopMeetingRecording(endRoomForAll: true)
+    }
+
     @objc private func togglePauseMeetingFromMenu() {
         togglePauseMeetingRecording()
     }
@@ -2987,7 +3011,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store?.selectedMeetingRoomVoiceIDs = []
     }
 
-    private func stopMeetingRecording() {
+    private func stopMeetingRecording(endRoomForAll: Bool = false) {
         guard meetingController.isRecording else { return }
         // Keep whatever was typed in an open Quick-Note before the notes are captured below.
         meetingHUD.commitComposer(keepText: true)
@@ -3005,7 +3029,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let queued = meetingController.stop(
             config: config,
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime,
-            hasNotes: hasNotes)
+            hasNotes: hasNotes,
+            endRoomForAll: endRoomForAll)
         store?.viewingLiveMeeting = false
         if queued, let stoppedId {
             // Keep the just-stopped meeting open so the user can keep tidying notes while diarization runs.

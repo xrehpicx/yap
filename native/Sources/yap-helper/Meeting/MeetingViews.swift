@@ -192,6 +192,7 @@ struct HomeNotetakerView: View {
     @State private var copiedMeetingFeedback = false
     @State private var pendingDeleteSession: MeetingSessionRecord? = nil
     @State private var pendingRetranscribeId: String? = nil
+    @State private var showHostLeaveOrEndDialog = false
     @State private var isCombiningMeetings = false
     @State private var selectedCombineIds: Set<String> = []
     @State private var combineTitle = ""
@@ -296,6 +297,27 @@ struct HomeNotetakerView: View {
             }
             .onChange(of: store.meetingMomentJump) { _, jump in
                 handleMomentJump(jump)
+            }
+            .alert(
+                "Leave or end this room?",
+                isPresented: $showHostLeaveOrEndDialog
+            ) {
+                Button("Leave Room") {
+                    store.onStopMeeting?()
+                }
+                .keyboardShortcut(.defaultAction)
+                Button("End Meeting for Everyone", role: .destructive) {
+                    store.onEndRoomForAll?()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                let standbyName = store.collabRoom.participants.first(where: { $0.role == .standbyHost })?.displayName
+                let count = store.collabRoom.participants.count
+                Text(
+                    standbyName.map {
+                        "Leave to hand off hosting to \($0) so everyone else keeps recording (you’ll still get the full transcript when they finish), or end the meeting for all \(count) Yappers."
+                    } ?? "Leave so everyone else keeps recording, or end the meeting for all \(count) Yappers."
+                )
             }
             .alert(
                 "Move meeting note to Trash?",
@@ -1089,7 +1111,11 @@ struct HomeNotetakerView: View {
                 )
 
                 Button {
-                    store.onStopMeeting?()
+                    if store.collabRoom.phase == .hosting && store.collabRoom.participants.count >= 2 {
+                        showHostLeaveOrEndDialog = true
+                    } else {
+                        store.onStopMeeting?()
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -1326,7 +1352,8 @@ struct HomeNotetakerView: View {
 
     private var stopLabel: String {
         switch store.collabRoom.phase {
-        case .hosting: return "End Room"
+        case .hosting:
+            return store.collabRoom.participants.count >= 2 ? "Leave" : "End Room"
         case .standbyHost, .peer: return "Leave"
         default: return "Stop"
         }
@@ -1334,7 +1361,11 @@ struct HomeNotetakerView: View {
 
     private var stopHelp: String {
         switch store.collabRoom.phase {
-        case .hosting: return "End the room for everyone; Yap builds one transcript from every mic and shares it"
+        case .hosting:
+            if store.collabRoom.participants.count >= 2 {
+                return "Leave the room (others keep recording) or end the meeting for everyone"
+            }
+            return "End the room; Yap builds one transcript from every mic and shares it"
         case .standbyHost, .peer: return "Leave the room; your recording is kept and upgrades to the full transcript when it’s ready"
         default: return "Stop recording and run speaker diarization"
         }

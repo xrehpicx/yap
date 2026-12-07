@@ -198,6 +198,7 @@ final class AppStore: ObservableObject {
     var onStartMeeting: ((String?) -> Void)?
     var onResumeMeeting: ((String) -> Void)?
     var onStopMeeting: (() -> Void)?
+    var onEndRoomForAll: (() -> Void)?
     var onTogglePauseMeeting: (() -> Void)?
     var onDeleteMeeting: ((String) -> Void)?
     var onCombineMeetings: ((_ ids: [String], _ title: String?, _ trashOriginals: Bool, _ completion: @escaping (Result<String, Error>) -> Void) -> Void)?

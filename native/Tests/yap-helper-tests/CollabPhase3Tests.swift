@@ -1300,4 +1300,45 @@ final class CollabPhase3Tests: XCTestCase {
         let stitchedMic = try PCM16WAVFile.loadChunksDirectly(in: combined.directory.appendingPathComponent("mic", isDirectory: true))
         XCTAssertGreaterThanOrEqual(stitchedMic.count, 78_000) // ~5.0 s at 16 kHz
     }
+
+    func testHostCanLeaveRoomAndHandOffToStandbyWhileOthersContinue() async throws {
+        let host = makeMac("Raj", offset: 0)
+        let standby = makeMac("Bishal", offset: 0.4)
+        let peer = makeMac("Priya", offset: 0.8)
+        let all = [host, standby, peer]
+        for m in all { try m.startSession() }
+        try await connect(standby, host)
+        try await connect(peer, host)
+        try await connect(peer, standby)
+        await settle(all)
+        standby.manager.requestJoin(hostDeviceId: host.deviceId)
+        await eventually(all, "standby joined") { standby.manager.snapshot.phase == .standbyHost }
+        peer.manager.requestJoin(hostDeviceId: host.deviceId)
+        await eventually(all, "peer joined") { peer.manager.snapshot.isInLiveRoom }
+        await run(all, seconds: 1.0)
+        guard case .hosting(let roomId, _) = host.manager.currentRole else { return XCTFail("host") }
+
+        // Host chooses "Leave & Let Others Continue": hands off host to standby without ending the room.
+        host.manager.leaveRoom(reason: "left")
+        host.stopRecording()
+        await eventually(all, "standby promotes to host and peer stays in live room") {
+            standby.manager.currentRole.isHosting
+                && peer.manager.snapshot.isInLiveRoom
+                && peer.manager.snapshot.hostDeviceId == standby.deviceId
+                && host.manager.ledger.entry(roomId: roomId, kind: .awaitingPackage) != nil
+        }
+
+        // Remaining participants continue recording cleanly, then the new host ends the room.
+        await run([standby, peer], seconds: 1.5)
+        standby.manager.endRoom()
+        let audio = try writeFakeFinal(host: standby, members: [host, peer], audioBytes: 64_000)
+        standby.manager.publishFinalPackage(sessionId: standby.sessionId)
+
+        // Both the peer AND the departed original host receive the complete room transcript automatically!
+        await eventually(all, timeout: 10, "departed host and peer receive final package") {
+            host.imported.count == 1 && peer.imported.count == 1
+        }
+        XCTAssertEqual(try Data(contentsOf: host.sessionDir.appendingPathComponent("audio.m4a")).sha256Hex, audio.sha256Hex)
+        for m in all { m.manager.shutdown() }
+    }
 }
