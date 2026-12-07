@@ -627,8 +627,15 @@ final class MeetingController: @unchecked Sendable {
         setPaused(!isPaused)
     }
 
-    func stop(config: Config, pendingExcludedSpanStart: TimeInterval? = nil) {
-        guard isRecording else { return }
+    /// Stops recording and queues finalization. Returns `false` if the recording was discarded
+    /// immediately because it was too short (< 0.8 s) and had no notes.
+    @discardableResult
+    func stop(
+        config: Config,
+        pendingExcludedSpanStart: TimeInterval? = nil,
+        hasNotes: Bool = false
+    ) -> Bool {
+        guard isRecording else { return false }
         stopTimers()
         activePreviewTask?.cancel()
         activePreviewTask = nil
@@ -638,17 +645,27 @@ final class MeetingController: @unchecked Sendable {
             isRecording = false
             isPaused = false
             onStateChange?()
-            return
+            return false
         }
         isRecording = false
         isPaused = false
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds
+
+        if stopped.durationSeconds < 0.8 && !hasNotes {
+            MeetingStore.discardSessionDirectory(stopped.directory)
+            statusMessage = nil
+            Log.info(String(format: "meeting: discarded empty short session %@ (%.2f s)", stopped.id, stopped.durationSeconds))
+            onStateChange?()
+            return false
+        }
+
         statusMessage = "Queued for diarization & transcription…"
         onStateChange?()
 
         enqueueFinalization(sessionDir: stopped.directory, config: config)
+        return true
     }
 
     /// Cleanly flushes and closes an active meeting on daemon quit (`SIGTERM` / `applicationWillTerminate`).

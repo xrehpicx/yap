@@ -2113,6 +2113,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         meetingController.onSessionFinalized = { [weak self] doc in
             guard let self else { return }
+            let dir = MeetingStore.sessionDirectory(id: doc.id)
+            let liveDraftNotes = self.store?.selectedMeetingId == doc.id ? (self.store?.selectedMeetingNotes ?? "") : ""
+            if MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes) {
+                MeetingStore.discardSessionDirectory(dir)
+                Log.info("meeting: discarded empty session \(doc.id) (0 words, no notes)")
+                if self.store?.selectedMeetingId == doc.id {
+                    self.store?.selectMeeting(id: nil)
+                }
+                self.store?.reloadMeetings()
+                if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                    self.hud.flash(
+                        symbol: "waveform.slash",
+                        "No speech detected",
+                        detail: "Empty meeting discarded",
+                        for: 2.4)
+                }
+                self.refresh()
+                return
+            }
+
             self.store?.reloadMeetings()
             // Only auto-open the finalized transcript if the user is waiting on this exact meeting
             // (never yank them away from another meeting or a new live recording).
@@ -2120,10 +2140,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.store?.selectMeeting(id: doc.id)
             }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                let hasSpeech = doc.metrics.wordCount > 0 || !doc.segments.isEmpty
+                let speakerWord = doc.speakers.count == 1 ? "speaker" : "speakers"
+                let detail = hasSpeech
+                    ? "\(doc.speakers.count) \(speakerWord) · \(doc.metrics.wordCount) words"
+                    : "Notes saved · no speech detected"
                 self.hud.flash(
                     symbol: "checkmark.circle.fill",
-                    "Meeting Ready",
-                    detail: "\(doc.speakers.count) speakers · \(doc.metrics.wordCount) words",
+                    hasSpeech ? "Meeting Ready" : "Meeting Saved",
+                    detail: detail,
                     for: 2.8)
             }
             self.refresh()
@@ -2352,21 +2377,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         flushPendingNotesSave()
         let stoppedId = meetingController.activeSessionID
         let savedNotes = store?.activeMeetingNotes ?? ""
-        if let stoppedId {
+        let hasNotes = !savedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if let stoppedId, hasNotes {
             MeetingStore.saveNotes(savedNotes, in: MeetingStore.sessionDirectory(id: stoppedId))
         }
         meetingStartedExternally = false
         meetingHUDMinimized = false
         meetingHUDExplicitlyShown = false
         meetingHUD.hide()
-        meetingController.stop(
+        let queued = meetingController.stop(
             config: config,
-            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
+            pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime,
+            hasNotes: hasNotes)
         store?.viewingLiveMeeting = false
-        if let stoppedId {
+        if queued, let stoppedId {
             // Keep the just-stopped meeting open so the user can keep tidying notes while diarization runs.
             store?.selectedMeetingNotes = savedNotes
             store?.selectMeeting(id: stoppedId)
+        } else if !queued {
+            if store?.selectedMeetingId == stoppedId {
+                store?.selectMeeting(id: nil)
+            }
+            if config.hud && phase.isIdle && !speaker.isSpeaking {
+                hud.flash(symbol: "waveform.slash", "No speech detected", detail: "Empty meeting discarded", for: 2.2)
+            }
         }
         updateMeetingStatusBarButton()
         refresh()

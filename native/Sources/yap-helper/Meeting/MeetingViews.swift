@@ -141,6 +141,7 @@ struct HomeNotetakerView: View {
     @State private var pendingRetranscribeId: String? = nil
     @State private var hoveredMeetingId: String? = nil
     @State private var hoveredSegmentId: String? = nil
+    @StateObject private var audioPlayer = MeetingAudioPlayer()
 
     private let speakerPalette: [Color] = [
         Palette.accent,
@@ -153,6 +154,109 @@ struct HomeNotetakerView: View {
     ]
 
     var body: some View {
+        canvasWithMeetingAlerts
+            .alert(
+                "Delete speaker profile?",
+                isPresented: Binding(
+                    get: { pendingDeleteProfileName != nil },
+                    set: { if !$0 { pendingDeleteProfileName = nil } }
+                ),
+                presenting: pendingDeleteProfileName
+            ) { profileName in
+                Button("Cancel", role: .cancel) { pendingDeleteProfileName = nil }
+                Button("Delete", role: .destructive) {
+                    store.onDeleteSpeakerProfile?(profileName)
+                    if selectedProfileName?.caseInsensitiveCompare(profileName) == .orderedSame {
+                        selectedProfileName = nil
+                        isCreatingNewProfile = false
+                    }
+                    pendingDeleteProfileName = nil
+                }
+            } message: { profileName in
+                Text("“\(profileName)” and all saved voice signatures will be removed. Existing meeting transcripts keep their labels.")
+            }
+            .alert(
+                "Reset all voice signatures?",
+                isPresented: Binding(
+                    get: { pendingResetVoiceprint != nil },
+                    set: { if !$0 { pendingResetVoiceprint = nil } }
+                ),
+                presenting: pendingResetVoiceprint
+            ) { entry in
+                Button("Cancel", role: .cancel) { pendingResetVoiceprint = nil }
+                Button("Reset All", role: .destructive) {
+                    store.onClearSpeakerVoiceprint?(entry.name)
+                    pendingResetVoiceprint = nil
+                }
+            } message: { entry in
+                Text("Clears all \(entry.sampleCount) saved voice \(entry.sampleCount == 1 ? "signature" : "signatures") for “\(entry.name)”. Profile name, role, and notes are kept.")
+            }
+            .alert("Save changes to speaker profile?", isPresented: $confirmUnsavedProfileExit) {
+                Button("Save") {
+                    saveCurrentSpeakerProfile()
+                    exitSpeakerProfileEditor()
+                }
+                Button("Discard", role: .destructive) {
+                    exitSpeakerProfileEditor()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("You have unsaved edits to this speaker’s profile.")
+            }
+    }
+
+    private var canvasWithMeetingAlerts: some View {
+        activeCanvas
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                store.reloadMeetings()
+                syncAudioPlayerToSelectedMeeting()
+            }
+            .onDisappear {
+                audioPlayer.stop()
+            }
+            .onChange(of: store.selectedMeetingDocument?.id) { _, _ in
+                syncAudioPlayerToSelectedMeeting()
+            }
+            .onChange(of: store.isRecordingMeeting) { _, isRec in
+                if isRec { audioPlayer.stop() }
+            }
+            .alert(
+                "Move meeting note to Trash?",
+                isPresented: Binding(
+                    get: { pendingDeleteSession != nil },
+                    set: { if !$0 { pendingDeleteSession = nil } }
+                ),
+                presenting: pendingDeleteSession
+            ) { session in
+                Button("Cancel", role: .cancel) { pendingDeleteSession = nil }
+                Button("Move to Trash", role: .destructive) {
+                    store.onDeleteMeeting?(session.id)
+                    pendingDeleteSession = nil
+                }
+            } message: { session in
+                Text("“\(session.title)” (audio, transcript, and notes) will be moved to the Trash.")
+            }
+            .alert(
+                "Re-transcribe this meeting?",
+                isPresented: Binding(
+                    get: { pendingRetranscribeId != nil },
+                    set: { if !$0 { pendingRetranscribeId = nil } }
+                ),
+                presenting: pendingRetranscribeId
+            ) { meetingId in
+                Button("Cancel", role: .cancel) { pendingRetranscribeId = nil }
+                Button("Re-transcribe") {
+                    store.onRefinalizeMeeting?(meetingId)
+                    pendingRetranscribeId = nil
+                }
+            } message: { _ in
+                Text("Re-runs diarization and speech recognition on the saved audio using your current language settings. Your Notes scratchpad is kept.")
+            }
+    }
+
+    @ViewBuilder
+    private var activeCanvas: some View {
         VStack(spacing: 0) {
             if store.meetingSystemAudioWarning && store.isRecordingMeeting {
                 permissionWarningBanner
@@ -179,90 +283,6 @@ struct HomeNotetakerView: View {
             } else {
                 libraryCanvas
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            store.reloadMeetings()
-        }
-        .alert(
-            "Move meeting note to Trash?",
-            isPresented: Binding(
-                get: { pendingDeleteSession != nil },
-                set: { if !$0 { pendingDeleteSession = nil } }
-            ),
-            presenting: pendingDeleteSession
-        ) { session in
-            Button("Cancel", role: .cancel) { pendingDeleteSession = nil }
-            Button("Move to Trash", role: .destructive) {
-                store.onDeleteMeeting?(session.id)
-                pendingDeleteSession = nil
-            }
-        } message: { session in
-            Text("“\(session.title)” (audio, transcript, and notes) will be moved to the Trash.")
-        }
-        .alert(
-            "Re-transcribe this meeting?",
-            isPresented: Binding(
-                get: { pendingRetranscribeId != nil },
-                set: { if !$0 { pendingRetranscribeId = nil } }
-            ),
-            presenting: pendingRetranscribeId
-        ) { meetingId in
-            Button("Cancel", role: .cancel) { pendingRetranscribeId = nil }
-            Button("Re-transcribe") {
-                store.onRefinalizeMeeting?(meetingId)
-                pendingRetranscribeId = nil
-            }
-        } message: { _ in
-            Text("Re-runs diarization and speech recognition on the saved audio using your current language settings. Your Notes scratchpad is kept.")
-        }
-        .alert(
-            "Delete speaker profile?",
-            isPresented: Binding(
-                get: { pendingDeleteProfileName != nil },
-                set: { if !$0 { pendingDeleteProfileName = nil } }
-            ),
-            presenting: pendingDeleteProfileName
-        ) { profileName in
-            Button("Cancel", role: .cancel) { pendingDeleteProfileName = nil }
-            Button("Delete", role: .destructive) {
-                store.onDeleteSpeakerProfile?(profileName)
-                if selectedProfileName?.caseInsensitiveCompare(profileName) == .orderedSame {
-                    selectedProfileName = nil
-                    isCreatingNewProfile = false
-                }
-                pendingDeleteProfileName = nil
-            }
-        } message: { profileName in
-            Text("“\(profileName)” and all saved voice signatures will be removed. Existing meeting transcripts keep their labels.")
-        }
-        .alert(
-            "Reset all voice signatures?",
-            isPresented: Binding(
-                get: { pendingResetVoiceprint != nil },
-                set: { if !$0 { pendingResetVoiceprint = nil } }
-            ),
-            presenting: pendingResetVoiceprint
-        ) { entry in
-            Button("Cancel", role: .cancel) { pendingResetVoiceprint = nil }
-            Button("Reset All", role: .destructive) {
-                store.onClearSpeakerVoiceprint?(entry.name)
-                pendingResetVoiceprint = nil
-            }
-        } message: { entry in
-            Text("Clears all \(entry.sampleCount) saved voice \(entry.sampleCount == 1 ? "signature" : "signatures") for “\(entry.name)”. Profile name, role, and notes are kept.")
-        }
-        .alert("Save changes to speaker profile?", isPresented: $confirmUnsavedProfileExit) {
-            Button("Save") {
-                saveCurrentSpeakerProfile()
-                exitSpeakerProfileEditor()
-            }
-            Button("Discard", role: .destructive) {
-                exitSpeakerProfileEditor()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("You have unsaved edits to this speaker’s profile.")
         }
     }
 
@@ -1299,6 +1319,12 @@ struct HomeNotetakerView: View {
                         .accessibilityHidden(true)
                 }
 
+                if audioPlayer.isAvailable || audioPlayer.isLoading {
+                    meetingAudioPlayerBar
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
+
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
                 // Full-width scrollable transcript turns
@@ -1319,93 +1345,30 @@ struct HomeNotetakerView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(filteredSegments) { seg in
-                                let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
-                                let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
-                                let spkLabel = doc.resolvedLabel(for: seg.speakerId)
-                                let color = speakerColor(forLabel: spkLabel, fallbackIndex: spkIdx, isYou: isYou)
-                                let hovered = hoveredSegmentId == seg.id
-                                let segProfile = store.speakerProfiles.first {
-                                    $0.name.caseInsensitiveCompare(spkLabel) == .orderedSame
-                                }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Circle().fill(color).frame(width: 6, height: 6)
-                                        Menu {
-                                            Button("Rename \(spkLabel)…") {
-                                                editingSpeakerId = seg.speakerId
-                                                editingSpeakerName = spkLabel
-                                                highlightedSuggestionIndex = -1
-                                                speakerFieldFocused = true
-                                            }
-                                            if let segProfile {
-                                                Button("Open \(segProfile.name)’s Profile…") {
-                                                    openSpeakerProfile(segProfile, returnToMeetingId: doc.id)
-                                                }
-                                            }
-                                            Button(selectedSpeakerFilter == seg.speakerId ? "Show All Speakers" : "Filter to \(spkLabel)") {
-                                                selectedSpeakerFilter = selectedSpeakerFilter == seg.speakerId ? nil : seg.speakerId
-                                            }
-                                            Divider()
-                                            Button("Copy Turn") {
-                                                store.onCopyText?("\(spkLabel): \(seg.text)")
-                                            }
-                                        } label: {
-                                            Text(spkLabel)
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundStyle(color)
-                                        }
-                                        .menuStyle(.borderlessButton)
-                                        .menuIndicator(.hidden)
-                                        .fixedSize()
-                                        .help("Click to rename, filter, or open speaker profile")
+                    let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || audioPlayer.currentTime > 0)
+                    let activeSegmentId = playbackActive
+                        ? MeetingAudioPlayer.activeSegmentID(in: filteredSegments, at: audioPlayer.currentTime)
+                        : nil
 
-                                        Text(MeetingFormatting.clock(seg.start))
-                                            .font(.system(size: 10.5).monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        if seg.isOverlap {
-                                            statusPill("overlap", color: .orange)
-                                        }
-                                        Spacer()
-                                        Button {
-                                            let line = "\(spkLabel): \(seg.text)"
-                                            store.onCopyText?(line)
-                                        } label: {
-                                            Image(systemName: "doc.on.doc")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 20, height: 14)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .opacity(hovered ? 1 : 0)
-                                        .allowsHitTesting(hovered)
-                                        .help("Copy turn")
-                                    }
-                                    .frame(minHeight: 16)
-                                    Text(seg.text)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(.primary)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(hovered ? Surface.wash(scheme) : Color.clear)
-                                )
-                                .onHover {
-                                    hoveredSegmentId = $0 ? seg.id : (hoveredSegmentId == seg.id ? nil : hoveredSegmentId)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(filteredSegments) { seg in
+                                    transcriptTurnRow(doc: doc, seg: seg, isPlayingTurn: activeSegmentId == seg.id)
+                                        .id(seg.id)
                                 }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onChange(of: activeSegmentId) { _, newId in
+                            guard audioPlayer.isPlaying, let newId else { return }
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
+                        }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
@@ -2549,6 +2512,7 @@ struct HomeNotetakerView: View {
     }
 
     private func startMeeting() {
+        audioPlayer.stop()
         let title = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         store.onStartMeeting?(title.isEmpty ? nil : title)
         newTitle = ""
@@ -2556,6 +2520,7 @@ struct HomeNotetakerView: View {
     }
 
     private func openMeeting(_ id: String) {
+        audioPlayer.stop()
         selectedSpeakerFilter = nil
         searchQuery = ""
         editingSpeakerId = nil
@@ -2565,11 +2530,335 @@ struct HomeNotetakerView: View {
     }
 
     private func closeMeetingDetail() {
+        audioPlayer.stop()
         selectedSpeakerFilter = nil
         searchQuery = ""
         editingSpeakerId = nil
         editingTitle = false
         store.selectMeeting(id: nil)
+    }
+
+    private func transcriptTurnRow(
+        doc: MeetingTranscriptDocument,
+        seg: MeetingSegment,
+        isPlayingTurn: Bool
+    ) -> some View {
+        let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
+        let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
+        let spkLabel = doc.resolvedLabel(for: seg.speakerId)
+        let color = speakerColor(forLabel: spkLabel, fallbackIndex: spkIdx, isYou: isYou)
+        let hovered = hoveredSegmentId == seg.id
+        let segProfile = store.speakerProfiles.first {
+            $0.name.caseInsensitiveCompare(spkLabel) == .orderedSame
+        }
+
+        return HStack(alignment: .top, spacing: 0) {
+            Capsule()
+                .fill(isPlayingTurn ? Palette.accent : Color.clear)
+                .frame(width: 2.5)
+                .padding(.vertical, 4)
+                .padding(.trailing, 6)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle().fill(color).frame(width: 6, height: 6)
+                    Menu {
+                        Button("Rename \(spkLabel)…") {
+                            editingSpeakerId = seg.speakerId
+                            editingSpeakerName = spkLabel
+                            highlightedSuggestionIndex = -1
+                            speakerFieldFocused = true
+                        }
+                        if let segProfile {
+                            Button("Open \(segProfile.name)’s Profile…") {
+                                openSpeakerProfile(segProfile, returnToMeetingId: doc.id)
+                            }
+                        }
+                        Button(selectedSpeakerFilter == seg.speakerId ? "Show All Speakers" : "Filter to \(spkLabel)") {
+                            selectedSpeakerFilter = selectedSpeakerFilter == seg.speakerId ? nil : seg.speakerId
+                        }
+                        if audioPlayer.isAvailable {
+                            Divider()
+                            Button("Play from \(MeetingFormatting.clock(seg.start))") {
+                                audioPlayer.play(from: seg.start)
+                            }
+                        }
+                        Divider()
+                        Button("Copy Turn") {
+                            store.onCopyText?("\(spkLabel): \(seg.text)")
+                        }
+                    } label: {
+                        Text(spkLabel)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(color)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Click to rename, filter, or open speaker profile")
+
+                    Button {
+                        if audioPlayer.isAvailable {
+                            audioPlayer.play(from: seg.start)
+                        }
+                    } label: {
+                        Text(MeetingFormatting.clock(seg.start))
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(
+                                isPlayingTurn
+                                    ? Palette.accent
+                                    : (hovered && audioPlayer.isAvailable ? Palette.accent.opacity(0.85) : .secondary)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!audioPlayer.isAvailable)
+                    .help(audioPlayer.isAvailable ? "Play audio from \(MeetingFormatting.clock(seg.start))" : "")
+
+                    if seg.isOverlap {
+                        statusPill("overlap", color: .orange)
+                    }
+                    Spacer()
+                    if audioPlayer.isAvailable {
+                        Button {
+                            if isPlayingTurn && audioPlayer.isPlaying {
+                                audioPlayer.togglePlayPause()
+                            } else {
+                                audioPlayer.play(from: seg.start)
+                            }
+                        } label: {
+                            Image(systemName: (isPlayingTurn && audioPlayer.isPlaying) ? "pause.fill" : "play.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(isPlayingTurn ? Palette.accent : .secondary)
+                                .frame(width: 20, height: 14)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .opacity((hovered || isPlayingTurn) ? 1 : 0)
+                        .allowsHitTesting(hovered || isPlayingTurn)
+                        .help((isPlayingTurn && audioPlayer.isPlaying) ? "Pause playback" : "Play from \(MeetingFormatting.clock(seg.start))")
+                    }
+                    Button {
+                        let line = "\(spkLabel): \(seg.text)"
+                        store.onCopyText?(line)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 14)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hovered ? 1 : 0)
+                    .allowsHitTesting(hovered)
+                    .help("Copy turn")
+                }
+                .frame(minHeight: 16)
+
+                highlightedTurnText(seg, isActive: isPlayingTurn)
+                    .font(.system(size: 12.5))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    isPlayingTurn
+                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.09)
+                        : (hovered ? Surface.wash(scheme) : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(
+                    isPlayingTurn ? Palette.accent.opacity(0.32) : Color.clear,
+                    lineWidth: 0.75
+                )
+        )
+        .onHover {
+            hoveredSegmentId = $0 ? seg.id : (hoveredSegmentId == seg.id ? nil : hoveredSegmentId)
+        }
+    }
+
+    private func syncAudioPlayerToSelectedMeeting() {
+        guard let doc = store.selectedMeetingDocument else {
+            audioPlayer.stop()
+            return
+        }
+        let dir = MeetingStore.sessionDirectory(id: doc.id)
+        audioPlayer.load(sessionId: doc.id, directory: dir, fallbackDuration: doc.metrics.durationSeconds)
+    }
+
+    private var meetingAudioPlayerBar: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let progress: Double = audioPlayer.duration > 0
+            ? min(1, max(0, audioPlayer.currentTime / audioPlayer.duration))
+            : 0
+        let rateLabel: String = {
+            let r = audioPlayer.playbackRate
+            if abs(r - round(r)) < 0.01 { return "\(Int(round(r)))×" }
+            return String(format: "%.2g×", r)
+        }()
+
+        return HStack(spacing: 8) {
+            if audioPlayer.isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 24, height: 24)
+                Text("Preparing meeting audio…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                Button {
+                    audioPlayer.togglePlayPause()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(Palette.accent)
+                        Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .offset(x: audioPlayer.isPlaying ? 0 : 0.8)
+                    }
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(audioPlayer.isPlaying ? "Pause playback" : "Play meeting audio")
+
+                HStack(spacing: 3) {
+                    Button {
+                        audioPlayer.skip(by: -10)
+                    } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Skip back 10 seconds")
+
+                    Button {
+                        audioPlayer.skip(by: 10)
+                    } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Skip forward 10 seconds")
+                }
+
+                Text(MeetingFormatting.clock(audioPlayer.currentTime))
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(audioPlayer.isPlaying ? .primary : .secondary)
+                    .frame(minWidth: 34, alignment: .trailing)
+
+                GeometryReader { geo in
+                    let width = max(1, geo.size.width)
+                    let filled = width * CGFloat(progress)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.11))
+                            .frame(height: 4)
+                        Capsule()
+                            .fill(Palette.accent)
+                            .frame(width: max(0, filled), height: 4)
+                        Circle()
+                            .fill(Palette.accent)
+                            .frame(width: 10, height: 10)
+                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                            .offset(x: min(max(0, filled - 5), max(0, width - 10)))
+                    }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let ratio = min(1, max(0, Double(value.location.x / width)))
+                                audioPlayer.seek(to: ratio * audioPlayer.duration)
+                            }
+                    )
+                }
+                .frame(height: 20)
+
+                Text(MeetingFormatting.clock(audioPlayer.duration))
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .frame(minWidth: 34, alignment: .leading)
+
+                Button {
+                    audioPlayer.cyclePlaybackRate()
+                } label: {
+                    Text(rateLabel)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(audioPlayer.playbackRate == 1.0 ? .secondary : Palette.accent)
+                        .padding(.horizontal, 6)
+                        .frame(height: 20)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Change playback speed (1×, 1.25×, 1.5×, 2×)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+    }
+
+    private func highlightedTurnText(_ seg: MeetingSegment, isActive: Bool) -> Text {
+        guard isActive, !seg.words.isEmpty else {
+            return Text(seg.text).foregroundColor(.primary)
+        }
+        let activeIdx = MeetingAudioPlayer.activeWordIndex(in: seg.words, at: audioPlayer.currentTime)
+        var attributed = AttributedString()
+        var isFirst = true
+        for (idx, word) in seg.words.enumerated() {
+            let token = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else { continue }
+            let attachedPunct = token.count == 1 && ",.!?;:)]}।".contains(token)
+            if !isFirst && !attachedPunct {
+                var space = AttributedString(" ")
+                if let activeIdx, idx > activeIdx {
+                    space.foregroundColor = .secondary
+                } else {
+                    space.foregroundColor = .primary
+                }
+                attributed.append(space)
+            }
+            var piece = AttributedString(token)
+            if let activeIdx {
+                if idx == activeIdx {
+                    piece.foregroundColor = scheme == .dark ? .white : .black
+                    piece.backgroundColor = Palette.accent.opacity(scheme == .dark ? 0.42 : 0.28)
+                } else if idx < activeIdx {
+                    piece.foregroundColor = .primary
+                } else {
+                    piece.foregroundColor = .secondary
+                }
+            } else {
+                piece.foregroundColor = .primary
+            }
+            attributed.append(piece)
+            isFirst = false
+        }
+        return Text(attributed)
     }
 
     private func commitSpeakerRename(docId: String, speakerId: String, overrideName: String? = nil) {

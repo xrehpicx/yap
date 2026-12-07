@@ -2080,6 +2080,10 @@ enum MeetingFinalizer {
         }
 
         try MeetingStore.saveTranscript(doc, in: sessionDir)
+        if !MeetingStore.isEmptySession(doc, in: sessionDir) {
+            progress?("Saving meeting audio…")
+            MeetingStore.ensurePlaybackAudio(in: sessionDir, micSamples: micSamples, sysSamples: sysSamples)
+        }
         return doc
     }
 

@@ -1,5 +1,6 @@
 import Accelerate
 import Darwin
+import AVFoundation
 import Foundation
 
 // MARK: - Meeting Enums & Configuration
@@ -793,6 +794,142 @@ enum MeetingStore {
             } catch {
                 try FileManager.default.removeItem(at: dir)
             }
+        }
+    }
+
+    /// Returns `true` when a finalized transcript captured no speech AND has no user-written notes
+    /// (neither on disk nor in `inMemoryNotes`), so empty accidental recordings can be discarded.
+    static func isEmptySession(
+        _ doc: MeetingTranscriptDocument,
+        in sessionDir: URL,
+        inMemoryNotes: String = ""
+    ) -> Bool {
+        let hasSpeech = doc.metrics.wordCount > 0 || doc.segments.contains {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if hasSpeech { return false }
+        let memNotes = inMemoryNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !memNotes.isEmpty { return false }
+        let diskNotes = loadNotes(in: sessionDir).trimmingCharacters(in: .whitespacesAndNewlines)
+        return diskNotes.isEmpty
+    }
+
+    /// Permanently removes a discarded empty session directory without cluttering the user's Trash.
+    static func discardSessionDirectory(_ sessionDir: URL) {
+        guard FileManager.default.fileExists(atPath: sessionDir.path) else { return }
+        try? FileManager.default.removeItem(at: sessionDir)
+    }
+
+    /// Returns an existing mixed playback audio file (`audio.m4a` or `audio.wav`) in `sessionDir`,
+    /// or builds and caches `audio.m4a` (AAC 16 kHz mono, falling back to `audio.wav`) from the
+    /// stored `mic/` and `sys/` WAV chunks so every meeting can be played back directly in the UI.
+    @discardableResult
+    static func ensurePlaybackAudio(
+        in sessionDir: URL,
+        micSamples: [Float]? = nil,
+        sysSamples: [Float]? = nil
+    ) -> URL? {
+        let fm = FileManager.default
+        let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
+        if let attrs = try? fm.attributesOfItem(atPath: m4aURL.path),
+           let size = attrs[.size] as? NSNumber, size.intValue > 256
+        {
+            return m4aURL
+        }
+        let wavURL = sessionDir.appendingPathComponent("audio.wav")
+        if let attrs = try? fm.attributesOfItem(atPath: wavURL.path),
+           let size = attrs[.size] as? NSNumber, size.intValue > 44
+        {
+            return wavURL
+        }
+
+        let mic = micSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))) ?? []
+        let sys = sysSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("sys", isDirectory: true))) ?? []
+
+        let mixed = mixForPlayback(mic: mic, sys: sys)
+        guard !mixed.isEmpty else { return nil }
+
+        // Prefer compact AAC .m4a (universal macOS playback, ~6x smaller than PCM WAV).
+        let tmpM4A = sessionDir.appendingPathComponent("audio.m4a.tmp")
+        try? fm.removeItem(at: tmpM4A)
+        if writeAACPlaybackFile(samples16k: mixed, to: tmpM4A) {
+            try? fm.removeItem(at: m4aURL)
+            if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil {
+                return m4aURL
+            }
+        }
+        try? fm.removeItem(at: tmpM4A)
+
+        // Fallback to PCM16 WAV if AAC encoding fails for any reason.
+        let tmpWAV = sessionDir.appendingPathComponent("audio.wav.tmp")
+        try? fm.removeItem(at: tmpWAV)
+        if let wav = try? PCM16WAVFile(creating: tmpWAV, sampleRate: 16_000) {
+            try? wav.append(floats: mixed)
+            wav.close(sync: true)
+            try? fm.removeItem(at: wavURL)
+            if (try? fm.moveItem(at: tmpWAV, to: wavURL)) != nil {
+                return wavURL
+            }
+        }
+        try? fm.removeItem(at: tmpWAV)
+        return nil
+    }
+
+    /// Mixes mic and system 16 kHz mono buffers into a single balanced track with soft clipping
+    /// so overlapping speech stays clear without digital distortion.
+    static func mixForPlayback(mic: [Float], sys: [Float]) -> [Float] {
+        if mic.isEmpty { return sys }
+        if sys.isEmpty { return mic }
+        let count = max(mic.count, sys.count)
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let m = i < mic.count ? mic[i] : 0
+            let s = i < sys.count ? sys[i] : 0
+            let sum = (m + s) * 0.85
+            out[i] = abs(sum) > 0.9 ? tanhf(sum) : sum
+        }
+        return out
+    }
+
+    private static func writeAACPlaybackFile(samples16k: [Float], to url: URL) -> Bool {
+        guard let pcmFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ) else { return false }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 48_000,
+        ]
+        do {
+            let outFile = try AVAudioFile(
+                forWriting: url,
+                settings: settings,
+                commonFormat: .pcmFormatFloat32,
+                interleaved: false
+            )
+            let chunkFrames = 65_536
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+                  let dst = buffer.floatChannelData?[0]
+            else { return false }
+
+            var offset = 0
+            while offset < samples16k.count {
+                let n = min(chunkFrames, samples16k.count - offset)
+                buffer.frameLength = AVAudioFrameCount(n)
+                samples16k.withUnsafeBufferPointer { src in
+                    guard let base = src.baseAddress else { return }
+                    dst.update(from: base.advanced(by: offset), count: n)
+                }
+                try outFile.write(from: buffer)
+                offset += n
+            }
+            return true
+        } catch {
+            return false
         }
     }
 

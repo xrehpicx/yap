@@ -809,4 +809,79 @@ final class MeetingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(clamped.y, screen.minY)
         XCTAssertLessThanOrEqual(clamped.x + MeetingHUD.expandedPanelSize.width, screen.maxX)
     }
+
+    func testEmptyMeetingDetectionAndDiscard() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-empty-meeting-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Silent Test", captureMode: .singleMic, languageMode: .auto, root: root)
+        let emptyDoc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .auto,
+            speakers: [], segments: []
+        )
+        XCTAssertTrue(MeetingStore.isEmptySession(emptyDoc, in: created.directory))
+        XCTAssertFalse(MeetingStore.isEmptySession(emptyDoc, in: created.directory, inMemoryNotes: "Action item"))
+
+        MeetingStore.saveNotes("My call notes", in: created.directory)
+        XCTAssertFalse(MeetingStore.isEmptySession(emptyDoc, in: created.directory))
+
+        let spokenDoc = MeetingTranscriptDocument(
+            id: created.id, title: created.title, createdAt: created.createdAt,
+            status: .completed, captureMode: .singleMic, languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", totalSpeakingSeconds: 2, turnCount: 1, wordCount: 2)],
+            segments: [MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0, end: 2, text: "Hello world")]
+        )
+        MeetingStore.saveNotes("", in: created.directory)
+        XCTAssertFalse(MeetingStore.isEmptySession(spokenDoc, in: created.directory))
+
+        MeetingStore.discardSessionDirectory(created.directory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: created.directory.path))
+    }
+
+    func testPlaybackAudioGenerationAndSynchronizedHighlighting() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-audio-play-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Audio Playback Test", captureMode: .dualChannel, languageMode: .english, root: root)
+        // Generate 1 second of distinct sine tones on mic & sys channels.
+        let sr = 16_000
+        let mic: [Float] = (0..<sr).map { Float(sin(2.0 * .pi * 440.0 * Double($0) / Double(sr))) * 0.4 }
+        let sys: [Float] = (0..<sr).map { Float(sin(2.0 * .pi * 880.0 * Double($0) / Double(sr))) * 0.4 }
+        let micWav = try PCM16WAVFile(creating: created.directory.appendingPathComponent("mic/000000.wav"), sampleRate: sr)
+        try micWav.append(floats: mic)
+        micWav.close(sync: true)
+        let sysWav = try PCM16WAVFile(creating: created.directory.appendingPathComponent("sys/000000.wav"), sampleRate: sr)
+        try sysWav.append(floats: sys)
+        sysWav.close(sync: true)
+
+        let audioURL = try XCTUnwrap(MeetingStore.ensurePlaybackAudio(in: created.directory))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+        XCTAssertTrue(audioURL.lastPathComponent == "audio.m4a" || audioURL.lastPathComponent == "audio.wav")
+
+        // Repeated call returns cached file immediately.
+        XCTAssertEqual(MeetingStore.ensurePlaybackAudio(in: created.directory), audioURL)
+
+        // Synchronized segment & word matching tests.
+        let words = [
+            MeetingWord(text: "Hello", start: 0.2, end: 0.6, speakerId: "YOU"),
+            MeetingWord(text: "everyone", start: 0.7, end: 1.3, speakerId: "YOU"),
+            MeetingWord(text: "today", start: 1.4, end: 1.9, speakerId: "YOU"),
+        ]
+        let seg1 = MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0.2, end: 1.9, text: "Hello everyone today", words: words)
+        let seg2 = MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Pooja", start: 2.5, end: 4.0, text: "Great to be here", words: [])
+        XCTAssertEqual(MeetingAudioPlayer.activeSegmentID(in: [seg1, seg2], at: 1.0), seg1.id)
+        XCTAssertEqual(MeetingAudioPlayer.activeSegmentID(in: [seg1, seg2], at: 3.1), seg2.id)
+        XCTAssertNil(MeetingAudioPlayer.activeSegmentID(in: [seg1, seg2], at: 2.2))
+
+        XCTAssertEqual(MeetingAudioPlayer.activeWordIndex(in: words, at: 0.35), 0)
+        XCTAssertEqual(MeetingAudioPlayer.activeWordIndex(in: words, at: 1.0), 1)
+        XCTAssertEqual(MeetingAudioPlayer.activeWordIndex(in: words, at: 1.6), 2)
+    }
 }
