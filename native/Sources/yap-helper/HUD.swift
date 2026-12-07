@@ -1092,24 +1092,45 @@ private struct MeetingChip: View {
         let hasNotes = !model.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6.5) {
-                HStack(spacing: 6.5) {
-                    DragGrip(ink: ink, highlighted: bodyHovering)
+            HStack(spacing: 6) {
+                DragGrip(ink: ink, highlighted: bodyHovering)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onHover { bodyHovering = $0 }
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in model.onDragChanged?(NSEvent.mouseLocation) }
+                            .onEnded { _ in model.onDragEnded?(NSEvent.mouseLocation) }
+                    )
+
+                Button {
+                    model.onTogglePause?()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                model.isPaused
+                                    ? Color.orange.opacity(pauseHovering ? 0.28 : 0.18)
+                                    : Color.red.opacity(pauseHovering ? 0.28 : 0.18)
+                            )
+                        Image(systemName: model.isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(model.isPaused ? Color.orange : Color.red)
+                            .offset(x: model.isPaused ? 0.5 : 0)
+                    }
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { pauseHovering = $0 }
+                .help(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
+                .accessibilityLabel(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
+
+                HStack(spacing: 6) {
                     if model.systemAudioWarning {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.orange)
-                    } else if model.isPaused {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 7, height: 7)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 0.5)) { ctx in
-                            let pulse = 0.55 + 0.45 * sin(ctx.date.timeIntervalSinceReferenceDate * 3.0)
-                            Circle()
-                                .fill(Color.red.opacity(pulse))
-                                .frame(width: 7, height: 7)
-                        }
                     }
                     MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink, paused: model.isPaused)
                     if let badge = model.markBadge {
@@ -1160,32 +1181,6 @@ private struct MeetingChip: View {
                     .frame(width: 0.5, height: 14)
 
                 HStack(spacing: 4.5) {
-                    Button {
-                        model.onTogglePause?()
-                    } label: {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(
-                                    model.isPaused
-                                        ? Color.orange.opacity(pauseHovering ? 0.28 : 0.18)
-                                        : ink.opacity(pauseHovering ? 0.16 : 0.08)
-                                )
-                            Image(systemName: model.isPaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(
-                                    model.isPaused
-                                        ? Color.orange
-                                        : ink.opacity(pauseHovering ? 0.92 : 0.72)
-                                )
-                        }
-                        .frame(width: 21, height: 21)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { pauseHovering = $0 }
-                    .help(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
-                    .accessibilityLabel(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
-
                     Button {
                         model.onBookmark?()
                     } label: {
