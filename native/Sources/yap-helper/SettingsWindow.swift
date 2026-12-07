@@ -115,6 +115,12 @@ final class AppStore: ObservableObject {
     @Published var meetingSystemAudioWarning: Bool = false
     @Published var meetingLiveSegments: [MeetingSegment] = []
     @Published var activeMeetingNotes: String = ""
+    /// Timestamped moments (bookmarks and notes) of the live meeting, oldest first.
+    @Published var activeMeetingMoments: [MeetingMoment] = []
+    /// Moments of the meeting open for review.
+    @Published var selectedMeetingMoments: [MeetingMoment] = []
+    /// Set when a moment's `[14:22]` is clicked; the transcript seeks, scrolls and highlights it.
+    @Published var meetingMomentJump: MeetingMomentJump? = nil
     @Published var viewingLiveMeeting: Bool = false
     @Published var showingSpeakerProfiles: Bool = false
     @Published var meetingModelsReady: Bool = MeetingModelsSetup.isReady
@@ -181,6 +187,8 @@ final class AppStore: ObservableObject {
     var onGenerateMeetingTitle: ((String) -> Void)?
     var onRenameActiveMeetingTitle: ((String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
+    /// Drops a bookmark in the live meeting; `true` also opens the Quick-Note composer.
+    var onAddMeetingMoment: ((_ withNote: Bool) -> Void)?
     var onSetupMeetingModels: (() -> Void)?
     var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?, _ colorHex: String?) -> Void)?
     var onClearSpeakerVoiceprint: ((_ name: String) -> Void)?
@@ -284,15 +292,18 @@ final class AppStore: ObservableObject {
             let doc: MeetingTranscriptDocument?
             let notes: String
             let liveSegs: [MeetingSegment]
+            let moments: [MeetingMoment]
             if let currentSel {
                 let dir = MeetingStore.sessionDirectory(id: currentSel)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
                 liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
+                moments = MeetingStore.loadMoments(in: dir)
             } else {
                 doc = nil
                 notes = ""
                 liveSegs = []
+                moments = []
             }
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
@@ -308,6 +319,9 @@ final class AppStore: ObservableObject {
                 if self.selectedMeetingId == currentSel {
                     self.selectedMeetingDocument = doc
                     self.selectedMeetingLiveSegments = liveSegs
+                    if self.selectedMeetingMoments != moments {
+                        self.selectedMeetingMoments = moments
+                    }
                     if currentSel != nil && self.selectedMeetingNotes.isEmpty && !notes.isEmpty {
                         self.selectedMeetingNotes = notes
                     } else if currentSel == nil {
@@ -350,6 +364,7 @@ final class AppStore: ObservableObject {
             selectedMeetingDocument = nil
             selectedMeetingLiveSegments = []
             selectedMeetingNotes = ""
+            selectedMeetingMoments = []
             return
         }
         meetingIOQueue.async { [weak self] in
@@ -357,11 +372,13 @@ final class AppStore: ObservableObject {
             let doc = MeetingStore.loadTranscript(in: dir)
             let notes = MeetingStore.loadNotes(in: dir)
             let liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
+            let moments = MeetingStore.loadMoments(in: dir)
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
                 self.selectedMeetingDocument = doc
                 self.selectedMeetingLiveSegments = liveSegs
                 self.selectedMeetingNotes = notes
+                self.selectedMeetingMoments = moments
             }
         }
     }
@@ -370,7 +387,8 @@ final class AppStore: ObservableObject {
     func setPreviewMeeting(
         doc: MeetingTranscriptDocument,
         notes: String,
-        sessions: [MeetingSessionRecord] = []
+        sessions: [MeetingSessionRecord] = [],
+        moments: [MeetingMoment] = []
     ) {
         skipDiskMeetingReload = true
         meetingLoadGeneration &+= 1
@@ -379,6 +397,7 @@ final class AppStore: ObservableObject {
         selectedMeetingDocument = doc
         selectedMeetingLiveSegments = []
         selectedMeetingNotes = notes
+        selectedMeetingMoments = moments
         viewingLiveMeeting = false
         showingSpeakerProfiles = false
     }
@@ -536,6 +555,10 @@ final class AppStore: ObservableObject {
                 hotkeyError = "\(parsed.displayName) is already used to read the clipboard. Pick a different shortcut."
                 return
             }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: \.meetingHotkey) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
             hotkeyError = nil
             updateConfig { $0.meetingHotkey = parsed.description }
         } catch {
@@ -564,6 +587,10 @@ final class AppStore: ObservableObject {
                 hotkeyError = "\(parsed.displayName) is already used for meetings. Pick a different shortcut."
                 return
             }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: \.readClipboardHotkey) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
             hotkeyError = nil
             updateConfig { $0.readClipboardHotkey = parsed.description }
         } catch {
@@ -574,6 +601,61 @@ final class AppStore: ObservableObject {
     func clearReadClipboardHotkey() {
         hotkeyError = nil
         updateConfig { $0.readClipboardHotkey = nil }
+    }
+
+    var meetingBookmarkHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingBookmarkHotkey) }
+    var meetingNoteHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingNoteHotkey) }
+
+    private static func optionalHotkeyDisplay(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return (try? HotkeySpec.parse(raw))?.displayName ?? raw
+    }
+
+    /// The other single-action shortcut already using exactly `spec` (same keys and tap count).
+    /// `1×` and `2×` on one key are allowed to coexist.
+    private func auxHotkeyConflict(_ spec: String, ignoring field: WritableKeyPath<Config, String?>) -> String? {
+        let named: [(WritableKeyPath<Config, String?>, String)] = [
+            (\.meetingHotkey, "the meeting toggle"),
+            (\.readClipboardHotkey, "reading the clipboard"),
+            (\.meetingBookmarkHotkey, "instant bookmarks"),
+            (\.meetingNoteHotkey, "bookmark + note"),
+        ]
+        for (key, label) in named where key != field {
+            if let existing = config[keyPath: key], HotkeySpec.same(existing, spec) { return label }
+        }
+        return nil
+    }
+
+    /// Sets the Instant Bookmark (`note == false`) or Bookmark + Note shortcut.
+    func setMeetingMomentHotkey(_ spec: String, note: Bool) {
+        let field: WritableKeyPath<Config, String?> = note ? \.meetingNoteHotkey : \.meetingBookmarkHotkey
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearMeetingMomentHotkey(note: note)
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different bookmark shortcut."
+                return
+            }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: field) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0[keyPath: field] = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearMeetingMomentHotkey(note: Bool) {
+        hotkeyError = nil
+        updateConfig { config in
+            if note { config.meetingNoteHotkey = nil } else { config.meetingBookmarkHotkey = nil }
+        }
     }
 
     func hasHotkey(_ spec: String) -> Bool {
@@ -2855,6 +2937,7 @@ private struct SettingsView: View {
     private static let searchCatalog: [SearchEntry] = [
         SearchEntry(id: "hotkey-key", sectionID: "hotkey", title: "Dictation key & presets", keywords: "hotkey shortcut fn option command space f18 trigger hold toggle hands-free", category: .shortcuts),
         SearchEntry(id: "hotkey-meeting", sectionID: "hotkey", title: "Meeting toggle shortcut", keywords: "meeting record hotkey shortcut keybind", category: .shortcuts),
+        SearchEntry(id: "hotkey-bookmark", sectionID: "hotkey", title: "Meeting bookmark & note shortcuts", keywords: "bookmark meeting note timestamp moment mark pin quick note keybind shortcut", category: .shortcuts),
         SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
@@ -3197,6 +3280,38 @@ private struct SettingsView: View {
             } label: {
                 Text("Meeting toggle")
                 Text("Start or stop recording a meeting from any app")
+            }
+
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: store.meetingBookmarkHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingBookmarkHotkey.map { [$0] } ?? [],
+                    canAdd: store.meetingBookmarkHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set shortcut…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: false) },
+                    onRemove: { _ in store.clearMeetingMomentHotkey(note: false) }
+                )
+            } label: {
+                Text("Bookmark moment")
+                Text("Pin the clock while recording, without leaving your app")
+            }
+
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: store.meetingNoteHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingNoteHotkey.map { [$0] } ?? [],
+                    canAdd: store.meetingNoteHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set shortcut…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: true) },
+                    onRemove: { _ in store.clearMeetingMomentHotkey(note: true) }
+                )
+            } label: {
+                Text("Bookmark + note")
+                Text("Pin the clock and type a quick note (try Right ⌘ and 2× Right ⌘)")
             }
 
             LabeledContent {

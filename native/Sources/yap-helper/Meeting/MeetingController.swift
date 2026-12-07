@@ -492,6 +492,9 @@ final class MeetingController: @unchecked Sendable {
     var onSessionFinalized: ((MeetingTranscriptDocument) -> Void)?
     var onError: ((String) -> Void)?
 
+    /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
+    var currentSessionSeconds: Double { isRecording ? recorder.elapsedSeconds : elapsedSeconds }
+
     var level: Float { recorder.combinedLevel }
     var micLevel: Float { recorder.micLevel }
     var systemLevel: Float { recorder.systemLevel }

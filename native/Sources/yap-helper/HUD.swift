@@ -634,10 +634,34 @@ final class MeetingHUD {
         set { model.onNotesChange = newValue }
     }
 
+    /// Bookmark button on the pill (instant, no focus change).
+    var onBookmark: (() -> Void)? {
+        get { model.onBookmark }
+        set { model.onBookmark = newValue }
+    }
+
+    /// "Bookmark + Note" from the pill's bookmark context menu.
+    var onBookmarkWithNote: (() -> Void)? {
+        get { model.onBookmarkWithNote }
+        set { model.onBookmarkWithNote = newValue }
+    }
+
+    /// Called when the Quick-Note composer closes: the typed note, or nil to keep a pure bookmark.
+    var onComposerCommit: ((_ momentId: String, _ note: String?) -> Void)?
+
+    /// Current meeting clock for the drawer's "stamp" button.
+    var clockProvider: (() -> String)? {
+        get { model.clockProvider }
+        set { model.clockProvider = newValue }
+    }
+
+    var isComposerOpen: Bool { model.composer != nil }
+
     private static let savedOriginXKey = "yap.meetingHUD.originX"
     private static let savedOriginYKey = "yap.meetingHUD.originY"
     static let compactPanelSize = NSSize(width: 226, height: 48)
     static let expandedPanelSize = NSSize(width: 324, height: 274)
+    static let composerPanelSize = NSSize(width: 324, height: 108)
 
     private let model = MeetingHUDModel()
     private let panel: MeetingHUDPanel
@@ -662,7 +686,12 @@ final class MeetingHUD {
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.onEscapeKey = { [weak self] in
-            self?.setNotesExpanded(false)
+            guard let self else { return }
+            if self.model.composer != nil {
+                self.commitComposer(keepText: false)
+            } else {
+                self.setNotesExpanded(false)
+            }
         }
 
         let defaults = UserDefaults.standard
@@ -694,6 +723,69 @@ final class MeetingHUD {
         model.onCompactChipWidthChanged = { [weak self] width in
             self?.handleCompactChipWidth(width)
         }
+        model.onComposerSubmit = { [weak self] in
+            self?.commitComposer(keepText: true)
+        }
+        model.onComposerCancel = { [weak self] in
+            self?.commitComposer(keepText: false)
+        }
+    }
+
+    /// Briefly shows `Marked · 14:22` on the pill without taking focus.
+    func flashMarked(clock: String, merged: Bool = false) {
+        let token = UUID()
+        model.markBadge = MeetingHUDModel.MarkBadge(text: merged ? "Extended" : "Marked", clock: clock, token: token)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            guard let self, self.model.markBadge?.token == token else { return }
+            self.model.markBadge = nil
+        }
+    }
+
+    /// Opens the timestamped Quick-Note composer attached to the pill for `momentId`.
+    /// `hint` names how to dictate (e.g. "hold fn to dictate").
+    func openComposer(momentId: String, clock: String, hint: String) {
+        if let open = model.composer, open.momentId != momentId {
+            // A second note shortcut while composing: keep whatever was typed on the first moment.
+            commitComposer(keepText: true)
+        }
+        if model.notesExpanded { setNotesExpanded(false) }
+        model.composerText = ""
+        model.composer = MeetingHUDModel.Composer(momentId: momentId, clock: clock, hint: hint)
+        resizePanel(focus: true)
+    }
+
+    /// Closes the composer. With `keepText`, a non-empty note is saved; otherwise the moment stays a
+    /// pure bookmark.
+    func commitComposer(keepText: Bool) {
+        guard let composer = model.composer else { return }
+        let text = model.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.composer = nil
+        model.composerText = ""
+        resizePanel(focus: false)
+        onComposerCommit?(composer.momentId, keepText && !text.isEmpty ? text : nil)
+    }
+
+    private func currentPanelSize() -> NSSize {
+        if model.notesExpanded { return Self.expandedPanelSize }
+        if model.composer != nil { return Self.composerPanelSize }
+        return compactSize
+    }
+
+    private func resizePanel(focus: Bool) {
+        let oldFrame = panel.frame
+        let newSize = currentPanelSize()
+        let origin = Self.anchoredOrigin(from: oldFrame, to: newSize, visibleFrames: NSScreen.screens.map(\.visibleFrame))
+        panel.allowsKeyFocus = focus
+        panel.setFrame(NSRect(origin: origin, size: newSize), display: true)
+        if focus {
+            panel.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.model.composer != nil || self.model.notesExpanded else { return }
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+        } else {
+            panel.resignKey()
+        }
     }
 
     func show(
@@ -716,10 +808,10 @@ final class MeetingHUD {
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
             let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-            let size = model.notesExpanded ? Self.expandedPanelSize : compactSize
+            let size = currentPanelSize()
             if let compactOrigin = savedOrigin {
                 let compactRect = NSRect(origin: compactOrigin, size: compactSize)
-                let clamped = model.notesExpanded
+                let clamped = (model.notesExpanded || model.composer != nil)
                     ? Self.anchoredOrigin(from: compactRect, to: size, visibleFrames: visibleFrames)
                     : Self.clampedOrigin(compactOrigin, panelSize: size, visibleFrames: visibleFrames)
                 panel.setFrame(NSRect(origin: clamped, size: size), display: true)
@@ -733,7 +825,7 @@ final class MeetingHUD {
                 let clamped = Self.clampedOrigin(defaultOrigin, panelSize: size, visibleFrames: visibleFrames)
                 panel.setFrame(NSRect(origin: clamped, size: size), display: true)
             }
-            if model.notesExpanded {
+            if model.notesExpanded || model.composer != nil {
                 panel.allowsKeyFocus = true
                 panel.makeKeyAndOrderFront(nil)
             } else {
@@ -757,7 +849,7 @@ final class MeetingHUD {
         let targetWidth = min(Self.expandedPanelSize.width, max(196, ceil(chipWidth) + 12))
         guard abs(targetWidth - compactSize.width) >= 1 else { return }
         compactSize.width = targetWidth
-        guard !model.notesExpanded else { return }
+        guard !model.notesExpanded, model.composer == nil else { return }
         let oldFrame = panel.frame
         let newSize = compactSize
         let origin = Self.anchoredOrigin(
@@ -769,6 +861,7 @@ final class MeetingHUD {
 
     func setNotesExpanded(_ expanded: Bool) {
         guard model.notesExpanded != expanded else { return }
+        if expanded, model.composer != nil { commitComposer(keepText: true) }
         let oldFrame = panel.frame
         let newSize = expanded ? Self.expandedPanelSize : compactSize
         let clamped = Self.anchoredOrigin(
@@ -795,9 +888,13 @@ final class MeetingHUD {
         dragStartMouse = nil
         dragStartOrigin = nil
         didDrag = false
+        if model.composer != nil {
+            commitComposer(keepText: true)
+        }
         if model.notesExpanded {
             setNotesExpanded(false)
         }
+        model.markBadge = nil
         panel.allowsKeyFocus = false
         model.visible = false
         panel.ignoresMouseEvents = true
@@ -840,7 +937,7 @@ final class MeetingHUD {
             // so expanding or collapsing quick notes never shifts the chip across sessions.
             let frame = panel.frame
             let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-            let compactOrigin = model.notesExpanded
+            let compactOrigin = (model.notesExpanded || model.composer != nil)
                 ? Self.anchoredOrigin(from: frame, to: compactSize, visibleFrames: visibleFrames)
                 : frame.origin
             savedOrigin = compactOrigin
@@ -911,7 +1008,24 @@ private final class MeetingHUDPanel: NSPanel {
 }
 
 final class MeetingHUDModel: ObservableObject {
+    struct MarkBadge: Equatable {
+        var text: String
+        var clock: String
+        var token: UUID
+    }
+
+    struct Composer: Equatable {
+        var momentId: String
+        var clock: String
+        var hint: String
+    }
+
     @Published var visible = false
+    /// `Marked · 14:22` confirmation shown briefly after a bookmark.
+    @Published var markBadge: MarkBadge?
+    /// Non-nil while the timestamped Quick-Note composer is open.
+    @Published var composer: Composer?
+    @Published var composerText = ""
     @Published var elapsed = "00:00"
     @Published var dualChannel = true
     @Published var title = ""
@@ -925,6 +1039,11 @@ final class MeetingHUDModel: ObservableObject {
     var onMinimize: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onNotesChange: ((String) -> Void)?
+    var onBookmark: (() -> Void)?
+    var onBookmarkWithNote: (() -> Void)?
+    var onComposerSubmit: (() -> Void)?
+    var onComposerCancel: (() -> Void)?
+    var clockProvider: (() -> String)?
     var onToggleNotesExpanded: (() -> Void)?
     var onCollapseNotes: (() -> Void)?
     var onCompactChipWidthChanged: ((CGFloat) -> Void)?
@@ -957,9 +1076,14 @@ private struct MeetingChip: View {
     @State private var bodyHovering = false
     @State private var pauseHovering = false
     @State private var notesHovering = false
+    @State private var bookmarkHovering = false
+    @State private var stampHovering = false
     @State private var minimizeHovering = false
     @State private var stopHovering = false
     @FocusState private var notesFocused: Bool
+    @FocusState private var composerFocused: Bool
+
+    private var isWide: Bool { model.notesExpanded || model.composer != nil }
 
     var body: some View {
         let ink = Palette.ink(scheme)
@@ -988,10 +1112,23 @@ private struct MeetingChip: View {
                         }
                     }
                     MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink, paused: model.isPaused)
-                    Text(model.elapsed)
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(ink.opacity(model.isPaused ? 0.62 : 0.9))
+                    if let badge = model.markBadge {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bookmark.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("\(badge.text) · \(badge.clock)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(Palette.accent)
+                        .transition(.opacity)
+                        .accessibilityLabel("\(badge.text) moment at \(badge.clock)")
+                    } else {
+                        Text(model.elapsed)
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(ink.opacity(model.isPaused ? 0.62 : 0.9))
+                    }
                 }
+                .animation(.easeOut(duration: 0.18), value: model.markBadge)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onHover { bodyHovering = $0 }
@@ -1014,7 +1151,7 @@ private struct MeetingChip: View {
                                 : "\(model.title) · Drag to move, click to open"))
                 )
 
-                if model.notesExpanded {
+                if isWide {
                     Spacer(minLength: 4)
                 }
 
@@ -1048,6 +1185,35 @@ private struct MeetingChip: View {
                     .onHover { pauseHovering = $0 }
                     .help(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
                     .accessibilityLabel(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
+
+                    Button {
+                        model.onBookmark?()
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(
+                                    model.markBadge != nil || model.composer != nil
+                                        ? Palette.accent.opacity(bookmarkHovering ? 0.28 : 0.18)
+                                        : ink.opacity(bookmarkHovering ? 0.16 : 0.08)
+                                )
+                            Image(systemName: model.markBadge != nil || model.composer != nil ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(
+                                    model.markBadge != nil || model.composer != nil
+                                        ? Palette.accent
+                                        : ink.opacity(bookmarkHovering ? 0.92 : 0.72)
+                                )
+                        }
+                        .frame(width: 21, height: 21)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { bookmarkHovering = $0 }
+                    .contextMenu {
+                        Button("Bookmark + Note…") { model.onBookmarkWithNote?() }
+                    }
+                    .help("Bookmark this moment · right-click to add a note")
+                    .accessibilityLabel("Bookmark this moment")
 
                     Button {
                         model.onToggleNotesExpanded?()
@@ -1124,6 +1290,44 @@ private struct MeetingChip: View {
             .padding(.trailing, 6.5)
             .frame(height: 32)
 
+            if let composer = model.composer, !model.notesExpanded {
+                Rectangle()
+                    .fill(ink.opacity(0.10))
+                    .frame(height: 0.5)
+
+                HStack(spacing: 7) {
+                    Text(composer.clock)
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Palette.accent)
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Palette.accent.opacity(scheme == .dark ? 0.20 : 0.13))
+                        )
+                        .accessibilityLabel("Note anchored at \(composer.clock)")
+                    TextField("Note for \(composer.clock)…", text: $model.composerText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(ink.opacity(0.92))
+                        .focused($composerFocused)
+                        .onSubmit { model.onComposerSubmit?() }
+                        .onKeyPress(.escape) {
+                            model.onComposerCancel?()
+                            return .handled
+                        }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+
+                Text("⏎ save · esc keeps the bookmark · \(composer.hint)")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(ink.opacity(0.42))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 7)
+            }
+
             if model.notesExpanded {
                 Rectangle()
                     .fill(ink.opacity(0.10))
@@ -1165,9 +1369,31 @@ private struct MeetingChip: View {
                     .frame(height: 0.5)
 
                 HStack(spacing: 8) {
+                    Button {
+                        stampCurrentClock()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 8, weight: .bold))
+                            Text(model.clockProvider?() ?? model.elapsed)
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(stampHovering ? Palette.accent : ink.opacity(0.62))
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(stampHovering ? Palette.accent.opacity(0.14) : ink.opacity(0.07))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { stampHovering = $0 }
+                    .help("Start a new line stamped with the meeting clock")
+                    .accessibilityLabel("Insert timestamp")
                     Text(hasNotes ? "Auto-saved · Esc to hide" : "Esc to hide")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(ink.opacity(0.45))
+                        .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
                         model.onOpen?()
@@ -1187,18 +1413,18 @@ private struct MeetingChip: View {
                 .frame(height: 30)
             }
         }
-        .frame(width: model.notesExpanded ? 312 : nil, alignment: .leading)
-        .fixedSize(horizontal: !model.notesExpanded, vertical: false)
+        .frame(width: isWide ? 312 : nil, alignment: .leading)
+        .fixedSize(horizontal: !isWide, vertical: false)
         .background(
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
-                        if !model.notesExpanded {
+                        if !isWide {
                             model.onCompactChipWidthChanged?(geo.size.width)
                         }
                     }
                     .onChange(of: geo.size.width) { _, newWidth in
-                        if !model.notesExpanded {
+                        if !isWide {
                             model.onCompactChipWidthChanged?(newWidth)
                         }
                     }
@@ -1215,6 +1441,16 @@ private struct MeetingChip: View {
         .onChange(of: model.visible) { _, visible in
             if !visible {
                 notesFocused = false
+                composerFocused = false
+            }
+        }
+        .onChange(of: model.composer) { _, composer in
+            if composer != nil {
+                DispatchQueue.main.async {
+                    composerFocused = true
+                }
+            } else {
+                composerFocused = false
             }
         }
         .onChange(of: model.notesExpanded) { _, expanded in
@@ -1226,6 +1462,18 @@ private struct MeetingChip: View {
                 notesFocused = false
             }
         }
+    }
+}
+
+extension MeetingChip {
+    /// Appends a new `- [14:22] ` line to the quick notes so the next thought is anchored to now.
+    fileprivate func stampCurrentClock() {
+        let clock = model.clockProvider?() ?? model.elapsed
+        let updated = MeetingStore.appendingTimestampLine(clock: clock, to: model.notes)
+        guard updated != model.notes else { return }
+        model.notes = updated
+        model.onNotesChange?(updated)
+        notesFocused = true
     }
 }
 

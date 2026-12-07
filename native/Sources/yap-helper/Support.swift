@@ -198,6 +198,11 @@ struct Config: Codable, Equatable {
     var meetingHotkey: String? = nil
     /// Optional global shortcut to read the clipboard aloud (or stop reading if active).
     var readClipboardHotkey: String? = nil
+    /// Optional shortcut that drops an instant timestamped bookmark while a meeting records.
+    /// Only intercepted during a live meeting; otherwise the keys reach other apps untouched.
+    var meetingBookmarkHotkey: String? = nil
+    /// Optional shortcut that drops a bookmark and opens the Quick-Note composer during a meeting.
+    var meetingNoteHotkey: String? = nil
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
     /// Nearby: find other Yap Macs on this network for Voice ID sync and multi-mic rooms. Discovery
@@ -265,6 +270,13 @@ struct Config: Codable, Equatable {
         } else {
             readClipboardHotkey = nil
         }
+        func optionalHotkey(_ key: CodingKeys) -> String? {
+            guard let raw = try? c.decodeIfPresent(String.self, forKey: key) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        meetingBookmarkHotkey = optionalHotkey(.meetingBookmarkHotkey)
+        meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
         collabEnabled = decode(Bool.self, forKey: .collabEnabled, default: collabEnabled)

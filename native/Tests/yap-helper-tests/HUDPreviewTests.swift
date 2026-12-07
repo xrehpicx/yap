@@ -77,6 +77,43 @@ final class HUDPreviewTests: XCTestCase {
             let pausedPng = try XCTUnwrap(NSBitmapImageRep(cgImage: pausedImg).representation(using: .png, properties: [:]))
             try pausedPng.write(to: directory.appendingPathComponent("meeting-chip-paused-\(suffix).png"))
 
+            // 2b. Bookmark confirmation badge and the timestamped Quick-Note composer.
+            let markedModel = MeetingHUDModel()
+            markedModel.visible = true
+            markedModel.elapsed = "14:22"
+            markedModel.levelProvider = { 0.4 }
+            markedModel.markBadge = .init(text: "Marked", clock: "14:22", token: UUID())
+            let markedView = MeetingHUDView(model: markedModel)
+                .environment(\.colorScheme, scheme)
+                .frame(width: 318, height: 48)
+                .background(bg)
+            let markedRenderer = ImageRenderer(content: markedView)
+            markedRenderer.scale = 2
+            let markedImg = try XCTUnwrap(markedRenderer.cgImage, "meeting-chip-marked")
+            XCTAssertEqual(markedImg.width, 636)
+            try XCTUnwrap(NSBitmapImageRep(cgImage: markedImg).representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("meeting-chip-marked-\(suffix).png"))
+
+            let composerModel = MeetingHUDModel()
+            composerModel.visible = true
+            composerModel.elapsed = "14:25"
+            composerModel.levelProvider = { 0.4 }
+            composerModel.composer = .init(momentId: "m", clock: "14:22", hint: "hold fn to dictate")
+            composerModel.composerText = "Check billing impact before Monday"
+            let composerSize = MeetingHUD.composerPanelSize
+            let composerHost = NSHostingView(
+                rootView: MeetingHUDView(model: composerModel)
+                    .environment(\.colorScheme, scheme)
+                    .frame(width: composerSize.width, height: composerSize.height)
+                    .background(bg))
+            composerHost.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            composerHost.frame = NSRect(origin: .zero, size: composerSize)
+            composerHost.layoutSubtreeIfNeeded()
+            let composerRep = try XCTUnwrap(composerHost.bitmapImageRepForCachingDisplay(in: composerHost.bounds))
+            composerHost.cacheDisplay(in: composerHost.bounds, to: composerRep)
+            try XCTUnwrap(composerRep.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("meeting-chip-composer-\(suffix).png"))
+
             // 3. Expanded quick-notes overlay inside MeetingHUD (rendered via NSHostingView so TextEditor snapshots cleanly)
             let expandedModel = MeetingHUDModel()
             expandedModel.visible = true

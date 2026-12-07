@@ -156,6 +156,30 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(quoted.lowercased().contains(" uh "), "Expected filler 'uh' to still be removed, got: \(quoted)")
     }
 
+    func testMeetingMomentHotkeysDecodeTolerantly() throws {
+        let cfg = try decode(#"{"meetingBookmarkHotkey": " right_command ", "meetingNoteHotkey": "double:right_command"}"#)
+        XCTAssertEqual(cfg.meetingBookmarkHotkey, "right_command")
+        XCTAssertEqual(cfg.meetingNoteHotkey, "double:right_command")
+
+        let blank = try decode(#"{"meetingBookmarkHotkey": "  ", "meetingNoteHotkey": 42, "hotkey": "right_option"}"#)
+        XCTAssertNil(blank.meetingBookmarkHotkey)
+        XCTAssertNil(blank.meetingNoteHotkey)
+        XCTAssertEqual(blank.hotkey, "right_option", "a bad meeting key must not wipe other settings")
+
+        let defaults = try decode("{}")
+        XCTAssertNil(defaults.meetingBookmarkHotkey)
+        XCTAssertNil(defaults.meetingNoteHotkey)
+
+        // Round-trips through save/load.
+        var saved = Config()
+        saved.meetingBookmarkHotkey = "f18"
+        saved.meetingNoteHotkey = "double:f18"
+        let data = try JSONEncoder().encode(saved)
+        let reloaded = try JSONDecoder().decode(Config.self, from: data)
+        XCTAssertEqual(reloaded.meetingBookmarkHotkey, "f18")
+        XCTAssertEqual(reloaded.meetingNoteHotkey, "double:f18")
+    }
+
     func testReadClipboardHotkeyAndSpeechRateConfigRoundTrip() throws {
         let cfg = try decode(#"{"readClipboardHotkey": " ctrl+opt+r ", "speechRate": 1.5}"#)
         XCTAssertEqual(cfg.readClipboardHotkey, "ctrl+opt+r")

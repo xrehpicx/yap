@@ -67,6 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var pendingNotesSaveWork: DispatchWorkItem?
     private var pendingNotesSavePayload: (id: String, notes: String)?
     private let notesIOQueue = DispatchQueue(label: "yap.meeting.notes.io", qos: .utility)
+    /// Timestamped moments of the live meeting (`meetingMomentsSessionId`), mirrored to `moments.json`.
+    private var meetingMoments: [MeetingMoment] = []
+    private var meetingMomentsSessionId: String?
     private let hud = HUD()
     private let meetingHUD = MeetingHUD()
     private let editObserver = EditObserver()
@@ -149,7 +152,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let meetingSpec = parseMeetingHotkey(config.meetingHotkey, against: specs)
         let readClipboardSpec = parseReadClipboardHotkey(
             config.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
-        hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
+        hotkey = makeHotkeyMonitor(
+            specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
+            meetingBookmarkSpec: parseOptionalHotkey(config.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
+            meetingNoteSpec: parseOptionalHotkey(config.meetingNoteHotkey, name: "meetingNoteHotkey"))
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -195,6 +201,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingHUD.onStop = { [weak self] in self?.stopMeetingRecording() }
         meetingHUD.onMinimize = { [weak self] in self?.minimizeMeetingHUD() }
         meetingHUD.onTogglePause = { [weak self] in self?.togglePauseMeetingRecording() }
+        meetingHUD.onBookmark = { [weak self] in self?.addMeetingMoment(openComposer: false) }
+        meetingHUD.onBookmarkWithNote = { [weak self] in self?.addMeetingMoment(openComposer: true) }
+        meetingHUD.onComposerCommit = { [weak self] momentId, note in
+            self?.commitMeetingMomentNote(momentId: momentId, note: note)
+        }
+        meetingHUD.clockProvider = { [weak self] in
+            MeetingFormatting.clock(self?.meetingController.currentSessionSeconds ?? 0)
+        }
         meetingHUD.onNotesChange = { [weak self] notes in
             guard let self, let activeId = self.meetingController.activeSessionID else { return }
             if self.store?.activeMeetingNotes != notes {
@@ -359,6 +373,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onSaveMeetingNotes = { [weak self] id, notes in
             self?.saveMeetingNotes(id: id, notes: notes)
+        }
+        store.onAddMeetingMoment = { [weak self] withNote in
+            self?.addMeetingMoment(openComposer: withNote)
         }
         store.onSetupMeetingModels = { [weak self] in
             self?.meetingController.ensureModelsReadyInBackground()
@@ -613,10 +630,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    /// Parses an optional single-action shortcut; invalid ones are logged and ignored. Duplicates of
+    /// other hotkeys are dropped by `HotkeyMonitor`.
+    private func parseOptionalHotkey(_ raw: String?, name: String) -> HotkeySpec? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        do {
+            return try HotkeySpec.parse(raw)
+        } catch {
+            Log.info("config: invalid \(name) \"\(raw)\": \(error)")
+            return nil
+        }
+    }
+
     private func makeHotkeyMonitor(
-        specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil
+        specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil,
+        meetingBookmarkSpec: HotkeySpec? = nil, meetingNoteSpec: HotkeySpec? = nil
     ) -> HotkeyMonitor {
-        let monitor = HotkeyMonitor(specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
+        let monitor = HotkeyMonitor(
+            specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
+            meetingBookmarkSpec: meetingBookmarkSpec, meetingNoteSpec: meetingNoteSpec)
+        // Read inside the event tap (main run loop): a plain Bool, so it costs nothing.
+        monitor.isMeetingActive = { [weak self] in self?.meetingController.isRecording ?? false }
+        monitor.onMeetingBookmark = { [weak self] in
+            DispatchQueue.main.async { self?.addMeetingMoment(openComposer: false) }
+        }
+        monitor.onMeetingNote = { [weak self] in
+            DispatchQueue.main.async { self?.addMeetingMoment(openComposer: true) }
+        }
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
         monitor.onDown = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyDown(spec) } }
@@ -663,6 +703,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if previous.hotkeys != normalized.hotkeys
             || previous.meetingHotkey != normalized.meetingHotkey
             || previous.readClipboardHotkey != normalized.readClipboardHotkey
+            || previous.meetingBookmarkHotkey != normalized.meetingBookmarkHotkey
+            || previous.meetingNoteHotkey != normalized.meetingNoteHotkey
         {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
@@ -672,7 +714,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let wasRunning = hotkey.isRunning
             hotkey.stop()
             hotkey = makeHotkeyMonitor(
-                specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
+                specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
+                meetingBookmarkSpec: parseOptionalHotkey(normalized.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
+                meetingNoteSpec: parseOptionalHotkey(normalized.meetingNoteHotkey, name: "meetingNoteHotkey"))
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
@@ -2515,14 +2559,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if self.store?.selectedMeetingId == doc.id {
                 self.store?.selectMeeting(id: doc.id)
             }
-            if MeetingTitleGenerator.isDefaultTitle(doc.title), MeetingTitleGenerator.isAvailable {
-                let notesForTitle = liveDraftNotes.isEmpty ? MeetingStore.loadNotes(in: dir) : liveDraftNotes
-                self.generateAndApplyMeetingTitle(
-                    for: doc,
-                    notes: notesForTitle,
-                    onlyIfStillDefault: true,
-                    notifyOnFailure: false
-                )
+            // Moments upgrade first, then the title, so the two never fight over the local LLM server.
+            self.upgradeMeetingMoments(for: doc) { [weak self] in
+                guard let self else { return }
+                if MeetingTitleGenerator.isDefaultTitle(doc.title), MeetingTitleGenerator.isAvailable {
+                    let notesForTitle = self.store?.selectedMeetingId == doc.id
+                        ? (self.store?.selectedMeetingNotes ?? MeetingStore.loadNotes(in: dir))
+                        : MeetingStore.loadNotes(in: dir)
+                    self.generateAndApplyMeetingTitle(
+                        for: doc,
+                        notes: notesForTitle,
+                        onlyIfStillDefault: true,
+                        notifyOnFailure: false
+                    )
+                }
             }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
                 let hasSpeech = doc.metrics.wordCount > 0 || !doc.segments.isEmpty
@@ -2748,6 +2798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.selectedMeetingId = nil
             store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = ""
+            resetActiveMeetingMoments(sessionId: meetingController.activeSessionID, moments: [])
             meetingHUD.syncNotes("")
             meetingHUD.setNotesExpanded(false)
             refresh()
@@ -2786,6 +2837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.selectedMeetingId = nil
             store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = resumed.existingNotes
+            resetActiveMeetingMoments(sessionId: resumed.id, moments: MeetingStore.loadMoments(in: dir))
             meetingHUD.syncNotes(resumed.existingNotes)
             meetingHUD.setNotesExpanded(false)
             updateMeetingStatusBarButton()
@@ -2802,6 +2854,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func stopMeetingRecording() {
         guard meetingController.isRecording else { return }
+        // Keep whatever was typed in an open Quick-Note before the notes are captured below.
+        meetingHUD.commitComposer(keepText: true)
         flushPendingNotesSave()
         let stoppedId = meetingController.activeSessionID
         let savedNotes = store?.activeMeetingNotes ?? ""
@@ -2926,6 +2980,175 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.store?.selectMeeting(id: updated.id)
                 }
             }
+        }
+    }
+
+    // MARK: - Meeting moments (bookmarks & timestamped notes)
+
+    private func resetActiveMeetingMoments(sessionId: String?, moments: [MeetingMoment]) {
+        meetingMomentsSessionId = sessionId
+        meetingMoments = moments
+        store?.activeMeetingMoments = moments
+    }
+
+    /// Pins the meeting clock. Instant bookmarks never take focus; with `openComposer` the
+    /// Quick-Note composer opens on the pill, anchored to the same timestamp.
+    private func addMeetingMoment(openComposer: Bool) {
+        guard meetingController.isRecording, let sessionId = meetingController.activeSessionID else { return }
+        if meetingMomentsSessionId != sessionId {
+            resetActiveMeetingMoments(
+                sessionId: sessionId, moments: MeetingStore.loadMoments(in: MeetingStore.sessionDirectory(id: sessionId)))
+        }
+        let t = meetingController.currentSessionSeconds
+        var moments = meetingMoments
+        let moment: MeetingMoment
+        let merged: Bool
+        if openComposer {
+            moment = MeetingMoment(timestampSeconds: t)
+            moments.append(moment)
+            moments.sort { $0.timestampSeconds < $1.timestampSeconds }
+            merged = false
+        } else {
+            (moment, merged) = MeetingStore.mergeOrAppendMoment(timestamp: t, userNote: nil, into: &moments)
+        }
+        commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: merged ? [] : [moment.id])
+
+        if openComposer {
+            if !shouldShowMeetingHUD {
+                meetingHUDMinimized = false
+                meetingHUDExplicitlyShown = true
+                restoreMeetingHUDIfNeeded()
+            }
+            let dictateHint = "hold \(store?.hotkeyDisplay ?? "fn") to dictate"
+            meetingHUD.openComposer(momentId: moment.id, clock: moment.clockLabel, hint: dictateHint)
+        } else if shouldShowMeetingHUD {
+            meetingHUD.flashMarked(clock: moment.clockLabel, merged: merged)
+        } else if config.hud && phase.isIdle && !speaker.isSpeaking {
+            hud.flash(symbol: "bookmark.fill", merged ? "Extended" : "Marked · \(moment.clockLabel)", for: 1.2)
+        }
+
+        // Stage 1: a live one-line draft once nearby speech is in, and again after the +10 s tail.
+        scheduleMomentDraft(momentId: moment.id, sessionId: sessionId, after: 2.0)
+        scheduleMomentDraft(momentId: moment.id, sessionId: sessionId, after: 18.0)
+    }
+
+    /// Saves `moments.json`, publishes the moments, and renders their `- [14:22]` lines into the
+    /// live notes (only `inserting` may add new lines; others are refreshed in place).
+    private func commitActiveMeetingMoments(_ moments: [MeetingMoment], sessionId: String, inserting: Set<String>) {
+        meetingMoments = moments
+        meetingMomentsSessionId = sessionId
+        if store?.activeMeetingMoments != moments { store?.activeMeetingMoments = moments }
+        let dir = MeetingStore.sessionDirectory(id: sessionId)
+        notesIOQueue.async { MeetingStore.saveMoments(moments, in: dir) }
+        let notes = store?.activeMeetingNotes ?? ""
+        let synced = MeetingStore.syncMomentsToNotesMarkdown(
+            moments: moments, existingNotes: notes, insertingIds: inserting)
+        if synced != notes {
+            store?.activeMeetingNotes = synced
+            saveMeetingNotes(id: sessionId, notes: synced)
+        }
+    }
+
+    /// The composer closed: attach the typed note, or keep the pure bookmark (already saved).
+    private func commitMeetingMomentNote(momentId: String, note: String?) {
+        guard let note, !note.isEmpty else { return }
+        guard let sessionId = meetingMomentsSessionId, sessionId == meetingController.activeSessionID,
+            let idx = meetingMoments.firstIndex(where: { $0.id == momentId })
+        else { return }
+        var moments = meetingMoments
+        moments[idx].userNote = note
+        commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: [momentId])
+    }
+
+    private func scheduleMomentDraft(momentId: String, sessionId: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.draftMeetingMoment(momentId: momentId, sessionId: sessionId)
+        }
+    }
+
+    /// Stage 1: slices the live preview transcript around the moment and drafts one line with the
+    /// local LFM2.5 server if it is already running (never started mid-meeting, never while
+    /// dictating), else keeps the trimmed quote. Runs off the hotkey path entirely.
+    private func draftMeetingMoment(momentId: String, sessionId: String) {
+        guard meetingController.isRecording, meetingController.activeSessionID == sessionId,
+            meetingMomentsSessionId == sessionId,
+            let moment = meetingMoments.first(where: { $0.id == momentId })
+        else { return }
+        let segments = MeetingStore.momentContextSegments(fromLive: meetingController.liveSegments)
+        let ctx = MeetingStore.extractContextWindow(
+            timestamp: moment.timestampSeconds,
+            before: max(0, moment.timestampSeconds - moment.windowStart),
+            after: max(0, moment.windowEnd - moment.timestampSeconds),
+            from: segments)
+        guard !ctx.quote.isEmpty else { return }
+        // Nothing new since the last draft.
+        if ctx.quote == moment.sourceQuote, !(moment.autoDraft ?? "").isEmpty { return }
+        let mayUseModel = phase.isIdle
+        Task { @MainActor [weak self] in
+            let summary = mayUseModel
+                ? await MeetingMomentSummarizer.summarize(
+                    quote: ctx.quote, userNote: moment.userNote, startServerIfNeeded: false, timeoutSeconds: 3.0)
+                : nil
+            guard let self, self.meetingMomentsSessionId == sessionId,
+                self.meetingController.activeSessionID == sessionId,
+                let idx = self.meetingMoments.firstIndex(where: { $0.id == momentId })
+            else { return }
+            var moments = self.meetingMoments
+            moments[idx].sourceQuote = ctx.quote
+            moments[idx].speakerNames = ctx.speakers
+            moments[idx].autoDraft = summary ?? MeetingStore.momentMarkdownText(ctx.quote)
+            self.commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: [])
+        }
+    }
+
+    /// Stage 2: after finalization, re-slices every moment from the diarized transcript (speaker
+    /// names, closest segment) and writes `finalSummary` for pure bookmarks. `userNote` is never
+    /// touched. Calls `completion` when done (immediately when there are no moments).
+    private func upgradeMeetingMoments(for doc: MeetingTranscriptDocument, completion: @escaping () -> Void) {
+        let dir = MeetingStore.sessionDirectory(id: doc.id)
+        let original = MeetingStore.loadMoments(in: dir)
+        guard !original.isEmpty else {
+            completion()
+            return
+        }
+        let keepWarm = config.localPolish || speaker.isSpeaking
+        Task { @MainActor [weak self] in
+            let wasRunning = await SpeechRewriter.shared.isRunning
+            let upgraded = await MeetingMomentSummarizer.upgradeFromFinalTranscript(original, doc: doc) { quote in
+                await MeetingMomentSummarizer.summarize(quote: quote, startServerIfNeeded: true, timeoutSeconds: 6.0)
+            }
+            // The title generator runs next and reuses a warm server; it shuts it down itself.
+            let titleNext = MeetingTitleGenerator.isDefaultTitle(doc.title) && MeetingTitleGenerator.isAvailable
+            if !wasRunning && !keepWarm && !titleNext {
+                await SpeechRewriter.shared.shutdown()
+            }
+            guard let self else { return }
+            self.flushPendingNotesSave()
+            // Merge onto the latest file so edits made while the LLM ran are kept.
+            var latest = MeetingStore.loadMoments(in: dir)
+            let byId = Dictionary(upgraded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            for idx in latest.indices {
+                guard let up = byId[latest[idx].id] else { continue }
+                latest[idx].sourceQuote = up.sourceQuote
+                latest[idx].speakerNames = up.speakerNames
+                latest[idx].segmentId = up.segmentId
+                if latest[idx].isBookmarkOnly { latest[idx].finalSummary = up.finalSummary }
+            }
+            MeetingStore.saveMoments(latest, in: dir)
+            let isSelected = self.store?.selectedMeetingId == doc.id
+            let notes = isSelected ? (self.store?.selectedMeetingNotes ?? "") : MeetingStore.loadNotes(in: dir)
+            let synced = MeetingStore.syncMomentsToNotesMarkdown(moments: latest, existingNotes: notes, insertingIds: [])
+            if synced != notes {
+                MeetingStore.saveNotes(synced, in: dir)
+                if isSelected { self.store?.selectedMeetingNotes = synced }
+            }
+            if isSelected {
+                self.store?.selectedMeetingMoments = latest
+                self.store?.selectMeeting(id: doc.id)
+            }
+            self.store?.reloadMeetings()
+            Log.info("meeting: upgraded \(latest.count) moment(s) for \(doc.id)")
+            completion()
         }
     }
 

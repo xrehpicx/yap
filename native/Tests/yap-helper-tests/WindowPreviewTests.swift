@@ -88,7 +88,21 @@ final class WindowPreviewTests: XCTestCase {
                     return Float(min(1.0, max(0.14, p)))
                 }
                 store.previewAudioState = (duration: 180, currentTime: 49.5, micBins: micBins, sysBins: sysBins)
-                store.setPreviewMeeting(doc: doc, notes: "• Cap voice samples at 3–4 per speaker\n• Real audio RMS waveforms in Multitrack\n• Live karaoke word highlighting during playback")
+                // Timestamped moments: a pure bookmark upgraded on finalize, a user note, and a typed stamp.
+                let moments = [
+                    MeetingMoment(
+                        id: "m1", timestampSeconds: 22, finalSummary: "Add a second voice sample when matches drop below 0.8",
+                        sourceQuote: "Pooja: Second voice sample helps when the first match drops below 0.8.",
+                        speakerNames: ["Pooja"], segmentId: doc.segments[0].id, createdAt: "2026-12-07T10:00:00Z"),
+                    MeetingMoment(
+                        id: "m2", timestampSeconds: 95, userNote: "Check billing impact before Monday",
+                        sourceQuote: "Raj: Let's combine Multitrack lanes with Scratchpad notes right in SwiftUI.",
+                        speakerNames: ["Raj"], segmentId: doc.segments[2].id, createdAt: "2026-12-07T10:01:00Z"),
+                ]
+                let notes = MeetingStore.syncMomentsToNotesMarkdown(
+                    moments: moments,
+                    existingNotes: "• Cap voice samples at 3–4 per speaker\n• Real audio RMS waveforms in Multitrack\n- [02:21] Keep waveforms inside every clip\n")
+                store.setPreviewMeeting(doc: doc, notes: notes, moments: moments)
             }),
             ("home-listening", Self.compact, { $0.isRecordingDictation = true; $0.phaseLabel = "Listening…" }),
             ("home-first-run", Self.compact, { $0.setHistory([]); $0.pinnedDemoPhase = .waiting }),

@@ -12,6 +12,10 @@ struct MeetingMultitrackTimeline: View {
     @ObservedObject var audioPlayer: MeetingAudioPlayer
     @ObservedObject var store: AppStore
     @Binding var selectedSpeakerFilter: String?
+    /// Bookmarks and timestamped notes, drawn as orange ticks above the lanes.
+    var moments: [MeetingMoment] = []
+    /// Called when a tick is clicked; defaults to seeking playback there.
+    var onSelectMoment: ((MeetingMoment) -> Void)? = nil
     let colorForSpeaker: (_ speaker: MeetingSpeaker, _ index: Int) -> Color
     let onRenameSpeaker: (_ speakerId: String, _ currentLabel: String) -> Void
     let onOpenSpeakerProfile: (_ profile: SpeakerVoiceprintStore.Entry) -> Void
@@ -51,6 +55,13 @@ struct MeetingMultitrackTimeline: View {
 
         VStack(spacing: 0) {
             transportBar
+
+            if !moments.isEmpty {
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+                momentsLane
+            }
 
             if !speakers.isEmpty {
                 Rectangle()
@@ -209,6 +220,62 @@ struct MeetingMultitrackTimeline: View {
         }
             .padding(.horizontal, 9)
         .frame(height: 33)
+    }
+
+    /// Thin strip of orange ticks, one per moment, aligned with the lanes below.
+    private var momentsLane: some View {
+        let laneHeight: CGFloat = 18
+        let duration = totalDuration
+        return HStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                Text("Moments")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("\(moments.count)")
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .frame(width: headerWidth, height: laneHeight)
+            .background(scheme == .dark ? Color.white.opacity(0.015) : Color.black.opacity(0.015))
+
+            Rectangle()
+                .fill(Surface.hairline(scheme))
+                .frame(width: 0.5)
+
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    ForEach(moments) { moment in
+                        let x = max(0, min(width, CGFloat(moment.timestampSeconds / duration) * width))
+                        Button {
+                            if let onSelectMoment {
+                                onSelectMoment(moment)
+                            } else if audioPlayer.isAvailable {
+                                audioPlayer.play(from: moment.timestampSeconds)
+                            }
+                        } label: {
+                            Capsule()
+                                .fill(Palette.accent.opacity(moment.isBookmarkOnly ? 0.75 : 1))
+                                .frame(width: 2, height: 11)
+                                .frame(width: 9, height: laneHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: x - 4.5)
+                        .help("[\(moment.clockLabel)] \(moment.displayNote)")
+                        .accessibilityLabel("Moment at \(moment.clockLabel): \(moment.displayNote)")
+                    }
+                }
+                .frame(width: width, height: laneHeight, alignment: .leading)
+            }
+            .frame(height: laneHeight)
+        }
+        .frame(height: laneHeight)
     }
 
     private func soundEventColor(_ category: String) -> Color {
@@ -525,6 +592,15 @@ struct MeetingMultitrackTimeline: View {
                                 }
                             }
                         }
+                    }
+
+                    // Faint guides continuing each moment tick down through the lanes.
+                    for moment in moments {
+                        let mx = CGFloat(min(1, max(0, moment.timestampSeconds / duration))) * size.width
+                        var guide = Path()
+                        guide.move(to: CGPoint(x: mx, y: 0))
+                        guide.addLine(to: CGPoint(x: mx, y: size.height))
+                        ctx.stroke(guide, with: .color(Palette.accent.opacity(scheme == .dark ? 0.30 : 0.26)), lineWidth: 0.75)
                     }
 
                     // Live ember playhead sweeping across all speaker lanes

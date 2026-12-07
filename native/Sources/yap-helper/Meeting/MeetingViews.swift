@@ -6,6 +6,13 @@ import SwiftUI
 struct MeetingSideNotesPane: View {
     @ObservedObject var store: AppStore
     @Environment(\.colorScheme) private var scheme
+    @State private var momentsCollapsed = false
+
+    /// Moments shown in review: `moments.json` plus `- [14:22]` lines typed straight into notes.
+    private var reviewMoments: [MeetingMoment] {
+        guard !isLive else { return [] }
+        return MeetingStore.reviewMoments(moments: store.selectedMeetingMoments, notes: store.selectedMeetingNotes)
+    }
 
     private var isLive: Bool {
         store.isRecordingMeeting && store.viewingLiveMeeting
@@ -54,6 +61,46 @@ struct MeetingSideNotesPane: View {
             Rectangle()
                 .fill(Surface.faintHairline(scheme))
                 .frame(height: 0.5)
+
+            let moments = reviewMoments
+            if !moments.isEmpty, let meetingId = store.selectedMeetingId {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { momentsCollapsed.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .rotationEffect(.degrees(momentsCollapsed ? 0 : 90))
+                        Text("Moments")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("\(moments.count)")
+                            .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Text("Click a time to play")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(momentsCollapsed ? "Show moments" : "Hide moments")
+
+                if !momentsCollapsed {
+                    ScrollView {
+                        MeetingMomentsList(store: store, meetingId: meetingId, moments: moments)
+                    }
+                    .frame(maxHeight: 230)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+            }
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: notesBinding)
@@ -146,6 +193,8 @@ struct HomeNotetakerView: View {
     @State private var pendingRetranscribeId: String? = nil
     @State private var hoveredMeetingId: String? = nil
     @State private var hoveredSegmentId: String? = nil
+    /// Transcript turn highlighted after clicking a moment's `[14:22]`.
+    @State private var momentHighlightSegmentId: String? = nil
     @StateObject private var audioPlayer = MeetingAudioPlayer()
 
     private let speakerPalette: [Color] = [
@@ -237,6 +286,9 @@ struct HomeNotetakerView: View {
             }
             .onChange(of: store.isRecordingMeeting) { _, isRec in
                 if isRec { audioPlayer.reset() }
+            }
+            .onChange(of: store.meetingMomentJump) { _, jump in
+                handleMomentJump(jump)
             }
             .alert(
                 "Move meeting note to Trash?",
@@ -914,9 +966,35 @@ struct HomeNotetakerView: View {
                     )
                     Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
                     HStack(spacing: 8) {
+                        Button {
+                            store.activeMeetingNotes = MeetingStore.appendingTimestampLine(
+                                clock: MeetingFormatting.clock(store.meetingElapsedSeconds), to: store.activeMeetingNotes)
+                            if let id = store.activeMeetingId {
+                                store.onSaveMeetingNotes?(id, store.activeMeetingNotes)
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 8, weight: .bold))
+                                Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            }
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                        .help("Start a new line stamped with the meeting clock")
+                        .accessibilityLabel("Insert timestamp")
+                        Button {
+                            store.onAddMeetingMoment?(false)
+                        } label: {
+                            Label("Bookmark", systemImage: "bookmark")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                        .help("Bookmark this moment; Yap drafts a one-line note from what was said")
                         Text("Synced with floating Quick Notes")
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                         Spacer()
                         HStack(spacing: 5) {
                             Text(store.hotkeyDisplay)
@@ -1202,6 +1280,11 @@ struct HomeNotetakerView: View {
                     audioPlayer: audioPlayer,
                     store: store,
                     selectedSpeakerFilter: $selectedSpeakerFilter,
+                    moments: MeetingStore.reviewMoments(moments: store.selectedMeetingMoments, notes: store.selectedMeetingNotes),
+                    onSelectMoment: { moment in
+                        store.meetingMomentJump = MeetingMomentJump(
+                            meetingId: doc.id, timestampSeconds: moment.timestampSeconds, segmentId: moment.segmentId)
+                    },
                     colorForSpeaker: { spk, idx in
                         speakerColor(forLabel: doc.resolvedLabel(for: spk.id), fallbackIndex: idx, isYou: spk.isYou)
                     },
@@ -1389,7 +1472,9 @@ struct HomeNotetakerView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(filteredSegments) { seg in
-                                    transcriptTurnRow(doc: doc, seg: seg, isPlayingTurn: activeSegmentId == seg.id)
+                                    transcriptTurnRow(
+                                        doc: doc, seg: seg,
+                                        isPlayingTurn: activeSegmentId == seg.id || momentHighlightSegmentId == seg.id)
                                         .id(seg.id)
                                 }
                             }
@@ -1402,6 +1487,15 @@ struct HomeNotetakerView: View {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 proxy.scrollTo(newId, anchor: .center)
                             }
+                        }
+                        .onChange(of: momentHighlightSegmentId) { _, newId in
+                            guard let newId else { return }
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
+                        }
+                        .onAppear {
+                            if let id = momentHighlightSegmentId { proxy.scrollTo(id, anchor: .center) }
                         }
                     }
                 }
@@ -2775,10 +2869,10 @@ struct HomeNotetakerView: View {
 
         return HStack(alignment: .top, spacing: 0) {
             Capsule()
-                .fill(isPlayingTurn ? Palette.accent : Color.clear)
-                .frame(width: 2.5)
-                .padding(.vertical, 4)
-                .padding(.trailing, 6)
+                .fill(isPlayingTurn ? Palette.accent.opacity(0.82) : Color.clear)
+                .frame(width: 2)
+                .padding(.vertical, 3)
+                .padding(.trailing, 7)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -2827,8 +2921,8 @@ struct HomeNotetakerView: View {
                             .font(.system(size: 10.5).monospacedDigit())
                             .foregroundStyle(
                                 isPlayingTurn
-                                    ? Palette.accent
-                                    : (hovered && audioPlayer.isAvailable ? Palette.accent.opacity(0.85) : .secondary)
+                                    ? Color.primary.opacity(0.72)
+                                    : (hovered && audioPlayer.isAvailable ? Color.primary.opacity(0.72) : Color.secondary)
                             )
                             .contentShape(Rectangle())
                     }
@@ -2850,7 +2944,7 @@ struct HomeNotetakerView: View {
                         } label: {
                             Image(systemName: (isPlayingTurn && audioPlayer.isPlaying) ? "pause.fill" : "play.fill")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(isPlayingTurn ? Palette.accent : .secondary)
+                                .foregroundStyle(isPlayingTurn ? Color.primary.opacity(0.72) : Color.secondary)
                                 .frame(width: 20, height: 14)
                                 .contentShape(Rectangle())
                         }
@@ -2886,22 +2980,39 @@ struct HomeNotetakerView: View {
         .padding(.trailing, 8)
         .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(
                     isPlayingTurn
-                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.09)
+                        ? Color.primary.opacity(scheme == .dark ? 0.055 : 0.045)
                         : (hovered ? Surface.wash(scheme) : Color.clear)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(
-                    isPlayingTurn ? Palette.accent.opacity(0.32) : Color.clear,
-                    lineWidth: 0.75
                 )
         )
         .onHover {
             hoveredSegmentId = $0 ? seg.id : (hoveredSegmentId == seg.id ? nil : hoveredSegmentId)
+        }
+    }
+
+    /// A moment's `[14:22]` was clicked: play from there, show the transcript and highlight the turn.
+    private func handleMomentJump(_ jump: MeetingMomentJump?) {
+        guard let jump, let doc = store.selectedMeetingDocument, doc.id == jump.meetingId else { return }
+        if !sideBySideNotesActive { detailPane = .transcript }
+        if audioPlayer.isAvailable {
+            audioPlayer.play(from: jump.timestampSeconds)
+        }
+        let target = jump.segmentId.flatMap { id in doc.segments.first { $0.id == id }?.id }
+            ?? MeetingStore.extractContextWindow(
+                timestamp: jump.timestampSeconds,
+                from: MeetingStore.momentContextSegments(from: doc)).segmentId
+        guard let target else { return }
+        // Clear the turn filter if it would hide the target.
+        if let filter = selectedSpeakerFilter, doc.segments.first(where: { $0.id == target })?.speakerId != filter {
+            selectedSpeakerFilter = nil
+        }
+        momentHighlightSegmentId = target
+        let nonce = jump.nonce
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+            guard store.meetingMomentJump?.nonce == nonce else { return }
+            withAnimation(.easeOut(duration: 0.4)) { momentHighlightSegmentId = nil }
         }
     }
 
@@ -3082,8 +3193,8 @@ struct HomeNotetakerView: View {
             var piece = AttributedString(token)
             if let activeIdx {
                 if idx == activeIdx {
-                    piece.foregroundColor = scheme == .dark ? .white : .black
-                    piece.backgroundColor = Palette.accent.opacity(scheme == .dark ? 0.42 : 0.28)
+                    piece.foregroundColor = .primary
+                    piece.backgroundColor = Color.primary.opacity(scheme == .dark ? 0.14 : 0.09)
                 } else if idx < activeIdx {
                     piece.foregroundColor = .primary
                 } else {
