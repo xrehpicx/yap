@@ -153,6 +153,7 @@ struct HomeNotetakerView: View {
     @State private var librarySearchQuery = ""
     @State private var livePane: LivePane = .notes
     @State private var detailPane: DetailPane = .transcript
+    @State private var dismissedAudioWarningSessionId: String? = nil
 
     @State private var searchQuery = ""
     @FocusState private var transcriptSearchFocused: Bool
@@ -327,10 +328,6 @@ struct HomeNotetakerView: View {
     @ViewBuilder
     private var activeCanvas: some View {
         VStack(spacing: 0) {
-            if store.meetingSystemAudioWarning && store.isRecordingMeeting {
-                permissionWarningBanner
-            }
-
             if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
                 liveRecordingCanvas
             } else if store.showingSpeakerProfiles {
@@ -918,6 +915,11 @@ struct HomeNotetakerView: View {
             .padding(.top, windowChrome == nil ? 10 : 0)
             .padding(.bottom, windowChrome == nil ? 6 : 2)
 
+            if store.meetingSystemAudioWarning && dismissedAudioWarningSessionId != store.activeMeetingId {
+                permissionWarningBanner
+                    .padding(.bottom, 6)
+            }
+
             // Clickable live meeting title + active capture mode subtitle
             VStack(alignment: .leading, spacing: 2) {
                 if editingLiveTitle {
@@ -968,7 +970,11 @@ struct HomeNotetakerView: View {
                     if store.collabRoom.isInLiveRoom {
                         Text(collabSubtitle)
                     } else {
-                        Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + System" : "Room Mic")
+                        Text(
+                            store.meetingActiveCaptureMode == .dualChannel
+                                ? (store.config.meetingCaptureAuto ? "Auto · Mic + System" : "Online Call · Mic + System")
+                                : "Room Mic"
+                        )
                     }
                     Text("·")
                     Text(store.collabRoom.isInLiveRoom ? "Your notes stay on this Mac" : "Auto-saved to notes.md")
@@ -1861,6 +1867,17 @@ struct HomeNotetakerView: View {
                 store.onOpenSystemSettings?("Privacy_AudioCapture")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            Button {
+                dismissedAudioWarningSessionId = store.activeMeetingId
+                store.meetingSystemAudioWarning = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)

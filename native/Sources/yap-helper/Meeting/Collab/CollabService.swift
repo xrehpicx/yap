@@ -109,6 +109,7 @@ final class CollabService: @unchecked Sendable {
     private var discoveryAllowed = false
     private var discoveryRunning = false
     private var peerToPeerDemands: Set<String> = []
+    private var rawNearbySnapshot = NearbySnapshot.empty
 
     // Host side (main thread)
     private var inboundCount = 0
@@ -141,8 +142,9 @@ final class CollabService: @unchecked Sendable {
     init(directory: URL = CollabStorage.defaultDirectory) {
         self.directory = directory
         discovery.onSnapshot = { [weak self] snapshot in
-            guard let self, let store = self.store else { return }
-            if store.nearbySnapshot != snapshot { store.nearbySnapshot = snapshot }
+            guard let self else { return }
+            self.rawNearbySnapshot = snapshot
+            self.publishNearbySnapshot()
             self.evaluateNearby(snapshot)
         }
         discovery.onIncomingConnection = { [weak self] connection in
@@ -199,6 +201,7 @@ final class CollabService: @unchecked Sendable {
             peerToPeer: !peerToPeerDemands.isEmpty,
             status: status,
             staticPublicKey: identity?.staticPublicKey,
+            displayName: config.resolvedCollabDisplayName,
             freezeToken: roomSnapshot.isInLiveRoom)
     }
 
@@ -223,6 +226,7 @@ final class CollabService: @unchecked Sendable {
             for channel in hostChannels.values { Task { await channel.close() } }
             hostChannels.removeAll()
             resolveApproval(id: pendingApproval?.id, with: .deny)
+            rawNearbySnapshot = .empty
             store?.nearbySnapshot = .empty
             Log.info("collab: nearby discovery off")
         }
@@ -313,7 +317,7 @@ final class CollabService: @unchecked Sendable {
         var rooms: [NearbyRoomAnnouncement] = []
         for peer in snapshot.peers where peer.isCompatible && (peer.status == .room || peer.status == .solo) {
             let known = CollabDiscovery.recognize(peer, among: keys)
-            let name = known.flatMap { id in trusted.first { $0.deviceId == id }?.displayName }
+            let name = known.flatMap { id in trusted.first { $0.deviceId == id }?.displayName } ?? peer.displayName
             rooms.append(NearbyRoomAnnouncement(
                 id: peer.id, hostName: name, isTrusted: known.map { id in trusted.contains { $0.deviceId == id } } ?? false,
                 isHostingRoom: peer.status == .room))
@@ -527,9 +531,33 @@ final class CollabService: @unchecked Sendable {
         manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
     }
 
+    private func publishNearbySnapshot() {
+        guard let store else { return }
+        let trusted = trustedPeers?.all ?? []
+        var trustedKeys: [String: Data] = [:]
+        var trustedNames: [String: String] = [:]
+        for t in trusted {
+            trustedKeys[t.deviceId] = t.staticPublicKey
+            trustedNames[t.deviceId] = t.displayName
+        }
+        var enriched = rawNearbySnapshot
+        enriched.peers = rawNearbySnapshot.peers.map { peer in
+            var copy = peer
+            if let deviceId = CollabDiscovery.recognize(peer, among: trustedKeys) {
+                copy.isTrusted = true
+                if let name = trustedNames[deviceId], !name.isEmpty {
+                    copy.displayName = name
+                }
+            }
+            return copy
+        }
+        if store.nearbySnapshot != enriched { store.nearbySnapshot = enriched }
+    }
+
     private func publishTrustedPeers() {
         let peers = trustedPeers?.all ?? []
         if store?.trustedPeers != peers { store?.trustedPeers = peers }
+        publishNearbySnapshot()
     }
 
     func removeTrustedPeer(deviceId: String) {

@@ -539,7 +539,7 @@ private struct NearbyPeerRow: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 22)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Yapper \(index + 1)").font(.system(size: 12.5, weight: .medium))
+                Text(peer.displayName ?? "Yapper \(index + 1)").font(.system(size: 12.5, weight: .medium))
                 Text(statusText).font(.system(size: 10.5)).foregroundStyle(.secondary)
             }
             Spacer()
@@ -555,12 +555,18 @@ private struct NearbyPeerRow: View {
 
     private var statusText: String {
         guard peer.isCompatible else { return "Needs a newer Yap" }
+        let base: String
         switch peer.status {
-        case .idle: return "Available · name appears after connecting"
-        case .room: return "In a room meeting"
-        case .sync: return "Syncing with another Mac"
-        case .solo: return "Recording a meeting"
+        case .idle:
+            base = peer.displayName == nil ? "Available · name appears after connecting" : "Available"
+        case .room:
+            base = "In a room meeting"
+        case .sync:
+            base = "Syncing with another Mac"
+        case .solo:
+            base = "Recording a meeting"
         }
+        return peer.isTrusted ? "Trusted Mac · \(base)" : base
     }
 }
 
@@ -651,7 +657,7 @@ struct NearbySettingsSection: View {
                 set: { on in store.updateConfig { $0.collabVisible = on } }
             )) {
                 Text("Visible to other Yappers")
-                Text("Other Macs see an anonymous, rotating id until you connect.")
+                Text("Other Yappers on this network can see your name and connect.")
             }
             .disabled(!store.config.collabEnabled)
 
@@ -666,7 +672,7 @@ struct NearbySettingsSection: View {
                 .onDisappear(perform: commitName)
             } label: {
                 Text("Your name to other Yappers")
-                Text("Shown only after a Mac connects.")
+                Text("Shown to nearby Yappers and in shared rooms.")
             }
             .disabled(!store.config.collabEnabled)
 

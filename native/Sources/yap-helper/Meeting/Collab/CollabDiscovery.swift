@@ -11,9 +11,8 @@ enum NearbyStatus: String, Codable, Sendable {
     case solo
 }
 
-/// One nearby Yap Mac as seen over Bonjour. `id` is the peer's opaque rotating token, so it
-/// changes every ~15 minutes and never reveals who or what the Mac is; the display name only
-/// arrives after an encrypted connection.
+/// One nearby Yap Mac as seen over Bonjour. `id` is the peer's opaque rotating token; `displayName`
+/// comes from the Bonjour TXT record (when advertised) or from a recognized Trusted Mac record.
 struct NearbyPeer: Identifiable, Equatable, Sendable {
     var id: String
     var status: NearbyStatus
@@ -21,6 +20,10 @@ struct NearbyPeer: Identifiable, Equatable, Sendable {
     /// `H(staticPublicKey ‖ token)`, recognizable only by Macs that already know this Mac's key
     /// (Trusted Macs and earlier room-mates). Rotates with the token, so it is unlinkable to others.
     var tag: String? = nil
+    /// User-facing display name (from TXT record or matched Trusted Mac).
+    var displayName: String? = nil
+    /// True when `tag` matched one of this Mac's Trusted Macs.
+    var isTrusted: Bool = false
     var isCompatible: Bool { protocolVersion == CollabProtocolConstants.version }
 }
 
@@ -50,6 +53,8 @@ final class CollabDiscovery: @unchecked Sendable {
         var status = NearbyStatus.idle
         /// This Mac's Noise static key, for the recognizable-only-by-friends `hk` tag.
         var staticPublicKey: Data? = nil
+        /// Display name advertised to nearby Yappers so they know whose Mac they're connecting to.
+        var displayName: String? = nil
         /// Keep the advertised name stable while in a room (members dial the standby by it).
         var freezeToken = false
     }
@@ -109,6 +114,7 @@ final class CollabDiscovery: @unchecked Sendable {
                 restartLocked()
             } else if previous.visible != settings.visible || previous.status != settings.status
                 || previous.staticPublicKey != settings.staticPublicKey
+                || previous.displayName != settings.displayName
             {
                 restartListenerLocked()
             }
@@ -147,9 +153,15 @@ final class CollabDiscovery: @unchecked Sendable {
         return "yap-" + bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func txtRecord(token: String, status: NearbyStatus, staticPublicKey: Data? = nil) -> NWTXTRecord {
+    static func txtRecord(
+        token: String, status: NearbyStatus, staticPublicKey: Data? = nil, displayName: String? = nil
+    ) -> NWTXTRecord {
         var txt = ["v": String(CollabProtocolConstants.version), "id": token, "st": status.rawValue]
         if let staticPublicKey { txt["hk"] = tag(staticPublicKey: staticPublicKey, token: token) }
+        if let displayName {
+            let clean = String(CollabNames.sanitize(displayName).prefix(48))
+            if !clean.isEmpty { txt["n"] = clean }
+        }
         return NWTXTRecord(txt)
     }
 
@@ -173,7 +185,11 @@ final class CollabDiscovery: @unchecked Sendable {
         let version = Int(txt["v"] ?? "") ?? 0
         let status = NearbyStatus(rawValue: txt["st"] ?? "") ?? .idle
         let tag = txt["hk"].flatMap { $0.count == 12 && $0.allSatisfy(\.isHexDigit) ? $0.lowercased() : nil }
-        return NearbyPeer(id: id, status: status, protocolVersion: version, tag: tag)
+        let name = txt["n"].flatMap { raw -> String? in
+            let clean = String(CollabNames.sanitize(raw).prefix(48))
+            return clean.isEmpty ? nil : clean
+        }
+        return NearbyPeer(id: id, status: status, protocolVersion: version, tag: tag, displayName: name)
     }
 
     /// When two Macs dial each other at once, the connection opened by the lower device id wins.
@@ -260,7 +276,9 @@ final class CollabDiscovery: @unchecked Sendable {
             let listener = try NWListener(using: parameters())
             listener.service = NWListener.Service(
                 name: token, type: CollabProtocolConstants.serviceType, domain: nil,
-                txtRecord: Self.txtRecord(token: token, status: settings.status, staticPublicKey: settings.staticPublicKey))
+                txtRecord: Self.txtRecord(
+                    token: token, status: settings.status,
+                    staticPublicKey: settings.staticPublicKey, displayName: settings.displayName))
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
                 switch state {

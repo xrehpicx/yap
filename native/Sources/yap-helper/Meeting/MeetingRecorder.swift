@@ -243,6 +243,21 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         "com.apple.QuickTimePlayerX",
     ]
 
+    static let verifiedPermissionDefaultsKey = "yap.systemAudioTapVerified"
+
+    /// True once Screen & System Audio Recording is granted via TCC (`CGPreflightScreenCaptureAccess`)
+    /// or Yap has previously captured real non-zero samples from the CoreAudio process tap.
+    static var hasVerifiedSystemAudioPermission: Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        return UserDefaults.standard.bool(forKey: verifiedPermissionDefaultsKey)
+    }
+
+    static func markSystemAudioPermissionVerified() {
+        if !UserDefaults.standard.bool(forKey: verifiedPermissionDefaultsKey) {
+            UserDefaults.standard.set(true, forKey: verifiedPermissionDefaultsKey)
+        }
+    }
+
     private let excludeMediaApps: Bool
     private var isStarted = false
     private var rebuildPending = false
@@ -313,8 +328,10 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
             excluded.append(selfObj)
         }
         if excludeMediaApps {
+            // Match both main app processes and helper processes (e.g. Spotify Helper) via CoreAudio's
+            // process object list + bundle ID.
             for app in NSWorkspace.shared.runningApplications {
-                guard let bid = app.bundleIdentifier, Self.excludedMediaBundleIDs.contains(bid) else { continue }
+                guard let bid = app.bundleIdentifier, Self.matchesBundleID(bid, in: Self.excludedMediaBundleIDs) else { continue }
                 if let obj = Self.translatePIDToProcessObject(pid: app.processIdentifier), !excluded.contains(obj) {
                     excluded.append(obj)
                 }
@@ -570,9 +587,30 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         return (st == noErr && objID != kAudioObjectUnknown) ? objID : nil
     }
 
-    /// Returns true if any process OTHER than Yap (and any `excludingBundleIDs`) currently reports
-    /// active CoreAudio output.
-    /// Throttled by `MeetingRecorder` to at most once every 6 seconds when exact zeros persist.
+    private static func matchesBundleID(_ bundleID: String, in set: Set<String>) -> Bool {
+        if set.contains(bundleID) { return true }
+        return set.contains { bundleID.hasPrefix($0 + ".") }
+    }
+
+    private static func bundleID(forProcessObject proc: AudioObjectID, pid: pid_t) -> String {
+        var bid: CFString?
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let st = withUnsafeMutablePointer(to: &bid) { ptr in
+            AudioObjectGetPropertyData(proc, &addr, 0, nil, &size, ptr)
+        }
+        if st == noErr, let s = bid as String?, !s.isEmpty {
+            return s
+        }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+    }
+
+    /// Returns true if any non-system user application OTHER than Yap (and any `excludingBundleIDs`)
+    /// currently reports active CoreAudio output. System daemons (`systemsoundserverd`, `com.apple.*`
+    /// except FaceTime, and anonymous helper daemons) are ignored to avoid false positives when idle.
     static func isAnyOtherProcessOutputtingAudio(excludingBundleIDs: Set<String> = []) -> Bool {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -588,14 +626,6 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         else { return false }
 
         let myPID = getpid()
-        var excludedPIDs: Set<pid_t> = [myPID]
-        if !excludingBundleIDs.isEmpty {
-            for app in NSWorkspace.shared.runningApplications {
-                if let bid = app.bundleIdentifier, excludingBundleIDs.contains(bid) {
-                    excludedPIDs.insert(app.processIdentifier)
-                }
-            }
-        }
         for proc in procs {
             var pid: pid_t = 0
             var pidSize = UInt32(MemoryLayout<pid_t>.size)
@@ -603,7 +633,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
                 mSelector: kAudioProcessPropertyPID,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
-            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr, excludedPIDs.contains(pid) {
+            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr, pid == myPID {
                 continue
             }
             var running: UInt32 = 0
@@ -612,9 +642,15 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
                 mSelector: kAudioProcessPropertyIsRunningOutput,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
-            if AudioObjectGetPropertyData(proc, &runAddr, 0, nil, &runSize, &running) == noErr, running != 0 {
-                return true
+            guard AudioObjectGetPropertyData(proc, &runAddr, 0, nil, &runSize, &running) == noErr, running != 0 else {
+                continue
             }
+            let bid = bundleID(forProcessObject: proc, pid: pid)
+            // Ignore system audio daemons and transient chimes (keep FaceTime).
+            if bid.isEmpty || bid == "systemsoundserverd" { continue }
+            if bid.hasPrefix("com.apple.") && bid != "com.apple.FaceTime" { continue }
+            if !excludingBundleIDs.isEmpty && matchesBundleID(bid, in: excludingBundleIDs) { continue }
+            return true
         }
         return false
     }
@@ -994,6 +1030,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private var exactZeroTapSeconds: Double = 0
     private var hasHeardNonZeroTapAudio = false
     private var lastPermissionCheckUptime: TimeInterval = 0
+    private var consecutiveSilentActiveChecks = 0
     private var didWarnPermission = false
     private var activeExcludeMediaApps = false
 
@@ -1225,6 +1262,7 @@ final class MeetingRecorder: @unchecked Sendable {
             self?.exactZeroTapSeconds = 0
             self?.hasHeardNonZeroTapAudio = false
             self?.lastPermissionCheckUptime = 0
+            self?.consecutiveSilentActiveChecks = 0
             self?.didWarnPermission = false
             self?.activeExcludeMediaApps = excludeMediaApps
         }
@@ -1378,6 +1416,7 @@ final class MeetingRecorder: @unchecked Sendable {
             self?.exactZeroTapSeconds = 0
             self?.hasHeardNonZeroTapAudio = false
             self?.lastPermissionCheckUptime = 0
+            self?.consecutiveSilentActiveChecks = 0
             self?.didWarnPermission = false
             self?.activeExcludeMediaApps = excludeMediaApps
         }
@@ -1608,8 +1647,12 @@ final class MeetingRecorder: @unchecked Sendable {
 
                 if #available(macOS 14.2, *) {
                     if rawMaxAbs > 0 {
-                        hasHeardNonZeroTapAudio = true
+                        if !hasHeardNonZeroTapAudio {
+                            hasHeardNonZeroTapAudio = true
+                            CoreAudioProcessTapCapture.markSystemAudioPermissionVerified()
+                        }
                         exactZeroTapSeconds = 0
+                        consecutiveSilentActiveChecks = 0
                         if didWarnPermission {
                             didWarnPermission = false
                             lock.lock(); _systemAudioPermissionWarning = false; lock.unlock()
@@ -1617,18 +1660,23 @@ final class MeetingRecorder: @unchecked Sendable {
                                 self?.onSystemAudioPermissionWarning?(false)
                             }
                         }
-                    } else if !hasHeardNonZeroTapAudio {
+                    } else if !hasHeardNonZeroTapAudio && !CoreAudioProcessTapCapture.hasVerifiedSystemAudioPermission {
                         exactZeroTapSeconds += Double(s16.count) / Self.targetSampleRate
                         let now = ProcessInfo.processInfo.systemUptime
-                        if exactZeroTapSeconds >= 4.0 && !didWarnPermission && (now - lastPermissionCheckUptime) >= 6.0 {
+                        if exactZeroTapSeconds >= 6.0 && !didWarnPermission && (now - lastPermissionCheckUptime) >= 6.0 {
                             lastPermissionCheckUptime = now
                             let excluded = activeExcludeMediaApps ? CoreAudioProcessTapCapture.excludedMediaBundleIDs : []
                             if CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio(excludingBundleIDs: excluded) {
-                                didWarnPermission = true
-                                lock.lock(); _systemAudioPermissionWarning = true; lock.unlock()
-                                DispatchQueue.main.async { [weak self] in
-                                    self?.onSystemAudioPermissionWarning?(true)
+                                consecutiveSilentActiveChecks += 1
+                                if consecutiveSilentActiveChecks >= 2 {
+                                    didWarnPermission = true
+                                    lock.lock(); _systemAudioPermissionWarning = true; lock.unlock()
+                                    DispatchQueue.main.async { [weak self] in
+                                        self?.onSystemAudioPermissionWarning?(true)
+                                    }
                                 }
+                            } else {
+                                consecutiveSilentActiveChecks = 0
                             }
                         }
                     }

@@ -219,7 +219,7 @@ final class WindowPreviewTests: XCTestCase {
                 store.selectedTab = .settings
                 store.selectedSettingsCategory = .meetings
                 store.nearbySnapshot = NearbySnapshot(
-                    peers: [NearbyPeer(id: "yap-0a1b2c", status: .idle, protocolVersion: 1)],
+                    peers: [NearbyPeer(id: "yap-0a1b2c", status: .idle, protocolVersion: 1, displayName: "Sam", isTrusted: true)],
                     permissionDenied: true, isBrowsing: true, isAdvertising: true)
                 store.trustedPeers = [TrustedPeer(
                     deviceId: "6f1d2c3b-0000-4000-8000-000000000001", displayName: "Studio Mac",

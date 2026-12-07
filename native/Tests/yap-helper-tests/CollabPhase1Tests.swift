@@ -714,13 +714,15 @@ final class CollabPhase1Tests: XCTestCase {
         let own = ["yap-aaaa", "yap-bbbb"]
         XCTAssertNil(CollabDiscovery.peer(serviceName: "yap-aaaa", txt: ["id": "yap-aaaa", "v": "1"], ownTokens: own))
         XCTAssertNil(CollabDiscovery.peer(serviceName: "x", txt: ["id": "yap-bbbb"], ownTokens: own), "a previous token is still us")
-        let peer = CollabDiscovery.peer(serviceName: "yap-cccc", txt: ["id": "yap-cccc", "v": "1", "st": "room"], ownTokens: own)
-        XCTAssertEqual(peer, NearbyPeer(id: "yap-cccc", status: .room, protocolVersion: 1))
+        let peer = CollabDiscovery.peer(serviceName: "yap-cccc", txt: ["id": "yap-cccc", "v": "1", "st": "room", "n": "Bishal"], ownTokens: own)
+        XCTAssertEqual(peer, NearbyPeer(id: "yap-cccc", status: .room, protocolVersion: 1, displayName: "Bishal"))
         XCTAssertTrue(peer?.isCompatible == true)
         XCTAssertEqual(CollabDiscovery.peer(serviceName: "yap-dddd", txt: [:], ownTokens: own)?.isCompatible, false)
 
         let txt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle).dictionary
-        XCTAssertEqual(txt, ["v": "1", "id": "yap-1234", "st": "idle"], "no names or device ids are advertised")
+        XCTAssertEqual(txt, ["v": "1", "id": "yap-1234", "st": "idle"])
+        let namedTxt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle, displayName: "  Bishal\n").dictionary
+        XCTAssertEqual(namedTxt, ["v": "1", "id": "yap-1234", "st": "idle", "n": "Bishal"])
         XCTAssertTrue(CollabDiscovery.makeToken().hasPrefix("yap-"))
         XCTAssertNotEqual(CollabDiscovery.makeToken(), CollabDiscovery.makeToken())
 
