@@ -364,7 +364,8 @@ extension MeetingStore {
     static func syncMomentsToNotesMarkdown(
         moments: [MeetingMoment],
         existingNotes: String,
-        insertingIds: Set<String>? = nil
+        insertingIds: Set<String>? = nil,
+        extraMachineTexts: [String: Set<String>] = [:]
     ) -> String {
         var lines = existingNotes.isEmpty ? [] : existingNotes.components(separatedBy: "\n")
         // Drop the trailing empty element from a final newline; re-added at the end.
@@ -375,7 +376,7 @@ extension MeetingStore {
         for moment in moments.sorted(by: { $0.timestampSeconds < $1.timestampSeconds }) {
             let clock = moment.clockLabel
             let rendered = momentMarkdownText(moment.displayNote)
-            let machineTexts = machineLineTexts(for: moment)
+            let machineTexts = machineLineTexts(for: moment).union(extraMachineTexts[moment.id] ?? [])
 
             // Prefer an unclaimed line with this clock whose text matches this moment.
             let candidates = lines.indices.filter { idx in

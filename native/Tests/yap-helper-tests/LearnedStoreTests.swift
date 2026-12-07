@@ -22,17 +22,20 @@ final class LearnedStoreTests: XCTestCase {
         XCTAssertEqual(supabase?.promoted, true)
     }
 
-    func testTermFromWordNeedsTwoSightingsUnlessAlreadyInVocabulary() {
+    func testTermFromWordPromotesOnFirstSightingInContextOnly() {
         var store = LearnedStore()
-        let first = store.record(correction("cloud", "Claude", .termFromWord, before: ["ask"]))
-        XCTAssertEqual(first?.entry.status, .pending)
-        XCTAssertEqual(first?.promoted, false)
-        let second = store.record(correction("cloud", "Claude", .termFromWord, before: ["tell"]))
-        XCTAssertEqual(second?.promoted, true)
+        let first = store.record(correction("yes", "Yash", .termFromWord, before: ["call", "need"]))
+        XCTAssertEqual(first?.entry.status, .active)
+        XCTAssertEqual(first?.promoted, true)
 
-        var known = LearnedStore()
-        let immediate = known.record(correction("cloud", "Claude", .termFromWord), userVocabulary: ["claude"])
-        XCTAssertEqual(immediate?.promoted, true)
+        // Immediately applies in the learned neighbour context, never on everyday "yes".
+        let rules = LearnedRules(entries: store.entries)
+        XCTAssertEqual(rules.apply(to: "Need to call Yes.").text, "Need to call Yash.")
+        XCTAssertEqual(rules.apply(to: "Yes, sounds good.").text, "Yes, sounds good.")
+
+        // A single revert immediately demotes it back to pending.
+        XCTAssertTrue(store.recordRevert(id: "yes→Yash"))
+        XCTAssertEqual(store.entry(id: "yes→Yash")?.status, .pending)
     }
 
     func testConfusionNeedsSharedContextOrThreeSightings() {
@@ -240,14 +243,22 @@ final class LearnedStoreTests: XCTestCase {
 
     func testPendingClassBIsWatchedButNeverApplied() {
         var store = LearnedStore()
-        store.record(correction("cloud", "Claude", .termFromWord, before: ["ask"]))
-        let rules = LearnedRules(entries: store.entries)
+        store.record(correction("broad", "prod", .confusion, before: ["deploy"]))
+        let confusionRules = LearnedRules(entries: store.entries)
+        let confusionOutcome = confusionRules.apply(to: "Deploy to broad tonight.")
+        XCTAssertEqual(confusionOutcome.text, "Deploy to broad tonight.")
+        XCTAssertEqual(confusionOutcome.observed.map(\.id), ["broad→prod"])
+        XCTAssertTrue(confusionRules.classBTriggers.isEmpty)
+
+        // Demoted (pending) `.termFromWord` is watched without applying, while keeping the canonical
+        // unusual term (with NO alias) so non-everyday mishearings like "Yersh" → "yash" still snap.
+        var reverted = LearnedStore()
+        reverted.record(correction("cloud", "Claude", .termFromWord, before: ["ask"]))
+        reverted.recordRevert(id: "cloud→Claude")
+        let rules = LearnedRules(entries: reverted.entries)
         let outcome = rules.apply(to: "Ask cloud about it.")
         XCTAssertEqual(outcome.text, "Ask cloud about it.")
         XCTAssertEqual(outcome.observed.map(\.id), ["cloud→Claude"])
-        // Pending `.termFromWord` immediately adds the canonical unusual term (with NO alias!) so
-        // non-everyday mishearings like "clawd" → "Claude" or "yesh" → "yash" start snapping right away
-        // without hijacking everyday "cloud" or "yes".
         XCTAssertEqual(rules.alwaysTerms, ["Claude"])
         XCTAssertEqual(rules.vocabSpecs, [VocabTermSpec(text: "Claude", aliases: [], minSimilarity: 0.5)])
         XCTAssertTrue(rules.classBTriggers.isEmpty)

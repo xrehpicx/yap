@@ -37,6 +37,98 @@ enum ScreenContext {
         return markdownCodeApps.contains(id)
     }
 
+    /// Returns the currently selected text in the frontmost application (including Yap itself)
+    /// without touching the user's clipboard. Returns `nil` when nothing is selected or when focus
+    /// is inside a password field (`AXSecureTextField`).
+    static func selectedText(of target: NSRunningApplication? = nil, timeout: Float = 0.08) -> String? {
+        let app = target ?? NSWorkspace.shared.frontmostApplication
+        // Avoid cross-thread AX deadlocks when Yap itself is frontmost: read firstResponder directly.
+        if let app, app.processIdentifier == getpid() {
+            let readLocal: () -> String? = {
+                guard let textView = NSApp.keyWindow?.firstResponder as? NSText else { return nil }
+                let range = textView.selectedRange
+                guard range.length > 0 else { return nil }
+                let ns = textView.string as NSString
+                guard NSMaxRange(range) <= ns.length else { return nil }
+                let raw = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+                return raw.isEmpty ? nil : raw
+            }
+            return Thread.isMainThread ? readLocal() : DispatchQueue.main.sync(execute: readLocal)
+        }
+
+        guard let app else { return nil }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, timeout)
+        enableElectronAccessibility(app, element: appElement)
+
+        if let focused = element(appElement, kAXFocusedUIElementAttribute) {
+            if let text = selectedText(from: focused) {
+                return text
+            }
+            // Some browsers / Electron surfaces focus a child control inside a web area whose
+            // parent or ancestor holds the text marker selection.
+            if let parent = element(focused, kAXParentAttribute), let text = selectedText(from: parent) {
+                return text
+            }
+        }
+        if let window = element(appElement, kAXFocusedWindowAttribute) ?? element(appElement, kAXMainWindowAttribute),
+            let text = selectedText(from: window)
+        {
+            return text
+        }
+        return nil
+    }
+
+    private static func selectedText(from element: AXUIElement) -> String? {
+        // Never read password / secure fields.
+        if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
+
+        if let direct = string(element, kAXSelectedTextAttribute)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !direct.isEmpty
+        {
+            return direct
+        }
+
+        // Safari / WebKit / WKWebView / Chromium web areas often expose AXSelectedTextMarkerRange.
+        var markerRange: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &markerRange) == .success,
+            let markerRange
+        {
+            var markedText: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element, "AXStringForTextMarkerRange" as CFString, markerRange, &markedText) == .success,
+                let raw = (markedText as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                return raw
+            }
+        }
+
+        // AppKit / Chromium text inputs that expose AXSelectedTextRange + AXStringForRange.
+        var charRange: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &charRange) == .success,
+            let charRange
+        {
+            var cfRange = CFRange(location: 0, length: 0)
+            if CFGetTypeID(charRange) == AXValueGetTypeID(),
+                AXValueGetValue(charRange as! AXValue, .cfRange, &cfRange),
+                cfRange.length > 0
+            {
+                var rangedText: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    element, kAXStringForRangeParameterizedAttribute as CFString, charRange, &rangedText) == .success,
+                    let raw = (rangedText as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !raw.isEmpty
+                {
+                    return raw
+                }
+            }
+        }
+
+        return nil
+    }
+
     /// Visible text of the frontmost window, gathered within `budget` seconds: first the element
     /// being typed into, then everything on screen in the window, skipping content scrolled out
     /// of view. Safe to call off the main thread.

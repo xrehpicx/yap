@@ -46,6 +46,9 @@ final class Speaker: @unchecked Sendable {
     private var _isPaused = false
     private var _playbackRate: Float = 1.0
     private var _level: Float = 0
+    private var _didFinishNaturally = false
+    private var _lastSpokenText: String?
+    private var _lastSpokenMode: Mode = .smart
     private var waveformBuffer = AudioWaveformBuffer()
     private var generation: UInt64 = 0
 
@@ -65,6 +68,18 @@ final class Speaker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _isSpeaking && !_isPaused
+    }
+
+    var didFinishNaturally: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _didFinishNaturally
+    }
+
+    var canReplay: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastSpokenText != nil
     }
 
     var playbackRate: Float {
@@ -112,7 +127,7 @@ final class Speaker: @unchecked Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             DispatchQueue.main.async {
-                self.onStatusMessage?("clipboard", "Clipboard is empty", nil)
+                self.onStatusMessage?("clipboard", "Nothing selected or copied", nil)
             }
             return
         }
@@ -124,6 +139,11 @@ final class Speaker: @unchecked Sendable {
             return
         }
 
+        lock.lock()
+        _lastSpokenText = trimmed
+        _lastSpokenMode = mode
+        lock.unlock()
+
         stop(notify: false)
         let myGen = nextGeneration(speaking: true)
         DispatchQueue.main.async { self.onStateChange?(true) }
@@ -132,6 +152,18 @@ final class Speaker: @unchecked Sendable {
             guard let self else { return }
             await self.runSpeakPipeline(text: trimmed, mode: mode, generation: myGen)
         }
+    }
+
+    /// Replays the most recently spoken text using the same mode and current playback speed.
+    @discardableResult
+    func replayLast() -> Bool {
+        lock.lock()
+        let text = _lastSpokenText
+        let mode = _lastSpokenMode
+        lock.unlock()
+        guard let text, !text.isEmpty else { return false }
+        speak(text, mode: mode)
+        return true
     }
 
     /// Pauses or resumes the current narration without losing buffered audio.
@@ -160,7 +192,7 @@ final class Speaker: @unchecked Sendable {
                 }
                 if self.scheduledBuffers == 0 && self.streamFinished {
                     self.setLevel(0)
-                    _ = self.setStopped()
+                    _ = self.setStopped(finishedNaturally: true)
                     DispatchQueue.main.async { self.onStateChange?(false) }
                     return
                 }
@@ -469,7 +501,7 @@ final class Speaker: @unchecked Sendable {
                     if self.scheduledBuffers == 0 {
                         self.setLevel(0)
                         if self.streamFinished {
-                            _ = self.setStopped()
+                            _ = self.setStopped(finishedNaturally: true)
                             DispatchQueue.main.async { self.onStateChange?(false) }
                         }
                     }
@@ -487,7 +519,7 @@ final class Speaker: @unchecked Sendable {
             self.streamFinished = true
             if self.scheduledBuffers == 0 {
                 self.setLevel(0)
-                _ = self.setStopped()
+                _ = self.setStopped(finishedNaturally: true)
                 DispatchQueue.main.async { self.onStateChange?(false) }
             }
         }
@@ -501,6 +533,7 @@ final class Speaker: @unchecked Sendable {
         generation &+= 1
         _isSpeaking = speaking
         _isPaused = false
+        _didFinishNaturally = false
         _level = 0
         waveformBuffer.reset()
         return generation
@@ -512,13 +545,14 @@ final class Speaker: @unchecked Sendable {
         return generation == gen && _isSpeaking
     }
 
-    private func setStopped() -> Bool {
+    private func setStopped(finishedNaturally: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let was = _isSpeaking
         generation &+= 1
         _isSpeaking = false
         _isPaused = false
+        _didFinishNaturally = finishedNaturally
         _level = 0
         waveformBuffer.reset()
         return was

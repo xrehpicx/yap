@@ -184,7 +184,9 @@ struct Config: Codable, Equatable {
     /// Log extra detail, including the words picked from the screen. Off by default.
     var debug = false
     var replacements: [String: String] = [:]
-    /// Meeting recording capture mode ("dual-channel" = mic + system audio, "single-mic" = room meeting).
+    /// Automatically detect Online Call vs Room Mic (captures call audio while ignoring music/media apps).
+    var meetingCaptureAuto = true
+    /// Meeting recording capture mode when `meetingCaptureAuto` is off ("dual-channel" = mic + system audio, "single-mic" = room meeting).
     var meetingCaptureMode = MeetingCaptureMode.dualChannel
     /// Meeting language mode ("auto", "en", or "multilingual" for Hinglish / code-switching).
     var meetingLanguage = MeetingLanguageMode.auto
@@ -200,9 +202,9 @@ struct Config: Codable, Equatable {
     var readClipboardHotkey: String? = "right_option"
     /// Optional shortcut that drops an instant timestamped bookmark while a meeting records.
     /// Only intercepted during a live meeting; otherwise the keys reach other apps untouched.
-    var meetingBookmarkHotkey: String? = nil
+    var meetingBookmarkHotkey: String? = "right_command"
     /// Optional shortcut that drops a bookmark and opens the Quick-Note composer during a meeting.
-    var meetingNoteHotkey: String? = nil
+    var meetingNoteHotkey: String? = "double:right_command"
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
     /// Nearby: find other Yap Macs on this network for Voice ID sync and multi-mic rooms. Discovery
@@ -253,6 +255,7 @@ struct Config: Codable, Equatable {
         vocabulary = decode([String].self, forKey: .vocabulary, default: vocabulary)
         debug = decode(Bool.self, forKey: .debug, default: debug)
         replacements = decode([String: String].self, forKey: .replacements, default: replacements)
+        meetingCaptureAuto = decode(Bool.self, forKey: .meetingCaptureAuto, default: meetingCaptureAuto)
         meetingCaptureMode = decode(MeetingCaptureMode.self, forKey: .meetingCaptureMode, default: meetingCaptureMode)
         meetingLanguage = decode(MeetingLanguageMode.self, forKey: .meetingLanguage, default: meetingLanguage)
         meetingASRModel = decode(String.self, forKey: .meetingASRModel, default: meetingASRModel)

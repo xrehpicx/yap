@@ -9,8 +9,9 @@ final class HUD {
         /// a button to seamlessly continue the take as a meeting note.
         case listening(handsFree: Bool, canSwitchToMeeting: Bool = false)
         case transcribing
-        /// Reading text aloud via local TTS. Shows live output waveform + pause/play, speed, and stop controls.
-        case speaking(paused: Bool = false, rate: Float = 1.0)
+        /// Reading text aloud via local TTS. Shows live output waveform + pause/play (or replay when
+        /// finished), speed, and stop/dismiss controls.
+        case speaking(paused: Bool = false, rate: Float = 1.0, finished: Bool = false)
         /// No text input was focused and auto-copy is off; lets the user copy with one click.
         case copyPrompt(text: String)
         case message(symbol: String, title: String, detail: String? = nil)
@@ -46,6 +47,12 @@ final class HUD {
         set { model.onCycleSpeakerRate = newValue }
     }
 
+    /// Called when the replay button is clicked after narration finishes.
+    var onReplaySpeaker: (() -> Void)? {
+        get { model.onReplaySpeaker }
+        set { model.onReplaySpeaker = newValue }
+    }
+
     /// Called when the "Meeting" button is clicked on a hands-free take to continue it as a meeting note.
     var onSwitchToMeeting: (() -> Void)? {
         get { model.onSwitchToMeeting }
@@ -77,6 +84,11 @@ final class HUD {
         case .message, .copyPrompt: return true
         default: return false
         }
+    }
+
+    var isShowingSpeakerReplay: Bool {
+        if case .speaking(_, _, finished: true) = model.content { return true }
+        return false
     }
 
     private let model = HUDModel()
@@ -176,6 +188,7 @@ final class HUDModel: ObservableObject {
     var onStop: (() -> Void)?
     var onToggleSpeakerPause: (() -> Void)?
     var onCycleSpeakerRate: (() -> Void)?
+    var onReplaySpeaker: (() -> Void)?
     var onSwitchToMeeting: (() -> Void)?
     var onCopyPromptText: ((String) -> Void)?
     var onDismissCopyPrompt: (() -> Void)?
@@ -233,15 +246,22 @@ private struct Pill: View {
                     if case .listening(true, let canSwitch) = content { return canSwitch }
                     return false
                 }()
-                let speakingState: (paused: Bool, rate: Float)? = {
-                    if case .speaking(let paused, let rate) = content { return (paused, rate) }
+                let speakingState: (paused: Bool, rate: Float, finished: Bool)? = {
+                    if case .speaking(let paused, let rate, let finished) = content { return (paused, rate, finished) }
                     return nil
                 }()
                 if let speaking = speakingState {
-                    Image(systemName: speaking.paused ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(speaking.paused ? ink.opacity(0.45) : Palette.accent)
-                        .transition(.opacity)
+                    let active = !speaking.paused && !speaking.finished
+                    ZStack {
+                        Circle()
+                            .fill(active ? Palette.accent.opacity(0.16) : ink.opacity(0.08))
+                        Image(systemName: active ? "speaker.wave.2.fill" : "speaker.wave.1.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(active ? Palette.accent : ink.opacity(0.55))
+                    }
+                    .frame(width: 22, height: 22)
+                    .padding(.leading, -8)
+                    .transition(.opacity)
                 }
                 if isHandsFree {
                     StopButton(ink: ink, help: "Stop and paste") { model.onStop?() }
@@ -252,7 +272,7 @@ private struct Pill: View {
                 Waveform(
                     model: model,
                     busy: content == .transcribing,
-                    paused: speakingState?.paused ?? false,
+                    paused: (speakingState?.paused ?? false) || (speakingState?.finished ?? false),
                     ink: ink
                 )
                     .frame(width: Waveform.width, height: 18)
@@ -264,14 +284,26 @@ private struct Pill: View {
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 } else if let speaking = speakingState {
                     HStack(spacing: 4) {
-                        SpeakerPauseButton(paused: speaking.paused, ink: ink) {
-                            model.onToggleSpeakerPause?()
+                        if speaking.finished {
+                            SpeakerReplayButton(ink: ink) {
+                                model.onReplaySpeaker?()
+                            }
+                        } else {
+                            SpeakerPauseButton(paused: speaking.paused, ink: ink) {
+                                model.onToggleSpeakerPause?()
+                            }
                         }
                         SpeakerRateButton(rate: speaking.rate, ink: ink) {
                             model.onCycleSpeakerRate?()
                         }
-                        StopButton(ink: ink, help: "Stop reading") {
-                            model.onStop?()
+                        if speaking.finished {
+                            SpeakerDismissButton(ink: ink) {
+                                model.onStop?()
+                            }
+                        } else {
+                            StopButton(ink: ink, help: "Stop reading") {
+                                model.onStop?()
+                            }
                         }
                     }
                     .padding(.leading, 2)
@@ -431,6 +463,54 @@ private struct SpeakerPauseButton: View {
         .onHover { hovering = $0 }
         .help(paused ? "Resume reading" : "Pause reading")
         .accessibilityLabel(paused ? "Resume reading" : "Pause reading")
+    }
+}
+
+/// Replays the just-finished narration during the brief post-playback window.
+private struct SpeakerReplayButton: View {
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().fill(Palette.accent.opacity(hovering ? 0.26 : 0.16))
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Palette.accent)
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Replay")
+        .accessibilityLabel("Replay")
+    }
+}
+
+/// Dismisses the post-playback replay pill immediately.
+private struct SpeakerDismissButton: View {
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().fill(ink.opacity(hovering ? 0.16 : 0.08))
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(ink.opacity(hovering ? 0.9 : 0.6))
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Dismiss")
+        .accessibilityLabel("Dismiss")
     }
 }
 

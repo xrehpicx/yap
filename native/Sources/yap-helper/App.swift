@@ -181,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
+        hud.onReplaySpeaker = { [weak self] in self?.replayLastNarration() }
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
         hud.onCopyPromptText = { [weak self] text in
             guard let self else { return }
@@ -229,7 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             } else {
                 self.narrationInterruption.reset()
                 if self.phase.isIdle {
-                    self.hud.hide()
+                    if self.config.hud && self.speaker.didFinishNaturally && self.speaker.canReplay {
+                        self.hud.show(.speaking(paused: false, rate: self.speaker.playbackRate, finished: true))
+                        self.hud.hide(after: 3.0)
+                    } else {
+                        self.hud.hide()
+                    }
                 }
             }
         }
@@ -365,6 +371,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onRefinalizeMeeting = { [weak self] id in self?.refinalizeMeetingSession(id: id) }
         store.onRenameMeetingSpeaker = { [weak self] id, spk, name in
             self?.renameMeetingSpeaker(id: id, speakerId: spk, displayName: name)
+        }
+        store.onTagMeetingSpeakerAsMe = { [weak self] id, spk in
+            self?.tagMeetingSpeakerAsMe(id: id, speakerId: spk)
         }
         store.onRenameMeetingTitle = { [weak self] id, title in
             guard let self else { return }
@@ -1193,6 +1202,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if speaker.isSpeaking {
             speaker.stop()
+            return
+        }
+        if hud.isShowingSpeakerReplay {
+            hud.hide()
         }
     }
 
@@ -1252,6 +1265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if speaker.isSpeaking {
             DispatchQueue.main.async { [weak self] in self?.speaker.stop() }
+            return true
+        }
+        if hud.isShowingSpeakerReplay {
+            DispatchQueue.main.async { [weak self] in self?.hud.hide() }
             return true
         }
         return false
@@ -2231,27 +2248,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     symbol: "stop.circle.fill",
                     action: #selector(stopReading)))
         } else {
+            let selectedText = ScreenContext.selectedText(timeout: 0.04) ?? ""
             let clipboardText = NSPasteboard.general.string(forType: .string)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let hasClipboard = !clipboardText.isEmpty
+            let readingSelection = !selectedText.isEmpty
+            let sourceText = readingSelection ? selectedText : clipboardText
+            let hasText = !sourceText.isEmpty
             let speak = menuItem(
-                "Read Clipboard\(readHotkeySuffix)",
+                "\(readingSelection ? "Read Selection" : "Read Clipboard")\(readHotkeySuffix)",
                 symbol: "waveform",
                 action: #selector(readClipboard))
-            speak.isEnabled = hasClipboard
+            speak.isEnabled = hasText
             if #available(macOS 14.4, *) {
-                speak.subtitle = hasClipboard ? Self.truncated(clipboardText, to: 44) : "Clipboard is empty"
+                speak.subtitle = hasText ? Self.truncated(sourceText, to: 44) : "Nothing selected or copied"
             }
             speak.toolTip =
-                hasClipboard
+                hasText
                 ? "Reword for speech (LFM2.5) and read aloud with Phonon 31M"
-                : "Copy some text first, then click to read it aloud"
+                : "Select or copy some text first, then press to read it aloud"
             menu.addItem(speak)
 
-            if hasClipboard {
+            if hasText {
                 let verbatim = menuItem(
-                    "Read Clipboard (Verbatim)", symbol: "text.quote", action: #selector(readClipboardVerbatim))
-                verbatim.toolTip = "Read cleaned clipboard text verbatim with Phonon 31M (~10 ms)"
+                    readingSelection ? "Read Selection (Verbatim)" : "Read Clipboard (Verbatim)",
+                    symbol: "text.quote",
+                    action: #selector(readClipboardVerbatim))
+                verbatim.toolTip = "Read cleaned text verbatim with Phonon 31M (~10 ms)"
                 menu.addItem(verbatim)
             }
         }
@@ -2363,14 +2385,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return line.count <= length ? line : line.prefix(length - 1).trimmingCharacters(in: .whitespaces) + "…"
     }
 
+    private func textToNarrate() -> String {
+        if let selected = ScreenContext.selectedText(), !selected.isEmpty {
+            return selected
+        }
+        return NSPasteboard.general.string(forType: .string) ?? ""
+    }
+
     @objc private func readClipboard() {
-        let text = NSPasteboard.general.string(forType: .string) ?? ""
-        speaker.speak(text, mode: .smart)
+        speaker.speak(textToNarrate(), mode: .smart)
     }
 
     @objc private func readClipboardVerbatim() {
-        let text = NSPasteboard.general.string(forType: .string) ?? ""
-        speaker.speak(text, mode: .verbatim)
+        speaker.speak(textToNarrate(), mode: .verbatim)
+    }
+
+    private func replayLastNarration() {
+        guard phase.isIdle else { return }
+        _ = speaker.replayLast()
     }
 
     @objc private func stopReading() {
@@ -2403,6 +2435,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let next = speaker.cyclePlaybackRate()
         config.speechRate = Double(next)
         config.save()
+        if !speaker.isSpeaking && hud.isShowingSpeakerReplay && config.hud && phase.isIdle {
+            hud.show(.speaking(paused: false, rate: next, finished: true))
+            hud.hide(after: 3.0)
+        }
         refresh()
     }
 
@@ -2838,13 +2874,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 domain: "Yap", code: 11,
                 userInfo: [NSLocalizedDescriptionKey: "Microphone access is required before starting a meeting."]))
         }
-        let mode = modeOverride ?? config.meetingCaptureMode
+        let useAutoCapture = modeOverride == nil && config.meetingCaptureAuto
+        let mode = modeOverride ?? (useAutoCapture ? .dualChannel : config.meetingCaptureMode)
         let lang = languageOverride ?? config.meetingLanguage
         collab.refreshSelfVoiceCard()
         do {
             try meetingController.start(
                 title: title,
                 captureMode: mode,
+                excludeMediaApps: useAutoCapture,
                 languageMode: lang,
                 initialMicSamples: initialMicSamples
             )
@@ -2886,7 +2924,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         flushPendingNotesSave()
         let dir = MeetingStore.sessionDirectory(id: id)
         do {
-            let resumed = try meetingController.resume(sessionDirectory: dir)
+            let resumed = try meetingController.resume(
+                sessionDirectory: dir,
+                excludeMediaApps: config.meetingCaptureAuto
+            )
             meetingStartedExternally = false
             meetingHUDMinimized = false
             meetingHUDExplicitlyShown = false
@@ -3006,6 +3047,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    private func tagMeetingSpeakerAsMe(id: String, speakerId: String) {
+        let name = config.resolvedCollabDisplayName
+        if let updated = try? MeetingStore.renameSpeaker(
+            id: id, speakerId: speakerId, displayName: name, markAsSelf: true)
+        {
+            collab.refreshSelfVoiceCard()
+            store?.reloadMeetings()
+            store?.selectMeeting(id: updated.id)
+        }
+    }
+
     private func renameMeetingTitle(id: String, title: String) {
         if let updated = try? MeetingStore.renameTitle(id: id, title: title) {
             store?.reloadMeetings()
@@ -3094,7 +3146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         } else {
             (moment, merged) = MeetingStore.mergeOrAppendMoment(timestamp: t, userNote: nil, into: &moments)
         }
-        commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: merged ? [] : [moment.id])
+        // Pure 1-tap bookmarks render cleanly in the interactive Moments section (never cluttering
+        // the freeform notes editor with raw `- [00:28] ...` lines). Notes typed in the Quick-Note
+        // composer still sync into `notes.md` when committed.
+        commitActiveMeetingMoments(moments, sessionId: sessionId, inserting: [])
 
         if openComposer {
             if !shouldShowMeetingHUD {
@@ -3207,11 +3262,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             guard let self else { return }
             self.flushPendingNotesSave()
+            // Remember pre-upgrade draft/quote texts so any existing synced `- [MM:SS]` line in
+            // `notes.md` refreshes cleanly instead of leaving a stale Stage 1 draft behind.
+            var extraMachine: [String: Set<String>] = [:]
+            for m in original {
+                var set = Set<String>()
+                for c in [m.autoDraft, m.sourceQuote, m.finalSummary] {
+                    if let c, !MeetingStore.oneLine(c).isEmpty { set.insert(MeetingStore.momentMarkdownText(c)) }
+                }
+                if !set.isEmpty { extraMachine[m.id] = set }
+            }
             // Merge onto the latest file so edits made while the LLM ran are kept.
             var latest = MeetingStore.loadMoments(in: dir)
             let byId = Dictionary(upgraded.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             for idx in latest.indices {
                 guard let up = byId[latest[idx].id] else { continue }
+                for c in [latest[idx].autoDraft, latest[idx].sourceQuote, latest[idx].finalSummary] {
+                    if let c, !MeetingStore.oneLine(c).isEmpty {
+                        extraMachine[latest[idx].id, default: []].insert(MeetingStore.momentMarkdownText(c))
+                    }
+                }
                 latest[idx].sourceQuote = up.sourceQuote
                 latest[idx].speakerNames = up.speakerNames
                 latest[idx].segmentId = up.segmentId
@@ -3220,7 +3290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             MeetingStore.saveMoments(latest, in: dir)
             let isSelected = self.store?.selectedMeetingId == doc.id
             let notes = isSelected ? (self.store?.selectedMeetingNotes ?? "") : MeetingStore.loadNotes(in: dir)
-            let synced = MeetingStore.syncMomentsToNotesMarkdown(moments: latest, existingNotes: notes, insertingIds: [])
+            let synced = MeetingStore.syncMomentsToNotesMarkdown(
+                moments: latest, existingNotes: notes, insertingIds: [], extraMachineTexts: extraMachine)
             if synced != notes {
                 MeetingStore.saveNotes(synced, in: dir)
                 if isSelected { self.store?.selectedMeetingNotes = synced }

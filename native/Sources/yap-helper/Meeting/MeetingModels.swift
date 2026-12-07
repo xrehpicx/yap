@@ -1450,7 +1450,7 @@ enum MeetingStore {
     /// merges duplicate speakers if another speaker in the same meeting already has that name,
     /// and enrolls their saved WeSpeaker voiceprint so future meetings recognize them automatically.
     static func renameSpeaker(
-        id: String, speakerId: String, displayName: String, root: URL = rootDirectory
+        id: String, speakerId: String, displayName: String, markAsSelf: Bool = false, root: URL = rootDirectory
     ) throws -> MeetingTranscriptDocument? {
         let dir = sessionDirectory(id: id, root: root)
         let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1474,7 +1474,7 @@ enum MeetingStore {
             doc.speakers[targetIdx].totalSpeakingSeconds += source.totalSpeakingSeconds
             doc.speakers[targetIdx].turnCount += source.turnCount
             doc.speakers[targetIdx].wordCount += source.wordCount
-            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || source.isYou
+            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || source.isYou || markAsSelf
             doc.speakers.remove(at: sourceIdx)
             doc.speakerRenames[targetId] = clean
             doc.speakerRenames.removeValue(forKey: speakerId)
@@ -1493,6 +1493,7 @@ enum MeetingStore {
             doc.speakerRenames[speakerId] = clean
             for i in doc.speakers.indices where doc.speakers[i].id == speakerId {
                 doc.speakers[i].displayName = clean
+                if markAsSelf { doc.speakers[i].isYou = true }
             }
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
                 doc.segments[i].speakerLabel = clean
@@ -1503,9 +1504,16 @@ enum MeetingStore {
         // Enroll voiceprint across meetings when we have a WeSpeaker embedding for this speaker
         // and the user gave a real person name (not generic "Speaker 1" or "You").
         let lower = clean.lowercased()
-        let isGeneric = lower == "you" || lower.hasPrefix("speaker ") || lower == "remote"
+        let isGeneric = lower == "you" || MeetingSpeaker.isUnnamedLabel(clean)
         if !isGeneric {
-            if let emb, !emb.isEmpty {
+            if markAsSelf {
+                if let emb, !emb.isEmpty {
+                    SpeakerVoiceprintStore.upsertSelfSample(
+                        name: clean, embedding: emb, label: doc.title, root: root)
+                } else {
+                    SpeakerVoiceprintStore.markSelfProfile(name: clean, root: root)
+                }
+            } else if let emb, !emb.isEmpty {
                 SpeakerVoiceprintStore.enroll(
                     name: clean,
                     embedding: emb,
@@ -2459,6 +2467,23 @@ enum SpeakerVoiceprintStore {
     /// This Mac's own user, if they enrolled a Voice ID.
     static func selfEntry(in entries: [Entry]) -> Entry? {
         entries.first { $0.isSelfProfile }
+    }
+
+    /// Marks an existing profile (creating it if needed) as this Mac's own user ("Your Voice ID").
+    @discardableResult
+    static func markSelfProfile(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return load(root: root) }
+        var entries = load(root: root)
+        for i in entries.indices { entries[i].isSelf = nil }
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            entries[idx].isSelf = true
+            entries[idx].updatedAt = ISO8601DateFormatter().string(from: Date())
+        } else {
+            entries.insert(Entry(name: clean, isSelf: true), at: 0)
+        }
+        save(entries, root: root)
+        return load(root: root)
     }
 
     /// Adds a recorded sample to "Your Voice ID", creating the profile (or adopting an existing one

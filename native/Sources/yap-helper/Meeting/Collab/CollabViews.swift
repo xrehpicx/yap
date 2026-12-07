@@ -759,7 +759,7 @@ struct NearbyIntroStage: View {
 
             VStack(alignment: .leading, spacing: 7) {
                 point("person.wave.2", "Share Voice IDs so every Mac knows who’s speaking.")
-                point("mic", "Soon: put several Macs’ mics in one room meeting.")
+                point("mic", "Put several Macs’ mics into one shared room meeting.")
                 point("lock", "End-to-end encrypted, never leaves your network.")
                 point("wifi", "macOS will ask to allow Local Network access.")
             }

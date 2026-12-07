@@ -588,16 +588,28 @@ struct HomeNotetakerView: View {
                 .frame(height: 0.5)
 
             HStack(spacing: 6) {
-                Button("Online Call") {
-                    store.updateConfig { $0.meetingCaptureMode = .dualChannel }
+                Button("Auto") {
+                    store.updateConfig { $0.meetingCaptureAuto = true }
                 }
-                .buttonStyle(ChipButtonStyle(selected: store.config.meetingCaptureMode == .dualChannel))
-                .help("Captures both your microphone ('You') and system meeting audio")
+                .buttonStyle(ChipButtonStyle(selected: store.config.meetingCaptureAuto))
+                .help("Captures call audio when in a meeting, or uses your room mic for in-person talks (ignores music apps)")
+
+                Button("Online Call") {
+                    store.updateConfig {
+                        $0.meetingCaptureAuto = false
+                        $0.meetingCaptureMode = .dualChannel
+                    }
+                }
+                .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .dualChannel))
+                .help("Always captures both your microphone ('You') and all system audio")
 
                 Button("Room Mic") {
-                    store.updateConfig { $0.meetingCaptureMode = .singleMic }
+                    store.updateConfig {
+                        $0.meetingCaptureAuto = false
+                        $0.meetingCaptureMode = .singleMic
+                    }
                 }
-                .buttonStyle(ChipButtonStyle(selected: store.config.meetingCaptureMode == .singleMic))
+                .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .singleMic))
                 .help("Captures a single shared microphone for in-person meetings")
 
                 Spacer(minLength: 4)
@@ -1361,6 +1373,11 @@ struct HomeNotetakerView: View {
                         highlightedSuggestionIndex = -1
                         speakerFieldFocused = true
                     },
+                    onTagSpeakerAsMe: { speakerId in
+                        editingSpeakerId = nil
+                        highlightedSuggestionIndex = -1
+                        store.onTagMeetingSpeakerAsMe?(doc.id, speakerId)
+                    },
                     onOpenSpeakerProfile: { profile in
                         openSpeakerProfile(profile, returnToMeetingId: doc.id)
                     }
@@ -1423,6 +1440,22 @@ struct HomeNotetakerView: View {
                                     editingSpeakerId = nil
                                     highlightedSuggestionIndex = -1
                                 }
+                            let editingIsAlreadyYou = doc.speakers.first(where: { $0.id == editSpkId })?.isYou == true
+                            if !editingIsAlreadyYou {
+                                Button {
+                                    editingSpeakerId = nil
+                                    highlightedSuggestionIndex = -1
+                                    store.onTagMeetingSpeakerAsMe?(doc.id, editSpkId)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "person.fill")
+                                            .font(.system(size: 9))
+                                        Text("Me")
+                                    }
+                                }
+                                .buttonStyle(ChipButtonStyle(selected: false))
+                                .help("Tag as me (\(store.config.resolvedCollabDisplayName)) and update my Voice ID")
+                            }
                             Button("Save") {
                                 commitSpeakerRename(docId: doc.id, speakerId: editSpkId)
                             }
@@ -2947,7 +2980,16 @@ struct HomeNotetakerView: View {
                     if !isUnnamed {
                         Circle().fill(color).frame(width: 6, height: 6)
                     }
+                    let turnSpeakerIsYou = doc.speakers.first(where: { $0.id == seg.speakerId })?.isYou ?? false
                     Menu {
+                        if !turnSpeakerIsYou {
+                            Button("That’s me (\(store.config.resolvedCollabDisplayName))") {
+                                editingSpeakerId = nil
+                                highlightedSuggestionIndex = -1
+                                store.onTagMeetingSpeakerAsMe?(doc.id, seg.speakerId)
+                            }
+                            Divider()
+                        }
                         Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
                             editingSpeakerId = seg.speakerId
                             editingSpeakerName = isUnnamed ? "" : spkLabel

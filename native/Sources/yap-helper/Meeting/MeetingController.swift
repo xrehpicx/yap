@@ -541,6 +541,7 @@ final class MeetingController: @unchecked Sendable {
     func start(
         title: String? = nil,
         captureMode: MeetingCaptureMode,
+        excludeMediaApps: Bool = false,
         languageMode: MeetingLanguageMode,
         initialMicSamples: [Float] = []
     ) throws {
@@ -550,6 +551,7 @@ final class MeetingController: @unchecked Sendable {
         let started = try recorder.start(
             title: title,
             captureMode: captureMode,
+            excludeMediaApps: excludeMediaApps,
             languageMode: languageMode,
             initialMicSamples: initialMicSamples
         )
@@ -591,6 +593,7 @@ final class MeetingController: @unchecked Sendable {
     func resume(
         sessionDirectory: URL,
         captureModeOverride: MeetingCaptureMode? = nil,
+        excludeMediaApps: Bool = false,
         languageModeOverride: MeetingLanguageMode? = nil
     ) throws -> (id: String, title: String, existingNotes: String) {
         guard !isRecording else {
@@ -604,6 +607,7 @@ final class MeetingController: @unchecked Sendable {
         let resumed = try recorder.resume(
             sessionDirectory: sessionDirectory,
             captureModeOverride: captureModeOverride,
+            excludeMediaApps: excludeMediaApps,
             languageModeOverride: languageModeOverride
         )
         isRecording = true

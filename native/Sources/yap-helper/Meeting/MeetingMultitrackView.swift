@@ -18,6 +18,7 @@ struct MeetingMultitrackTimeline: View {
     var onSelectMoment: ((MeetingMoment) -> Void)? = nil
     let colorForSpeaker: (_ speaker: MeetingSpeaker, _ index: Int) -> Color
     let onRenameSpeaker: (_ speakerId: String, _ currentLabel: String) -> Void
+    var onTagSpeakerAsMe: ((_ speakerId: String) -> Void)? = nil
     let onOpenSpeakerProfile: (_ profile: SpeakerVoiceprintStore.Entry) -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -454,6 +455,12 @@ struct MeetingMultitrackTimeline: View {
                         }
 
                         Menu {
+                            if !spk.isYou, let onTagSpeakerAsMe {
+                                Button("That’s me (\(store.config.resolvedCollabDisplayName))") {
+                                    onTagSpeakerAsMe(spk.id)
+                                }
+                                Divider()
+                            }
                             Button(isUnnamed ? "Name \(label)…" : "Rename \(label)…") {
                                 onRenameSpeaker(spk.id, isUnnamed ? "" : label)
                             }

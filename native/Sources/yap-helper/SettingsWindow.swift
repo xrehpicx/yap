@@ -202,6 +202,7 @@ final class AppStore: ObservableObject {
     var onDeleteMeeting: ((String) -> Void)?
     var onRefinalizeMeeting: ((String) -> Void)?
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
+    var onTagMeetingSpeakerAsMe: ((String, String) -> Void)?
     var onRenameMeetingTitle: ((String, String) -> Void)?
     var onGenerateMeetingTitle: ((String) -> Void)?
     var onRenameActiveMeetingTitle: ((String) -> Void)?
@@ -1607,9 +1608,11 @@ private struct Hero<Actions: View>: View {
 
 private struct OnboardingView: View {
     @ObservedObject var store: AppStore
-    private let stepCount = 4
-    /// The Nearby explainer, before the final "try it" step.
+    private let stepCount = 5
+    /// The Nearby explainer, before shortcuts and the final "try it" step.
     private let nearbyStep = 2
+    /// Default shortcuts overview where users can inspect or rebind before starting.
+    private let shortcutsStep = 3
 
     private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
 
@@ -1618,6 +1621,7 @@ private struct OnboardingView: View {
         case 0: return "Your Mac just\nlearned to listen"
         case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
         case nearbyStep: return "Other Yappers,\nright here"
+        case shortcutsStep: return "Your shortcuts,\nready to go"
         default: return "Hold \(store.hotkeyDisplay).\nJust talk."
         }
     }
@@ -1634,7 +1638,10 @@ private struct OnboardingView: View {
                 : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
         case nearbyStep:
             return "Yap can find other Yappers on this network, to share who’s who "
-                + "and, soon, record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
+                + "and record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
+        case shortcutsStep:
+            return "Dictate, read selected text aloud, record meetings, and bookmark moments "
+                + "without leaving your app. Keep the defaults or click any shortcut to change it."
         default:
             return "Try it now. Let go and your words land at the cursor. "
                 + "Double-tap the key, or tap Space while holding it, to keep talking hands-free."
@@ -1654,6 +1661,7 @@ private struct OnboardingView: View {
                 switch step {
                 case 1: PermissionsStage(store: store).transition(.opacity)
                 case nearbyStep: NearbyIntroStage(store: store).transition(.opacity)
+                case shortcutsStep: ShortcutsStage(store: store).transition(.opacity)
                 default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
                 }
             }
@@ -1703,6 +1711,126 @@ private struct OnboardingView: View {
         .padding(.leading, 20)
         .padding(.trailing, 12)
         .padding(.bottom, 16)
+    }
+}
+
+private struct ShortcutsStage: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            shortcutRow(
+                title: "Dictate",
+                detail: "Hold to talk"
+            ) {
+                HotkeyKeysField(
+                    keys: [store.hotkeyDisplay],
+                    rawSpecs: [store.config.hotkeys.first ?? "fn"],
+                    canAdd: false,
+                    allowEmpty: false,
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setHotkey(spec, at: 0) },
+                    onRemove: { _ in }
+                )
+            }
+
+            shortcutRow(
+                title: "Read aloud",
+                detail: "Selection or clipboard"
+            ) {
+                HotkeyKeysField(
+                    keys: store.readClipboardHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.readClipboardHotkey.map { [$0] } ?? [],
+                    canAdd: store.readClipboardHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setReadClipboardHotkey(spec) },
+                    onRemove: { _ in store.clearReadClipboardHotkey() }
+                )
+            }
+
+            shortcutRow(
+                title: "Meeting",
+                detail: "Start or stop"
+            ) {
+                HotkeyKeysField(
+                    keys: store.meetingHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingHotkey.map { [$0] } ?? [],
+                    canAdd: store.meetingHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingHotkey(spec) },
+                    onRemove: { _ in store.clearMeetingHotkey() }
+                )
+            }
+
+            shortcutRow(
+                title: "Bookmark",
+                detail: "Pin a moment"
+            ) {
+                HotkeyKeysField(
+                    keys: store.meetingBookmarkHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingBookmarkHotkey.map { [$0] } ?? [],
+                    canAdd: store.meetingBookmarkHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: false) },
+                    onRemove: { _ in store.clearMeetingMomentHotkey(note: false) }
+                )
+            }
+
+            shortcutRow(
+                title: "Bookmark + note",
+                detail: "Pin with a note"
+            ) {
+                HotkeyKeysField(
+                    keys: store.meetingNoteHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.meetingNoteHotkey.map { [$0] } ?? [],
+                    canAdd: store.meetingNoteHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: true) },
+                    onRemove: { _ in store.clearMeetingMomentHotkey(note: true) }
+                )
+            }
+
+            Spacer(minLength: 0)
+
+            Text("Click any shortcut to change it, or customize anytime in Settings ▸ Hotkey.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(14)
+    }
+
+    private func shortcutRow<Control: View>(
+        title: String,
+        detail: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            control()
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 }
 
@@ -3201,11 +3329,21 @@ private struct SettingsView: View {
     private var meetingsSection: some View {
         Section {
             Picker("Default capture mode", selection: Binding(
-                get: { store.config.meetingCaptureMode },
-                set: { mode in store.updateConfig { $0.meetingCaptureMode = mode } }
+                get: { store.config.meetingCaptureAuto ? "auto" : store.config.meetingCaptureMode.rawValue },
+                set: { choice in
+                    store.updateConfig { cfg in
+                        if choice == "auto" {
+                            cfg.meetingCaptureAuto = true
+                        } else if let mode = MeetingCaptureMode(rawValue: choice) {
+                            cfg.meetingCaptureAuto = false
+                            cfg.meetingCaptureMode = mode
+                        }
+                    }
+                }
             )) {
-                Text("Online Call (Mic + Call Audio)").tag(MeetingCaptureMode.dualChannel)
-                Text("Room Mic (Single Microphone)").tag(MeetingCaptureMode.singleMic)
+                Text("Auto (Call Audio or Room Mic)").tag("auto")
+                Text("Online Call (Mic + Call Audio)").tag(MeetingCaptureMode.dualChannel.rawValue)
+                Text("Room Mic (Single Microphone)").tag(MeetingCaptureMode.singleMic.rawValue)
             }
 
             Picker("Transcription language", selection: Binding(
@@ -3336,7 +3474,7 @@ private struct SettingsView: View {
                 )
             } label: {
                 Text("Bookmark + note")
-                Text("Pin the clock and type a quick note (try Right ⌘ and 2× Right ⌘)")
+                Text("Pin the clock and type a quick note while recording")
             }
 
             LabeledContent {
@@ -3351,8 +3489,8 @@ private struct SettingsView: View {
                     onRemove: { _ in store.clearReadClipboardHotkey() }
                 )
             } label: {
-                Text("Read clipboard")
-                Text("Read copied text aloud, or stop if already speaking (try 2× ⌘C)")
+                Text("Read aloud")
+                Text("Read selected text (or clipboard) aloud, or stop if already speaking")
             }
         } header: {
             Text("Hotkey")

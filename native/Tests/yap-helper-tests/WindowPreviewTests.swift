@@ -26,9 +26,13 @@ final class WindowPreviewTests: XCTestCase {
                 $0.showOnboarding = true
                 $0.onboardingStep = 2
             }),
-            ("walkthrough-4", Self.compact, {
+            ("walkthrough-4-shortcuts", Self.compact, {
                 $0.showOnboarding = true
                 $0.onboardingStep = 3
+            }),
+            ("walkthrough-5", Self.compact, {
+                $0.showOnboarding = true
+                $0.onboardingStep = 4
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),

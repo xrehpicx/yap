@@ -1,4 +1,5 @@
 import Accelerate
+import AppKit
 import AudioToolbox
 import AVFoundation
 import CoreAudio
@@ -227,14 +228,31 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     private let sampleRatePtr: UnsafeMutablePointer<Double>
     private let scratchMono: UnsafeMutablePointer<Float>
     private let scratchCapacity = 16_384
+    /// Media / music player bundle IDs excluded from the system audio tap in Auto capture mode so
+    /// background music never turns an in-person room meeting into an Online Call.
+    static let excludedMediaBundleIDs: Set<String> = [
+        "com.spotify.client",
+        "com.apple.Music",
+        "com.apple.podcasts",
+        "com.apple.TV",
+        "org.videolan.vlc",
+        "com.colliderli.iina",
+        "com.tidal.desktop",
+        "com.deezer.deezer-desktop",
+        "tv.plex.plexamp",
+        "com.apple.QuickTimePlayerX",
+    ]
+
+    private let excludeMediaApps: Bool
     private var isStarted = false
     private var rebuildPending = false
 
     /// Called after an automatic mid-session rebuild with the approximate rebuild gap in seconds.
     var onRebuilt: ((Double) -> Void)?
 
-    init(ringBuffer: SPSCFloatRingBuffer) {
+    init(ringBuffer: SPSCFloatRingBuffer, excludeMediaApps: Bool = false) {
         self.ringBuffer = ringBuffer
+        self.excludeMediaApps = excludeMediaApps
         self.sampleRatePtr = .allocate(capacity: 1)
         self.sampleRatePtr.initialize(to: 48_000.0)
         self.scratchMono = .allocate(capacity: scratchCapacity)
@@ -288,10 +306,19 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     }
 
     private func openTapAndAggregateLocked() throws {
-        // Exclude Yap's own process so TTS narration and audio cues never bleed into the tap.
+        // Exclude Yap's own process (and media/music apps in Auto mode) so TTS cues and background
+        // music never bleed into the call audio tap.
         var excluded: [AudioObjectID] = []
         if let selfObj = Self.translatePIDToProcessObject(pid: getpid()) {
             excluded.append(selfObj)
+        }
+        if excludeMediaApps {
+            for app in NSWorkspace.shared.runningApplications {
+                guard let bid = app.bundleIdentifier, Self.excludedMediaBundleIDs.contains(bid) else { continue }
+                if let obj = Self.translatePIDToProcessObject(pid: app.processIdentifier), !excluded.contains(obj) {
+                    excluded.append(obj)
+                }
+            }
         }
 
         let desc = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
@@ -543,9 +570,10 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         return (st == noErr && objID != kAudioObjectUnknown) ? objID : nil
     }
 
-    /// Returns true if any process OTHER than Yap currently reports active CoreAudio output.
+    /// Returns true if any process OTHER than Yap (and any `excludingBundleIDs`) currently reports
+    /// active CoreAudio output.
     /// Throttled by `MeetingRecorder` to at most once every 6 seconds when exact zeros persist.
-    static func isAnyOtherProcessOutputtingAudio() -> Bool {
+    static func isAnyOtherProcessOutputtingAudio(excludingBundleIDs: Set<String> = []) -> Bool {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -560,6 +588,14 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         else { return false }
 
         let myPID = getpid()
+        var excludedPIDs: Set<pid_t> = [myPID]
+        if !excludingBundleIDs.isEmpty {
+            for app in NSWorkspace.shared.runningApplications {
+                if let bid = app.bundleIdentifier, excludingBundleIDs.contains(bid) {
+                    excludedPIDs.insert(app.processIdentifier)
+                }
+            }
+        }
         for proc in procs {
             var pid: pid_t = 0
             var pidSize = UInt32(MemoryLayout<pid_t>.size)
@@ -567,7 +603,7 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
                 mSelector: kAudioProcessPropertyPID,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
-            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr, pid == myPID {
+            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr, excludedPIDs.contains(pid) {
                 continue
             }
             var running: UInt32 = 0
@@ -959,6 +995,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private var hasHeardNonZeroTapAudio = false
     private var lastPermissionCheckUptime: TimeInterval = 0
     private var didWarnPermission = false
+    private var activeExcludeMediaApps = false
 
     /// Called on the writer queue with each 16 kHz mono audio batch `(channel, samples16k, sessionSeconds)`.
     var onLiveAudio: ((MeetingChannel, [Float], Double) -> Void)?
@@ -1075,6 +1112,7 @@ final class MeetingRecorder: @unchecked Sendable {
     func start(
         title: String? = nil,
         captureMode: MeetingCaptureMode = .dualChannel,
+        excludeMediaApps: Bool = false,
         languageMode: MeetingLanguageMode = .auto,
         initialMicSamples: [Float] = [],
         root: URL = MeetingStore.rootDirectory
@@ -1119,7 +1157,7 @@ final class MeetingRecorder: @unchecked Sendable {
         if captureMode == .dualChannel {
             if #available(macOS 14.2, *) {
                 do {
-                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing)
+                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing, excludeMediaApps: excludeMediaApps)
                     tap.onRebuilt = { [weak self] gapSec in
                         self?.padChannelGap(channel: .system, gapSeconds: gapSec)
                     }
@@ -1188,6 +1226,7 @@ final class MeetingRecorder: @unchecked Sendable {
             self?.hasHeardNonZeroTapAudio = false
             self?.lastPermissionCheckUptime = 0
             self?.didWarnPermission = false
+            self?.activeExcludeMediaApps = excludeMediaApps
         }
 
         startDrainTimer()
@@ -1208,6 +1247,7 @@ final class MeetingRecorder: @unchecked Sendable {
     func resume(
         sessionDirectory: URL,
         captureModeOverride: MeetingCaptureMode? = nil,
+        excludeMediaApps: Bool = false,
         languageModeOverride: MeetingLanguageMode? = nil
     ) throws -> (
         id: String,
@@ -1267,7 +1307,7 @@ final class MeetingRecorder: @unchecked Sendable {
         if resolvedCaptureMode == .dualChannel {
             if #available(macOS 14.2, *) {
                 do {
-                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing)
+                    let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing, excludeMediaApps: excludeMediaApps)
                     tap.onRebuilt = { [weak self] gapSec in
                         self?.padChannelGap(channel: .system, gapSeconds: gapSec)
                     }
@@ -1339,6 +1379,7 @@ final class MeetingRecorder: @unchecked Sendable {
             self?.hasHeardNonZeroTapAudio = false
             self?.lastPermissionCheckUptime = 0
             self?.didWarnPermission = false
+            self?.activeExcludeMediaApps = excludeMediaApps
         }
 
         startDrainTimer()
@@ -1581,7 +1622,8 @@ final class MeetingRecorder: @unchecked Sendable {
                         let now = ProcessInfo.processInfo.systemUptime
                         if exactZeroTapSeconds >= 4.0 && !didWarnPermission && (now - lastPermissionCheckUptime) >= 6.0 {
                             lastPermissionCheckUptime = now
-                            if CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio() {
+                            let excluded = activeExcludeMediaApps ? CoreAudioProcessTapCapture.excludedMediaBundleIDs : []
+                            if CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio(excludingBundleIDs: excluded) {
                                 didWarnPermission = true
                                 lock.lock(); _systemAudioPermissionWarning = true; lock.unlock()
                                 DispatchQueue.main.async { [weak self] in

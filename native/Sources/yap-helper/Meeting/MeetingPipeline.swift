@@ -2053,7 +2053,8 @@ enum MeetingFinalizer {
         let sysSamples = try PCM16WAVFile.loadChunksDirectly(in: sysDir)
 
         var doc: MeetingTranscriptDocument
-        if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+        let sysHasSpeech = !sysSamples.isEmpty && MeetingASRRunner.hasSpeechEnergy(sysSamples, thresholdRMS: 0.008)
+        if captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
             doc = try await processDualChannelSamples(
                 id: sessionID, title: title,
                 micSamples: micSamples, sysSamples: sysSamples,
@@ -2083,7 +2084,7 @@ enum MeetingFinalizer {
             progress?("Tagging background sounds & audio events…")
             let micMapper = MeetingTimelineMapper(anchors: micAnchors)
             let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
-            if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+            if doc.captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
                 doc.soundEvents = MeetingSoundEventDetector.shared.detectDualChannel(
                     micSamples: micSamples,
                     sysSamples: sysSamples,

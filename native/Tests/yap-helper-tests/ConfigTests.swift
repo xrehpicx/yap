@@ -167,8 +167,22 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(blank.hotkey, "right_option", "a bad meeting key must not wipe other settings")
 
         let defaults = try decode("{}")
-        XCTAssertNil(defaults.meetingBookmarkHotkey)
-        XCTAssertNil(defaults.meetingNoteHotkey)
+        XCTAssertEqual(defaults.meetingBookmarkHotkey, "right_command")
+        XCTAssertEqual(defaults.meetingNoteHotkey, "double:right_command")
+        XCTAssertTrue(defaults.meetingCaptureAuto)
+
+        // Explicitly clearing defaulted bookmark hotkeys persists as nil across save/load.
+        let cleared = try decode(#"{"meetingBookmarkHotkey": null, "meetingNoteHotkey": null, "meetingCaptureAuto": false}"#)
+        XCTAssertNil(cleared.meetingBookmarkHotkey)
+        XCTAssertNil(cleared.meetingNoteHotkey)
+        XCTAssertFalse(cleared.meetingCaptureAuto)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yap-bmk-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        cleared.save(to: tmp)
+        let reloadedCleared = Config.load(from: tmp)
+        XCTAssertNil(reloadedCleared.meetingBookmarkHotkey)
+        XCTAssertNil(reloadedCleared.meetingNoteHotkey)
+        XCTAssertFalse(reloadedCleared.meetingCaptureAuto)
 
         // Round-trips through save/load.
         var saved = Config()

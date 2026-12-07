@@ -118,8 +118,8 @@ struct LearnedEntry: Codable, Equatable, Identifiable, Sendable {
     /// Sightings still needed before this entry applies on its own (0 when active or eligible).
     var sightingsNeeded: Int {
         switch kind {
-        case .spelling, .term: return 1
-        case .termFromWord, .confusion: return 2
+        case .spelling, .term, .termFromWord: return 1
+        case .confusion: return 2
         }
     }
 }
@@ -181,8 +181,15 @@ struct LearnedStore: Codable, Equatable {
 
     static func load(from url: URL = fileURL) -> LearnedStore {
         guard let data = try? Data(contentsOf: url),
-            let decoded = try? JSONDecoder.learned.decode(LearnedStore.self, from: data)
+            var decoded = try? JSONDecoder.learned.decode(LearnedStore.self, from: data)
         else { return LearnedStore() }
+        // Re-evaluate pending entries so rules made eligible by an upgrade (e.g. 1-sighting
+        // `.termFromWord` entries like `yes → Yash`) activate immediately on launch.
+        for i in decoded.entries.indices where decoded.entries[i].status == .pending {
+            if decoded.isEligible(decoded.entries[i], userVocabulary: []) {
+                decoded.entries[i].status = .active
+            }
+        }
         return decoded
     }
 
@@ -268,8 +275,8 @@ struct LearnedStore: Codable, Equatable {
         return RecordResult(entry: entry, promoted: eligible)
     }
 
-    /// Promotion rules. Class A: one sighting. `.termFromWord`: two sightings, or one when the term is already
-    /// in the user's vocabulary. `.confusion`: two sightings sharing a context word, or three. Any kind is held
+    /// Promotion rules. Class A and `.termFromWord` (unusual name/term, still context-gated): one sighting.
+    /// `.confusion` (everyday → everyday): two sightings sharing a context word, or three. Any kind is held
     /// back when reverts reach 2 or exceed a third of sightings (so a single-sighting rule demotes on one revert).
     func isEligible(
         _ entry: LearnedEntry, userVocabulary: Set<String>, newContext: LearnedEntry.Context? = nil,
@@ -278,11 +285,8 @@ struct LearnedStore: Codable, Equatable {
         if entry.reverts >= 2 || Double(entry.reverts) > Double(entry.count) / 3 { return false }
         if entry.userPromoted { return true }
         switch entry.kind {
-        case .spelling, .term:
+        case .spelling, .term, .termFromWord:
             return entry.count >= 1
-        case .termFromWord:
-            if userVocabulary.contains(entry.intended.lowercased()) { return entry.count >= 1 }
-            return entry.count >= 2
         case .confusion:
             if entry.count >= 3 { return true }
             guard entry.count >= 2 else { return false }
