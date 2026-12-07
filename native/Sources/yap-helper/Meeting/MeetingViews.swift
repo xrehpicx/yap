@@ -101,7 +101,7 @@ struct HomeNotetakerView: View {
 
     @State private var newTitle = ""
     @State private var librarySearchQuery = ""
-    @State private var livePane: LivePane = .transcript
+    @State private var livePane: LivePane = .notes
     @State private var detailPane: DetailPane = .transcript
 
     @State private var searchQuery = ""
@@ -717,7 +717,9 @@ struct HomeNotetakerView: View {
 
                 Spacer(minLength: 4)
 
-                liveLevelMeters
+                if !sideBySideNotesActive {
+                    liveLevelMeters
+                }
 
                 Button {
                     store.onTogglePauseMeeting?()
@@ -807,7 +809,7 @@ struct HomeNotetakerView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Text(store.meetingActiveTitle.isEmpty ? "Recording Meeting" : store.meetingActiveTitle)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Image(systemName: "pencil")
@@ -821,9 +823,9 @@ struct HomeNotetakerView: View {
                 }
 
                 HStack(spacing: 5) {
-                    Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + Call" : "Room Mic")
+                    Text(store.meetingActiveCaptureMode == .dualChannel ? "Online Call · Mic + System" : "Room Mic")
                     Text("·")
-                    Text("Live preview (full diarization runs on Stop)")
+                    Text("Auto-saved to notes.md")
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
@@ -832,7 +834,7 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            // Only show Transcript/Notes tab switcher if Notes isn't already visible side-by-side.
+            // Only show Notes/Transcript tab switcher if the quiet live transcript rail isn't open side-by-side.
             if !sideBySideNotesActive {
                 HStack(spacing: 5) {
                     ForEach(LivePane.allCases, id: \.self) { pane in
@@ -849,7 +851,48 @@ struct HomeNotetakerView: View {
 
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
-            if sideBySideNotesActive || livePane == .transcript {
+            if sideBySideNotesActive || livePane == .notes {
+                VStack(spacing: 0) {
+                    notesEditor(
+                        text: Binding(
+                            get: { store.activeMeetingNotes },
+                            set: { next in
+                                store.activeMeetingNotes = next
+                                if let id = store.activeMeetingId {
+                                    store.onSaveMeetingNotes?(id, next)
+                                }
+                            }
+                        ),
+                        placeholder: "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
+                    )
+                    Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                    HStack(spacing: 8) {
+                        Text("Synced with floating Quick Notes")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Text(store.hotkeyDisplay)
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Surface.control(scheme))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                                )
+                            Text("Dictate a note")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 28)
+                }
+            } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
@@ -896,19 +939,6 @@ struct HomeNotetakerView: View {
                         }
                     }
                 }
-            } else {
-                notesEditor(
-                    text: Binding(
-                        get: { store.activeMeetingNotes },
-                        set: { next in
-                            store.activeMeetingNotes = next
-                            if let id = store.activeMeetingId {
-                                store.onSaveMeetingNotes?(id, next)
-                            }
-                        }
-                    ),
-                    placeholder: "Jot quick bullets, decisions, or action items while on the call…"
-                )
             }
         }
     }
@@ -1090,185 +1120,119 @@ struct HomeNotetakerView: View {
             }
 
             if sideBySideNotesActive || detailPane == .transcript {
-                // Speaker chips (filter + inline rename with autocomplete dropdown & profile navigation)
-                if !doc.speakers.isEmpty {
+                // Native SwiftUI Multitrack Timeline with real audio RMS waveforms, interactive
+                // playhead scrubbing, and per-speaker Solo (S) & rename/profile controls.
+                MeetingMultitrackTimeline(
+                    doc: doc,
+                    audioPlayer: audioPlayer,
+                    store: store,
+                    selectedSpeakerFilter: $selectedSpeakerFilter,
+                    colorForSpeaker: { spk, idx in
+                        speakerColor(forLabel: doc.resolvedLabel(for: spk.id), fallbackIndex: idx, isYou: spk.isYou)
+                    },
+                    onRenameSpeaker: { speakerId, label in
+                        editingSpeakerId = speakerId
+                        editingSpeakerName = label
+                        highlightedSuggestionIndex = -1
+                        speakerFieldFocused = true
+                    },
+                    onOpenSpeakerProfile: { profile in
+                        openSpeakerProfile(profile, returnToMeetingId: doc.id)
+                    }
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+                // Inline speaker rename + saved-speaker autocomplete dropdown when editing a speaker.
+                if let editSpkId = editingSpeakerId {
                     let suggestions = SpeakerVoiceprintStore.suggestions(
                         matching: editingSpeakerName,
                         in: store.speakerProfiles,
                         limit: 6
                     )
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            ForEach(Array(doc.speakers.enumerated()), id: \.element.id) { idx, spk in
-                                let label = doc.resolvedLabel(for: spk.id)
-                                let color = speakerColor(forLabel: label, fallbackIndex: idx, isYou: spk.isYou)
-                                let active = selectedSpeakerFilter == spk.id
-                                let matchedProfile = store.speakerProfiles.first {
-                                    $0.name.caseInsensitiveCompare(label) == .orderedSame
+                            Image(systemName: "person.text.rectangle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Palette.accent)
+                            TextField("Assign speaker name…", text: $editingSpeakerName)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .focused($speakerFieldFocused)
+                                .onChange(of: editingSpeakerName) { _, _ in
+                                    highlightedSuggestionIndex = -1
                                 }
-                                if editingSpeakerId == spk.id {
-                                    HStack(spacing: 4) {
-                                        TextField("Speaker name", text: $editingSpeakerName)
-                                            .textFieldStyle(.plain)
-                                            .font(.system(size: 11))
-                                            .frame(width: 110)
-                                            .focused($speakerFieldFocused)
-                                            .onChange(of: editingSpeakerName) { _, _ in
-                                                highlightedSuggestionIndex = -1
-                                            }
-                                            .onKeyPress(.downArrow) {
-                                                guard !suggestions.isEmpty else { return .ignored }
-                                                highlightedSuggestionIndex = (highlightedSuggestionIndex + 1) % suggestions.count
-                                                return .handled
-                                            }
-                                            .onKeyPress(.upArrow) {
-                                                guard !suggestions.isEmpty else { return .ignored }
-                                                if highlightedSuggestionIndex <= 0 {
-                                                    highlightedSuggestionIndex = suggestions.count - 1
-                                                } else {
-                                                    highlightedSuggestionIndex -= 1
-                                                }
-                                                return .handled
-                                            }
-                                            .onKeyPress(.tab) {
-                                                guard !suggestions.isEmpty else { return .ignored }
-                                                let pickIdx = highlightedSuggestionIndex >= 0 && highlightedSuggestionIndex < suggestions.count
-                                                    ? highlightedSuggestionIndex : 0
-                                                editingSpeakerName = suggestions[pickIdx].name
-                                                highlightedSuggestionIndex = -1
-                                                return .handled
-                                            }
-                                            .onSubmit {
-                                                if highlightedSuggestionIndex >= 0 && highlightedSuggestionIndex < suggestions.count {
-                                                    commitSpeakerRename(
-                                                        docId: doc.id,
-                                                        speakerId: spk.id,
-                                                        overrideName: suggestions[highlightedSuggestionIndex].name)
-                                                } else {
-                                                    commitSpeakerRename(docId: doc.id, speakerId: spk.id)
-                                                }
-                                            }
-                                            .onExitCommand {
-                                                editingSpeakerId = nil
-                                                highlightedSuggestionIndex = -1
-                                            }
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 3)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .fill(Surface.control(scheme))
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .strokeBorder(color.opacity(0.7), lineWidth: 0.75)
-                                            )
-                                        Button("Save") {
-                                            commitSpeakerRename(docId: doc.id, speakerId: spk.id)
-                                        }
-                                        .buttonStyle(ChipButtonStyle(selected: true))
-                                        Button {
-                                            editingSpeakerId = nil
-                                            highlightedSuggestionIndex = -1
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 9, weight: .semibold))
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 18, height: 18)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Cancel")
+                                .onKeyPress(.downArrow) {
+                                    guard !suggestions.isEmpty else { return .ignored }
+                                    highlightedSuggestionIndex = (highlightedSuggestionIndex + 1) % suggestions.count
+                                    return .handled
+                                }
+                                .onKeyPress(.upArrow) {
+                                    guard !suggestions.isEmpty else { return .ignored }
+                                    if highlightedSuggestionIndex <= 0 {
+                                        highlightedSuggestionIndex = suggestions.count - 1
+                                    } else {
+                                        highlightedSuggestionIndex -= 1
                                     }
-                                } else {
-                                    HStack(spacing: 5) {
-                                        Button {
-                                            selectedSpeakerFilter = active ? nil : spk.id
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Circle().fill(color).frame(width: 6, height: 6)
-                                                Text(label)
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                Text(MeetingFormatting.clock(spk.totalSpeakingSeconds))
-                                                    .font(.system(size: 10).monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        if let profile = matchedProfile {
-                                            Button {
-                                                openSpeakerProfile(profile, returnToMeetingId: doc.id)
-                                            } label: {
-                                                Image(systemName: "person.crop.circle")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .help("Open \(profile.name)’s profile")
-                                        }
-
-                                        Button {
-                                            editingSpeakerId = spk.id
-                                            editingSpeakerName = label
-                                            highlightedSuggestionIndex = -1
-                                            speakerFieldFocused = true
-                                        } label: {
-                                            Image(systemName: "pencil")
-                                                .font(.system(size: 9.5))
-                                                .foregroundStyle(.secondary)
-                                                .padding(.leading, 1)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Assign or rename \(label) (saved for future meetings)")
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        active ? color.opacity(scheme == .dark ? 0.24 : 0.16) : Surface.control(scheme),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().strokeBorder(
-                                            active ? color.opacity(0.7) : Surface.hairline(scheme),
-                                            lineWidth: 0.5
-                                        )
-                                    )
-                                    .contextMenu {
-                                        Button("Rename Speaker") {
-                                            editingSpeakerId = spk.id
-                                            editingSpeakerName = label
-                                            highlightedSuggestionIndex = -1
-                                            speakerFieldFocused = true
-                                        }
-                                        if let profile = matchedProfile {
-                                            Button("Open Profile for \(profile.name)…") {
-                                                openSpeakerProfile(profile, returnToMeetingId: doc.id)
-                                            }
-                                        } else {
-                                            Button("Manage Speaker Profiles…") {
-                                                openSpeakerProfilesList(returnToMeetingId: doc.id)
-                                            }
-                                        }
-                                        Divider()
-                                        Button(active ? "Show All Speakers" : "Filter to \(label)") {
-                                            selectedSpeakerFilter = active ? nil : spk.id
-                                        }
+                                    return .handled
+                                }
+                                .onKeyPress(.tab) {
+                                    guard !suggestions.isEmpty else { return .ignored }
+                                    let pickIdx = highlightedSuggestionIndex >= 0 && highlightedSuggestionIndex < suggestions.count
+                                        ? highlightedSuggestionIndex : 0
+                                    editingSpeakerName = suggestions[pickIdx].name
+                                    highlightedSuggestionIndex = -1
+                                    return .handled
+                                }
+                                .onSubmit {
+                                    if highlightedSuggestionIndex >= 0 && highlightedSuggestionIndex < suggestions.count {
+                                        commitSpeakerRename(
+                                            docId: doc.id,
+                                            speakerId: editSpkId,
+                                            overrideName: suggestions[highlightedSuggestionIndex].name)
+                                    } else {
+                                        commitSpeakerRename(docId: doc.id, speakerId: editSpkId)
                                     }
                                 }
+                                .onExitCommand {
+                                    editingSpeakerId = nil
+                                    highlightedSuggestionIndex = -1
+                                }
+                            Button("Save") {
+                                commitSpeakerRename(docId: doc.id, speakerId: editSpkId)
                             }
+                            .buttonStyle(ChipButtonStyle(selected: true))
+                            Button {
+                                editingSpeakerId = nil
+                                highlightedSuggestionIndex = -1
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Cancel")
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 7)
-                    }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Palette.accent.opacity(0.65), lineWidth: 0.75)
+                        )
 
-                    if let editSpkId = editingSpeakerId {
                         speakerAutocompleteDropdown(
                             docId: doc.id,
                             speakerId: editSpkId,
                             suggestions: suggestions
                         )
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
                 }
 
                 // Search bar (⌘F focuses, Esc clears)
@@ -1317,12 +1281,6 @@ struct HomeNotetakerView: View {
                         .keyboardShortcut("f", modifiers: .command)
                         .opacity(0)
                         .accessibilityHidden(true)
-                }
-
-                if audioPlayer.isAvailable || audioPlayer.isLoading {
-                    meetingAudioPlayerBar
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
                 }
 
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
@@ -2687,6 +2645,16 @@ struct HomeNotetakerView: View {
     private func syncAudioPlayerToSelectedMeeting() {
         guard let doc = store.selectedMeetingDocument else {
             audioPlayer.stop()
+            return
+        }
+        if let preview = store.previewAudioState {
+            audioPlayer.applyPreviewState(
+                sessionId: doc.id,
+                duration: preview.duration,
+                currentTime: preview.currentTime,
+                micBins: preview.micBins,
+                sysBins: preview.sysBins
+            )
             return
         }
         let dir = MeetingStore.sessionDirectory(id: doc.id)

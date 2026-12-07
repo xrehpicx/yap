@@ -28,6 +28,64 @@ final class WindowPreviewTests: XCTestCase {
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),
+            ("home-meeting-live", CGSize(width: 780, height: 500), { store in
+                store.isRecordingMeeting = true
+                store.viewingLiveMeeting = true
+                store.meetingActiveTitle = "Voice Signature Rollout"
+                store.meetingActiveCaptureMode = .dualChannel
+                store.meetingElapsedSeconds = 138
+                store.activeMeetingNotes = "• Cap voice samples at 3–4 per speaker\n• Combine Multitrack + Scratchpad natively"
+                store.meetingMicLevelProvider = { 0.62 }
+                store.meetingSystemLevelProvider = { 0.38 }
+                store.meetingLiveSegments = [
+                    MeetingSegment(speakerId: "REMOTE", speakerLabel: "Remote (live)", start: 42, end: 49, text: "A second sample only kicks in when the first match drops below 0.8."),
+                    MeetingSegment(speakerId: "YOU", speakerLabel: "You (live)", start: 54, end: 61, text: "Let's wire real audio waveforms straight into the multitrack lanes."),
+                ]
+            }),
+            ("home-meeting-review", CGSize(width: 820, height: 540), { store in
+                let words2 = [
+                    MeetingWord(text: "Agar", start: 38, end: 42, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "room", start: 42, end: 45, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "mic", start: 45, end: 48, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "hai", start: 48, end: 52, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "toh", start: 52, end: 56, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "noise", start: 56, end: 61, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "floor", start: 61, end: 66, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "alag", start: 66, end: 71, speakerId: "SPEAKER_02"),
+                    MeetingWord(text: "hoga.", start: 71, end: 76, speakerId: "SPEAKER_02"),
+                ]
+                let doc = MeetingTranscriptDocument(
+                    id: "preview-meeting",
+                    title: "Voice Signature Rollout",
+                    createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-1800)),
+                    status: .completed,
+                    captureMode: .dualChannel,
+                    languageMode: .auto,
+                    speakers: [
+                        MeetingSpeaker(id: "YOU", displayName: "Raj", isYou: true, totalSpeakingSeconds: 65, turnCount: 2, wordCount: 42),
+                        MeetingSpeaker(id: "SPEAKER_01", displayName: "Pooja", totalSpeakingSeconds: 58, turnCount: 2, wordCount: 38),
+                        MeetingSpeaker(id: "SPEAKER_02", displayName: "Hitesh", totalSpeakingSeconds: 52, turnCount: 2, wordCount: 34),
+                    ],
+                    segments: [
+                        MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Pooja", start: 4, end: 34, text: "Second voice sample helps when the first match drops below 0.8."),
+                        MeetingSegment(speakerId: "SPEAKER_02", speakerLabel: "Hitesh", start: 38, end: 76, text: "Agar room mic hai toh noise floor alag hoga.", words: words2),
+                        MeetingSegment(speakerId: "YOU", speakerLabel: "Raj", start: 80, end: 122, text: "Let's combine Multitrack lanes with Scratchpad notes right in SwiftUI."),
+                        MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Pooja", start: 128, end: 164, text: "And keep real audio waveforms inside every speaker clip."),
+                    ],
+                    metrics: MeetingQualityMetadata(durationSeconds: 180, wordCount: 114, speakerCount: 3)
+                )
+                // Synthesize realistic speech-like RMS amplitude envelopes for preview verification.
+                let micBins: [Float] = (0..<240).map { i in
+                    let p = abs(sin(Double(i) * 0.42)) * 0.65 + abs(cos(Double(i) * 1.15)) * 0.35
+                    return Float(min(1.0, max(0.12, p)))
+                }
+                let sysBins: [Float] = (0..<240).map { i in
+                    let p = abs(cos(Double(i) * 0.37)) * 0.6 + abs(sin(Double(i) * 0.93)) * 0.4
+                    return Float(min(1.0, max(0.14, p)))
+                }
+                store.previewAudioState = (duration: 180, currentTime: 49.5, micBins: micBins, sysBins: sysBins)
+                store.setPreviewMeeting(doc: doc, notes: "• Cap voice samples at 3–4 per speaker\n• Real audio RMS waveforms in Multitrack\n• Live karaoke word highlighting during playback")
+            }),
             ("home-listening", Self.compact, { $0.isRecordingDictation = true; $0.phaseLabel = "Listening…" }),
             ("home-first-run", Self.compact, { $0.setHistory([]); $0.pinnedDemoPhase = .waiting }),
             ("home-needs-access", Self.compact, {

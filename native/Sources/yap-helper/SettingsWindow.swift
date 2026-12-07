@@ -77,6 +77,10 @@ final class AppStore: ObservableObject {
     @Published var selectedMeetingNotes: String = ""
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     private var meetingLoadGeneration: UInt64 = 0
+    /// Disables background disk reloads in deterministic UI preview tests.
+    var skipDiskMeetingReload: Bool = false
+    /// Optional preview playback state for deterministic Multitrack UI rendering tests.
+    var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
 
     private static let dismissedUpdateKey = "yap.updater.dismissedTag"
 
@@ -143,6 +147,7 @@ final class AppStore: ObservableObject {
     }
 
     func reloadMeetings() {
+        guard !skipDiskMeetingReload else { return }
         meetingLoadGeneration &+= 1
         let gen = meetingLoadGeneration
         let activeId = activeMeetingId
@@ -250,6 +255,23 @@ final class AppStore: ObservableObject {
                 self.selectedMeetingNotes = notes
             }
         }
+    }
+
+    /// Populates an in-memory meeting document for deterministic UI preview tests.
+    func setPreviewMeeting(
+        doc: MeetingTranscriptDocument,
+        notes: String,
+        sessions: [MeetingSessionRecord] = []
+    ) {
+        skipDiskMeetingReload = true
+        meetingLoadGeneration &+= 1
+        if !sessions.isEmpty { meetingSessions = sessions }
+        selectedMeetingId = doc.id
+        selectedMeetingDocument = doc
+        selectedMeetingLiveSegments = []
+        selectedMeetingNotes = notes
+        viewingLiveMeeting = false
+        showingSpeakerProfiles = false
     }
 
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
@@ -1401,55 +1423,107 @@ private struct HomeView: View {
         }
     }
 
+    private var isLiveMeetingFocus: Bool {
+        showsNotetaker && !store.showingSpeakerProfiles && store.isRecordingMeeting && store.viewingLiveMeeting
+    }
+
+    private var isSavedMeetingFocus: Bool {
+        showsNotetaker && !store.showingSpeakerProfiles && !isLiveMeetingFocus && store.selectedMeetingId != nil
+    }
+
     /// True when the user is actively inside a meeting (live recording, finalizing, or reviewing
-    /// a saved transcript) so the right pane upgrades from dictation stats to a side-by-side Notes pad.
+    /// a saved transcript) so the right pane upgrades into a dedicated meeting companion rail.
     private var isInMeetingFocusWorkspace: Bool {
-        guard showsNotetaker, !store.showingSpeakerProfiles else { return false }
-        if store.isRecordingMeeting && store.viewingLiveMeeting { return true }
-        if store.selectedMeetingId != nil { return true }
-        return false
+        isLiveMeetingFocus || isSavedMeetingFocus
+    }
+
+    /// True on the main Home library screen (Day Ribbon + flush Meetings & Recent Dictations).
+    private var showsLibraryDashboard: Bool {
+        showsNotetaker && !isInMeetingFocusWorkspace && !store.showingSpeakerProfiles && !store.needsPermission
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if showsNotetaker {
-                    HomeNotetakerView(store: store, sideBySideNotesActive: isInMeetingFocusWorkspace)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
-                        action.padding(.top, 5)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            if showsLibraryDashboard {
+                DayActivityRibbon(store: store) { meetingId in
+                    store.showingSpeakerProfiles = false
+                    store.viewingLiveMeeting = false
+                    store.selectMeeting(id: meetingId)
                 }
-                if !isInMeetingFocusWorkspace {
-                    bottomBar
-                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 2)
             }
-            .animation(.snappy(duration: 0.24), value: showsNotetaker)
-            .animation(.snappy(duration: 0.28), value: title)
 
-            if isInMeetingFocusWorkspace {
-                MeetingSideNotesPane(store: store)
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    if showsNotetaker {
+                        HomeNotetakerView(store: store, sideBySideNotesActive: isInMeetingFocusWorkspace)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
+                            action.padding(.top, 5)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    if !isInMeetingFocusWorkspace && !showsLibraryDashboard {
+                        bottomBar
+                    }
+                }
+                .animation(.snappy(duration: 0.24), value: showsNotetaker)
+                .animation(.snappy(duration: 0.28), value: title)
+
+                if isLiveMeetingFocus {
+                    MeetingLiveTranscriptRail(store: store)
+                        .frame(width: 288)
+                        .padding(.trailing, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                } else if isSavedMeetingFocus {
+                    MeetingSideNotesPane(store: store)
+                        .frame(width: 288)
+                        .padding(.trailing, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                } else if showsLibraryDashboard {
+                    if store.historyEntries.isEmpty {
+                        Stage {
+                            DictationStage(store: store, scripted: false).transition(.opacity)
+                        }
+                        .frame(width: 288)
+                        .padding(.trailing, 12)
+                        .padding(.top, 8)
+                        .padding(.bottom, 8)
+                    } else {
+                        RecentDictationsCard(store: store)
+                            .frame(width: 288)
+                            .padding(.trailing, 12)
+                            .padding(.top, 10)
+                            .padding(.bottom, 8)
+                            .transition(.opacity)
+                    }
+                } else if !store.showingSpeakerProfiles {
+                    Stage {
+                        if store.needsPermission {
+                            PermissionsStage(store: store, leads: false).transition(.opacity)
+                        } else if store.historyEntries.isEmpty {
+                            DictationStage(store: store, scripted: false).transition(.opacity)
+                        } else {
+                            RecentStage(store: store).transition(.opacity)
+                        }
+                    }
                     .frame(width: 288)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
-                    .transition(.opacity)
-            } else {
-                Stage {
-                    if store.needsPermission {
-                        PermissionsStage(store: store, leads: false).transition(.opacity)
-                    } else if store.historyEntries.isEmpty {
-                        DictationStage(store: store, scripted: false).transition(.opacity)
-                    } else {
-                        RecentStage(store: store).transition(.opacity)
-                    }
+                    .animation(.snappy(duration: 0.3), value: store.needsPermission)
+                    .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
                 }
-                .frame(width: 288)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
-                .animation(.snappy(duration: 0.3), value: store.needsPermission)
-                .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
+            }
+
+            if showsLibraryDashboard {
+                bottomBar
             }
         }
     }

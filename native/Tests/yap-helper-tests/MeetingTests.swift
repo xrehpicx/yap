@@ -868,6 +868,16 @@ final class MeetingTests: XCTestCase {
         // Repeated call returns cached file immediately.
         XCTAssertEqual(MeetingStore.ensurePlaybackAudio(in: created.directory), audioURL)
 
+        // Real audio RMS waveform envelope extraction (both from samples and from cached .m4a/.wav).
+        let sampleBins = MeetingAudioPlayer.computeWaveformEnvelope(samples: mic, binCount: 64)
+        XCTAssertEqual(sampleBins.count, 64)
+        XCTAssertTrue(sampleBins.allSatisfy { $0 >= 0 && $0 <= 1.0 })
+        XCTAssertGreaterThan(sampleBins.max() ?? 0, 0.5)
+
+        let fileBins = MeetingAudioPlayer.computeWaveformEnvelope(from: audioURL, binCount: 64)
+        XCTAssertEqual(fileBins.count, 64)
+        XCTAssertGreaterThan(fileBins.max() ?? 0, 0.5)
+
         // Synchronized segment & word matching tests.
         let words = [
             MeetingWord(text: "Hello", start: 0.2, end: 0.6, speakerId: "YOU"),
