@@ -307,4 +307,56 @@ final class VocabularyTests: XCTestCase {
         let prose = "Connect the red dot bit by bit."
         XCTAssertEqual(Vocabulary.snapPaths(prose, to: paths), prose)
     }
+
+    // MARK: - Learned terms
+
+    func testLearnedClassAAliasesAreExactAndFast() {
+        let aliases = ["ania": "Anya", "super base": "Supabase"]
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Tell Ania hi", terms: [], aliases: aliases), ["Anya"])
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Push the super base migration", terms: [], aliases: aliases), ["Supabase"])
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "Ania", with: "Anya", aliases: aliases))
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "ania,", with: "Anya", aliases: aliases))
+    }
+
+    func testLearnedClassBTriggerRunsTheAudioCheckForEverydayTerms() {
+        // "prod" is an everyday word, so fuzzy matching alone never asks the audio about "broad".
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Deploy it to broad tonight", terms: ["prod"]), [])
+        XCTAssertEqual(
+            Vocabulary.nearMisses(in: "Deploy it to broad tonight", terms: ["prod"], classBTriggers: ["broad": ["prod"]]),
+            ["prod"])
+        XCTAssertEqual(
+            Vocabulary.nearMisses(in: "A wide range", terms: ["prod"], classBTriggers: ["broad": ["prod"]]), [])
+    }
+
+    func testLearnedClassBTermsAreNeverBlindlyReplaced() {
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "cloud", with: "Claude"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "cloud", with: "Claude", blocked: ["claude"]))
+        let applied = Vocabulary.apply([("cloud", "Claude")], to: "Upload to the cloud.", blocked: ["claude"])
+        XCTAssertEqual(applied.text, "Upload to the cloud.")
+        XCTAssertEqual(applied.count, 0)
+    }
+
+    func testLearnedVocabSpecsKeepClassBCanonicalOnly() {
+        let entries = [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 1),
+            LearnedEntry(heard: "super base", intended: "Supabase", kind: .spelling, status: .active, count: 1),
+            LearnedEntry(heard: "cloud", intended: "Claude", kind: .termFromWord, status: .active, count: 2),
+            LearnedEntry(heard: "broad", intended: "prod", kind: .confusion, status: .active, count: 3),
+            LearnedEntry(heard: "Tanya", intended: "Tania", kind: .term, status: .pending, count: 0),
+        ]
+        let rules = LearnedRules(entries: entries)
+        let specs = Dictionary(uniqueKeysWithValues: rules.vocabSpecs.map { ($0.text, $0) })
+        XCTAssertEqual(specs["Anya"]?.aliases, ["Ania"])
+        XCTAssertEqual(specs["Supabase"]?.aliases, ["super base"])
+        XCTAssertEqual(specs["Claude"]?.aliases, [])
+        XCTAssertEqual(specs["Claude"]?.contextOnly, true)
+        // Everyday terms are still listened for when they are learned Class B targets.
+        XCTAssertEqual(specs["prod"]?.aliases, [])
+        XCTAssertEqual(specs["prod"]?.contextOnly, true)
+        XCTAssertNil(specs["Tania"])
+        XCTAssertEqual(rules.alwaysTerms, ["Anya", "Supabase"])
+        XCTAssertEqual(rules.exactAliases, ["ania": "Anya", "super base": "Supabase"])
+        XCTAssertEqual(rules.classBTriggers["broad"], ["prod"])
+        XCTAssertEqual(rules.classBTriggers["cloud"], ["Claude"])
+    }
 }

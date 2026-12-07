@@ -63,6 +63,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
+    /// Immutable snapshot of active learned rules, rebuilt only when `learned.json` changes.
+    private var learnedRules = LearnedRules.empty
+    private let learnedPersistence = LearnedPersistence()
     private var transcriber: Transcriber!
     private var dictationSpanStartUptime: TimeInterval?
     private var ttsSpanStartUptime: TimeInterval?
@@ -209,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.hud.flash(symbol: symbol, title, detail: detail, for: 2.2)
         }
         setupMeetingController()
+        setupLearned()
 
         setupStoreAndWindow()
         setupUpdater()
@@ -233,6 +237,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return
             }
             ScreenContext.forgetTerminated(pid: app.processIdentifier)
+        }
+        // Switching apps ends an edit watch: one last read of the field, then learn from it.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
@@ -263,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         flushPendingNotesSave()
+        learnedPersistence.flush()
         meetingIPCServer?.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
@@ -289,6 +303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.setPaused(paused)
         }
         store.onApplyConfig = { [weak self] next in self?.applyConfig(next) }
+        store.learned = learnedStore.visibleEntries
+        store.onPromoteLearned = { [weak self] id in self?.promoteLearned(id: id) }
+        store.onForgetLearned = { [weak self] id in self?.forgetLearned(id: id) }
+        store.onForgetAllLearned = { [weak self] in self?.forgetAllLearned() }
         store.onSelectModel = { [weak self] model in self?.switchModel(to: model) }
         store.onSuspendHotkey = { [weak self] suspended in self?.setHotkeySuspended(suspended) }
         store.onRequestAccessibility = { [weak self] in self?.startHotkey(prompt: true) }
@@ -621,7 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             switchModel(to: model, persist: false)
         }
 
-        if !previous.usesVocabulary && normalized.usesVocabulary {
+        if !previous.usesVocabulary && wantsVocabulary {
             loadVocabularySupport()
         }
         if !previous.localPolish && normalized.localPolish {
@@ -732,7 +750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// The small model that checks screen words against the audio. Loaded after the main model,
     /// so it never delays being ready to dictate.
     private func loadVocabularySupport() {
-        guard config.usesVocabulary else { return }
+        guard wantsVocabulary else { return }
         let transcriber = self.transcriber!
         // Parakeet Unified (offline and streaming) does not use CTC acoustic rescoring; skip 106 MB CTC.
         guard transcriber.model != .unified && transcriber.model != .unifiedStreaming else { return }
@@ -750,12 +768,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Reads the screen and prepares its words while the user talks, off the main thread.
+    /// Screen words, the user's vocabulary, or learned terms to listen for.
+    private var wantsVocabulary: Bool {
+        config.usesVocabulary || !learnedRules.vocabSpecs.isEmpty
+    }
+
     private func prepareVocabulary() {
         take += 1
         screenVocabulary = nil
-        guard config.usesVocabulary else { return }
+        guard wantsVocabulary else { return }
         let thisTake = take
-        let (readScreen, always, debug) = (config.screenContext, config.vocabulary, config.debug)
+        let learned = learnedRules
+        var always = config.vocabulary
+        for term in learned.alwaysTerms where !always.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
+            always.append(term)
+        }
+        let (readScreen, debug) = (config.screenContext, config.debug)
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
         let transcriber = self.transcriber!
@@ -765,7 +793,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let readMs = Self.milliseconds(since: started)
             var vocabulary = ScreenVocabulary(texts: texts, always: always, supportsInlineCode: inlineCode)
             if await transcriber.supportsVocabulary {
-                vocabulary.plan = await transcriber.prepareVocabulary(vocabulary.terms)
+                // Learned specs first: they carry Class A aliases, and Class B terms stay canonical-only.
+                let learnedSpecs = Array(learned.vocabSpecs.suffix(40))
+                let learnedKeys = Set(learnedSpecs.map { $0.text.lowercased() })
+                let screenSpecs = vocabulary.terms.filter { !learnedKeys.contains($0.lowercased()) }
+                    .prefix(max(0, Vocabulary.maxTerms - learnedSpecs.count))
+                    .map { VocabTermSpec(text: $0) }
+                vocabulary.plan = await transcriber.prepareVocabulary(
+                    specs: learnedSpecs + screenSpecs, classBTriggers: learned.classBTriggers)
             }
             let totalMs = Self.milliseconds(since: started)
             let ready = vocabulary
@@ -1080,7 +1115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Dictation
 
     private func beginRecording(click: Bool = true) {
-        editObserver.cancel()
+        // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
+        editObserver.flush(reason: .nextTake)
         guard state.microphone == "granted" else {
             Log.info("hotkey pressed but microphone access is \(state.microphone)")
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
@@ -1212,6 +1248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
                 let raw: String
                 let actualCoveredEnd: Double
+                var acoustic: [String: Float] = [:]
                 if isStreamingModel {
                     guard let specRaw = await transcriber.speculate(generation: takeID) else {
                         self.speculation.fail(take: takeID)
@@ -1233,15 +1270,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         continue
                     }
                     raw = transcript.text
+                    acoustic = transcript.acoustic
                     actualCoveredEnd = snap.endSeconds
                 }
                 let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                let text = await Dictation.finalize(
+                let learned = await MainActor.run { self.learnedRules }
+                let output = await Dictation.finalizeDetailed(
                     from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
-                    bundleIdentifier: frontBundleID, inlineCode: inline)
+                    bundleIdentifier: frontBundleID, inlineCode: inline, learned: learned, acoustic: acoustic)
+                let text = output.text
                 self.speculation.store(
                     take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: actualCoveredEnd,
-                    raw: raw, text: text, ms: Self.milliseconds(since: t0))
+                    raw: raw, text: text, ms: Self.milliseconds(since: t0), trace: output.trace)
                 // Stage the speculative text on the clipboard only when it already satisfies the
                 // sample-clock acceptance invariant (hold-to-talk only), so key-up is a bare ⌘V.
                 let postTimeline = self.recorder.captureTimeline
@@ -1434,6 +1474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
                 let shouldFormat = self.config.format
                 let shouldPolish = self.config.localPolish
+                let learned = self.learnedRules
                 Task { @MainActor in
                     do {
                         let transcript: Transcriber.Transcript
@@ -1474,11 +1515,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
                         // Run formatting, neural inference, and optional local AI polish off the main actor.
                         let formatStart = Date()
-                        let text = await Task.detached(priority: .userInitiated) {
-                            await Dictation.finalize(
+                        let acoustic = transcript.acoustic
+                        let output = await Task.detached(priority: .userInitiated) {
+                            await Dictation.finalizeDetailed(
                                 from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
-                                bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode)
+                                bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode, learned: learned,
+                                acoustic: acoustic)
                         }.value
+                        let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
                             Inserter.disarm(self.preparedDelivery)
@@ -1503,7 +1547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             lowLatencyAudio: lowLatencyAudio)
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
-                            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry)
+                            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace)
                     } catch is CancellationError {
                         Log.info("transcription cancelled")
                     } catch {
@@ -1572,7 +1616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             lowLatencyAudio: lowLatencyAudio)
         deliver(
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
-            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry)
+            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace)
 
         // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
         let feedTask = streamingFeedTask
@@ -1593,7 +1637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func deliver(
         _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpAt: Date,
-        targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry
+        targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none
     ) {
         let text = applyReplacements(to: formatted)
         let prepared = preparedDelivery
@@ -1631,10 +1675,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             case .pasted, .pastedAndCopied, .probing:
                 self.hud.hide()
-                if self.config.learnFromEdits && !send {
-                    self.editObserver.beginWatching(pastedText: text) { [weak self] corrections in
-                        self?.handleLearnedCorrections(corrections)
-                    }
+                if !send {
+                    self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
                 }
             }
         }
@@ -1678,77 +1720,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
             hud.hide()
-            if config.learnFromEdits && !sent {
-                editObserver.beginWatching(pastedText: text) { [weak self] corrections in
-                    self?.handleLearnedCorrections(corrections)
-                }
+            if !sent {
+                startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
             }
+        }
+        noteLearnedRulesApplied(trace.learned.appliedRuleIDs)
+    }
+
+    // MARK: - Edit learning
+
+    private func setupLearned() {
+        let before = learnedStore
+        learnedStore.prune()
+        if learnedStore != before { learnedPersistence.schedule(learnedStore) }
+        learnedRules = LearnedRules(entries: learnedStore.entries)
+    }
+
+    /// Saves `learned.json` off the main thread, rebuilds the rule snapshot used by the next take, and updates
+    /// Settings. Vocabulary is prepared fresh at every take, so the next take listens for new terms.
+    private func learnedDidChange() {
+        learnedPersistence.schedule(learnedStore)
+        let hadVocabulary = wantsVocabulary
+        learnedRules = LearnedRules(entries: learnedStore.entries)
+        if !hadVocabulary && wantsVocabulary { loadVocabularySupport() }
+        store?.learned = learnedStore.visibleEntries
+    }
+
+    private func startEditWatch(text: String, trace: DictationTrace, targetFocus: Inserter.FocusSnapshot?) {
+        guard config.learnFromEdits else { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        guard let pid = targetFocus?.pid ?? front?.processIdentifier,
+            let bundleID = targetFocus?.bundleID ?? front?.bundleIdentifier,
+            bundleID != Bundle.main.bundleIdentifier
+        else { return }
+        // The element captured at key-up, when its app is still the one in front.
+        let element = front?.processIdentifier == targetFocus?.pid ? targetFocus?.element : nil
+        let request = EditWatchRequest(
+            pastedText: text, rawBeforePolish: trace.rawBeforePolish, applied: trace.learned.applied,
+            watched: trace.learned.observed, pid: pid, bundleID: bundleID, element: element, debug: config.debug)
+        editObserver.beginWatching(request) { [weak self] result in
+            self?.handleEditResult(result)
         }
     }
 
-    private func handleLearnedCorrections(_ corrections: [LearnedCorrection]) {
+    private func noteLearnedRulesApplied(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        learnedStore.recordApplied(ids: ids)
+        learnedPersistence.schedule(learnedStore)
+    }
+
+    private func handleEditResult(_ result: EditWatchResult) {
         guard config.learnFromEdits else { return }
-        var promoted: [LearnedCorrection] = []
-        var candidateCount = 0
-        var vocabularyAdded = false
-
-        for correction in corrections {
-            guard learnedStore.record(correction) else {
-                candidateCount += 1
-                if config.debug {
-                    Log.info("learned candidate (1/2): \"\(correction.wrong)\" → \"\(correction.right)\"")
-                }
-                continue
-            }
-
-            let key = correction.wrong.lowercased()
-            let alreadyMapped = config.replacements.keys.contains { $0.lowercased() == key }
-            var changed = false
-
-            if correction.addToReplacements && !alreadyMapped {
-                config.replacements[key] = correction.right
-                changed = true
-            }
-            let vocabWord = correction.vocabularyTerm
-            if correction.isUnusualTerm,
-                !vocabWord.isEmpty,
-                !config.vocabulary.contains(where: { $0.caseInsensitiveCompare(vocabWord) == .orderedSame })
-            {
-                config.vocabulary.append(vocabWord)
-                vocabularyAdded = true
-                changed = true
-            }
-            if changed {
-                promoted.append(correction)
+        let outcome = result.outcome
+        let userVocabulary = Set(config.vocabulary.map { $0.lowercased() })
+        var promoted: [LearnedEntry] = []
+        var pending = 0
+        var demoted = 0
+        for id in outcome.reverts where learnedStore.recordRevert(id: id, userVocabulary: userVocabulary) {
+            demoted += 1
+        }
+        for id in outcome.keeps { learnedStore.recordKeep(id: id) }
+        for correction in outcome.corrections {
+            guard let recorded = learnedStore.record(correction, bundleID: result.bundleID, userVocabulary: userVocabulary)
+            else { continue }
+            if recorded.promoted {
+                promoted.append(recorded.entry)
+            } else if recorded.entry.status == .pending {
+                pending += 1
             }
         }
-
-        if candidateCount > 0 && !config.debug {
-            Log.info("learned candidate (1/2): \(candidateCount) correction(s)")
-        }
-
-        learnedStore.save()
-        guard !promoted.isEmpty else { return }
-
-        config.save()
-        if vocabularyAdded {
-            loadVocabularySupport()
-        }
-        refresh()
-
+        learnedDidChange()
+        Log.info(
+            "edit-learn: promoted=\(promoted.count) pending=\(pending) demoted=\(demoted) "
+                + "keeps=\(outcome.keeps.count) reverts=\(outcome.reverts.count)")
         if config.debug {
-            for item in promoted {
-                Log.info("learned: \"\(item.wrong)\" → \"\(item.right)\"")
-            }
-        } else {
-            Log.info("learned: \(promoted.count) correction(s)")
+            for entry in promoted { Log.info("edit-learn: remembered \"\(entry.heard)\" → \"\(entry.intended)\"") }
         }
-        if let first = promoted.first, config.hud {
+        guard let first = promoted.first else { return }
+        store?.hasUnseenLearned = true
+        // Only once the watch has finished, and never over a take in progress.
+        if config.hud, phase.isIdle, !speaker.isSpeaking {
             let detail = promoted.count == 1
-                ? "\(first.wrong) → \(first.right)"
-                : "\(first.wrong) → \(first.right) (+\(promoted.count - 1))"
-            hud.flash(symbol: "sparkles", "Learned", detail: detail)
+                ? "\(first.heard) → \(first.intended)"
+                : "\(first.heard) → \(first.intended) (+\(promoted.count - 1))"
+            hud.flash(symbol: HUD.caretSymbol, "Remembered", detail: detail, for: 1.4)
         }
+    }
+
+    private func promoteLearned(id: String) {
+        learnedStore.promote(id: id)
+        learnedDidChange()
+    }
+
+    private func forgetLearned(id: String) {
+        learnedStore.forget(id: id)
+        learnedDidChange()
+    }
+
+    private func forgetAllLearned() {
+        learnedStore.forgetAll()
+        learnedDidChange()
     }
 
     private func applyReplacements(to text: String) -> String {
@@ -3051,6 +3122,7 @@ final class SpeculationBox: @unchecked Sendable {
         let raw: String
         let text: String
         let ms: Int
+        var trace = DictationTrace.none
     }
     private let lock = NSLock()
     private var latest: Result?
@@ -3102,9 +3174,14 @@ final class SpeculationBox: @unchecked Sendable {
         return true
     }
 
-    func store(take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int) {
+    func store(
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
+        trace: DictationTrace = .none
+    ) {
         lock.lock(); defer { lock.unlock() }
-        latest = Result(take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw, text: text, ms: ms)
+        latest = Result(
+            take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw, text: text, ms: ms,
+            trace: trace)
         if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
             pending = nil
         }

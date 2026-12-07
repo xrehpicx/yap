@@ -122,6 +122,9 @@ final class HUD {
         model.content = content
     }
 
+    /// Draws Yap's orange text caret in place of an SF Symbol (used for "Remembered").
+    static let caretSymbol = "yap.caret"
+
     /// Shows a short message, then fades out.
     func flash(symbol: String, _ title: String, detail: String? = nil, for duration: TimeInterval = 1.6) {
         show(.message(symbol: symbol, title: title, detail: detail))
@@ -286,9 +289,17 @@ private struct Pill: View {
                 }
                 .padding(.horizontal, -8)
             case .message(let symbol, let title, let detail):
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
+                if symbol == HUD.caretSymbol {
+                    Capsule()
+                        .fill(Palette.accent)
+                        .frame(width: 2, height: 13)
+                        .padding(.horizontal, 2)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                }
                 HStack(spacing: 6) {
                     Text(title)
                         .fontWeight(.semibold)

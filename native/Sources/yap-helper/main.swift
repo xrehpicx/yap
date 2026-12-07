@@ -43,7 +43,7 @@ func resolveModel(_ arguments: [String]) -> ModelID {
 
 switch arguments.first {
 case "transcribe":
-    // transcribe <audio-file> [--model id] [--compute ane|gpu] [--runs n] [--raw] [--vocab "a,b,c"]
+    // transcribe <audio-file> [--model id] [--compute ane|gpu] [--runs n] [--raw] [--vocab "a,b,c"] [--no-learned]
     let rest = Array(arguments.dropFirst())
     guard let path = rest.first, !path.hasPrefix("--") else { fail("usage: transcribe <audio-file>") }
     let model = resolveModel(rest)
@@ -77,6 +77,9 @@ case "transcribe":
             vocabularyMs = (Date().timeIntervalSince(started) * 10_000).rounded() / 10
         }
         let screen = terms.isEmpty ? nil : ScreenVocabulary(texts: [], always: terms)
+        // Fixes learned from the user's edits apply here as they do to live pastes.
+        let learned = rest.contains("--raw") || rest.contains("--no-learned")
+            ? nil : LearnedRules(entries: LearnedStore.load().entries)
         var raw = ""
         var text = ""
         var fixes = 0
@@ -86,7 +89,9 @@ case "transcribe":
             let transcript = try await transcriber.transcribe(samples, plan: plan)
             raw = transcript.text
             fixes = transcript.fixes
-            text = await Dictation.finalize(from: raw, format: format, localPolish: localPolish, screen: screen)
+            text = await Dictation.finalize(
+                from: raw, format: format, localPolish: localPolish, screen: screen, learned: learned,
+                acoustic: transcript.acoustic)
             timings.append((Date().timeIntervalSince(started) * 10_000).rounded() / 10)
         }
         if localPolish {

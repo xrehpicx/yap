@@ -185,4 +185,34 @@ final class DictationRewriterTests: XCTestCase {
         XCTAssertFalse(malformed.localPolish)
         XCTAssertFalse(malformed.format)
     }
+
+    // MARK: - Learned hints
+
+    func testHintedSoundAlikeSwapIsAccepted() {
+        let input = "Can you push the fix to broad before the demo"
+        let output = "Can you push the fix to prod before the demo?"
+        XCTAssertEqual(
+            DictationRewriter.validate(input: input, output: output, hints: [(heard: "broad", intended: "prod")]),
+            .accept)
+    }
+
+    func testUnhintedSoundAlikeSwapIsRejected() {
+        let input = "Can you push the fix to broad before the demo"
+        let output = "Can you push the fix to prod before the demo?"
+        XCTAssertEqual(
+            DictationRewriter.validate(input: input, output: output), .reject("unhinted_swap:broad>prod"))
+    }
+
+    func testHintedWordWithoutTheHeardWordIsRejected() {
+        let input = "Can you push the fix to staging before the demo"
+        let output = "Can you push the fix to prod before the demo?"
+        XCTAssertEqual(
+            DictationRewriter.validate(input: input, output: output, hints: [(heard: "broad", intended: "prod")]),
+            .reject("hint_overuse:prod"))
+        // Never more of the hinted word than there were heard words to swap.
+        let doubled = DictationRewriter.validate(
+            input: "Ship broad builds to the broad cluster now", output: "Ship prod builds to the prod cluster, prod now.",
+            hints: [(heard: "broad", intended: "prod")])
+        XCTAssertEqual(doubled, .reject("hint_overuse:prod"))
+    }
 }

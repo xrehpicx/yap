@@ -50,7 +50,7 @@ final class AppStore: ObservableObject {
             case "model": return .models
             case "meetings": return .meetings
             case "dictation", "text", "autosend": return .dictation
-            case "vocabulary", "replacements": return .vocabulary
+            case "vocabulary", "replacements", "learned": return .vocabulary
             case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
             default: return nil
             }
@@ -97,6 +97,10 @@ final class AppStore: ObservableObject {
     /// Set to scroll Settings to a specific section; cleared once it has scrolled.
     @Published var focusUpdatesPending = false
     @Published var focusSettingsAnchor: String? = nil
+    /// Corrections learned from the user's edits (pending and active; forgotten ones are hidden).
+    @Published var learned: [LearnedEntry] = []
+    /// Set when a correction is newly remembered, until Settings → Vocabulary is viewed.
+    @Published var hasUnseenLearned = false
 
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
@@ -173,6 +177,13 @@ final class AppStore: ObservableObject {
     var onAttachMeetingSpeakerSample: ((_ speakerName: String, _ candidate: MeetingStore.MeetingSpeakerEmbeddingCandidate, _ renameInMeeting: Bool) -> Void)?
     var onToggleRecordVoiceSample: ((_ speakerName: String) -> Void)?
     var onDeleteHistoryEntry: ((HistoryEntry) -> Void)?
+    var onPromoteLearned: ((String) -> Void)?
+    var onForgetLearned: ((String) -> Void)?
+    var onForgetAllLearned: (() -> Void)?
+
+    func markLearnedSeen() {
+        if hasUnseenLearned { hasUnseenLearned = false }
+    }
 
     init(config: Config, state: DaemonState) {
         self.config = config
@@ -2599,14 +2610,16 @@ private struct HistoryView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
-            TextField("Search dictations", text: $query)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .focused($searchFocused)
-                .onExitCommand {
-                    query = ""
-                    searchFocused = false
-                }
+            StablePlaceholderTextField(
+                placeholder: "Search dictations",
+                text: $query,
+                font: .system(size: 12.5)
+            )
+            .focused($searchFocused)
+            .onExitCommand {
+                query = ""
+                searchFocused = false
+            }
             if !query.isEmpty {
                 Button {
                     query = ""
@@ -2765,6 +2778,7 @@ private struct SettingsView: View {
     @State private var newReplacement = ""
     @State private var showMoreModels = false
     @State private var searchQuery = ""
+    @State private var confirmForgetAllLearned = false
     @Environment(\.colorScheme) private var scheme
 
     private let presets: [(label: String, spec: String)] = [
@@ -2792,6 +2806,7 @@ private struct SettingsView: View {
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
         SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections", category: .dictation),
         SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
+        SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker", category: .meetings),
@@ -2850,6 +2865,7 @@ private struct SettingsView: View {
                                 if ids.contains("model") { modelSection.id("model") }
                                 if ids.contains("text") { textSection.id("text") }
                                 if ids.contains("autosend") { autoSendSection.id("autosend") }
+                                if ids.contains("learned") { learnedSection.id("learned") }
                                 if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
                                 if ids.contains("replacements") { replacementsSection.id("replacements") }
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
@@ -2868,6 +2884,7 @@ private struct SettingsView: View {
                                 textSection.id("text")
                                 autoSendSection.id("autosend")
                             case .vocabulary:
+                                if showsLearnedSection { learnedSection.id("learned") }
                                 vocabularySection.id("vocabulary")
                                 replacementsSection.id("replacements")
                             case .meetings:
@@ -2898,9 +2915,12 @@ private struct SettingsView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.tertiary)
-                TextField("Search", text: $searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                StablePlaceholderTextField(
+                    placeholder: "Search",
+                    text: $searchQuery,
+                    font: .system(size: 12)
+                )
+                .onExitCommand { searchQuery = "" }
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
@@ -2964,7 +2984,8 @@ private struct SettingsView: View {
     private func badgeCount(for category: AppStore.SettingsCategory) -> Int? {
         switch category {
         case .vocabulary:
-            let total = store.config.vocabulary.count + store.config.replacements.count
+            let active = store.learned.filter { $0.status == .active }.count
+            let total = store.config.vocabulary.count + store.config.replacements.count + active
             return total > 0 ? total : nil
         default:
             return nil
@@ -2975,6 +2996,8 @@ private struct SettingsView: View {
         switch category {
         case .shortcuts:
             return store.fnKeyConflict || store.hotkeyError != nil
+        case .vocabulary:
+            return store.hasUnseenLearned
         case .general:
             switch store.updateStatus {
             case .available, .downloading, .installing, .waitingForIdle:
@@ -3246,7 +3269,7 @@ private struct SettingsView: View {
             }
             Toggle(isOn: binding(\.learnFromEdits)) {
                 Text("Learn from my corrections")
-                Text("Notices quick fixes you make after pasting and adds them to your vocabulary & replacements.")
+                Text("Notices quick fixes you make after pasting and remembers them. Review them in Vocabulary.")
             }
             Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
             Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
@@ -3335,6 +3358,54 @@ private struct SettingsView: View {
             Text("Auto-Send")
         } footer: {
             footnote("Presses Return after pasting, so what you say in a chat is sent.")
+        }
+    }
+
+    private var showsLearnedSection: Bool {
+        !store.learned.isEmpty || store.config.learnFromEdits
+    }
+
+    private var learnedSection: some View {
+        Section {
+            if store.learned.isEmpty {
+                Text("Fix a word after Yap types it, and Yap will remember it.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(store.learned) { entry in
+                    LearnedRow(
+                        entry: entry,
+                        onAlways: { store.onPromoteLearned?(entry.id) },
+                        onForget: { store.onForgetLearned?(entry.id) })
+                }
+            }
+            Toggle(isOn: binding(\.learnFromEdits)) {
+                Text("Learn from my edits")
+                Text("Stays on this Mac.")
+            }
+        } header: {
+            Text("Learned from your fixes")
+        } footer: {
+            HStack(alignment: .firstTextBaseline) {
+                footnote("Names and spellings apply everywhere. Sound-alike words apply only in context.")
+                Spacer(minLength: 12)
+                if !store.learned.isEmpty {
+                    Button("Forget All…") { confirmForgetAllLearned = true }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                        .confirmationDialog(
+                            "Forget everything Yap learned from your fixes?", isPresented: $confirmForgetAllLearned
+                        ) {
+                            Button("Forget All", role: .destructive) { store.onForgetAllLearned?() }
+                        } message: {
+                            Text("Yap won’t learn these same fixes again on its own.")
+                        }
+                }
+            }
+        }
+        .onAppear { store.markLearnedSeen() }
+        .onChange(of: store.hasUnseenLearned) {
+            if store.hasUnseenLearned { store.markLearnedSeen() }
         }
     }
 
@@ -3826,6 +3897,7 @@ private struct ModelRow: View {
 
 private struct RemoveButton: View {
     let label: String
+    var help = "Remove"
     let action: () -> Void
 
     var body: some View {
@@ -3835,8 +3907,55 @@ private struct RemoveButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Remove")
+        .help(help)
         .accessibilityLabel(label)
+    }
+}
+
+/// One learned correction: what Yap heard, in secondary ink, and what the user meant, in primary ink.
+private struct LearnedRow: View {
+    let entry: LearnedEntry
+    let onAlways: () -> Void
+    let onForget: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(entry.heard)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            Text(entry.intended)
+                .lineLimit(1)
+            if entry.kind.isContextual {
+                Text("in context")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5))
+                    .help(contextHelp)
+            }
+            Spacer(minLength: 8)
+            if entry.status == .pending {
+                if entry.count < entry.sightingsNeeded {
+                    Text("\(entry.count) of \(entry.sightingsNeeded)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Button("Always", action: onAlways)
+                    .controlSize(.small)
+                    .help("Use this fix from now on")
+            }
+            RemoveButton(label: "Forget \(entry.heard) → \(entry.intended)", help: "Forget", action: onForget)
+        }
+    }
+
+    private var contextHelp: String {
+        let words = entry.contextWords.prefix(6)
+        guard !words.isEmpty else { return "Applies only when the words around it match." }
+        return "Near: " + words.joined(separator: ", ")
     }
 }
 

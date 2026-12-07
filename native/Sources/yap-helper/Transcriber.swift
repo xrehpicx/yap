@@ -574,12 +574,33 @@ actor Transcriber {
     /// Prepares words to listen for, such as names and terms on screen. Takes 10–20 ms, so
     /// call it while the user is still talking.
     func prepareVocabulary(_ terms: [String]) async -> VocabularyPlan? {
-        guard let ctcModels, let ctcTokenizer, !terms.isEmpty else { return nil }
-        let context = CustomVocabularyContext(
-            terms: terms.compactMap { term in
-                let ids = ctcTokenizer.encode(term)
-                return ids.isEmpty ? nil : CustomVocabularyTerm(text: term, ctcTokenIds: ids)
-            })
+        await prepareVocabulary(specs: terms.map { VocabTermSpec(text: $0) })
+    }
+
+    /// Prepares vocabulary with per-term aliases. Learned Class A terms carry their misheard spelling as an
+    /// exact alias; learned Class B terms (`contextOnly`) are canonical only, so FluidAudio's close-spelling
+    /// alias boost can never hijack an everyday word, and are kept even when the term itself is everyday ("prod").
+    func prepareVocabulary(specs: [VocabTermSpec], classBTriggers: [String: [String]] = [:]) async -> VocabularyPlan? {
+        guard let ctcModels, let ctcTokenizer, !specs.isEmpty else { return nil }
+        var seen = Set<String>()
+        var exactAliases: [String: String] = [:]
+        var contextOnly = Set<String>()
+        var plain = Set<String>()
+        var terms: [CustomVocabularyTerm] = []
+        for spec in specs {
+            let key = spec.text.lowercased()
+            if spec.contextOnly { contextOnly.insert(key) } else { plain.insert(key) }
+            for alias in spec.aliases where !spec.contextOnly { exactAliases[alias.lowercased()] = spec.text }
+            guard seen.insert(key).inserted else { continue }
+            let ids = ctcTokenizer.encode(spec.text)
+            guard !ids.isEmpty else { continue }
+            let aliases = spec.contextOnly ? [] : spec.aliases
+            terms.append(
+                CustomVocabularyTerm(
+                    text: spec.text, aliases: aliases.isEmpty ? nil : aliases, ctcTokenIds: ids,
+                    minSimilarity: spec.minSimilarity))
+        }
+        let context = CustomVocabularyContext(terms: terms)
         guard !context.terms.isEmpty else { return nil }
         let spotter = CtcKeywordSpotter(models: ctcModels, blankId: ctcModels.vocabulary.count)
         guard
@@ -589,7 +610,9 @@ actor Transcriber {
         else { return nil }
         return VocabularyPlan(
             terms: context.terms.map(\.text), context: context, spotter: spotter, rescorer: rescorer,
-            sizeConfig: ContextBiasingConstants.rescorerConfig(forVocabSize: context.terms.count))
+            sizeConfig: ContextBiasingConstants.rescorerConfig(forVocabSize: context.terms.count),
+            exactAliases: exactAliases, classBTriggers: classBTriggers,
+            classBOnly: contextOnly.subtracting(plain))
     }
 
     // MARK: - Transcription
@@ -610,6 +633,9 @@ actor Transcriber {
         var fixes = 0
         /// Whether the transcript looked like it missed a term, so the audio check was waited for.
         var checkedVocabulary = false
+        /// Raw CTC margin (vocabulary score − original score, before any context-biasing boost) for learned
+        /// Class B candidates, keyed by `LearnedRules.acousticKey(heard:intended:)`.
+        var acoustic: [String: Float] = [:]
     }
 
     func transcribe(_ samples: [Float]) async throws -> String {
@@ -634,7 +660,10 @@ actor Transcriber {
             // Run CTC 110M keyword spotting lazily ONLY when the transcript actually contains a
             // near-miss to a screen/vocabulary term, avoiding wasted ANE inference on ~95% of takes.
             if let plan, let timings = result.tokenTimings,
-                !Vocabulary.nearMisses(in: result.text, terms: plan.terms).isEmpty
+                !Vocabulary.nearMisses(
+                    in: result.text, terms: plan.terms, aliases: plan.exactAliases,
+                    classBTriggers: plan.classBTriggers
+                ).isEmpty
             {
                 transcript.checkedVocabulary = true
                 if let spot = try? await plan.spotter.spotKeywordsWithLogProbs(
@@ -654,9 +683,15 @@ actor Transcriber {
                         let canonical = plan.terms.first { $0.lowercased() == word.lowercased() } ?? word
                         return (result.originalWord, canonical)
                     }
-                    let applied = Vocabulary.apply(suggestions, to: result.text)
+                    let applied = Vocabulary.apply(
+                        suggestions, to: result.text, aliases: plan.exactAliases, blocked: plan.classBOnly)
                     transcript.text = applied.text
                     transcript.fixes = applied.count
+                    if !plan.classBTriggers.isEmpty {
+                        transcript.acoustic = Self.classBEvidence(
+                            plan: plan, transcript: result.text, timings: timings, logProbs: spot.logProbs,
+                            frameDuration: spot.frameDuration)
+                    }
                 }
             }
         } else if let unified {
@@ -682,6 +717,43 @@ actor Transcriber {
     }
 }
 
+extension Transcriber {
+    /// Raw acoustic support for learned Class B candidates, read from FluidAudio's evidence API rather than
+    /// its rewritten transcript, so no blind context-biasing boost is involved. Only evaluated when the
+    /// transcript holds a learned Class B trigger word.
+    static func classBEvidence(
+        plan: VocabularyPlan, transcript: String, timings: [TokenTiming], logProbs: [[Float]], frameDuration: Double
+    ) -> [String: Float] {
+        let lowered = transcript.lowercased()
+        guard plan.classBTriggers.keys.contains(where: { EditDiff.count(of: $0, in: lowered) > 0 }) else { return [:] }
+        let evidence = plan.rescorer.ctcTokenEvaluateCandidates(
+            transcript: transcript, tokenTimings: timings, logProbs: logProbs, frameDuration: frameDuration,
+            cbw: plan.sizeConfig.cbw, marginSeconds: 0.5,
+            minSimilarity: max(plan.sizeConfig.minSimilarity, plan.context.minSimilarity))
+        var margins: [String: Float] = [:]
+        let targetTerms = Set(plan.classBTriggers.values.flatMap { $0 }.map { $0.lowercased() })
+        for candidate in evidence.candidates where targetTerms.contains(candidate.canonicalTerm.lowercased()) {
+            guard let vocab = candidate.rawVocabularyCTCScore, let original = candidate.rawOriginalCTCScore else {
+                continue
+            }
+            let key = LearnedRules.acousticKey(heard: candidate.basePhrase, intended: candidate.canonicalTerm)
+            margins[key] = max(margins[key] ?? -.infinity, vocab - original)
+        }
+        return margins
+    }
+}
+
+/// One vocabulary term for the acoustic check.
+struct VocabTermSpec: Sendable, Equatable {
+    var text: String
+    /// Exact alternative spellings (learned Class A misspellings). Never set for everyday words.
+    var aliases: [String] = []
+    /// Per-term string-similarity floor for FluidAudio candidate discovery.
+    var minSimilarity: Float? = nil
+    /// A learned Class B term: canonical only, and never applied by the rescorer itself.
+    var contextOnly = false
+}
+
 /// Drops repeats so callers only hear about progress that changed.
 private final class ProgressFilter: @unchecked Sendable {
     private let lock = NSLock()
@@ -703,6 +775,12 @@ struct VocabularyPlan: Sendable {
     let spotter: CtcKeywordSpotter
     let rescorer: VocabularyRescorer
     let sizeConfig: ContextBiasingConstants.VocabSizeConfig
+    /// Learned Class A aliases: heard (lowercased) → term.
+    var exactAliases: [String: String] = [:]
+    /// Learned Class B trigger words: heard (lowercased) → terms.
+    var classBTriggers: [String: [String]] = [:]
+    /// Lowercased terms present only because of learned Class B entries.
+    var classBOnly: Set<String> = []
 }
 
 /// What was read from the screen for one take.
@@ -711,6 +789,9 @@ struct ScreenVocabulary: Sendable {
     var terms: [String]
     /// Explicit user-configured vocabulary/dictionary entries (exempt from screen-noise compound guards).
     var alwaysTerms: Set<String>
+    /// Terms and phrases strictly visible on screen right now (excludes static `always` vocabulary).
+    var visibleTerms: Set<String>
+    var visiblePhrases: Vocabulary.PhraseIndex
     /// Keys such as RE-727, matched by their letters and digits.
     var identifiers: [String]
     /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
@@ -727,6 +808,14 @@ struct ScreenVocabulary: Sendable {
     init(texts: [String], always: [String], supportsInlineCode: Bool = false) {
         terms = Vocabulary.terms(in: texts, always: always)
         alwaysTerms = Set(always.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        var visible = Set(Vocabulary.terms(in: texts, always: []).map { $0.lowercased() })
+        for chunk in texts {
+            for token in EditDiff.tokens(in: chunk) where token.key.count >= 2 {
+                visible.insert(token.key)
+            }
+        }
+        visibleTerms = visible
+        visiblePhrases = Vocabulary.phraseIndex(from: texts)
         identifiers = Vocabulary.identifiers(in: texts)
         phrases = Vocabulary.phraseIndex(from: texts + always)
         filePaths = Vocabulary.filePaths(in: texts)
@@ -735,13 +824,40 @@ struct ScreenVocabulary: Sendable {
     }
 }
 
+/// What learned rules and local polish did to one take, so the edit observer can tell reverts from fixes.
+struct DictationTrace: Sendable, Equatable {
+    /// The text before local AI polish rewrote it (nil when polish did not run).
+    var rawBeforePolish: String?
+    var learned = LearnedOutcome(text: "")
+
+    static let none = DictationTrace()
+}
+
 /// The text steps every take goes through after the model, shared by the app and the CLI so
 /// that what is measured is what is pasted.
 enum Dictation {
+    struct Output: Sendable, Equatable {
+        var text: String
+        var trace = DictationTrace.none
+    }
+
     static func text(
         from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
-        inlineCode: Bool? = nil
+        inlineCode: Bool? = nil, learned: LearnedRules? = nil, bundleIdentifier: String? = nil,
+        acoustic: [String: Float] = [:]
     ) -> String {
+        process(
+            from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: inlineCode,
+            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic
+        ).text
+    }
+
+    /// Deterministic steps plus learned rules. Learned rules run after `snap` and before `soundAlike`.
+    static func process(
+        from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
+        inlineCode: Bool? = nil, learned: LearnedRules? = nil, bundleIdentifier: String? = nil,
+        acoustic: [String: Float] = [:]
+    ) -> (text: String, learned: LearnedOutcome) {
         var text = transcript
         if format {
             // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
@@ -762,31 +878,56 @@ enum Dictation {
         if let screen {
             text = Vocabulary.snapPaths(text, to: screen.filePaths)
             text = Vocabulary.snap(text, to: screen.identifiers + screen.terms, always: screen.alwaysTerms)
+        }
+        var outcome = LearnedOutcome(text: text)
+        if let learned, !learned.isEmpty {
+            outcome = learned.apply(to: text, screen: screen, bundleID: bundleIdentifier, acoustic: acoustic)
+            text = outcome.text
+        }
+        if let screen {
             text = Vocabulary.soundAlike(text, phrases: screen.phrases)
         }
         if format, (inlineCode ?? screen?.supportsInlineCode ?? false) {
             text = Formatter.formatInlineCode(text, screenCodeTokens: screen?.codeTokens ?? [])
         }
-        return text
+        outcome.text = text
+        return (text, outcome)
     }
 
     /// Full async dictation post-processing pipeline: deterministic formatting + vocabulary snapping,
     /// optionally followed by guarded local LLM formatting & polishing (`DictationRewriter`).
     static func finalize(
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
-        screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil
+        screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:]
     ) async -> String {
+        await finalizeDetailed(
+            from: transcript, format: format, localPolish: localPolish, useFDT: useFDT, screen: screen,
+            bundleIdentifier: bundleIdentifier, inlineCode: inlineCode, learned: learned, acoustic: acoustic
+        ).text
+    }
+
+    static func finalizeDetailed(
+        from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
+        screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:]
+    ) async -> Output {
         let wantsInlineCode = inlineCode ?? screen?.supportsInlineCode ?? false
-        var text = Self.text(
-            from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode)
-        guard localPolish else { return text }
+        let processed = Self.process(
+            from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode,
+            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic)
+        var text = processed.text
+        var trace = DictationTrace(rawBeforePolish: nil, learned: processed.learned)
+        guard localPolish else { return Output(text: text, trace: trace) }
+        trace.rawBeforePolish = text
         let style = DictationStyle.forApp(bundleIdentifier: bundleIdentifier)
-        let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format)
+        let hints = processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) }
+        let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format, hints: hints)
         if polished != text {
             text = wantsInlineCode
                 ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])
                 : polished
         }
-        return text
+        return Output(text: text, trace: trace)
     }
 }

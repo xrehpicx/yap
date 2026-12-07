@@ -157,6 +157,7 @@ enum DictationRewriter {
         _ text: String,
         style: DictationStyle = .standard,
         formattingRaw: Bool = false,
+        hints: [(heard: String, intended: String)] = [],
         timeoutSeconds: Double = 3.0
     ) async -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -174,7 +175,15 @@ enum DictationRewriter {
         guard await SpeechRewriter.shared.ensureReady() else { return text }
 
         let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
-        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        // Inconclusive learned sound-alikes whose heard word is actually in this text.
+        let usableHints = hints.filter { hint in
+            !hint.heard.isEmpty && !hint.intended.isEmpty && Self.count(hint.heard, in: trimmed.lowercased()) > 0
+        }
+        var system = systemPrompt
+        for hint in usableHints.prefix(3) {
+            system += " This speaker often says “\(hint.heard)” when they mean “\(hint.intended)”; use \(hint.intended) only if it fits the sentence."
+        }
+        var messages: [[String: String]] = [["role": "system", "content": system]]
         messages.append(contentsOf: fewShotMessages)
         messages.append([
             "role": "user",
@@ -189,7 +198,7 @@ enum DictationRewriter {
         }
 
         let cleaned = stripDelimiters(rawResponse, original: trimmed)
-        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw)
+        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: usableHints)
         switch verdict {
         case .accept:
             return cleaned
@@ -276,7 +285,9 @@ enum DictationRewriter {
         return out
     }
 
-    static func validate(input: String, output: String, formattingRaw: Bool = false) -> Verdict {
+    static func validate(
+        input: String, output: String, formattingRaw: Bool = false, hints: [(heard: String, intended: String)] = []
+    ) -> Verdict {
         let trimmedIn = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedOut = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedOut.isEmpty else { return .reject("empty") }
@@ -361,9 +372,39 @@ enum DictationRewriter {
             return .reject("answered_question")
         }
 
+        // Learned hints may swap exactly X → Y, never add more Y than there were X (or Y) to begin with.
+        var hintedIntended = Set<String>()
+        var hintedHeard = Set<String>()
+        for hint in hints {
+            let heard = hint.heard.lowercased(), intended = hint.intended.lowercased()
+            let heardIn = count(heard, in: lowIn)
+            let intendedIn = count(intended, in: lowIn)
+            let intendedOut = count(intended, in: lowOut)
+            if intendedOut > intendedIn + heardIn {
+                return .reject("hint_overuse:\(intended)")
+            }
+            if heardIn > 0 && intendedOut > intendedIn {
+                hintedIntended.formUnion(extractWords(intended))
+                hintedHeard.formUnion(extractWords(heard))
+            }
+        }
+
         // Keep paraphrasing strictly bounded: avoid hallucinating novel content words or dropping core words.
         let inContent = Set(inWords.filter { $0.count > 2 && !stopwords.contains($0) })
+            .subtracting(hintedHeard)
         let outContent = Set(outWords.filter { $0.count > 2 && !stopwords.contains($0) })
+            .subtracting(hintedIntended)
+
+        // A content word swapped for a sound-alike ("broad" → "prod") is the model re-hearing the audio, which it
+        // cannot do. Only an exact learned hint may make that swap.
+        let droppedIn = inContent.filter { !outContent.contains($0) && !lowOut.contains($0) }
+        for added in outContent where !inContent.contains(added) {
+            let addedSound = Vocabulary.soundKey(added)
+            guard addedSound.count >= 2 else { continue }
+            if let dropped = droppedIn.first(where: { Vocabulary.soundKey($0) == addedSound && $0.prefix(4) != added.prefix(4) }) {
+                return .reject("unhinted_swap:\(dropped)>\(added)")
+            }
+        }
 
         let novel = outContent.filter { ow in
             let prefix = ow.prefix(4)
@@ -385,6 +426,19 @@ enum DictationRewriter {
         }
 
         return .accept
+    }
+
+    /// Whole-word, case-insensitive occurrences of `phrase` in already-lowercased `text`.
+    static func count(_ phrase: String, in text: String) -> Int {
+        let target = extractWords(phrase)
+        guard !target.isEmpty else { return 0 }
+        let words = extractWords(text)
+        guard words.count >= target.count else { return 0 }
+        var total = 0
+        for start in 0...(words.count - target.count) where Array(words[start..<(start + target.count)]) == target {
+            total += 1
+        }
+        return total
     }
 
     private static func extractWords(_ text: String) -> [String] {

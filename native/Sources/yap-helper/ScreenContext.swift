@@ -172,6 +172,18 @@ enum ScreenContext {
         lock.unlock()
     }
 
+    /// Asks an Electron app (T3 Code, Slack, Notion…) to build its accessibility tree, once per process.
+    /// Used by edit learning even when screen context is off.
+    static func enableElectronAccessibility(pid: pid_t) {
+        lock.lock()
+        let done = enabledElectronApps.contains(pid)
+        lock.unlock()
+        guard !done, let app = NSRunningApplication(processIdentifier: pid) else { return }
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        enableElectronAccessibility(app, element: element)
+    }
+
     private static func enableElectronAccessibility(_ app: NSRunningApplication, element: AXUIElement) {
         lock.lock()
         defer { lock.unlock() }

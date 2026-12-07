@@ -641,7 +641,7 @@ enum Vocabulary {
 
     /// True if `range` lies inside an email address (`foo@bar.com`) or URL (`https://...`),
     /// which must never be mutated by entity/identifier snapping.
-    private static func isInsideEmailOrURL(_ range: Range<String.Index>, in text: String) -> Bool {
+    static func isInsideEmailOrURL(_ range: Range<String.Index>, in text: String) -> Bool {
         var start = range.lowerBound
         while start > text.startIndex {
             let prev = text.index(before: start)
@@ -675,6 +675,14 @@ enum Vocabulary {
         fileprivate var trigrams: [String: [String: (word: String, count: Int)]] = [:]
         var isEmpty: Bool { byKey.isEmpty && trigrams.isEmpty }
         var count: Int { byKey.count }
+
+        /// Whether this exact phrase (case-insensitive) is on screen.
+        func contains(phrase: String) -> Bool {
+            guard !byKey.isEmpty else { return false }
+            let key = Vocabulary.joinedSoundKey(Vocabulary.words(in: phrase).map(Vocabulary.soundKey)[...])
+            guard let entry = byKey[key] else { return false }
+            return entry.phrase.lowercased() == phrase.lowercased()
+        }
     }
 
     private static let clause = try! NSRegularExpression(pattern: #"[^.!?;:()\[\]{}"`|/\\\n•·]+"#)
@@ -943,7 +951,7 @@ enum Vocabulary {
         return closeness >= (heardOrdinary ? 0.65 : 0.5)
     }
 
-    private static func words(in text: String) -> [String] {
+    fileprivate static func words(in text: String) -> [String] {
         spokenWord.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             Range($0.range, in: text).map { String(text[$0]) }
         }
@@ -992,7 +1000,7 @@ enum Vocabulary {
         return key
     }
 
-    private static func joinedSoundKey(_ keys: ArraySlice<[UInt8]>) -> [UInt8] {
+    fileprivate static func joinedSoundKey(_ keys: ArraySlice<[UInt8]>) -> [UInt8] {
         var joined: [UInt8] = []
         for key in keys {
             for byte in key where joined.last != byte { joined.append(byte) }
@@ -1021,10 +1029,31 @@ enum Vocabulary {
     /// "can't", "won't", "shan't", "ain't": the part before "'t" is not the word plus "n".
     private static let negations: Set<String> = ["can", "won", "shan", "ain"]
 
-    /// Transcript words that look like a mishearing of a vocabulary term. See `looksLikeMishearing`.
-    static func nearMisses(in text: String, terms: [String]) -> [String] {
+    /// Transcript words that look like a mishearing of a vocabulary term (see `looksLikeMishearing`), plus
+    /// learned terms whose exact Class A alias was heard (`aliases`: heard lowercased → term) and learned
+    /// Class B terms whose everyday trigger word was heard (`classBTriggers`: heard lowercased → terms), so
+    /// the audio check runs for "broad" even though "prod" is an everyday word.
+    static func nearMisses(
+        in text: String, terms: [String], aliases: [String: String] = [:], classBTriggers: [String: [String]] = [:]
+    ) -> [String] {
         // Whole words, so that "don't" is not read as the non-words "don" and "t".
         let words = Array(self.words(in: text).prefix(300))
+        var learned: [String] = []
+        if !aliases.isEmpty || !classBTriggers.isEmpty {
+            let lowered = words.map { $0.lowercased() }
+            for (index, word) in lowered.enumerated() {
+                let pair = index + 1 < lowered.count ? word + " " + lowered[index + 1] : nil
+                for key in [word, pair].compactMap({ $0 }) {
+                    if let term = aliases[key], !learned.contains(term) { learned.append(term) }
+                    for term in classBTriggers[key] ?? [] where !learned.contains(term) { learned.append(term) }
+                }
+            }
+        }
+        let fuzzy = nearMisses(words: words, terms: terms)
+        return learned + fuzzy.filter { !learned.contains($0) }
+    }
+
+    private static func nearMisses(words: [String], terms: [String]) -> [String] {
         let targets: [(term: String, key: [UInt8], letters: [Int], words: Int)] = terms.compactMap { term in
             let key = normalized(term)
             guard key.count >= 4 else { return nil }
@@ -1125,16 +1154,28 @@ enum Vocabulary {
             || (score >= 0.6 && span.key.first == termKey.first && soundKey(span.text) == soundKey(term))
     }
 
-    /// Whether to accept the audio check's suggestion to replace `heard` with `term`.
-    static func acceptsReplacement(of heard: String, with term: String) -> Bool {
-        looksLikeMishearing(heard, of: term)
+    /// Whether to accept the audio check's suggestion to replace `heard` with `term`. A learned Class A alias
+    /// ("Ania" for Anya) is accepted exactly. Terms in `blocked` (learned Class B terms such as "prod" or
+    /// "Claude" that are not otherwise on screen) are never accepted here: those are applied only by
+    /// `LearnedRules` when the context supports them.
+    static func acceptsReplacement(
+        of heard: String, with term: String, aliases: [String: String] = [:], blocked: Set<String> = []
+    ) -> Bool {
+        let heardKey = heard.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        if let aliased = aliases[heardKey], aliased.lowercased() == term.lowercased() { return true }
+        if blocked.contains(term.lowercased()) { return false }
+        return looksLikeMishearing(heard, of: term)
     }
 
     /// Applies accepted replacements to the transcript, keeping its punctuation.
-    static func apply(_ replacements: [(heard: String, term: String)], to text: String) -> (text: String, count: Int) {
+    static func apply(
+        _ replacements: [(heard: String, term: String)], to text: String, aliases: [String: String] = [:],
+        blocked: Set<String> = []
+    ) -> (text: String, count: Int) {
         var text = text
         var count = 0
-        for (heard, term) in replacements where acceptsReplacement(of: heard, with: term) {
+        for (heard, term) in replacements
+        where acceptsReplacement(of: heard, with: term, aliases: aliases, blocked: blocked) {
             let pattern = "\\b" + NSRegularExpression.escapedPattern(for: heard) + "\\b"
             guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                 let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),

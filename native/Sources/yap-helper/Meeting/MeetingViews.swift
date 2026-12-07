@@ -411,10 +411,12 @@ struct HomeNotetakerView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                    TextField("Search title, speakers, transcript, sounds…", text: $librarySearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .onExitCommand { librarySearchQuery = "" }
+                    StablePlaceholderTextField(
+                        placeholder: "Search title, speakers, transcript, sounds…",
+                        text: $librarySearchQuery,
+                        font: .system(size: 11.5)
+                    )
+                    .onExitCommand { librarySearchQuery = "" }
                     if !librarySearchQuery.isEmpty {
                         Button {
                             librarySearchQuery = ""
@@ -1303,14 +1305,16 @@ struct HomeNotetakerView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField("Search transcript…", text: $searchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .focused($transcriptSearchFocused)
-                        .onExitCommand {
-                            searchQuery = ""
-                            transcriptSearchFocused = false
-                        }
+                    StablePlaceholderTextField(
+                        placeholder: "Search transcript…",
+                        text: $searchQuery,
+                        font: .system(size: 12)
+                    )
+                    .focused($transcriptSearchFocused)
+                    .onExitCommand {
+                        searchQuery = ""
+                        transcriptSearchFocused = false
+                    }
                     if !query.isEmpty || selectedSpeakerFilter != nil {
                         Text("\(filteredSegments.count)/\(doc.segments.count)")
                             .font(.system(size: 10).monospacedDigit())
@@ -1845,9 +1849,12 @@ struct HomeNotetakerView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                TextField("Search speakers…", text: $profileSearchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                StablePlaceholderTextField(
+                    placeholder: "Search speakers…",
+                    text: $profileSearchQuery,
+                    font: .system(size: 12)
+                )
+                .onExitCommand { profileSearchQuery = "" }
                 if !profileSearchQuery.isEmpty {
                     Button {
                         profileSearchQuery = ""
@@ -3085,5 +3092,32 @@ struct HomeNotetakerView: View {
         return "# \(doc.title)\n\n## Notes\n\n\(trimmedNotes)\n\n## Transcript\n\n"
             + doc.segments.map { "**[\(MeetingFormatting.clock($0.start))] \(doc.resolvedLabel(for: $0.speakerId))**: \($0.text)" }.joined(separator: "\n\n")
             + "\n"
+    }
+}
+
+/// Plain macOS `TextField` with a static SwiftUI placeholder overlay so focusing/blurring never
+/// shifts the placeholder when AppKit swaps `NSTextFieldCell` for the window's field editor.
+struct StablePlaceholderTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var font: Font = .system(size: 12)
+    var placeholderColor: Color = Color(nsColor: .placeholderTextColor)
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(font)
+                    .foregroundStyle(placeholderColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 2)
+                    .allowsHitTesting(false)
+            }
+            TextField("", text: $text)
+                .textFieldStyle(.plain)
+                .font(font)
+                .accessibilityLabel(placeholder)
+        }
     }
 }
