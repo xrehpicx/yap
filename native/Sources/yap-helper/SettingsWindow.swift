@@ -1394,6 +1394,7 @@ private struct OnboardingView: View {
 
 private struct HomeView: View {
     @ObservedObject var store: AppStore
+    @State private var showModePopover = false
 
     private enum Status {
         case listening, transcribing, off, modelFailed, needsAccessibility, needsMicrophone, fnKeyTaken, loading, ready
@@ -1621,27 +1622,230 @@ private struct HomeView: View {
 
             Spacer(minLength: 4)
 
+            let activeModel = ModelID(rawValue: store.config.model) ?? ModelID(rawValue: store.state.model)
+            let modeLabel = activeModel?.speedProfile.title ?? store.state.model
             Button {
-                store.focusSettingsAnchor = "model"
-                store.selectedTab = .settings
+                showModePopover.toggle()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if !store.state.modelReady && store.state.error == nil {
                         ProgressView().controlSize(.mini)
                     }
-                    Text(ModelID(rawValue: store.state.model)?.displayName ?? store.state.model)
+                    Text(modeLabel)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
                 .frame(minHeight: 21)
             }
             .buttonStyle(QuietButtonStyle())
-            .help("Change the speech model")
+            .help("Switch speed & accuracy mode")
+            .popover(isPresented: $showModePopover, arrowEdge: .top) {
+                HomeModePickerPopover(
+                    store: store,
+                    onOpenSettings: {
+                        showModePopover = false
+                        store.focusSettingsAnchor = "model"
+                        store.selectedTab = .settings
+                    },
+                    onDismiss: { showModePopover = false }
+                )
+            }
         }
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .padding(.bottom, 12)
+    }
+}
+
+/// Inline mode switcher opened from the Home footer so users can change Speed & Accuracy
+/// directly without leaving the Home screen.
+private struct HomeModePickerPopover: View {
+    @ObservedObject var store: AppStore
+    let onOpenSettings: () -> Void
+    let onDismiss: () -> Void
+    @State private var showMoreModels = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let _ = store.modelCacheStamp
+        let selectedOther = ModelID.otherModels.contains { $0.rawValue == store.config.model }
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Speed & Accuracy")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !store.state.modelReady && store.state.error == nil {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading…")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
+
+            VStack(spacing: 2) {
+                ForEach(ModelID.speedPresets, id: \.self) { model in
+                    HomeModePopoverRow(
+                        model: model,
+                        showUnderlyingName: true,
+                        selected: store.config.model == model.rawValue
+                    ) {
+                        store.onSelectModel?(model)
+                        onDismiss()
+                    }
+                }
+            }
+
+            Button {
+                withAnimation(.snappy(duration: 0.18)) { showMoreModels.toggle() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: (showMoreModels || selectedOther) ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+                    Text("More models")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("\(ModelID.otherModels.count)")
+                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 0.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    Spacer()
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showMoreModels || selectedOther {
+                VStack(spacing: 2) {
+                    ForEach(ModelID.otherModels, id: \.self) { model in
+                        HomeModePopoverRow(
+                            model: model,
+                            showUnderlyingName: false,
+                            selected: store.config.model == model.rawValue
+                        ) {
+                            store.onSelectModel?(model)
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+
+            Divider()
+                .padding(.vertical, 2)
+
+            Button(action: onOpenSettings) {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10.5))
+                    Text("Compare benchmarks in Settings…")
+                        .font(.system(size: 11))
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .frame(width: 282)
+    }
+}
+
+private struct HomeModePopoverRow: View {
+    let model: ModelID
+    let showUnderlyingName: Bool
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let profile = model.speedProfile
+        let cached = model.isCached
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(
+                        selected
+                            ? AnyShapeStyle(Palette.accent)
+                            : (hovering ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(profile.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        if let badge = profile.badge {
+                            Text(badge)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(selected ? Palette.accent : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Capsule().fill(
+                                        selected
+                                            ? Palette.accent.opacity(scheme == .dark ? 0.22 : 0.14)
+                                            : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06)
+                                    )
+                                )
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text(profile.keyUpLatency)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 4) {
+                        if showUnderlyingName {
+                            Text(model.displayName)
+                                .lineLimit(1)
+                            Text("·")
+                        }
+                        Text(profile.languageTag)
+                        Text("·")
+                        Text(cached ? "Ready" : profile.sizeTag)
+                    }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        selected
+                            ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.09)
+                            : (hovering ? Color.primary.opacity(scheme == .dark ? 0.07 : 0.05) : .clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
