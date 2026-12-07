@@ -34,6 +34,8 @@ actor SpeechRewriter {
 
     var isBinaryAvailable: Bool { Self.locateLlamaServer() != nil }
 
+    var isRunning: Bool { serverReady && (serverProcess?.isRunning == true) }
+
     /// Non-streaming chat completion against the shared loopback `llama-server`.
     /// Returns `nil` if the server is not ready, errors, or times out.
     func complete(

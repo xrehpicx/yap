@@ -111,6 +111,7 @@ final class AppStore: ObservableObject {
     var onRefinalizeMeeting: ((String) -> Void)?
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
     var onRenameMeetingTitle: ((String, String) -> Void)?
+    var onGenerateMeetingTitle: ((String) -> Void)?
     var onRenameActiveMeetingTitle: ((String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
     var onSetupMeetingModels: (() -> Void)?

@@ -1039,4 +1039,74 @@ final class MeetingTests: XCTestCase {
         let updatedSize = ((try? FileManager.default.attributesOfItem(atPath: updatedAudio.path)[.size]) as? NSNumber)?.intValue ?? 0
         XCTAssertGreaterThan(updatedSize, firstSize)
     }
+
+    func testMeetingTitleGeneratorDefaultCheckSanitizerAndExcerpt() throws {
+        // Default vs custom title detection.
+        XCTAssertTrue(MeetingTitleGenerator.isDefaultTitle(MeetingFormatting.defaultTitle()))
+        XCTAssertTrue(MeetingTitleGenerator.isDefaultTitle("Meeting — Dec 7, 7:01 AM"))
+        XCTAssertTrue(MeetingTitleGenerator.isDefaultTitle(""))
+        XCTAssertFalse(MeetingTitleGenerator.isDefaultTitle("IMAI Daily Call"))
+        XCTAssertFalse(MeetingTitleGenerator.isDefaultTitle("Desktop App Release Sync"))
+
+        // Sanitizer cleans formatting artifacts and rejects generic / drift responses.
+        XCTAssertEqual(
+            MeetingTitleGenerator.sanitizeTitle("Title: \"Desktop App Crash Fix & Release.\"\nExtra explanation"),
+            "Desktop App Crash Fix & Release"
+        )
+        XCTAssertEqual(
+            MeetingTitleGenerator.sanitizeTitle("## **Q3 Budget Deck Review**"),
+            "Q3 Budget Deck Review"
+        )
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Meeting Summary"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Team Discussion"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Sure, here is a title for your meeting."))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("Meeting — Dec 7, 7:01 AM"))
+        XCTAssertNil(MeetingTitleGenerator.sanitizeTitle("OneWord"))
+
+        // Short meeting (< 12 words) skips title generation.
+        let tinyDoc = MeetingTranscriptDocument(
+            id: "tiny", title: "Meeting — Dec 7, 7:01 AM",
+            createdAt: "2026-12-07T01:30:00Z", status: .completed,
+            captureMode: .dualChannel, languageMode: .auto,
+            speakers: [],
+            segments: [MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 1, text: "Hello there")]
+        )
+        XCTAssertNil(MeetingTitleGenerator.buildContextExcerpt(doc: tinyDoc, notes: ""))
+
+        // Long meeting samples opening, middle, and closing within budget and preserves notes + renamed speakers.
+        var longSegs: [MeetingSegment] = []
+        for i in 0..<40 {
+            let text = "Segment \(i) discussing desktop audio capture architecture, diarization latency, and release packaging checklist."
+            longSegs.append(MeetingSegment(
+                speakerId: i % 2 == 0 ? "YOU" : "SPEAKER_00",
+                speakerLabel: i % 2 == 0 ? "You" : "Speaker 1",
+                start: Double(i * 10), end: Double(i * 10 + 8), text: text))
+        }
+        let longDoc = MeetingTranscriptDocument(
+            id: "long", title: "Meeting — Dec 7, 7:01 AM",
+            createdAt: "2026-12-07T01:30:00Z", status: .completed,
+            captureMode: .dualChannel, languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1")],
+            segments: longSegs,
+            speakerRenames: ["SPEAKER_00": "Syed"]
+        )
+        let excerpt = try XCTUnwrap(
+            MeetingTitleGenerator.buildContextExcerpt(doc: longDoc, notes: "- Ship v0.1.14 DMG today", maxChars: 1_200))
+        XCTAssertTrue(excerpt.contains("Notes:\n- Ship v0.1.14 DMG today"))
+        XCTAssertTrue(excerpt.contains("Syed:"))
+        XCTAssertTrue(excerpt.contains("Segment 0"))
+        XCTAssertTrue(excerpt.contains("Segment 39"))
+        XCTAssertTrue(excerpt.contains("[...]"))
+
+        // renameTitle persists title.txt so auto-generated and manual titles survive re-transcribe.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-title-persist-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let created = try MeetingStore.createSession(title: nil, captureMode: .singleMic, languageMode: .auto, root: root)
+        try MeetingStore.saveTranscript(longDoc, in: created.directory)
+        let renamed = try XCTUnwrap(MeetingStore.renameTitle(id: created.id, title: "Desktop Audio Release Sync", root: root))
+        XCTAssertEqual(renamed.title, "Desktop Audio Release Sync")
+        XCTAssertEqual(MeetingStore.loadTitleOverride(in: created.directory), "Desktop Audio Release Sync")
+    }
 }

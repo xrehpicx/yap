@@ -278,6 +278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onRenameMeetingTitle = { [weak self] id, title in
             self?.renameMeetingTitle(id: id, title: title)
         }
+        store.onGenerateMeetingTitle = { [weak self] id in
+            self?.regenerateMeetingTitle(id: id)
+        }
         store.onRenameActiveMeetingTitle = { [weak self] title in
             self?.meetingController.renameActiveTitle(title)
         }
@@ -2140,6 +2143,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if self.store?.selectedMeetingId == doc.id {
                 self.store?.selectMeeting(id: doc.id)
             }
+            if MeetingTitleGenerator.isDefaultTitle(doc.title), MeetingTitleGenerator.isAvailable {
+                let notesForTitle = liveDraftNotes.isEmpty ? MeetingStore.loadNotes(in: dir) : liveDraftNotes
+                self.generateAndApplyMeetingTitle(
+                    for: doc,
+                    notes: notesForTitle,
+                    onlyIfStillDefault: true,
+                    notifyOnFailure: false
+                )
+            }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
                 let hasSpeech = doc.metrics.wordCount > 0 || !doc.segments.isEmpty
                 let speakerWord = doc.speakers.count == 1 ? "speaker" : "speakers"
@@ -2485,6 +2497,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if let updated = try? MeetingStore.renameTitle(id: id, title: title) {
             store?.reloadMeetings()
             store?.selectMeeting(id: updated.id)
+        }
+    }
+
+    private func regenerateMeetingTitle(id: String) {
+        let dir = MeetingStore.sessionDirectory(id: id)
+        guard let doc = MeetingStore.loadTranscript(in: dir) else { return }
+        let notes = store?.selectedMeetingId == id
+            ? (store?.selectedMeetingNotes ?? MeetingStore.loadNotes(in: dir))
+            : MeetingStore.loadNotes(in: dir)
+        generateAndApplyMeetingTitle(for: doc, notes: notes, onlyIfStillDefault: false, notifyOnFailure: true)
+    }
+
+    private func generateAndApplyMeetingTitle(
+        for doc: MeetingTranscriptDocument,
+        notes: String,
+        onlyIfStillDefault: Bool,
+        notifyOnFailure: Bool
+    ) {
+        let keepWarm = config.localPolish || speaker.isSpeaking
+        Task { @MainActor [weak self] in
+            let generated = await MeetingTitleGenerator.generate(
+                for: doc,
+                notes: notes,
+                keepServerWarm: keepWarm
+            )
+            guard let self else { return }
+            guard let title = generated else {
+                if notifyOnFailure && self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                    self.hud.flash(
+                        symbol: "sparkles",
+                        "Could not generate title",
+                        detail: "Not enough content or local LLM unavailable",
+                        for: 2.2
+                    )
+                }
+                return
+            }
+            let dir = MeetingStore.sessionDirectory(id: doc.id)
+            if onlyIfStillDefault {
+                // Never overwrite if the user manually renamed the meeting while the LLM was running.
+                if let latest = MeetingStore.loadTranscript(in: dir),
+                   !MeetingTitleGenerator.isDefaultTitle(latest.title)
+                {
+                    return
+                }
+            }
+            if let updated = try? MeetingStore.renameTitle(id: doc.id, title: title) {
+                Log.info("meeting: auto-titled \(doc.id) -> \"\(updated.title)\"")
+                self.store?.reloadMeetings()
+                if self.store?.selectedMeetingId == updated.id {
+                    self.store?.selectMeeting(id: updated.id)
+                }
+            }
         }
     }
 

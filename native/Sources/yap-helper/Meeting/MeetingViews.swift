@@ -1004,6 +1004,11 @@ struct HomeNotetakerView: View {
                         store.onResumeMeeting?(doc.id)
                     }
                     .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                    if MeetingTitleGenerator.isAvailable {
+                        Button("Generate Title") {
+                            store.onGenerateMeetingTitle?(doc.id)
+                        }
+                    }
                     Button("Reveal in Finder") {
                         let dir = MeetingStore.sessionDirectory(id: doc.id).path
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir)

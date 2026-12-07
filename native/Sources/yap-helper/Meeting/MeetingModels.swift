@@ -1265,13 +1265,14 @@ enum MeetingStore {
         return map
     }
 
-    /// Renames a saved meeting's title in `transcript.json` and `transcript.md`.
+    /// Renames a saved meeting's title in `transcript.json`, `transcript.md`, and `title.txt`.
     static func renameTitle(
         id: String, title: String, root: URL = rootDirectory
     ) throws -> MeetingTranscriptDocument? {
         let dir = sessionDirectory(id: id, root: root)
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return loadTranscript(in: dir) }
+        saveTitleOverride(clean, in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
         doc.title = clean
         try saveTranscript(doc, in: dir)
