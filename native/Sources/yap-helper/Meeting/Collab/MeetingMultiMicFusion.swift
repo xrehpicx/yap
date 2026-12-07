@@ -306,14 +306,22 @@ enum MeetingMultiMicFusion {
         var noiseFloorHopSeconds: Double = 1
         var noiseFloorPercentile: Double = 0.10
         var noiseFloorMinRMS: Float = 1e-4
+        /// Lower bound on the noise floor used for *cross-mic winner scoring* (~−52 dB). Prevents
+        /// an ultra-quiet mic (−72 dB) from stealing a talker who is acoustically louder on another
+        /// clean mic (−50 dB), while loud fan/HVAC noise (−20 dB) still gets full SNR penalty.
+        var winnerScoreNoiseFloorRMS: Float = 0.0025
         /// Noise floor may fall instantly but rises at most this fast (speech-dense windows).
         var noiseFloorMaxRiseDBPerSecond: Float = 1.5
         /// Coupling `G[i→j]` (dB) before it has been learned: unlearned pairs never double-talk.
         var initialCouplingDB: Float = 0
-        /// Mic `i` dominates when its noise-free energy beats every other mic by this much.
-        var couplingDominanceDB: Float = 6
-        var couplingStep: Float = 0.05
-        var couplingWarmupUpdates: Int = 25
+        /// Minimum SNR (dB) on the winning mic for a frame to contribute to pairwise coupling stats.
+        var couplingMinWinnerSNRdB: Float = 12
+        /// Minimum winner frames required before enabling double-talk detection for a pair `(w, j)`.
+        var couplingMinFrames: Int = 40
+        /// Minimum sustained duration (s) for a standalone secondary (double-talk-only) run.
+        var minSecondaryRunSeconds: Double = 0.20
+        /// Minimum mean excess (dB) above learned coupling for a standalone secondary run.
+        var minSecondaryRunExcessDB: Float = 7.5
         var speechPadSeconds: Double = 0.25
         var mergeGapSeconds: Double = 0.45
         var minSpeechSeconds: Double = 0.14
@@ -572,37 +580,46 @@ enum MeetingMultiMicFusion {
             }
         }
 
-        // Step 3: primary winner, pairwise coupling (NLMS, dominance-only) and double-talk.
+        // Step 3 (Two-pass offline):
+        //   Pass 1 — primary winner per frame with hysteresis & switch hold, recording voice-band
+        //            energy ratios `E_j - E_w` (unclamped, non-noise-subtracted) on confident winner
+        //            frames to avoid any downward-ratchet bias.
+        //   Pass 2 — unbiased variance-aware pairwise coupling (`c = p40`, `σ = max(1.5, p50 - p16)`),
+        //            5-frame median smoothed ratio, adaptive margin `clamp(2.5σ, margin, 12)`, and
+        //            run-level verification for standalone secondary double-talk runs.
         var couplingDB = [[Float]](repeating: [Float](repeating: config.initialCouplingDB, count: N), count: N)
-        var updates = [[Int]](repeating: [Int](repeating: 0, count: N), count: N)
+        var dtMarginDB = [[Float]](repeating: [Float](repeating: 12.0, count: N), count: N)
+        var pairLearned = [[Bool]](repeating: [Bool](repeating: false, count: N), count: N)
         var active = [[Bool]](repeating: [Bool](repeating: false, count: F), count: N)
         var winner = [Int](repeating: -1, count: F)
         var primaryFrames = [Int](repeating: 0, count: N)
         var doubleTalkFrames = [Int](repeating: 0, count: N)
+
+        var energyAll = [[Float]](repeating: [Float](repeating: -120, count: F), count: N)
+        var eligibleAll = [[Bool]](repeating: [Bool](repeating: false, count: F), count: N)
+        var pairRatioSamples = [[[Float]]](repeating: [[Float]](repeating: [], count: N), count: N)
+
         var prevWinner = -1
         var challenger = -1
         var challengerRun = 0
-        var prevActive = [Bool](repeating: false, count: N)
-        var eligible = [Bool](repeating: false, count: N)
         var score = [Float](repeating: -120, count: N)
-        var energyDB = [Float](repeating: -120, count: N)
-        var cleanDB = [Float](repeating: -120, count: N)
 
         for f in 0..<F {
             for m in 0..<N {
-                eligible[m] = covered[m][f] && !bleed[m][f] && !excluded[m][f]
+                let el = covered[m][f] && !bleed[m][f] && !excluded[m][f]
+                eligibleAll[m][f] = el
                 let e = voice[m][f] * voice[m][f]
-                let n2 = noise[m].isEmpty ? 0 : noise[m][f] * noise[m][f]
-                energyDB[m] = 10 * log10f(max(e, 1e-12))
-                cleanDB[m] = 10 * log10f(max(e - n2, 1e-12))
-                score[m] = snr[m][f] - (narrow[m] ? config.narrowbandPenaltyDB : 0)
+                energyAll[m][f] = 10 * log10f(max(e, 1e-12))
+                let scoreFloor = max(noise[m].isEmpty ? config.noiseFloorMinRMS : noise[m][f], config.winnerScoreNoiseFloorRMS)
+                let scoreSNR = 20 * log10f(max(voice[m][f], 1e-6) / scoreFloor)
+                score[m] = scoreSNR - (narrow[m] ? config.narrowbandPenaltyDB : 0)
             }
             var best = -1
-            for m in 0..<N where eligible[m] {
+            for m in 0..<N where eligibleAll[m][f] {
                 if best < 0 || score[m] > score[best] { best = m }
             }
             var w = (best >= 0 && snr[best][f] >= config.activeSNRdB) ? best : -1
-            if prevWinner >= 0, eligible[prevWinner], snr[prevWinner][f] >= config.releaseSNRdB {
+            if prevWinner >= 0, eligibleAll[prevWinner][f], snr[prevWinner][f] >= config.releaseSNRdB {
                 if w < 0 || (w != prevWinner && score[w] - score[prevWinner] < config.switchMarginDB) {
                     w = prevWinner
                     challenger = -1
@@ -628,45 +645,134 @@ enum MeetingMultiMicFusion {
                 challenger = -1
                 challengerRun = 0
             }
-            var frameActive = [Bool](repeating: false, count: N)
             if w >= 0 {
-                frameActive[w] = true
+                active[w][f] = true
                 winner[f] = w
                 primaryFrames[w] += 1
-
-                // NLMS coupling update, only when `w` clearly dominates every other covered mic.
-                if snr[w][f] >= config.activeSNRdB {
-                    var dominant = true
-                    for j in 0..<N where j != w && covered[j][f] {
-                        if cleanDB[w] - cleanDB[j] < config.couplingDominanceDB { dominant = false; break }
-                    }
-                    if dominant {
-                        for j in 0..<N where j != w && covered[j][f] && !excluded[j][f] {
-                            let obs = min(0, max(-40, cleanDB[j] - energyDB[w]))
-                            if updates[w][j] < config.couplingWarmupUpdates
-                                || obs <= couplingDB[w][j] + config.doubleTalkMarginDB
-                            {
-                                couplingDB[w][j] += config.couplingStep * (obs - couplingDB[w][j])
-                                updates[w][j] += 1
-                            }
-                        }
-                    }
-                }
-
-                // Double-talk: another mic beats the predicted bleed of the winner's talker.
-                for j in 0..<N where j != w && eligible[j] {
-                    let predicted = couplingDB[w][j] + energyDB[w]
-                    let margin = prevActive[j] ? config.doubleTalkMarginDB - 3 : config.doubleTalkMarginDB
-                    let threshold = prevActive[j] ? config.releaseSNRdB : config.activeSNRdB
-                    if snr[j][f] >= threshold && cleanDB[j] >= predicted + margin {
-                        frameActive[j] = true
-                        doubleTalkFrames[j] += 1
+                if snr[w][f] >= config.couplingMinWinnerSNRdB {
+                    let ew = energyAll[w][f]
+                    for j in 0..<N where j != w && covered[j][f] && !excluded[j][f] {
+                        let ratio = min(10.0, max(-40.0, energyAll[j][f] - ew))
+                        pairRatioSamples[w][j].append(ratio)
                     }
                 }
             }
-            for m in 0..<N { active[m][f] = frameActive[m] }
-            prevActive = frameActive
             prevWinner = w
+        }
+
+        // Compute unbiased lower-half coupling & spread per ordered pair `(w, j)`.
+        for w in 0..<N {
+            for j in 0..<N where j != w {
+                let samples = pairRatioSamples[w][j]
+                guard samples.count >= config.couplingMinFrames else { continue }
+                let p16 = CollabVoiceBand.percentile(samples, 0.16)
+                let p40 = CollabVoiceBand.percentile(samples, 0.40)
+                let p50 = CollabVoiceBand.percentile(samples, 0.50)
+                let sigma = max(1.5, p50 - p16)
+                couplingDB[w][j] = min(0, max(-40, p40))
+                dtMarginDB[w][j] = min(12.0, max(config.doubleTalkMarginDB, 2.5 * sigma))
+                pairLearned[w][j] = true
+            }
+        }
+
+        // Pass 2: 5-frame median smoothed ratio + variance-aware double-talk detection + run verification.
+        if N > 1 {
+            let minRunFrames = max(1, Int((config.minSecondaryRunSeconds / config.frameSeconds).rounded()))
+            let attachRadius = max(1, Int((0.25 / config.frameSeconds).rounded()))
+            var windowBuf = [Float](repeating: 0, count: 5)
+
+            for j in 0..<N {
+                var rawRatio = [Float](repeating: -120, count: F)
+                var validRatio = [Bool](repeating: false, count: F)
+                for f in 0..<F {
+                    let w = winner[f]
+                    if w >= 0 && w != j && eligibleAll[j][f] && pairLearned[w][j] {
+                        rawRatio[f] = energyAll[j][f] - energyAll[w][f]
+                        validRatio[f] = true
+                    }
+                }
+
+                var smoothedExcess = [Float](repeating: -120, count: F)
+                var dtMask = [Bool](repeating: false, count: F)
+                var prevDT = false
+
+                for f in 0..<F {
+                    guard validRatio[f] else {
+                        prevDT = false
+                        continue
+                    }
+                    let w = winner[f]
+                    var count = 0
+                    let lo = max(0, f - 2)
+                    let hi = min(F - 1, f + 2)
+                    for k in lo...hi where validRatio[k] && winner[k] == w {
+                        windowBuf[count] = rawRatio[k]
+                        count += 1
+                    }
+                    let smoothed: Float
+                    if count == 0 {
+                        smoothed = rawRatio[f]
+                    } else if count == 1 {
+                        smoothed = windowBuf[0]
+                    } else {
+                        var slice = Array(windowBuf[0..<count])
+                        slice.sort()
+                        smoothed = slice[count / 2]
+                    }
+                    let excess = smoothed - couplingDB[w][j]
+                    smoothedExcess[f] = excess
+                    let margin = prevDT ? max(3.0, dtMarginDB[w][j] - 3.0) : dtMarginDB[w][j]
+                    let snrThresh = prevDT ? config.releaseSNRdB : config.activeSNRdB
+                    if snr[j][f] >= snrThresh && excess >= margin {
+                        dtMask[f] = true
+                        prevDT = true
+                    } else {
+                        prevDT = false
+                    }
+                }
+
+                // Stage 2: verify standalone secondary runs before activating them for ASR.
+                var f = 0
+                while f < F {
+                    guard dtMask[f] else { f += 1; continue }
+                    let r0 = f
+                    while f < F && dtMask[f] { f += 1 }
+                    let r1 = f
+
+                    // Runs directly attached to a primary turn on mic `j` are natural overlap tails/leads.
+                    var attachedToPrimary = false
+                    let checkLo = max(0, r0 - attachRadius)
+                    let checkHi = min(F - 1, r1 - 1 + attachRadius)
+                    if checkLo <= checkHi {
+                        for k in checkLo...checkHi where winner[k] == j {
+                            attachedToPrimary = true
+                            break
+                        }
+                    }
+
+                    var keepRun = true
+                    if !attachedToPrimary {
+                        let len = r1 - r0
+                        var sumExcess: Float = 0
+                        var maxExcess: Float = -120
+                        for k in r0..<r1 {
+                            sumExcess += smoothedExcess[k]
+                            if smoothedExcess[k] > maxExcess { maxExcess = smoothedExcess[k] }
+                        }
+                        let meanExcess = sumExcess / Float(max(1, len))
+                        if len < minRunFrames || (meanExcess < config.minSecondaryRunExcessDB && maxExcess < config.minSecondaryRunExcessDB + 2.0) {
+                            keepRun = false
+                        }
+                    }
+
+                    if keepRun {
+                        for k in r0..<r1 {
+                            active[j][k] = true
+                            doubleTalkFrames[j] += 1
+                        }
+                    }
+                }
+            }
         }
 
         // Hysteresis padding / merging into owned regions (shared with the dual-channel gate).
@@ -981,6 +1087,7 @@ enum MeetingMultiMicFusion {
 
         // Room tracks: transcribe only owned regions, then verify long turns by voiceprint.
         var trackWords: [[MeetingTimedWord]] = Array(repeating: [], count: room.count)
+        var secondaryRegions: [(track: Int, indices: Range<Int>, start: Double, end: Double)] = []
         var guestTurns: [GuestTurn] = []
         for (m, track) in room.enumerated() {
             let ra = analysis.room[m]
@@ -1020,8 +1127,49 @@ enum MeetingMultiMicFusion {
                 }
                 let indices = Array(firstIndex..<trackWords[m].count)
 
-                // Voiceprint verification needs ≥ 3 s of owned audio; shorter turns stay with the owner.
-                guard let embedder, region.durationSeconds >= config.minVerificationSeconds, !indices.isEmpty else { continue }
+                // Measure how much of this region was primary ownership vs double-talk overlap with
+                // another room mic. Overlapped 2-speaker mixtures corrupt WeSpeaker embeddings and
+                // must never reject the mic's own owner into a phantom Guest.
+                var regionActiveFrames = 0
+                var regionPrimaryFrames = 0
+                var regionOverlapFrames = 0
+                if !activeMask.isEmpty, frameSec > 0 {
+                    let rf0 = max(0, Int(((region.startSeconds - gridOrigin) / frameSec).rounded(.down)))
+                    let rf1 = min(activeMask.count - 1, Int(((region.endSeconds - gridOrigin) / frameSec).rounded(.up)))
+                    if rf0 <= rf1 {
+                        for f in rf0...rf1 where activeMask[f] {
+                            regionActiveFrames += 1
+                            if f < analysis.winner.count && analysis.winner[f] == m {
+                                regionPrimaryFrames += 1
+                            }
+                            for j in analysis.room.indices where j != m {
+                                if f < analysis.room[j].activeMask.count && analysis.room[j].activeMask[f] {
+                                    regionOverlapFrames += 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                let primarySeconds = Double(regionPrimaryFrames) * frameSec
+                let overlapFraction = regionActiveFrames > 0
+                    ? Double(regionOverlapFrames) / Double(regionActiveFrames) : 0.0
+                if !indices.isEmpty && primarySeconds < 0.20 && overlapFraction >= 0.50 {
+                    secondaryRegions.append((
+                        track: m,
+                        indices: firstIndex..<trackWords[m].count,
+                        start: region.startSeconds,
+                        end: region.endSeconds))
+                }
+
+                // Voiceprint verification needs ≥ 3 s of owned, mostly solo audio; overlapped
+                // 2-speaker mixtures corrupt WeSpeaker embeddings and must stay with the mic owner
+                // (never relabel to the other participant or reject into a phantom Guest).
+                guard let embedder,
+                      region.durationSeconds >= config.minVerificationSeconds,
+                      overlapFraction < 0.30,
+                      !indices.isEmpty
+                else { continue }
                 let maxSamples = Int(config.maxEmbeddingSeconds * Double(config.sampleRate))
                 let clip: [Float]
                 if audio.count > maxSamples {
@@ -1042,7 +1190,11 @@ enum MeetingMultiMicFusion {
                     for i in indices { trackWords[m][i].speakerId = sid }
                     embeddingsBySpeaker[sid, default: []].append(emb)
                 case .guest:
-                    guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
+                    if primarySeconds < 1.5 {
+                        // Short non-primary solo clip: keep with owner rather than spawning phantom Guest.
+                    } else {
+                        guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
+                    }
                 }
             }
         }
@@ -1212,6 +1364,49 @@ enum MeetingMultiMicFusion {
             }
         }
 
+        // Stage 3: Post-ASR fuzzy echo backstop (secondary runs only).
+        // If a standalone double-talk run on a non-primary mic produced letters closely matching
+        // what another room mic transcribed within ±0.5 s (e.g. "Too mad" vs "to do math",
+        // "idea" vs "ID"), drop it as acoustic bleed rather than false overlap.
+        if !secondaryRegions.isEmpty {
+            var dropIndices: [Int: Set<Int>] = [:]
+            for sec in secondaryRegions {
+                let secWords = sec.indices.map { trackWords[sec.track][$0] }
+                let secLetters = Self.lettersOnly(secWords.map(\.text).joined())
+                guard secLetters.count >= 2 else { continue }
+                let winStart = sec.start - 0.5
+                let winEnd = sec.end + 0.5
+                var matchedEcho = false
+                for other in room.indices where other != sec.track {
+                    let otherWords = trackWords[other].filter { $0.end >= winStart && $0.start <= winEnd }
+                    guard !otherWords.isEmpty else { continue }
+                    let otherLetters = Self.lettersOnly(otherWords.map(\.text).joined())
+                    guard !otherLetters.isEmpty else { continue }
+                    if secLetters.count >= 4 {
+                        if Self.bestSubstringEditSimilarity(needle: secLetters, haystack: otherLetters) >= 0.60 {
+                            matchedEcho = true
+                            break
+                        }
+                    } else {
+                        for ow in otherWords {
+                            let ol = Self.lettersOnly(ow.text)
+                            if !ol.isEmpty && (ol == secLetters || (min(ol.count, secLetters.count) >= 2 && (ol.starts(with: secLetters) || secLetters.starts(with: ol)))) {
+                                matchedEcho = true
+                                break
+                            }
+                        }
+                        if matchedEcho { break }
+                    }
+                }
+                if matchedEcho {
+                    dropIndices[sec.track, default: []].formUnion(sec.indices)
+                }
+            }
+            for (m, dropped) in dropIndices {
+                trackWords[m] = trackWords[m].enumerated().compactMap { dropped.contains($0.offset) ? nil : $0.element }
+            }
+        }
+
         // Step 5: N-way lexical echo dedup + overlap flags. Call audio is canonical for remote words.
         var fusionTracks: [MeetingSpeakerAttribution.FusionTrack] = room.indices.map { m in
             MeetingSpeakerAttribution.FusionTrack(
@@ -1260,6 +1455,54 @@ enum MeetingMultiMicFusion {
             speakerEmbeddings: meanEmbeddings, analysis: analysis,
             asrSeconds: Date().timeIntervalSince(asrStart) - diarizationSeconds,
             diarizationSeconds: diarizationSeconds, guestCount: guestIds.count)
+    }
+
+    private static func lettersOnly(_ s: String) -> [Character] {
+        Array(s.lowercased().filter(\.isLetter))
+    }
+
+    /// Best normalized Levenshtein similarity (`1 - dist / max(len)`) between `needle` and any
+    /// contiguous window of `haystack` within ±2 characters of `needle.count`.
+    static func bestSubstringEditSimilarity(needle: [Character], haystack: [Character]) -> Double {
+        let m = needle.count
+        let n = haystack.count
+        guard m > 0, n > 0 else { return 0 }
+        let minW = max(1, m - 2)
+        let maxW = min(n, m + 2)
+        if minW > maxW {
+            let d = levenshtein(needle, haystack)
+            return 1.0 - Double(d) / Double(max(m, n))
+        }
+        var best = 0.0
+        for start in 0..<n {
+            for len in minW...maxW where start + len <= n {
+                let d = levenshtein(needle, Array(haystack[start..<(start + len)]))
+                let sim = 1.0 - Double(d) / Double(max(m, len))
+                if sim > best {
+                    best = sim
+                    if best >= 0.99 { return best }
+                }
+            }
+        }
+        return best
+    }
+
+    private static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {
+        let m = a.count
+        let n = b.count
+        if m == 0 { return n }
+        if n == 0 { return m }
+        var prev = Array(0...n)
+        var curr = [Int](repeating: 0, count: n + 1)
+        for i in 1...m {
+            curr[0] = i
+            for j in 1...n {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[n]
     }
 }
 

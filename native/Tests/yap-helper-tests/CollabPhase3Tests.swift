@@ -958,4 +958,346 @@ final class CollabPhase3Tests: XCTestCase {
             }
         }
     }
+
+    func testSameSpeakerCrossTrackDedupDropsMisheardBleedOnOtherMic() {
+        let bishal = "ROOM_bishal"
+        let raj = "ROOM_raj"
+        let bishalTrack = MeetingSpeakerAttribution.FusionTrack(
+            trackId: "mic:bishal", speakerId: bishal,
+            words: [
+                MeetingWord(text: "this", start: 75.81, end: 75.97, speakerId: bishal),
+                MeetingWord(text: "TV", start: 76.03, end: 76.35, speakerId: bishal),
+                MeetingWord(text: "is", start: 76.43, end: 76.51, speakerId: bishal),
+                MeetingWord(text: "overlapping", start: 76.53, end: 77.09, speakerId: bishal),
+                MeetingWord(text: "on", start: 77.09, end: 77.17, speakerId: bishal),
+                MeetingWord(text: "me.", start: 77.17, end: 77.49, speakerId: bishal),
+            ],
+            meanSNR: 14)
+        // Far-field bleed on Raj's mic relabeled to Bishal with misheard words ("TB", "all happy")
+        // even if Raj's mic happens to have higher overall meanSNR.
+        let rajBleedTrack = MeetingSpeakerAttribution.FusionTrack(
+            trackId: "mic:raj", speakerId: raj,
+            words: [
+                MeetingWord(text: "TB", start: 76.05, end: 76.37, speakerId: bishal),
+                MeetingWord(text: "is", start: 76.45, end: 76.53, speakerId: bishal),
+                MeetingWord(text: "all", start: 76.59, end: 76.75, speakerId: bishal),
+                MeetingWord(text: "happy", start: 76.75, end: 76.99, speakerId: bishal),
+            ],
+            meanSNR: 18)
+
+        let fused = MeetingSpeakerAttribution.fuseMultiChannel(tracks: [bishalTrack, rajBleedTrack])
+        XCTAssertEqual(fused.map(\.text), ["this", "TV", "is", "overlapping", "on", "me."])
+    }
+
+    func testBuildSegmentsKeepsSimultaneousOverlappingTurnsIntactWhileSplittingSequentialTurns() {
+        let words: [MeetingWord] = [
+            // Simultaneous overlap at 8.73-10.50: Bishal and Raj talk at the exact same time.
+            MeetingWord(text: "Okay,", start: 8.73, end: 9.10, speakerId: "B", isOverlap: true),
+            MeetingWord(text: "Okay,", start: 8.85, end: 9.20, speakerId: "R", isOverlap: true),
+            MeetingWord(text: "are", start: 9.22, end: 9.35, speakerId: "R", isOverlap: true),
+            MeetingWord(text: "I'm", start: 9.37, end: 9.70, speakerId: "B", isOverlap: true),
+            MeetingWord(text: "you", start: 9.49, end: 9.65, speakerId: "R", isOverlap: true),
+            MeetingWord(text: "joined", start: 9.65, end: 9.95, speakerId: "R", isOverlap: true),
+            MeetingWord(text: "in", start: 9.77, end: 9.93, speakerId: "B", isOverlap: true),
+            MeetingWord(text: "in?", start: 10.10, end: 10.45, speakerId: "R", isOverlap: true),
+            MeetingWord(text: "now.", start: 10.25, end: 10.55, speakerId: "B", isOverlap: true),
+            // Sequential turn-taking after: R -> B -> R cleanly splits R into two turns.
+            MeetingWord(text: "Great.", start: 12.00, end: 12.40, speakerId: "R"),
+            MeetingWord(text: "Yep.", start: 12.60, end: 12.90, speakerId: "B"),
+            MeetingWord(text: "Awesome.", start: 13.10, end: 13.50, speakerId: "R"),
+        ]
+        let (segments, _) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+            from: words, speakerLabels: ["B": "Bishal", "R": "Raj"], youSpeakerId: "R")
+        XCTAssertEqual(segments.count, 5, "Expected 2 intact overlap turns + 3 sequential turns, got: \(segments.map { "\($0.speakerLabel): \($0.text)" })")
+        XCTAssertEqual(segments[0].speakerLabel, "Bishal")
+        XCTAssertEqual(segments[0].text, "Okay, I'm in now.")
+        XCTAssertTrue(segments[0].isOverlap)
+        XCTAssertEqual(segments[1].speakerLabel, "Raj")
+        XCTAssertEqual(segments[1].text, "Okay, are you joined in?")
+        XCTAssertTrue(segments[1].isOverlap)
+        XCTAssertEqual(segments[2].text, "Great.")
+        XCTAssertFalse(segments[2].isOverlap)
+        XCTAssertEqual(segments[3].text, "Yep.")
+        XCTAssertEqual(segments[4].text, "Awesome.")
+    }
+
+    func testRoomVoiceIDsDoNotNagWhenSpeakerAlreadyHasVoiceprint() throws {
+        let dir = tempRoot.appendingPathComponent("voiceid-nag", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var saved = CollabRoomVoiceIDs()
+        saved.cards["peer-1"] = VoiceprintSyncCard(
+            id: "remote-bishal-id", name: "bishal", role: nil, colorHex: nil,
+            centroid: [0.8, 0.6, 0, 0], modelVersion: SpeakerVoiceprintStore.currentModelVersion, updatedAt: "")
+        saved.cards["peer-2"] = VoiceprintSyncCard(
+            id: "remote-priya-id", name: "Priya", role: nil, colorHex: nil,
+            centroid: [0, 0, 1, 0], modelVersion: SpeakerVoiceprintStore.currentModelVersion, updatedAt: "")
+        saved.save(in: dir)
+
+        let existingBishal = SpeakerVoiceprintStore.Entry(
+            name: "bishal",
+            samples: [SpeakerVoiceprintStore.VoiceSample(label: "Prior meeting", embedding: [1, 0, 0, 0])])
+        let unsaved = CollabRoomVoiceIDs.unsaved(in: dir, local: [existingBishal])
+        XCTAssertEqual(unsaved.map(\.name), ["Priya"], "Already-saved speaker with voiceprint must not nag")
+    }
+
+    func testSharedRoomPauseByPeerPausesEveryoneAndLogsAuditAcrossParticipants() async throws {
+        let host = makeMac("Raj", offset: 0)
+        let standby = makeMac("Bishal", offset: 0.4)
+        let peer = makeMac("Priya", offset: 0.8)
+        let all = [host, standby, peer]
+        for m in all { try m.startSession() }
+        try await connect(standby, host)
+        try await connect(peer, host)
+        await settle(all)
+        standby.manager.requestJoin(hostDeviceId: host.deviceId)
+        await eventually(all, "standby joined") { standby.manager.snapshot.isInLiveRoom }
+        peer.manager.requestJoin(hostDeviceId: host.deviceId)
+        await eventually(all, "peer joined") { peer.manager.snapshot.isInLiveRoom }
+        await run(all, seconds: 1.0)
+
+        // A non-host peer (Priya) pauses the meeting for ALL users.
+        peer.manager.setRoomPaused(true)
+        await eventually(all, "everyone pauses") {
+            host.manager.snapshot.isRoomPaused
+                && standby.manager.snapshot.isRoomPaused
+                && peer.manager.snapshot.isRoomPaused
+        }
+        XCTAssertEqual(host.manager.snapshot.pausedByName, "Priya")
+        XCTAssertEqual(standby.manager.snapshot.pausedByName, "Priya")
+        XCTAssertEqual(peer.manager.snapshot.pausedByName, "Priya")
+
+        // Verify CollabSourceZeroGate silences BOTH mic and system audio while room-paused.
+        let gate = CollabSourceZeroGate()
+        gate.setArmed(true)
+        gate.setRoomPaused(true, now: 100)
+        var micBuf: [Float] = [0.25, -0.4, 0.3]
+        var sysBuf: [Float] = [0.5, -0.2, 0.1]
+        XCTAssertTrue(gate.apply(&micBuf, now: 100))
+        XCTAssertTrue(gate.applyRoomPause(&sysBuf, now: 100))
+        XCTAssertEqual(micBuf, [0, 0, 0])
+        XCTAssertEqual(sysBuf, [0, 0, 0])
+
+        await run(all, seconds: 1.5)
+
+        // A different user (Bishal, standby) unpauses the meeting for ALL users.
+        standby.manager.setRoomPaused(false)
+        await eventually(all, "everyone resumes") {
+            !host.manager.snapshot.isRoomPaused
+                && !standby.manager.snapshot.isRoomPaused
+                && !peer.manager.snapshot.isRoomPaused
+        }
+
+        // Verify the merged audit log records who paused, when, who unpaused, and when.
+        let hostManifestEvents = MeetingStore.readManifest(in: host.sessionDir).compactMap { ev -> MeetingPauseEvent? in
+            if case .pauseEvent(let p) = ev { return p }
+            return nil
+        }
+        let mergedAudit = MeetingPauseEvent.merge(hostManifestEvents)
+        XCTAssertEqual(mergedAudit.count, 1)
+        XCTAssertEqual(mergedAudit[0].pausedBy, "Priya")
+        XCTAssertEqual(mergedAudit[0].resumedBy, "Bishal")
+        XCTAssertNotNil(mergedAudit[0].resumedAtSessionSeconds)
+        XCTAssertGreaterThan(mergedAudit[0].durationSeconds ?? 0, 1.0)
+        XCTAssertEqual(host.manager.snapshot.pauseEvents.count, 1)
+        XCTAssertEqual(standby.manager.snapshot.pauseEvents.first?.pausedBy, "Priya")
+        XCTAssertEqual(standby.manager.snapshot.pauseEvents.first?.resumedBy, "Bishal")
+
+        // Verify MeetingCollabSessionLayout loads the pause event & creates an exclusion span.
+        let layout = try XCTUnwrap(MeetingCollabSessionLayout.load(sessionDir: host.sessionDir))
+        XCTAssertEqual(layout.pauseEvents.count, 1)
+        XCTAssertEqual(layout.pauseEvents[0].pausedBy, "Priya")
+        XCTAssertEqual(layout.pauseEvents[0].resumedBy, "Bishal")
+        XCTAssertTrue(layout.exclusions.contains { $0.trackIds == nil && $0.endSeconds > $0.startSeconds })
+
+        // Verify Markdown export includes the Pause Log section.
+        let doc = MeetingTranscriptDocument(
+            id: "audit-md", title: "Room Sync", createdAt: "2026-12-07T10:00:00Z",
+            pauseEvents: mergedAudit)
+        let md = doc.renderMarkdown()
+        XCTAssertTrue(md.contains("## Pause Log"))
+        XCTAssertTrue(md.contains("Paused by **Priya**"))
+        XCTAssertTrue(md.contains("Resumed by **Bishal**"))
+
+        for m in all { m.manager.shutdown() }
+    }
+
+    func testCombineSessionsStitchesAudioUnifiesSpeakersAndShiftsMetadata() throws {
+        let root = tempRoot.appendingPathComponent("combine-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func makeSavedMeeting(
+            id: String,
+            title: String,
+            createdAt: String,
+            endedAt: String,
+            durationSec: Double,
+            speakers: [MeetingSpeaker],
+            segments: [MeetingSegment],
+            notes: String,
+            moments: [MeetingMoment],
+            pauseEvents: [MeetingPauseEvent],
+            soundEvents: [MeetingSoundEvent],
+            toneHz: Float
+        ) throws {
+            let created = try MeetingStore.createSession(
+                id: id, title: title, captureMode: .dualChannel, languageMode: .auto, root: root)
+            let dir = created.directory
+            // Write 16 kHz PCM audio of exact durationSec.
+            let n = Int((durationSec * 16_000).rounded())
+            let samples = (0..<n).map { i in 0.1 * sin(2 * Float.pi * toneHz * Float(i) / 16_000) }
+            let wav = try PCM16WAVFile(creating: dir.appendingPathComponent("mic/000000.wav"), sampleRate: 16_000)
+            try wav.append(floats: samples)
+            wav.close(sync: true)
+
+            let doc = MeetingTranscriptDocument(
+                id: id,
+                title: title,
+                createdAt: createdAt,
+                endedAt: endedAt,
+                status: .completed,
+                captureMode: .dualChannel,
+                languageMode: .auto,
+                speakers: speakers,
+                segments: segments,
+                soundEvents: soundEvents,
+                pauseEvents: pauseEvents,
+                metrics: MeetingQualityMetadata(
+                    durationSeconds: durationSec,
+                    wordCount: segments.reduce(0) { $0 + $1.words.count },
+                    speakerCount: speakers.count,
+                    captureMode: .dualChannel
+                ),
+                speakerRenames: [:]
+            )
+            if !notes.isEmpty { MeetingStore.saveNotes(notes, in: dir) }
+            if !moments.isEmpty { MeetingStore.saveMoments(moments, in: dir) }
+            try MeetingStore.saveTranscript(doc, in: dir)
+        }
+
+        let bishalEmb: [Float] = [0.8, 0.6, 0, 0]
+        let guestAEmb: [Float] = [0, 0, 1, 0]
+        let guestBEmb: [Float] = [0, 0, 0, 1]
+
+        let seg1A = MeetingSegment(
+            id: "seg-1a", speakerId: "YOU", speakerLabel: "Raj", start: 0.2, end: 1.4, text: "First part start.",
+            words: [
+                MeetingWord(text: "First", start: 0.2, end: 0.6, speakerId: "YOU"),
+                MeetingWord(text: "part", start: 0.6, end: 1.0, speakerId: "YOU"),
+                MeetingWord(text: "start.", start: 1.0, end: 1.4, speakerId: "YOU"),
+            ])
+        let seg1B = MeetingSegment(
+            id: "seg-1b", speakerId: "SPK_B", speakerLabel: "Bishal", start: 1.5, end: 2.5, text: "Got it.",
+            words: [
+                MeetingWord(text: "Got", start: 1.5, end: 1.9, speakerId: "SPK_B"),
+                MeetingWord(text: "it.", start: 2.0, end: 2.5, speakerId: "SPK_B"),
+            ])
+        let seg1G = MeetingSegment(
+            id: "seg-1g", speakerId: "SPEAKER_01", speakerLabel: "Speaker 1", start: 2.6, end: 2.9, text: "Hello.",
+            words: [MeetingWord(text: "Hello.", start: 2.6, end: 2.9, speakerId: "SPEAKER_01")])
+
+        try makeSavedMeeting(
+            id: "part-1",
+            title: "Design Sync Part 1",
+            createdAt: "2026-12-07T10:00:00Z",
+            endedAt: "2026-12-07T10:00:03Z",
+            durationSec: 3.0,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "Raj", isYou: true, totalSpeakingSeconds: 1.2, turnCount: 1, wordCount: 3),
+                MeetingSpeaker(id: "SPK_B", displayName: "Bishal", isYou: false, totalSpeakingSeconds: 1.0, turnCount: 1, wordCount: 2, embedding: bishalEmb),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 1", isYou: false, totalSpeakingSeconds: 0.3, turnCount: 1, wordCount: 1, embedding: guestAEmb),
+            ],
+            segments: [seg1A, seg1B, seg1G],
+            notes: "- [00:01] Kickoff decision",
+            moments: [MeetingMoment(id: "m1", timestampSeconds: 1.0, userNote: "Kickoff decision", segmentId: "seg-1a")],
+            pauseEvents: [MeetingPauseEvent(pausedBy: "Raj", pausedAtSessionSeconds: 1.4, pausedAt: "2026-12-07T10:00:01Z", resumedBy: "Bishal", resumedAtSessionSeconds: 1.5, resumedAt: "2026-12-07T10:00:02Z")],
+            soundEvents: [MeetingSoundEvent(label: "Laughter", category: "reaction", start: 1.0, end: 1.3, confidence: 0.9)],
+            toneHz: 440
+        )
+
+        let seg2A = MeetingSegment(
+            id: "seg-2a", speakerId: "MIC_RAJ", speakerLabel: "Raj", start: 0.3, end: 1.1, text: "Part two continues.",
+            words: [
+                MeetingWord(text: "Part", start: 0.3, end: 0.5, speakerId: "MIC_RAJ"),
+                MeetingWord(text: "two", start: 0.5, end: 0.8, speakerId: "MIC_RAJ"),
+                MeetingWord(text: "continues.", start: 0.8, end: 1.1, speakerId: "MIC_RAJ"),
+            ])
+        let seg2B = MeetingSegment(
+            id: "seg-2b", speakerId: "SPEAKER_09", speakerLabel: "Speaker 2", start: 1.2, end: 1.8, text: "Same voiceprint as Bishal.",
+            words: [
+                MeetingWord(text: "Same", start: 1.2, end: 1.4, speakerId: "SPEAKER_09"),
+                MeetingWord(text: "voiceprint", start: 1.4, end: 1.6, speakerId: "SPEAKER_09"),
+                MeetingWord(text: "as", start: 1.6, end: 1.7, speakerId: "SPEAKER_09"),
+                MeetingWord(text: "Bishal.", start: 1.7, end: 1.8, speakerId: "SPEAKER_09"),
+            ])
+        let seg2G = MeetingSegment(
+            id: "seg-2g", speakerId: "SPEAKER_01", speakerLabel: "Speaker 1", start: 1.9, end: 2.0, text: "Different person.",
+            words: [
+                MeetingWord(text: "Different", start: 1.9, end: 1.95, speakerId: "SPEAKER_01"),
+                MeetingWord(text: "person.", start: 1.95, end: 2.0, speakerId: "SPEAKER_01"),
+            ])
+
+        try makeSavedMeeting(
+            id: "part-2",
+            title: "Design Sync Part 2",
+            createdAt: "2026-12-07T10:05:00Z",
+            endedAt: "2026-12-07T10:05:02Z",
+            durationSec: 2.0,
+            speakers: [
+                MeetingSpeaker(id: "MIC_RAJ", displayName: "Raj", isYou: true, totalSpeakingSeconds: 0.8, turnCount: 1, wordCount: 3),
+                MeetingSpeaker(id: "SPEAKER_09", displayName: "Speaker 2", isYou: false, totalSpeakingSeconds: 0.6, turnCount: 1, wordCount: 4, embedding: bishalEmb),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 1", isYou: false, totalSpeakingSeconds: 0.1, turnCount: 1, wordCount: 2, embedding: guestBEmb),
+            ],
+            segments: [seg2A, seg2B, seg2G],
+            notes: "- [00:01] Follow-up action",
+            moments: [MeetingMoment(id: "m2", timestampSeconds: 1.0, userNote: "Follow-up action", segmentId: "seg-2a")],
+            pauseEvents: [MeetingPauseEvent(pausedBy: "Bishal", pausedAtSessionSeconds: 0.5, pausedAt: "2026-12-07T10:05:01Z", resumedBy: "Raj", resumedAtSessionSeconds: 0.8, resumedAt: "2026-12-07T10:05:01Z")],
+            soundEvents: [MeetingSoundEvent(label: "Applause", category: "reaction", start: 1.5, end: 1.9, confidence: 0.88)],
+            toneHz: 660
+        )
+
+        // Pass IDs reversed to verify automatic chronological ordering!
+        let combined = try MeetingStore.combineSessions(
+            ids: ["part-2", "part-1"],
+            title: "Full Design Sync",
+            moveOriginalsToTrash: false,
+            root: root
+        )
+
+        XCTAssertEqual(combined.document.title, "Full Design Sync")
+        XCTAssertTrue(combined.usedCustomTitle)
+        XCTAssertEqual(combined.sourceIds, ["part-1", "part-2"])
+        XCTAssertEqual(combined.document.createdAt, "2026-12-07T10:00:00Z")
+        XCTAssertEqual(combined.document.endedAt, "2026-12-07T10:05:02Z")
+        XCTAssertEqual(combined.document.metrics.durationSeconds, 5.0, accuracy: 0.15)
+        XCTAssertEqual(combined.document.segments.count, 6)
+
+        // Speakers unified: Raj (isYou), Bishal (matched by voiceprint!), Speaker 1 (guestA), Speaker 2 (guestB) = 4 distinct speakers.
+        XCTAssertEqual(combined.document.speakers.count, 4, "Speakers: \(combined.document.speakers.map(\.displayName))")
+        XCTAssertEqual(combined.document.segments[0].speakerLabel, "Raj")
+        XCTAssertEqual(combined.document.segments[3].speakerLabel, "Raj")
+        XCTAssertEqual(combined.document.segments[1].speakerLabel, "Bishal")
+        XCTAssertEqual(combined.document.segments[4].speakerLabel, "Bishal", "Part 2 unnamed speaker with Bishal's embedding unifies into Bishal")
+        XCTAssertNotEqual(combined.document.segments[2].speakerId, combined.document.segments[5].speakerId, "Distinct unnamed speakers stay separate")
+
+        // Verify Part 2 timestamps shifted by Part 1's exact duration (~3.0 s).
+        XCTAssertGreaterThanOrEqual(combined.document.segments[3].start, 3.2)
+        XCTAssertEqual(combined.moments.count, 2)
+        XCTAssertEqual(combined.moments[0].timestampSeconds, 1.0, accuracy: 0.05)
+        XCTAssertEqual(combined.moments[1].timestampSeconds, 4.0, accuracy: 0.15)
+        XCTAssertEqual(combined.moments[1].segmentId, combined.document.segments[3].id)
+        XCTAssertTrue(combined.notes.contains("## Design Sync Part 1"))
+        XCTAssertTrue(combined.notes.contains("## Design Sync Part 2"))
+        XCTAssertTrue(combined.notes.contains("- [00:04] Follow-up action"), "Part 2 note timestamp bullet shifted: \(combined.notes)")
+        XCTAssertEqual(combined.document.pauseEvents.count, 2)
+        XCTAssertEqual(combined.document.pauseEvents[1].pausedAtSessionSeconds, 3.5, accuracy: 0.15)
+        XCTAssertEqual(combined.document.soundEvents.count, 2)
+        XCTAssertEqual(combined.document.soundEvents[1].start, 4.5, accuracy: 0.15)
+
+        // Originals kept when moveOriginalsToTrash is false, and combined playback audio exists on disk.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: MeetingStore.sessionDirectory(id: "part-1", root: root).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: MeetingStore.sessionDirectory(id: "part-2", root: root).path))
+        XCTAssertNotNil(MeetingStore.ensurePlaybackAudio(in: combined.directory))
+        let stitchedMic = try PCM16WAVFile.loadChunksDirectly(in: combined.directory.appendingPathComponent("mic", isDirectory: true))
+        XCTAssertGreaterThanOrEqual(stitchedMic.count, 78_000) // ~5.0 s at 16 kHz
+    }
 }

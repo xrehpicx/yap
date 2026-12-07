@@ -1629,7 +1629,8 @@ final class MeetingRecorder: @unchecked Sendable {
                     vDSP_maxmgv(buf.baseAddress!, 1, &rawMaxAbs, vDSP_Length(scratchDrain.count))
                 }
 
-                let s16 = sysW.resampler.process(scratchDrain, sampleRate: sr)
+                var s16 = sysW.resampler.process(scratchDrain, sampleRate: sr)
+                let roomZeroed = sourceZeroGate.applyRoomPause(&s16)
                 let sysStartIndex = sysW.totalSamplesWritten
                 try? sysW.append(
                     samples16k: s16,
@@ -1660,7 +1661,7 @@ final class MeetingRecorder: @unchecked Sendable {
                                 self?.onSystemAudioPermissionWarning?(false)
                             }
                         }
-                    } else if !hasHeardNonZeroTapAudio && !CoreAudioProcessTapCapture.hasVerifiedSystemAudioPermission {
+                    } else if !roomZeroed && !hasHeardNonZeroTapAudio && !CoreAudioProcessTapCapture.hasVerifiedSystemAudioPermission {
                         exactZeroTapSeconds += Double(s16.count) / Self.targetSampleRate
                         let now = ProcessInfo.processInfo.systemUptime
                         if exactZeroTapSeconds >= 6.0 && !didWarnPermission && (now - lastPermissionCheckUptime) >= 6.0 {

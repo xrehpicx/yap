@@ -368,6 +368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onStopMeeting = { [weak self] in self?.stopMeetingRecording() }
         store.onTogglePauseMeeting = { [weak self] in self?.togglePauseMeetingRecording() }
         store.onDeleteMeeting = { [weak self] id in self?.deleteMeetingSession(id: id) }
+        store.onCombineMeetings = { [weak self] ids, title, trashOriginals, completion in
+            self?.combineMeetingSessions(ids: ids, title: title, trashOriginals: trashOriginals, completion: completion)
+        }
         store.onRefinalizeMeeting = { [weak self] id in self?.refinalizeMeetingSession(id: id) }
         store.onRenameMeetingSpeaker = { [weak self] id, spk, name in
             self?.renameMeetingSpeaker(id: id, speakerId: spk, displayName: name)
@@ -2173,8 +2176,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(.separator())
 
             let isPaused = meetingController.isPaused
+            let pauseTitle: String
+            if meetingController.isInCollabRoom {
+                pauseTitle = isPaused ? "Resume Meeting for Everyone" : "Pause Meeting for Everyone"
+            } else {
+                pauseTitle = isPaused ? "Resume Meeting" : "Pause Meeting"
+            }
             let pauseMeeting = menuItem(
-                isPaused ? "Resume Meeting" : "Pause Meeting",
+                pauseTitle,
                 symbol: isPaused ? "play.circle" : "pause.circle",
                 action: #selector(togglePauseMeetingFromMenu))
             menu.addItem(pauseMeeting)
@@ -2877,6 +2886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let useAutoCapture = modeOverride == nil && config.meetingCaptureAuto
         let mode = modeOverride ?? (useAutoCapture ? .dualChannel : config.meetingCaptureMode)
         let lang = languageOverride ?? config.meetingLanguage
+        meetingController.localDisplayName = config.resolvedCollabDisplayName
         collab.refreshSelfVoiceCard()
         do {
             try meetingController.start(
@@ -2922,6 +2932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 userInfo: [NSLocalizedDescriptionKey: "Stop the current meeting before resuming another."]))
         }
         flushPendingNotesSave()
+        meetingController.localDisplayName = config.resolvedCollabDisplayName
         let dir = MeetingStore.sessionDirectory(id: id)
         do {
             let resumed = try meetingController.resume(
@@ -3074,10 +3085,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         generateAndApplyMeetingTitle(for: doc, notes: notes, onlyIfStillDefault: false, notifyOnFailure: true)
     }
 
+    private func combineMeetingSessions(
+        ids: [String],
+        title: String?,
+        trashOriginals: Bool,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        flushPendingNotesSave()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let combined = try MeetingStore.combineSessions(
+                    ids: ids,
+                    title: title,
+                    moveOriginalsToTrash: trashOriginals
+                )
+                DispatchQueue.main.async {
+                    guard let self else {
+                        completion(.success(combined.document.id))
+                        return
+                    }
+                    self.store?.reloadMeetings()
+                    self.store?.selectMeeting(id: combined.document.id)
+                    if !combined.usedCustomTitle && MeetingTitleGenerator.isAvailable {
+                        self.generateAndApplyMeetingTitle(
+                            for: combined.document,
+                            notes: combined.notes,
+                            onlyIfStillDefault: false,
+                            expectedTitle: combined.document.title,
+                            notifyOnFailure: false
+                        )
+                    }
+                    completion(.success(combined.document.id))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
     private func generateAndApplyMeetingTitle(
         for doc: MeetingTranscriptDocument,
         notes: String,
         onlyIfStillDefault: Bool,
+        expectedTitle: String? = nil,
         notifyOnFailure: Bool
     ) {
         let keepWarm = config.localPolish || speaker.isSpeaking
@@ -3100,7 +3152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return
             }
             let dir = MeetingStore.sessionDirectory(id: doc.id)
-            if onlyIfStillDefault {
+            if let expectedTitle {
+                // Never overwrite if the user manually renamed the combined meeting while the LLM ran.
+                if let latest = MeetingStore.loadTranscript(in: dir), latest.title != expectedTitle {
+                    return
+                }
+            } else if onlyIfStillDefault {
                 // Never overwrite if the user manually renamed the meeting while the LLM was running.
                 if let latest = MeetingStore.loadTranscript(in: dir),
                    !MeetingTitleGenerator.isDefaultTitle(latest.title)

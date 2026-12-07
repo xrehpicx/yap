@@ -41,6 +41,10 @@ struct CollabRoomSnapshot: Equatable, Sendable {
     var participants: [CollabRoomParticipant] = []
     var activeMicDeviceId: String?
     var isMuted = false
+    var isRoomPaused = false
+    var pausedByName: String?
+    var pausedAtSessionSeconds: Double?
+    var pauseEvents: [MeetingPauseEvent] = []
     var isRecording = false
     var mergeSuggestion: CollabMergeSuggestion?
 
@@ -317,6 +321,9 @@ final class CollabSessionManager: @unchecked Sendable {
     private var isMuted = false
     private var muteStartNanos: UInt64?
     private var dictationStartNanos: UInt64?
+    private var isRoomPaused = false
+    private var activePauseEvent: MeetingPauseEvent?
+    private var pauseEvents: [MeetingPauseEvent] = []
 
     private var captionRings: [String: PreviewFloatRing] = [:]
     private var merges: [String: MergeCandidate] = [:]
@@ -408,6 +415,9 @@ final class CollabSessionManager: @unchecked Sendable {
                 hostAnchor = nil
                 activeMicDeviceId = nil
                 selector = CollabActiveMicSelector()
+                isRoomPaused = false
+                activePauseEvent = nil
+                pauseEvents = []
             }
             merges = [:]
             mergeCheckedAt = [:]
@@ -432,6 +442,9 @@ final class CollabSessionManager: @unchecked Sendable {
             diskReaders = [:]
             captionRings = [:]
             merges = [:]
+            isRoomPaused = false
+            activePauseEvent = nil
+            pauseEvents = []
             ingestLock.lock()
             ingestPending.removeAll()
             ingestPendingSamples = 0
@@ -503,6 +516,35 @@ final class CollabSessionManager: @unchecked Sendable {
         }
     }
 
+    /// Any room participant (host, standby, or peer) may pause or resume recording for everyone.
+    /// The host is authoritative: peers ask the host, and the host records the audit event and
+    /// broadcasts the state change to every Mac in the room.
+    func setRoomPaused(_ paused: Bool) {
+        queue.async { [self] in
+            guard role.isLive, let roster else { return }
+            if role.isHosting {
+                applyRoomPauseLocked(
+                    paused: paused,
+                    actorDeviceId: me,
+                    actorName: config.displayName,
+                    eventId: nil,
+                    sessionSeconds: sessionSecondsNow(),
+                    wallTime: isoNow(),
+                    broadcast: true)
+            } else {
+                let state = CollabRoomPauseState(
+                    roomId: roster.roomId,
+                    isPaused: paused,
+                    eventId: activePauseEvent?.id ?? UUID().uuidString.lowercased(),
+                    actorDeviceId: me,
+                    actorName: config.displayName,
+                    sessionSeconds: sessionSecondsNow(),
+                    wallTime: isoNow())
+                links[roster.hostDeviceId]?.link.send(.room(.roomPause(state)))
+            }
+        }
+    }
+
     /// Peer: leave and keep the local partial recording (awaiting the host's package).
     /// Host: hand the room to the standby.
     func leaveRoom(reason: String = "left") {
@@ -519,6 +561,8 @@ final class CollabSessionManager: @unchecked Sendable {
                 ls.link.send(.room(.roomEnded(roomId: roomId, hostEpoch: epoch)))
             }
             closeAllWriters()
+            isRoomPaused = false
+            activePauseEvent = nil
             role = .finalizing(roomId: roomId, hostEpoch: epoch)
             saveState(phase: .live)
             emitSnapshot()
@@ -559,7 +603,7 @@ final class CollabSessionManager: @unchecked Sendable {
     /// `transcribe` (the off-ANE preview worker), and broadcasts the caption to every peer.
     func runCaptionPass(transcribe: ([Float]) -> String?) -> MeetingSegment? {
         let job: (device: String, name: String, samples: [Float], start: Double)? = queue.sync { [self] in
-            guard role.isHosting, let device = activeMicDeviceId ?? (captionRings[me] != nil ? me : nil) else { return nil }
+            guard role.isHosting, !isRoomPaused, let device = activeMicDeviceId ?? (captionRings[me] != nil ? me : nil) else { return nil }
             var out: (String, String, [Float], Double)?
             for (id, ring) in captionRings {
                 let (samples, start) = ring.drain()
@@ -801,6 +845,8 @@ final class CollabSessionManager: @unchecked Sendable {
             handleLiveSegment(broadcast, from: id)
         case .voiceCard(let deviceId, let card):
             handleVoiceCard(deviceId: deviceId.lowercased(), card: card, from: id)
+        case .roomPause(let state):
+            handleRoomPause(state, from: id)
         case .hostVisibilityQuery(let hostId, let epoch):
             let visible = links[hostId] != nil && now() &- lastHostHeartbeat < CollabRoomConstants.heartbeatTimeoutNanos
             link.send(.room(.hostVisibility(CollabHostVisibility(hostDeviceId: hostId, hostEpoch: epoch, hostVisible: visible))))
@@ -942,6 +988,7 @@ final class CollabSessionManager: @unchecked Sendable {
             // A duplicate join (e.g. after a reconnect): resend the current roster, no epoch bump.
             if let signedRoster { ls.link.send(.room(.roster(signedRoster))) }
             sendHeartbeat(to: ls.link)
+            sendCurrentPauseState(to: ls.link, roomId: roomId)
             return
         }
         let entry = CollabRosterEntry(
@@ -955,6 +1002,7 @@ final class CollabSessionManager: @unchecked Sendable {
         issueRoster(current, roomId: roomId, epoch: epoch + 1)
         requestClockBurst(from: id, count: CollabRoomConstants.clockJoinBurst)
         sendHeartbeat(to: ls.link)
+        sendCurrentPauseState(to: ls.link, roomId: roomId)
         // Share everyone's Voice ID with the newcomer (and theirs arrives via `voiceCard`).
         if let card = config.voiceCard { ls.link.send(.room(.voiceCard(deviceId: me, card: card))) }
         for (device, card) in voiceCards where device != id { ls.link.send(.room(.voiceCard(deviceId: device, card: card))) }
@@ -1173,6 +1221,8 @@ final class CollabSessionManager: @unchecked Sendable {
             saveState(phase: .awaitingFinalPackage)
         }
         activeMicDeviceId = nil
+        isRoomPaused = false
+        activePauseEvent = nil
         broadcastStatus()
         emitSnapshot()
         if notify {
@@ -1372,6 +1422,125 @@ final class CollabSessionManager: @unchecked Sendable {
             dir: dir)
         let span = CollabRoomWire.room(.sourceZeroSpan(CollabSourceZeroSpan(deviceId: me, kind: kind, startNanos: start, endNanos: end)))
         for id in receivers { links[id]?.link.send(span) }
+    }
+
+    // MARK: - Shared Room Pause / Resume
+
+    private func sendCurrentPauseState(to link: CollabRoomLink, roomId: String) {
+        if isRoomPaused, let active = activePauseEvent {
+            link.send(.room(.roomPause(CollabRoomPauseState(
+                roomId: roomId, isPaused: true, eventId: active.id,
+                actorDeviceId: active.pausedByDeviceId ?? me, actorName: active.pausedBy,
+                sessionSeconds: active.pausedAtSessionSeconds, wallTime: active.pausedAt))))
+        } else if let last = pauseEvents.last, let resumedAt = last.resumedAt, let resumedSec = last.resumedAtSessionSeconds {
+            link.send(.room(.roomPause(CollabRoomPauseState(
+                roomId: roomId, isPaused: false, eventId: last.id,
+                actorDeviceId: last.resumedByDeviceId ?? me, actorName: last.resumedBy ?? config.displayName,
+                sessionSeconds: resumedSec, wallTime: resumedAt))))
+        }
+    }
+
+    private func handleRoomPause(_ msg: CollabRoomPauseState, from id: String) {
+        guard role.isLive, let roster, msg.roomId == roster.roomId else { return }
+        if role.isHosting {
+            guard isMember(id) else { return }
+            applyRoomPauseLocked(
+                paused: msg.isPaused,
+                actorDeviceId: id,
+                actorName: displayName(for: id),
+                eventId: nil,
+                sessionSeconds: sessionSecondsNow(),
+                wallTime: isoNow(),
+                broadcast: true)
+        } else {
+            guard id == roster.hostDeviceId else { return }
+            let localSec: Double
+            if let offset = roomOffsetSeconds() {
+                localSec = max(0, msg.sessionSeconds - offset)
+            } else {
+                localSec = sessionSecondsNow()
+            }
+            let actorId = msg.actorDeviceId.lowercased()
+            let sanitized = CollabNames.sanitize(msg.actorName)
+            let actorName = actorId == me
+                ? config.displayName
+                : (sanitized.isEmpty ? displayName(for: actorId) : sanitized)
+            applyRoomPauseLocked(
+                paused: msg.isPaused,
+                actorDeviceId: actorId,
+                actorName: actorName,
+                eventId: msg.eventId,
+                sessionSeconds: localSec,
+                wallTime: msg.wallTime,
+                broadcast: false)
+        }
+    }
+
+    private func applyRoomPauseLocked(
+        paused: Bool,
+        actorDeviceId: String,
+        actorName: String,
+        eventId: String?,
+        sessionSeconds: Double,
+        wallTime: String,
+        broadcast: Bool
+    ) {
+        guard role.isLive, let roster else { return }
+        let sec = max(0, sessionSeconds)
+        if paused {
+            guard !isRoomPaused else { return }
+            let ev = MeetingPauseEvent(
+                id: eventId ?? UUID().uuidString.lowercased(),
+                pausedBy: actorName,
+                pausedByDeviceId: actorDeviceId,
+                pausedAtSessionSeconds: sec,
+                pausedAt: wallTime)
+            isRoomPaused = true
+            activePauseEvent = ev
+            pauseEvents = MeetingPauseEvent.merge(pauseEvents + [ev])
+            if let dir = session?.directory {
+                appendEvent(.pauseEvent(ev), dir: dir)
+            }
+            Log.info("collab room: paused for everyone by \(actorName) at \(MeetingFormatting.clock(sec))")
+            if broadcast {
+                let msg = CollabRoomPauseState(
+                    roomId: roster.roomId, isPaused: true, eventId: ev.id,
+                    actorDeviceId: actorDeviceId, actorName: actorName,
+                    sessionSeconds: sec, wallTime: wallTime)
+                for ls in links.values where isMember(ls.remote.deviceId) {
+                    ls.link.send(.room(.roomPause(msg)))
+                }
+            }
+        } else {
+            guard isRoomPaused else { return }
+            var ev = activePauseEvent ?? MeetingPauseEvent(
+                id: eventId ?? UUID().uuidString.lowercased(),
+                pausedBy: actorName,
+                pausedByDeviceId: actorDeviceId,
+                pausedAtSessionSeconds: sec,
+                pausedAt: wallTime)
+            ev.resumedBy = actorName
+            ev.resumedByDeviceId = actorDeviceId
+            ev.resumedAtSessionSeconds = max(ev.pausedAtSessionSeconds, sec)
+            ev.resumedAt = wallTime
+            isRoomPaused = false
+            activePauseEvent = nil
+            pauseEvents = MeetingPauseEvent.merge(pauseEvents + [ev])
+            if let dir = session?.directory {
+                appendEvent(.pauseEvent(ev), dir: dir)
+            }
+            Log.info("collab room: resumed for everyone by \(actorName) at \(MeetingFormatting.clock(sec))")
+            if broadcast {
+                let msg = CollabRoomPauseState(
+                    roomId: roster.roomId, isPaused: false, eventId: ev.id,
+                    actorDeviceId: actorDeviceId, actorName: actorName,
+                    sessionSeconds: sec, wallTime: wallTime)
+                for ls in links.values where isMember(ls.remote.deviceId) {
+                    ls.link.send(.room(.roomPause(msg)))
+                }
+            }
+        }
+        emitSnapshot()
     }
 
     // MARK: - Captions
@@ -1623,7 +1792,7 @@ final class CollabSessionManager: @unchecked Sendable {
         // 10 Hz telemetry: peers → host; the host shares its own with everyone.
         if role.isLive, t &- lastTelemetrySent >= CollabRoomConstants.telemetryIntervalNanos, var local = localTelemetry {
             lastTelemetrySent = t
-            local.isMuted = isMuted || dictationStartNanos != nil
+            local.isMuted = isMuted || dictationStartNanos != nil || isRoomPaused
             local.monotonicNanos = t
             setLevel(local)
             if role.isHosting {
@@ -1766,6 +1935,10 @@ final class CollabSessionManager: @unchecked Sendable {
         s.localDeviceId = me
         s.isRecording = session != nil
         s.isMuted = isMuted
+        s.isRoomPaused = isRoomPaused
+        s.pausedByName = isRoomPaused ? activePauseEvent?.pausedBy : nil
+        s.pausedAtSessionSeconds = isRoomPaused ? activePauseEvent?.pausedAtSessionSeconds : nil
+        s.pauseEvents = pauseEvents
         switch role {
         case .idle: s.phase = .idle
         case .hosting: s.phase = .hosting

@@ -463,6 +463,8 @@ final class MeetingController: @unchecked Sendable {
 
     private(set) var isRecording = false
     private(set) var isPaused = false
+    private var activeSoloPauseEvent: MeetingPauseEvent?
+    var localDisplayName: String = "You"
     private var isResumedSession = false
     private(set) var isFinalizing = false
     private(set) var isSettingUpModels = false
@@ -558,6 +560,7 @@ final class MeetingController: @unchecked Sendable {
         let preRollSec = Double(initialMicSamples.count) / MeetingRecorder.targetSampleRate
         isRecording = true
         isPaused = false
+        activeSoloPauseEvent = nil
         isResumedSession = false
         activeSessionID = started.id
         activeTitle = started.title
@@ -612,6 +615,7 @@ final class MeetingController: @unchecked Sendable {
         )
         isRecording = true
         isPaused = false
+        activeSoloPauseEvent = nil
         isResumedSession = true
         activeSessionID = resumed.id
         activeTitle = resumed.title
@@ -690,12 +694,17 @@ final class MeetingController: @unchecked Sendable {
     }
 
     func setPaused(_ paused: Bool) {
-        // In a room the shared timeline must keep running: Pause becomes "mute my mic".
+        guard isRecording else { return }
         if isInCollabRoom {
-            setCollabMuted(paused)
+            // In a collaborative room, any participant can pause or resume recording for everyone.
+            // Audio capture keeps its hardware clock running while sourceZeroGate silences mic & sys.
+            collabManager?.setRoomPaused(paused)
             return
         }
-        guard isRecording, isPaused != paused else { return }
+        guard isPaused != paused else { return }
+        let atSec = recorder.elapsedSeconds
+        let wallNow = ISO8601DateFormatter().string(from: Date())
+        let actor = localDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "You" : localDisplayName
         recorder.setPaused(paused)
         isPaused = paused
         elapsedSeconds = recorder.elapsedSeconds
@@ -706,15 +715,32 @@ final class MeetingController: @unchecked Sendable {
             previewSysRing.reset()
             previewMicRing.reset()
             previewLock.unlock()
+            let ev = MeetingPauseEvent(
+                pausedBy: actor,
+                pausedAtSessionSeconds: atSec,
+                pausedAt: wallNow)
+            activeSoloPauseEvent = ev
+            if let dir = recorder.activeSessionDirectory {
+                try? MeetingStore.appendManifestEvent(.pauseEvent(ev), in: dir)
+            }
             statusMessage = "Paused"
         } else {
+            if var ev = activeSoloPauseEvent {
+                ev.resumedBy = actor
+                ev.resumedAtSessionSeconds = max(ev.pausedAtSessionSeconds, atSec)
+                ev.resumedAt = wallNow
+                activeSoloPauseEvent = nil
+                if let dir = recorder.activeSessionDirectory {
+                    try? MeetingStore.appendManifestEvent(.pauseEvent(ev), in: dir)
+                }
+            }
             statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
         }
         onStateChange?()
     }
 
     func togglePause() {
-        setPaused(isInCollabRoom ? !isCollabMuted : !isPaused)
+        setPaused(!isPaused)
     }
 
     // MARK: - Collaborative Room Controls
@@ -723,6 +749,7 @@ final class MeetingController: @unchecked Sendable {
         refreshBusyIds()
         isCollabMuted = false
         recorder.sourceZeroGate.setMuted(false)
+        recorder.sourceZeroGate.setRoomPaused(false)
         recorder.sourceZeroGate.setArmed(false)
         guard let manager = collabManager, let dir = recorder.activeSessionDirectory else {
             recorder.onCapturedPCM = nil
@@ -735,18 +762,38 @@ final class MeetingController: @unchecked Sendable {
             sessionId: sessionId, directory: dir, originNanos: recorder.sessionOriginMonotonicNanos, startedAt: Date())
     }
 
-    /// Engine → controller (main thread): arms source-zeroing only while in a live room.
+    /// Engine → controller (main thread): arms source-zeroing and mirrors shared room pause state.
     func collabSnapshotChanged(_ snapshot: CollabRoomSnapshot) {
         let wasLive = collabSnapshot.isInLiveRoom
+        let wasRoomPaused = collabSnapshot.isRoomPaused
         collabSnapshot = snapshot
         recorder.sourceZeroGate.setArmed(isRecording && snapshot.isInLiveRoom)
-        if wasLive != snapshot.isInLiveRoom {
-            if snapshot.isInLiveRoom && isPaused {
+        recorder.sourceZeroGate.setRoomPaused(isRecording && snapshot.isInLiveRoom && snapshot.isRoomPaused)
+        if snapshot.isInLiveRoom {
+            if !wasLive && recorder.isPaused {
                 recorder.setPaused(false)
-                isPaused = false
+                activeSoloPauseEvent = nil
             }
+            isPaused = snapshot.isRoomPaused
+            if snapshot.isRoomPaused {
+                activePreviewTask?.cancel()
+                activePreviewTask = nil
+                previewLock.lock()
+                previewSysRing.reset()
+                previewMicRing.reset()
+                previewLock.unlock()
+                let who = snapshot.pausedByName ?? "Someone"
+                statusMessage = isRecording ? "Paused by \(who)" : statusMessage
+            } else if wasRoomPaused || !wasLive {
+                statusMessage = isRecording ? "Recording room" : statusMessage
+            }
+            if wasLive != snapshot.isInLiveRoom || wasRoomPaused != snapshot.isRoomPaused {
+                onStateChange?()
+            }
+        } else if wasLive {
+            isPaused = recorder.isPaused
             statusMessage = isRecording
-                ? (snapshot.isInLiveRoom ? "Recording room" : "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))")
+                ? "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
                 : statusMessage
             onStateChange?()
         }
@@ -802,7 +849,9 @@ final class MeetingController: @unchecked Sendable {
         // Stop capture first: its final drain reaches the room engine before we leave/end, so
         // the last words still stream to the host and standby.
         let stoppedResult = recorder.stop(pendingExcludedSpanStart: pendingExcludedSpanStart)
+        recorder.sourceZeroGate.setRoomPaused(false)
         recorder.sourceZeroGate.setArmed(false)
+        activeSoloPauseEvent = nil
         if let manager = collabManager {
             switch collabSnapshot.phase {
             case .hosting: manager.endRoom()

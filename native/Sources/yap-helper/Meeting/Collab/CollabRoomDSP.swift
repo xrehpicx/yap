@@ -13,13 +13,19 @@ final class CollabSourceZeroGate: @unchecked Sendable {
     private let lock = NSLock()
     private var muted = false
     private var dictating = false
+    private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
+    private var roomPauseHoldUntilUptime: TimeInterval = 0
     /// Only rooms zero at the source; solo meetings keep their existing exclude-at-finalize behavior.
     private var armed = false
 
     func setArmed(_ on: Bool) {
         lock.lock()
         armed = on
+        if !on {
+            roomPaused = false
+            roomPauseHoldUntilUptime = 0
+        }
         lock.unlock()
     }
 
@@ -37,16 +43,44 @@ final class CollabSourceZeroGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setRoomPaused(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        if roomPaused && !on {
+            let until = now + Self.releaseHoldSeconds
+            holdUntilUptime = max(holdUntilUptime, until)
+            roomPauseHoldUntilUptime = max(roomPauseHoldUntilUptime, until)
+        }
+        roomPaused = on
+        lock.unlock()
+    }
+
     func shouldZero(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return armed && (muted || dictating || now < holdUntilUptime)
+        return armed && (muted || dictating || roomPaused || now < holdUntilUptime)
+    }
+
+    func shouldZeroForRoomPause(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return armed && (roomPaused || now < roomPauseHoldUntilUptime)
     }
 
     /// Zeroes `samples` in place when the gate is closed. Returns true if it zeroed them.
     @discardableResult
     func apply(_ samples: inout [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard !samples.isEmpty, shouldZero(now: now) else { return false }
+        samples.withUnsafeMutableBufferPointer { buf in
+            vDSP_vclr(buf.baseAddress!, 1, vDSP_Length(buf.count))
+        }
+        return true
+    }
+
+    /// Zeroes `samples` in place while the whole room is paused (used on system audio so a room
+    /// pause silences both mic and call audio without stopping clock sync).
+    @discardableResult
+    func applyRoomPause(_ samples: inout [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard !samples.isEmpty, shouldZeroForRoomPause(now: now) else { return false }
         samples.withUnsafeMutableBufferPointer { buf in
             vDSP_vclr(buf.baseAddress!, 1, vDSP_Length(buf.count))
         }

@@ -165,6 +165,8 @@ enum VoiceprintSyncEngine {
         guard card.modelVersion == SpeakerVoiceprintStore.currentModelVersion else { return .incompatible }
         let unit = SpeakerVoiceprintStore.normalize(card.centroid)
         if let same = local.first(where: { $0.name.caseInsensitiveCompare(card.name) == .orderedSame }) {
+            let syncId = "sync-" + card.id.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(64)
+            if same.samples.contains(where: { $0.id == String(syncId) }) { return .upToDate }
             let best = bestSimilarity(unit, to: same)
             if let best, best >= sameVoiceCosine { return .upToDate }
             return .addsSample(localName: same.name)

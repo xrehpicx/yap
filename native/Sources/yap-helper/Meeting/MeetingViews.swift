@@ -192,6 +192,12 @@ struct HomeNotetakerView: View {
     @State private var copiedMeetingFeedback = false
     @State private var pendingDeleteSession: MeetingSessionRecord? = nil
     @State private var pendingRetranscribeId: String? = nil
+    @State private var isCombiningMeetings = false
+    @State private var selectedCombineIds: Set<String> = []
+    @State private var combineTitle = ""
+    @State private var combineTrashOriginals = false
+    @State private var isRunningCombine = false
+    @State private var combineErrorMessage: String? = nil
     @State private var hoveredMeetingId: String? = nil
     @State private var hoveredSegmentId: String? = nil
     /// Transcript turn highlighted after clicking a moment's `[14:22]`.
@@ -454,6 +460,27 @@ struct HomeNotetakerView: View {
                                 .lineLimit(1)
                         }
                     }
+                    if savedSessions.filter({ $0.status == .completed }).count >= 2 {
+                        Button {
+                            if isCombiningMeetings {
+                                exitCombineMode()
+                            } else {
+                                isCombiningMeetings = true
+                                selectedCombineIds = []
+                                combineTitle = ""
+                                combineErrorMessage = nil
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(isCombiningMeetings ? "Done" : "Combine")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: isCombiningMeetings))
+                        .help("Combine 2 or more meetings into one longer meeting")
+                    }
                     Button {
                         openSpeakerProfilesList(returnToMeetingId: nil)
                     } label: {
@@ -474,6 +501,12 @@ struct HomeNotetakerView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
+
+                if isCombiningMeetings {
+                    combineMeetingsBar(savedSessions: savedSessions)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -664,26 +697,161 @@ struct HomeNotetakerView: View {
         .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.06), radius: 6, y: 2)
     }
 
+    private func combineMeetingsBar(savedSessions: [MeetingSessionRecord]) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let selected = savedSessions.filter { selectedCombineIds.contains($0.id) && $0.status == .completed }
+        let totalDuration = selected.reduce(0.0) { $0 + $1.durationSeconds }
+        let canCombine = selected.count >= 2 && !isRunningCombine
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.merge")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                if selected.isEmpty {
+                    Text("Select 2 or more meetings to combine")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                } else if selected.count == 1 {
+                    Text("1 selected · pick at least 1 more")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                } else {
+                    Text("\(selected.count) meetings · \(MeetingFormatting.clock(totalDuration)) total")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                Spacer(minLength: 4)
+                Button("Cancel") { exitCombineMode() }
+                    .buttonStyle(QuietButtonStyle())
+                    .disabled(isRunningCombine)
+                Button {
+                    runCombineSelectedMeetings()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRunningCombine {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(isRunningCombine ? "Combining…" : "Combine")
+                    }
+                }
+                .buttonStyle(MatteButtonStyle(prominent: true))
+                .disabled(!canCombine)
+            }
+
+            HStack(spacing: 8) {
+                StablePlaceholderTextField(
+                    placeholder: "Combined title (auto-generated if blank)",
+                    text: $combineTitle,
+                    font: .system(size: 11.5)
+                )
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .fill(Surface.control(scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                )
+
+                Button {
+                    combineTrashOriginals.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: combineTrashOriginals ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(combineTrashOriginals ? Palette.accent : .secondary)
+                        Text("Trash originals")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Move the original meetings to Trash after combining (otherwise originals are kept)")
+            }
+
+            if let err = combineErrorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+    }
+
+    private func exitCombineMode() {
+        isCombiningMeetings = false
+        selectedCombineIds = []
+        combineTitle = ""
+        combineErrorMessage = nil
+        isRunningCombine = false
+    }
+
+    private func runCombineSelectedMeetings() {
+        let ids = Array(selectedCombineIds)
+        guard ids.count >= 2, !isRunningCombine else { return }
+        isRunningCombine = true
+        combineErrorMessage = nil
+        let customTitle = combineTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.onCombineMeetings?(
+            ids,
+            customTitle.isEmpty ? nil : customTitle,
+            combineTrashOriginals
+        ) { result in
+            isRunningCombine = false
+            switch result {
+            case .success:
+                exitCombineMode()
+            case .failure(let error):
+                combineErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func meetingLibraryRow(
         _ session: MeetingSessionRecord,
         match: MeetingStore.SearchMatch? = nil,
         query: String = ""
     ) -> some View {
         let hovered = hoveredMeetingId == session.id
+        let isEligibleForCombine = session.status == .completed
+        let isSelectedForCombine = isCombiningMeetings && selectedCombineIds.contains(session.id)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let stamp = MeetingFormatting.shortDateTime(session.createdAt)
         return Button {
-            openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
+            if isCombiningMeetings {
+                guard isEligibleForCombine else { return }
+                if selectedCombineIds.contains(session.id) {
+                    selectedCombineIds.remove(session.id)
+                } else {
+                    selectedCombineIds.insert(session.id)
+                }
+            } else {
+                openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
+            }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Surface.control(scheme))
-                    )
+                if isCombiningMeetings {
+                    Image(systemName: isSelectedForCombine ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isSelectedForCombine ? Palette.accent : .secondary.opacity(0.6))
+                        .frame(width: 24, height: 24)
+                } else {
+                    Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                }
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
@@ -731,19 +899,31 @@ struct HomeNotetakerView: View {
 
                 Spacer(minLength: 4)
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .opacity(hovered ? 1 : 0.45)
+                if !isCombiningMeetings {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .opacity(hovered ? 1 : 0.45)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
-                shape.fill(hovered ? Surface.wash(scheme) : Color.clear)
+                shape.fill(
+                    isSelectedForCombine
+                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
+                        : (hovered ? Surface.wash(scheme) : Color.clear)
+                )
             )
             .overlay(
-                shape.strokeBorder(hovered ? Surface.faintHairline(scheme) : Color.clear, lineWidth: 0.5)
+                shape.strokeBorder(
+                    isSelectedForCombine
+                        ? Palette.accent.opacity(0.45)
+                        : (hovered ? Surface.faintHairline(scheme) : Color.clear),
+                    lineWidth: isSelectedForCombine ? 0.75 : 0.5
+                )
             )
+            .opacity(isCombiningMeetings && !isEligibleForCombine ? 0.45 : 1)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -755,6 +935,14 @@ struct HomeNotetakerView: View {
                     store.onResumeMeeting?(session.id)
                 }
                 .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                if session.status == .completed {
+                    Button("Combine with Another Meeting…") {
+                        isCombiningMeetings = true
+                        selectedCombineIds = [session.id]
+                        combineTitle = ""
+                        combineErrorMessage = nil
+                    }
+                }
                 if session.status == .interrupted || session.status == .failed {
                     Button("Recover & Transcribe") {
                         store.onRefinalizeMeeting?(session.id)
@@ -837,9 +1025,16 @@ struct HomeNotetakerView: View {
                         .fill(badgeTint)
                         .frame(width: 6.5, height: 6.5)
                     if store.isMeetingPaused {
-                        Text("Paused · \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                        let pausedLabel: String = {
+                            if store.collabRoom.isInLiveRoom, let who = store.collabRoom.pausedByName, !who.isEmpty {
+                                return "Paused by \(who) · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
+                            }
+                            return "Paused · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
+                        }()
+                        Text(pausedLabel)
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(Color.orange)
+                            .lineLimit(1)
                     } else {
                         Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
@@ -856,40 +1051,42 @@ struct HomeNotetakerView: View {
                     liveLevelMeters
                 }
 
-                if !store.collabRoom.isInLiveRoom {
-                    Button {
-                        store.onTogglePauseMeeting?()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(store.isMeetingPaused ? "Resume" : "Pause")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(
-                                    store.isMeetingPaused
-                                        ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
-                                        : Surface.control(scheme)
-                                )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(
-                                    store.isMeetingPaused
-                                        ? Color.orange.opacity(0.45)
-                                        : Surface.hairline(scheme),
-                                    lineWidth: 0.6
-                                )
-                        )
+                Button {
+                    store.onTogglePauseMeeting?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(store.isMeetingPaused ? "Resume" : "Pause")
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
-                    .help(store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
+                    .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
+                    .padding(.horizontal, 9)
+                    .frame(height: 25)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                store.isMeetingPaused
+                                    ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
+                                    : Surface.control(scheme)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                store.isMeetingPaused
+                                    ? Color.orange.opacity(0.45)
+                                    : Surface.hairline(scheme),
+                                lineWidth: 0.6
+                            )
+                    )
                 }
+                .buttonStyle(.plain)
+                .help(
+                    store.collabRoom.isInLiveRoom
+                        ? (store.isMeetingPaused ? "Resume recording for everyone in the room" : "Pause recording for everyone in the room")
+                        : (store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
+                )
 
                 Button {
                     store.onStopMeeting?()
@@ -1028,7 +1225,7 @@ struct HomeNotetakerView: View {
                         placeholder: "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
                     )
                     Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Button {
                             store.activeMeetingNotes = MeetingStore.appendingTimestampLine(
                                 clock: MeetingFormatting.clock(store.meetingElapsedSeconds), to: store.activeMeetingNotes)
@@ -1054,11 +1251,7 @@ struct HomeNotetakerView: View {
                         }
                         .buttonStyle(ChipButtonStyle(selected: false))
                         .help("Bookmark this moment; Yap drafts a one-line note from what was said")
-                        Text("Synced with floating Quick Notes")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                        Spacer()
+                        Spacer(minLength: 8)
                         HStack(spacing: 5) {
                             Text(store.hotkeyDisplay)
                                 .font(.system(size: 9.5, weight: .semibold, design: .rounded))
@@ -1073,12 +1266,12 @@ struct HomeNotetakerView: View {
                                         .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
                                 )
                             Text("Dictate a note")
-                                .font(.system(size: 10))
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 28)
+                    .frame(height: 38)
                 }
             } else {
                 ScrollViewReader { proxy in
@@ -1198,6 +1391,16 @@ struct HomeNotetakerView: View {
                         store.onResumeMeeting?(doc.id)
                     }
                     .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                    if store.meetingSessions.filter({ $0.status == .completed }).count >= 2 {
+                        Button("Combine with Another Meeting…") {
+                            let currentId = doc.id
+                            closeMeetingDetail()
+                            isCombiningMeetings = true
+                            selectedCombineIds = [currentId]
+                            combineTitle = ""
+                            combineErrorMessage = nil
+                        }
+                    }
                     if MeetingTitleGenerator.isAvailable {
                         Button("Generate Title") {
                             store.onGenerateMeetingTitle?(doc.id)
@@ -1552,7 +1755,8 @@ struct HomeNotetakerView: View {
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
                 // Full-width scrollable transcript turns
-                if filteredSegments.isEmpty {
+                let visiblePauseEvents = (query.isEmpty && selectedSpeakerFilter == nil) ? doc.pauseEvents : []
+                if filteredSegments.isEmpty && visiblePauseEvents.isEmpty {
                     VStack(spacing: 6) {
                         Spacer()
                         Text("No matching turns")
@@ -1570,34 +1774,66 @@ struct HomeNotetakerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || audioPlayer.currentTime > 0)
-                    let activeSegmentId = playbackActive
+                    let activeSegmentIds: Set<String> = playbackActive
+                        ? MeetingAudioPlayer.activeSegmentIDs(in: filteredSegments, at: audioPlayer.currentTime)
+                        : []
+                    let primaryActiveSegmentId = playbackActive
                         ? MeetingAudioPlayer.activeSegmentID(in: filteredSegments, at: audioPlayer.currentTime)
                         : nil
+                    let displayBlocks = Self.groupTranscriptBlocks(filteredSegments, pauseEvents: visiblePauseEvents)
+                    let blockIdForSegment: [String: String] = {
+                        var map: [String: String] = [:]
+                        for block in displayBlocks {
+                            switch block {
+                            case .single(let seg): map[seg.id] = block.id
+                            case .overlap(let id, let group):
+                                for seg in group { map[seg.id] = id }
+                            case .pause:
+                                break
+                            }
+                        }
+                        return map
+                    }()
 
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(filteredSegments) { seg in
-                                    transcriptTurnRow(
-                                        doc: doc, seg: seg,
-                                        isPlayingTurn: activeSegmentId == seg.id || momentHighlightSegmentId == seg.id)
-                                        .id(seg.id)
+                                ForEach(displayBlocks) { block in
+                                    switch block {
+                                    case .single(let seg):
+                                        transcriptTurnRow(
+                                            doc: doc, seg: seg,
+                                            isPlayingTurn: activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id)
+                                            .id(block.id)
+                                    case .overlap(_, let group):
+                                        overlapClusterCard(
+                                            doc: doc,
+                                            segments: group,
+                                            activeSegmentIds: activeSegmentIds,
+                                            momentHighlightSegmentId: momentHighlightSegmentId)
+                                            .id(block.id)
+                                    case .pause(let ev):
+                                        pauseAuditRow(ev)
+                                            .id(block.id)
+                                    }
                                 }
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 10)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onChange(of: activeSegmentId) { _, newId in
+                        .onChange(of: primaryActiveSegmentId) { _, newId in
                             guard audioPlayer.isPlaying, let newId else { return }
+                            let target = blockIdForSegment[newId] ?? newId
                             withAnimation(.easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(newId, anchor: .center)
+                                proxy.scrollTo(target, anchor: .center)
                             }
                         }
                         .onChange(of: momentHighlightSegmentId) { _, newId in
                             guard let newId else { return }
+                            let target = blockIdForSegment[newId] ?? newId
                             withAnimation(.easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(newId, anchor: .center)
+                                proxy.scrollTo(target, anchor: .center)
                             }
                         }
                         .onAppear {
@@ -2970,10 +3206,208 @@ struct HomeNotetakerView: View {
         store.selectMeeting(id: nil)
     }
 
+    private enum TranscriptDisplayBlock: Identifiable {
+        case single(MeetingSegment)
+        case overlap(id: String, segments: [MeetingSegment])
+        case pause(MeetingPauseEvent)
+
+        var id: String {
+            switch self {
+            case .single(let seg): return seg.id
+            case .overlap(let id, _): return id
+            case .pause(let ev): return "pause-\(ev.id)"
+            }
+        }
+
+        var sortTime: Double {
+            switch self {
+            case .single(let seg): return seg.start
+            case .overlap(_, let segs): return segs.first?.start ?? 0
+            case .pause(let ev): return ev.pausedAtSessionSeconds
+            }
+        }
+    }
+
+    /// Groups consecutive turns from distinct speakers that genuinely overlap in time into a single
+    /// simultaneous-speech cluster (capped in span/size so lively meetings never collapse into one card),
+    /// and interleaves any pause/resume audit markers chronologically.
+    private static func groupTranscriptBlocks(
+        _ segments: [MeetingSegment],
+        pauseEvents: [MeetingPauseEvent] = []
+    ) -> [TranscriptDisplayBlock] {
+        var blocks: [TranscriptDisplayBlock] = []
+        var i = 0
+        while i < segments.count {
+            let anchorStart = segments[i].start
+            var cluster = [segments[i]]
+            var clusterEnd = segments[i].end
+            var j = i + 1
+            while j < segments.count
+                && cluster.count < 6
+                && segments[j].start < clusterEnd - 0.08
+                && (segments[j].end - anchorStart) <= 18.0
+            {
+                cluster.append(segments[j])
+                clusterEnd = max(clusterEnd, segments[j].end)
+                j += 1
+            }
+            let distinctSpeakers = Set(cluster.map(\.speakerId))
+            if cluster.count >= 2 && distinctSpeakers.count >= 2 {
+                blocks.append(.overlap(id: "ov-" + cluster[0].id, segments: cluster))
+            } else {
+                for seg in cluster {
+                    blocks.append(.single(seg))
+                }
+            }
+            i = j
+        }
+        guard !pauseEvents.isEmpty else { return blocks }
+        var combined: [(time: Double, order: Int, block: TranscriptDisplayBlock)] = blocks.enumerated().map {
+            ($1.sortTime, $0 * 2, $1)
+        }
+        for (idx, ev) in pauseEvents.enumerated() {
+            combined.append((ev.pausedAtSessionSeconds, idx * 2 + 1, .pause(ev)))
+        }
+        combined.sort {
+            if abs($0.time - $1.time) > 1e-4 { return $0.time < $1.time }
+            return $0.order < $1.order
+        }
+        return combined.map(\.block)
+    }
+
+    private func pauseAuditRow(_ ev: MeetingPauseEvent) -> some View {
+        let startClock = MeetingFormatting.clock(ev.pausedAtSessionSeconds)
+        let pausedWall = MeetingFormatting.shortTime(ev.pausedAt)
+        let summaryText: String
+        let tooltipText: String
+        if let endSec = ev.resumedAtSessionSeconds, let resumedBy = ev.resumedBy {
+            let endClock = MeetingFormatting.clock(endSec)
+            let resumedWall = ev.resumedAt.map(MeetingFormatting.shortTime) ?? ""
+            summaryText = "Paused by \(ev.pausedBy) at \(startClock) · Resumed by \(resumedBy) at \(endClock)"
+            var tipParts = ["Paused by \(ev.pausedBy) at \(startClock)" + (pausedWall.isEmpty ? "" : " (\(pausedWall))")]
+            tipParts.append("Resumed by \(resumedBy) at \(endClock)" + (resumedWall.isEmpty ? "" : " (\(resumedWall))"))
+            if let dur = ev.durationSeconds, dur >= 1 {
+                tipParts.append("Duration \(MeetingFormatting.clock(dur))")
+            }
+            tooltipText = tipParts.joined(separator: " · ")
+        } else {
+            summaryText = "Paused by \(ev.pausedBy) at \(startClock) · Ended while paused"
+            tooltipText = "Paused by \(ev.pausedBy) at \(startClock)" + (pausedWall.isEmpty ? "" : " (\(pausedWall))")
+        }
+
+        return HStack(spacing: 8) {
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+            HStack(spacing: 5) {
+                Image(systemName: "pause.circle")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.accent.opacity(0.85))
+                Text(summaryText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(Capsule().fill(Surface.control(scheme)))
+            .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+            .help(tooltipText)
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+    }
+
+    private func overlapClusterCard(
+        doc: MeetingTranscriptDocument,
+        segments: [MeetingSegment],
+        activeSegmentIds: Set<String>,
+        momentHighlightSegmentId: String?
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let spanStart = segments.map(\.start).min() ?? 0
+        let spanEnd = segments.map(\.end).max() ?? spanStart
+        var seenSpeakers: [String] = []
+        for s in segments where !seenSpeakers.contains(s.speakerId) {
+            seenSpeakers.append(s.speakerId)
+        }
+        let anyPlaying = segments.contains { activeSegmentIds.contains($0.id) || $0.id == momentHighlightSegmentId }
+
+        return HStack(spacing: 0) {
+            Rectangle()
+                .fill(anyPlaying ? Palette.accent.opacity(0.85) : Palette.accent.opacity(0.42))
+                .frame(width: 2.5)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.wave.2")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent.opacity(0.85))
+                    Text("Overlapping")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("\(MeetingFormatting.clock(spanStart))–\(MeetingFormatting.clock(spanEnd))")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 6)
+                    HStack(spacing: 6) {
+                        ForEach(seenSpeakers, id: \.self) { spkId in
+                            let spkIdx = doc.speakers.firstIndex(where: { $0.id == spkId }) ?? 0
+                            let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
+                            let label = doc.resolvedLabel(for: spkId)
+                            let color = speakerColor(forLabel: label, fallbackIndex: spkIdx, isYou: isYou)
+                            HStack(spacing: 3.5) {
+                                Circle().fill(color).frame(width: 5, height: 5)
+                                Text(label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Surface.control(scheme).opacity(0.55))
+
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(segments.enumerated()), id: \.element.id) { idx, seg in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(Surface.faintHairline(scheme))
+                                .frame(height: 0.5)
+                                .padding(.leading, 14)
+                        }
+                        transcriptTurnRow(
+                            doc: doc,
+                            seg: seg,
+                            isPlayingTurn: activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id,
+                            insideOverlapGroup: true
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .background(shape.fill(Surface.card(scheme)))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+    }
+
     private func transcriptTurnRow(
         doc: MeetingTranscriptDocument,
         seg: MeetingSegment,
-        isPlayingTurn: Bool
+        isPlayingTurn: Bool,
+        insideOverlapGroup: Bool = false
     ) -> some View {
         let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
         let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
@@ -3084,7 +3518,7 @@ struct HomeNotetakerView: View {
                     .disabled(!audioPlayer.isAvailable)
                     .help(audioPlayer.isAvailable ? "Play audio from \(MeetingFormatting.clock(seg.start))" : "")
 
-                    if seg.isOverlap {
+                    if seg.isOverlap && !insideOverlapGroup {
                         statusPill("overlap", color: .orange)
                     }
                     Spacer()

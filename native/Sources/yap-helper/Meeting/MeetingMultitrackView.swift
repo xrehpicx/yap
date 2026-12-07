@@ -760,7 +760,11 @@ struct MeetingLiveTranscriptRail: View {
                 Circle()
                     .fill(store.isMeetingPaused ? Color.orange : Color.green)
                     .frame(width: 6, height: 6)
-                Text(store.isMeetingPaused ? "Paused — audio muted cleanly" : "Full diarization runs on Stop")
+                Text(
+                    store.isMeetingPaused
+                        ? (store.collabRoom.pausedByName.map { "Paused by \($0)" } ?? "Paused — audio muted cleanly")
+                        : "Full diarization runs on Stop"
+                )
                     .font(.system(size: 10))
                     .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.secondary)
                     .lineLimit(1)

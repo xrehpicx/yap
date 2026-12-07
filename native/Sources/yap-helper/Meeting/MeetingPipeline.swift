@@ -2005,6 +2005,7 @@ enum MeetingFinalizer {
         var micAnchors: [MeetingTimeAnchor] = []
         var sysAnchors: [MeetingTimeAnchor] = []
         var dictationSpans: [(start: Double, end: Double)] = []
+        var rawPauseEvents: [MeetingPauseEvent] = []
         var speakerRenames: [String: String] = [:]
 
         for ev in events {
@@ -2026,6 +2027,8 @@ enum MeetingFinalizer {
                 speakerRenames[spk] = name
             case .sessionEnd(let end, _):
                 endedAt = end
+            case .pauseEvent(let ev):
+                rawPauseEvents.append(ev)
             case .gap:
                 break
             case .collabStarted, .peerJoined, .peerLeft, .hostHandoff, .peerMuteSpan,
@@ -2078,6 +2081,7 @@ enum MeetingFinalizer {
         doc.createdAt = createdAt
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
+        doc.pauseEvents = MeetingPauseEvent.merge(rawPauseEvents)
 
         // Detect non-voice background/reaction sound events via local Core ML CED-Tiny (AudioSet-527).
         if MeetingSoundEventDetector.shared.isAvailable {

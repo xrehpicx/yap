@@ -16,6 +16,7 @@ struct MeetingCollabSessionLayout {
     var exclusions: [MeetingMultiMicFusion.Exclusion]
     var speakerRenames: [String: String]
     var peerTimelines: [CollabEpochTimeline]
+    var pauseEvents: [MeetingPauseEvent] = []
 
     var localDeviceId: String { collab.localDeviceId.lowercased() }
 
@@ -77,6 +78,7 @@ struct MeetingCollabSessionLayout {
         var clockAnchors: [String: [MeetingClockSyncAnchor]] = [:]
         var muteSpans: [(deviceId: String, start: Double, end: Double)] = []
         var privateSpans: [(start: Double, end: Double)] = []
+        var rawPauseEvents: [MeetingPauseEvent] = []
         var renames: [String: String] = [:]
 
         for ev in events {
@@ -113,6 +115,8 @@ struct MeetingCollabSessionLayout {
             case .peerChunk(let rec):
                 guard let pid = rec.validatedPeerId else { continue }
                 peerChunks[pid, default: [:]][rec.channel, default: []].append(rec)
+            case .pauseEvent(let ev):
+                rawPauseEvents.append(ev)
             case .gap, .peerLeft, .hostHandoff:
                 break
             }
@@ -202,8 +206,14 @@ struct MeetingCollabSessionLayout {
             }
         }
 
+        let pauseEvents = MeetingPauseEvent.merge(rawPauseEvents)
         var exclusions: [MeetingMultiMicFusion.Exclusion] = privateSpans.map {
             .init(trackIds: nil, startSeconds: $0.start, endSeconds: $0.end)
+        }
+        for ev in pauseEvents {
+            if let endSec = ev.resumedAtSessionSeconds, endSec > ev.pausedAtSessionSeconds {
+                exclusions.append(.init(trackIds: nil, startSeconds: ev.pausedAtSessionSeconds, endSeconds: endSec))
+            }
         }
         for span in muteSpans {
             let ids = Set(room.filter { $0.ownerDeviceId == span.deviceId }.map(\.id))
@@ -214,7 +224,8 @@ struct MeetingCollabSessionLayout {
         return MeetingCollabSessionLayout(
             sessionID: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
             languageMode: languageMode, collab: info, roomTracks: room, systemTracks: system,
-            exclusions: exclusions, speakerRenames: renames, peerTimelines: timelines)
+            exclusions: exclusions, speakerRenames: renames, peerTimelines: timelines,
+            pauseEvents: pauseEvents)
     }
 
     /// This Mac's own `mic/` or `sys/` chunks, mapped through the chunk anchors (OLS, unclamped).
@@ -380,19 +391,27 @@ extension MeetingFinalizer {
         var doc = MeetingTranscriptDocument(
             id: layout.sessionID, title: layout.title, createdAt: layout.createdAt, endedAt: layout.endedAt,
             status: .completed, captureMode: layout.systemTracks.isEmpty ? .singleMic : .dualChannel,
-            languageMode: layout.languageMode, collab: layout.collab)
+            languageMode: layout.languageMode, pauseEvents: layout.pauseEvents, collab: layout.collab)
 
         guard let grid = MeetingMultiMicFusion.makeGrid(tracks: layout.roomTracks + layout.systemTracks, config: fusionConfig) else {
             try MeetingStore.saveTranscript(doc, in: sessionDir)
             return doc
         }
+        // Any pause still open when recording ended excludes audio through the end of the grid.
+        var allExclusions = layout.exclusions
+        let gridEnd = grid.originSeconds + grid.durationSeconds
+        for ev in layout.pauseEvents where ev.resumedAtSessionSeconds == nil {
+            if gridEnd > ev.pausedAtSessionSeconds {
+                allExclusions.append(.init(trackIds: nil, startSeconds: ev.pausedAtSessionSeconds, endSeconds: gridEnd))
+            }
+        }
         progress?("Analyzing room mics & call audio…")
         let analysis = MeetingMultiMicFusion.analyze(
             room: layout.roomTracks, system: layout.systemTracks, grid: grid,
-            exclusions: layout.exclusions, config: fusionConfig)
+            exclusions: allExclusions, config: fusionConfig)
         let result = try await MeetingMultiMicFusion.transcribe(
             room: layout.roomTracks, system: layout.systemTracks, analysis: analysis,
-            participants: participants, exclusions: layout.exclusions,
+            participants: participants, exclusions: allExclusions,
             asr: asrProvider, embedder: embedProvider, diarizer: diarizeProvider,
             config: fusionConfig, progress: progress)
 
@@ -403,6 +422,14 @@ extension MeetingFinalizer {
             var c = w
             c.start -= shift
             c.end -= shift
+            return c
+        }
+        doc.pauseEvents = layout.pauseEvents.map { ev in
+            var c = ev
+            c.pausedAtSessionSeconds = max(0, ev.pausedAtSessionSeconds - shift)
+            if let endSec = ev.resumedAtSessionSeconds {
+                c.resumedAtSessionSeconds = max(c.pausedAtSessionSeconds, endSec - shift)
+            }
             return c
         }
 

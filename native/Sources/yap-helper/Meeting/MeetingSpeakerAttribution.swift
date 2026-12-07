@@ -388,6 +388,46 @@ enum MeetingSpeakerAttribution {
         let tokens = ordered.map { $0.words.map { normalizeToken($0.text) } }
         var keep = ordered.map { [Bool](repeating: true, count: $0.words.count) }
 
+        // Step 1: Same-speaker cross-track deduplication.
+        // A single person cannot speak two different transcripts at the same instant across two mics.
+        // Whenever two tracks emit words attributed to the same `speakerId` at overlapping times,
+        // the track owned by that speaker (or, failing that, the higher-SNR track) wins unconditionally,
+        // preventing garbled word-by-word interleaving when far-field bleed mishears a word differently.
+        func trackPriority(index: Int, forSpeaker speakerId: String) -> (Int, Float) {
+            let t = ordered[index]
+            let owns = (t.speakerId == speakerId) ? 1 : 0
+            return (owns, t.meanSNR)
+        }
+        for a in ordered.indices {
+            let aw = ordered[a].words
+            guard !aw.isEmpty else { continue }
+            for b in ordered.indices where b != a {
+                let bw = ordered[b].words
+                guard !bw.isEmpty else { continue }
+                var j0 = 0
+                for i in aw.indices where keep[a][i] {
+                    let w = aw[i]
+                    let pa = trackPriority(index: a, forSpeaker: w.speakerId)
+                    let pb = trackPriority(index: b, forSpeaker: w.speakerId)
+                    // Only let `b` suppress `a` if `b` strictly outranks `a` for this speaker (tie-break by index).
+                    let bWins = (pb.0 != pa.0) ? (pb.0 > pa.0) : (pb.1 != pa.1 ? pb.1 > pa.1 : b < a)
+                    guard bWins else { continue }
+                    let winStart = w.start - echoWindowSeconds
+                    let winEnd = w.end + echoWindowSeconds
+                    while j0 < bw.count, bw[j0].end < winStart { j0 += 1 }
+                    var j = j0
+                    while j < bw.count, bw[j].start <= winEnd {
+                        if bw[j].speakerId == w.speakerId {
+                            keep[a][i] = false
+                            break
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+
+        // Step 2: Cross-speaker lexical echo deduplication.
         for lo in ordered.indices {
             let lw = ordered[lo].words
             let lt = tokens[lo]
@@ -397,14 +437,15 @@ enum MeetingSpeakerAttribution {
                 let ht = tokens[hi]
                 guard hw.count >= run else { continue }
                 var j0 = 0
-                for i in lw.indices where !lt[i].isEmpty {
+                for i in lw.indices where keep[lo][i] && !lt[i].isEmpty {
                     // Advance the window start on the (sorted) reference track.
                     while j0 < hw.count, hw[j0].start < lw[i].start - echoWindowSeconds { j0 += 1 }
                     var j = j0
                     while j < hw.count, hw[j].start <= lw[i].start + echoWindowSeconds {
-                        if ht[j] == lt[i] {
+                        if keep[hi][j], ht[j] == lt[i] {
                             var k = 0
                             while i + k < lw.count, j + k < hw.count,
+                                  keep[lo][i + k], keep[hi][j + k],
                                   !lt[i + k].isEmpty, lt[i + k] == ht[j + k],
                                   abs(lw[i + k].start - hw[j + k].start) <= echoWindowSeconds
                             {
@@ -478,42 +519,90 @@ enum MeetingSpeakerAttribution {
             }
         }
 
-        var segments: [MeetingSegment] = []
-        var currentWords: [MeetingWord] = []
+        // Group words per speaker first so simultaneous overlapping speech keeps each person's
+        // complete sentence intact instead of shattering two speakers into alternating 1-word fragments.
+        // A speaker's turn still splits cleanly on pauses > maxSameSpeakerPauseSeconds, OR whenever
+        // they pause (>= 0.35 s) and another speaker takes the floor inside that gap.
+        let sortedWords = words.sorted { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            if a.speakerId != b.speakerId { return a.speakerId < b.speakerId }
+            return a.end < b.end
+        }
+        var wordsBySpeaker: [String: [MeetingWord]] = [:]
+        for w in sortedWords {
+            wordsBySpeaker[w.speakerId, default: []].append(w)
+        }
 
-        func flushCurrent() {
-            guard let first = currentWords.first, let last = currentWords.last else { return }
-            let text = joinWords(currentWords.map(\.text))
-            guard !text.isEmpty else {
-                currentWords.removeAll(keepingCapacity: true)
-                return
+        func otherSpeakerSpokeInGap(speakerId: String, gapStart: Double, gapEnd: Double) -> Bool {
+            guard gapEnd - gapStart >= 0.35 else { return false }
+            let lo = gapStart - 0.05
+            let hi = gapEnd + 0.05
+            for w in sortedWords {
+                if w.start > hi { break }
+                if w.speakerId != speakerId && w.start >= lo && w.end <= hi {
+                    return true
+                }
             }
-            let hasOverlap = currentWords.contains(where: \.isOverlap)
+            return false
+        }
+
+        var segments: [MeetingSegment] = []
+
+        func appendSegment(from turnWords: [MeetingWord]) {
+            guard let first = turnWords.first, let last = turnWords.last else { return }
+            let text = joinWords(turnWords.map(\.text))
+            guard !text.isEmpty else { return }
+            let hasOverlap = turnWords.contains(where: \.isOverlap)
             segments.append(MeetingSegment(
                 speakerId: first.speakerId,
                 speakerLabel: labelMap[first.speakerId] ?? first.speakerId,
                 start: first.start,
                 end: max(first.start, last.end),
                 text: text,
-                words: currentWords,
+                words: turnWords,
                 channel: first.channel,
                 isOverlap: hasOverlap,
                 isProvisional: false
             ))
-            currentWords.removeAll(keepingCapacity: true)
         }
 
-        for word in words {
-            if let prev = currentWords.last {
-                let speakerChanged = prev.speakerId != word.speakerId
-                let longPause = (word.start - prev.end) > config.maxSameSpeakerPauseSeconds
-                if speakerChanged || longPause {
-                    flushCurrent()
+        for spk in canonicalOrder {
+            guard let spkWords = wordsBySpeaker[spk], !spkWords.isEmpty else { continue }
+            var currentWords: [MeetingWord] = []
+            for word in spkWords {
+                if let prev = currentWords.last {
+                    let gap = word.start - prev.end
+                    let longPause = gap > config.maxSameSpeakerPauseSeconds
+                    let floorYielded = otherSpeakerSpokeInGap(speakerId: spk, gapStart: prev.end, gapEnd: word.start)
+                    let overlapBoundary = prev.isOverlap != word.isOverlap
+                        && (endsSentence(prev.text) || gap >= 0.25)
+                    if longPause || floorYielded || overlapBoundary {
+                        appendSegment(from: currentWords)
+                        currentWords.removeAll(keepingCapacity: true)
+                    }
                 }
+                currentWords.append(word)
             }
-            currentWords.append(word)
+            appendSegment(from: currentWords)
         }
-        flushCurrent()
+
+        segments.sort { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            if abs(a.end - b.end) > 1e-4 { return a.end < b.end }
+            return a.speakerId < b.speakerId
+        }
+
+        // Mark segments that meaningfully overlap a different speaker's segment.
+        for i in segments.indices {
+            var j = i + 1
+            while j < segments.count, segments[j].start < segments[i].end - 0.08 {
+                if segments[i].speakerId != segments[j].speakerId {
+                    segments[i].isOverlap = true
+                    segments[j].isOverlap = true
+                }
+                j += 1
+            }
+        }
 
         // Aggregate per-speaker stats.
         var stats: [String: (seconds: Double, turns: Int, words: Int)] = [:]

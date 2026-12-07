@@ -236,16 +236,23 @@ struct CollabRoomVoiceIDs: Codable, Equatable, Sendable {
         try? data.write(to: sessionDir.appendingPathComponent(Self.fileName), options: .atomic)
     }
 
-    /// Cards that would actually add something to this Mac's `voiceprints.json`.
+    /// Cards that should prompt the post-meeting "Save Voice IDs" banner: brand-new speakers, or
+    /// existing profiles that don't have any voiceprint samples yet. Speakers you already have a
+    /// saved Voice ID for won't nag after every room meeting.
     static func unsaved(in sessionDir: URL, local: [SpeakerVoiceprintStore.Entry]) -> [VoiceprintSyncCard] {
         let stored = load(in: sessionDir)
         guard !stored.dismissed else { return [] }
         return stored.cards.values
             .compactMap { $0.sanitized() }
-            .filter {
-                switch VoiceprintSyncEngine.classify($0, against: local) {
-                case .new, .addsSample: return true
-                default: return false
+            .filter { card in
+                switch VoiceprintSyncEngine.classify(card, against: local) {
+                case .new:
+                    return true
+                case .addsSample(let localName):
+                    let existing = local.first { $0.name.caseInsensitiveCompare(localName) == .orderedSame }
+                    return existing?.hasVoiceprint != true
+                default:
+                    return false
                 }
             }
             .sorted { $0.name < $1.name }

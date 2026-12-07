@@ -320,6 +320,18 @@ struct FinalPackageAck: Codable, Equatable, Sendable {
     var reason: String?
 }
 
+struct CollabRoomPauseState: Codable, Equatable, Sendable {
+    var roomId: String
+    var isPaused: Bool
+    var eventId: String
+    var actorDeviceId: String
+    var actorName: String
+    /// Host session seconds when the transition took effect.
+    var sessionSeconds: Double
+    /// ISO 8601 wall-clock timestamp.
+    var wallTime: String
+}
+
 enum CollabRoomMessage: Codable, Equatable, Sendable {
     case status(CollabRoomStatus)
     case join(CollabRoomJoin)
@@ -336,6 +348,7 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
     case activeMic(deviceId: String?)
     case liveSegment(LiveSegmentBroadcast)
     case voiceCard(deviceId: String, card: VoiceprintSyncCard)
+    case roomPause(CollabRoomPauseState)
     case hostVisibilityQuery(hostDeviceId: String, hostEpoch: UInt64)
     case hostVisibility(CollabHostVisibility)
     case mergeProbeRequest(seconds: Double)
@@ -365,6 +378,7 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
         case .activeMic: return "activeMic"
         case .liveSegment: return "liveSegment"
         case .voiceCard: return "voiceCard"
+        case .roomPause: return "roomPause"
         case .hostVisibilityQuery: return "hostVisibilityQuery"
         case .hostVisibility: return "hostVisibility"
         case .mergeProbeRequest: return "mergeProbeRequest"

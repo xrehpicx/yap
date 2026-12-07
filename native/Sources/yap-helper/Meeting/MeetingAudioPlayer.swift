@@ -318,7 +318,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     // MARK: - Synchronized Transcript Matching
 
-    /// Returns the ID of the segment actively being spoken at `time`, using a small lead/tail
+    /// Returns the ID of the first segment actively being spoken at `time`, using a small lead/tail
     /// margin so highlighting feels snappy across consecutive turns.
     static func activeSegmentID(in segments: [MeetingSegment], at time: Double) -> String? {
         guard !segments.isEmpty, time >= 0 else { return nil }
@@ -326,6 +326,16 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             return exact.id
         }
         return nil
+    }
+
+    /// Returns all segment IDs actively being spoken at `time` (multiple IDs during simultaneous overlap).
+    static func activeSegmentIDs(in segments: [MeetingSegment], at time: Double) -> Set<String> {
+        guard !segments.isEmpty, time >= 0 else { return [] }
+        var out: Set<String> = []
+        for seg in segments where time >= (seg.start - 0.05) && time <= (seg.end + 0.08) {
+            out.insert(seg.id)
+        }
+        return out
     }
 
     /// Returns the index of the word actively being spoken at `time` within a turn's `words`.

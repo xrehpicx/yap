@@ -189,35 +189,58 @@ struct CollabParticipantBar: View {
 
     var body: some View {
         let room = store.collabRoom
-        HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                TimelineView(.periodic(from: .now, by: 0.1)) { _ in
-                    let levels = store.collabLevelsProvider?() ?? [:]
-                    HStack(spacing: 5) {
-                        ForEach(room.participants) { p in
-                            ParticipantChip(
-                                participant: p, telemetry: levels[p.deviceId],
-                                isActive: room.activeMicDeviceId == p.deviceId,
-                                isMuted: p.isLocal ? room.isMuted : (levels[p.deviceId]?.isMuted ?? false))
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                        let levels = store.collabLevelsProvider?() ?? [:]
+                        HStack(spacing: 5) {
+                            ForEach(room.participants) { p in
+                                ParticipantChip(
+                                    participant: p, telemetry: levels[p.deviceId],
+                                    isActive: !room.isRoomPaused && room.activeMicDeviceId == p.deviceId,
+                                    isMuted: room.isRoomPaused || (p.isLocal ? room.isMuted : (levels[p.deviceId]?.isMuted ?? false)))
+                            }
                         }
                     }
                 }
-            }
-            Spacer(minLength: 4)
-            Button {
-                store.onToggleCollabMute?()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: room.isMuted ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(room.isMuted ? "Muted" : "Mute")
+                Spacer(minLength: 4)
+                Button {
+                    store.onToggleCollabMute?()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: room.isMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(room.isMuted ? "Muted" : "Mute")
+                    }
                 }
+                .buttonStyle(ChipButtonStyle(selected: room.isMuted))
+                .help(room.isMuted
+                    ? "Unmute: your mic joins the room again"
+                    : "Mute: your mic is silenced on this Mac and for the room")
+                .accessibilityLabel(room.isMuted ? "Unmute my mic" : "Mute my mic")
             }
-            .buttonStyle(ChipButtonStyle(selected: room.isMuted))
-            .help(room.isMuted
-                ? "Unmute: your mic joins the room again"
-                : "Mute: your mic is silenced on this Mac and for the room")
-            .accessibilityLabel(room.isMuted ? "Unmute my mic" : "Mute my mic")
+
+            if room.isRoomPaused {
+                HStack(spacing: 6) {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                    let who = room.pausedByName ?? "Someone"
+                    let atSuffix = room.pausedAtSessionSeconds.map { " at \(MeetingFormatting.clock($0))" } ?? ""
+                    Text("Recording paused for everyone by \(who)\(atSuffix)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Resume") {
+                        store.onTogglePauseMeeting?()
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+                    .help("Resume recording for everyone in the room")
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)

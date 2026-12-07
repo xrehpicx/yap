@@ -369,6 +369,72 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+struct MeetingPauseEvent: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var pausedBy: String
+    var pausedByDeviceId: String?
+    var pausedAtSessionSeconds: Double
+    var pausedAt: String
+    var resumedBy: String?
+    var resumedByDeviceId: String?
+    var resumedAtSessionSeconds: Double?
+    var resumedAt: String?
+
+    init(
+        id: String = UUID().uuidString.lowercased(),
+        pausedBy: String,
+        pausedByDeviceId: String? = nil,
+        pausedAtSessionSeconds: Double,
+        pausedAt: String,
+        resumedBy: String? = nil,
+        resumedByDeviceId: String? = nil,
+        resumedAtSessionSeconds: Double? = nil,
+        resumedAt: String? = nil
+    ) {
+        self.id = id
+        self.pausedBy = pausedBy
+        self.pausedByDeviceId = pausedByDeviceId
+        self.pausedAtSessionSeconds = max(0, pausedAtSessionSeconds)
+        self.pausedAt = pausedAt
+        self.resumedBy = resumedBy
+        self.resumedByDeviceId = resumedByDeviceId
+        self.resumedAtSessionSeconds = resumedAtSessionSeconds.map { max(max(0, pausedAtSessionSeconds), $0) }
+        self.resumedAt = resumedAt
+    }
+
+    var durationSeconds: Double? {
+        guard let end = resumedAtSessionSeconds else { return nil }
+        return max(0, end - pausedAtSessionSeconds)
+    }
+
+    /// Merges append-only manifest pause events by `id` (collapsing an open pause + its resumed
+    /// update into one chronological audit record).
+    static func merge(_ events: [MeetingPauseEvent]) -> [MeetingPauseEvent] {
+        var byId: [String: MeetingPauseEvent] = [:]
+        for ev in events {
+            if var existing = byId[ev.id] {
+                if !ev.pausedBy.isEmpty { existing.pausedBy = ev.pausedBy }
+                if ev.pausedByDeviceId != nil { existing.pausedByDeviceId = ev.pausedByDeviceId }
+                if let rb = ev.resumedBy, !rb.isEmpty { existing.resumedBy = rb }
+                if ev.resumedByDeviceId != nil { existing.resumedByDeviceId = ev.resumedByDeviceId }
+                if let rs = ev.resumedAtSessionSeconds {
+                    existing.resumedAtSessionSeconds = max(existing.pausedAtSessionSeconds, rs)
+                }
+                if let ra = ev.resumedAt { existing.resumedAt = ra }
+                byId[ev.id] = existing
+            } else {
+                byId[ev.id] = ev
+            }
+        }
+        return byId.values.sorted {
+            if $0.pausedAtSessionSeconds != $1.pausedAtSessionSeconds {
+                return $0.pausedAtSessionSeconds < $1.pausedAtSessionSeconds
+            }
+            return $0.pausedAt < $1.pausedAt
+        }
+    }
+}
+
 struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var id: String
     var title: String
@@ -380,6 +446,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var speakers: [MeetingSpeaker]
     var segments: [MeetingSegment]
     var soundEvents: [MeetingSoundEvent]
+    var pauseEvents: [MeetingPauseEvent]
     var metrics: MeetingQualityMetadata
     var speakerRenames: [String: String]
     /// Present only for collaborative multi-Mac room meetings.
@@ -396,6 +463,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         speakers: [MeetingSpeaker] = [],
         segments: [MeetingSegment] = [],
         soundEvents: [MeetingSoundEvent] = [],
+        pauseEvents: [MeetingPauseEvent] = [],
         metrics: MeetingQualityMetadata = MeetingQualityMetadata(),
         speakerRenames: [String: String] = [:],
         collab: MeetingCollabInfo? = nil
@@ -410,6 +478,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         self.speakers = speakers
         self.segments = segments
         self.soundEvents = soundEvents
+        self.pauseEvents = pauseEvents
         self.metrics = metrics
         self.speakerRenames = speakerRenames
         self.collab = collab
@@ -417,7 +486,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
-        case speakers, segments, soundEvents, metrics, speakerRenames, collab
+        case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
     }
 
     init(from decoder: Decoder) throws {
@@ -432,6 +501,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         speakers = try c.decodeIfPresent([MeetingSpeaker].self, forKey: .speakers) ?? []
         segments = try c.decodeIfPresent([MeetingSegment].self, forKey: .segments) ?? []
         soundEvents = try c.decodeIfPresent([MeetingSoundEvent].self, forKey: .soundEvents) ?? []
+        pauseEvents = try c.decodeIfPresent([MeetingPauseEvent].self, forKey: .pauseEvents) ?? []
         metrics = try c.decodeIfPresent(MeetingQualityMetadata.self, forKey: .metrics) ?? MeetingQualityMetadata()
         speakerRenames = try c.decodeIfPresent([String: String].self, forKey: .speakerRenames) ?? [:]
         // A damaged collab block must never make the whole transcript unreadable.
@@ -486,6 +556,24 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
                 let s1 = MeetingFormatting.clock(ev.end)
                 let pct = Int((ev.confidence * 100).rounded())
                 lines.append("- **[\(s0)–\(s1)] \(ev.label)** (\(pct)%)")
+            }
+            lines.append("")
+        }
+        if !pauseEvents.isEmpty {
+            lines.append("## Pause Log")
+            lines.append("")
+            for ev in pauseEvents {
+                let s0 = MeetingFormatting.clock(ev.pausedAtSessionSeconds)
+                let pausedWall = MeetingFormatting.shortTime(ev.pausedAt)
+                let pausedWallSuffix = pausedWall.isEmpty ? "" : " (\(pausedWall))"
+                if let endSec = ev.resumedAtSessionSeconds, let resumedBy = ev.resumedBy {
+                    let s1 = MeetingFormatting.clock(endSec)
+                    let resumedWall = ev.resumedAt.map(MeetingFormatting.shortTime) ?? ""
+                    let resumedWallSuffix = resumedWall.isEmpty ? "" : " (\(resumedWall))"
+                    lines.append("- **[\(s0)–\(s1)]** Paused by **\(ev.pausedBy)**\(pausedWallSuffix) · Resumed by **\(resumedBy)**\(resumedWallSuffix)")
+                } else {
+                    lines.append("- **[\(s0)]** Paused by **\(ev.pausedBy)**\(pausedWallSuffix) · Recording ended while paused")
+                }
             }
             lines.append("")
         }
@@ -714,6 +802,7 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case dictationMutedSpan(deviceId: String, span: MeetingDictationSpan)
     case clockSyncAnchor(MeetingClockSyncAnchor)
     case peerChunk(MeetingChunkRecord)
+    case pauseEvent(MeetingPauseEvent)
 }
 
 // MARK: - Formatting & Memory Helpers
@@ -734,6 +823,11 @@ enum MeetingFormatting {
         let f = DateFormatter()
         f.dateFormat = "MMM d, h:mm a"
         return "Meeting — \(f.string(from: date))"
+    }
+
+    static func shortTime(_ iso: String) -> String {
+        guard let date = ISO8601DateFormatter().date(from: iso) else { return "" }
+        return date.formatted(date: .omitted, time: .shortened)
     }
 
     static func shortDateTime(_ iso: String, now: Date = Date(), calendar: Calendar = .current) -> String {
