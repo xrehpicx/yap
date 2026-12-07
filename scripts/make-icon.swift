@@ -1,7 +1,7 @@
-// Draws Yap's app icon and writes native/Resources/AppIcon.icns.
+// Draws Yap's app icon (Caret Halo) and writes native/Resources/AppIcon.icns.
 // Run from the repo root: swift scripts/make-icon.swift [--preview <png>]
 //
-// An opening quote mark and a text cursor on paper: what you say, typed where you are.
+// A glowing orange text cursor radiating quiet acoustic pulse rings on matte obsidian glass.
 import AppKit
 
 let arguments = CommandLine.arguments
@@ -42,55 +42,65 @@ func drawIcon(size: CGFloat) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
     context.scaleBy(x: size / 1024, y: size / 1024)
 
-    // Paper tile on the macOS icon grid (824 pt body in a 1024 pt canvas).
+    // Matte obsidian squircle on the macOS icon grid (824 pt body in a 1024 pt canvas).
     let body = NSRect(x: 100, y: 100, width: 824, height: 824)
     let tile = squircle(body)
-    withShadow(NSColor.black.withAlphaComponent(0.28), blur: 24, y: -10) {
-        color(0xF7F3EA).setFill()
+    withShadow(NSColor.black.withAlphaComponent(0.42), blur: 28, y: -12) {
+        color(0x161619).setFill()
         tile.fill()
     }
+
     NSGraphicsContext.saveGraphicsState()
     tile.addClip()
-    NSGradient(starting: color(0xF8F5EE), ending: color(0xE6DFCF))!.draw(in: body, angle: -90)
-    NSGradient(colors: [NSColor.white.withAlphaComponent(0.5), NSColor.white.withAlphaComponent(0)],
-               atLocations: [0, 0.35], colorSpace: .sRGB)!.draw(in: body, angle: -90)
+    NSGradient(starting: color(0x232328), ending: color(0x0E0E11))!.draw(in: body, angle: -90)
+    // Subtle top rim sheen
+    NSGradient(
+        colors: [NSColor.white.withAlphaComponent(0.10), NSColor.white.withAlphaComponent(0)],
+        atLocations: [0, 0.32],
+        colorSpace: .sRGB
+    )!.draw(in: body, angle: -90)
+    // Ambient warm ember radial glow behind the caret
+    NSGradient(
+        colors: [color(0xFF5A1F, 0.24), color(0xFF5A1F, 0.06), color(0xFF5A1F, 0.0)],
+        atLocations: [0.0, 0.48, 1.0],
+        colorSpace: .sRGB
+    )!.draw(
+        fromCenter: NSPoint(x: 512, y: 512), radius: 0,
+        toCenter: NSPoint(x: 512, y: 512), radius: 390,
+        options: []
+    )
+    // Concentric subtle acoustic pulse rings
+    for (radius, alpha, lineWidth): (CGFloat, CGFloat, CGFloat) in [(165, 0.24, 5), (260, 0.14, 4), (355, 0.07, 3)] {
+        let ring = NSBezierPath(ovalIn: CGRect(x: 512 - radius, y: 512 - radius, width: radius * 2, height: radius * 2))
+        color(0xFF6B32, alpha).setStroke()
+        ring.lineWidth = lineWidth
+        ring.stroke()
+    }
     NSGraphicsContext.restoreGraphicsState()
-    NSColor.black.withAlphaComponent(0.06).setStroke()
+
+    // Crisp rim highlight
+    NSColor.white.withAlphaComponent(0.11).setStroke()
     let edge = squircle(body.insetBy(dx: 1.5, dy: 1.5))
     edge.lineWidth = 3
     edge.stroke()
 
-    // The quote mark, from the system serif, measured by its actual ink.
-    let font = NSFont(
-        descriptor: NSFont.systemFont(ofSize: 700, weight: .heavy).fontDescriptor.withDesign(.serif)!, size: 700)!
-    var glyph = CGGlyph()
-    var character: UniChar = 0x201C
-    CTFontGetGlyphsForCharacters(font as CTFont, &character, &glyph, 1)
-    let outline = CTFontCreatePathForGlyph(font as CTFont, glyph, nil)!
-    let ink = outline.boundingBoxOfPath
-
-    let caretSize = CGSize(width: 56, height: 470)
-    let gap: CGFloat = 64
-    let left = 512 - (ink.width + gap + caretSize.width) / 2
-    let caretRect = CGRect(x: left + ink.width + gap, y: 512 - caretSize.height / 2, width: caretSize.width, height: caretSize.height)
-    // Set high, the way an opening quote sits at the start of a line, but pulled toward centre for balance.
-    let centredTop = 512 + ink.height / 2
-    let top = centredTop + (caretRect.maxY - centredTop) * 0.6
-
-    var move = CGAffineTransform(translationX: left - ink.minX, y: top - ink.maxY)
-    let quote = outline.copy(using: &move)!
-    withShadow(NSColor.black.withAlphaComponent(0.16), blur: 16, y: -7) {
-        context.setFillColor(color(0x121212).cgColor)
-        context.addPath(quote)
-        context.fillPath()
-    }
-
-    let caret = NSBezierPath(roundedRect: caretRect, xRadius: caretSize.width / 2, yRadius: caretSize.width / 2)
-    withShadow(color(0xFF5A1F, 0.35), blur: 30, y: -6) {
+    // Centered glowing orange text cursor
+    let w: CGFloat = 72, h: CGFloat = 500
+    let caretRect = CGRect(x: 512 - w / 2, y: 512 - h / 2, width: w, height: h)
+    let caret = NSBezierPath(roundedRect: caretRect, xRadius: w / 2, yRadius: w / 2)
+    withShadow(color(0xFF5A1F, 0.60), blur: 44, y: -4) {
         color(0xFF5A1F).setFill()
         caret.fill()
     }
-    NSGradient(starting: color(0xFF7A3D), ending: color(0xF2470F))!.draw(in: caret, angle: -90)
+    NSGradient(starting: color(0xFF8347), ending: color(0xEF420B))!.draw(in: caret, angle: -90)
+    NSGraphicsContext.saveGraphicsState()
+    caret.addClip()
+    NSGradient(
+        colors: [NSColor.white.withAlphaComponent(0.32), NSColor.white.withAlphaComponent(0)],
+        atLocations: [0, 0.35],
+        colorSpace: .sRGB
+    )!.draw(in: caretRect, angle: -90)
+    NSGraphicsContext.restoreGraphicsState()
 }
 
 func png(pixels: Int) -> Data {

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="128" alt="Yap app icon: an opening quote mark and an orange text cursor">
+  <img src="docs/images/icon.png" width="128" alt="Yap app icon: a glowing orange text cursor with concentric pulse rings on obsidian">
 </p>
 
 <h1 align="center">yap</h1>
