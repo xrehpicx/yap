@@ -296,8 +296,6 @@ private struct Pill: View {
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(ink)
-                .frame(maxWidth: 300, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 14)
@@ -307,6 +305,7 @@ private struct Pill: View {
             Capsule().strokeBorder(scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.16), radius: 12, y: 5)
+        .padding(.horizontal, 10)
     }
 }
 
