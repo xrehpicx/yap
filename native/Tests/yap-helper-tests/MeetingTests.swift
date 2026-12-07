@@ -838,6 +838,25 @@ final class MeetingTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(clamped.y, screen.minY)
         XCTAssertLessThanOrEqual(clamped.x + MeetingHUD.expandedPanelSize.width, screen.maxX)
+
+        // Chip parked flush on the left edge stays pinned to the left edge when expanding & collapsing notes.
+        let leftCompact = NSRect(origin: NSPoint(x: 0, y: 700), size: MeetingHUD.compactPanelSize)
+        let leftExpandedOrigin = MeetingHUD.anchoredOrigin(
+            from: leftCompact, to: MeetingHUD.expandedPanelSize, visibleFrames: [screen])
+        XCTAssertEqual(leftExpandedOrigin.x, 0)
+        let leftCollapsedOrigin = MeetingHUD.anchoredOrigin(
+            from: NSRect(origin: leftExpandedOrigin, size: MeetingHUD.expandedPanelSize),
+            to: MeetingHUD.compactPanelSize,
+            visibleFrames: [screen])
+        XCTAssertEqual(leftCollapsedOrigin.x, 0)
+
+        // Chip parked flush on the right edge stays pinned to the right edge when expanding & collapsing.
+        let rightCompact = NSRect(
+            origin: NSPoint(x: screen.maxX - MeetingHUD.compactPanelSize.width, y: 700),
+            size: MeetingHUD.compactPanelSize)
+        let rightExpandedOrigin = MeetingHUD.anchoredOrigin(
+            from: rightCompact, to: MeetingHUD.expandedPanelSize, visibleFrames: [screen])
+        XCTAssertEqual(rightExpandedOrigin.x, screen.maxX - MeetingHUD.expandedPanelSize.width)
     }
 
     func testEmptyMeetingDetectionAndDiscard() throws {

@@ -389,11 +389,12 @@ final class MeetingHUD {
 
     private static let savedOriginXKey = "yap.meetingHUD.originX"
     private static let savedOriginYKey = "yap.meetingHUD.originY"
-    static let compactPanelSize = NSSize(width: 318, height: 48)
+    static let compactPanelSize = NSSize(width: 226, height: 48)
     static let expandedPanelSize = NSSize(width: 324, height: 274)
 
     private let model = MeetingHUDModel()
     private let panel: MeetingHUDPanel
+    private var compactSize: NSSize = MeetingHUD.compactPanelSize
     private var savedOrigin: NSPoint?
     private var dragStartMouse: NSPoint?
     private var dragStartOrigin: NSPoint?
@@ -443,6 +444,9 @@ final class MeetingHUD {
         model.onCollapseNotes = { [weak self] in
             self?.setNotesExpanded(false)
         }
+        model.onCompactChipWidthChanged = { [weak self] width in
+            self?.handleCompactChipWidth(width)
+        }
     }
 
     func show(
@@ -465,12 +469,12 @@ final class MeetingHUD {
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
             let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-            let size = model.notesExpanded ? Self.expandedPanelSize : Self.compactPanelSize
+            let size = model.notesExpanded ? Self.expandedPanelSize : compactSize
             if let compactOrigin = savedOrigin {
-                let targetOrigin = NSPoint(
-                    x: compactOrigin.x + Self.compactPanelSize.width - size.width,
-                    y: compactOrigin.y + Self.compactPanelSize.height - size.height)
-                let clamped = Self.clampedOrigin(targetOrigin, panelSize: size, visibleFrames: visibleFrames)
+                let compactRect = NSRect(origin: compactOrigin, size: compactSize)
+                let clamped = model.notesExpanded
+                    ? Self.anchoredOrigin(from: compactRect, to: size, visibleFrames: visibleFrames)
+                    : Self.clampedOrigin(compactOrigin, panelSize: size, visibleFrames: visibleFrames)
                 panel.setFrame(NSRect(origin: clamped, size: size), display: true)
             } else {
                 let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -499,16 +503,30 @@ final class MeetingHUD {
         }
     }
 
+    private func handleCompactChipWidth(_ chipWidth: CGFloat) {
+        guard chipWidth > 40 else { return }
+        // Match the panel tightly to the visible compact chip (+ 12 pt total horizontal shadow padding)
+        // so the user can drag flush to BOTH the left and right edges of any display.
+        let targetWidth = min(Self.expandedPanelSize.width, max(196, ceil(chipWidth) + 12))
+        guard abs(targetWidth - compactSize.width) >= 1 else { return }
+        compactSize.width = targetWidth
+        guard !model.notesExpanded else { return }
+        let oldFrame = panel.frame
+        let newSize = compactSize
+        let origin = Self.anchoredOrigin(
+            from: oldFrame,
+            to: newSize,
+            visibleFrames: NSScreen.screens.map(\.visibleFrame))
+        panel.setFrame(NSRect(origin: origin, size: newSize), display: true)
+    }
+
     func setNotesExpanded(_ expanded: Bool) {
         guard model.notesExpanded != expanded else { return }
         let oldFrame = panel.frame
-        let newSize = expanded ? Self.expandedPanelSize : Self.compactPanelSize
-        let anchoredOrigin = NSPoint(
-            x: oldFrame.maxX - newSize.width,
-            y: oldFrame.maxY - newSize.height)
-        let clamped = Self.clampedOrigin(
-            anchoredOrigin,
-            panelSize: newSize,
+        let newSize = expanded ? Self.expandedPanelSize : compactSize
+        let clamped = Self.anchoredOrigin(
+            from: oldFrame,
+            to: newSize,
             visibleFrames: NSScreen.screens.map(\.visibleFrame))
 
         model.notesExpanded = expanded
@@ -571,18 +589,33 @@ final class MeetingHUD {
         dragStartOrigin = nil
         didDrag = false
         if wasDragging {
-            // Persist as the compact-panel origin anchored to the top-right corner so expanding
-            // or collapsing quick notes never shifts the chip bar across sessions.
+            // Persist as the compact-panel origin anchored to the nearest horizontal edge
+            // so expanding or collapsing quick notes never shifts the chip across sessions.
             let frame = panel.frame
-            let compactOrigin = NSPoint(
-                x: frame.maxX - Self.compactPanelSize.width,
-                y: frame.maxY - Self.compactPanelSize.height)
+            let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+            let compactOrigin = model.notesExpanded
+                ? Self.anchoredOrigin(from: frame, to: compactSize, visibleFrames: visibleFrames)
+                : frame.origin
             savedOrigin = compactOrigin
             UserDefaults.standard.set(Double(compactOrigin.x), forKey: Self.savedOriginXKey)
             UserDefaults.standard.set(Double(compactOrigin.y), forKey: Self.savedOriginYKey)
         } else {
             model.onOpen?()
         }
+    }
+
+    /// Computes the resized origin keeping the chip pinned to the top-left when on the left half
+    /// of its display, or top-right when on the right half, then clamps within visible bounds.
+    static func anchoredOrigin(from oldFrame: NSRect, to newSize: NSSize, visibleFrames: [NSRect]) -> NSPoint {
+        let center = NSPoint(x: oldFrame.midX, y: oldFrame.midY)
+        let targetScreen: NSRect? = visibleFrames.first { $0.contains(center) }
+            ?? visibleFrames.min { a, b in
+                distanceSquared(from: center, to: a) < distanceSquared(from: center, to: b)
+            }
+        let anchorLeft = targetScreen.map { oldFrame.midX < $0.midX } ?? false
+        let x = anchorLeft ? oldFrame.minX : (oldFrame.maxX - newSize.width)
+        let y = oldFrame.maxY - newSize.height
+        return clampedOrigin(NSPoint(x: x, y: y), panelSize: newSize, visibleFrames: visibleFrames)
     }
 
     /// Clamps a floating panel origin onto the nearest connected display's visible frame so
@@ -647,6 +680,7 @@ final class MeetingHUDModel: ObservableObject {
     var onNotesChange: ((String) -> Void)?
     var onToggleNotesExpanded: (() -> Void)?
     var onCollapseNotes: (() -> Void)?
+    var onCompactChipWidthChanged: ((CGFloat) -> Void)?
     var onDragChanged: ((NSPoint) -> Void)?
     var onDragEnded: ((NSPoint) -> Void)?
 }
@@ -656,13 +690,13 @@ struct MeetingHUDView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .top) {
             if model.visible {
                 MeetingChip(model: model)
-                    .transition(.scale(scale: 0.86, anchor: .topTrailing).combined(with: .opacity))
+                    .transition(.scale(scale: 0.86, anchor: .top).combined(with: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.horizontal, 6)
         .padding(.top, 4)
         .padding(.bottom, 12)
@@ -678,8 +712,6 @@ private struct MeetingChip: View {
     @State private var notesHovering = false
     @State private var minimizeHovering = false
     @State private var stopHovering = false
-    @State private var confirmingStop = false
-    @State private var stopResetWork: DispatchWorkItem?
     @FocusState private var notesFocused: Bool
 
     var body: some View {
@@ -745,7 +777,6 @@ private struct MeetingChip: View {
 
                 HStack(spacing: 4.5) {
                     Button {
-                        cancelStopConfirm()
                         model.onTogglePause?()
                     } label: {
                         ZStack {
@@ -772,7 +803,6 @@ private struct MeetingChip: View {
                     .accessibilityLabel(model.isPaused ? "Resume Meeting Recording" : "Pause Meeting Recording")
 
                     Button {
-                        cancelStopConfirm()
                         model.onToggleNotesExpanded?()
                     } label: {
                         ZStack(alignment: .topTrailing) {
@@ -807,7 +837,6 @@ private struct MeetingChip: View {
                     .accessibilityLabel(model.notesExpanded ? "Hide Quick Notes" : "Open Quick Notes Overlay")
 
                     Button {
-                        cancelStopConfirm()
                         model.onMinimize?()
                     } label: {
                         ZStack {
@@ -826,41 +855,22 @@ private struct MeetingChip: View {
                     .accessibilityLabel("Minimize Meeting Indicator to Menu Bar")
 
                     Button {
-                        if confirmingStop {
-                            cancelStopConfirm()
-                            model.onStop?()
-                        } else {
-                            armStopConfirm()
-                        }
+                        model.onStop?()
                     } label: {
-                        Group {
-                            if confirmingStop {
-                                Text("Stop?")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 7)
-                                    .frame(height: 21)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(Color.red)
-                                    )
-                            } else {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(Color.red.opacity(stopHovering ? 0.28 : 0.16))
-                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                        .fill(Color.red)
-                                        .frame(width: 8, height: 8)
-                                }
-                                .frame(width: 21, height: 21)
-                            }
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.red.opacity(stopHovering ? 0.30 : 0.16))
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
                         }
+                        .frame(width: 21, height: 21)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .onHover { stopHovering = $0 }
-                    .help(confirmingStop ? "Click again to stop recording" : "Stop Meeting Recording (click twice to confirm)")
-                    .accessibilityLabel(confirmingStop ? "Confirm stop meeting recording" : "Stop Meeting Recording")
+                    .help("Stop Meeting Recording")
+                    .accessibilityLabel("Stop Meeting Recording")
                 }
             }
             .padding(.leading, 9)
@@ -931,6 +941,22 @@ private struct MeetingChip: View {
             }
         }
         .frame(width: model.notesExpanded ? 312 : nil, alignment: .leading)
+        .fixedSize(horizontal: !model.notesExpanded, vertical: false)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if !model.notesExpanded {
+                            model.onCompactChipWidthChanged?(geo.size.width)
+                        }
+                    }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        if !model.notesExpanded {
+                            model.onCompactChipWidthChanged?(newWidth)
+                        }
+                    }
+            }
+        )
         .background(Palette.paper(scheme), in: shape)
         .overlay(
             shape.strokeBorder(
@@ -939,10 +965,8 @@ private struct MeetingChip: View {
             )
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.38 : 0.16), radius: 10, y: 4)
-        .animation(.snappy(duration: 0.18), value: confirmingStop)
         .onChange(of: model.visible) { _, visible in
             if !visible {
-                cancelStopConfirm()
                 notesFocused = false
             }
         }
@@ -955,22 +979,6 @@ private struct MeetingChip: View {
                 notesFocused = false
             }
         }
-    }
-
-    private func armStopConfirm() {
-        confirmingStop = true
-        stopResetWork?.cancel()
-        let work = DispatchWorkItem {
-            confirmingStop = false
-        }
-        stopResetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
-    }
-
-    private func cancelStopConfirm() {
-        stopResetWork?.cancel()
-        stopResetWork = nil
-        confirmingStop = false
     }
 }
 

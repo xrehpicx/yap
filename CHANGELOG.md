@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.14
+
+- **Native Multitrack + Scratchpad Meeting Workspace with Real Audio Waveforms:** Redesigned the Home & Meeting views in native SwiftUI with a live Notes scratchpad + transcript rail, a Today activity ribbon, and a Multitrack review timeline backed by real per-channel (`MIC` / `SYS`) RMS waveforms, `S` solo speaker filtering, scrubbing, and synchronized word-level karaoke highlighting during meeting audio playback (`audio.m4a`).
+- **Resume Recording into Existing Meetings:** Resume recording directly into any completed or interrupted meeting from the review header, recovery view, or Meetings context menu — sample-aligning `mic/` and `sys/` channels across the resume boundary, preserving notes, speaker renames, and prior transcript turns, and regenerating combined playback audio on stop.
+- **Pause/Mute Meeting Recording & Quick Notes Floating HUD Overlay:** Pause and resume meetings cleanly without injecting dead air, jot synced Quick Notes right from the floating meeting chip, drag the chip flush to any screen edge (fixed invisible left-side panel padding and left/right edge anchoring), and stop immediately in one click from the chip (fixing the truncated `"..."` stop button).
+- **Empty Meeting Auto-Discard & Multi-Sample Speaker Profiles:** Automatically discards accidental silent meetings (`0` words & empty notes), adds speaker autocomplete + editable profiles + multi-sample voice signatures, and updates the macOS app icon to **Caret Halo**.
+- **Stability & Dictation Accuracy Fixes:** Fixed a `SIGTRAP` crash in `MeetingBleedGate` when mic audio started at frame 0 or on short tail windows, prevented `YapFormatter-65M` from deleting `"I mean"` / `"you know"` on short sentences or after quoting verbs, and blocked local AI polish (`LFM2.5`) from inventing leading greetings (`"Hey, "`) or closers in chat apps.
+- **213 passing Swift tests.**
+
 ## 0.1.13
 
 - **Home-integrated Meeting Notetaker & Speaker Diarization:** Record full online calls (`Online Call` dual-channel mic + CoreAudio system audio tap) or in-person discussions (`Room Mic`) directly from the **Home** tab with a live transcript, a Granola-style **Notes** scratchpad (`notes.md`), inline title & speaker renaming, transcript search, one-click Markdown/transcript copy, crash-resilient 60 s WAV chunking, and offline NVIDIA Nemotron 3 + WeSpeaker diarization.
