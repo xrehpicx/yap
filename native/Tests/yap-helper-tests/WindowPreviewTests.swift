@@ -100,7 +100,18 @@ final class WindowPreviewTests: XCTestCase {
             }),
             ("history", Self.compact, { $0.selectedTab = .history }),
             ("history-empty", Self.compact, { $0.selectedTab = .history; $0.setHistory([]) }),
-            ("settings", CGSize(width: 680, height: 1780), { $0.selectedTab = .settings }),
+            ("settings", CGSize(width: 680, height: 480), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .shortcuts
+            }),
+            ("settings-models", CGSize(width: 680, height: 520), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .models
+            }),
+            ("settings-dictation", CGSize(width: 680, height: 560), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .dictation
+            }),
             ("home-update-available", Self.compact, {
                 $0.dismissedUpdateTag = nil
                 $0.updateStatus = .available(UpdaterTests.sampleRelease())
@@ -109,9 +120,10 @@ final class WindowPreviewTests: XCTestCase {
                 $0.dismissedUpdateTag = nil
                 $0.updateStatus = .downloading(UpdaterTests.sampleRelease(), progress: 0.42)
             }),
-            ("settings-update-ready", CGSize(width: 680, height: 2000), {
+            ("settings-update-ready", CGSize(width: 680, height: 560), {
                 $0.dismissedUpdateTag = nil
                 $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .general
                 $0.config.autoUpdate = true
                 $0.updateStatus = .waitingForIdle(UpdaterTests.sampleRelease())
             }),
@@ -173,15 +185,15 @@ final class WindowPreviewTests: XCTestCase {
             XCTAssertLessThanOrEqual(rect.maxY, maxTopY, "ScrollView bled into the top bar")
         }
 
-        // Resizing wider must keep the scroll view spanning the full window width so scrolling
-        // works in the side margins as well as over the centered form column.
+        // Resizing wider must keep the detail scroll view spanning the full detail pane width
+        // (1040pt window minus the 168pt subcategory sidebar) so scrolling works in the side margins.
         window.setContentSize(NSSize(width: 1040, height: 600))
         window.layoutIfNeeded()
         window.displayIfNeeded()
         let wideScrollViews = findScrollViews(hosting.view)
         XCTAssertTrue(
-            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 1039 },
-            "Expected Settings NSScrollView to span the full 1040pt window width"
+            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 868 },
+            "Expected Settings detail NSScrollView to span the full detail pane width"
         )
     }
 

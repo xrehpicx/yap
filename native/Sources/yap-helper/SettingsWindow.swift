@@ -12,7 +12,53 @@ final class AppStore: ObservableObject {
         var id: String { rawValue }
     }
 
+    enum SettingsCategory: String, CaseIterable, Identifiable {
+        case shortcuts
+        case models
+        case dictation
+        case vocabulary
+        case meetings
+        case general
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .shortcuts: return "Shortcuts"
+            case .models: return "Models"
+            case .dictation: return "Dictation"
+            case .vocabulary: return "Vocabulary"
+            case .meetings: return "Meetings"
+            case .general: return "General"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .shortcuts: return "keyboard"
+            case .models: return "gauge.with.dots.needle.67percent"
+            case .dictation: return "text.cursor"
+            case .vocabulary: return "character.book.closed"
+            case .meetings: return "person.2.wave.2"
+            case .general: return "gearshape"
+            }
+        }
+
+        static func forAnchor(_ anchor: String) -> SettingsCategory? {
+            switch anchor {
+            case "hotkey": return .shortcuts
+            case "model": return .models
+            case "meetings": return .meetings
+            case "dictation", "text", "autosend": return .dictation
+            case "vocabulary", "replacements": return .vocabulary
+            case "updates", "general", "feedback", "app": return .general
+            default: return nil
+            }
+        }
+    }
+
     @Published var selectedTab: Tab = .home
+    @Published var selectedSettingsCategory: SettingsCategory = .shortcuts
     @Published var config: Config
     @Published var state: DaemonState
     @Published var phaseLabel: String = "Starting…"
@@ -330,6 +376,7 @@ final class AppStore: ObservableObject {
     /// Shows the Updates section of Settings, banner and all.
     func revealUpdates() {
         dismissedUpdateTag = nil
+        selectedSettingsCategory = .general
         selectedTab = .settings
         focusUpdatesPending = true
     }
@@ -2610,6 +2657,7 @@ private struct SettingsView: View {
     @State private var newPhrase = ""
     @State private var newReplacement = ""
     @State private var showMoreModels = false
+    @Environment(\.colorScheme) private var scheme
 
     private let presets: [(label: String, spec: String)] = [
         ("fn", "fn"),
@@ -2621,29 +2669,91 @@ private struct SettingsView: View {
     ]
 
     var body: some View {
-        GeometryReader { geo in
-            let horizontalInset = max(0, (geo.size.width - 640) / 2)
-            ScrollViewReader { proxy in
-                Form {
-                    hotkeySection.id("hotkey")
-                    modelSection.id("model")
-                    meetingsSection.id("meetings")
-                    textSection
-                    feedbackSection
-                    autoSendSection
-                    vocabularySection
-                    replacementsSection
-                    updatesSection.id(Self.updatesAnchor)
-                    appSection
+        HStack(spacing: 0) {
+            sidebar
+
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(width: 0.5)
+
+            GeometryReader { geo in
+                let horizontalInset = max(0, (geo.size.width - 560) / 2)
+                ScrollViewReader { proxy in
+                    Form {
+                        switch store.selectedSettingsCategory {
+                        case .shortcuts:
+                            hotkeySection.id("hotkey")
+                        case .models:
+                            modelSection.id("model")
+                        case .dictation:
+                            textSection.id("text")
+                            autoSendSection.id("autosend")
+                        case .vocabulary:
+                            vocabularySection.id("vocabulary")
+                            replacementsSection.id("replacements")
+                        case .meetings:
+                            meetingsSection.id("meetings")
+                        case .general:
+                            feedbackSection.id("feedback")
+                            updatesSection.id(Self.updatesAnchor)
+                            appSection.id("app")
+                        }
+                    }
+                    .formStyle(.grouped)
+                    .scrollContentBackground(.hidden)
+                    .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear { scrollToPendingSection(proxy) }
+                    .onChange(of: store.focusUpdatesPending) { scrollToPendingSection(proxy) }
+                    .onChange(of: store.focusSettingsAnchor) { scrollToPendingSection(proxy) }
                 }
-                .formStyle(.grouped)
-                .scrollContentBackground(.hidden)
-                .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onAppear { scrollToPendingSection(proxy) }
-                .onChange(of: store.focusUpdatesPending) { scrollToPendingSection(proxy) }
-                .onChange(of: store.focusSettingsAnchor) { scrollToPendingSection(proxy) }
             }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(AppStore.SettingsCategory.allCases) { category in
+                SettingsSidebarRow(
+                    category: category,
+                    selected: store.selectedSettingsCategory == category,
+                    badgeCount: badgeCount(for: category),
+                    showAttentionDot: showsAttentionDot(for: category)
+                ) {
+                    store.selectedSettingsCategory = category
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 12)
+        .frame(width: 168, alignment: .topLeading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func badgeCount(for category: AppStore.SettingsCategory) -> Int? {
+        switch category {
+        case .vocabulary:
+            let total = store.config.vocabulary.count + store.config.replacements.count
+            return total > 0 ? total : nil
+        default:
+            return nil
+        }
+    }
+
+    private func showsAttentionDot(for category: AppStore.SettingsCategory) -> Bool {
+        switch category {
+        case .shortcuts:
+            return store.fnKeyConflict || store.hotkeyError != nil
+        case .general:
+            switch store.updateStatus {
+            case .available, .downloading, .installing, .waitingForIdle:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
         }
     }
 
@@ -2657,6 +2767,11 @@ private struct SettingsView: View {
             target = store.focusSettingsAnchor
         }
         guard let target else { return }
+        if let category = AppStore.SettingsCategory.forAnchor(target),
+            store.selectedSettingsCategory != category
+        {
+            store.selectedSettingsCategory = category
+        }
         // After this layout pass, so the section has a place to scroll to.
         DispatchQueue.main.async {
             withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
@@ -2735,7 +2850,7 @@ private struct SettingsView: View {
             }
 
             LabeledContent("Presets") {
-                HStack(spacing: 5) {
+                FlowLayout(spacing: 5) {
                     ForEach(presets, id: \.spec) { preset in
                         let selected = store.hasHotkey(preset.spec)
                         Button(preset.label) {
@@ -3143,6 +3258,67 @@ private struct SettingsView: View {
     }
 }
 
+private struct SettingsSidebarRow: View {
+    let category: AppStore.SettingsCategory
+    let selected: Bool
+    let badgeCount: Int?
+    let showAttentionDot: Bool
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: category.symbol)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Palette.accent : .secondary)
+                    .frame(width: 17, alignment: .center)
+
+                Text(category.title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                if showAttentionDot {
+                    Circle()
+                        .fill(Palette.accent)
+                        .frame(width: 6, height: 6)
+                } else if let badgeCount {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(selected ? Palette.accent : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule().fill(
+                                selected
+                                    ? Palette.accent.opacity(scheme == .dark ? 0.22 : 0.14)
+                                    : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06)
+                            )
+                        )
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        selected
+                            ? Palette.accent.opacity(scheme == .dark ? 0.15 : 0.11)
+                            : (hovering ? Color.primary.opacity(scheme == .dark ? 0.06 : 0.045) : .clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
 /// The current version, what the updater is doing, and the one thing to do about it.
 private struct UpdateStatusRow: View {
     @ObservedObject var store: AppStore
@@ -3302,7 +3478,7 @@ private struct ModelRow: View {
                 .padding(.top, 1)
 
                 // Useful secondary numbers: WER, languages, disk footprint, live on-Mac median
-                HStack(spacing: 8) {
+                FlowLayout(spacing: 8) {
                     statChip(symbol: "chart.bar", text: profile.benchmarkTag)
                     statChip(symbol: "globe", text: profile.languageTag)
                     statChip(
