@@ -76,6 +76,47 @@ final class DictationRewriterTests: XCTestCase {
         }
     }
 
+    func testValidateRejectsInventedGreetingsAndClosers() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Wake him up again for college today.",
+                output: "Hey, wake him up again for college today."
+            ),
+            .reject("invented_opener:hey")
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Wake him up again for college today.",
+                output: "Good morning, wake him up again for college today."
+            ),
+            .reject("invented_opener:good morning")
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Wake him up again for college today.",
+                output: "Wake him up again for college today, thanks."
+            ),
+            .reject("invented_closer:thanks")
+        )
+        // Genuine spoken greetings remain accepted (including after a stripped leading filler).
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "hey wake him up again for college today",
+                output: "Hey, wake him up again for college today.",
+                formattingRaw: true
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "um hey wake him up again for college today",
+                output: "Hey, wake him up again for college today.",
+                formattingRaw: true
+            ),
+            .accept
+        )
+    }
+
     func testValidateRejectsNegationFlipsAndAnsweredQuestions() {
         XCTAssertEqual(
             DictationRewriter.validate(

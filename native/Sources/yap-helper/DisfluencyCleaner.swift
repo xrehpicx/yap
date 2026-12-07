@@ -182,7 +182,10 @@ final class DisfluencyCleaner: @unchecked Sendable {
                         preds[i + 1].action = 0
                     }
                 } else if (cur == "i" && next == "mean") || (cur == "you" && next == "know") {
-                    if preds[i].action == 1 && (preds[i + 1].action == 1 || preds[i + 1].deleteProb >= 0.35) {
+                    if Self.shouldPreserveFillerPair(words: words, at: i) {
+                        if preds[i].action == 1 { preds[i].action = 0 }
+                        if preds[i + 1].action == 1 { preds[i + 1].action = 0 }
+                    } else if preds[i].action == 1 && (preds[i + 1].action == 1 || preds[i + 1].deleteProb >= 0.35) {
                         preds[i + 1].action = 1
                     } else if preds[i].action == 1 && preds[i + 1].action != 1 {
                         preds[i].action = 0
@@ -335,6 +338,59 @@ final class DisfluencyCleaner: @unchecked Sendable {
         "not", "never", "no", "don't", "doesn't", "didn't", "won't", "can't", "cannot",
         "shouldn't", "wouldn't", "couldn't", "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
     ]
+
+    private static let pairQuotingVerbs: Set<String> = [
+        "say", "says", "said", "saying",
+        "tell", "tells", "told", "telling",
+        "type", "types", "typed", "typing",
+        "write", "writes", "wrote", "writing",
+        "ask", "asks", "asked", "asking",
+        "reply", "replies", "replied", "replying",
+        "answer", "answers", "answered", "answering",
+        "message", "messages", "messaged", "messaging",
+        "text", "texts", "texted", "texting",
+        "hear", "hears", "heard", "hearing",
+        "call", "calls", "called", "calling",
+        "read", "reads", "show", "shows", "showed", "showing",
+        "dictate", "dictates", "dictated", "dictating",
+        "mean", "means", "meant",
+    ]
+
+    /// Preserves 2-word discourse pairs ("I mean", "you know") when stripping them would gut a short
+    /// sentence (`<= 4` words, e.g. "I mean now.") or corrupt reported/quoted speech right after a
+    /// quoting verb (e.g. "I told I mean now, ...").
+    static func shouldPreserveFillerPair(words: [String], at index: Int) -> Bool {
+        guard index >= 0 && index + 1 < words.count else { return false }
+
+        func endsSentence(_ word: String) -> Bool {
+            let trimmed = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"')]"))
+            guard let last = trimmed.last else { return false }
+            return ".!?".contains(last)
+        }
+
+        // 1) Short sentence veto (<= 4 words in the containing sentence).
+        var sentStart = index
+        while sentStart > 0 && !endsSentence(words[sentStart - 1]) {
+            sentStart -= 1
+        }
+        var sentEnd = index + 1
+        while sentEnd + 1 < words.count && !endsSentence(words[sentEnd]) {
+            sentEnd += 1
+        }
+        if (sentEnd - sentStart + 1) <= 4 {
+            return true
+        }
+
+        // 2) Quoting / reporting verb immediately before the pair (within the same sentence).
+        if index > 0 && !endsSentence(words[index - 1]) {
+            let prevBare = words[index - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if pairQuotingVerbs.contains(prevBare) {
+                return true
+            }
+        }
+
+        return false
+    }
 
     /// Post-condition safety vetoes on single-word neural deletions:
     /// 1) Never drop a negation or numeric token outside an atomic whole-sentence drop.

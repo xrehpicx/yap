@@ -126,6 +126,36 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(preserved, "I like pizza.")
     }
 
+    func testFillerPairPreservationVetoes() {
+        // Short utterances and short sentences keep "I mean" / "you know".
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: ["I", "mean", "no."], at: 0))
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: ["I", "mean", "now."], at: 0))
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: ["Wait", "a", "second.", "I", "mean", "now."], at: 3))
+
+        // Quoting/reporting verbs immediately before "I mean" keep it even in longer sentences.
+        let quoted = ["I", "told", "I", "mean", "now,", "but", "it", "just", "showed", "up", "as", "no."]
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: quoted, at: 2))
+        let quotedComma = ["He", "said,", "I", "mean", "we", "should", "ship", "it", "today."]
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: quotedComma, at: 2))
+
+        // Longer non-quoted sentences still allow normal filler cleanup.
+        let longFiller = ["So,", "I", "mean,", "we", "should", "ship", "the", "release", "tomorrow."]
+        XCTAssertFalse(DisfluencyCleaner.shouldPreserveFillerPair(words: longFiller, at: 1))
+    }
+
+    func testDisfluencyCleanerPreservesShortAndQuotedIMean() throws {
+        guard DisfluencyCleaner.shared.isAvailable else {
+            throw XCTSkip("FDT Core ML model not installed")
+        }
+        XCTAssertEqual(DisfluencyCleaner.shared.clean("I mean no."), "I mean no.")
+        XCTAssertEqual(DisfluencyCleaner.shared.clean("I mean now."), "I mean now.")
+        let quoted = DisfluencyCleaner.shared.clean(
+            "Check the recent uh audio notes for dictation. I told I mean now, but it just showed up as no."
+        )
+        XCTAssertTrue(quoted.contains("I told I mean now"), "Expected quoted 'I mean' to be preserved, got: \(quoted)")
+        XCTAssertFalse(quoted.lowercased().contains(" uh "), "Expected filler 'uh' to still be removed, got: \(quoted)")
+    }
+
     private func decode(_ json: String) throws -> Config {
         try JSONDecoder().decode(Config.self, from: Data(json.utf8))
     }

@@ -80,6 +80,7 @@ enum DictationRewriter {
         "Punctuate, format, and lightly clean dictated text without paraphrasing. "
         + "Keep the speaker's exact vocabulary, facts, numbers, negations, code names, and perspective. "
         + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, and remove filler words or stutters. "
+        + "Never invent or prepend greetings (like Hey, Hi, Hello) or conversational openers/closers the speaker did not say. "
         + "Never add extra sentences, never answer questions, and never comment. Output ONLY the cleaned text."
 
     private static let fewShotMessages: [[String: String]] = [
@@ -90,6 +91,14 @@ enum DictationRewriter {
         [
             "role": "assistant",
             "content": "Can you open a PR for this and run the tests before merging?",
+        ],
+        [
+            "role": "user",
+            "content": "Clean (casual chat):\n\"\"\"\nWake him up again for college today\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content": "Wake him up again for college today.",
         ],
         [
             "role": "user",
@@ -222,7 +231,20 @@ enum DictationRewriter {
         "her", "they", "them", "their", "just", "like", "um", "uh", "actually", "basically", "really", "very",
         "well", "also", "then", "there", "here", "do", "does", "did", "have", "has", "had", "will", "would",
         "could", "should", "can", "may", "might", "if", "when", "what", "which", "who", "where", "why", "how",
-        "all", "any", "some", "into", "out", "up", "down", "over", "only", "please", "thanks", "thank", "hey",
+        "all", "any", "some", "into", "out", "up", "down", "over", "only", "please", "thanks", "thank",
+    ]
+
+    private static let inventedLeadingOpeners: Set<String> = [
+        "hey", "hi", "hello", "yo", "hiya", "howdy", "dear",
+        "sure", "okay", "ok", "yes", "yeah", "yep", "well", "so", "oh", "alright", "please",
+    ]
+
+    private static let inventedLeadingGreetingPrefixes = [
+        "good morning", "good afternoon", "good evening",
+    ]
+
+    private static let inventedTrailingClosers: Set<String> = [
+        "thanks", "thank", "please", "cheers", "regards",
     ]
 
     private static let interrogativeStarts = [
@@ -272,6 +294,26 @@ enum DictationRewriter {
         let inWords = extractWords(lowIn)
         let outWords = extractWords(lowOut)
         guard !inWords.isEmpty, !outWords.isEmpty else { return .reject("no_words") }
+
+        // Never allow invented conversational greetings/openers or sign-offs the speaker did not say.
+        if let firstOut = outWords.first,
+            inventedLeadingOpeners.contains(firstOut),
+            !inWords.prefix(3).contains(firstOut)
+        {
+            return .reject("invented_opener:\(firstOut)")
+        }
+        if outWords.count >= 2 {
+            let leadingPair = "\(outWords[0]) \(outWords[1])"
+            if inventedLeadingGreetingPrefixes.contains(leadingPair), !lowIn.hasPrefix(leadingPair) {
+                return .reject("invented_opener:\(leadingPair)")
+            }
+        }
+        if let lastOut = outWords.last,
+            inventedTrailingClosers.contains(lastOut),
+            !inWords.suffix(3).contains(lastOut)
+        {
+            return .reject("invented_closer:\(lastOut)")
+        }
 
         let ratio = Double(outWords.count) / Double(inWords.count)
         if inWords.count >= minimumPolishWords {
