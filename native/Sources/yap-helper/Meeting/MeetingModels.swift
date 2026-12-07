@@ -145,6 +145,10 @@ struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
     var wordCount: Int
     /// Optional speaker embedding fingerprint (never stores raw audio).
     var embedding: [Float]?
+    /// Collaborative rooms: the Yap Mac whose microphone owns this speaker (nil for solo meetings).
+    var deviceId: String?
+    /// Collaborative rooms: the room participant this speaker was resolved to, if any.
+    var participantId: String?
 
     init(
         id: String,
@@ -153,7 +157,9 @@ struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
         totalSpeakingSeconds: Double = 0,
         turnCount: Int = 0,
         wordCount: Int = 0,
-        embedding: [Float]? = nil
+        embedding: [Float]? = nil,
+        deviceId: String? = nil,
+        participantId: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -162,6 +168,17 @@ struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
         self.turnCount = turnCount
         self.wordCount = wordCount
         self.embedding = embedding
+        self.deviceId = deviceId
+        self.participantId = participantId
+    }
+
+    /// `isYou` is stored from the recording Mac's point of view; a merged room transcript opened
+    /// on another Mac re-derives it from that Mac's own device id. Solo meetings keep the stored value.
+    func resolvingIsYou(localDeviceId: String?) -> MeetingSpeaker {
+        guard let deviceId, let localDeviceId else { return self }
+        var copy = self
+        copy.isYou = deviceId.caseInsensitiveCompare(localDeviceId) == .orderedSame
+        return copy
     }
 }
 
@@ -349,6 +366,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var soundEvents: [MeetingSoundEvent]
     var metrics: MeetingQualityMetadata
     var speakerRenames: [String: String]
+    /// Present only for collaborative multi-Mac room meetings.
+    var collab: MeetingCollabInfo?
 
     init(
         id: String,
@@ -362,7 +381,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         segments: [MeetingSegment] = [],
         soundEvents: [MeetingSoundEvent] = [],
         metrics: MeetingQualityMetadata = MeetingQualityMetadata(),
-        speakerRenames: [String: String] = [:]
+        speakerRenames: [String: String] = [:],
+        collab: MeetingCollabInfo? = nil
     ) {
         self.id = id
         self.title = title
@@ -376,11 +396,12 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         self.soundEvents = soundEvents
         self.metrics = metrics
         self.speakerRenames = speakerRenames
+        self.collab = collab
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
-        case speakers, segments, soundEvents, metrics, speakerRenames
+        case speakers, segments, soundEvents, metrics, speakerRenames, collab
     }
 
     init(from decoder: Decoder) throws {
@@ -397,6 +418,13 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         soundEvents = try c.decodeIfPresent([MeetingSoundEvent].self, forKey: .soundEvents) ?? []
         metrics = try c.decodeIfPresent(MeetingQualityMetadata.self, forKey: .metrics) ?? MeetingQualityMetadata()
         speakerRenames = try c.decodeIfPresent([String: String].self, forKey: .speakerRenames) ?? [:]
+        // A damaged collab block must never make the whole transcript unreadable.
+        collab = try? c.decodeIfPresent(MeetingCollabInfo.self, forKey: .collab)
+    }
+
+    /// Speakers with `isYou` re-derived for the Mac that is viewing this transcript.
+    func speakersResolved(localDeviceId: String?) -> [MeetingSpeaker] {
+        speakers.map { $0.resolvingIsYou(localDeviceId: localDeviceId) }
     }
 
     func resolvedLabel(for speakerId: String) -> String {
@@ -585,6 +613,46 @@ struct MeetingChunkRecord: Codable, Equatable, Sendable {
     let frameCount: Int64
     let sampleRate: Double
     let anchors: [MeetingTimeAnchor]
+    /// Collaborative rooms: the device id of the peer Mac that captured this chunk (nil = this Mac).
+    /// Arrives off the wire, so read it through `validatedPeerId` before touching the filesystem.
+    var peerId: String? = nil
+
+    /// `peerId` lowercased, but only when it is a real UUID; anything else is ignored.
+    var validatedPeerId: String? {
+        guard let peerId, UUID(uuidString: peerId) != nil else { return nil }
+        return peerId.lowercased()
+    }
+}
+
+// MARK: - Collaborative Room Metadata (additive; older Yap ignores it)
+
+struct CollabParticipantInfo: Codable, Equatable, Identifiable, Sendable {
+    var deviceId: String
+    var displayName: String
+    var role: CollabRole
+    /// Session seconds (host clock) when this Mac joined.
+    var joinedAtSessionSeconds: Double?
+
+    var id: String { deviceId }
+}
+
+struct MeetingCollabInfo: Codable, Equatable, Sendable {
+    var roomId: String
+    var hostDeviceId: String
+    var hostEpoch: UInt64
+    var participants: [CollabParticipantInfo]
+    /// The Mac this copy of the meeting was recorded on.
+    var localDeviceId: String
+    var role: CollabRole
+}
+
+/// A clock-offset measurement between this Mac and a peer, for Phase 2 alignment.
+struct MeetingClockSyncAnchor: Codable, Equatable, Sendable {
+    var peerId: String
+    /// Peer clock minus host clock, in seconds.
+    var offsetSeconds: Double
+    var roundTripSeconds: Double
+    var sessionSeconds: Double
 }
 
 enum MeetingManifestEvent: Codable, Equatable, Sendable {
@@ -601,6 +669,15 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case dictationSpan(MeetingDictationSpan)
     case speakerRenamed(speakerId: String, displayName: String)
     case sessionEnd(endedAt: String, durationSeconds: Double)
+    // Collaborative rooms (additive: older Yap skips lines it cannot decode and keeps the rest).
+    case collabStarted(MeetingCollabInfo)
+    case peerJoined(participant: CollabParticipantInfo, sessionSeconds: Double)
+    case peerLeft(deviceId: String, sessionSeconds: Double, reason: String?)
+    case hostHandoff(fromDeviceId: String, toDeviceId: String, hostEpoch: UInt64, sessionSeconds: Double)
+    case peerMuteSpan(deviceId: String, startSessionSeconds: Double, endSessionSeconds: Double)
+    case dictationMutedSpan(deviceId: String, span: MeetingDictationSpan)
+    case clockSyncAnchor(MeetingClockSyncAnchor)
+    case peerChunk(MeetingChunkRecord)
 }
 
 // MARK: - Formatting & Memory Helpers
@@ -707,6 +784,15 @@ enum MeetingStore {
         )
         try appendManifestEvent(event, in: dir)
         return (id, dir, resolvedTitle, createdAt)
+    }
+
+    /// `peers/<uuid>/` inside a session, or nil when `peerId` is not a UUID (never trust wire strings
+    /// as path components).
+    static func peerDirectory(sessionDirectory: URL, peerId: String) -> URL? {
+        guard UUID(uuidString: peerId) != nil else { return nil }
+        return sessionDirectory
+            .appendingPathComponent("peers", isDirectory: true)
+            .appendingPathComponent(peerId.lowercased(), isDirectory: true)
     }
 
     static func appendManifestEvent(_ event: MeetingManifestEvent, in sessionDir: URL) throws {
@@ -1901,6 +1987,9 @@ enum MeetingModelsSetup {
 /// whenever a user names a speaker in any meeting, powering instant autocomplete when assigning
 /// speaker names, profile management/editing, and automatic cross-meeting recognition.
 enum SpeakerVoiceprintStore {
+    /// The embedding model every current voice sample comes from.
+    static let currentModelVersion = "wespeaker-v1"
+
     struct VoiceSample: Codable, Equatable, Identifiable, Sendable {
         var id: String
         var label: String
@@ -1908,6 +1997,11 @@ enum SpeakerVoiceprintStore {
         var speakerId: String?
         var embedding: [Float]
         var createdAt: String
+        /// Embedding model that produced `embedding`; nil in files written before it was recorded
+        /// (those are all WeSpeaker v1 — see `resolvedModelVersion`).
+        var modelVersion: String?
+        /// Display name of the nearby Mac this sample was synced from (nil = recorded here).
+        var syncedFrom: String?
 
         init(
             id: String = UUID().uuidString,
@@ -1915,7 +2009,9 @@ enum SpeakerVoiceprintStore {
             meetingId: String? = nil,
             speakerId: String? = nil,
             embedding: [Float],
-            createdAt: String = ISO8601DateFormatter().string(from: Date())
+            createdAt: String = ISO8601DateFormatter().string(from: Date()),
+            modelVersion: String? = SpeakerVoiceprintStore.currentModelVersion,
+            syncedFrom: String? = nil
         ) {
             self.id = id
             self.label = label
@@ -1923,10 +2019,14 @@ enum SpeakerVoiceprintStore {
             self.speakerId = speakerId
             self.embedding = embedding
             self.createdAt = createdAt
+            self.modelVersion = modelVersion
+            self.syncedFrom = syncedFrom
         }
+
+        var resolvedModelVersion: String { modelVersion ?? SpeakerVoiceprintStore.currentModelVersion }
     }
 
-    struct Entry: Codable, Equatable, Identifiable {
+    struct Entry: Codable, Equatable, Identifiable, Sendable {
         var id: String
         var name: String
         var role: String?
@@ -1936,8 +2036,11 @@ enum SpeakerVoiceprintStore {
         var samples: [VoiceSample]
         var sampleCount: Int
         var updatedAt: String
+        /// True for this Mac's own user ("Your Voice ID"). Nil/false for everyone else.
+        var isSelf: Bool?
 
         var hasVoiceprint: Bool { (!samples.isEmpty || !centroid.isEmpty) && sampleCount > 0 }
+        var isSelfProfile: Bool { isSelf == true }
 
         init(
             id: String = UUID().uuidString,
@@ -1948,7 +2051,8 @@ enum SpeakerVoiceprintStore {
             centroid: [Float] = [],
             samples: [VoiceSample] = [],
             sampleCount: Int? = nil,
-            updatedAt: String = ISO8601DateFormatter().string(from: Date())
+            updatedAt: String = ISO8601DateFormatter().string(from: Date()),
+            isSelf: Bool? = nil
         ) {
             self.id = id
             self.name = name
@@ -1965,10 +2069,26 @@ enum SpeakerVoiceprintStore {
                 self.sampleCount = sampleCount ?? (centroid.isEmpty ? 0 : 1)
             }
             self.updatedAt = updatedAt
+            self.isSelf = isSelf == true ? true : nil
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt
+            case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt, isSelf
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(name, forKey: .name)
+            try c.encodeIfPresent(role, forKey: .role)
+            try c.encodeIfPresent(notes, forKey: .notes)
+            try c.encodeIfPresent(colorHex, forKey: .colorHex)
+            try c.encode(centroid, forKey: .centroid)
+            try c.encode(samples, forKey: .samples)
+            try c.encode(sampleCount, forKey: .sampleCount)
+            try c.encode(updatedAt, forKey: .updatedAt)
+            // Written only when true, so files stay byte-identical for everyone else.
+            if isSelf == true { try c.encode(true, forKey: .isSelf) }
         }
 
         init(from decoder: Decoder) throws {
@@ -1998,6 +2118,7 @@ enum SpeakerVoiceprintStore {
                 ? (try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? (decodedCentroid.isEmpty ? 0 : 1))
                 : decodedSamples.count
             self.updatedAt = decodedUpdated
+            self.isSelf = (try? c.decodeIfPresent(Bool.self, forKey: .isSelf)) == true ? true : nil
         }
     }
 
@@ -2032,6 +2153,13 @@ enum SpeakerVoiceprintStore {
         let fm = FileManager.default
         if !fm.fileExists(atPath: root.path) {
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        // At most one profile may be "you".
+        var entries = entries
+        var seenSelf = false
+        for i in entries.indices where entries[i].isSelfProfile {
+            if seenSelf { entries[i].isSelf = nil }
+            seenSelf = true
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -2233,6 +2361,7 @@ enum SpeakerVoiceprintStore {
             updated.samples = combined
             updated.centroid = recomputeCentroid(from: combined)
             updated.sampleCount = combined.count
+            if updated.isSelf == nil { updated.isSelf = other.isSelf }
             if updated.role == nil { updated.role = other.role }
             if updated.notes == nil { updated.notes = other.notes }
             if updated.colorHex == nil { updated.colorHex = other.colorHex }
@@ -2247,6 +2376,109 @@ enum SpeakerVoiceprintStore {
             MeetingStore.propagateSpeakerProfileRename(from: oldClean, to: newClean, root: root)
         }
         return load(root: root)
+    }
+
+    // MARK: Your Voice ID & Nearby Sync
+
+    /// Keep at most this many voice samples per profile so matching stays instant.
+    static let maxSamplesPerProfile = 24
+
+    /// This Mac's own user, if they enrolled a Voice ID.
+    static func selfEntry(in entries: [Entry]) -> Entry? {
+        entries.first { $0.isSelfProfile }
+    }
+
+    /// Adds a recorded sample to "Your Voice ID", creating the profile (or adopting an existing one
+    /// with the same name) and making sure no other profile is marked as you.
+    @discardableResult
+    static func upsertSelfSample(
+        name: String,
+        embedding: [Float],
+        label: String,
+        root: URL = MeetingStore.rootDirectory
+    ) -> [Entry] {
+        let unit = normalize(embedding)
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !unit.isEmpty, !clean.isEmpty else { return load(root: root) }
+        let now = ISO8601DateFormatter().string(from: Date())
+        let sample = VoiceSample(label: label, embedding: unit, createdAt: now)
+        var entries = load(root: root)
+        let index = entries.firstIndex(where: { $0.isSelfProfile })
+            ?? entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame })
+        for i in entries.indices { entries[i].isSelf = nil }
+        if let index {
+            var samples = entries[index].samples
+            if samples.count >= maxSamplesPerProfile { samples.removeFirst() }
+            samples.append(sample)
+            entries[index].samples = samples
+            entries[index].centroid = recomputeCentroid(from: samples)
+            entries[index].sampleCount = samples.count
+            entries[index].isSelf = true
+            entries[index].updatedAt = now
+        } else {
+            entries.append(Entry(name: clean, samples: [sample], updatedAt: now, isSelf: true))
+        }
+        save(entries, root: root)
+        return load(root: root)
+    }
+
+    enum SyncImportResult: Equatable, Sendable {
+        case created
+        case sampleAdded
+        case alreadyPresent
+        case rejected
+    }
+
+    /// Merges one profile received from a nearby Mac. Never touches notes, never renames, and tags
+    /// the sample with where it came from. A sample from the same source profile is replaced, not
+    /// duplicated, so syncing twice is harmless.
+    @discardableResult
+    static func importSyncedProfile(
+        name: String,
+        role: String?,
+        colorHex: String?,
+        centroid: [Float],
+        modelVersion: String,
+        sourceProfileId: String,
+        syncedFrom peerName: String,
+        root: URL = MeetingStore.rootDirectory
+    ) -> SyncImportResult {
+        let unit = normalize(centroid)
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !unit.isEmpty, !clean.isEmpty else { return .rejected }
+        let now = ISO8601DateFormatter().string(from: Date())
+        let sampleId = "sync-" + sourceProfileId.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(64)
+        let sample = VoiceSample(
+            id: String(sampleId),
+            label: "Synced from \(peerName)",
+            embedding: unit,
+            createdAt: now,
+            modelVersion: modelVersion,
+            syncedFrom: peerName)
+        var entries = load(root: root)
+        let result: SyncImportResult
+        if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            var samples = entries[idx].samples
+            if let dup = samples.firstIndex(where: { $0.id == sample.id }) {
+                if samples[dup].embedding == unit { return .alreadyPresent }
+                samples[dup] = sample
+            } else {
+                if samples.count >= maxSamplesPerProfile { samples.removeFirst() }
+                samples.append(sample)
+            }
+            entries[idx].samples = samples
+            entries[idx].centroid = recomputeCentroid(from: samples)
+            entries[idx].sampleCount = samples.count
+            if entries[idx].role == nil { entries[idx].role = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            if entries[idx].colorHex == nil { entries[idx].colorHex = normalizedHex(colorHex) }
+            entries[idx].updatedAt = now
+            result = .sampleAdded
+        } else {
+            entries.append(Entry(name: clean, role: role, colorHex: colorHex, samples: [sample], updatedAt: now))
+            result = .created
+        }
+        save(entries, root: root)
+        return result
     }
 
     /// Clears all enrolled voiceprint samples while keeping profile name, role, and notes.

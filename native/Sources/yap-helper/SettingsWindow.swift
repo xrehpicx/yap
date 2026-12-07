@@ -48,7 +48,7 @@ final class AppStore: ObservableObject {
             switch anchor {
             case "hotkey": return .shortcuts
             case "model": return .models
-            case "meetings": return .meetings
+            case "meetings", "nearby": return .meetings
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
             case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
@@ -126,6 +126,17 @@ final class AppStore: ObservableObject {
     @Published var isRecordingVoiceSample: Bool = false
     @Published var isProcessingVoiceSample: Bool = false
     @Published var voiceSampleStatusMessage: String? = nil
+    // Nearby (Voice ID sync now, multi-mic rooms later)
+    @Published var nearbySnapshot = NearbySnapshot.empty
+    @Published var trustedPeers: [TrustedPeer] = []
+    /// A nearby Mac asking to connect to this one (drives the floating approval panel).
+    @Published var pairingRequest: CollabPairingRequest? = nil
+    @Published var voiceprintSyncPhase: VoiceprintSyncPhase = .idle
+    /// One-line note after another Mac sent Voice IDs here.
+    @Published var voiceprintSyncNotice: String? = nil
+    @Published var selfVoiceEnrollment: SelfVoiceEnrollmentState = .idle
+    /// Whether the walkthrough (or Settings) has explained Nearby; discovery waits for it.
+    @Published private(set) var nearbyIntroSeen: Bool = UserDefaults.standard.bool(forKey: AppStore.nearbyIntroKey)
     @Published var selectedMeetingId: String? = nil
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
@@ -138,6 +149,7 @@ final class AppStore: ObservableObject {
     var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
 
     private static let dismissedUpdateKey = "yap.updater.dismissedTag"
+    static let nearbyIntroKey = "yap.collab.introSeen"
 
     /// Pins the walkthrough's demo to one moment, for rendering previews.
     var pinnedDemoPhase: DictationDemoPhase?
@@ -176,6 +188,19 @@ final class AppStore: ObservableObject {
     var onRemoveSpeakerVoiceSample: ((_ speakerName: String, _ sampleId: String) -> Void)?
     var onAttachMeetingSpeakerSample: ((_ speakerName: String, _ candidate: MeetingStore.MeetingSpeakerEmbeddingCandidate, _ renameInMeeting: Bool) -> Void)?
     var onToggleRecordVoiceSample: ((_ speakerName: String) -> Void)?
+    var onEnrollSelfVoiceID: (() -> Void)?
+    /// Stops the Voice ID recording early and saves it (if long enough).
+    var onFinishSelfVoiceID: (() -> Void)?
+    var onCancelSelfVoiceID: (() -> Void)?
+    var onSyncVoiceprintsWithPeer: ((_ peerId: String) -> Void)?
+    var onSubmitPairingCode: ((_ code: String) -> Void)?
+    var onApplyVoiceprintSync: ((_ pullIds: Set<String>, _ pushIds: Set<String>) -> Void)?
+    var onCancelVoiceprintSync: (() -> Void)?
+    var onRemoveTrustedPeer: ((_ deviceId: String) -> Void)?
+    var onRespondToPairingRequest: ((_ requestId: String, _ allow: Bool, _ trust: Bool) -> Void)?
+    /// Peer-to-peer Wi-Fi demand from views that need nearby Macs to be found quickly.
+    var onSetNearbyDemand: ((_ reason: String, _ active: Bool) -> Void)?
+    var onNearbyIntroSeen: (() -> Void)?
     var onDeleteHistoryEntry: ((HistoryEntry) -> Void)?
     var onPromoteLearned: ((String) -> Void)?
     var onForgetLearned: ((String) -> Void)?
@@ -183,6 +208,25 @@ final class AppStore: ObservableObject {
 
     func markLearnedSeen() {
         if hasUnseenLearned { hasUnseenLearned = false }
+    }
+
+    /// "Your Voice ID", if this Mac's user enrolled one.
+    var selfVoiceProfile: SpeakerVoiceprintStore.Entry? {
+        SpeakerVoiceprintStore.selfEntry(in: speakerProfiles)
+    }
+
+    /// Nearby has been explained; from now on discovery may start (and macOS may ask about Local Network).
+    func markNearbyIntroSeen() {
+        guard !nearbyIntroSeen else { return }
+        nearbyIntroSeen = true
+        UserDefaults.standard.set(true, forKey: Self.nearbyIntroKey)
+        onNearbyIntroSeen?()
+    }
+
+    /// Test/preview hook: replaces the speaker profiles shown without touching disk.
+    func setPreviewSpeakerProfiles(_ profiles: [SpeakerVoiceprintStore.Entry]) {
+        skipDiskMeetingReload = true
+        speakerProfiles = profiles
     }
 
     init(config: Config, state: DaemonState) {
@@ -194,6 +238,7 @@ final class AppStore: ObservableObject {
 
     func completeOnboarding() {
         UserDefaults.standard.set(true, forKey: "yap.completedOnboarding")
+        markNearbyIntroSeen()
         withAnimation(.snappy(duration: 0.3)) {
             showOnboarding = false
         }
@@ -1455,7 +1500,9 @@ private struct Hero<Actions: View>: View {
 
 private struct OnboardingView: View {
     @ObservedObject var store: AppStore
-    private let stepCount = 3
+    private let stepCount = 4
+    /// The Nearby explainer, before the final "try it" step.
+    private let nearbyStep = 2
 
     private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
 
@@ -1463,6 +1510,7 @@ private struct OnboardingView: View {
         switch step {
         case 0: return "Your Mac just\nlearned to listen"
         case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
+        case nearbyStep: return "Other Yappers,\nright here"
         default: return "Hold \(store.hotkeyDisplay).\nJust talk."
         }
     }
@@ -1477,6 +1525,9 @@ private struct OnboardingView: View {
                 ? "Accessibility lets Yap notice your key and paste for you. "
                     + "The microphone is only on while you hold the key."
                 : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
+        case nearbyStep:
+            return "Yap can find other Yappers on this network, to share who’s who "
+                + "and, soon, record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
         default:
             return "Try it now. Let go and your words land at the cursor. "
                 + "Double-tap the key, or tap Space while holding it, to keep talking hands-free."
@@ -1495,6 +1546,7 @@ private struct OnboardingView: View {
             Stage {
                 switch step {
                 case 1: PermissionsStage(store: store).transition(.opacity)
+                case nearbyStep: NearbyIntroStage(store: store).transition(.opacity)
                 default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
                 }
             }
@@ -2267,7 +2319,9 @@ private struct RecentStage: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Text("All Dictations")
-                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .offset(y: -0.5)
                             }
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -2810,6 +2864,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker", category: .meetings),
+        SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
@@ -2869,6 +2924,7 @@ private struct SettingsView: View {
                                 if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
                                 if ids.contains("replacements") { replacementsSection.id("replacements") }
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
+                                if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
@@ -2889,6 +2945,7 @@ private struct SettingsView: View {
                                 replacementsSection.id("replacements")
                             case .meetings:
                                 meetingsSection.id("meetings")
+                                NearbySettingsSection(store: store).id("nearby")
                             case .general:
                                 homeSection.id("homeHeader")
                                 feedbackSection.id("feedback")

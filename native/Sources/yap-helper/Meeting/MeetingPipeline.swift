@@ -2014,6 +2014,10 @@ enum MeetingFinalizer {
                 endedAt = end
             case .gap:
                 break
+            case .collabStarted, .peerJoined, .peerLeft, .hostHandoff, .peerMuteSpan,
+                 .dictationMutedSpan, .clockSyncAnchor, .peerChunk:
+                // Collaborative-room events are merged by the room pipeline (Phase 3).
+                break
             }
         }
         if let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir) {

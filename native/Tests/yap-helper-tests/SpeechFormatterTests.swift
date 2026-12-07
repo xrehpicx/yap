@@ -104,4 +104,22 @@ final class SpeechFormatterTests: XCTestCase {
         XCTAssertTrue(tracker.beginDictation(isSpeaking: true, isPaused: false))
         XCTAssertEqual(tracker.endDictation(isSpeaking: false), .none)
     }
+
+    func testSpeechRewriterSplitsLongTextIntoFaithfulChunksPreservingCodeFences() {
+        let short = "Just one short paragraph."
+        XCTAssertEqual(SpeechRewriter.splitIntoChunks(short), [short])
+
+        let section1 = "# Overview\n" + String(repeating: "This is an important detail about the architecture. ", count: 12)
+        let codeBlock = "```swift\nfunc hello() {\n    print(\"world\")\n}\n```"
+        let section2 = "# Next Steps\n" + String(repeating: "We must also verify every edge case carefully. ", count: 12)
+        let combined = [section1, codeBlock, section2].joined(separator: "\n\n")
+
+        let chunks = SpeechRewriter.splitIntoChunks(combined, targetChars: 550, maxChars: 900)
+        XCTAssertGreaterThanOrEqual(chunks.count, 3)
+        // Code fence stays atomic (never split across chunks).
+        XCTAssertTrue(chunks.contains { $0.contains("```swift") && $0.contains("print(\"world\")") && $0.hasSuffix("```") })
+        // First and last sections are both preserved intact.
+        XCTAssertTrue(chunks.first?.contains("Overview") == true)
+        XCTAssertTrue(chunks.last?.contains("Next Steps") == true)
+    }
 }

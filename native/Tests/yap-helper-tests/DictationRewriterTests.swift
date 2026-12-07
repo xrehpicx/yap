@@ -215,4 +215,30 @@ final class DictationRewriterTests: XCTestCase {
             hints: [(heard: "broad", intended: "prod")])
         XCTAssertEqual(doubled, .reject("hint_overuse:prod"))
     }
+
+    func testPreservesMeaningfulIMeanAndYouKnowComplements() {
+        // Exact user regression: "I mean where this kind of bugs need to be fixed."
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["I", "mean", "where", "this", "kind", "of", "bugs", "need", "to", "be", "fixed."], at: 0))
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["I", "mean,", "where", "this", "kind", "of", "bugs", "need", "to", "be", "fixed."], at: 0))
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["I", "mean", "the", "second", "button", "in", "the", "toolbar."], at: 0))
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["You", "know", "where", "that", "setting", "lives", "in", "the", "app."], at: 0))
+        // Genuine comma-delimited hedge before an independent clause still allows cleanup.
+        XCTAssertFalse(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["I", "mean,", "we", "should", "probably", "ship", "the", "release", "tomorrow."], at: 0))
+        // Rewriter validator also rejects dropping a leading clarification "I mean <clause>".
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I mean where this kind of bugs need to be fixed.",
+                output: "Where this kind of bugs need to be fixed."),
+            .reject("dropped_meaningful_i_mean"))
+    }
 }

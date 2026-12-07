@@ -356,9 +356,33 @@ final class DisfluencyCleaner: @unchecked Sendable {
         "mean", "means", "meant",
     ]
 
+    /// Words after `"I mean"` that make `"mean"` a transitive verb or clarification introducer rather than
+    /// a removable verbal filler ("I mean where this bug is", "I mean the second one", "I mean to fix it").
+    private static let iMeanComplementStarters: Set<String> = [
+        "where", "what", "why", "how", "when", "which", "who", "whom", "whose", "whether", "if", "that",
+        "to", "the", "this", "these", "those", "a", "an", "my", "your", "our", "his", "her", "their",
+        "no", "not", "only", "just", "literally", "specifically", "both", "all", "every", "each", "some", "any",
+        "about", "for", "with", "in", "on", "at", "like", "because", "since",
+    ]
+
+    /// Words that turn a sentence into a broken subordinate fragment if a leading `"I mean,"` is stripped.
+    private static let fragmentStarters: Set<String> = [
+        "where", "what", "why", "how", "when", "which", "who", "whom", "whose", "whether", "that",
+        "because", "since", "for", "about", "with", "in", "on", "at", "to", "like",
+    ]
+
+    /// Words after `"you know"` that make `"know"` a main verb taking a complement ("you know what I mean",
+    /// "you know where it lives", "you know about that").
+    private static let youKnowComplementStarters: Set<String> = [
+        "what", "where", "why", "how", "when", "which", "who", "whom", "whose", "whether", "if", "that",
+        "about", "of", "him", "her", "them", "me", "us", "it", "this", "these", "those", "the",
+        "my", "your", "our", "his", "their",
+    ]
+
     /// Preserves 2-word discourse pairs ("I mean", "you know") when stripping them would gut a short
-    /// sentence (`<= 4` words, e.g. "I mean now.") or corrupt reported/quoted speech right after a
-    /// quoting verb (e.g. "I told I mean now, ...").
+    /// sentence (`<= 4` words, e.g. "I mean now."), corrupt reported/quoted speech right after a
+    /// quoting verb, or strip a transitive verb taking a clause/object complement ("I mean where this
+    /// kind of bugs need to be fixed.", "you know what I mean").
     static func shouldPreserveFillerPair(words: [String], at index: Int) -> Bool {
         guard index >= 0 && index + 1 < words.count else { return false }
 
@@ -386,6 +410,33 @@ final class DisfluencyCleaner: @unchecked Sendable {
             let prevBare = words[index - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
             if pairQuotingVerbs.contains(prevBare) {
                 return true
+            }
+        }
+
+        // 3) Complement / object / fragment guard: when "I mean" or "you know" introduces a clause,
+        //    referent, or clarification ("I mean where...", "I mean the second button", "you know how..."),
+        //    stripping it destroys meaning or leaves an ungrammatical fragment.
+        if index + 2 <= sentEnd {
+            let firstBare = words[index].lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let secondWord = words[index + 1]
+            let secondBare = secondWord.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let hasCommaAfter = secondWord.hasSuffix(",")
+            let nextBare = words[index + 2].lowercased().trimmingCharacters(in: .punctuationCharacters)
+
+            if firstBare == "i" && secondBare == "mean" {
+                if !hasCommaAfter && iMeanComplementStarters.contains(nextBare) {
+                    return true
+                }
+                // Even with a comma ("I mean, where these bugs live."), never strip leading "I mean,"
+                // if what follows is a non-question subordinate/prepositional fragment.
+                let isQuestion = words[sentEnd].trimmingCharacters(in: CharacterSet(charactersIn: "\"')]")).hasSuffix("?")
+                if index == sentStart && !isQuestion && fragmentStarters.contains(nextBare) {
+                    return true
+                }
+            } else if firstBare == "you" && secondBare == "know" {
+                if !hasCommaAfter && youKnowComplementStarters.contains(nextBare) {
+                    return true
+                }
             }
         }
 

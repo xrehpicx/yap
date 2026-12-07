@@ -112,10 +112,14 @@ final class LearnedStoreTests: XCTestCase {
         XCTAssertEqual(rules.apply(to: "Upload it to the cloud tonight.").text, "Upload it to the cloud tonight.")
         XCTAssertEqual(rules.apply(to: "Ask cloud to review this.").text, "Ask Claude to review this.")
 
-        // The heard word kept many times in everyday use outweighs the fixes.
+        // The heard word kept many times in everyday use suppresses weak / out-of-context swaps
+        // (same-app or screen-only hints), while an exact learned neighbour context still applies.
         for _ in 0..<6 { store.recordKeep(id: "cloud→Claude") }
         rules = LearnedRules(entries: store.entries)
-        XCTAssertEqual(rules.apply(to: "Ask cloud to review this.").text, "Ask cloud to review this.")
+        let weakAppOnly = rules.apply(to: "Upload it to the cloud tonight.", bundleID: "com.t3tools.t3code")
+        XCTAssertEqual(weakAppOnly.text, "Upload it to the cloud tonight.")
+        XCTAssertTrue(weakAppOnly.hints.isEmpty)
+        XCTAssertEqual(rules.apply(to: "Ask cloud to review this.").text, "Ask Claude to review this.")
     }
 
     // MARK: - Persistence
@@ -241,7 +245,26 @@ final class LearnedStoreTests: XCTestCase {
         let outcome = rules.apply(to: "Ask cloud about it.")
         XCTAssertEqual(outcome.text, "Ask cloud about it.")
         XCTAssertEqual(outcome.observed.map(\.id), ["cloud→Claude"])
-        XCTAssertTrue(rules.vocabSpecs.isEmpty)
+        // Pending `.termFromWord` immediately adds the canonical unusual term (with NO alias!) so
+        // non-everyday mishearings like "clawd" → "Claude" or "yesh" → "yash" start snapping right away
+        // without hijacking everyday "cloud" or "yes".
+        XCTAssertEqual(rules.alwaysTerms, ["Claude"])
+        XCTAssertEqual(rules.vocabSpecs, [VocabTermSpec(text: "Claude", aliases: [])])
+        XCTAssertTrue(rules.classBTriggers.isEmpty)
+    }
+
+    func testCommonWordKeepsDoNotBlockExactNeighbourContext() {
+        var store = LearnedStore()
+        store.record(correction("yes", "yash", .termFromWord, before: ["call", "anya"]))
+        store.record(correction("yes", "yash", .termFromWord, before: ["call"]))
+        // User legitimately uses "yes" many times in unrelated sentences.
+        for _ in 0..<15 { store.recordKeep(id: "yes→yash") }
+        let rules = LearnedRules(entries: store.entries)
+
+        // Everyday "yes" out of context stays untouched.
+        XCTAssertEqual(rules.apply(to: "Yes, that sounds great.").text, "Yes, that sounds great.")
+        // Exact learned neighbour context ("call", "anya") still applies.
+        XCTAssertEqual(rules.apply(to: "Make Anya call yes.").text, "Make Anya call yash.")
     }
 
     func testDictationTextAppliesLearnedRules() {

@@ -354,7 +354,9 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(specs["prod"]?.aliases, [])
         XCTAssertEqual(specs["prod"]?.contextOnly, true)
         XCTAssertNil(specs["Tania"])
-        XCTAssertEqual(rules.alwaysTerms, ["Anya", "Supabase"])
+        // `.termFromWord` ("Claude") is included canonically in `alwaysTerms` (with NO alias!) so
+        // non-everyday mishearings like "clawd" snap right away without hijacking everyday "cloud".
+        XCTAssertEqual(rules.alwaysTerms, ["Anya", "Supabase", "Claude"])
         XCTAssertEqual(rules.exactAliases, ["ania": "Anya", "super base": "Supabase"])
         XCTAssertEqual(rules.classBTriggers["broad"], ["prod"])
         XCTAssertEqual(rules.classBTriggers["cloud"], ["Claude"])

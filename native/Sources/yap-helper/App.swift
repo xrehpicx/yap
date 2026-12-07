@@ -53,8 +53,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var meetingHUDMinimized = false
     private var meetingHUDExplicitlyShown = false
     private var voiceSampleRecorder: Recorder?
-    private var voiceSampleTargetName: String?
+    private var voiceSampleTarget: VoiceSampleTarget?
     private var voiceSampleAutoStopWork: DispatchWorkItem?
+    /// Nearby Macs: Voice ID sync now, multi-mic rooms later. Idle unless Nearby is on.
+    private let collab = CollabService()
+
+    /// Who a microphone sample is being recorded for.
+    private enum VoiceSampleTarget {
+        case profile(String)
+        /// "Your Voice ID": the 10-second enrollment on Speaker Profiles.
+        case selfVoiceID
+    }
     private var pendingNotesSaveWork: DispatchWorkItem?
     private var pendingNotesSavePayload: (id: String, notes: String)?
     private let notesIOQueue = DispatchQueue(label: "yap.meeting.notes.io", qos: .utility)
@@ -277,6 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func applicationWillTerminate(_ notification: Notification) {
         flushPendingNotesSave()
         learnedPersistence.flush()
+        collab.shutdown()
         meetingIPCServer?.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
@@ -391,7 +401,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             History.delete(entry)
             self?.store?.reloadHistory()
         }
+        store.onEnrollSelfVoiceID = { [weak self] in self?.enrollSelfVoiceID() }
+        store.onFinishSelfVoiceID = { [weak self] in
+            guard let self, case .selfVoiceID? = self.voiceSampleTarget, let rec = self.voiceSampleRecorder else { return }
+            self.finishVoiceSampleRecording(recorder: rec)
+        }
+        store.onCancelSelfVoiceID = { [weak self] in
+            guard let self, case .selfVoiceID? = self.voiceSampleTarget else { return }
+            self.cancelVoiceSampleRecording(message: nil)
+        }
+        store.onSyncVoiceprintsWithPeer = { [weak self] peerId in self?.collab.startVoiceprintSync(peerId: peerId) }
+        store.onSubmitPairingCode = { [weak self] code in self?.collab.submitCode(code) }
+        store.onApplyVoiceprintSync = { [weak self] pull, push in
+            self?.collab.applyVoiceprintSync(pullIds: pull, pushIds: push)
+        }
+        store.onCancelVoiceprintSync = { [weak self] in self?.collab.cancelVoiceprintSync() }
+        store.onRemoveTrustedPeer = { [weak self] deviceId in self?.collab.removeTrustedPeer(deviceId: deviceId) }
+        store.onRespondToPairingRequest = { [weak self] id, allow, trust in
+            self?.collab.respondToPairingRequest(id: id, allow: allow, trust: trust)
+        }
+        store.onSetNearbyDemand = { [weak self] reason, active in
+            self?.collab.setPeerToPeerDemand(reason, active: active)
+        }
+        store.onNearbyIntroSeen = { [weak self] in self?.applyCollabConfig() }
         self.store = store
+        collab.attach(store: store)
+        applyCollabConfig()
 
         windowController = SettingsWindowController(store: store) { isOpen in
             NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
@@ -596,12 +631,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return monitor
     }
 
+    /// Nearby discovery waits until the walkthrough (or Settings) has explained it, so the macOS
+    /// Local Network prompt never shows up out of context.
+    private func applyCollabConfig() {
+        let introduced = UserDefaults.standard.bool(forKey: "yap.completedOnboarding") || store?.nearbyIntroSeen == true
+        collab.apply(config: config, discoveryAllowed: introduced)
+    }
+
     private func applyConfig(_ next: Config, persist: Bool = true) {
         let previous = config
         var normalized = next
         normalized.hotkeys = normalized.hotkeys
         config = normalized
         if persist { config.save() }
+
+        if previous.collabEnabled != normalized.collabEnabled
+            || previous.collabVisible != normalized.collabVisible
+            || previous.collabDisplayName != normalized.collabDisplayName
+            || previous.collabAutoAcceptTrusted != normalized.collabAutoAcceptTrusted
+            || previous.collabShareSystemAudio != normalized.collabShareSystemAudio
+        {
+            applyCollabConfig()
+        }
 
         if previous.paused != normalized.paused {
             // Re-apply pause side effects cleanly without re-persisting.
@@ -936,6 +987,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Hotkey
 
     private func hotkeyDown(_ spec: HotkeySpec) {
+        // Dictation wins over a voice sample in progress: drop the sample, never save half of it.
+        if voiceSampleRecorder != nil {
+            cancelVoiceSampleRecording(message: "Voice sample cancelled — you started dictating.")
+        }
         hotkeyDownAt = Date()
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free or toggle take.
@@ -1774,7 +1829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let outcome = result.outcome
         let userVocabulary = Set(config.vocabulary.map { $0.lowercased() })
         var promoted: [LearnedEntry] = []
-        var pending = 0
+        var pendingEntries: [LearnedEntry] = []
         var demoted = 0
         for id in outcome.reverts where learnedStore.recordRevert(id: id, userVocabulary: userVocabulary) {
             demoted += 1
@@ -1786,24 +1841,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if recorded.promoted {
                 promoted.append(recorded.entry)
             } else if recorded.entry.status == .pending {
-                pending += 1
+                pendingEntries.append(recorded.entry)
             }
         }
         learnedDidChange()
         Log.info(
-            "edit-learn: promoted=\(promoted.count) pending=\(pending) demoted=\(demoted) "
+            "edit-learn: promoted=\(promoted.count) pending=\(pendingEntries.count) demoted=\(demoted) "
                 + "keeps=\(outcome.keeps.count) reverts=\(outcome.reverts.count)")
         if config.debug {
             for entry in promoted { Log.info("edit-learn: remembered \"\(entry.heard)\" → \"\(entry.intended)\"") }
+            for entry in pendingEntries {
+                Log.info("edit-learn: noted (\(entry.count)/\(entry.sightingsNeeded)) \"\(entry.heard)\" → \"\(entry.intended)\"")
+            }
         }
-        guard let first = promoted.first else { return }
-        store?.hasUnseenLearned = true
-        // Only once the watch has finished, and never over a take in progress.
-        if config.hud, phase.isIdle, !speaker.isSpeaking {
-            let detail = promoted.count == 1
-                ? "\(first.heard) → \(first.intended)"
-                : "\(first.heard) → \(first.intended) (+\(promoted.count - 1))"
-            hud.flash(symbol: HUD.caretSymbol, "Remembered", detail: detail, for: 1.4)
+        if let first = promoted.first {
+            store?.hasUnseenLearned = true
+            // Only once the watch has finished, and never over a take in progress.
+            if config.hud, phase.isIdle, !speaker.isSpeaking {
+                let detail = promoted.count == 1
+                    ? "\(first.heard) → \(first.intended)"
+                    : "\(first.heard) → \(first.intended) (+\(promoted.count - 1))"
+                hud.flash(symbol: HUD.caretSymbol, "Remembered", detail: detail, for: 1.5)
+            }
+        } else if let first = pendingEntries.first {
+            store?.hasUnseenLearned = true
+            if config.hud, phase.isIdle, !speaker.isSpeaking {
+                let progress = "\(first.count)/\(first.sightingsNeeded)"
+                let detail = pendingEntries.count == 1
+                    ? "\(first.heard) → \(first.intended) (\(progress))"
+                    : "\(first.heard) → \(first.intended) (+\(pendingEntries.count - 1))"
+                hud.flash(symbol: HUD.caretSymbol, "Noted", detail: detail, for: 1.4)
+            }
         }
     }
 
@@ -2654,6 +2722,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         initialMicSamples: [Float] = [],
         fromExternalIPC: Bool = false
     ) -> Result<String, Error> {
+        // A meeting owns the microphone; an unfinished voice sample is dropped, never half-saved.
+        if voiceSampleRecorder != nil {
+            cancelVoiceSampleRecording(message: "Voice sample cancelled — a meeting started.")
+        }
         guard state.microphone == "granted" else {
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
             return .failure(NSError(
@@ -2937,106 +3009,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func toggleRecordVoiceSample(for speakerName: String) {
         if let activeRec = voiceSampleRecorder {
-            finishVoiceSampleRecording(recorder: activeRec)
+            if case .profile = voiceSampleTarget {
+                finishVoiceSampleRecording(recorder: activeRec)
+            }
             return
         }
-        guard state.microphone == "granted" else {
-            store?.voiceSampleStatusMessage = "Microphone access is required to record a voice sample."
+        guard store?.isProcessingVoiceSample != true, store?.selfVoiceEnrollment.isBusy != true else { return }
+        if let problem = voiceSampleBlocker() {
+            store?.voiceSampleStatusMessage = problem
             return
         }
-        guard store?.isProcessingVoiceSample != true else { return }
+        guard startVoiceSampleRecorder(for: .profile(speakerName)) else { return }
+        store?.isRecordingVoiceSample = true
+        store?.voiceSampleStatusMessage = "Speak naturally for 3–8 seconds, then click Stop…"
+    }
+
+    /// "Enroll My Voice ID": 10 seconds of the user reading a sentence, saved as their own profile.
+    private func enrollSelfVoiceID() {
+        guard voiceSampleRecorder == nil, store?.isProcessingVoiceSample != true,
+              store?.selfVoiceEnrollment.isBusy != true
+        else { return }
+        if let problem = voiceSampleBlocker() {
+            store?.selfVoiceEnrollment = .failed(problem)
+            return
+        }
+        guard startVoiceSampleRecorder(for: .selfVoiceID, duration: SelfVoiceEnrollment.recordingSeconds) else { return }
+        store?.selfVoiceEnrollment = .recording(startedAt: Date())
+    }
+
+    /// Why a voice sample cannot be recorded right now, if it can't.
+    private func voiceSampleBlocker() -> String? {
+        if state.microphone != "granted" { return "Microphone access is required to record a voice sample." }
+        if meetingController.isRecording { return "Voice samples can’t be recorded while a meeting is recording." }
+        if !phase.isIdle { return "Finish dictating first, then record your voice sample." }
+        return nil
+    }
+
+    private func startVoiceSampleRecorder(for target: VoiceSampleTarget, duration: TimeInterval = 10) -> Bool {
         let rec = Recorder()
         rec.keepsPrepared = false
         do {
             try rec.start()
         } catch {
-            store?.voiceSampleStatusMessage = "Could not start microphone: \(error.localizedDescription)"
-            return
+            let message = "Could not start microphone: \(error.localizedDescription)"
+            switch target {
+            case .profile: store?.voiceSampleStatusMessage = message
+            case .selfVoiceID: store?.selfVoiceEnrollment = .failed(message)
+            }
+            return false
         }
         voiceSampleRecorder = rec
-        voiceSampleTargetName = speakerName
-        store?.isRecordingVoiceSample = true
-        store?.voiceSampleStatusMessage = "Speak naturally for 3–8 seconds, then click Stop…"
-
+        voiceSampleTarget = target
         let stopWork = DispatchWorkItem { [weak self] in
             guard let self, let activeRec = self.voiceSampleRecorder else { return }
             self.finishVoiceSampleRecording(recorder: activeRec)
         }
         voiceSampleAutoStopWork?.cancel()
         voiceSampleAutoStopWork = stopWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: stopWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: stopWork)
+        return true
+    }
+
+    /// Stops the sample microphone and throws the audio away.
+    private func cancelVoiceSampleRecording(message: String?) {
+        guard let rec = voiceSampleRecorder else { return }
+        voiceSampleAutoStopWork?.cancel()
+        voiceSampleAutoStopWork = nil
+        let target = voiceSampleTarget
+        voiceSampleRecorder = nil
+        voiceSampleTarget = nil
+        _ = rec.stopRaw()
+        switch target {
+        case .profile?:
+            store?.isRecordingVoiceSample = false
+            store?.voiceSampleStatusMessage = message
+        case .selfVoiceID?:
+            store?.selfVoiceEnrollment = message.map { .failed($0) } ?? .idle
+        case nil:
+            break
+        }
+        Log.info("voice sample cancelled")
     }
 
     private func finishVoiceSampleRecording(recorder rec: Recorder) {
         voiceSampleAutoStopWork?.cancel()
         voiceSampleAutoStopWork = nil
-        let targetName = voiceSampleTargetName ?? ""
+        let target = voiceSampleTarget
         voiceSampleRecorder = nil
-        voiceSampleTargetName = nil
-        store?.isRecordingVoiceSample = false
+        voiceSampleTarget = nil
 
         let raw = rec.stopRaw()
         let samples16k = Recorder.resample(raw)
         let dur = Double(samples16k.count) / MeetingRecorder.targetSampleRate
-        guard !targetName.isEmpty, dur >= 1.5 else {
-            store?.voiceSampleStatusMessage = "Too short — please speak for at least 2 seconds."
-            return
-        }
-        store?.isProcessingVoiceSample = true
-        store?.voiceSampleStatusMessage = "Extracting voice signature…"
-
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let tmpWav = FileManager.default.temporaryDirectory
-                .appendingPathComponent("yap-voice-sample-\(UUID().uuidString).wav")
-            defer { try? FileManager.default.removeItem(at: tmpWav) }
-            do {
-                let wav = try PCM16WAVFile(creating: tmpWav, sampleRate: 16_000)
-                try wav.append(floats: samples16k)
-                wav.close(sync: false)
 
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: executable)
-                proc.arguments = ["speaker-embed", "--wav", tmpWav.path]
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-                try proc.run()
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-
-                struct EmbedOut: Decodable { let embedding: [Float] }
-                guard proc.terminationStatus == 0,
-                      let decoded = try? JSONDecoder().decode(EmbedOut.self, from: outData),
-                      !decoded.embedding.isEmpty
-                else {
-                    let errStr = String(decoding: errData, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    throw NSError(
-                        domain: "Yap", code: 25,
-                        userInfo: [NSLocalizedDescriptionKey: errStr.isEmpty ? "Could not extract voice signature." : errStr])
-                }
-
-                let label = String(format: "Recorded sample (%.0f s)", dur)
-                SpeakerVoiceprintStore.enroll(
-                    name: targetName,
-                    embedding: decoded.embedding,
-                    sourceLabel: label)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.store?.isProcessingVoiceSample = false
-                    self.store?.voiceSampleStatusMessage = nil
-                    self.store?.reloadMeetings()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.store?.isProcessingVoiceSample = false
-                    self.store?.voiceSampleStatusMessage = error.localizedDescription
+        switch target {
+        case .selfVoiceID?:
+            if let issue = SelfVoiceEnrollment.evaluate(samples16k: samples16k) {
+                store?.selfVoiceEnrollment = .failed(issue.errorDescription ?? "Try again.")
+                return
+            }
+            store?.selfVoiceEnrollment = .processing
+            let name = store?.selfVoiceProfile?.name ?? config.resolvedCollabDisplayName
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    let embedding = try SelfVoiceEnrollment.extractEmbedding(samples16k: samples16k, executable: executable)
+                    let entries = SpeakerVoiceprintStore.upsertSelfSample(
+                        name: name, embedding: embedding,
+                        label: String(format: "Voice ID recording (%.0f s)", dur))
+                    let count = SpeakerVoiceprintStore.selfEntry(in: entries)?.sampleCount ?? 1
+                    DispatchQueue.main.async {
+                        self?.store?.selfVoiceEnrollment = .succeeded(sampleCount: count)
+                        self?.store?.reloadMeetings()
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.store?.selfVoiceEnrollment = .failed(error.localizedDescription)
+                    }
                 }
             }
+
+        case .profile(let targetName)?:
+            store?.isRecordingVoiceSample = false
+            guard !targetName.isEmpty, dur >= 1.5 else {
+                store?.voiceSampleStatusMessage = "Too short — please speak for at least 2 seconds."
+                return
+            }
+            store?.isProcessingVoiceSample = true
+            store?.voiceSampleStatusMessage = "Extracting voice signature…"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    let embedding = try SelfVoiceEnrollment.extractEmbedding(samples16k: samples16k, executable: executable)
+                    let label = String(format: "Recorded sample (%.0f s)", dur)
+                    SpeakerVoiceprintStore.enroll(name: targetName, embedding: embedding, sourceLabel: label)
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.store?.isProcessingVoiceSample = false
+                        self.store?.voiceSampleStatusMessage = nil
+                        self.store?.reloadMeetings()
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.store?.isProcessingVoiceSample = false
+                        self.store?.voiceSampleStatusMessage = error.localizedDescription
+                    }
+                }
+            }
+
+        case nil:
+            store?.isRecordingVoiceSample = false
         }
     }
 

@@ -21,9 +21,9 @@ actor SpeechRewriter {
     static let modelPath = modelDirectory.appendingPathComponent(modelFileName)
 
     static let systemPrompt =
-        "Rewrite the selected screen text into natural spoken English meant to be read aloud. "
-        + "Never output markdown, backticks, bullets, raw URLs, or code blocks—briefly summarize links or code in plain speech. "
-        + "Spell out arrows, units, and versions naturally. Keep all key facts accurate and concise. Output ONLY the spoken sentences."
+        "Rewrite the text into natural spoken English meant to be read aloud, keeping all important details, points, and facts intact without skipping sections or over-summarizing. "
+        + "Never output markdown, backticks, bullets, raw URLs, or code blocks—translate code, paths, or links briefly into plain speech. "
+        + "Spell out arrows, units, and versions naturally. Output ONLY the spoken sentences."
 
     private var serverProcess: Process?
     private var serverPort: UInt16 = 0
@@ -96,7 +96,118 @@ actor SpeechRewriter {
         return ok
     }
 
-    /// Streams rewritten spoken text tokens from `LFM2.5-1.2B` over SSE.
+    /// Splits longer clipboard text into natural paragraph/section chunks (~550 chars target, ~900 chars max)
+    /// while keeping fenced code blocks intact, so each section is rewritten faithfully without losing details
+    /// and playback begins as soon as the first chunk starts streaming.
+    static func splitIntoChunks(_ input: String, targetChars: Int = 550, maxChars: Int = 900) -> [String] {
+        let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+        guard normalized.count > maxChars else { return [normalized] }
+
+        // 1) Parse into atomic blocks: fenced code blocks and paragraphs/headings.
+        var blocks: [String] = []
+        var current: [String] = []
+        var inCodeFence = false
+        for line in normalized.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if !inCodeFence {
+                    if !current.isEmpty {
+                        blocks.append(current.joined(separator: "\n"))
+                        current.removeAll()
+                    }
+                    inCodeFence = true
+                    current.append(line)
+                } else {
+                    current.append(line)
+                    blocks.append(current.joined(separator: "\n"))
+                    current.removeAll()
+                    inCodeFence = false
+                }
+                continue
+            }
+            if inCodeFence {
+                current.append(line)
+                continue
+            }
+            if trimmed.isEmpty {
+                if !current.isEmpty {
+                    blocks.append(current.joined(separator: "\n"))
+                    current.removeAll()
+                }
+            } else if trimmed.hasPrefix("#") && !current.isEmpty {
+                blocks.append(current.joined(separator: "\n"))
+                current = [line]
+            } else {
+                current.append(line)
+            }
+        }
+        if !current.isEmpty {
+            blocks.append(current.joined(separator: "\n"))
+        }
+
+        // 2) Sub-split any single oversized non-code paragraph on sentence boundaries.
+        var units: [String] = []
+        for block in blocks {
+            if block.count <= maxChars || block.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                units.append(block)
+                continue
+            }
+            var piece = ""
+            for sentence in splitSentences(block) {
+                if !piece.isEmpty && piece.count + 1 + sentence.count > maxChars {
+                    units.append(piece)
+                    piece = sentence
+                } else {
+                    piece = piece.isEmpty ? sentence : (piece + " " + sentence)
+                }
+            }
+            if !piece.isEmpty { units.append(piece) }
+        }
+
+        // 3) Pack adjacent units up to `targetChars` (never exceeding `maxChars` unless a single unit is larger).
+        var chunks: [String] = []
+        var buffer = ""
+        for unit in units {
+            if buffer.isEmpty {
+                buffer = unit
+            } else if buffer.count + 2 + unit.count <= targetChars {
+                buffer += "\n\n" + unit
+            } else {
+                chunks.append(buffer)
+                buffer = unit
+            }
+        }
+        if !buffer.isEmpty { chunks.append(buffer) }
+        return chunks
+    }
+
+    private static func splitSentences(_ text: String) -> [String] {
+        var sentences: [String] = []
+        var start = text.startIndex
+        var idx = start
+        while idx < text.endIndex {
+            let ch = text[idx]
+            let next = text.index(after: idx)
+            if (ch == "." || ch == "!" || ch == "?"),
+                next == text.endIndex || text[next].isWhitespace
+            {
+                let piece = String(text[start...idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty { sentences.append(piece) }
+                start = next
+            }
+            idx = next
+        }
+        if start < text.endIndex {
+            let tail = String(text[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { sentences.append(tail) }
+        }
+        return sentences
+    }
+
+    /// Streams rewritten spoken text tokens from `LFM2.5-1.2B` over SSE, chunking longer text into
+    /// independent sections so playback starts immediately on section 1 without summarizing away later details.
     func streamRewrite(_ input: String) -> AsyncThrowingStream<String, Error> {
         let ready = serverReady
         let port = serverPort
@@ -113,45 +224,53 @@ actor SpeechRewriter {
                 }
 
                 do {
-                    let clippedInput = input.count > 6_000 ? String(input.prefix(6_000)) : input
-                    let maxTokens = clippedInput.count > 600 ? 280 : 140
-
-                    var request = URLRequest(url: url)
-                    request.httpMethod = "POST"
-                    request.timeoutInterval = 30
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    let body: [String: Any] = [
-                        "model": "local",
-                        "stream": true,
-                        "temperature": 0.1,
-                        "max_tokens": maxTokens,
-                        "cache_prompt": true,
-                        "messages": [
-                            ["role": "system", "content": Self.systemPrompt],
-                            ["role": "user", "content": clippedInput],
-                        ],
-                    ]
-                    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
-                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        throw NSError(
-                            domain: "SpeechRewriter", code: http.statusCode,
-                            userInfo: [NSLocalizedDescriptionKey: "llama-server HTTP \(http.statusCode)"])
-                    }
-
-                    for try await line in bytes.lines {
+                    let chunks = Self.splitIntoChunks(input)
+                    for (chunkIndex, rawChunk) in chunks.enumerated() {
                         try Task.checkCancellation()
-                        guard line.hasPrefix("data: ") else { continue }
-                        let payload = String(line.dropFirst(6))
-                        if payload == "[DONE]" { break }
-                        guard let data = payload.data(using: .utf8),
-                            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                            let choices = json["choices"] as? [[String: Any]],
-                            let delta = choices.first?["delta"] as? [String: Any],
-                            let piece = delta["content"] as? String, !piece.isEmpty
-                        else { continue }
-                        continuation.yield(piece)
+                        let chunk = rawChunk.count > 2_000 ? String(rawChunk.prefix(2_000)) : rawChunk
+                        let maxTokens = max(160, min(420, chunk.count / 2 + 80))
+
+                        var request = URLRequest(url: url)
+                        request.httpMethod = "POST"
+                        request.timeoutInterval = 30
+                        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        let body: [String: Any] = [
+                            "model": "local",
+                            "stream": true,
+                            "temperature": 0.1,
+                            "max_tokens": maxTokens,
+                            "cache_prompt": true,
+                            "messages": [
+                                ["role": "system", "content": Self.systemPrompt],
+                                ["role": "user", "content": chunk],
+                            ],
+                        ]
+                        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+                        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                            throw NSError(
+                                domain: "SpeechRewriter", code: http.statusCode,
+                                userInfo: [NSLocalizedDescriptionKey: "llama-server HTTP \(http.statusCode)"])
+                        }
+
+                        if chunkIndex > 0 {
+                            continuation.yield("\n\n")
+                        }
+
+                        for try await line in bytes.lines {
+                            try Task.checkCancellation()
+                            guard line.hasPrefix("data: ") else { continue }
+                            let payload = String(line.dropFirst(6))
+                            if payload == "[DONE]" { break }
+                            guard let data = payload.data(using: .utf8),
+                                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                let choices = json["choices"] as? [[String: Any]],
+                                let delta = choices.first?["delta"] as? [String: Any],
+                                let piece = delta["content"] as? String, !piece.isEmpty
+                            else { continue }
+                            continuation.yield(piece)
+                        }
                     }
                     continuation.finish()
                 } catch {

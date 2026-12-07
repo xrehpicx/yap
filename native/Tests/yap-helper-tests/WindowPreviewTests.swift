@@ -22,9 +22,13 @@ final class WindowPreviewTests: XCTestCase {
                 $0.state.accessibility = false
                 $0.state.microphone = "not requested"
             }),
-            ("walkthrough-3", Self.compact, {
+            ("walkthrough-3-nearby", Self.compact, {
                 $0.showOnboarding = true
                 $0.onboardingStep = 2
+            }),
+            ("walkthrough-4", Self.compact, {
+                $0.showOnboarding = true
+                $0.onboardingStep = 3
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),
@@ -111,6 +115,29 @@ final class WindowPreviewTests: XCTestCase {
             ("settings-dictation", CGSize(width: 680, height: 560), {
                 $0.selectedTab = .settings
                 $0.selectedSettingsCategory = .dictation
+            }),
+            ("settings-meetings-nearby", CGSize(width: 680, height: 820), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .meetings
+                store.nearbySnapshot = NearbySnapshot(
+                    peers: [NearbyPeer(id: "yap-0a1b2c", status: .idle, protocolVersion: 1)],
+                    permissionDenied: true, isBrowsing: true, isAdvertising: true)
+                store.trustedPeers = [TrustedPeer(
+                    deviceId: "6f1d2c3b-0000-4000-8000-000000000001", displayName: "Studio Mac",
+                    staticPublicKey: Data(repeating: 7, count: 32), signingPublicKey: Data(repeating: 8, count: 32),
+                    lastSeenAt: "2026-12-07T10:00:00Z", trustedAt: "2026-12-01T10:00:00Z")]
+            }),
+            ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
+                store.setPreviewSpeakerProfiles([
+                    SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [
+                        SpeakerVoiceprintStore.VoiceSample(label: "Voice ID", embedding: [1, 0]),
+                    ], isSelf: true),
+                    SpeakerVoiceprintStore.Entry(id: "p", name: "Priya", role: "Design", samples: [
+                        SpeakerVoiceprintStore.VoiceSample(label: "Synced", embedding: [0, 1], syncedFrom: "Studio Mac"),
+                    ]),
+                ])
+                store.showingSpeakerProfiles = true
+                store.selfVoiceEnrollment = .recording(startedAt: Date().addingTimeInterval(-4))
             }),
             ("home-update-available", Self.compact, {
                 $0.dismissedUpdateTag = nil

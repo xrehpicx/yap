@@ -752,6 +752,7 @@ struct RecentDictationsCard: View {
                         Text("All \(store.historyEntries.count)")
                         Image(systemName: "chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
+                            .offset(y: -0.5)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Palette.accent)

@@ -510,12 +510,24 @@ struct LearnedRules: Sendable {
                 kept: entry.kept, heardIsStopWord: heardWords.count == 1 && EditDiff.stopWords.contains(first),
                 isActive: isActive, intendedKey: entry.intended.lowercased())
             index[first, default: []].append(rule)
-            guard isActive else { continue }
+            if !isActive {
+                // Even at 1/2 sightings, a new unusual term ("yash" from "yes → yash", "Claude" from
+                // "cloud → Claude") is safe to add canonically (no alias!) so non-everyday mishearings
+                // like "yesh" → "yash" start snapping immediately without ever hijacking everyday "yes".
+                if entry.kind == .termFromWord {
+                    if !always.contains(entry.intended) { always.append(entry.intended) }
+                    specs.append(VocabTermSpec(text: entry.intended, aliases: []))
+                }
+                continue
+            }
             if entry.kind.isClassA {
                 if !always.contains(entry.intended) { always.append(entry.intended) }
                 specs.append(VocabTermSpec(text: entry.intended, aliases: [entry.heard]))
                 aliases[entry.heard.lowercased()] = entry.intended
             } else {
+                if entry.kind == .termFromWord, !always.contains(entry.intended) {
+                    always.append(entry.intended)
+                }
                 specs.append(VocabTermSpec(text: entry.intended, aliases: [], minSimilarity: 0.5, contextOnly: true))
                 if !rule.heardIsStopWord {
                     triggers[heardWords.joined(separator: " "), default: []].append(entry.intended)
@@ -695,6 +707,7 @@ struct LearnedRules: Sendable {
     ) -> Decision {
         var score = 0.0
         var anchored = false
+        var neighbourMatched = false
         if rule.heardIsStopWord {
             // A stop-word ("or" → "org") only changes between both of the neighbours it was fixed between.
             guard index > 0, index + length < words.count,
@@ -702,9 +715,11 @@ struct LearnedRules: Sendable {
             else { return .keep }
             score += 2
             anchored = true
+            neighbourMatched = true
         } else if neighbourMatches(rule, words: words, at: index, length: length) {
             score += 1
             anchored = true
+            neighbourMatched = true
         }
         if let screen, Self.isOnScreen(rule.intended, key: rule.intendedKey, screen: screen) { score += 1 }
         if let bundleID, rule.bundleIDs.contains(bundleID) { score += 0.5 }
@@ -716,10 +731,13 @@ struct LearnedRules: Sendable {
                 score -= 0.5
             }
         }
-        // Negative evidence: every time the heard word was pasted and kept, trust the rule less.
+        // Negative evidence: keeping a common word ("yes", "cloud") in unrelated sentences suppresses
+        // out-of-context swaps, but never blocks an exact learned neighbour-context match ("call yes").
         let prior = Double(rule.count + 1) / Double(rule.count + rule.kept + 2)
-        if rule.kept > 0 { score -= Double(rule.kept) / Double(rule.count + rule.kept) }
-        guard prior > 0.5 else { return .keep }
+        if !neighbourMatched {
+            if rule.kept > 0 { score -= Double(rule.kept) / Double(rule.count + rule.kept) }
+            guard prior > 0.5 else { return .keep }
+        }
         if anchored && score >= Self.applyThreshold { return .apply }
         if score > 0 && !rule.heardIsStopWord { return .hint }
         return .keep

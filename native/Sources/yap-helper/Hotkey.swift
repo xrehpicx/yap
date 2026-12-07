@@ -312,9 +312,69 @@ final class HotkeyMonitor {
     private var readClipboardHeldMouseButton: Int64?
     private var readClipboardModifierPending = false
     private var readClipboardTaps = TapTracker()
+    /// Pending lower-tap trigger waiting for a higher-tap shortcut sharing the exact same physical key
+    /// (e.g. `Right ⌥` vs `2× Right ⌥`) so a double-tap doesn't also fire the single-tap action.
+    private var pendingDisambiguatedAction: DispatchWorkItem?
+    /// Injectable delay scheduler for tests; defaults to `DispatchQueue.main.asyncAfter`.
+    var scheduleDelayed: (TimeInterval, DispatchWorkItem) -> Void = { delay, item in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
     /// The modifiers down at the last flagsChanged event.
     private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
+
+    /// True when Meeting toggle and Read clipboard share the exact same physical key with different tap counts.
+    private var sharesPhysicalKeysBetweenMeetingAndRead: Bool {
+        guard let meetingSpec, let readClipboardSpec else { return false }
+        return meetingSpec.samePhysicalKeys(as: readClipboardSpec) && meetingSpec.tapCount != readClipboardSpec.tapCount
+    }
+
+    private func cancelPendingDisambiguatedAction() {
+        pendingDisambiguatedAction?.cancel()
+        pendingDisambiguatedAction = nil
+    }
+
+    private func triggerMeetingToggle() {
+        guard let meetingSpec else { return }
+        if sharesPhysicalKeysBetweenMeetingAndRead, let readClipboardSpec {
+            if meetingSpec.tapCount < readClipboardSpec.tapCount {
+                cancelPendingDisambiguatedAction()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.pendingDisambiguatedAction = nil
+                    self?.onMeetingToggle?()
+                }
+                pendingDisambiguatedAction = work
+                scheduleDelayed(Self.multiTapWindow, work)
+                return
+            } else {
+                // Higher-tap shortcut won: cancel any pending lower-tap action from tap 1.
+                cancelPendingDisambiguatedAction()
+                readClipboardTaps.reset()
+            }
+        }
+        onMeetingToggle?()
+    }
+
+    private func triggerReadClipboardToggle() {
+        guard let readClipboardSpec else { return }
+        if sharesPhysicalKeysBetweenMeetingAndRead, let meetingSpec {
+            if readClipboardSpec.tapCount < meetingSpec.tapCount {
+                cancelPendingDisambiguatedAction()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.pendingDisambiguatedAction = nil
+                    self?.onReadClipboardToggle?()
+                }
+                pendingDisambiguatedAction = work
+                scheduleDelayed(Self.multiTapWindow, work)
+                return
+            } else {
+                // Higher-tap shortcut won: cancel any pending lower-tap action from tap 1.
+                cancelPendingDisambiguatedAction()
+                meetingTaps.reset()
+            }
+        }
+        onReadClipboardToggle?()
+    }
 
     init(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil) {
         precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
@@ -404,6 +464,7 @@ final class HotkeyMonitor {
         readClipboardHeldMouseButton = nil
         readClipboardModifierPending = false
         readClipboardTaps.reset()
+        cancelPendingDisambiguatedAction()
         lastPressed = 0
         swallowSpaceUp = false
         swallowedFnDown = false
@@ -472,6 +533,8 @@ final class HotkeyMonitor {
                 swallowedFnDown = false
                 shouldSwallowFn = true
             }
+            var suppressLowerRead = false
+            var suppressLowerMeeting = false
             if meetingModifierPending, let meetingSpec, meetingSpec.isModifierOnly {
                 if !meetingSpec.modifiersMatch(event.flags) {
                     meetingModifierPending = false
@@ -479,20 +542,34 @@ final class HotkeyMonitor {
                         meetingTaps.register(
                             at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow)
                     {
-                        onMeetingToggle?()
+                        triggerMeetingToggle()
+                        if sharesPhysicalKeysBetweenMeetingAndRead,
+                            let readClipboardSpec, meetingSpec.tapCount > readClipboardSpec.tapCount
+                        {
+                            suppressLowerRead = true
+                        }
                     }
                 }
             }
             if readClipboardModifierPending, let readClipboardSpec, readClipboardSpec.isModifierOnly {
                 if !readClipboardSpec.modifiersMatch(event.flags) {
                     readClipboardModifierPending = false
-                    if !pressedMore,
+                    if !pressedMore, !suppressLowerRead,
                         readClipboardTaps.register(
                             at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
                     {
-                        onReadClipboardToggle?()
+                        triggerReadClipboardToggle()
+                        if sharesPhysicalKeysBetweenMeetingAndRead,
+                            let meetingSpec, readClipboardSpec.tapCount > meetingSpec.tapCount
+                        {
+                            suppressLowerMeeting = true
+                        }
                     }
                 }
+            }
+            if suppressLowerMeeting {
+                cancelPendingDisambiguatedAction()
+                meetingTaps.reset()
             }
             // Only a modifier going down starts a take. Adding ⌥ to a held ⌃ moves on to a ⌃⌥ hotkey,
             // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
@@ -510,12 +587,16 @@ final class HotkeyMonitor {
                     swallowedFnDown = true
                     return true
                 }
-            } else if held == nil, let meetingSpec, meetingSpec.isModifierOnly, meetingSpec.modifiersMatch(event.flags) {
-                meetingModifierPending = true
-            } else if held == nil, let readClipboardSpec, readClipboardSpec.isModifierOnly,
-                readClipboardSpec.modifiersMatch(event.flags)
-            {
-                readClipboardModifierPending = true
+            } else if held == nil {
+                // Evaluate independently so e.g. `Right ⌥` (read) and `2× Right ⌥` (meeting) can coexist.
+                if let meetingSpec, meetingSpec.isModifierOnly, meetingSpec.modifiersMatch(event.flags) {
+                    meetingModifierPending = true
+                }
+                if let readClipboardSpec, readClipboardSpec.isModifierOnly,
+                    readClipboardSpec.modifiersMatch(event.flags)
+                {
+                    readClipboardModifierPending = true
+                }
             }
             return shouldSwallowFn
 
@@ -535,30 +616,42 @@ final class HotkeyMonitor {
             if let readClipboardHeldKeyCode {
                 if keyCode == readClipboardHeldKeyCode { return true }
             }
-            if let meetingSpec, meetingSpec.keyCode == keyCode, meetingSpec.modifiersMatch(event.flags) {
-                if !isRepeat,
-                    meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow)
-                {
-                    meetingHeldKeyCode = keyCode
-                    onMeetingToggle?()
-                    return true
+            let meetingMatchedKey =
+                meetingSpec.map { $0.keyCode == keyCode && $0.modifiersMatch(event.flags) } ?? false
+            let readMatchedKey =
+                readClipboardSpec.map { $0.keyCode == keyCode && $0.modifiersMatch(event.flags) } ?? false
+            if meetingMatchedKey || readMatchedKey {
+                var swallow = false
+                var suppressLowerRead = false
+                if meetingMatchedKey, let meetingSpec {
+                    if !isRepeat,
+                        meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow)
+                    {
+                        meetingHeldKeyCode = keyCode
+                        triggerMeetingToggle()
+                        if sharesPhysicalKeysBetweenMeetingAndRead,
+                            let readClipboardSpec, meetingSpec.tapCount > readClipboardSpec.tapCount
+                        {
+                            suppressLowerRead = true
+                        }
+                        swallow = true
+                    } else if meetingSpec.tapCount == 1 {
+                        swallow = true
+                    }
                 }
-                // For multi-tap shortcuts, pass earlier presses through untouched.
-                return meetingSpec.tapCount == 1
-            }
-            if let readClipboardSpec, readClipboardSpec.keyCode == keyCode,
-                readClipboardSpec.modifiersMatch(event.flags)
-            {
-                if !isRepeat,
-                    readClipboardTaps.register(
-                        at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
-                {
-                    readClipboardHeldKeyCode = keyCode
-                    onReadClipboardToggle?()
-                    return true
+                if readMatchedKey, !suppressLowerRead, let readClipboardSpec {
+                    if !isRepeat,
+                        readClipboardTaps.register(
+                            at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
+                    {
+                        readClipboardHeldKeyCode = keyCode
+                        triggerReadClipboardToggle()
+                        swallow = true
+                    } else if readClipboardSpec.tapCount == 1 {
+                        swallow = true
+                    }
                 }
-                // Lets the first ⌘C in "2× ⌘C" copy normally to the clipboard before the 2nd press reads it.
-                return readClipboardSpec.tapCount == 1
+                return swallow
             }
             if keyCode == 53, onEscape?() == true { return true }
             if let held {
@@ -619,25 +712,39 @@ final class HotkeyMonitor {
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             if let meetingHeldMouseButton, meetingHeldMouseButton == button { return true }
             if let readClipboardHeldMouseButton, readClipboardHeldMouseButton == button { return true }
-            if let meetingSpec, meetingSpec.mouseButton == button, meetingSpec.modifiersMatch(event.flags) {
-                if meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow) {
-                    meetingHeldMouseButton = button
-                    onMeetingToggle?()
-                    return true
+            let meetingMatchedMouse =
+                meetingSpec.map { $0.mouseButton == button && $0.modifiersMatch(event.flags) } ?? false
+            let readMatchedMouse =
+                readClipboardSpec.map { $0.mouseButton == button && $0.modifiersMatch(event.flags) } ?? false
+            if meetingMatchedMouse || readMatchedMouse {
+                var swallow = false
+                var suppressLowerRead = false
+                if meetingMatchedMouse, let meetingSpec {
+                    if meetingTaps.register(at: now(), required: meetingSpec.tapCount, window: Self.multiTapWindow) {
+                        meetingHeldMouseButton = button
+                        triggerMeetingToggle()
+                        if sharesPhysicalKeysBetweenMeetingAndRead,
+                            let readClipboardSpec, meetingSpec.tapCount > readClipboardSpec.tapCount
+                        {
+                            suppressLowerRead = true
+                        }
+                        swallow = true
+                    } else if meetingSpec.tapCount == 1 {
+                        swallow = true
+                    }
                 }
-                return meetingSpec.tapCount == 1
-            }
-            if let readClipboardSpec, readClipboardSpec.mouseButton == button,
-                readClipboardSpec.modifiersMatch(event.flags)
-            {
-                if readClipboardTaps.register(
-                    at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
-                {
-                    readClipboardHeldMouseButton = button
-                    onReadClipboardToggle?()
-                    return true
+                if readMatchedMouse, !suppressLowerRead, let readClipboardSpec {
+                    if readClipboardTaps.register(
+                        at: now(), required: readClipboardSpec.tapCount, window: Self.multiTapWindow)
+                    {
+                        readClipboardHeldMouseButton = button
+                        triggerReadClipboardToggle()
+                        swallow = true
+                    } else if readClipboardSpec.tapCount == 1 {
+                        swallow = true
+                    }
                 }
-                return readClipboardSpec.tapCount == 1
+                return swallow
             }
             if let held { return held.mouseButton == button }
             guard let match = specs.first(where: { $0.mouseButton == button && $0.modifiersMatch(event.flags) }) else {

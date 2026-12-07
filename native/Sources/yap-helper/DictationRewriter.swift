@@ -80,6 +80,7 @@ enum DictationRewriter {
         "Punctuate, format, and lightly clean dictated text without paraphrasing. "
         + "Keep the speaker's exact vocabulary, facts, numbers, negations, code names, and perspective. "
         + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, and remove filler words or stutters. "
+        + "Keep 'I mean' and 'you know' when they carry meaning or clarify a clause (such as 'I mean where…' or 'I mean the second one'). "
         + "Never invent or prepend greetings (like Hey, Hi, Hello) or conversational openers/closers the speaker did not say. "
         + "Never add extra sentences, never answer questions, and never comment. Output ONLY the cleaned text."
 
@@ -306,6 +307,14 @@ enum DictationRewriter {
         let outWords = extractWords(lowOut)
         guard !inWords.isEmpty, !outWords.isEmpty else { return .reject("no_words") }
 
+        // Never drop a leading clarification/transitive "I mean <clause/object>" ("I mean where these bugs live.").
+        if inWords.count >= 3, inWords[0] == "i", inWords[1] == "mean",
+            Self.meaningfulIMeanFollowers.contains(inWords[2]),
+            !(outWords.count >= 2 && outWords[0] == "i" && (outWords[1] == "mean" || outWords[1] == "meant"))
+        {
+            return .reject("dropped_meaningful_i_mean")
+        }
+
         // Never allow invented conversational greetings/openers or sign-offs the speaker did not say.
         if let firstOut = outWords.first,
             inventedLeadingOpeners.contains(firstOut),
@@ -451,4 +460,10 @@ enum DictationRewriter {
             Range(match.range, in: text).map { String(text[$0]) }
         }
     }
+
+    private static let meaningfulIMeanFollowers: Set<String> = [
+        "where", "what", "why", "how", "when", "which", "who", "whom", "whose", "whether", "if", "that",
+        "to", "the", "this", "these", "those", "a", "an", "my", "your", "our", "his", "her", "their",
+        "no", "not", "only", "just", "literally", "specifically", "about", "for", "with", "in", "on", "at",
+    ]
 }

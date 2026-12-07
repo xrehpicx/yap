@@ -200,6 +200,17 @@ struct Config: Codable, Equatable {
     var readClipboardHotkey: String? = nil
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
+    /// Nearby: find other Yap Macs on this network for Voice ID sync and multi-mic rooms. Discovery
+    /// runs on a background queue and starts only after the walkthrough has explained it.
+    var collabEnabled = true
+    /// Advertise this Mac to nearby Yap Macs (browsing still works when off).
+    var collabVisible = true
+    /// Name other Macs see after connecting. Empty means the macOS user's first name.
+    var collabDisplayName = ""
+    /// Let Trusted Macs connect without an Allow prompt.
+    var collabAutoAcceptTrusted = false
+    /// In a room, also share this Mac's call audio (system audio) with the host.
+    var collabShareSystemAudio = true
 
     init() {}
 
@@ -256,6 +267,19 @@ struct Config: Codable, Equatable {
         }
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
+        collabEnabled = decode(Bool.self, forKey: .collabEnabled, default: collabEnabled)
+        collabVisible = decode(Bool.self, forKey: .collabVisible, default: collabVisible)
+        collabDisplayName = String(
+            decode(String.self, forKey: .collabDisplayName, default: collabDisplayName)
+                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+        collabAutoAcceptTrusted = decode(Bool.self, forKey: .collabAutoAcceptTrusted, default: collabAutoAcceptTrusted)
+        collabShareSystemAudio = decode(Bool.self, forKey: .collabShareSystemAudio, default: collabShareSystemAudio)
+    }
+
+    /// The name other Macs see: the configured one, or the macOS user's first name.
+    var resolvedCollabDisplayName: String {
+        let trimmed = collabDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? CollabNames.defaultDisplayName : trimmed
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }

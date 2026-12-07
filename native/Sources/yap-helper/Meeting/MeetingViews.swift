@@ -133,6 +133,7 @@ struct HomeNotetakerView: View {
     @State private var showAddSampleFromMeeting = false
     @State private var sampleCandidates: [MeetingStore.MeetingSpeakerEmbeddingCandidate] = []
     @State private var renameCandidateInMeeting = true
+    @State private var showVoiceprintSync = false
     @FocusState private var profileNameFocused: Bool
 
     @State private var editingTitle = false
@@ -215,9 +216,15 @@ struct HomeNotetakerView: View {
             .onAppear {
                 store.reloadMeetings()
                 syncAudioPlayerToSelectedMeeting()
+                // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
+                store.onSetNearbyDemand?("meetings", true)
             }
             .onDisappear {
                 audioPlayer.stop()
+                store.onSetNearbyDemand?("meetings", false)
+            }
+            .sheet(isPresented: $showVoiceprintSync) {
+                VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
             .onChange(of: store.selectedMeetingDocument?.id) { _, _ in
                 syncAudioPlayerToSelectedMeeting()
@@ -325,6 +332,7 @@ struct HomeNotetakerView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(Palette.accent)
+                            .offset(y: -0.5)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -724,6 +732,7 @@ struct HomeNotetakerView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text("Meetings")
                             .font(.system(size: 11.5, weight: .medium))
                     }
@@ -1003,6 +1012,7 @@ struct HomeNotetakerView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text("Meetings")
                             .font(.system(size: 11.5, weight: .medium))
                     }
@@ -1420,7 +1430,9 @@ struct HomeNotetakerView: View {
                     closeMeetingDetail()
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text("Meetings").font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -1503,7 +1515,9 @@ struct HomeNotetakerView: View {
                     closeMeetingDetail()
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text("Meetings").font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -1689,6 +1703,7 @@ struct HomeNotetakerView: View {
                             .font(.system(size: 10.5, weight: .medium))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
+                            .offset(y: -0.5)
                     }
                     .foregroundStyle(Palette.accent)
                 }
@@ -1810,6 +1825,7 @@ struct HomeNotetakerView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Meetings")
                             .font(.system(size: 11.5, weight: .medium))
                     }
@@ -1818,6 +1834,18 @@ struct HomeNotetakerView: View {
                 .buttonStyle(QuietButtonStyle())
 
                 Spacer()
+
+                Button {
+                    showVoiceprintSync = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Sync with Nearby Yapper")
+                    }
+                }
+                .buttonStyle(MatteButtonStyle())
+                .help("Share speaker profiles with other Yappers nearby")
 
                 Button {
                     openNewSpeakerProfile()
@@ -1843,6 +1871,32 @@ struct HomeNotetakerView: View {
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 9)
+
+            YourVoiceIDCard(store: store)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 9)
+
+            if let notice = store.voiceprintSyncNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        store.voiceprintSyncNotice = nil
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .accessibilityLabel("Dismiss")
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
 
             // Search bar
             HStack(spacing: 6) {
@@ -1914,6 +1968,9 @@ struct HomeNotetakerView: View {
                                         Text(entry.name)
                                             .font(.system(size: 12.5, weight: .semibold))
                                             .lineLimit(1)
+                                        if entry.isSelfProfile {
+                                            statusPill("You", color: Palette.accent)
+                                        }
                                         if entry.hasVoiceprint {
                                             statusPill(
                                                 entry.sampleCount == 1 ? "Voiceprint" : "Voiceprint · \(entry.sampleCount)",
@@ -2000,6 +2057,7 @@ struct HomeNotetakerView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .offset(y: -0.5)
                         Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Speakers")
                             .font(.system(size: 11.5, weight: .medium))
                     }

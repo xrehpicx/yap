@@ -348,6 +348,49 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(ups, 1)
     }
 
+    func testSingleTapAndDoubleTapOnSamePhysicalKeyCoexistCleanly() throws {
+        let dictation = try HotkeySpec.parse("fn")
+        let meeting = try HotkeySpec.parse("double:right_option")
+        let read = try HotkeySpec.parse("right_option")
+        let monitor = HotkeyMonitor(specs: [dictation], meetingSpec: meeting, readClipboardSpec: read)
+        XCTAssertNotNil(monitor.meetingSpec)
+        XCTAssertNotNil(monitor.readClipboardSpec)
+
+        var clock = 100.0
+        monitor.now = { clock }
+        var scheduled: DispatchWorkItem?
+        monitor.scheduleDelayed = { _, item in scheduled = item }
+
+        var meetingCount = 0
+        var readCount = 0
+        monitor.onMeetingToggle = { meetingCount += 1 }
+        monitor.onReadClipboardToggle = { readCount += 1 }
+
+        // 1) Single tap Right Option -> queues read clipboard, fires when window expires.
+        _ = flagsChanged(monitor, opt | rightOption)
+        _ = flagsChanged(monitor, 0)
+        XCTAssertEqual(meetingCount, 0)
+        XCTAssertEqual(readCount, 0)
+        XCTAssertNotNil(scheduled)
+        scheduled?.perform()
+        scheduled = nil
+        XCTAssertEqual(readCount, 1)
+        XCTAssertEqual(meetingCount, 0)
+
+        // 2) Double tap Right Option -> cancels queued single-tap read and fires meeting toggle only.
+        clock += 1.0
+        _ = flagsChanged(monitor, opt | rightOption)
+        _ = flagsChanged(monitor, 0)
+        XCTAssertNotNil(scheduled)
+        clock += 0.16
+        _ = flagsChanged(monitor, opt | rightOption)
+        _ = flagsChanged(monitor, 0)
+        XCTAssertEqual(meetingCount, 1)
+        XCTAssertEqual(readCount, 1)
+        // Pending single-tap work item must have been cancelled by the second tap.
+        XCTAssertTrue(scheduled?.isCancelled ?? false)
+    }
+
     // MARK: - Helpers
 
     private final class Log {

@@ -174,6 +174,39 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(noAutoCopy.autoCopyWhenNoField)
     }
 
+    func testNearbyKeysDefaultOnDecodeTolerantlyAndRoundTrip() throws {
+        let defaults = try decode("{}")
+        XCTAssertTrue(defaults.collabEnabled, "Nearby is on by default; the walkthrough explains it before it starts")
+        XCTAssertTrue(defaults.collabVisible)
+        XCTAssertEqual(defaults.collabDisplayName, "")
+        XCTAssertFalse(defaults.collabAutoAcceptTrusted)
+        XCTAssertTrue(defaults.collabShareSystemAudio)
+        XCTAssertFalse(defaults.resolvedCollabDisplayName.isEmpty)
+
+        let custom = try decode(#"{"collabEnabled": false, "collabVisible": false, "collabDisplayName": "  Studio  ", "collabAutoAcceptTrusted": true, "collabShareSystemAudio": false}"#)
+        XCTAssertFalse(custom.collabEnabled)
+        XCTAssertFalse(custom.collabVisible)
+        XCTAssertEqual(custom.collabDisplayName, "Studio")
+        XCTAssertEqual(custom.resolvedCollabDisplayName, "Studio")
+        XCTAssertTrue(custom.collabAutoAcceptTrusted)
+        XCTAssertFalse(custom.collabShareSystemAudio)
+
+        // A malformed value falls back to its default without touching anything else.
+        let broken = try decode(#"{"collabEnabled": "yes please", "collabDisplayName": 42, "history": false}"#)
+        XCTAssertTrue(broken.collabEnabled)
+        XCTAssertEqual(broken.collabDisplayName, "")
+        XCTAssertFalse(broken.history)
+
+        let long = try decode(#"{"collabDisplayName": "\#(String(repeating: "a", count: 100))"}"#)
+        XCTAssertEqual(long.collabDisplayName.count, 48)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let file = tempDir.appendingPathComponent("config.json")
+        custom.save(to: file)
+        XCTAssertEqual(Config.load(from: file), custom)
+    }
+
     @MainActor
     func testAppStoreUndoAndRedoForSettingsAndModelChanges() {
         var applied: [Config] = []
