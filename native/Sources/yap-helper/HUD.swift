@@ -22,6 +22,12 @@ final class HUD {
         set { model.levelProvider = newValue }
     }
 
+    /// Supplies the rolling 9-bar live audio envelope (oldest at index 0, newest at index 8).
+    var waveformProvider: (() -> [Float])? {
+        get { model.waveformProvider }
+        set { model.waveformProvider = newValue }
+    }
+
     /// Called when the stop button is clicked.
     var onStop: (() -> Void)? {
         get { model.onStop }
@@ -163,6 +169,7 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     var levelProvider: (() -> Float)?
+    var waveformProvider: (() -> [Float])?
     var onStop: (() -> Void)?
     var onToggleSpeakerPause: (() -> Void)?
     var onCycleSpeakerRate: (() -> Void)?
@@ -471,13 +478,15 @@ private struct StopButton: View {
     }
 }
 
-/// Your voice flowing into a text cursor: bars that follow the microphone and brighten toward a
-/// blinking orange caret. While transcribing they settle into dots that run toward the caret.
+/// Your voice flowing into a text cursor: each bar maps directly to a live slice of recorded audio
+/// (newest right beside the orange caret, trailing leftward as you speak). While transcribing they
+/// settle into dots that run toward the caret.
 private struct Waveform: View {
-    static let barCount = 9
+    static let barCount = AudioWaveformBuffer.barCount
     static let barWidth: CGFloat = 2.5
     static let spacing: CGFloat = 2.5
     static let caretGap: CGFloat = 5
+    static let zeroBars: [CGFloat] = Array(repeating: 0, count: barCount)
     static var width: CGFloat {
         CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * spacing + caretGap + barWidth
     }
@@ -489,38 +498,53 @@ private struct Waveform: View {
     @State private var motion = Motion()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
             Canvas { context, size in
                 let time = model.frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
-                let input = CGFloat(model.levelProvider?() ?? 0)
-                motion.advance(to: time, level: (busy || paused) ? 0 : input, busy: busy)
+                let targets = (busy || paused) ? Self.zeroBars : sampleBars()
+                motion.advance(to: time, targets: targets, busy: busy)
                 draw(in: &context, size: size, time: time)
             }
+        }
+    }
+
+    private func sampleBars() -> [CGFloat] {
+        if let raw = model.waveformProvider?() {
+            if raw.count == Self.barCount {
+                return raw.map { min(1, max(0, CGFloat($0))) }
+            }
+            var out = Self.zeroBars
+            let offset = max(0, Self.barCount - raw.count)
+            for i in 0..<min(raw.count, Self.barCount) {
+                out[offset + i] = min(1, max(0, CGFloat(raw[raw.count - min(raw.count, Self.barCount) + i])))
+            }
+            return out
+        }
+        // Fallback if a caller only wired a scalar level provider (e.g. legacy static previews).
+        let scalar = min(1, max(0, CGFloat(model.levelProvider?() ?? 0)))
+        guard scalar > 0.001 else { return Self.zeroBars }
+        let shaped = pow(scalar, 0.7)
+        return (0..<Self.barCount).map { idx in
+            let pos = CGFloat(idx) / CGFloat(Self.barCount - 1)
+            return min(1, shaped * (0.55 + 0.45 * sin(.pi * pos)))
         }
     }
 
     private func draw(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
         let count = Waveform.barCount
         let dot = Waveform.barWidth
-        // Perceptual curve: quiet speech still moves the bars.
-        let level = pow(motion.level, 0.65)
         var x: CGFloat = 0
         for index in 0..<count {
             let position = CGFloat(index) / CGFloat(count - 1)
+            let barLevel = motion.bars[index]
             let height: CGFloat
             let opacity: CGFloat
             if paused {
-                height = dot + (size.height - dot) * min(1, level * 0.5)
+                height = dot + (size.height - dot) * min(1, barLevel * 0.5)
                 opacity = 0.24 + 0.32 * position
             } else {
-                let envelope = 0.55 + 0.45 * sin(.pi * position)
-                let phase = time * (7.5 + Double(index % 3) * 1.9) + Double(index) * 1.7
-                let wobble = 0.62 + 0.38 * CGFloat(sin(phase))
-                // A little motion even in silence, so it is obvious the microphone is live.
-                let speaking = max(level, 0.07) * envelope * wobble
                 let wave = CGFloat(max(0, sin(time * 8 - Double(index) * 0.8)))
-
-                height = dot + (size.height - dot) * min(1, speaking * (1 - motion.busy))
+                height = dot + (size.height - dot) * min(1, barLevel * (1 - motion.busy))
                 opacity = (0.3 + 0.7 * position) * (1 - motion.busy) + (0.2 + 0.8 * wave) * motion.busy
             }
             let rect = CGRect(x: x, y: (size.height - height) / 2, width: dot, height: height)
@@ -536,25 +560,29 @@ private struct Waveform: View {
         context.fill(Capsule().path(in: caret), with: .color(Palette.accent.opacity(caretOpacity)))
     }
 
-    /// Eases the raw input level and the recording → transcribing change over time, so the
-    /// bars glide instead of stepping at the microphone's ~10 Hz update rate.
+    /// Eases each bar independently with a snappy attack and smooth release so real audio
+    /// transients respond immediately while gliding cleanly at 60 fps.
     private final class Motion {
-        private(set) var level: CGFloat = 0
+        private(set) var bars: [CGFloat] = Array(repeating: 0, count: Waveform.barCount)
         private(set) var busy: CGFloat = 0
         private var last: TimeInterval?
 
-        func advance(to time: TimeInterval, level target: CGFloat, busy isBusy: Bool) {
+        func advance(to time: TimeInterval, targets: [CGFloat], busy isBusy: Bool) {
             guard let last else {
-                // The first frame starts where things are rather than easing in from zero.
-                level = target
+                for i in 0..<Waveform.barCount {
+                    bars[i] = i < targets.count ? targets[i] : 0
+                }
                 busy = isBusy ? 1 : 0
                 self.last = time
                 return
             }
             let delta = min(0.1, max(0, time - last))
             self.last = time
-            let tau = target > level ? 0.05 : 0.16
-            level += (target - level) * (1 - exp(-delta / tau))
+            for i in 0..<Waveform.barCount {
+                let target = i < targets.count ? targets[i] : 0
+                let tau = target > bars[i] ? 0.024 : 0.085
+                bars[i] += (target - bars[i]) * (1 - exp(-delta / tau))
+            }
             busy += ((isBusy ? 1 : 0) - busy) * (1 - exp(-delta / 0.12))
         }
     }

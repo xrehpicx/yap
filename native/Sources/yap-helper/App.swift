@@ -152,6 +152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if !self.phase.isIdle { return self.recorder.level }
             return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
         }
+        hud.waveformProvider = { [weak self] in
+            guard let self else { return AudioWaveformBuffer.zero }
+            if !self.phase.isIdle { return self.recorder.waveformLevels }
+            return self.speaker.isSpeaking ? self.speaker.waveformLevels : self.recorder.waveformLevels
+        }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }

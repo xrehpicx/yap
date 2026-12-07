@@ -59,7 +59,55 @@ if (!existsSync(appPath)) {
   process.exit(1)
 }
 
+function notarizeArtifact(artifactPath, label) {
+  const profile = process.env.YAP_NOTARY_PROFILE || 'yap-notary'
+  const appleId = process.env.APPLE_ID
+  const password = process.env.APPLE_APP_SPECIFIC_PASSWORD
+  const teamId = process.env.APPLE_TEAM_ID
+  console.log(`Notarizing ${label} with Apple notarytool…`)
+  if (appleId && password && teamId) {
+    run('xcrun', [
+      'notarytool',
+      'submit',
+      artifactPath,
+      '--apple-id',
+      appleId,
+      '--password',
+      password,
+      '--team-id',
+      teamId,
+      '--wait',
+    ])
+  } else {
+    run('xcrun', [
+      'notarytool',
+      'submit',
+      artifactPath,
+      '--keychain-profile',
+      profile,
+      '--wait',
+    ])
+  }
+}
+
 run('codesign', ['--verify', '--deep', '--strict', appPath])
+
+// Notarize and staple Yap.app itself BEFORE packaging the DMG so the app bundle inside the
+// DMG carries its own embedded notarization ticket (`Contents/CodeResources`). This allows
+// Yap's in-app updater (`SecStaticCodeCheckValidityWithErrors` with `and notarized`) to verify
+// staged updates cleanly on any Mac, even without an online ticket lookup.
+if (notarize) {
+  const appZip = path.join(tmpdir(), `yap-app-${process.pid}.zip`)
+  rmSync(appZip, { force: true })
+  try {
+    run('ditto', ['-c', '-k', '--keepParent', appPath, appZip])
+    notarizeArtifact(appZip, 'Yap.app')
+    run('xcrun', ['stapler', 'staple', appPath])
+    run('xcrun', ['stapler', 'validate', appPath])
+  } finally {
+    rmSync(appZip, { force: true })
+  }
+}
 
 const staging = path.join(tmpdir(), `yap-dmg-${process.pid}`)
 rmSync(staging, { recursive: true, force: true })
@@ -67,7 +115,7 @@ mkdirSync(staging, { recursive: true })
 mkdirSync(distDir, { recursive: true })
 
 try {
-  // Preserve code signature extended attributes and symlinks via `ditto`.
+  // Preserve code signature extended attributes, stapled ticket, and symlinks via `ditto`.
   run('ditto', [appPath, path.join(staging, 'Yap.app')])
   symlinkSync('/Applications', path.join(staging, 'Applications'))
 
@@ -104,34 +152,7 @@ if (identity) {
 }
 
 if (notarize) {
-  const profile = process.env.YAP_NOTARY_PROFILE || 'yap-notary'
-  const appleId = process.env.APPLE_ID
-  const password = process.env.APPLE_APP_SPECIFIC_PASSWORD
-  const teamId = process.env.APPLE_TEAM_ID
-  console.log(`Notarizing ${dmgName} with Apple notarytool…`)
-  if (appleId && password && teamId) {
-    run('xcrun', [
-      'notarytool',
-      'submit',
-      dmgPath,
-      '--apple-id',
-      appleId,
-      '--password',
-      password,
-      '--team-id',
-      teamId,
-      '--wait',
-    ])
-  } else {
-    run('xcrun', [
-      'notarytool',
-      'submit',
-      dmgPath,
-      '--keychain-profile',
-      profile,
-      '--wait',
-    ])
-  }
+  notarizeArtifact(dmgPath, dmgName)
   run('xcrun', ['stapler', 'staple', dmgPath])
   run('xcrun', ['stapler', 'validate', dmgPath])
 }

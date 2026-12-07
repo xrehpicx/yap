@@ -46,6 +46,7 @@ final class Speaker: @unchecked Sendable {
     private var _isPaused = false
     private var _playbackRate: Float = 1.0
     private var _level: Float = 0
+    private var waveformBuffer = AudioWaveformBuffer()
     private var generation: UInt64 = 0
 
     var isSpeaking: Bool {
@@ -77,6 +78,13 @@ final class Speaker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _isPaused ? 0 : _level
+    }
+
+    /// Rolling 9-bar live output envelope (oldest at index 0, newest at index 8) for the HUD pill.
+    var waveformLevels: [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_isPaused || !_isSpeaking) ? AudioWaveformBuffer.zero : waveformBuffer.snapshot()
     }
 
     private let rewriter = SpeechRewriter.shared
@@ -133,7 +141,10 @@ final class Speaker: @unchecked Sendable {
             defer { lock.unlock() }
             guard _isSpeaking, _isPaused != paused else { return false }
             _isPaused = paused
-            if paused { _level = 0 }
+            if paused {
+                _level = 0
+                waveformBuffer.reset()
+            }
             return true
         }()
         guard changed else { return }
@@ -407,7 +418,10 @@ final class Speaker: @unchecked Sendable {
                         sumSq += s * s
                     }
                     let rms = sqrt(sumSq / Float(count))
-                    self.setLevel(min(1.0, rms * 5.5))
+                    self.ingestPlaybackAudio(
+                        samples: UnsafeBufferPointer(start: channel, count: count),
+                        sampleRate: format.sampleRate,
+                        level: min(1.0, rms * 5.5))
                 }
                 self.engine = eng
                 self.playerNode = node
@@ -488,6 +502,7 @@ final class Speaker: @unchecked Sendable {
         _isSpeaking = speaking
         _isPaused = false
         _level = 0
+        waveformBuffer.reset()
         return generation
     }
 
@@ -505,12 +520,26 @@ final class Speaker: @unchecked Sendable {
         _isSpeaking = false
         _isPaused = false
         _level = 0
+        waveformBuffer.reset()
         return was
     }
 
     private func setLevel(_ value: Float) {
         lock.lock()
         _level = _isPaused ? 0 : value
+        if value <= 0 || _isPaused { waveformBuffer.reset() }
+        lock.unlock()
+    }
+
+    private func ingestPlaybackAudio(samples: UnsafeBufferPointer<Float>, sampleRate: Double, level: Float) {
+        lock.lock()
+        if _isPaused || !_isSpeaking {
+            _level = 0
+            waveformBuffer.reset()
+        } else {
+            _level = level
+            waveformBuffer.ingest(samples: samples, sampleRate: sampleRate, noiseFloor: 0.002)
+        }
         lock.unlock()
     }
 }

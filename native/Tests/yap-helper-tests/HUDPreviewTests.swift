@@ -26,6 +26,7 @@ final class HUDPreviewTests: XCTestCase {
                 let model = HUDModel()
                 model.content = content
                 model.levelProvider = { 0.45 }
+                model.waveformProvider = { [0.12, 0.28, 0.58, 0.42, 0.18, 0.72, 0.88, 0.54, 0.30] }
                 let view = HUDView(model: model)
                     .environment(\.colorScheme, scheme)
                     .frame(width: 360, height: 76)
@@ -119,5 +120,49 @@ final class ClickSoundTests: XCTestCase {
     func testLatchIsOneClick() throws {
         let latch = try XCTUnwrap(Click.latch)
         XCTAssertEqual(latch.duration, Click.duration, accuracy: 0.002)
+    }
+}
+
+final class AudioWaveformBufferTests: XCTestCase {
+    func testSilenceAndNoiseFloorStayAtZero() {
+        var buffer = AudioWaveformBuffer()
+        let silence = [Float](repeating: 0.002, count: 4800)
+        silence.withUnsafeBufferPointer { ptr in
+            buffer.ingest(samples: ptr, sampleRate: 48_000, noiseFloor: 0.003)
+        }
+        let bars = buffer.snapshot()
+        XCTAssertEqual(bars.count, AudioWaveformBuffer.barCount)
+        XCTAssertTrue(bars.allSatisfy { $0 == 0 }, "ambient room noise below floor should render flat dots")
+    }
+
+    func testLoudBurstAppearsAtNewestBarAndScrollsLeft() {
+        var buffer = AudioWaveformBuffer()
+        let rate = 16_000.0
+        let sliceCount = Int((rate * AudioWaveformBuffer.windowSeconds).rounded())
+        let loud = [Float](repeating: 0.18, count: sliceCount)
+        let quiet = [Float](repeating: 0, count: sliceCount)
+
+        loud.withUnsafeBufferPointer { buffer.ingest(samples: $0, sampleRate: rate, noiseFloor: 0.003) }
+        let afterBurst = buffer.snapshot()
+        XCTAssertGreaterThan(afterBurst[AudioWaveformBuffer.barCount - 1], 0.7)
+        XCTAssertEqual(afterBurst[AudioWaveformBuffer.barCount - 2], 0, accuracy: 0.001)
+
+        // Two silent slices push the loud slice two bars to the left.
+        quiet.withUnsafeBufferPointer { buffer.ingest(samples: $0, sampleRate: rate, noiseFloor: 0.003) }
+        quiet.withUnsafeBufferPointer { buffer.ingest(samples: $0, sampleRate: rate, noiseFloor: 0.003) }
+        let shifted = buffer.snapshot()
+        XCTAssertGreaterThan(shifted[AudioWaveformBuffer.barCount - 3], 0.7)
+        XCTAssertEqual(shifted[AudioWaveformBuffer.barCount - 1], 0, accuracy: 0.001)
+    }
+
+    func testDynamicRangeSeparatesWhisperSpeechAndLoudEmphasis() {
+        let floor: Float = 0.003
+        let whisper = AudioWaveformBuffer.normalizedLevel(rms: 0.012, noiseFloor: floor)
+        let normal = AudioWaveformBuffer.normalizedLevel(rms: 0.06, noiseFloor: floor)
+        let loud = AudioWaveformBuffer.normalizedLevel(rms: 0.25, noiseFloor: floor)
+        XCTAssertGreaterThan(whisper, 0.15)
+        XCTAssertLessThan(whisper, normal)
+        XCTAssertLessThan(normal, 0.9, "normal speech should not flat-top at 1.0")
+        XCTAssertGreaterThan(loud, normal)
     }
 }

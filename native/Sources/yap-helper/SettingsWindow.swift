@@ -566,6 +566,13 @@ final class AppStore: ObservableObject {
     var needsPermission: Bool {
         !state.accessibility || state.microphone != "granted" || fnKeyConflict
     }
+
+    /// True when the window is focused on a live or saved meeting page, so the global tab bar
+    /// steps aside and the meeting workspace fills the entire window from the traffic lights down.
+    var isInMeetingFocusWorkspace: Bool {
+        guard selectedTab == .home, !showingSpeakerProfiles else { return false }
+        return (isRecordingMeeting && viewingLiveMeeting) || selectedMeetingId != nil
+    }
 }
 
 struct LastDictation: Equatable {
@@ -1103,7 +1110,9 @@ struct MainWindowView: View {
                     .transition(.opacity)
             } else {
                 VStack(spacing: 0) {
-                    TopBar(store: store, chrome: chrome)
+                    if !store.isInMeetingFocusWorkspace {
+                        TopBar(store: store, chrome: chrome)
+                    }
                     if store.showsUpdateBanner {
                         UpdateBanner(store: store)
                             .transition(.opacity.combined(with: .offset(y: -6)))
@@ -1111,7 +1120,7 @@ struct MainWindowView: View {
                     ZStack {
                         switch store.selectedTab {
                         case .home:
-                            HomeView(store: store).transition(.opacity)
+                            HomeView(store: store, chrome: chrome).transition(.opacity)
                         case .history:
                             HistoryView(store: store).transition(.opacity)
                         case .settings:
@@ -1122,6 +1131,7 @@ struct MainWindowView: View {
                     .clipped()
                     .animation(.easeOut(duration: 0.14), value: store.selectedTab)
                 }
+                .animation(.easeOut(duration: 0.18), value: store.isInMeetingFocusWorkspace)
                 .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
                 .transition(.opacity)
             }
@@ -1530,6 +1540,7 @@ private struct OnboardingView: View {
 
 private struct HomeView: View {
     @ObservedObject var store: AppStore
+    var chrome: WindowChrome = WindowChrome()
     @State private var showModePopover = false
 
     private enum Status {
@@ -1637,7 +1648,11 @@ private struct HomeView: View {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     if showsNotetaker {
-                        HomeNotetakerView(store: store, sideBySideNotesActive: isInMeetingFocusWorkspace)
+                        HomeNotetakerView(
+                            store: store,
+                            sideBySideNotesActive: isInMeetingFocusWorkspace,
+                            windowChrome: isInMeetingFocusWorkspace ? chrome : nil
+                        )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
@@ -1656,14 +1671,14 @@ private struct HomeView: View {
                     MeetingLiveTranscriptRail(store: store)
                         .frame(width: 288)
                         .padding(.trailing, 10)
-                        .padding(.top, 8)
+                        .padding(.top, 10)
                         .padding(.bottom, 10)
                         .transition(.opacity)
                 } else if isSavedMeetingFocus {
                     MeetingSideNotesPane(store: store)
                         .frame(width: 288)
                         .padding(.trailing, 10)
-                        .padding(.top, 8)
+                        .padding(.top, 10)
                         .padding(.bottom, 10)
                         .transition(.opacity)
                 } else if showsLibraryDashboard {

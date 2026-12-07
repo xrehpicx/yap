@@ -41,6 +41,7 @@ final class Recorder {
     private var samples: [Float] = []
     private var sampleRate = 48_000.0
     private var currentLevel: Float = 0
+    private var waveformBuffer = AudioWaveformBuffer()
     /// Estimated hardware + I/O buffer capture latency in seconds for the active capture path.
     private var activeCaptureLatency: TimeInterval = 0.025
     /// Monotonic uptime seconds of the most recent speech frame above the dynamic floor (for adaptive tail).
@@ -116,6 +117,14 @@ final class Recorder {
         lock.lock()
         defer { lock.unlock() }
         return currentLevel
+    }
+
+    /// Rolling 9-bar live audio envelope (oldest at index 0, newest at index 8), noise-floor
+    /// anchored and scaled logarithmically from real captured audio. Safe to read from any thread.
+    var waveformLevels: [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        return waveformBuffer.snapshot()
     }
 
     /// Seconds elapsed since the last audio buffer exceeded the speech floor, or `nil` if no
@@ -238,6 +247,7 @@ final class Recorder {
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
+        waveformBuffer.reset()
         lock.unlock()
     }
 
@@ -255,6 +265,7 @@ final class Recorder {
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
+        waveformBuffer.reset()
         lock.unlock()
         return all
     }
@@ -283,6 +294,7 @@ final class Recorder {
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: true)
         currentLevel = 0
+        waveformBuffer.reset()
         heardSpeech = false
         lastSpeechUptime = 0
         noiseFloorRMS = .infinity
@@ -492,6 +504,10 @@ final class Recorder {
         ingestedSeconds += Double(mono.count) / max(1, rate)
         // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
         currentLevel = min(1, rms * 8)
+        let activeNoiseFloor = noiseFloorRMS
+        mono.withUnsafeBufferPointer { ptr in
+            waveformBuffer.ingest(samples: ptr, sampleRate: rate, noiseFloor: activeNoiseFloor)
+        }
         vadSumSq += rms * rms * Float(mono.count)
         vadCount += mono.count
         // Check even the open partial window against the noise-floor acceptance threshold so
@@ -524,6 +540,81 @@ final class Recorder {
         lock.unlock()
 
         handler?(mono, rate)
+    }
+}
+
+/// Fixed-width rolling audio level buffer (oldest at index 0, newest at index `barCount - 1`)
+/// that maps real microphone or playback PCM frames into noise-floor-anchored perceptual bar
+/// heights (`0...1`) at a fixed time resolution (~35 ms per bar), independent of audio buffer size.
+struct AudioWaveformBuffer {
+    static let barCount = 9
+    static let windowSeconds = 0.035
+    static let zero: [Float] = Array(repeating: 0, count: barCount)
+
+    private var ring: [Float] = Array(repeating: 0, count: barCount)
+    private var head = 0  // index of oldest slot (next slot to overwrite)
+    private var accumSumSq: Double = 0
+    private var accumCount = 0
+    private var currentSliceLevel: Float = 0
+
+    mutating func reset() {
+        for i in 0..<Self.barCount { ring[i] = 0 }
+        head = 0
+        accumSumSq = 0
+        accumCount = 0
+        currentSliceLevel = 0
+    }
+
+    /// Maps an RMS amplitude against the ambient noise floor onto a perceptually even `0...1`
+    /// bar height. Ambient room noise stays at `0`; whispers lift softly (~0.25); normal speech
+    /// preserves clear syllable contrast (`0.35...0.85`); loud emphasis reaches `1.0`.
+    static func normalizedLevel(rms: Float, noiseFloor: Float) -> Float {
+        let floor = max(0.0025, noiseFloor.isFinite ? noiseFloor * 1.45 : 0.0035)
+        guard rms > floor else { return 0 }
+        let ceiling = max(floor * 50.0, 0.28)
+        let db = 20.0 * log10(Double(rms / floor))
+        let maxDb = 20.0 * log10(Double(ceiling / floor))
+        guard maxDb > 0 else { return 0 }
+        return min(1, max(0, Float(db / maxDb)))
+    }
+
+    mutating func ingest(samples: UnsafeBufferPointer<Float>, sampleRate: Double, noiseFloor: Float) {
+        guard let base = samples.baseAddress, !samples.isEmpty, sampleRate > 0 else { return }
+        let targetSamples = max(1, Int((sampleRate * Self.windowSeconds).rounded()))
+        var offset = 0
+        while offset < samples.count {
+            let remaining = targetSamples - accumCount
+            let take = min(remaining, samples.count - offset)
+            var sumSq: Float = 0
+            vDSP_svesq(base + offset, 1, &sumSq, vDSP_Length(take))
+            accumSumSq += Double(sumSq)
+            accumCount += take
+            offset += take
+
+            let sliceRMS = Float((accumSumSq / Double(max(1, accumCount))).squareRoot())
+            currentSliceLevel = Self.normalizedLevel(rms: sliceRMS, noiseFloor: noiseFloor)
+
+            if accumCount >= targetSamples {
+                ring[head] = currentSliceLevel
+                head = (head + 1) % Self.barCount
+                accumSumSq = 0
+                accumCount = 0
+            }
+        }
+    }
+
+    /// Returns the `barCount` levels ordered oldest (`[0]`) to newest (`[barCount - 1]`).
+    /// Reflects sharper transients from the in-progress slice immediately in the newest bar
+    /// so speech onset registers on the next frame (< 20 ms) without waiting for the slice to close.
+    func snapshot() -> [Float] {
+        var out = [Float](repeating: 0, count: Self.barCount)
+        for i in 0..<Self.barCount {
+            out[i] = ring[(head + i) % Self.barCount]
+        }
+        if accumCount > 0 {
+            out[Self.barCount - 1] = max(out[Self.barCount - 1], currentSliceLevel)
+        }
+        return out
     }
 }
 

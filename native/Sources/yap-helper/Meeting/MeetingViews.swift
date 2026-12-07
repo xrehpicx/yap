@@ -87,6 +87,9 @@ struct MeetingSideNotesPane: View {
 struct HomeNotetakerView: View {
     @ObservedObject var store: AppStore
     var sideBySideNotesActive: Bool = false
+    /// Non-nil when the meeting workspace owns the entire window and aligns its top header
+    /// directly alongside the macOS traffic lights.
+    var windowChrome: WindowChrome? = nil
     @Environment(\.colorScheme) private var scheme
 
     private enum LivePane: String, CaseIterable {
@@ -803,9 +806,11 @@ struct HomeNotetakerView: View {
                 .buttonStyle(.plain)
                 .help("Stop recording and run speaker diarization")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.trailing, 12)
+            .frame(height: windowChrome?.barHeight)
+            .padding(.top, windowChrome == nil ? 10 : 0)
+            .padding(.bottom, windowChrome == nil ? 6 : 2)
 
             // Clickable live meeting title + active capture mode subtitle
             VStack(alignment: .leading, spacing: 2) {
@@ -1091,9 +1096,11 @@ struct HomeNotetakerView: View {
                 .buttonStyle(MatteButtonStyle())
                 .help("Copy Notes & Transcript as Markdown")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            .padding(.bottom, 6)
+            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.trailing, 12)
+            .frame(height: windowChrome?.barHeight)
+            .padding(.top, windowChrome == nil ? 12 : 0)
+            .padding(.bottom, windowChrome == nil ? 6 : 2)
 
             // Title (click text to rename inline) + Date & Metadata
             VStack(alignment: .leading, spacing: 2) {
@@ -1423,9 +1430,11 @@ struct HomeNotetakerView: View {
                         .foregroundStyle(Palette.accent)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.trailing, 12)
+            .frame(height: windowChrome?.barHeight)
+            .padding(.top, windowChrome == nil ? 10 : 0)
+            .padding(.bottom, windowChrome == nil ? 6 : 2)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(rec.title)
@@ -1498,8 +1507,10 @@ struct HomeNotetakerView: View {
                 .buttonStyle(QuietButtonStyle())
                 Spacer()
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
+            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.trailing, 12)
+            .frame(height: windowChrome?.barHeight)
+            .padding(.top, windowChrome == nil ? 8 : 0)
 
             VStack(spacing: 10) {
                 Image(systemName: "arrow.clockwise.circle")
