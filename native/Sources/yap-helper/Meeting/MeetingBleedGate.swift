@@ -56,17 +56,75 @@ enum MeetingBleedGate {
         let localSpeechMask: [Bool]
     }
 
+    /// Re-indexes `system` onto `mic`'s nominal sample timeline using their respective per-epoch
+    /// clock mappers whenever clock drift or gap offsets exceed 15 ms, preventing `+50 ppm` crystal
+    /// drift from walking past `maxDelaySeconds` (200 ms) during multi-hour calls.
+    static func alignSystemToMicTimeline(
+        micCount: Int,
+        system: [Float],
+        micMapper: MeetingTimelineMapper,
+        sysMapper: MeetingTimelineMapper,
+        sampleRate: Int = 16_000
+    ) -> [Float] {
+        guard micCount > 0, !system.isEmpty else { return system }
+        guard !micMapper.anchors.isEmpty || !sysMapper.anchors.isEmpty else { return system }
+
+        // Check max relative offset at start, middle, and end before allocating a copy.
+        let sr = Double(sampleRate)
+        let probes: [Int64] = [0, Int64(micCount / 2), Int64(max(0, micCount - 1))]
+        var maxDriftSamples: Int64 = 0
+        for p in probes {
+            let tSession = micMapper.sessionTime(forSampleIndex: p)
+            let sysIdx = sysMapper.sampleIndex(forSessionSeconds: tSession)
+            maxDriftSamples = max(maxDriftSamples, abs(sysIdx - p))
+        }
+        guard Double(maxDriftSamples) / sr > 0.015 else { return system }
+
+        // Piece-wise constant block alignment every 100 ms (fast, zero phase distortion inside 20 ms frames).
+        let block = max(1, sampleRate / 10)
+        var aligned = [Float](repeating: 0, count: micCount)
+        let sysCount = system.count
+        var mPos = 0
+        while mPos < micCount {
+            let n = min(block, micCount - mPos)
+            let tSession = micMapper.sessionTime(forSampleIndex: Int64(mPos))
+            let sStart = Int(sysMapper.sampleIndex(forSessionSeconds: tSession))
+            if sStart < sysCount && sStart + n > 0 {
+                let srcLo = max(0, sStart)
+                let dstLo = mPos + (srcLo - sStart)
+                let copyLen = min(n - (srcLo - sStart), sysCount - srcLo)
+                if copyLen > 0 {
+                    for k in 0..<copyLen {
+                        aligned[dstLo + k] = system[srcLo + k]
+                    }
+                }
+            }
+            mPos += n
+        }
+        return aligned
+    }
+
     /// Analyzes synchronized 16 kHz mono `mic` and `system` buffers and returns local-only speech
     /// regions, suppressing acoustic bleed from speakers and optional `excludedSpans` (e.g. Yap
     /// dictation or TTS playback spans).
     static func analyze(
         mic: [Float],
         system: [Float],
+        micMapper: MeetingTimelineMapper? = nil,
+        sysMapper: MeetingTimelineMapper? = nil,
         excludedSpans: [(start: Double, end: Double)] = [],
         config: Config = .default
     ) -> AnalysisResult {
+        let alignedSystem: [Float]
+        if let micMapper, let sysMapper {
+            alignedSystem = alignSystemToMicTimeline(
+                micCount: mic.count, system: system, micMapper: micMapper, sysMapper: sysMapper,
+                sampleRate: config.sampleRate)
+        } else {
+            alignedSystem = system
+        }
         let frameSamples = max(1, Int((Double(config.sampleRate) * config.frameSeconds).rounded()))
-        let numFrames = min(mic.count, system.count) / frameSamples
+        let numFrames = min(mic.count, alignedSystem.count) / frameSamples
         guard numFrames > 0 else {
             return AnalysisResult(
                 localSpeechRegions: [], estimatedDelayMs: 0, bleedSuppressedRatio: 0,
@@ -83,7 +141,7 @@ enum MeetingBleedGate {
         var sysHigh = [Float](repeating: 0, count: numFrames)
 
         mic.withUnsafeBufferPointer { micBuf in
-            system.withUnsafeBufferPointer { sysBuf in
+            alignedSystem.withUnsafeBufferPointer { sysBuf in
                 for f in 0..<numFrames {
                     let off = f * frameSamples
                     var mRms: Float = 0
@@ -124,6 +182,7 @@ enum MeetingBleedGate {
         let maxLag = max(1, Int((config.maxDelaySeconds / config.frameSeconds).rounded()))
         let winFrames = max(50, Int((config.delayWindowSeconds / config.frameSeconds).rounded()))
         var lagPerFrame = [Int](repeating: 0, count: numFrames)
+        var corrPerFrame = [Float](repeating: 0, count: numFrames)
         var estimatedLags: [Int] = []
         var lastGoodLag = 2 // ~40 ms default
 
@@ -138,15 +197,46 @@ enum MeetingBleedGate {
             }
             for f in winStart..<winEnd {
                 lagPerFrame[f] = lastGoodLag
+                corrPerFrame[f] = bestCorr
             }
             winStart = winEnd
         }
 
-        // Track adaptive bleed coupling gain (in linear amplitude ratio) across 3 bands via NLMS
-        // whenever remote audio is active and mic isn't overwhelmingly louder (double-talk guard).
-        var gainFull: Float = 0.25
-        var gainLow: Float = 0.25
-        var gainHigh: Float = 0.25
+        // Unbiased initial coupling gain from correlated remote-active frames (p40 ratio).
+        // Prevents gain deadlock when true speaker-to-mic coupling exceeds ~0.5 (e.g. loud laptop speakers).
+        var initFullRatios: [Float] = []
+        var initLowRatios: [Float] = []
+        var initHighRatios: [Float] = []
+        var quietMicSamples: [Float] = []
+        for f in 0..<numFrames {
+            let m = micRMS[f]
+            let lag = lagPerFrame[f]
+            let sIdx = max(0, f - lag)
+            let s = sysRMS[sIdx]
+            if s < config.sysActiveRMS {
+                if m > 1e-5 { quietMicSamples.append(m) }
+            } else if corrPerFrame[f] >= 0.45 && m >= config.micNoiseFloorRMS {
+                initFullRatios.append(min(1.5, m / max(1e-5, s)))
+                initLowRatios.append(min(1.5, micLow[f] / max(1e-5, sysLow[sIdx])))
+                initHighRatios.append(min(1.5, micHigh[f] / max(1e-5, sysHigh[sIdx])))
+            }
+        }
+        func percentile(_ vals: [Float], _ p: Double, fallback: Float) -> Float {
+            guard vals.count >= 8 else { return fallback }
+            let sorted = vals.sorted()
+            let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * p).rounded())))
+            return sorted[idx]
+        }
+
+        // Adaptive room-noise floor when host is away (protects against steady fan/AC noise > 0.008 RMS).
+        let adaptiveMicFloor: Float = quietMicSamples.count >= 25
+            ? min(0.035, percentile(quietMicSamples, 0.20, fallback: config.micNoiseFloorRMS))
+            : 0
+        let effectiveRemoteSilentFloor = max(config.micNoiseFloorRMS, adaptiveMicFloor * 2.1)
+
+        var gainFull: Float = max(0.08, min(1.35, percentile(initFullRatios, 0.40, fallback: 0.25)))
+        var gainLow: Float = max(0.08, min(1.35, percentile(initLowRatios, 0.40, fallback: 0.25)))
+        var gainHigh: Float = max(0.08, min(1.35, percentile(initHighRatios, 0.40, fallback: 0.25)))
         let marginLinear = powf(10.0, config.bleedMarginDB / 20.0)
 
         var localMask = [Bool](repeating: false, count: numFrames)
@@ -188,8 +278,11 @@ enum MeetingBleedGate {
             }
 
             if sPeak < config.sysActiveRMS {
-                // Remote is silent → mic energy above noise floor is unambiguously local speech.
-                localMask[f] = true
+                // Remote is silent: guard against steady host-away room noise (AC/fan/hiss) by
+                // requiring energy above the adaptive floor AND non-degenerate low/high speech balance.
+                let hiLoRatio = micHigh[f] / max(1e-5, micLow[f])
+                let looksLikeSpeech = m >= effectiveRemoteSilentFloor && hiLoRatio < 2.8
+                localMask[f] = looksLikeSpeech
                 continue
             }
 

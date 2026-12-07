@@ -49,6 +49,11 @@ const DEFAULTS = {
   meetingExcludeDictation: true,
   meetingHotkey: 'double:right_option',
   readClipboardHotkey: 'right_option',
+  ambientEnabled: false,
+  ambientDeferOnBatteryThermal: true,
+  ambientExcludedApps: [],
+  meetingStorageBudgetGB: 2.0,
+  meetingAudioRetentionDays: 0,
 }
 const CHOICES = {
   mode: ['hold', 'toggle'],
@@ -834,6 +839,23 @@ switch (command) {
   case 'meetings':
     await meeting(args)
     break
+  case 'ambient': {
+    const [sub = 'status', ...rest] = args
+    if (sub === 'help' || sub === '--help' || sub === '-h') {
+      console.log(`Usage: yap ambient <subcommand>
+
+  on                       Enable Always-On Ambient recording (local-only, AirPods HFP safe)
+  off                      Disable Always-On Ambient recording
+  pause [minutes]          Privacy Mute (stops mic immediately; optional snooze duration)
+  resume                   Resume ambient listening after Privacy Mute
+  forget [15m|1h|episode]  Permanently scrub recent ambient audio & transcripts
+  status                   Show ambient status and active microphone route`)
+      break
+    }
+    const result = helperJSON(['ambient', sub, ...rest], { quiet: false })
+    console.log(result.message ?? result.status ?? 'Done.')
+    break
+  }
   case 'download':
     download(args)
     break

@@ -218,6 +218,17 @@ struct Config: Codable, Equatable {
     var collabAutoAcceptTrusted = false
     /// In a room, also share this Mac's call audio (system audio) with the host.
     var collabShareSystemAudio = true
+    /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
+    var ambientEnabled = false
+    /// Defer background ambient finalization when on battery below 30% or macOS thermal state >= serious.
+    var ambientDeferOnBatteryThermal = true
+    /// Bundle identifiers of apps excluded from ambient system-audio capture (in addition to default media apps).
+    var ambientExcludedApps: [String] = []
+    /// Total disk budget (GB) for stored meeting & ambient audio. Oldest unpinned audio is evicted first;
+    /// transcripts, notes, moments, and waveforms are always preserved.
+    var meetingStorageBudgetGB: Double = 2.0
+    /// Optional audio retention age limit in days (`0` = keep audio until disk budget is reached).
+    var meetingAudioRetentionDays: Int = 0
 
     init() {}
 
@@ -281,6 +292,14 @@ struct Config: Codable, Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         collabAutoAcceptTrusted = decode(Bool.self, forKey: .collabAutoAcceptTrusted, default: collabAutoAcceptTrusted)
         collabShareSystemAudio = decode(Bool.self, forKey: .collabShareSystemAudio, default: collabShareSystemAudio)
+        ambientEnabled = decode(Bool.self, forKey: .ambientEnabled, default: ambientEnabled)
+        ambientDeferOnBatteryThermal = decode(
+            Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
+        ambientExcludedApps = decode([String].self, forKey: .ambientExcludedApps, default: ambientExcludedApps)
+        let decodedBudget = decode(Double.self, forKey: .meetingStorageBudgetGB, default: meetingStorageBudgetGB)
+        meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))
+        let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)
+        meetingAudioRetentionDays = max(0, min(3650, decodedRetention))
     }
 
     /// The name other Macs see: the configured one, or the macOS user's first name.
@@ -376,6 +395,9 @@ struct DaemonState: Codable, Equatable {
     var meetingTitle: String?
     var meetingElapsedSeconds: Double?
     var meetingPhase: String?
+    var ambientEnabled: Bool?
+    var ambientPhase: String?
+    var ambientRoute: String?
 
     func write() {
         let encoder = JSONEncoder()

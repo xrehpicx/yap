@@ -152,11 +152,12 @@ final class CollabSessionManager: @unchecked Sendable {
         private(set) var hasData = false
         /// One (sample index, monotonic ns) anchor per second of capture, kept for the whole session.
         private(set) var anchors: [(index: Int64, ns: UInt64)] = []
-        private var epochs: [(from: Int64, epoch: UInt32)] = [(Int64.min, 0)]
+        private var epochs: [(from: Int64, epoch: UInt32)]
 
-        init(channel: CollabPCMFrame.Channel, capacity: Int) {
+        init(channel: CollabPCMFrame.Channel, capacity: Int, initialEpoch: UInt32 = 0) {
             self.channel = channel
             self.capacity = max(CollabRoomConstants.frameSamples * 4, capacity)
+            self.epochs = [(Int64.min, initialEpoch)]
             storage = [Int16](repeating: 0, count: self.capacity)
         }
 
@@ -285,6 +286,7 @@ final class CollabSessionManager: @unchecked Sendable {
     private var pendingJoinHost: String?
 
     private var tracks: [CollabPCMFrame.Channel: OutboundTrack] = [:]
+    private var localCaptureEpochSeed: UInt32 = 0
     private var roomStartIndex: [UInt8: Int64] = [:]
     private var cursors: [String: [UInt8: Int64]] = [:]
     private var acked: [String: [UInt8: Int64]] = [:]
@@ -391,8 +393,12 @@ final class CollabSessionManager: @unchecked Sendable {
     func beginLocalSession(sessionId: String, directory: URL, originNanos: UInt64, startedAt: Date) {
         queue.async { [self] in
             session = LocalSession(sessionId: sessionId, directory: directory, originNanos: originNanos, startedAt: startedAt)
+            localCaptureEpochSeed &+= 1
             let cap = Int(config.outboundRingSeconds * Double(CollabRoomConstants.sampleRate))
-            tracks = [.mic: OutboundTrack(channel: .mic, capacity: cap), .sys: OutboundTrack(channel: .sys, capacity: cap)]
+            tracks = [
+                .mic: OutboundTrack(channel: .mic, capacity: cap, initialEpoch: localCaptureEpochSeed),
+                .sys: OutboundTrack(channel: .sys, capacity: cap, initialEpoch: localCaptureEpochSeed),
+            ]
             diskReaders = [
                 CollabPCMFrame.Channel.mic.rawValue: CollabLocalChunkReader(directory: directory.appendingPathComponent("mic", isDirectory: true)),
                 CollabPCMFrame.Channel.sys.rawValue: CollabLocalChunkReader(directory: directory.appendingPathComponent("sys", isDirectory: true)),
@@ -731,9 +737,34 @@ final class CollabSessionManager: @unchecked Sendable {
         links[id] = nil
         transfers[id] = nil
         remoteTelemetry[id] = nil
+        // Reset clock estimators on link drop so sleep/wake CLOCK_UPTIME_RAW shifts never leave
+        // stale offsets pinned in a 64-sample window when the peer reconnects.
+        receiverClock[id] = nil
+        senderClock[id] = nil
+        fallbackOffset[id] = nil
+        burstOutstanding[id] = nil
+        lastClockRefresh[id] = nil
+        pendingPongs[id] = nil
         if id == roster?.hostDeviceId, !role.isHosting { hostLinkLostAt = now() }
         if role.isReceiver { writers.filter { $0.key.hasPrefix(id + "|") }.forEach { $0.value.close() } }
         emitSnapshot()
+    }
+
+    /// Evicts closed peer writers and stale clock/ack state when a member leaves or rejoins with a
+    /// fresh recording session so restarted `sampleIndex = 0` frames are never trimmed as duplicates.
+    private func evictPeerWriterAndClock(for id: String) {
+        let keys = writers.keys.filter { $0.hasPrefix(id + "|") }
+        for k in keys {
+            writers.removeValue(forKey: k)?.close()
+        }
+        receivedThrough[id] = nil
+        lastAckSent[id] = nil
+        receiverClock[id] = nil
+        senderClock[id] = nil
+        fallbackOffset[id] = nil
+        burstOutstanding[id] = nil
+        lastClockRefresh[id] = nil
+        pendingPongs[id] = nil
     }
 
     private func rewindCursor(for id: String) {
@@ -995,6 +1026,9 @@ final class CollabSessionManager: @unchecked Sendable {
             deviceId: id, displayName: CollabNames.sanitize(displayName).isEmpty ? ls.remote.displayName : CollabNames.sanitize(displayName),
             staticPublicKey: ls.remote.staticPublicKey, signingPublicKey: ls.remote.signingPublicKey,
             role: .peer, serviceToken: serviceToken.map { String($0.prefix(64)) })
+        // If this member previously left and is now rejoining (including a returning original host),
+        // evict any stale writer / writtenThrough / clock offset before their fresh audio arrives.
+        evictPeerWriterAndClock(for: id)
         current.participants.removeAll { $0.deviceId == id }
         current.participants.append(entry)
         if !joinOrder.contains(id) { joinOrder.append(id) }
@@ -1014,10 +1048,11 @@ final class CollabSessionManager: @unchecked Sendable {
         else { return }
         current.participants.removeAll { $0.deviceId == id }
         joinOrder.removeAll { $0 == id }
+        recordedMembers.remove(id)
         if let dir = session?.directory {
             appendEvent(.peerLeft(deviceId: id, sessionSeconds: sessionSecondsNow(), reason: reason), dir: dir)
         }
-        writers.filter { $0.key.hasPrefix(id + "|") }.forEach { $0.value.close() }
+        evictPeerWriterAndClock(for: id)
         issueRoster(current, roomId: roomId, epoch: epoch + 1)
     }
 
@@ -1046,9 +1081,14 @@ final class CollabSessionManager: @unchecked Sendable {
 
     private func handleRoster(_ signed: SignedCollabRoster, from id: String) {
         let expected = roster?.roomId ?? merges[id]?.proposal?.roomId
-        guard let next = CollabRoomRoster.accept(signed, current: roster, expectedRoomId: expected) else { return }
+        // When explicitly rejoining via `requestJoin(hostDeviceId: id)` after leaving, accept the
+        // new host's verified roster even if multiple handoffs occurred while we were away.
+        let chainAnchor: CollabRoster? = (!role.isLive && pendingJoinHost == id) ? nil : roster
+        guard let next = CollabRoomRoster.accept(
+            signed, current: chainAnchor, expectedRoomId: expected, knownMembers: everMembers)
+        else { return }
         // The very first roster must come from the Mac we asked to join (or merged with).
-        if roster == nil, next.hostDeviceId != id || (pendingJoinHost != id && merges[id]?.proposal == nil) { return }
+        if chainAnchor == nil, next.hostDeviceId != id || (pendingJoinHost != id && merges[id]?.proposal == nil) { return }
         if case .hosting(_, let epoch) = role, next.hostEpoch <= epoch { return }
         let previous = roster
         let wasLive = role.isLive
@@ -1102,10 +1142,15 @@ final class CollabSessionManager: @unchecked Sendable {
         recordMembership(next)
         if let previous {
             for p in previous.participants where !next.participants.contains(where: { $0.deviceId == p.deviceId }) && p.deviceId != me {
+                recordedMembers.remove(p.deviceId)
                 if let dir = session?.directory, role.isReceiver {
                     appendEvent(.peerLeft(deviceId: p.deviceId, sessionSeconds: sessionSecondsNow(), reason: "left"), dir: dir)
                 }
-                writers.filter { $0.key.hasPrefix(p.deviceId + "|") }.forEach { $0.value.close() }
+                evictPeerWriterAndClock(for: p.deviceId)
+            }
+            for p in next.participants where !previous.participants.contains(where: { $0.deviceId == p.deviceId }) && p.deviceId != me {
+                // Rejoining member on standby: clear stale writers/clocks before fresh audio arrives.
+                evictPeerWriterAndClock(for: p.deviceId)
             }
         }
         if role.isReceiver {
@@ -1718,28 +1763,71 @@ final class CollabSessionManager: @unchecked Sendable {
 
     private func tryImport(_ packageId: String) {
         guard let pkg = incoming[packageId],
-              let entry = ledger.entry(roomId: pkg.offer.roomId, kind: .awaitingPackage),
               let staging = CollabFinalPackage.stagingDirectory(root: config.storageDirectory, packageId: packageId)
         else { return }
-        if isSessionBusy?(entry.sessionId) == true || session?.sessionId == entry.sessionId {
+        let awaitingEntries = ledger.entries(roomId: pkg.offer.roomId, kind: .awaitingPackage)
+        guard !awaitingEntries.isEmpty else { return }
+
+        let busyEntries = awaitingEntries.filter { isSessionBusy?($0.sessionId) == true || session?.sessionId == $0.sessionId }
+        let readyEntries = awaitingEntries.filter { isSessionBusy?($0.sessionId) != true && session?.sessionId != $0.sessionId }
+        guard !readyEntries.isEmpty else {
             pendingImports.insert(packageId)
             return
         }
+
+        let fm = FileManager.default
+        var importedAny = false
+        var lastError: Error?
+        let keepStagingForMore = !busyEntries.isEmpty
+
+        for (idx, entry) in readyEntries.enumerated() {
+            let isLastCopy = !keepStagingForMore && idx == readyEntries.count - 1
+            let importSource: URL
+            var tempCopy: URL?
+            if isLastCopy {
+                importSource = staging
+            } else {
+                let copyDir = staging.deletingLastPathComponent()
+                    .appendingPathComponent("copy-\(entry.sessionId.prefix(8))-\(UUID().uuidString.prefix(6))", isDirectory: true)
+                do {
+                    try fm.copyItem(at: staging, to: copyDir)
+                    importSource = copyDir
+                    tempCopy = copyDir
+                } catch {
+                    lastError = error
+                    continue
+                }
+            }
+            let dir = config.meetingsRoot.appendingPathComponent(entry.sessionId, isDirectory: true)
+            do {
+                let doc = try CollabFinalPackage.importPackage(offer: pkg.offer, stagingDir: importSource, into: dir, localDeviceId: me)
+                ledger.remove(roomId: pkg.offer.roomId, kind: .awaitingPackage, sessionId: entry.sessionId)
+                importedAny = true
+                Log.info("collab room: upgraded session \(entry.sessionId.prefix(8)) to the room's final package")
+                let callback = onPackageImported
+                callbackQueue.async { callback?(entry.sessionId, doc) }
+            } catch {
+                lastError = error
+                if let tempCopy { try? fm.removeItem(at: tempCopy) }
+            }
+        }
+
+        if keepStagingForMore {
+            pendingImports.insert(packageId)
+            if importedAny { emitSnapshot() }
+            return
+        }
         pendingImports.remove(packageId)
-        let dir = config.meetingsRoot.appendingPathComponent(entry.sessionId, isDirectory: true)
+        if case .awaitingFinalPackage(let r, _) = role, r == pkg.offer.roomId { role = .idle }
         let ack: FinalPackageAck
-        do {
-            let doc = try CollabFinalPackage.importPackage(offer: pkg.offer, stagingDir: staging, into: dir, localDeviceId: me)
-            ledger.remove(roomId: pkg.offer.roomId, kind: .awaitingPackage)
-            if case .awaitingFinalPackage(let r, _) = role, r == pkg.offer.roomId { role = .idle }
+        if importedAny {
             ack = FinalPackageAck(packageId: packageId, roomId: pkg.offer.roomId, imported: true, reason: nil)
-            Log.info("collab room: upgraded session \(entry.sessionId.prefix(8)) to the room's final package")
-            let callback = onPackageImported
-            callbackQueue.async { callback?(entry.sessionId, doc) }
             emitSnapshot()
-        } catch {
-            try? FileManager.default.removeItem(at: staging)
-            ack = FinalPackageAck(packageId: packageId, roomId: pkg.offer.roomId, imported: false, reason: error.localizedDescription)
+        } else {
+            try? fm.removeItem(at: staging)
+            ack = FinalPackageAck(
+                packageId: packageId, roomId: pkg.offer.roomId, imported: false,
+                reason: lastError?.localizedDescription ?? "import failed")
         }
         incoming[packageId] = nil
         links[pkg.from]?.link.send(.room(.finalPackageAck(ack)))

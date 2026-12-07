@@ -444,6 +444,12 @@ struct HomeNotetakerView: View {
                     .padding(.bottom, 10)
             }
 
+            if store.ambientSnapshot.isEnabled {
+                ambientStatusBar
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+
             let savedSessions = store.meetingSessions.filter {
                 $0.id != store.activeMeetingId && $0.status != .recording
             }
@@ -452,7 +458,18 @@ struct HomeNotetakerView: View {
                 if libQuery.isEmpty {
                     return savedSessions.map { ($0, nil) }
                 }
+                let ftsIds: Set<String>? = savedSessions.count > 15
+                    ? Set(MeetingSearchIndex.shared.search(query: libQuery, limit: 200))
+                    : nil
                 return savedSessions.compactMap { rec in
+                    if let ftsIds, !ftsIds.isEmpty {
+                        let q = libQuery.lowercased()
+                        let metadataHit = rec.title.lowercased().contains(q)
+                            || rec.speakerNames.contains(where: { $0.lowercased().contains(q) })
+                        if !ftsIds.contains(rec.id) && !metadataHit {
+                            return nil
+                        }
+                    }
                     guard let m = MeetingStore.searchMatch(query: libQuery, in: rec) else { return nil }
                     return (rec, m)
                 }
@@ -571,6 +588,32 @@ struct HomeNotetakerView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 20)
+                        } else if libQuery.isEmpty {
+                            let dayGroups = groupSessionsByDay(savedSessions)
+                            if dayGroups.count > 1 || savedSessions.contains(where: \.isAmbient) {
+                                ForEach(dayGroups, id: \.dayKey) { group in
+                                    HStack(spacing: 6) {
+                                        Text(group.label)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                        Text("\(group.sessions.count)")
+                                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, group.dayKey == dayGroups.first?.dayKey ? 2 : 10)
+                                    .padding(.bottom, 2)
+
+                                    ForEach(group.sessions, id: \.id) { session in
+                                        meetingLibraryRow(session, match: nil, query: "")
+                                    }
+                                }
+                            } else {
+                                ForEach(matchedSessions, id: \.session.id) { item in
+                                    meetingLibraryRow(item.session, match: item.match, query: libQuery)
+                                }
+                            }
                         } else {
                             ForEach(matchedSessions, id: \.session.id) { item in
                                 meetingLibraryRow(item.session, match: item.match, query: libQuery)
@@ -583,6 +626,95 @@ struct HomeNotetakerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private struct MeetingDayGroup {
+        let dayKey: String
+        let label: String
+        let sessions: [MeetingSessionRecord]
+    }
+
+    private func groupSessionsByDay(_ sessions: [MeetingSessionRecord]) -> [MeetingDayGroup] {
+        let iso = ISO8601DateFormatter()
+        let cal = Calendar.current
+        let dayFmt = DateFormatter()
+        dayFmt.dateFormat = "EEE, MMM d"
+        let keyFmt = DateFormatter()
+        keyFmt.dateFormat = "yyyy-MM-dd"
+
+        var groups: [MeetingDayGroup] = []
+        var indexByKey: [String: Int] = [:]
+        for session in sessions {
+            let date = iso.date(from: session.createdAt) ?? Date.distantPast
+            let key = keyFmt.string(from: date)
+            let label: String
+            if cal.isDateInToday(date) {
+                label = "Today"
+            } else if cal.isDateInYesterday(date) {
+                label = "Yesterday"
+            } else {
+                label = dayFmt.string(from: date)
+            }
+            if let idx = indexByKey[key] {
+                let existing = groups[idx]
+                groups[idx] = MeetingDayGroup(dayKey: key, label: existing.label, sessions: existing.sessions + [session])
+            } else {
+                indexByKey[key] = groups.count
+                groups.append(MeetingDayGroup(dayKey: key, label: label, sessions: [session]))
+            }
+        }
+        return groups
+    }
+
+    private var ambientStatusBar: some View {
+        let snap = store.ambientSnapshot
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let isMuted: Bool = {
+            if case .privacyMuted = snap.phase { return true }
+            return false
+        }()
+        let isCapturing: Bool = {
+            if case .capturingEpisode = snap.phase { return true }
+            return false
+        }()
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(isMuted ? Color.secondary.opacity(0.45) : (isCapturing ? Palette.accent : Color.green))
+                .frame(width: 6.5, height: 6.5)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ambient · \(snap.phase.label)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !snap.routeReason.isEmpty {
+                    Text(snap.routeReason)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Button(isMuted ? "Resume" : "Privacy Mute") {
+                store.onSetAmbientPrivacyMute?(!isMuted, nil)
+            }
+            .buttonStyle(ChipButtonStyle(selected: isMuted))
+
+            Menu {
+                Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
+                Button("Last hour") { store.onForgetAmbient?(.lastHour) }
+                Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
+            } label: {
+                Text("Forget")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
     /// A nearby Yapper is recording or hosting (and wasn't waved off with "Record Solo").
@@ -877,10 +1009,19 @@ struct HomeNotetakerView: View {
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
+                        if session.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(Palette.accent)
+                                .help("Pinned — audio is protected from automatic disk cleanup")
+                        }
                         Text(session.title)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                        if session.isAmbient {
+                            statusPill("Ambient", color: .secondary)
+                        }
                         if session.status == .finalizing {
                             statusPill("Finalizing", color: Palette.accent)
                         } else if session.status == .interrupted {
@@ -952,6 +1093,9 @@ struct HomeNotetakerView: View {
         .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         .contextMenu {
             if session.status != .recording && session.status != .finalizing {
+                Button(session.isPinned ? "Unpin Meeting" : "Pin Meeting (Keep Audio Forever)") {
+                    store.onTogglePinMeeting?(session.id, !session.isPinned)
+                }
                 Button("Resume Recording") {
                     audioPlayer.reset()
                     store.onResumeMeeting?(session.id)
@@ -1416,6 +1560,9 @@ struct HomeNotetakerView: View {
                     Divider()
                     Button("Manage Speakers…") {
                         openSpeakerProfilesList(returnToMeetingId: doc.id)
+                    }
+                    Button(doc.isPinned ? "Unpin Meeting" : "Pin Meeting (Keep Audio Forever)") {
+                        store.onTogglePinMeeting?(doc.id, !doc.isPinned)
                     }
                     Button("Resume Recording") {
                         audioPlayer.reset()

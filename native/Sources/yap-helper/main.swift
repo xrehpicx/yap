@@ -1,4 +1,5 @@
 import AppKit
+import CoreML
 import FluidAudio
 
 // yap-helper is the native half of the `yap` npm package. With no arguments it runs as the
@@ -423,6 +424,68 @@ case "meeting-finalize":
         print(String(decoding: data, as: UTF8.self))
     }
 
+case "ambient-finalize":
+    // Warm-TTL (.background QoS, off-ANE) incremental slice finalizer worker.
+    let rest = Array(arguments.dropFirst())
+    let ttl = value(of: "--idle-ttl", in: rest).flatMap(Double.init) ?? AmbientFinalizeWorker.defaultIdleTTLSeconds
+    runAsync {
+        await AmbientFinalizeWorker.runCLI(idleTTLSeconds: max(5, ttl))
+    }
+
+case "meeting-replay":
+    // File-backed Swift replay through the real TwoStageSpeechGate + AmbientSliceStateMachine +
+    // MeetingFinalizer + CrossSliceSpeakerStitcher + MeetingStorageTier pipeline.
+    // Usage: meeting-replay --audio <wav> | (--sys <wav> --mic <wav>) [--silero] [--compute gpu|ane] [--out <json>]
+    let rest = Array(arguments.dropFirst())
+    let audioPath = value(of: "--audio", in: rest)
+    let sysPath = value(of: "--sys", in: rest)
+    let micPath = value(of: "--mic", in: rest)
+    guard let primaryPath = audioPath ?? sysPath else {
+        fail("usage: meeting-replay --audio <wav> | (--sys <wav> --mic <wav>) [--silero] [--compute gpu|ane] [--out <json>]")
+    }
+    let useSilero = rest.contains("--silero")
+    let computeArg = value(of: "--compute", in: rest) ?? "gpu"
+    let computeUnits: MLComputeUnits = (computeArg == "ane") ? .cpuAndNeuralEngine : .cpuAndGPU
+    let outPath = value(of: "--out", in: rest)
+    var cfg = AmbientSliceConfig.default
+    if let s = value(of: "--silence", in: rest).flatMap(Double.init) { cfg.silenceSliceSeconds = s }
+    if let g = value(of: "--episode-gap", in: rest).flatMap(Double.init) { cfg.episodeGapSeconds = g }
+    if let soft = value(of: "--soft-max", in: rest).flatMap(Double.init) { cfg.softMaxSliceSeconds = soft }
+    if let hard = value(of: "--hard-max", in: rest).flatMap(Double.init) { cfg.hardMaxSliceSeconds = hard }
+
+    runAsync {
+        let report = try await MeetingReplayRunner.run(
+            primaryURL: URL(fileURLWithPath: primaryPath),
+            micURL: micPath.map { URL(fileURLWithPath: $0) },
+            useSilero: useSilero,
+            computeUnits: computeUnits,
+            config: cfg
+        ) { msg in
+            Log.info("meeting-replay: \(msg)")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(report)
+        if let outPath {
+            try data.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+            let summary: [String: Any] = [
+                "scenario": report.scenario,
+                "slices": report.sliceCount,
+                "episodes": report.episodeCount,
+                "speakers": report.speakerCount,
+                "words": report.wordCount,
+                "processingSeconds": report.processingSeconds,
+                "peakMemoryMB": report.peakMemoryMB,
+                "rawPCMBytes": report.rawPCMBytes,
+                "compactAudioBytes": report.compactAudioBytes,
+                "out": outPath,
+            ]
+            printJSON(summary)
+        } else {
+            print(String(decoding: data, as: UTF8.self))
+        }
+    }
+
 case "meeting-preview":
     // Isolated off-ANE (.cpuAndGPU / .cpuOnly) live preview worker spawned by MeetingController.
     // Reads newline-delimited JSON `{"wavPath":"..."}` on stdin and writes `{"text":"..."}` on stdout.
@@ -573,6 +636,78 @@ case "meeting":
 
     default:
         fail("usage: meeting <start|stop|list|show|rename|recover>")
+    }
+
+case "ambient":
+    // ambient <on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>
+    let sub = arguments.dropFirst().first ?? "status"
+    let rest = Array(arguments.dropFirst(2))
+    switch sub {
+    case "on":
+        let req = MeetingIPCRequest(command: "ambient-on")
+        if let resp = MeetingIPC.send(req) {
+            if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Ambient enabled."]) }
+            else { fail(resp.error ?? "failed to enable ambient") }
+        } else {
+            Config.persist("ambientEnabled", true)
+            printJSON(["ok": true, "message": "Ambient enabled in config (will start when Yap launches)."])
+        }
+    case "off":
+        let req = MeetingIPCRequest(command: "ambient-off")
+        if let resp = MeetingIPC.send(req) {
+            if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Ambient disabled."]) }
+            else { fail(resp.error ?? "failed to disable ambient") }
+        } else {
+            Config.persist("ambientEnabled", false)
+            printJSON(["ok": true, "message": "Ambient disabled in config."])
+        }
+    case "pause":
+        let mins = rest.first.flatMap(Int.init)
+        let req = MeetingIPCRequest(command: "ambient-pause", minutes: mins)
+        guard let resp = MeetingIPC.send(req) else {
+            fail("Yap daemon is not running. Start it with `yap start` first.")
+        }
+        if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Ambient privacy-muted."]) }
+        else { fail(resp.error ?? "failed to pause ambient") }
+    case "resume":
+        let req = MeetingIPCRequest(command: "ambient-resume")
+        guard let resp = MeetingIPC.send(req) else {
+            fail("Yap daemon is not running.")
+        }
+        if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Ambient resumed."]) }
+        else { fail(resp.error ?? "failed to resume ambient") }
+    case "forget":
+        let rawWin = rest.first ?? "15m"
+        let req = MeetingIPCRequest(command: "ambient-forget", window: rawWin)
+        if let resp = MeetingIPC.send(req, timeoutSeconds: 10.0) {
+            if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Forgot recent ambient audio."]) }
+            else { fail(resp.error ?? "failed to forget ambient audio") }
+        } else {
+            // Offline forget: permanently delete recent ambient sessions on disk.
+            let win = AmbientRecordingController.ForgetWindow(rawValue: rawWin) ?? .last15Minutes
+            var count = 0
+            if let secs = win.seconds {
+                let cutoff = Date().addingTimeInterval(-secs)
+                let iso = ISO8601DateFormatter()
+                for rec in MeetingStore.listSessions() where rec.isAmbient {
+                    if let dt = iso.date(from: rec.createdAt), dt >= cutoff {
+                        MeetingRetentionManager.permanentlyDeleteSession(id: rec.id)
+                        count += 1
+                    }
+                }
+            }
+            printJSON(["ok": true, "message": "Permanently removed \(count) ambient episode(s) (\(win.label))."])
+        }
+    case "status":
+        let req = MeetingIPCRequest(command: "ambient-status")
+        if let resp = MeetingIPC.send(req) {
+            printJSON(["ok": resp.ok, "status": resp.message ?? "", "activeEpisodeId": resp.sessionId as Any])
+        } else {
+            let cfg = Config.load()
+            printJSON(["ok": true, "status": cfg.ambientEnabled ? "enabled (daemon not running)" : "off (daemon not running)"])
+        }
+    default:
+        fail("usage: ambient <on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>")
     }
 
 case "download":

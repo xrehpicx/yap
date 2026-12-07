@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let recorder = Recorder()
     private let speaker = Speaker()
     private let meetingController = MeetingController()
+    private let ambientController = AmbientRecordingController()
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
@@ -244,10 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.hud.flash(symbol: symbol, title, detail: detail, for: 2.2)
         }
         setupMeetingController()
+        setupAmbientController()
         setupLearned()
 
         setupStoreAndWindow()
         setupUpdater()
+        ambientController.applyConfig(config)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.toolTip = "Yap"
@@ -279,15 +282,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
         }
-        // Lid closing in a room: leave gracefully (a host hands off to its standby), flush every WAV,
-        // and finalize a local snapshot that upgrades to the room package later.
+        // System sleep: rooms hand off & finalize a local snapshot; solo meetings flush/seal chunks
+        // cleanly and log `.systemSleep` without preventing macOS from sleeping.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, self.meetingController.isRecording, self.meetingController.isInCollabRoom else { return }
-            Log.info("collab room: Mac going to sleep; leaving the room cleanly")
-            self.meetingController.prepareForSleep()
-            self.stopMeetingRecording()
+            guard let self else { return }
+            self.ambientController.handleSystemSleep()
+            if self.meetingController.isRecording {
+                if self.meetingController.isInCollabRoom {
+                    Log.info("collab room: Mac going to sleep; leaving the room cleanly")
+                    self.meetingController.prepareForSleep()
+                    self.stopMeetingRecording()
+                } else {
+                    Log.info("meeting: Mac going to sleep; flushing & sealing active solo chunks")
+                    self.meetingController.prepareForSleep()
+                }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.ambientController.handleSystemWake()
+            if self.meetingController.isRecording && !self.meetingController.isInCollabRoom {
+                self.meetingController.handleSystemWake()
+            }
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
@@ -321,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         learnedPersistence.flush()
         collab.shutdown()
         meetingIPCServer?.stop()
+        ambientController.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
         speaker.shutdown()
@@ -478,6 +499,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onRespondToRoomMerge = { [weak self] accept in self?.collab.roomManager?.respondToMerge(accept: accept) }
         store.onSaveRoomVoiceIDs = { [weak self] meetingId in self?.saveRoomVoiceIDs(meetingId: meetingId) }
         store.onDismissRoomVoiceIDs = { [weak self] meetingId in self?.dismissRoomVoiceIDs(meetingId: meetingId) }
+        store.onTogglePinMeeting = { [weak self] id, pinned in
+            guard let self else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                MeetingRetentionManager.setPinned(pinned, id: id)
+                DispatchQueue.main.async {
+                    self.store?.reloadMeetings()
+                    if self.store?.selectedMeetingId == id {
+                        self.store?.selectMeeting(id: id)
+                    }
+                }
+            }
+        }
+        store.onSetAmbientPrivacyMute = { [weak self] muted, duration in
+            self?.ambientController.setPrivacyMuted(muted, durationSeconds: duration)
+        }
+        store.onForgetAmbient = { [weak self] window in
+            self?.forgetAmbient(window)
+        }
+        store.onEnforceStoragePolicy = { [weak self] in
+            self?.enforceMeetingStoragePolicy()
+        }
         collab.onRoomManagerReady = { [weak self, weak store] manager in
             self?.meetingController.collabManager = manager
             store?.collabLevelsProvider = { [weak manager] in manager?.levels() ?? [:] }
@@ -536,6 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return self.phase.isIdle
                     && !self.meetingController.isRecording
                     && !self.meetingController.isFinalizing
+                    && self.ambientController.allowsAutoUpdateNow
             }
             updater.start(checkForUpdates: checks, autoUpdate: auto)
         }
@@ -765,6 +808,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // Re-apply pause side effects cleanly without re-persisting.
             config.paused = previous.paused
             setPaused(normalized.paused)
+        }
+
+        if previous.ambientEnabled != normalized.ambientEnabled
+            || previous.ambientDeferOnBatteryThermal != normalized.ambientDeferOnBatteryThermal
+            || previous.ambientExcludedApps != normalized.ambientExcludedApps
+            || previous.meetingStorageBudgetGB != normalized.meetingStorageBudgetGB
+            || previous.meetingAudioRetentionDays != normalized.meetingAudioRetentionDays
+            || previous.paused != normalized.paused
+        {
+            ambientController.applyConfig(normalized)
         }
 
         if previous.hotkeys != normalized.hotkeys
@@ -2049,6 +2102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.meetingPhase = meetingController.isRecording
             ? (meetingController.isPaused ? "paused" : "recording")
             : (meetingController.isFinalizing ? "finalizing" : "idle")
+        let ambSnap = ambientController.snapshot
+        state.ambientEnabled = ambSnap.isEnabled
+        state.ambientPhase = ambSnap.isEnabled ? ambSnap.phase.label : nil
+        state.ambientRoute = ambSnap.isEnabled && !ambSnap.routeReason.isEmpty ? ambSnap.routeReason : nil
         state.write()
         let icon: MenuBarIcon.State
         switch phase {
@@ -2093,6 +2150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.meetingElapsedSeconds, meetingController.elapsedSeconds)
             publish(\.meetingStatusMessage, meetingController.statusMessage)
             publish(\.meetingSystemAudioWarning, meetingController.systemAudioWarning)
+            publish(\.ambientSnapshot, ambSnap)
             publish(\.meetingLiveSegments, meetingController.liveSegments)
             publish(\.meetingModelsReady, MeetingModelsSetup.isReady)
             publish(\.isSettingUpMeetingModels, meetingController.isSettingUpModels)
@@ -2235,6 +2293,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 fin.isEnabled = false
                 menu.addItem(fin)
             }
+        }
+
+        if config.ambientEnabled {
+            menu.addItem(.separator())
+            let ambSnap = ambientController.snapshot
+            let isMuted: Bool = {
+                if case .privacyMuted = ambSnap.phase { return true }
+                return false
+            }()
+            let muteItem = menuItem(
+                isMuted ? "Resume Ambient Listening" : "Privacy Mute Ambient",
+                symbol: isMuted ? "ear.badge.checkmark" : "mic.slash",
+                action: #selector(toggleAmbientPrivacyMuteFromMenu))
+            if #available(macOS 14.4, *) {
+                muteItem.subtitle = ambSnap.routeReason.isEmpty ? ambSnap.phase.label : "\(ambSnap.phase.label) · \(ambSnap.routeReason)"
+            }
+            menu.addItem(muteItem)
+
+            let snoozeSub = NSMenu()
+            snoozeSub.addItem(menuItem("15 minutes", symbol: "clock", action: #selector(snoozeAmbient15mFromMenu)))
+            snoozeSub.addItem(menuItem("1 hour", symbol: "clock", action: #selector(snoozeAmbient1hFromMenu)))
+            snoozeSub.addItem(menuItem("Until tomorrow 8 AM", symbol: "moon", action: #selector(snoozeAmbientTomorrowFromMenu)))
+            let snoozeRoot = menuItem("Snooze Ambient", symbol: "moon.zzz")
+            snoozeRoot.submenu = snoozeSub
+            menu.addItem(snoozeRoot)
+
+            let forgetSub = NSMenu()
+            forgetSub.addItem(menuItem("Last 15 minutes", symbol: "trash", action: #selector(forgetAmbient15mFromMenu)))
+            forgetSub.addItem(menuItem("Last hour", symbol: "trash", action: #selector(forgetAmbient1hFromMenu)))
+            forgetSub.addItem(menuItem("Current episode", symbol: "trash", action: #selector(forgetAmbientEpisodeFromMenu)))
+            let forgetRoot = menuItem("Forget Recent Audio", symbol: "eraser")
+            forgetRoot.submenu = forgetSub
+            menu.addItem(forgetRoot)
         }
 
         let recentMeetings = (store?.meetingSessions ?? []).filter { $0.status == .completed }.prefix(5)
@@ -2718,6 +2809,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    private func setupAmbientController() {
+        ambientController.isDictationOrTTSActive = { [weak self] in
+            guard let self else { return false }
+            return !self.phase.isIdle || self.speaker.isSpeaking
+        }
+        ambientController.onSnapshotChange = { [weak self] snapshot in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.store?.ambientSnapshot != snapshot {
+                    self.store?.ambientSnapshot = snapshot
+                }
+                self.refresh()
+                if snapshot.phase.isEffectivelyIdleForUpdate && snapshot.pendingSlicesCount == 0 {
+                    self.onUpdater { $0.notifyIdle() }
+                }
+            }
+        }
+        ambientController.onEpisodeUpdated = { [weak self] sessionId in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.store?.reloadMeetings()
+                if self.store?.selectedMeetingId == sessionId {
+                    self.store?.selectMeeting(id: sessionId)
+                }
+            }
+        }
+        ambientController.onEpisodeClosedForTitle = { [weak self] doc, notes in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard MeetingTitleGenerator.isDefaultTitle(doc.title), MeetingTitleGenerator.isAvailable else { return }
+                self.generateAndApplyMeetingTitle(
+                    for: doc,
+                    notes: notes,
+                    onlyIfStillDefault: true,
+                    notifyOnFailure: false)
+            }
+        }
+    }
+
+    private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
+        ambientController.forget(window) { [weak self] count in
+            guard let self else { return }
+            self.store?.reloadMeetings()
+            if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                let detail = count == 0
+                    ? "Cleared in-memory buffer"
+                    : (count == 1 ? "Permanently removed 1 ambient episode" : "Permanently removed \(count) ambient episodes")
+                self.hud.flash(symbol: "eraser.fill", "Forgot \(window.label)", detail: detail, for: 2.4)
+            }
+            completion?(count)
+        }
+    }
+
+    private func enforceMeetingStoragePolicy() {
+        let budgetBytes = Int64(max(0.5, config.meetingStorageBudgetGB) * 1_073_741_824.0)
+        let maxAgeDays = config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil
+        let activeId = meetingController.activeSessionID ?? ambientController.snapshot.activeEpisodeId
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let evicted = MeetingRetentionManager.enforcePolicy(
+                budgetBytes: budgetBytes,
+                maxAudioAgeDays: maxAgeDays,
+                activeSessionId: activeId)
+            DispatchQueue.main.async {
+                self?.store?.reloadMeetings()
+                if evicted > 0 {
+                    Log.info("meeting retention: evicted audio from \(evicted) older unpinned session(s)")
+                }
+            }
+        }
+    }
+
+    @objc private func toggleAmbientPrivacyMuteFromMenu() {
+        let isMuted: Bool = {
+            if case .privacyMuted = ambientController.snapshot.phase { return true }
+            return false
+        }()
+        ambientController.setPrivacyMuted(!isMuted, durationSeconds: nil)
+    }
+
+    @objc private func snoozeAmbient15mFromMenu() {
+        ambientController.setPrivacyMuted(true, durationSeconds: 15 * 60)
+    }
+
+    @objc private func snoozeAmbient1hFromMenu() {
+        ambientController.setPrivacyMuted(true, durationSeconds: 60 * 60)
+    }
+
+    @objc private func snoozeAmbientTomorrowFromMenu() {
+        let cal = Calendar.current
+        let now = Date()
+        let secs: TimeInterval
+        if let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
+           let target = cal.date(bySettingHour: 8, minute: 0, second: 0, of: tomorrow) {
+            secs = max(300, target.timeIntervalSince(now))
+        } else {
+            secs = 12 * 3600
+        }
+        ambientController.setPrivacyMuted(true, durationSeconds: secs)
+    }
+
+    @objc private func forgetAmbient15mFromMenu() { forgetAmbient(.last15Minutes) }
+    @objc private func forgetAmbient1hFromMenu() { forgetAmbient(.lastHour) }
+    @objc private func forgetAmbientEpisodeFromMenu() { forgetAmbient(.currentEpisode) }
+
     private func startMeetingIPCServer() {
         let server = MeetingIPCServer { [weak self] req, reply in
             DispatchQueue.main.async {
@@ -2753,6 +2948,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     reply(MeetingIPCResponse(
                         ok: true, sessionId: id,
                         message: "Stopped meeting recording and queued finalization.", error: nil))
+                case "ambient-on":
+                    var next = self.config
+                    next.ambientEnabled = true
+                    self.applyConfig(next, persist: true)
+                    self.ambientController.setPrivacyMuted(false, durationSeconds: nil)
+                    reply(MeetingIPCResponse(
+                        ok: true, sessionId: self.ambientController.snapshot.activeEpisodeId,
+                        message: "Always-On Ambient recording enabled.", error: nil))
+                case "ambient-off":
+                    var next = self.config
+                    next.ambientEnabled = false
+                    self.applyConfig(next, persist: true)
+                    reply(MeetingIPCResponse(
+                        ok: true, sessionId: nil,
+                        message: "Always-On Ambient recording disabled.", error: nil))
+                case "ambient-pause":
+                    let secs = req.minutes.map { TimeInterval(max(1, $0) * 60) }
+                    self.ambientController.setPrivacyMuted(true, durationSeconds: secs)
+                    let msg = req.minutes.map { "Ambient privacy-muted for \($0) minutes." } ?? "Ambient privacy-muted."
+                    reply(MeetingIPCResponse(ok: true, sessionId: nil, message: msg, error: nil))
+                case "ambient-resume":
+                    self.ambientController.setPrivacyMuted(false, durationSeconds: nil)
+                    reply(MeetingIPCResponse(ok: true, sessionId: self.ambientController.snapshot.activeEpisodeId, message: "Ambient listening resumed.", error: nil))
+                case "ambient-forget":
+                    let window = AmbientRecordingController.ForgetWindow(rawValue: req.window ?? "15m") ?? .last15Minutes
+                    self.forgetAmbient(window) { count in
+                        let msg = count == 0
+                            ? "Cleared ambient in-memory buffer (\(window.label))."
+                            : "Permanently removed \(count) ambient episode(s) (\(window.label))."
+                        reply(MeetingIPCResponse(ok: true, sessionId: nil, message: msg, error: nil))
+                    }
+                case "ambient-status":
+                    let snap = self.ambientController.snapshot
+                    let routePart = snap.routeReason.isEmpty ? "" : " · \(snap.routeReason)"
+                    let deferredPart = snap.isDeferredByThermalOrBattery ? " · deferred (battery/thermal)" : ""
+                    reply(MeetingIPCResponse(
+                        ok: true,
+                        sessionId: snap.activeEpisodeId,
+                        message: "\(snap.isEnabled ? "on" : "off") (\(snap.phase.label)\(routePart)\(deferredPart))",
+                        error: nil))
                 default:
                     reply(MeetingIPCResponse(
                         ok: false, sessionId: self.meetingController.activeSessionID,
@@ -2912,6 +3147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let lang = languageOverride ?? config.meetingLanguage
         meetingController.localDisplayName = config.resolvedCollabDisplayName
         collab.refreshSelfVoiceCard()
+        ambientController.setPausedForManualMeeting(true)
         do {
             try meetingController.start(
                 title: title,
@@ -2935,6 +3171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             restoreMeetingHUDIfNeeded()
             return .success(meetingController.activeSessionID ?? "")
         } catch {
+            ambientController.setPausedForManualMeeting(false)
             Log.info("meeting start failed: \(error.localizedDescription)")
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not start meeting", detail: error.localizedDescription, for: 2.8)
             return .failure(error)
@@ -2958,6 +3195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         flushPendingNotesSave()
         meetingController.localDisplayName = config.resolvedCollabDisplayName
         let dir = MeetingStore.sessionDirectory(id: id)
+        ambientController.setPausedForManualMeeting(true)
         do {
             let resumed = try meetingController.resume(
                 sessionDirectory: dir,
@@ -2979,6 +3217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             restoreMeetingHUDIfNeeded()
             return .success(resumed.id)
         } catch {
+            ambientController.setPausedForManualMeeting(false)
             Log.info("meeting resume failed: \(error.localizedDescription)")
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not resume meeting", detail: error.localizedDescription, for: 2.8)
             return .failure(error)
@@ -3031,6 +3270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime,
             hasNotes: hasNotes,
             endRoomForAll: endRoomForAll)
+        ambientController.setPausedForManualMeeting(false)
         store?.viewingLiveMeeting = false
         if queued, let stoppedId {
             // Keep the just-stopped meeting open so the user can keep tidying notes while diarization runs.

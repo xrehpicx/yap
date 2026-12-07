@@ -17,9 +17,10 @@ final class CollabPeerTrackWriter {
     private var chunkIndex: Int
     private var chunkStart: Int64 = 0
     private var chunkEpoch: UInt32 = 0
+    private var lastTrackEpoch: UInt32?
     private var chunkAnchors: [MeetingTimeAnchor] = []
     private var lastAnchorIndex: Int64 = .min
-    /// Highest sample index (exclusive) written for this track; `nil` before the first frame.
+    /// Highest sample index (exclusive) written for the active epoch; `nil` before the first frame.
     private(set) var writtenThrough: Int64?
     private(set) var closedRecords: [MeetingChunkRecord] = []
 
@@ -42,6 +43,12 @@ final class CollabPeerTrackWriter {
         var start = frame.startSampleIndex
         var samples = frame.samples[...]
         var ns = frame.monotonicNanos
+        // A new capture session / trackEpoch (e.g. peer or returning host rejoining with sampleIndex 0)
+        // starts fresh and must never be trimmed against a previous epoch's `writtenThrough`.
+        if let prevEpoch = lastTrackEpoch, frame.trackEpoch != prevEpoch {
+            try rotate()
+            writtenThrough = nil
+        }
         if let written = writtenThrough, start < written {
             let skip = Int(min(Int64(samples.count), written - start))
             guard skip < samples.count else { return 0 }
@@ -69,6 +76,7 @@ final class CollabPeerTrackWriter {
             lastAnchorIndex = start
         }
         try file?.append(int16: Array(samples))
+        lastTrackEpoch = frame.trackEpoch
         writtenThrough = start + Int64(samples.count)
         if let file, file.framesWritten >= CollabRoomConstants.peerChunkFrames {
             try rotate()
@@ -312,9 +320,23 @@ final class CollabCatchUpLedger: @unchecked Sendable {
         all.first { $0.roomId == roomId && $0.kind == kind }
     }
 
+    /// All ledger entries for `roomId` and `kind` (a returning host/peer may have multiple local
+    /// sessions awaiting the same room's final package).
+    func entries(roomId: String, kind: CollabCatchUpEntry.Kind) -> [CollabCatchUpEntry] {
+        all.filter { $0.roomId == roomId && $0.kind == kind }
+    }
+
     func upsert(_ entry: CollabCatchUpEntry) {
         lock.lock()
-        if let i = entries.firstIndex(where: { $0.roomId == entry.roomId && $0.kind == entry.kind }) {
+        let matchIndex: Int?
+        if entry.kind == .awaitingPackage {
+            matchIndex = entries.firstIndex {
+                $0.roomId == entry.roomId && $0.kind == entry.kind && $0.sessionId == entry.sessionId
+            }
+        } else {
+            matchIndex = entries.firstIndex { $0.roomId == entry.roomId && $0.kind == entry.kind }
+        }
+        if let i = matchIndex {
             var merged = entry
             merged.counterparts.merge(entries[i].counterparts) { new, _ in new }
             merged.deliveredTo = Array(Set(entries[i].deliveredTo + entry.deliveredTo)).sorted()
@@ -329,8 +351,14 @@ final class CollabCatchUpLedger: @unchecked Sendable {
         persist(snapshot)
     }
 
-    func remove(roomId: String, kind: CollabCatchUpEntry.Kind) {
-        mutate { $0.removeAll { $0.roomId == roomId && $0.kind == kind } }
+    func remove(roomId: String, kind: CollabCatchUpEntry.Kind, sessionId: String? = nil) {
+        mutate { list in
+            list.removeAll { entry in
+                guard entry.roomId == roomId && entry.kind == kind else { return false }
+                if let sessionId { return entry.sessionId == sessionId }
+                return true
+            }
+        }
     }
 
     /// Records a delivery; a host entry disappears once every counterpart has it.

@@ -77,6 +77,8 @@ struct MeetingCollabSessionLayout {
         var peerChunks: [String: [MeetingChannel: [MeetingChunkRecord]]] = [:]
         var clockAnchors: [String: [MeetingClockSyncAnchor]] = [:]
         var muteSpans: [(deviceId: String, start: Double, end: Double)] = []
+        var absenceSpans: [(deviceId: String, start: Double, end: Double)] = []
+        var openLeftAt: [String: Double] = [:]
         var privateSpans: [(start: Double, end: Double)] = []
         var rawPauseEvents: [MeetingPauseEvent] = []
         var renames: [String: String] = [:]
@@ -103,7 +105,16 @@ struct MeetingCollabSessionLayout {
                 var copy = p
                 copy.deviceId = p.deviceId.lowercased()
                 if copy.joinedAtSessionSeconds == nil { copy.joinedAtSessionSeconds = at }
-                joined[copy.deviceId] = copy
+                if let leftAt = openLeftAt.removeValue(forKey: copy.deviceId), at > leftAt + 0.1 {
+                    absenceSpans.append((copy.deviceId, leftAt, at))
+                }
+                if joined[copy.deviceId] == nil {
+                    joined[copy.deviceId] = copy
+                }
+            case .peerLeft(let devId, let at, _):
+                guard UUID(uuidString: devId) != nil else { continue }
+                let low = devId.lowercased()
+                if openLeftAt[low] == nil { openLeftAt[low] = at }
             case .peerMuteSpan(let device, let s, let e):
                 muteSpans.append((device.lowercased(), s, e))
             case .dictationMutedSpan(_, let span):
@@ -117,7 +128,7 @@ struct MeetingCollabSessionLayout {
                 peerChunks[pid, default: [:]][rec.channel, default: []].append(rec)
             case .pauseEvent(let ev):
                 rawPauseEvents.append(ev)
-            case .gap, .peerLeft, .hostHandoff:
+            case .gap, .hostHandoff, .systemSleep, .systemWake:
                 break
             }
         }
@@ -215,7 +226,7 @@ struct MeetingCollabSessionLayout {
                 exclusions.append(.init(trackIds: nil, startSeconds: ev.pausedAtSessionSeconds, endSeconds: endSec))
             }
         }
-        for span in muteSpans {
+        for span in muteSpans + absenceSpans {
             let ids = Set(room.filter { $0.ownerDeviceId == span.deviceId }.map(\.id))
             guard !ids.isEmpty else { continue }
             exclusions.append(.init(trackIds: ids, startSeconds: span.start, endSeconds: span.end))
@@ -485,6 +496,10 @@ extension MeetingFinalizer {
             MeetingMultiMicFusion.writePlaybackAudio(
                 in: sessionDir, room: layout.roomTracks, system: layout.systemTracks,
                 analysis: analysis, config: fusionConfig)
+            MeetingStorageTier.archiveCollabToCompactTier(
+                in: sessionDir,
+                deleteRawWAVs: options.archiveToCompactTier
+            )
         }
         return doc
     }

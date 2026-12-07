@@ -76,33 +76,35 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             var micBins: [Float] = []
             var sysBins: [Float] = []
 
+            // Fast path (~1 ms, zero raw audio RAM): load precomputed waveform.json if present.
+            if let cached = WaveformCache.load(in: directory) {
+                mixedBins = cached.mixed
+                micBins = cached.mic
+                sysBins = cached.sys
+            }
+
             if let url {
                 let p = try? AVAudioPlayer(contentsOf: url)
                 p?.enableRate = true
                 p?.prepareToPlay()
                 preparedPlayer = p
 
-                // Extract real per-channel RMS waveform envelopes when dual-channel chunks exist,
-                // falling back to the mixed playback file envelope.
-                let micDir = directory.appendingPathComponent("mic", isDirectory: true)
-                let sysDir = directory.appendingPathComponent("sys", isDirectory: true)
-                let micRaw = (try? PCM16WAVFile.loadChunksDirectly(in: micDir)) ?? []
-                let sysRaw = (try? PCM16WAVFile.loadChunksDirectly(in: sysDir)) ?? []
-                if !micRaw.isEmpty {
-                    micBins = Self.computeWaveformEnvelope(samples: micRaw, binCount: Self.defaultWaveformBinCount)
-                }
-                if !sysRaw.isEmpty {
-                    sysBins = Self.computeWaveformEnvelope(samples: sysRaw, binCount: Self.defaultWaveformBinCount)
-                }
-                if !micBins.isEmpty && !sysBins.isEmpty {
-                    let n = min(micBins.count, sysBins.count)
-                    mixedBins = (0..<n).map { max(micBins[$0], sysBins[$0]) }
-                } else if !micBins.isEmpty {
-                    mixedBins = micBins
-                } else if !sysBins.isEmpty {
-                    mixedBins = sysBins
-                } else {
-                    mixedBins = Self.computeWaveformEnvelope(from: url, binCount: Self.defaultWaveformBinCount)
+                if mixedBins.isEmpty {
+                    // Legacy pre-v0.1.21 session: compute once and persist waveform.json for instant future opens.
+                    let micDir = directory.appendingPathComponent("mic", isDirectory: true)
+                    let sysDir = directory.appendingPathComponent("sys", isDirectory: true)
+                    let micRaw = (try? PCM16WAVFile.loadChunksDirectly(in: micDir)) ?? []
+                    let sysRaw = (try? PCM16WAVFile.loadChunksDirectly(in: sysDir)) ?? []
+                    if !micRaw.isEmpty || !sysRaw.isEmpty {
+                        let computed = WaveformCache.compute(mic: micRaw, sys: sysRaw, binCount: Self.defaultWaveformBinCount)
+                        mixedBins = computed.mixed
+                        micBins = computed.mic
+                        sysBins = computed.sys
+                        WaveformCache.save(computed, in: directory)
+                    } else if let computed = WaveformCache.compute(fromPlaybackURL: url, binCount: Self.defaultWaveformBinCount) {
+                        mixedBins = computed.mixed
+                        WaveformCache.save(computed, in: directory)
+                    }
                 }
             } else {
                 preparedPlayer = nil
@@ -123,9 +125,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                 } else {
                     self.player = nil
                     self.audioURL = nil
-                    self.waveformBins = []
-                    self.micWaveformBins = []
-                    self.sysWaveformBins = []
+                    self.waveformBins = mixedBins
+                    self.micWaveformBins = micBins
+                    self.sysWaveformBins = sysBins
                     self.isAvailable = false
                 }
             }

@@ -1341,4 +1341,95 @@ final class CollabPhase3Tests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: host.sessionDir.appendingPathComponent("audio.m4a")).sha256Hex, audio.sha256Hex)
         for m in all { m.manager.shutdown() }
     }
+
+    // MARK: - Multi-Rejoin, Track-Epoch Rotation, Returning-Host Ledger & Multi-Handoff Chain of Trust
+
+    func testPeerTrackWriterRotatesCleanlyOnNewTrackEpochWhenSampleIndexRestartsAtZero() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-track-epoch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let peerId = UUID().uuidString.lowercased()
+        let writer = try XCTUnwrap(CollabPeerTrackWriter(
+            sessionDirectory: dir,
+            deviceId: peerId,
+            channel: .mic,
+            sessionSecondsForPeerNanos: { Double($0) / 1e9 }
+        ))
+        // Epoch 1: writes 4800 samples at sampleIndex 0..4800
+        let firstHalf = [Int16](repeating: 1000, count: 4800)
+        try writer.write(CollabPCMFrame(
+            deviceId: peerId, channel: .mic, trackEpoch: 1,
+            startSampleIndex: 0, monotonicNanos: 1_000_000_000, samples: firstHalf
+        ))
+        // Peer leaves and rejoins in a brand-new local session: trackEpoch = 2, sampleIndex restarts at 0!
+        let secondHalf = [Int16](repeating: 2000, count: 4800)
+        try writer.write(CollabPCMFrame(
+            deviceId: peerId, channel: .mic, trackEpoch: 2,
+            startSampleIndex: 0, monotonicNanos: 5_000_000_000, samples: secondHalf
+        ))
+        try writer.rotate()
+
+        let loaded = try PCM16WAVFile.loadChunksDirectly(in: writer.directory)
+        XCTAssertEqual(loaded.count, 9600, "restarted sampleIndex on a new trackEpoch must not be dropped as duplicate")
+    }
+
+    func testCatchUpLedgerTracksMultipleAwaitingSessionsForReturningHostSameRoom() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-ledger-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ledger = CollabCatchUpLedger(directory: dir)
+        ledger.upsert(CollabCatchUpEntry(
+            roomId: "room-42", kind: .awaitingPackage, sessionId: "sess-part-1",
+            counterparts: ["standby": "deadbeef"], createdAt: Date()))
+        ledger.upsert(CollabCatchUpEntry(
+            roomId: "room-42", kind: .awaitingPackage, sessionId: "sess-part-2",
+            counterparts: ["standby": "deadbeef"], createdAt: Date()))
+
+        let entries = ledger.entries(roomId: "room-42", kind: .awaitingPackage)
+        XCTAssertEqual(Set(entries.map(\.sessionId)), ["sess-part-1", "sess-part-2"],
+                       "returning host's earlier and later sessions for the same room must both stay queued")
+
+        ledger.remove(roomId: "room-42", kind: .awaitingPackage, sessionId: "sess-part-1")
+        let remaining = ledger.entries(roomId: "room-42", kind: .awaitingPackage)
+        XCTAssertEqual(remaining.map(\.sessionId), ["sess-part-2"])
+    }
+
+    func testMultiHandoffRosterChainOfTrustAcceptedViaKnownMembers() throws {
+        let a = CollabIdentity.generate()
+        let b = CollabIdentity.generate()
+        let c = CollabIdentity.generate()
+        let entryA = CollabRosterEntry(
+            deviceId: "dev-a", displayName: "A",
+            staticPublicKey: a.staticPublicKey, signingPublicKey: a.signingPublicKey, role: .host)
+        let entryB = CollabRosterEntry(
+            deviceId: "dev-b", displayName: "B",
+            staticPublicKey: b.staticPublicKey, signingPublicKey: b.signingPublicKey, role: .standbyHost)
+        let entryC = CollabRosterEntry(
+            deviceId: "dev-c", displayName: "C",
+            staticPublicKey: c.staticPublicKey, signingPublicKey: c.signingPublicKey, role: .peer)
+
+        let roster1 = CollabRoster(
+            roomId: "room-chain", hostDeviceId: "dev-a", hostEpoch: 1,
+            issuedAt: "2026-12-07T10:00:00Z", participants: [entryA, entryB, entryC])
+
+        // Suppose A and B left while offline peer saw only roster1, and C was promoted to host at epoch 3.
+        let roster3 = CollabRoster(
+            roomId: "room-chain", hostDeviceId: "dev-c", hostEpoch: 3,
+            issuedAt: "2026-12-07T10:40:00Z", participants: [
+                CollabRosterEntry(deviceId: "dev-c", displayName: "C",
+                                  staticPublicKey: c.staticPublicKey, signingPublicKey: c.signingPublicKey, role: .host)
+            ])
+        let signed3 = try SignedCollabRoster.sign(roster3, with: c.signingKey)
+
+        // With `knownMembers` containing C from the room's history, offline peer accepts the multi-handoff roster!
+        let accepted = CollabRoomRoster.accept(
+            signed3, current: roster1, expectedRoomId: "room-chain",
+            knownMembers: ["dev-a": entryA, "dev-b": entryB, "dev-c": entryC])
+        XCTAssertEqual(accepted?.hostDeviceId, "dev-c")
+        XCTAssertEqual(accepted?.hostEpoch, 3)
+    }
 }

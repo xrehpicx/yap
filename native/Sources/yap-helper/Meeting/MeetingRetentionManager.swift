@@ -1,0 +1,438 @@
+import Accelerate
+import AVFoundation
+import FluidAudio
+import Foundation
+
+// MARK: - Precomputed Waveform Cache (`waveform.json`)
+
+/// Precomputed 320-bin normalized RMS envelopes saved alongside `transcript.json` during
+/// finalization (~4 KB), so opening a meeting in `MeetingAudioPlayer` takes ~1 ms and never loads
+/// raw multi-hour PCM audio into daemon RAM.
+struct WaveformCache: Codable, Equatable, Sendable {
+    static let fileName = "waveform.json"
+    static let currentVersion = 1
+
+    var version: Int = currentVersion
+    var binCount: Int
+    var mic: [Float]
+    var sys: [Float]
+    var mixed: [Float]
+
+    static func compute(
+        mic: [Float],
+        sys: [Float],
+        binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount
+    ) -> WaveformCache {
+        let micBins = mic.isEmpty ? [] : MeetingAudioPlayer.computeWaveformEnvelope(samples: mic, binCount: binCount)
+        let sysBins = sys.isEmpty ? [] : MeetingAudioPlayer.computeWaveformEnvelope(samples: sys, binCount: binCount)
+        let mixedBins: [Float]
+        if !micBins.isEmpty && !sysBins.isEmpty {
+            let n = min(micBins.count, sysBins.count)
+            mixedBins = (0..<n).map { max(micBins[$0], sysBins[$0]) }
+        } else if !micBins.isEmpty {
+            mixedBins = micBins
+        } else {
+            mixedBins = sysBins
+        }
+        return WaveformCache(binCount: binCount, mic: micBins, sys: sysBins, mixed: mixedBins)
+    }
+
+    static func compute(fromPlaybackURL url: URL, binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount) -> WaveformCache? {
+        let bins = MeetingAudioPlayer.computeWaveformEnvelope(from: url, binCount: binCount)
+        guard !bins.isEmpty else { return nil }
+        return WaveformCache(binCount: binCount, mic: [], sys: [], mixed: bins)
+    }
+
+    static func load(in sessionDir: URL) -> WaveformCache? {
+        let url = sessionDir.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(WaveformCache.self, from: data),
+              !cache.mixed.isEmpty
+        else { return nil }
+        return cache
+    }
+
+    static func save(_ cache: WaveformCache, in sessionDir: URL) {
+        guard !cache.mixed.isEmpty else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(cache) else { return }
+        try? data.write(to: sessionDir.appendingPathComponent(fileName), options: .atomic)
+    }
+}
+
+// MARK: - Tier 2 Compact Audio Archival
+
+/// Compresses finalized hot PCM16 WAV chunks (`115–230 MB/hr`) into speech-tuned 24 kbps AAC-LC
+/// `.m4a` (`~11.2 MB/hr`, 10–13× smaller with empirically identical WER/cpWER/DER), saves
+/// `waveform.json`, and deletes the hot WAV chunks only after atomic verification.
+enum MeetingStorageTier {
+    /// Speech-tuned 24 kbps AAC-LC at 16 kHz mono (~11.2 MB/hr; universal macOS playback).
+    static let compactBitRate = 24_000
+
+    static let micArchiveName = "mic.m4a"
+    static let sysArchiveName = "sys.m4a"
+
+    /// Encodes 16 kHz mono Float samples to compact AAC-LC `.m4a` atomically.
+    @discardableResult
+    static func writeCompactAAC(samples16k: [Float], to destinationURL: URL, bitRate: Int = compactBitRate) -> Bool {
+        guard !samples16k.isEmpty else { return false }
+        guard let pcmFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ) else { return false }
+
+        let fm = FileManager.default
+        let tmpURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp.m4a")
+        try? fm.removeItem(at: tmpURL)
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: bitRate,
+        ]
+        do {
+            do {
+                let outFile = try AVAudioFile(
+                    forWriting: tmpURL,
+                    settings: settings,
+                    commonFormat: .pcmFormatFloat32,
+                    interleaved: false
+                )
+                let chunkFrames = 65_536
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+                      let dst = buffer.floatChannelData?[0]
+                else {
+                    try? fm.removeItem(at: tmpURL)
+                    return false
+                }
+                var offset = 0
+                while offset < samples16k.count {
+                    let n = min(chunkFrames, samples16k.count - offset)
+                    buffer.frameLength = AVAudioFrameCount(n)
+                    samples16k.withUnsafeBufferPointer { src in
+                        guard let base = src.baseAddress else { return }
+                        dst.update(from: base.advanced(by: offset), count: n)
+                    }
+                    try outFile.write(from: buffer)
+                    offset += n
+                }
+            }
+            guard let attrs = try? fm.attributesOfItem(atPath: tmpURL.path),
+                  let size = attrs[.size] as? NSNumber, size.intValue > 256
+            else {
+                try? fm.removeItem(at: tmpURL)
+                return false
+            }
+            try? fm.removeItem(at: destinationURL)
+            try fm.moveItem(at: tmpURL, to: destinationURL)
+            return true
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            return false
+        }
+    }
+
+    /// Loads 16 kHz mono Float samples for `channel` from hot WAV chunks if present, transparently
+    /// falling back to Tier 2 compact `.m4a` (`mic.m4a` / `sys.m4a`) so re-transcribe works even
+    /// after raw WAV deletion.
+    static func loadChannelSamples(channel: MeetingChannel, in sessionDir: URL) -> [Float] {
+        let sub = channel == .system ? "sys" : "mic"
+        let wavDir = sessionDir.appendingPathComponent(sub, isDirectory: true)
+        if let raw = try? PCM16WAVFile.loadChunksDirectly(in: wavDir), !raw.isEmpty {
+            return raw
+        }
+        let archiveURL = sessionDir.appendingPathComponent(channel == .system ? sysArchiveName : micArchiveName)
+        if FileManager.default.fileExists(atPath: archiveURL.path),
+           let decoded = try? AudioConverter().resampleAudioFile(path: archiveURL.path),
+           !decoded.isEmpty
+        {
+            return decoded
+        }
+        return []
+    }
+
+    /// Writes `waveform.json`, compact separate `mic.m4a` / `sys.m4a` archives (for lossless
+    /// future re-finalization & bleed gating), and mixed `audio.m4a` playback audio, then removes
+    /// the raw PCM16 WAV chunks once everything is verified on disk.
+    static func archiveToCompactTier(
+        in sessionDir: URL,
+        micSamples: [Float],
+        sysSamples: [Float],
+        deleteRawWAVs: Bool = true
+    ) {
+        let fm = FileManager.default
+        guard !MeetingStore.isSessionLocked(sessionDir) else { return }
+
+        // 1. Precompute & save waveform.json while samples are in memory (~4 KB).
+        if !micSamples.isEmpty || !sysSamples.isEmpty {
+            let wf = WaveformCache.compute(mic: micSamples, sys: sysSamples)
+            WaveformCache.save(wf, in: sessionDir)
+        }
+
+        // 2. Write separate compact Tier 2 channel archives (24 kbps AAC-LC) so future
+        // re-finalization / bleed gating keeps separate mic & sys channels at ~11 MB/hr per track.
+        var micArchived = micSamples.isEmpty
+        if !micSamples.isEmpty {
+            micArchived = writeCompactAAC(
+                samples16k: micSamples,
+                to: sessionDir.appendingPathComponent(micArchiveName)
+            )
+        }
+        var sysArchived = sysSamples.isEmpty
+        if !sysSamples.isEmpty {
+            sysArchived = writeCompactAAC(
+                samples16k: sysSamples,
+                to: sessionDir.appendingPathComponent(sysArchiveName)
+            )
+        }
+
+        // 3. Ensure mixed playback audio (`audio.m4a`) exists.
+        let playbackURL = MeetingStore.ensurePlaybackAudio(
+            in: sessionDir,
+            micSamples: micSamples,
+            sysSamples: sysSamples,
+            forceRegenerate: true
+        )
+
+        // 4. Only delete hot PCM16 WAV chunks after transcript + playback + channel archives verify on disk.
+        let hasTranscript = fm.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
+        guard deleteRawWAVs, hasTranscript, playbackURL != nil, micArchived, sysArchived else { return }
+
+        removeWAVFiles(in: sessionDir.appendingPathComponent("mic", isDirectory: true))
+        removeWAVFiles(in: sessionDir.appendingPathComponent("sys", isDirectory: true))
+    }
+
+    /// Archives raw WAVs for finalized collaborative room sessions after `audio.m4a` and
+    /// `waveform.json` are verified on disk.
+    static func archiveCollabToCompactTier(in sessionDir: URL, deleteRawWAVs: Bool = true) {
+        let fm = FileManager.default
+        guard !MeetingStore.isSessionLocked(sessionDir) else { return }
+        let playbackURL = sessionDir.appendingPathComponent("audio.m4a")
+        guard let attrs = try? fm.attributesOfItem(atPath: playbackURL.path),
+              let size = attrs[.size] as? NSNumber, size.intValue > 256
+        else { return }
+
+        if WaveformCache.load(in: sessionDir) == nil,
+           let wf = WaveformCache.compute(fromPlaybackURL: playbackURL)
+        {
+            WaveformCache.save(wf, in: sessionDir)
+        }
+
+        let hasTranscript = fm.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
+        guard deleteRawWAVs, hasTranscript else { return }
+        removeWAVFiles(in: sessionDir.appendingPathComponent("mic", isDirectory: true))
+        removeWAVFiles(in: sessionDir.appendingPathComponent("sys", isDirectory: true))
+        let peersDir = sessionDir.appendingPathComponent("peers", isDirectory: true)
+        if fm.fileExists(atPath: peersDir.path) {
+            try? fm.removeItem(at: peersDir)
+        }
+    }
+
+    private static func removeWAVFiles(in dir: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.pathExtension.lowercased() == "wav" {
+            try? fm.removeItem(at: item)
+        }
+    }
+}
+
+// MARK: - Disk-Cap LRU Audio Retention Manager
+
+/// Enforces a configurable disk budget cap (default 2 GB) and optional audio retention age by
+/// evicting audio files from the oldest unpinned meetings/episodes while preserving transcripts,
+/// speaker embeddings, notes, moments, and `waveform.json` forever.
+enum MeetingRetentionManager {
+    static let defaultDiskBudgetGB: Double = 2.0
+    static let diskBudgetOptionsGB: [Double] = [1.0, 2.0, 5.0, 10.0]
+
+    struct StorageStats: Equatable, Sendable {
+        var totalBytes: Int64 = 0
+        var audioBytes: Int64 = 0
+        var textBytes: Int64 = 0
+        var sessionCount: Int = 0
+        var pinnedCount: Int = 0
+    }
+
+    private static let audioExtensions: Set<String> = ["wav", "m4a", "caf", "aac", "mp3", "opus"]
+
+    static func storageStats(root: URL = MeetingStore.rootDirectory) -> StorageStats {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return StorageStats() }
+
+        var stats = StorageStats()
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            stats.sessionCount += 1
+            if let doc = MeetingStore.loadTranscript(in: dir), doc.isPinned {
+                stats.pinnedCount += 1
+            }
+            let (audio, text) = measureSessionBytes(in: dir)
+            stats.audioBytes += audio
+            stats.textBytes += text
+            stats.totalBytes += audio + text
+        }
+        return stats
+    }
+
+    static func measureSessionBytes(in sessionDir: URL) -> (audioBytes: Int64, textBytes: Int64) {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: sessionDir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return (0, 0) }
+
+        var audio: Int64 = 0
+        var text: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  vals.isRegularFile == true,
+                  let size = vals.fileSize
+            else { continue }
+            if audioExtensions.contains(fileURL.pathExtension.lowercased()) {
+                audio += Int64(size)
+            } else {
+                text += Int64(size)
+            }
+        }
+        return (audio, text)
+    }
+
+    /// Evicts audio-only files from oldest unpinned sessions until total storage is within
+    /// `budgetBytes` (and evicts unpinned audio older than `maxAudioAgeDays` when specified).
+    /// Returns the number of sessions whose audio was evicted.
+    @discardableResult
+    static func enforcePolicy(
+        budgetBytes: Int64,
+        maxAudioAgeDays: Int? = nil,
+        root: URL = MeetingStore.rootDirectory,
+        activeSessionId: String? = nil,
+        now: Date = Date()
+    ) -> Int {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return 0 }
+
+        struct Candidate {
+            let id: String
+            let dir: URL
+            let createdDate: Date
+            let isPinned: Bool
+            let audioBytes: Int64
+            let textBytes: Int64
+        }
+
+        let iso = ISO8601DateFormatter()
+        var candidates: [Candidate] = []
+        var totalBytes: Int64 = 0
+
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let id = dir.lastPathComponent
+            let (audio, text) = measureSessionBytes(in: dir)
+            totalBytes += audio + text
+
+            // Never touch live, locked, or unfinalized sessions.
+            if id == activeSessionId || MeetingStore.isSessionLocked(dir) { continue }
+            guard let doc = MeetingStore.loadTranscript(in: dir), doc.status == .completed else { continue }
+            guard audio > 0 else { continue }
+
+            let created = iso.date(from: doc.createdAt) ?? Date.distantPast
+            candidates.append(Candidate(
+                id: id, dir: dir, createdDate: created, isPinned: doc.isPinned,
+                audioBytes: audio, textBytes: text))
+        }
+
+        // Oldest first for LRU audio eviction.
+        candidates.sort { $0.createdDate < $1.createdDate }
+
+        let ageCutoff: Date? = maxAudioAgeDays.flatMap { days in
+            days > 0 ? now.addingTimeInterval(-Double(days) * 86_400) : nil
+        }
+
+        var evicted = 0
+        for c in candidates where !c.isPinned {
+            let overBudget = budgetBytes > 0 && totalBytes > budgetBytes
+            let expired = ageCutoff.map { c.createdDate < $0 } ?? false
+            guard overBudget || expired else { continue }
+
+            // Preserve waveform.json before removing audio so the visual timeline remains intact.
+            if WaveformCache.load(in: c.dir) == nil {
+                let playback = c.dir.appendingPathComponent("audio.m4a")
+                if fm.fileExists(atPath: playback.path),
+                   let wf = WaveformCache.compute(fromPlaybackURL: playback)
+                {
+                    WaveformCache.save(wf, in: c.dir)
+                }
+            }
+
+            evictAudioOnly(in: c.dir)
+            totalBytes = max(0, totalBytes - c.audioBytes)
+            evicted += 1
+        }
+        return evicted
+    }
+
+    /// Removes only audio files inside `sessionDir`, preserving transcripts, notes, moments,
+    /// speaker embeddings, and `waveform.json`.
+    static func evictAudioOnly(in sessionDir: URL) {
+        let fm = FileManager.default
+        for name in ["audio.m4a", "audio.wav", MeetingStorageTier.micArchiveName, MeetingStorageTier.sysArchiveName] {
+            try? fm.removeItem(at: sessionDir.appendingPathComponent(name))
+        }
+        for sub in ["mic", "sys"] {
+            let subDir = sessionDir.appendingPathComponent(sub, isDirectory: true)
+            if let items = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: nil) {
+                for item in items where audioExtensions.contains(item.pathExtension.lowercased()) {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+        let peersDir = sessionDir.appendingPathComponent("peers", isDirectory: true)
+        if fm.fileExists(atPath: peersDir.path) {
+            try? fm.removeItem(at: peersDir)
+        }
+    }
+
+    /// Permanently scrubs a session directory via `unlink` / `removeItem` (never `trashItem`) for
+    /// instant privacy "Forget" operations.
+    static func permanentlyDeleteSession(id: String, root: URL = MeetingStore.rootDirectory) {
+        let dir = MeetingStore.sessionDirectory(id: id, root: root)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        MeetingSearchIndex.shared.remove(id: id)
+    }
+
+    /// Toggles `isPinned` on a saved meeting so it is protected from LRU audio eviction.
+    @discardableResult
+    static func setPinned(
+        _ pinned: Bool,
+        id: String,
+        root: URL = MeetingStore.rootDirectory
+    ) -> MeetingTranscriptDocument? {
+        let dir = MeetingStore.sessionDirectory(id: id, root: root)
+        guard var doc = MeetingStore.loadTranscript(in: dir) else { return nil }
+        doc.isPinned = pinned
+        try? MeetingStore.saveTranscript(doc, in: dir)
+        return doc
+    }
+
+    static func formattedBytes(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 1.0 { return String(format: "%.2f GB", gb) }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        if mb >= 1.0 { return String(format: "%.1f MB", mb) }
+        let kb = Double(bytes) / 1024.0
+        return String(format: "%.0f KB", max(0, kb))
+    }
+}

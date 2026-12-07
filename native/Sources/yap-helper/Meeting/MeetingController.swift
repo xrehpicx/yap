@@ -89,10 +89,28 @@ final class PreviewFloatRing {
 // MARK: - Authenticated Local Unix Domain Socket IPC (Mode 0600 + Peer UID Check)
 
 struct MeetingIPCRequest: Codable {
-    let command: String // "start" | "stop" | "status"
+    let command: String // "start" | "stop" | "status" | "ambient-on" | "ambient-off" | "ambient-pause" | "ambient-resume" | "ambient-forget" | "ambient-status"
     let title: String?
     let mode: String?
     let lang: String?
+    let window: String?
+    let minutes: Int?
+
+    init(
+        command: String,
+        title: String? = nil,
+        mode: String? = nil,
+        lang: String? = nil,
+        window: String? = nil,
+        minutes: Int? = nil
+    ) {
+        self.command = command
+        self.title = title
+        self.mode = mode
+        self.lang = lang
+        self.window = window
+        self.minutes = minutes
+    }
 }
 
 struct MeetingIPCResponse: Codable {
@@ -535,6 +553,13 @@ final class MeetingController: @unchecked Sendable {
             self.systemAudioWarning = warned
             self.onStateChange?()
         }
+        recorder.onDiskError = { [weak self] message in
+            guard let self else { return }
+            self.isPaused = self.recorder.isPaused
+            self.statusMessage = message
+            self.onError?(message)
+            self.onStateChange?()
+        }
         recorder.onLiveAudio = { [weak self] channel, samples, sessionSec in
             self?.ingestLivePreviewAudio(channel: channel, samples: samples, sessionSeconds: sessionSec)
         }
@@ -828,8 +853,27 @@ final class MeetingController: @unchecked Sendable {
     /// WAV. The caller then stops the local recording, which finalizes a local snapshot and
     /// leaves the session awaiting the room's final package.
     func prepareForSleep() {
-        guard isInCollabRoom else { return }
-        collabManager?.prepareForSleep()
+        if isInCollabRoom {
+            collabManager?.prepareForSleep()
+        } else if isRecording {
+            recorder.handleSystemSleep()
+            isPaused = recorder.isPaused
+            statusMessage = "Paused for system sleep"
+            onStateChange?()
+        }
+    }
+
+    func handleSystemWake() {
+        guard isRecording, !isInCollabRoom else { return }
+        recorder.handleSystemWake()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            guard let self, self.isRecording, !self.isInCollabRoom else { return }
+            self.isPaused = self.recorder.isPaused
+            if !self.isPaused {
+                self.statusMessage = "Recording (\(self.activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
+            }
+            self.onStateChange?()
+        }
     }
 
     /// Stops recording and queues finalization. Returns `false` if the recording was discarded
@@ -1095,14 +1139,27 @@ final class MeetingController: @unchecked Sendable {
                     self.activeFinalizeProcess = nil
                     self.activeFinalizingSessionId = nil
                     self.refreshBusyIds()
+                    let enforceRetention = {
+                        let activeId = self.activeSessionID
+                        let budgetBytes = Int64(max(0.5, config.meetingStorageBudgetGB) * 1_073_741_824.0)
+                        let maxAgeDays = config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = MeetingRetentionManager.enforcePolicy(
+                                budgetBytes: budgetBytes,
+                                maxAudioAgeDays: maxAgeDays,
+                                activeSessionId: activeId)
+                        }
+                    }
                     if proc.terminationStatus == 0,
                        let doc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: outData)
                     {
                         self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(doc)
+                        enforceRetention()
                     } else if let saved = MeetingStore.loadTranscript(in: sessionDir) {
                         self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(saved)
+                        enforceRetention()
                     } else {
                         self.onError?("Meeting finalization failed (exit \(proc.terminationStatus)). Audio is safely saved on disk; click Recover to retry.")
                     }

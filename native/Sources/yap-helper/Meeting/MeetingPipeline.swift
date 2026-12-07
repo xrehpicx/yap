@@ -1675,6 +1675,10 @@ enum MeetingFinalizer {
         var computeUnits: MLComputeUnits = .cpuAndNeuralEngine
         var excludeDictationSpans: Bool = true
         var attributionConfig: MeetingSpeakerAttribution.Config = .default
+        /// Compresses hot PCM16 WAVs into 24 kbps AAC-LC `.m4a` + `waveform.json` and removes raw WAVs after commit.
+        var archiveToCompactTier: Bool = true
+        /// Automatically slices long sessions (> 12 min) into bounded 10–12 min rolling windows with 25 s overlap.
+        var enableBoundedSlicing: Bool = true
     }
 
     static func processSingleChannel(
@@ -1843,7 +1847,12 @@ enum MeetingFinalizer {
         let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
 
         progress?("Analyzing mic vs system audio bleed gate…")
-        let gate = MeetingBleedGate.analyze(mic: micSamples, system: sysSamples, excludedSpans: excludedSpans)
+        let gate = MeetingBleedGate.analyze(
+            mic: micSamples,
+            system: sysSamples,
+            micMapper: micMapper,
+            sysMapper: sysMapper,
+            excludedSpans: excludedSpans)
 
         let diarization: MeetingDiarizationOutput
         let remoteAttributed: [MeetingWord]
@@ -1921,16 +1930,27 @@ enum MeetingFinalizer {
             }
             if micWords.isEmpty {
                 let coreEngine: MeetingASREngineID = actualEngine.isNativeCoreML ? actualEngine : .fluidPro
+                let useSharedTDT = coreEngine != .nemotronLite
+                let sharedTDTManager: AsrManager? = useSharedTDT
+                    ? try await MeetingASRRunner.loadTDTManager(engine: coreEngine, computeUnits: options.computeUnits, progress: progress)
+                    : nil
+                let tMicStart = Date()
                 for region in gate.localSpeechRegions {
                     let s0 = max(0, Int(region.startSeconds * 16_000.0))
                     let s1 = min(micSamples.count, Int(region.endSeconds * 16_000.0))
                     guard s1 > s0 else { continue }
                     let slice = Array(micSamples[s0..<s1])
-                    let res = try await MeetingASRRunner.transcribeLongForm(
-                        engine: coreEngine, audio: slice, channel: .mic, speakerId: "YOU",
-                        computeUnits: options.computeUnits)
-                    micASRSec += res.processingSeconds
-                    for w in res.words {
+                    let regionWords: [MeetingWord]
+                    if let sharedTDTManager {
+                        regionWords = try await MeetingASRRunner.transcribeTDT(
+                            audio: slice, manager: sharedTDTManager, channel: .mic, speakerId: "YOU")
+                    } else {
+                        let res = try await MeetingASRRunner.transcribeLongForm(
+                            engine: coreEngine, audio: slice, channel: .mic, speakerId: "YOU",
+                            computeUnits: options.computeUnits)
+                        regionWords = res.words
+                    }
+                    for w in regionWords {
                         var copy = w
                         copy.start = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.start)
                         copy.end = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.end)
@@ -1939,6 +1959,7 @@ enum MeetingFinalizer {
                         micWords.append(copy)
                     }
                 }
+                micASRSec += Date().timeIntervalSince(tMicStart)
             }
         }
 
@@ -2029,7 +2050,7 @@ enum MeetingFinalizer {
                 endedAt = end
             case .pauseEvent(let ev):
                 rawPauseEvents.append(ev)
-            case .gap:
+            case .gap, .systemSleep, .systemWake:
                 break
             case .collabStarted, .peerJoined, .peerLeft, .hostHandoff, .peerMuteSpan,
                  .dictationMutedSpan, .clockSyncAnchor, .peerChunk:
@@ -2050,14 +2071,23 @@ enum MeetingFinalizer {
             return try await processMultiMicSession(at: sessionDir, options: resolvedOpts, progress: progress)
         }
 
-        // Load 16 kHz mono Int16 WAV chunks directly into single preallocated Float buffers
-        // (zero temporary concatenated WAV files, zero AudioConverter double-buffering).
-        let micSamples = try PCM16WAVFile.loadChunksDirectly(in: micDir)
-        let sysSamples = try PCM16WAVFile.loadChunksDirectly(in: sysDir)
+        // Load 16 kHz mono samples from hot WAV chunks, or transparently decode Tier 2 `.m4a`
+        // archives if the user is re-transcribing a previously archived meeting.
+        let micSamples = MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+        let sysSamples = MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
 
         var doc: MeetingTranscriptDocument
         let sysHasSpeech = !sysSamples.isEmpty && MeetingASRRunner.hasSpeechEnergy(sysSamples, thresholdRMS: 0.008)
-        if captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
+        let totalDurSec = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
+        if resolvedOpts.enableBoundedSlicing && totalDurSec > MeetingLongSessionFinalizer.rollingThresholdSeconds {
+            doc = try await MeetingLongSessionFinalizer.processBounded(
+                id: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
+                micSamples: micSamples, sysSamples: sysSamples,
+                micSourceURL: micDir, sysSourceURL: sysDir,
+                micAnchors: micAnchors, sysAnchors: sysAnchors,
+                excludedSpans: dictationSpans, captureMode: captureMode,
+                options: resolvedOpts, progress: progress)
+        } else if captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
             doc = try await processDualChannelSamples(
                 id: sessionID, title: title,
                 micSamples: micSamples, sysSamples: sysSamples,
@@ -2140,12 +2170,12 @@ enum MeetingFinalizer {
 
         try MeetingStore.saveTranscript(doc, in: sessionDir)
         if !MeetingStore.isEmptySession(doc, in: sessionDir) {
-            progress?("Saving meeting audio…")
-            MeetingStore.ensurePlaybackAudio(
+            progress?("Compressing & archiving meeting audio…")
+            MeetingStorageTier.archiveToCompactTier(
                 in: sessionDir,
                 micSamples: micSamples,
                 sysSamples: sysSamples,
-                forceRegenerate: true
+                deleteRawWAVs: resolvedOpts.archiveToCompactTier
             )
         }
         return doc

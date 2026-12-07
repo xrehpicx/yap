@@ -127,6 +127,8 @@ final class AppStore: ObservableObject {
     @Published var isSettingUpMeetingModels: Bool = false
     @Published var meetingSetupMessage: String? = nil
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
+    @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
+    @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
     @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []
     @Published private(set) var speakerMeetingCounts: [String: Int] = [:]
     @Published var isRecordingVoiceSample: Bool = false
@@ -201,6 +203,10 @@ final class AppStore: ObservableObject {
     var onEndRoomForAll: (() -> Void)?
     var onTogglePauseMeeting: (() -> Void)?
     var onDeleteMeeting: ((String) -> Void)?
+    var onTogglePinMeeting: ((_ id: String, _ pinned: Bool) -> Void)?
+    var onSetAmbientPrivacyMute: ((_ muted: Bool, _ durationSeconds: TimeInterval?) -> Void)?
+    var onForgetAmbient: ((AmbientRecordingController.ForgetWindow) -> Void)?
+    var onEnforceStoragePolicy: (() -> Void)?
     var onCombineMeetings: ((_ ids: [String], _ title: String?, _ trashOriginals: Bool, _ completion: @escaping (Result<String, Error>) -> Void) -> Void)?
     var onRefinalizeMeeting: ((String) -> Void)?
     var onRenameMeetingSpeaker: ((String, String, String) -> Void)?
@@ -330,10 +336,14 @@ final class AppStore: ObservableObject {
                 moments = []
                 roomVoiceIDs = []
             }
+            let storageStats = MeetingRetentionManager.storageStats()
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
                 if sessions != self.meetingSessions {
                     self.meetingSessions = sessions
+                }
+                if storageStats != self.meetingStorageStats {
+                    self.meetingStorageStats = storageStats
                 }
                 if profiles != self.speakerProfiles {
                     self.speakerProfiles = profiles
@@ -3384,9 +3394,115 @@ private struct SettingsView: View {
                 Text("Speaker diarization models")
                 Text("NVIDIA Nemotron 3 + WeSpeaker voiceprints run locally on this Mac.")
             }
+
+            Toggle(isOn: binding(\.ambientEnabled)) {
+                Text("Always-On Ambient Recording")
+                Text(ambientSubtitleText)
+            }
+
+            if store.config.ambientEnabled {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        let isMuted: Bool = {
+                            if case .privacyMuted = store.ambientSnapshot.phase { return true }
+                            return false
+                        }()
+                        Button(isMuted ? "Resume Listening" : "Privacy Mute") {
+                            store.onSetAmbientPrivacyMute?(!isMuted, nil)
+                        }
+                        .buttonStyle(MatteButtonStyle())
+
+                        Menu("Snooze") {
+                            Button("15 minutes") { store.onSetAmbientPrivacyMute?(true, 15 * 60) }
+                            Button("1 hour") { store.onSetAmbientPrivacyMute?(true, 60 * 60) }
+                            Button("Until tomorrow 8 AM") {
+                                store.onSetAmbientPrivacyMute?(true, Self.secondsUntilTomorrow8AM())
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+
+                        Menu("Forget") {
+                            Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
+                            Button("Last hour") { store.onForgetAmbient?(.lastHour) }
+                            Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                } label: {
+                    Text("Ambient privacy controls")
+                    Text(store.ambientSnapshot.phase.label)
+                }
+
+                Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
+                    Text("Defer processing on low battery or high heat")
+                    Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
+                }
+            }
+
+            LabeledContent {
+                FlowLayout(spacing: 5) {
+                    ForEach(MeetingRetentionManager.diskBudgetOptionsGB, id: \.self) { gb in
+                        let selected = abs(store.config.meetingStorageBudgetGB - gb) < 0.05
+                        Button(gb >= 1 ? "\(Int(gb)) GB" : String(format: "%.1f GB", gb)) {
+                            store.updateConfig { $0.meetingStorageBudgetGB = gb }
+                            store.onEnforceStoragePolicy?()
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                    }
+                }
+            } label: {
+                Text("Audio storage limit")
+                Text(storageMeterText)
+            }
+
+            LabeledContent {
+                FlowLayout(spacing: 5) {
+                    ForEach([(0, "Forever"), (30, "30 days"), (90, "90 days")], id: \.0) { days, label in
+                        let selected = store.config.meetingAudioRetentionDays == days
+                        Button(label) {
+                            store.updateConfig { $0.meetingAudioRetentionDays = days }
+                            store.onEnforceStoragePolicy?()
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                    }
+                }
+            } label: {
+                Text("Keep meeting audio")
+                Text("Transcripts, notes, moments, and waveforms stay searchable even after old audio is evicted. Pinned meetings are never evicted.")
+            }
         } header: {
             Text("Meetings")
         }
+    }
+
+    private var ambientSubtitleText: String {
+        if store.config.ambientEnabled, !store.ambientSnapshot.routeReason.isEmpty {
+            return "\(store.ambientSnapshot.phase.label) · \(store.ambientSnapshot.routeReason)"
+        }
+        return "Continuously listens for speech locally (0 bytes written during silence) while keeping AirPods in high-quality audio."
+    }
+
+    private var storageMeterText: String {
+        let stats = store.meetingStorageStats
+        let used = ByteCountFormatter.string(fromByteCount: stats.totalBytes, countStyle: .file)
+        let budget = store.config.meetingStorageBudgetGB
+        let budgetStr = budget >= 1 ? "\(Int(budget)) GB" : String(format: "%.1f GB", budget)
+        let countLabel = stats.sessionCount == 1 ? "1 meeting" : "\(stats.sessionCount) meetings"
+        if stats.pinnedCount > 0 {
+            return "\(used) of \(budgetStr) used · \(countLabel) (\(stats.pinnedCount) pinned)"
+        }
+        return "\(used) of \(budgetStr) used · \(countLabel)"
+    }
+
+    private static func secondsUntilTomorrow8AM() -> TimeInterval {
+        let cal = Calendar.current
+        let now = Date()
+        guard let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
+              let target = cal.date(bySettingHour: 8, minute: 0, second: 0, of: tomorrow)
+        else { return 12 * 3600 }
+        return max(300, target.timeIntervalSince(now))
     }
 
     private var hotkeySection: some View {

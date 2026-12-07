@@ -293,6 +293,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     var soundLabels: [String]
     var searchIndexText: String
     var searchSchemaVersion: Int
+    var isPinned: Bool
+    var isAmbient: Bool
 
     var createdDate: Date? {
         Self.isoFormatter.date(from: createdAt)
@@ -318,7 +320,9 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         speakerNames: [String] = [],
         soundLabels: [String] = [],
         searchIndexText: String = "",
-        searchSchemaVersion: Int = MeetingSessionRecord.currentSearchSchemaVersion
+        searchSchemaVersion: Int = MeetingSessionRecord.currentSearchSchemaVersion,
+        isPinned: Bool = false,
+        isAmbient: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -338,12 +342,15 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         self.soundLabels = soundLabels
         self.searchIndexText = searchIndexText
         self.searchSchemaVersion = searchSchemaVersion
+        self.isPinned = isPinned
+        self.isAmbient = isAmbient
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case durationSeconds, speakerCount, wordCount, asrEngine, diarizerEngine
         case previewText, directoryPath, speakerNames, soundLabels, searchIndexText, searchSchemaVersion
+        case isPinned, isAmbient
     }
 
     init(from decoder: Decoder) throws {
@@ -366,6 +373,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         soundLabels = try c.decodeIfPresent([String].self, forKey: .soundLabels) ?? []
         searchIndexText = try c.decodeIfPresent(String.self, forKey: .searchIndexText) ?? ""
         searchSchemaVersion = try c.decodeIfPresent(Int.self, forKey: .searchSchemaVersion) ?? 1
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isAmbient = try c.decodeIfPresent(Bool.self, forKey: .isAmbient) ?? false
     }
 }
 
@@ -451,6 +460,10 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var speakerRenames: [String: String]
     /// Present only for collaborative multi-Mac room meetings.
     var collab: MeetingCollabInfo?
+    /// Protected from LRU audio eviction by `MeetingRetentionManager`.
+    var isPinned: Bool
+    /// True when captured automatically by Always-On Ambient mode.
+    var isAmbient: Bool
 
     init(
         id: String,
@@ -466,7 +479,9 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         pauseEvents: [MeetingPauseEvent] = [],
         metrics: MeetingQualityMetadata = MeetingQualityMetadata(),
         speakerRenames: [String: String] = [:],
-        collab: MeetingCollabInfo? = nil
+        collab: MeetingCollabInfo? = nil,
+        isPinned: Bool = false,
+        isAmbient: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -482,11 +497,14 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         self.metrics = metrics
         self.speakerRenames = speakerRenames
         self.collab = collab
+        self.isPinned = isPinned
+        self.isAmbient = isAmbient
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
+        case isPinned, isAmbient
     }
 
     init(from decoder: Decoder) throws {
@@ -506,6 +524,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         speakerRenames = try c.decodeIfPresent([String: String].self, forKey: .speakerRenames) ?? [:]
         // A damaged collab block must never make the whole transcript unreadable.
         collab = try? c.decodeIfPresent(MeetingCollabInfo.self, forKey: .collab)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isAmbient = try c.decodeIfPresent(Bool.self, forKey: .isAmbient) ?? false
     }
 
     /// Speakers with `isYou` re-derived for the Mac that is viewing this transcript.
@@ -644,66 +664,158 @@ struct MeetingTimeAnchor: Codable, Equatable, Sendable {
     var monotonicNanos: UInt64? = nil
 }
 
-/// Linear-regression mapper from a channel's cumulative sample index to the master session clock.
-/// Fits `t = intercept + slope * sampleIndex` via ordinary least squares over hardware-clock
-/// `MeetingTimeAnchor`s so 20–100 ppm crystal drift is removed smoothly without amplifying
-/// per-anchor scheduling jitter.
+/// Per-epoch linear-regression mapper from a channel's cumulative sample index to the master
+/// session clock. Automatically splits into independent OLS epochs across device switches,
+/// sleep/wake discontinuities, or padded capture gaps (`|Δt - Δsample/sr| > 0.25 s`) so
+/// 20–100 ppm crystal drift is removed smoothly without corrupting mapping across discontinuities.
 struct MeetingTimelineMapper: Sendable {
-    let anchors: [MeetingTimeAnchor]
-    let nominalSampleRate: Double
-    private let slopeSecPerSample: Double
-    private let interceptSec: Double
-    private let meanSampleIndex: Double
+    struct EpochFit: Sendable {
+        let startSampleIndex: Int64
+        let endSampleIndex: Int64
+        let startSessionSeconds: Double
+        let endSessionSeconds: Double
+        let slopeSecPerSample: Double
+        let interceptSec: Double
+        let meanSampleIndex: Double
 
-    init(anchors: [MeetingTimeAnchor], nominalSampleRate: Double = 16_000.0) {
-        let sorted = anchors.sorted { $0.sampleIndex < $1.sampleIndex }
-        self.anchors = sorted
-        let sr = max(1.0, nominalSampleRate)
-        self.nominalSampleRate = sr
+        func sessionTime(forSampleIndex index: Int64) -> Double {
+            max(0, interceptSec + (Double(index) - meanSampleIndex) * slopeSecPerSample)
+        }
 
-        if sorted.isEmpty {
-            self.slopeSecPerSample = 1.0 / sr
-            self.interceptSec = 0
-            self.meanSampleIndex = 0
-        } else if sorted.count == 1 {
-            self.slopeSecPerSample = 1.0 / sr
-            self.interceptSec = sorted[0].sessionSeconds
-            self.meanSampleIndex = Double(sorted[0].sampleIndex)
-        } else {
-            let n = Double(sorted.count)
-            let meanX = sorted.reduce(0.0) { $0 + Double($1.sampleIndex) } / n
-            let meanY = sorted.reduce(0.0) { $0 + $1.sessionSeconds } / n
-            var num = 0.0
-            var den = 0.0
-            for a in sorted {
-                let dx = Double(a.sampleIndex) - meanX
-                let dy = a.sessionSeconds - meanY
-                num += dx * dy
-                den += dx * dx
-            }
-            let nominalSlope = 1.0 / sr
-            let rawSlope = den > 0 ? (num / den) : nominalSlope
-            // Guard against degenerate/outlier clocks (>1% off nominal rate).
-            let ratio = rawSlope * sr
-            if rawSlope.isFinite && ratio >= 0.99 && ratio <= 1.01 {
-                self.slopeSecPerSample = rawSlope
-            } else {
-                self.slopeSecPerSample = nominalSlope
-            }
-            self.meanSampleIndex = meanX
-            self.interceptSec = meanY
+        func sampleIndex(forSessionSeconds seconds: Double) -> Int64 {
+            let idx = meanSampleIndex + (seconds - interceptSec) / max(1e-9, slopeSecPerSample)
+            return Int64(max(0, idx).rounded())
         }
     }
 
-    /// Converts a channel-local sample index to master session seconds using the fitted clock model.
+    let anchors: [MeetingTimeAnchor]
+    let nominalSampleRate: Double
+    let epochs: [EpochFit]
+
+    var epochCount: Int { epochs.count }
+
+    init(anchors: [MeetingTimeAnchor], nominalSampleRate: Double = 16_000.0) {
+        let sr = max(1.0, nominalSampleRate)
+        self.nominalSampleRate = sr
+        let nominalSlope = 1.0 / sr
+
+        // Preserve chronological order if sample indices are monotonic, otherwise sort by sampleIndex.
+        let sorted = anchors.sorted {
+            if $0.sampleIndex != $1.sampleIndex { return $0.sampleIndex < $1.sampleIndex }
+            return $0.sessionSeconds < $1.sessionSeconds
+        }
+        self.anchors = sorted
+
+        if sorted.isEmpty {
+            self.epochs = [EpochFit(
+                startSampleIndex: 0, endSampleIndex: Int64.max,
+                startSessionSeconds: 0, endSessionSeconds: .greatestFiniteMagnitude,
+                slopeSecPerSample: nominalSlope, interceptSec: 0, meanSampleIndex: 0
+            )]
+            return
+        }
+
+        // Partition anchors into continuous capture epochs across gaps / sleep / device switches.
+        var groups: [[MeetingTimeAnchor]] = [[sorted[0]]]
+        for i in 1..<sorted.count {
+            let prev = sorted[i - 1]
+            let cur = sorted[i]
+            let dSamples = cur.sampleIndex - prev.sampleIndex
+            let dSec = cur.sessionSeconds - prev.sessionSeconds
+            let expectedSec = Double(dSamples) / sr
+            let discontinuity = dSamples < 0 || dSec < -0.1 || abs(dSec - expectedSec) > 0.25
+            if discontinuity {
+                groups.append([cur])
+            } else {
+                groups[groups.count - 1].append(cur)
+            }
+        }
+
+        var fits: [EpochFit] = []
+        fits.reserveCapacity(groups.count)
+        for group in groups {
+            let fit = Self.fitEpoch(group, nominalSampleRate: sr)
+            fits.append(fit)
+        }
+        self.epochs = fits
+    }
+
+    private static func fitEpoch(_ group: [MeetingTimeAnchor], nominalSampleRate sr: Double) -> EpochFit {
+        let nominalSlope = 1.0 / sr
+        let first = group[0]
+        let last = group[group.count - 1]
+        if group.count == 1 {
+            return EpochFit(
+                startSampleIndex: first.sampleIndex,
+                endSampleIndex: last.sampleIndex,
+                startSessionSeconds: first.sessionSeconds,
+                endSessionSeconds: last.sessionSeconds,
+                slopeSecPerSample: nominalSlope,
+                interceptSec: first.sessionSeconds,
+                meanSampleIndex: Double(first.sampleIndex)
+            )
+        }
+        let n = Double(group.count)
+        let meanX = group.reduce(0.0) { $0 + Double($1.sampleIndex) } / n
+        let meanY = group.reduce(0.0) { $0 + $1.sessionSeconds } / n
+        var num = 0.0
+        var den = 0.0
+        for a in group {
+            let dx = Double(a.sampleIndex) - meanX
+            let dy = a.sessionSeconds - meanY
+            num += dx * dy
+            den += dx * dx
+        }
+        let rawSlope = den > 0 ? (num / den) : nominalSlope
+        let ratio = rawSlope * sr
+        let slope = (rawSlope.isFinite && ratio >= 0.99 && ratio <= 1.01) ? rawSlope : nominalSlope
+        return EpochFit(
+            startSampleIndex: first.sampleIndex,
+            endSampleIndex: last.sampleIndex,
+            startSessionSeconds: first.sessionSeconds,
+            endSessionSeconds: last.sessionSeconds,
+            slopeSecPerSample: slope,
+            interceptSec: meanY,
+            meanSampleIndex: meanX
+        )
+    }
+
+    /// Converts a channel-local sample index to master session seconds using the matching epoch fit.
     func sessionTime(forSampleIndex index: Int64) -> Double {
-        let t = interceptSec + (Double(index) - meanSampleIndex) * slopeSecPerSample
-        return max(0, t)
+        guard epochs.count > 1 else {
+            return epochs[0].sessionTime(forSampleIndex: index)
+        }
+        // Pick the latest epoch whose startSampleIndex <= index (or first epoch if before all).
+        var chosen = epochs[0]
+        for ep in epochs {
+            if index >= ep.startSampleIndex {
+                chosen = ep
+            } else {
+                break
+            }
+        }
+        return chosen.sessionTime(forSampleIndex: index)
     }
 
     /// Converts a channel-local time (seconds at nominal 16 kHz) to master session time.
     func sessionTime(forNominalSeconds seconds: Double) -> Double {
         sessionTime(forSampleIndex: Int64((seconds * nominalSampleRate).rounded()))
+    }
+
+    /// Inverse mapping: converts a master session timestamp to the corresponding channel sample index.
+    func sampleIndex(forSessionSeconds seconds: Double) -> Int64 {
+        guard epochs.count > 1 else {
+            return epochs[0].sampleIndex(forSessionSeconds: seconds)
+        }
+        var chosen = epochs[0]
+        for ep in epochs {
+            if seconds >= ep.startSessionSeconds {
+                chosen = ep
+            } else {
+                break
+            }
+        }
+        return chosen.sampleIndex(forSessionSeconds: seconds)
     }
 }
 
@@ -803,6 +915,8 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case clockSyncAnchor(MeetingClockSyncAnchor)
     case peerChunk(MeetingChunkRecord)
     case pauseEvent(MeetingPauseEvent)
+    case systemSleep(wallTime: String, sessionSeconds: Double)
+    case systemWake(wallTime: String, sessionSeconds: Double, sleepDurationSeconds: Double)
 }
 
 // MARK: - Formatting & Memory Helpers
@@ -1012,12 +1126,17 @@ enum MeetingStore {
     }
 
     /// Saves `transcript.json`, `summary.json`, `transcript.md`, and `transcript.rttm` atomically.
+    /// Uses compact JSON (`sortedKeys` without pretty-printing) to keep Tier 3 storage small.
     static func saveTranscript(_ doc: MeetingTranscriptDocument, in sessionDir: URL) throws {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         let jsonData = try encoder.encode(doc)
         try jsonData.write(to: sessionDir.appendingPathComponent("transcript.json"), options: .atomic)
-        try saveSummary(summaryRecord(for: doc, directoryPath: sessionDir.path), in: sessionDir)
+        let summary = summaryRecord(for: doc, directoryPath: sessionDir.path)
+        try saveSummary(summary, in: sessionDir)
+        if sessionDir.deletingLastPathComponent().standardizedFileURL == rootDirectory.standardizedFileURL {
+            MeetingSearchIndex.shared.upsert(summary)
+        }
         try Data(doc.renderMarkdown().utf8).write(
             to: sessionDir.appendingPathComponent("transcript.md"), options: .atomic)
         try Data(doc.renderRTTM().utf8).write(
@@ -1071,7 +1190,9 @@ enum MeetingStore {
             speakerNames: speakerNames,
             soundLabels: soundLabels,
             searchIndexText: boundedCorpus,
-            searchSchemaVersion: MeetingSessionRecord.currentSearchSchemaVersion
+            searchSchemaVersion: MeetingSessionRecord.currentSearchSchemaVersion,
+            isPinned: doc.isPinned,
+            isAmbient: doc.isAmbient
         )
     }
 
@@ -1278,6 +1399,9 @@ enum MeetingStore {
                 try FileManager.default.removeItem(at: dir)
             }
         }
+        if root.standardizedFileURL == rootDirectory.standardizedFileURL {
+            MeetingSearchIndex.shared.remove(id: id)
+        }
     }
 
     /// Returns `true` when a finalized transcript captured no speech AND has no user-written notes
@@ -1317,7 +1441,7 @@ enum MeetingStore {
         let fm = FileManager.default
         let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
         let wavURL = sessionDir.appendingPathComponent("audio.wav")
-        if !forceRegenerate {
+        let existingPlaybackURL: URL? = {
             if let attrs = try? fm.attributesOfItem(atPath: m4aURL.path),
                let size = attrs[.size] as? NSNumber, size.intValue > 256
             {
@@ -1328,19 +1452,24 @@ enum MeetingStore {
             {
                 return wavURL
             }
+            return nil
+        }()
+        if !forceRegenerate, let existingPlaybackURL {
+            return existingPlaybackURL
         }
 
         // Collaborative rooms: rebuild the crossfaded multi-mic mix (all room mics + call audio),
-        // never a host-only mix over the room recording.
+        // never a host-only mix over the room recording. If raw peer WAVs were already archived
+        // to Tier 2, preserve the existing room mix rather than returning nil.
         if MeetingCollabSessionLayout.isMultiMicSession(sessionDir) {
-            return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir)
+            return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir) ?? existingPlaybackURL
         }
 
-        let mic = micSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))) ?? []
-        let sys = sysSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("sys", isDirectory: true))) ?? []
+        let mic = micSamples ?? MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+        let sys = sysSamples ?? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
 
         let mixed = mixForPlayback(mic: mic, sys: sys)
-        guard !mixed.isEmpty else { return nil }
+        guard !mixed.isEmpty else { return existingPlaybackURL }
 
         // Prefer compact AAC .m4a (universal macOS playback, ~6x smaller than PCM WAV).
         let tmpM4A = sessionDir.appendingPathComponent("audio.m4a.tmp")
@@ -1452,8 +1581,10 @@ enum MeetingStore {
 
         let micScan = scanChannel(micDir)
         let sysScan = scanChannel(sysDir)
-        let baseFrames = max(micScan.existingFrames, sysScan.existingFrames)
-        let baseSeconds = Double(baseFrames) / 16_000.0
+        let rawFrames = max(micScan.existingFrames, sysScan.existingFrames)
+        let archivedSec = existingDoc?.metrics.durationSeconds ?? 0
+        let baseSeconds = rawFrames > 0 ? (Double(rawFrames) / 16_000.0) : max(0, archivedSec)
+        let baseFrames = rawFrames > 0 ? rawFrames : Int64((baseSeconds * 16_000.0).rounded())
 
         let existingSegments: [MeetingSegment]
         if let doc = existingDoc, !doc.segments.isEmpty {
@@ -1509,7 +1640,7 @@ enum MeetingStore {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 16_000,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 48_000,
+            AVEncoderBitRateKey: MeetingStorageTier.compactBitRate,
         ]
         do {
             let outFile = try AVAudioFile(

@@ -579,18 +579,26 @@ enum CollabRoomRoster {
     }
 
     /// Accepts `incoming` only when it moves the room forward: same room, higher epoch (or the
-    /// first roster we see), and signed by a host that was a member of the roster we already trust.
+    /// first roster we see), and signed by a host that was a member of the roster we already trust
+    /// (or any known prior member across consecutive handoffs).
     static func accept(
-        _ incoming: SignedCollabRoster, current: CollabRoster?, expectedRoomId: String?
+        _ incoming: SignedCollabRoster,
+        current: CollabRoster?,
+        expectedRoomId: String?,
+        knownMembers: [String: CollabRosterEntry] = [:]
     ) -> CollabRoster? {
         guard let roster = try? incoming.verify() else { return nil }
         if let expectedRoomId, roster.roomId != expectedRoomId { return nil }
         guard let current else { return roster }
         guard roster.roomId == current.roomId, roster.hostEpoch > current.hostEpoch else { return nil }
-        // Chain of trust: the new host must have been a member under the previous epoch.
-        guard let signer = roster.host,
-              current.participants.contains(where: { $0.deviceId == signer.deviceId && $0.signingPublicKey == signer.signingPublicKey })
-        else { return nil }
+        // Chain of trust: the new host must have been a member under the previous epoch or a
+        // previously verified room member (covers multi-handoff when a peer was briefly offline).
+        guard let signer = roster.host else { return nil }
+        let trustedInCurrent = current.participants.contains {
+            $0.deviceId == signer.deviceId && $0.signingPublicKey == signer.signingPublicKey
+        }
+        let trustedInHistory = knownMembers[signer.deviceId]?.signingPublicKey == signer.signingPublicKey
+        guard trustedInCurrent || trustedInHistory else { return nil }
         return roster
     }
 }

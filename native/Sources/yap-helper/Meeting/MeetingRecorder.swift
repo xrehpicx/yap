@@ -665,17 +665,36 @@ final class MeetingMicCapture: @unchecked Sendable {
     private let lifecycleQueue = DispatchQueue(label: "yap.meeting.mic.lifecycle", qos: .userInitiated)
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
+    private var watchdogTimer: DispatchSourceTimer?
     private let ringBuffer: SPSCFloatRingBuffer
     private let scratchMono: UnsafeMutablePointer<Float>
     private let scratchCapacity = 16_384
     private var isStarted = false
     private var recoveryPending = false
+    private var recoveryAttempt = 0
+    private var recoveryStartHostTime: UInt64 = 0
+    private var recoveryGeneration: UInt64 = 0
+    private var preferredInputDeviceID: AudioDeviceID?
+    private let tapLock = NSLock()
+    private var lastTapUptime: TimeInterval = 0
+    private let tapBufferSize: AVAudioFrameCount
 
-    /// Called after off-main device-change recovery with the approximate gap duration in seconds.
+    private static let retryDelaysSeconds: [Double] = [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    private static let watchdogStallSeconds: TimeInterval = 4.5
+
+    /// Called after off-main device-change or watchdog recovery with the approximate gap duration in seconds.
     var onRecovered: ((Double) -> Void)?
+    /// Called if mic recovery exhausts all retries and cannot reopen the audio input device.
+    var onRecoveryFailed: ((String) -> Void)?
 
-    init(ringBuffer: SPSCFloatRingBuffer) {
+    init(
+        ringBuffer: SPSCFloatRingBuffer,
+        preferredInputDeviceID: AudioDeviceID? = nil,
+        tapBufferSize: AVAudioFrameCount = 1024
+    ) {
         self.ringBuffer = ringBuffer
+        self.preferredInputDeviceID = preferredInputDeviceID
+        self.tapBufferSize = tapBufferSize
         self.scratchMono = .allocate(capacity: scratchCapacity)
         self.scratchMono.initialize(repeating: 0, count: scratchCapacity)
     }
@@ -686,11 +705,33 @@ final class MeetingMicCapture: @unchecked Sendable {
         scratchMono.deallocate()
     }
 
+    /// Dynamically updates the pinned input device (nil = system default) and restarts the engine if running.
+    func setPreferredInputDevice(_ deviceID: AudioDeviceID?) {
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.preferredInputDeviceID != deviceID else { return }
+            self.preferredInputDeviceID = deviceID
+            guard self.isStarted else { return }
+            self.scheduleRecoveryLocked(reason: "input-device-rebind")
+        }
+    }
+
+    /// Nudges off-main engine rebuild (e.g. after macOS system wake).
+    func triggerRecovery(reason: String = "manual") {
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.isStarted else { return }
+            self.scheduleRecoveryLocked(reason: reason)
+        }
+    }
+
     func start() throws {
         try lifecycleQueue.sync {
             guard !isStarted else { return }
             try openAndStartEngineLocked()
             isStarted = true
+            recoveryAttempt = 0
+            recoveryPending = false
+            touchTapTimestamp()
+            startWatchdogLocked()
         }
     }
 
@@ -698,7 +739,86 @@ final class MeetingMicCapture: @unchecked Sendable {
         lifecycleQueue.sync {
             isStarted = false
             recoveryPending = false
+            recoveryAttempt = 0
+            recoveryGeneration &+= 1
+            watchdogTimer?.cancel()
+            watchdogTimer = nil
             teardownEngineLocked()
+        }
+    }
+
+    private func touchTapTimestamp() {
+        tapLock.lock()
+        lastTapUptime = ProcessInfo.processInfo.systemUptime
+        tapLock.unlock()
+    }
+
+    private func lastTapAge() -> TimeInterval {
+        tapLock.lock()
+        let last = lastTapUptime
+        tapLock.unlock()
+        guard last > 0 else { return 0 }
+        return max(0, ProcessInfo.processInfo.systemUptime - last)
+    }
+
+    private func startWatchdogLocked() {
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: lifecycleQueue)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isStarted, !self.recoveryPending else { return }
+            let age = self.lastTapAge()
+            if age >= Self.watchdogStallSeconds {
+                Log.info(String(format: "meeting-mic: no samples for %.1f s; triggering watchdog recovery", age))
+                self.scheduleRecoveryLocked(reason: "watchdog-no-samples")
+            }
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func scheduleRecoveryLocked(reason: String) {
+        guard isStarted, !recoveryPending else { return }
+        recoveryPending = true
+        recoveryAttempt = 0
+        recoveryStartHostTime = mach_absolute_time()
+        recoveryGeneration &+= 1
+        let gen = recoveryGeneration
+        Log.info("meeting-mic: recovering off-main (\(reason))")
+        attemptRecoveryLocked(generation: gen)
+    }
+
+    private func attemptRecoveryLocked(generation: UInt64) {
+        guard isStarted, generation == recoveryGeneration else {
+            recoveryPending = false
+            return
+        }
+        teardownEngineLocked()
+        do {
+            try openAndStartEngineLocked()
+            let gap = MeetingClock.seconds(from: recoveryStartHostTime, to: mach_absolute_time())
+            recoveryPending = false
+            recoveryAttempt = 0
+            touchTapTimestamp()
+            Log.info(String(format: "meeting-mic: recovered in %.2f s", gap))
+            onRecovered?(gap)
+        } catch {
+            let attemptIdx = recoveryAttempt
+            recoveryAttempt += 1
+            if attemptIdx < Self.retryDelaysSeconds.count {
+                let delay = Self.retryDelaysSeconds[attemptIdx]
+                Log.info(String(
+                    format: "meeting-mic: recovery attempt %d failed (%@); retrying in %.2f s",
+                    attemptIdx + 1, error.localizedDescription, delay))
+                lifecycleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.attemptRecoveryLocked(generation: generation)
+                }
+            } else {
+                recoveryPending = false
+                let msg = "Microphone capture failed to recover: \(error.localizedDescription)"
+                Log.info("meeting-mic: \(msg)")
+                onRecoveryFailed?(msg)
+            }
         }
     }
 
@@ -717,15 +837,30 @@ final class MeetingMicCapture: @unchecked Sendable {
     private func openAndStartEngineLocked() throws {
         let eng = AVAudioEngine()
         let input = eng.inputNode
+        if let devID = preferredInputDeviceID, let au = input.audioUnit {
+            var target = devID
+            let st = AudioUnitSetProperty(
+                au,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &target,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            if st != noErr {
+                Log.info("meeting-mic: could not bind preferred input device \(devID) (OSStatus \(st)); falling back to default")
+            }
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw Recorder.RecorderError.noInputDevice
         }
         let sr = format.sampleRate
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
+        input.installTap(onBus: 0, bufferSize: tapBufferSize, format: format) { [weak self] buffer, when in
             guard let self, let channels = buffer.floatChannelData else { return }
             let frames = Int(buffer.frameLength)
             guard frames > 0 else { return }
+            self.touchTapTimestamp()
             let hostTime = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
             let chCount = Int(buffer.format.channelCount)
             if chCount == 1 {
@@ -789,19 +924,8 @@ final class MeetingMicCapture: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.lifecycleQueue.async { [weak self] in
-                guard let self, self.isStarted, !self.recoveryPending else { return }
-                self.recoveryPending = true
-                defer { self.recoveryPending = false }
-                Log.info("meeting-mic: audio device configuration changed; recovering off-main")
-                let t0 = mach_absolute_time()
-                self.teardownEngineLocked()
-                do {
-                    try self.openAndStartEngineLocked()
-                    let gap = MeetingClock.seconds(from: t0, to: mach_absolute_time())
-                    self.onRecovered?(gap)
-                } catch {
-                    Log.info("meeting-mic: recovery failed: \(error.localizedDescription)")
-                }
+                guard let self, self.isStarted else { return }
+                self.scheduleRecoveryLocked(reason: "audio-configuration-changed")
             }
         }
     }
@@ -1033,6 +1157,12 @@ final class MeetingRecorder: @unchecked Sendable {
     private var consecutiveSilentActiveChecks = 0
     private var didWarnPermission = false
     private var activeExcludeMediaApps = false
+    private var lastDiskSpaceCheckUptime: TimeInterval = 0
+    private var pausedBySleep = false
+    private var sleepWallDate: Date?
+    private var sleepWakeToken: UInt64 = 0
+
+    static let minFreeDiskBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     /// Called on the writer queue with each 16 kHz mono audio batch `(channel, samples16k, sessionSeconds)`.
     var onLiveAudio: ((MeetingChannel, [Float], Double) -> Void)?
@@ -1040,6 +1170,8 @@ final class MeetingRecorder: @unchecked Sendable {
     /// `(channel, samples16k, startSampleIndex, monotonicNanos)`. Must not block (the room engine
     /// copies into a bounded buffer and returns).
     var onCapturedPCM: ((MeetingChannel, [Float], Int64, UInt64) -> Void)?
+    /// Called on the main thread when a disk write fails or free disk space drops below the emergency brake.
+    var onDiskError: ((String) -> Void)?
     /// Mute + hold-to-talk dictation in rooms: zeroes the mic **before** the disk write and the
     /// network tap, so private dictation can never reach anyone's room audio.
     let sourceZeroGate = CollabSourceZeroGate()
@@ -1119,6 +1251,91 @@ final class MeetingRecorder: @unchecked Sendable {
             _isPaused = false
         }
         lock.unlock()
+    }
+
+    /// Flushes and seals open WAV chunks before macOS sleeps and pauses solo capture cleanly
+    /// (never holding a sleep-preventing `IOPMAssertion`). Logs `.systemSleep` to `manifest.jsonl`.
+    func handleSystemSleep() {
+        lock.lock()
+        guard _isRecording, let dir = _sessionDir else { lock.unlock(); return }
+        let elapsed = activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime)
+        let wasAlreadyPaused = _isPaused
+        sleepWallDate = Date()
+        sleepWakeToken &+= 1
+        pausedBySleep = !wasAlreadyPaused
+        lock.unlock()
+
+        if !wasAlreadyPaused {
+            setPaused(true)
+        }
+        writerQueue.sync {
+            try? self.micWriter?.rotateChunk(sessionDir: dir)
+            try? self.sysWriter?.rotateChunk(sessionDir: dir)
+            let iso = ISO8601DateFormatter().string(from: Date())
+            try? MeetingStore.appendManifestEvent(.systemSleep(wallTime: iso, sessionSeconds: elapsed), in: dir)
+        }
+        Log.info(String(format: "meeting: flushed chunks for system sleep at %.1f s", elapsed))
+    }
+
+    /// Re-arms solo capture after a 2.0 s wake settle delay so CoreAudio devices finish re-enumerating,
+    /// and logs `.systemWake` with actual wall-clock sleep duration.
+    func handleSystemWake() {
+        lock.lock()
+        guard _isRecording, let dir = _sessionDir, let sleptAt = sleepWallDate else {
+            lock.unlock()
+            return
+        }
+        let shouldResume = pausedBySleep
+        let token = sleepWakeToken
+        sleepWallDate = nil
+        pausedBySleep = false
+        lock.unlock()
+
+        let sleepDur = max(0, Date().timeIntervalSince(sleptAt))
+        writerQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self._isRecording, self._sessionDir == dir, self.sleepWakeToken == token else {
+                self.lock.unlock()
+                return
+            }
+            let elapsed = self.activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime)
+            let micCap = self.micCapture
+            self.lock.unlock()
+
+            let iso = ISO8601DateFormatter().string(from: Date())
+            try? MeetingStore.appendManifestEvent(
+                .systemWake(wallTime: iso, sessionSeconds: elapsed, sleepDurationSeconds: sleepDur),
+                in: dir
+            )
+            micCap?.triggerRecovery(reason: "system-wake")
+            if shouldResume {
+                self.setPaused(false)
+            }
+            Log.info(String(format: "meeting: resumed after %.1f s system sleep", sleepDur))
+        }
+    }
+
+    static func availableDiskBytes(at url: URL) -> Int64? {
+        if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            if let avail = vals.volumeAvailableCapacity {
+                return Int64(avail)
+            }
+        }
+        return nil
+    }
+
+    private func handleDiskFailure(_ message: String, sessionDir: URL) {
+        Log.info("meeting: disk safety pause — \(message)")
+        setPaused(true)
+        try? micWriter?.rotateChunk(sessionDir: sessionDir)
+        try? sysWriter?.rotateChunk(sessionDir: sessionDir)
+        DispatchQueue.main.async { [weak self] in
+            self?.onDiskError?(message)
+        }
     }
 
     var activeSessionDirectory: URL? {
@@ -1583,6 +1800,19 @@ final class MeetingRecorder: @unchecked Sendable {
             return
         }
 
+        // Emergency free-disk brake (< 2 GB free pauses capture cleanly instead of corrupting WAVs).
+        let nowCheck = ProcessInfo.processInfo.systemUptime
+        if nowCheck - lastDiskSpaceCheckUptime >= 5.0 {
+            lastDiskSpaceCheckUptime = nowCheck
+            if let freeBytes = Self.availableDiskBytes(at: sessionDir), freeBytes < Self.minFreeDiskBytes {
+                let freeGB = Double(freeBytes) / (1024.0 * 1024.0 * 1024.0)
+                handleDiskFailure(
+                    String(format: "Low disk space (%.1f GB free). Recording paused to protect your meeting.", freeGB),
+                    sessionDir: sessionDir)
+                return
+            }
+        }
+
         if let micW = micWriter {
             let (firstHT, sr, dropped) = micRing.drain(into: &scratchDrain)
             let anchorSec = firstHT != 0
@@ -1596,12 +1826,17 @@ final class MeetingRecorder: @unchecked Sendable {
                 var s16 = micW.resampler.process(scratchDrain, sampleRate: sr)
                 sourceZeroGate.apply(&s16)
                 let startIndex = micW.totalSamplesWritten
-                try? micW.append(
-                    samples16k: s16,
-                    firstHostTime: firstHT,
-                    anchorSessionSeconds: anchorSec,
-                    sessionDir: sessionDir
-                )
+                do {
+                    try micW.append(
+                        samples16k: s16,
+                        firstHostTime: firstHT,
+                        anchorSessionSeconds: anchorSec,
+                        sessionDir: sessionDir
+                    )
+                } catch {
+                    handleDiskFailure("Could not write microphone audio: \(error.localizedDescription)", sessionDir: sessionDir)
+                    return
+                }
                 lock.lock(); _micLevel = micW.level; lock.unlock()
                 if !s16.isEmpty {
                     onLiveAudio?(.mic, s16, anchorSec)
@@ -1632,12 +1867,17 @@ final class MeetingRecorder: @unchecked Sendable {
                 var s16 = sysW.resampler.process(scratchDrain, sampleRate: sr)
                 let roomZeroed = sourceZeroGate.applyRoomPause(&s16)
                 let sysStartIndex = sysW.totalSamplesWritten
-                try? sysW.append(
-                    samples16k: s16,
-                    firstHostTime: firstHT,
-                    anchorSessionSeconds: anchorSec,
-                    sessionDir: sessionDir
-                )
+                do {
+                    try sysW.append(
+                        samples16k: s16,
+                        firstHostTime: firstHT,
+                        anchorSessionSeconds: anchorSec,
+                        sessionDir: sessionDir
+                    )
+                } catch {
+                    handleDiskFailure("Could not write system audio: \(error.localizedDescription)", sessionDir: sessionDir)
+                    return
+                }
                 lock.lock(); _systemLevel = sysW.level; lock.unlock()
                 if !s16.isEmpty {
                     onLiveAudio?(.system, s16, anchorSec)
