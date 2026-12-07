@@ -184,7 +184,64 @@ struct MeetingQualityMetadata: Codable, Equatable, Sendable {
     var captureMode: MeetingCaptureMode = .dualChannel
 }
 
+struct MeetingSoundEvent: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var label: String
+    var category: String
+    var start: Double
+    var end: Double
+    var confidence: Double
+    var channel: MeetingChannel
+
+    init(
+        id: String = UUID().uuidString,
+        label: String,
+        category: String = "other",
+        start: Double,
+        end: Double,
+        confidence: Double,
+        channel: MeetingChannel = .mixed
+    ) {
+        self.id = id
+        self.label = label
+        self.category = category
+        self.start = start
+        self.end = end
+        self.confidence = confidence
+        self.channel = channel
+    }
+
+    var symbolName: String {
+        switch category {
+        case "reaction":
+            if label == "Applause" { return "hands.clap.fill" }
+            if label == "Laughter" { return "face.smiling" }
+            return "waveform.path.ecg"
+        case "alert":
+            if label == "Phone ring" { return "phone.and.waveform.fill" }
+            return "bell.badge.fill"
+        case "workspace":
+            if label == "Keyboard typing" { return "keyboard" }
+            if label == "Door knock" || label == "Door" { return "door.left.hand.closed" }
+            return "figure.walk"
+        case "music":
+            return "music.note"
+        case "animal":
+            return "pawprint.fill"
+        case "environment":
+            if label.contains("Rain") { return "cloud.rain.fill" }
+            if label.contains("Traffic") { return "car.fill" }
+            if label.contains("Water") { return "drop.fill" }
+            return "wind"
+        default:
+            return "sparkles"
+        }
+    }
+}
+
 struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
+    static let currentSearchSchemaVersion = 2
+
     var id: String
     var title: String
     var createdAt: String
@@ -199,12 +256,84 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     var diarizerEngine: String
     var previewText: String
     var directoryPath: String
+    var speakerNames: [String]
+    var soundLabels: [String]
+    var searchIndexText: String
+    var searchSchemaVersion: Int
 
     var createdDate: Date? {
         Self.isoFormatter.date(from: createdAt)
     }
 
     private static let isoFormatter = ISO8601DateFormatter()
+
+    init(
+        id: String,
+        title: String,
+        createdAt: String,
+        endedAt: String? = nil,
+        status: MeetingSessionStatus,
+        captureMode: MeetingCaptureMode,
+        languageMode: MeetingLanguageMode,
+        durationSeconds: Double,
+        speakerCount: Int,
+        wordCount: Int,
+        asrEngine: String,
+        diarizerEngine: String,
+        previewText: String,
+        directoryPath: String,
+        speakerNames: [String] = [],
+        soundLabels: [String] = [],
+        searchIndexText: String = "",
+        searchSchemaVersion: Int = MeetingSessionRecord.currentSearchSchemaVersion
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.endedAt = endedAt
+        self.status = status
+        self.captureMode = captureMode
+        self.languageMode = languageMode
+        self.durationSeconds = durationSeconds
+        self.speakerCount = speakerCount
+        self.wordCount = wordCount
+        self.asrEngine = asrEngine
+        self.diarizerEngine = diarizerEngine
+        self.previewText = previewText
+        self.directoryPath = directoryPath
+        self.speakerNames = speakerNames
+        self.soundLabels = soundLabels
+        self.searchIndexText = searchIndexText
+        self.searchSchemaVersion = searchSchemaVersion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, endedAt, status, captureMode, languageMode
+        case durationSeconds, speakerCount, wordCount, asrEngine, diarizerEngine
+        case previewText, directoryPath, speakerNames, soundLabels, searchIndexText, searchSchemaVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        endedAt = try c.decodeIfPresent(String.self, forKey: .endedAt)
+        status = try c.decode(MeetingSessionStatus.self, forKey: .status)
+        captureMode = try c.decode(MeetingCaptureMode.self, forKey: .captureMode)
+        languageMode = try c.decode(MeetingLanguageMode.self, forKey: .languageMode)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        speakerCount = try c.decode(Int.self, forKey: .speakerCount)
+        wordCount = try c.decode(Int.self, forKey: .wordCount)
+        asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? ""
+        diarizerEngine = try c.decodeIfPresent(String.self, forKey: .diarizerEngine) ?? ""
+        previewText = try c.decodeIfPresent(String.self, forKey: .previewText) ?? ""
+        directoryPath = try c.decodeIfPresent(String.self, forKey: .directoryPath) ?? ""
+        speakerNames = try c.decodeIfPresent([String].self, forKey: .speakerNames) ?? []
+        soundLabels = try c.decodeIfPresent([String].self, forKey: .soundLabels) ?? []
+        searchIndexText = try c.decodeIfPresent(String.self, forKey: .searchIndexText) ?? ""
+        searchSchemaVersion = try c.decodeIfPresent(Int.self, forKey: .searchSchemaVersion) ?? 1
+    }
 }
 
 struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
@@ -217,6 +346,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var languageMode: MeetingLanguageMode
     var speakers: [MeetingSpeaker]
     var segments: [MeetingSegment]
+    var soundEvents: [MeetingSoundEvent]
     var metrics: MeetingQualityMetadata
     var speakerRenames: [String: String]
 
@@ -230,6 +360,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         languageMode: MeetingLanguageMode = .auto,
         speakers: [MeetingSpeaker] = [],
         segments: [MeetingSegment] = [],
+        soundEvents: [MeetingSoundEvent] = [],
         metrics: MeetingQualityMetadata = MeetingQualityMetadata(),
         speakerRenames: [String: String] = [:]
     ) {
@@ -242,8 +373,30 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         self.languageMode = languageMode
         self.speakers = speakers
         self.segments = segments
+        self.soundEvents = soundEvents
         self.metrics = metrics
         self.speakerRenames = speakerRenames
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, endedAt, status, captureMode, languageMode
+        case speakers, segments, soundEvents, metrics, speakerRenames
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        endedAt = try c.decodeIfPresent(String.self, forKey: .endedAt)
+        status = try c.decode(MeetingSessionStatus.self, forKey: .status)
+        captureMode = try c.decode(MeetingCaptureMode.self, forKey: .captureMode)
+        languageMode = try c.decode(MeetingLanguageMode.self, forKey: .languageMode)
+        speakers = try c.decodeIfPresent([MeetingSpeaker].self, forKey: .speakers) ?? []
+        segments = try c.decodeIfPresent([MeetingSegment].self, forKey: .segments) ?? []
+        soundEvents = try c.decodeIfPresent([MeetingSoundEvent].self, forKey: .soundEvents) ?? []
+        metrics = try c.decodeIfPresent(MeetingQualityMetadata.self, forKey: .metrics) ?? MeetingQualityMetadata()
+        speakerRenames = try c.decodeIfPresent([String: String].self, forKey: .speakerRenames) ?? [:]
     }
 
     func resolvedLabel(for speakerId: String) -> String {
@@ -278,6 +431,17 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
                 let name = resolvedLabel(for: spk.id)
                 let dur = MeetingFormatting.clock(spk.totalSpeakingSeconds)
                 lines.append("- **\(name)** (`\(spk.id)`): \(dur), \(spk.turnCount) turns, \(spk.wordCount) words")
+            }
+            lines.append("")
+        }
+        if !soundEvents.isEmpty {
+            lines.append("## Sound Events")
+            lines.append("")
+            for ev in soundEvents {
+                let s0 = MeetingFormatting.clock(ev.start)
+                let s1 = MeetingFormatting.clock(ev.end)
+                let pct = Int((ev.confidence * 100).rounded())
+                lines.append("- **[\(s0)–\(s1)] \(ev.label)** (\(pct)%)")
             }
             lines.append("")
         }
@@ -645,7 +809,35 @@ enum MeetingStore {
     }
 
     static func summaryRecord(for doc: MeetingTranscriptDocument, directoryPath: String) -> MeetingSessionRecord {
-        MeetingSessionRecord(
+        var seenSpeakers: Set<String> = []
+        var speakerNames: [String] = []
+        for spk in doc.speakers {
+            let resolved = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !resolved.isEmpty && seenSpeakers.insert(resolved.lowercased()).inserted {
+                speakerNames.append(resolved)
+            }
+        }
+        var seenSounds: Set<String> = []
+        var soundLabels: [String] = []
+        for ev in doc.soundEvents {
+            let label = ev.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty && seenSounds.insert(label.lowercased()).inserted {
+                soundLabels.append(label)
+            }
+        }
+
+        let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        let notesText = loadNotes(in: dirURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        var corpusParts: [String] = []
+        if !notesText.isEmpty { corpusParts.append(notesText) }
+        for seg in doc.segments {
+            let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { corpusParts.append(t) }
+        }
+        let fullCorpus = corpusParts.joined(separator: " ")
+        let boundedCorpus = fullCorpus.count > 65_536 ? String(fullCorpus.prefix(65_536)) : fullCorpus
+
+        return MeetingSessionRecord(
             id: doc.id,
             title: doc.title,
             createdAt: doc.createdAt,
@@ -659,8 +851,70 @@ enum MeetingStore {
             asrEngine: doc.metrics.asrEngine,
             diarizerEngine: doc.metrics.diarizerEngine,
             previewText: doc.segments.first?.text ?? "",
-            directoryPath: directoryPath
+            directoryPath: directoryPath,
+            speakerNames: speakerNames,
+            soundLabels: soundLabels,
+            searchIndexText: boundedCorpus,
+            searchSchemaVersion: MeetingSessionRecord.currentSearchSchemaVersion
         )
+    }
+
+    struct SearchMatch: Equatable, Sendable {
+        /// Short human-friendly context for why this meeting matched (e.g., `"Speaker: Syed"` or a transcript excerpt).
+        let badge: String?
+        let snippet: String?
+    }
+
+    /// Full-text, multi-term search across a meeting's title, speaker names, full transcript,
+    /// notes, detected sound events, and date. All space-separated terms must match.
+    static func searchMatch(query: String, in record: MeetingSessionRecord) -> SearchMatch? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return SearchMatch(badge: nil, snippet: nil) }
+        let terms = trimmed.split(whereSeparator: \.isWhitespace).map { String($0).lowercased() }
+        guard !terms.isEmpty else { return SearchMatch(badge: nil, snippet: nil) }
+
+        let titleLow = record.title.lowercased()
+        let dateLow = MeetingFormatting.shortDateTime(record.createdAt).lowercased()
+        let speakersLow = record.speakerNames.map { $0.lowercased() }
+        let soundsLow = record.soundLabels.map { $0.lowercased() }
+        let bodyText = record.searchIndexText.isEmpty ? record.previewText : record.searchIndexText
+        let bodyLow = bodyText.lowercased()
+
+        // Every term must appear in at least one field.
+        for term in terms {
+            let matched = titleLow.contains(term)
+                || dateLow.contains(term)
+                || speakersLow.contains(where: { $0.contains(term) })
+                || soundsLow.contains(where: { $0.contains(term) })
+                || bodyLow.contains(term)
+            if !matched { return nil }
+        }
+
+        // Prioritize informative match badge / snippet so the user sees why the meeting matched.
+        if let matchedSpeaker = record.speakerNames.first(where: { name in
+            let low = name.lowercased()
+            return terms.contains(where: { low.contains($0) })
+        }), !titleLow.contains(matchedSpeaker.lowercased()) {
+            return SearchMatch(badge: "Speaker: \(matchedSpeaker)", snippet: nil)
+        }
+        if let matchedSound = record.soundLabels.first(where: { sound in
+            let low = sound.lowercased()
+            return terms.contains(where: { low.contains($0) })
+        }) {
+            return SearchMatch(badge: "Sound: \(matchedSound)", snippet: nil)
+        }
+        if !terms.allSatisfy({ titleLow.contains($0) }),
+           let firstBodyTerm = terms.first(where: { bodyLow.contains($0) }),
+           let range = bodyText.range(of: firstBodyTerm, options: .caseInsensitive)
+        {
+            let startIdx = bodyText.index(range.lowerBound, offsetBy: -28, limitedBy: bodyText.startIndex) ?? bodyText.startIndex
+            let endIdx = bodyText.index(range.upperBound, offsetBy: 68, limitedBy: bodyText.endIndex) ?? bodyText.endIndex
+            let prefix = startIdx > bodyText.startIndex ? "…" : ""
+            let suffix = endIdx < bodyText.endIndex ? "…" : ""
+            let excerpt = String(bodyText[startIdx..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return SearchMatch(badge: nil, snippet: "\(prefix)\(excerpt)\(suffix)")
+        }
+        return SearchMatch(badge: nil, snippet: nil)
     }
 
     private static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
@@ -705,7 +959,9 @@ enum MeetingStore {
             let dirId = dir.lastPathComponent
             let isLive = (daemonActive != nil && dirId == daemonActive) || isSessionLocked(dir)
 
-            if !isLive, var cached = loadSummary(in: dir) {
+            if !isLive, var cached = loadSummary(in: dir),
+               cached.searchSchemaVersion >= MeetingSessionRecord.currentSearchSchemaVersion
+            {
                 if activeFinalizingIds.contains(cached.id) {
                     cached.status = .finalizing
                 }
@@ -754,6 +1010,13 @@ enum MeetingStore {
                     status = .interrupted
                 }
                 let live = readLiveSegments(in: dir)
+                let liveBody = live.map(\.text).joined(separator: " ")
+                let notesBody = loadNotes(in: dir)
+                let combinedIndex = [notesBody, liveBody]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                let uniqueLiveSpeakers = Array(Set(live.map(\.speakerLabel))).sorted()
                 records.append(MeetingSessionRecord(
                     id: id,
                     title: title,
@@ -768,7 +1031,10 @@ enum MeetingStore {
                     asrEngine: "",
                     diarizerEngine: "",
                     previewText: live.first?.text ?? "",
-                    directoryPath: dir.path
+                    directoryPath: dir.path,
+                    speakerNames: uniqueLiveSpeakers,
+                    soundLabels: [],
+                    searchIndexText: String(combinedIndex.prefix(65_536))
                 ))
             }
         }
@@ -1295,9 +1561,13 @@ enum MeetingStore {
         let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             try? fm.removeItem(at: url)
-            return
+        } else {
+            try? Data(notes.utf8).write(to: url, options: .atomic)
         }
-        try? Data(notes.utf8).write(to: url, options: .atomic)
+        // Keep `summary.json` search index in sync with updated notes.
+        if let doc = loadTranscript(in: sessionDir) {
+            try? saveSummary(summaryRecord(for: doc, directoryPath: sessionDir.path), in: sessionDir)
+        }
     }
 
     static func saveTitleOverride(_ title: String, in sessionDir: URL) {

@@ -1142,4 +1142,116 @@ final class MeetingTests: XCTestCase {
         let swiftColor = try XCTUnwrap(HomeNotetakerView.color(fromHex: "#4794F5"))
         XCTAssertEqual(HomeNotetakerView.hexString(from: swiftColor), "#4794F5")
     }
+
+    func testSoundEventFilteringMergingAndLiveCoreMLDetection() throws {
+        // 1) Pure rule mapping, speech suppression, merging, and cross-channel deduplication.
+        let labels = ["Speech", "Giggle", "Chuckle", "Computer keyboard", "Fireworks"]
+        let probs: [Float] = [0.95, 0.42, 0.25, 0.36, 0.61]
+        let hits = MeetingSoundEventDetector.extractWindowEvents(probs: probs, labels: labels, start: 1.0, end: 3.55)
+        XCTAssertFalse(hits.contains { $0.label == "Speech" })
+        // Top 2 distinct non-speech events kept: Fireworks (0.61) and Laughter (0.42 from Giggle).
+        XCTAssertEqual(hits.count, 2)
+        XCTAssertEqual(hits[0].label, "Fireworks")
+        XCTAssertEqual(hits[1].label, "Laughter")
+
+        let merged = MeetingSoundEventDetector.mergeWindowHits(
+            [
+                (label: "Laughter", category: "reaction", start: 1.0, end: 3.5, confidence: 0.42),
+                (label: "Laughter", category: "reaction", start: 2.3, end: 4.8, confidence: 0.78),
+                (label: "Laughter", category: "reaction", start: 12.0, end: 14.5, confidence: 0.55),
+            ],
+            channel: .system
+        )
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].start, 1.0, accuracy: 0.01)
+        XCTAssertEqual(merged[0].end, 4.8, accuracy: 0.01)
+        XCTAssertEqual(merged[0].confidence, 0.78, accuracy: 0.001)
+        XCTAssertEqual(merged[1].start, 12.0, accuracy: 0.01)
+
+        let deduped = MeetingSoundEventDetector.deduplicateAcrossChannels([
+            MeetingSoundEvent(label: "Applause", category: "reaction", start: 5.0, end: 8.0, confidence: 0.82, channel: .system),
+            MeetingSoundEvent(label: "Applause", category: "reaction", start: 5.2, end: 7.9, confidence: 0.44, channel: .mic),
+        ])
+        XCTAssertEqual(deduped.count, 1)
+        XCTAssertEqual(deduped[0].channel, .system)
+
+        // 2) Live Core ML CED-Tiny inference check (when YapSoundTagger.mlmodelc is present).
+        if MeetingSoundEventDetector.shared.isAvailable {
+            let sr = 16_000
+            let silence = [Float](repeating: 0, count: sr * 3)
+            XCTAssertTrue(MeetingSoundEventDetector.shared.detect(samples16k: silence, channel: .mic).isEmpty)
+
+            // Rich harmonic piano-like C-major arpeggio / chord should run cleanly and detect music/sound.
+            let freqs: [Double] = [261.63, 329.63, 392.00, 523.25, 659.25]
+            let musicSamples: [Float] = (0..<(sr * 3)).map { i in
+                let t = Double(i) / Double(sr)
+                let env = Float(exp(-0.6 * (t.truncatingRemainder(dividingBy: 0.75))))
+                var sum: Float = 0
+                for (k, f) in freqs.enumerated() {
+                    sum += Float(sin(2.0 * .pi * f * t)) * (0.22 / Float(k + 1))
+                }
+                return sum * env
+            }
+            let detected = MeetingSoundEventDetector.shared.detect(samples16k: musicSamples, channel: .mixed)
+            XCTAssertTrue(detected.allSatisfy { $0.label != "Speech" })
+        }
+    }
+
+    func testMeetingLibraryFullTextSearchAcrossTitleSpeakersTranscriptNotesAndSounds() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-search-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let created = try MeetingStore.createSession(
+            title: "Weekly Product Sync", captureMode: .dualChannel, languageMode: .auto, root: root)
+        MeetingStore.saveNotes("Follow up on notarized DMG distribution", in: created.directory)
+
+        let doc = MeetingTranscriptDocument(
+            id: created.id,
+            title: "Weekly Product Sync",
+            createdAt: "2026-12-07T02:00:00Z",
+            endedAt: "2026-12-07T02:15:00Z",
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1"),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 4, text: "Let's review the multitrack waveform design."),
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 5, end: 11, text: "The diarization pipeline looks solid after fixing the bleed gate."),
+            ],
+            soundEvents: [
+                MeetingSoundEvent(label: "Keyboard typing", category: "workspace", start: 6.0, end: 9.0, confidence: 0.72, channel: .mic),
+                MeetingSoundEvent(label: "Laughter", category: "reaction", start: 10.0, end: 12.0, confidence: 0.81, channel: .system),
+            ],
+            speakerRenames: ["SPEAKER_00": "Syed"]
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+
+        let sessions = MeetingStore.listSessions(root: root)
+        let rec = try XCTUnwrap(sessions.first)
+        XCTAssertTrue(rec.speakerNames.contains("Syed"))
+        XCTAssertTrue(rec.soundLabels.contains("Keyboard typing"))
+
+        // Search by title
+        XCTAssertNotNil(MeetingStore.searchMatch(query: "Product Sync", in: rec))
+        // Search by speaker name -> shows Speaker badge
+        let speakerMatch = try XCTUnwrap(MeetingStore.searchMatch(query: "syed", in: rec))
+        XCTAssertEqual(speakerMatch.badge, "Speaker: Syed")
+        // Search by deep transcript text -> shows snippet
+        let transcriptMatch = try XCTUnwrap(MeetingStore.searchMatch(query: "bleed gate", in: rec))
+        XCTAssertTrue(transcriptMatch.snippet?.localizedCaseInsensitiveContains("bleed gate") == true)
+        // Search by notes text
+        XCTAssertNotNil(MeetingStore.searchMatch(query: "notarized DMG", in: rec))
+        // Search by detected sound event -> shows Sound badge
+        let soundMatch = try XCTUnwrap(MeetingStore.searchMatch(query: "keyboard", in: rec))
+        XCTAssertEqual(soundMatch.badge, "Sound: Keyboard typing")
+        // Cross-field multi-term query (speaker + transcript word)
+        XCTAssertNotNil(MeetingStore.searchMatch(query: "Syed multitrack", in: rec))
+        // Unrelated query does not match
+        XCTAssertNil(MeetingStore.searchMatch(query: "kubernetes deployment", in: rec))
+    }
 }

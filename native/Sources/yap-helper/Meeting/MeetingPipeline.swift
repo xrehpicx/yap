@@ -2054,6 +2054,35 @@ enum MeetingFinalizer {
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
 
+        // Detect non-voice background/reaction sound events via local Core ML CED-Tiny (AudioSet-527).
+        if MeetingSoundEventDetector.shared.isAvailable {
+            progress?("Tagging background sounds & audio events…")
+            let micMapper = MeetingTimelineMapper(anchors: micAnchors)
+            let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
+            if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detectDualChannel(
+                    micSamples: micSamples,
+                    sysSamples: sysSamples,
+                    micMapper: micMapper,
+                    sysMapper: sysMapper,
+                    excludedSpans: dictationSpans
+                )
+            } else if !micSamples.isEmpty {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
+                    samples16k: micSamples,
+                    channel: .mic,
+                    mapper: micMapper,
+                    excludedSpans: dictationSpans
+                )
+            } else if !sysSamples.isEmpty {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
+                    samples16k: sysSamples,
+                    channel: .system,
+                    mapper: sysMapper
+                )
+            }
+        }
+
         // Auto-match speakers against voiceprints enrolled from earlier meetings (never overriding
         // "You" or explicit per-meeting renames from manifest.jsonl).
         var embBySpeaker: [String: [Float]] = [:]

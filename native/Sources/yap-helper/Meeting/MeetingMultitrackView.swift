@@ -69,6 +69,17 @@ struct MeetingMultitrackTimeline: View {
                     }
                 }
             }
+
+            if !doc.soundEvents.isEmpty {
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+                soundEventsLane(events: doc.soundEvents)
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+                soundEventsStrip(events: doc.soundEvents)
+            }
         }
         .background(shape.fill(Surface.card(scheme)))
         .clipShape(shape)
@@ -196,8 +207,145 @@ struct MeetingMultitrackTimeline: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 9)
+            .padding(.horizontal, 9)
         .frame(height: 33)
+    }
+
+    private func soundEventColor(_ category: String) -> Color {
+        switch category {
+        case "reaction": return Color(red: 0.92, green: 0.60, blue: 0.18) // Amber
+        case "alert": return Color(red: 0.90, green: 0.30, blue: 0.30)    // Red
+        case "workspace": return Color(red: 0.28, green: 0.58, blue: 0.96) // Cobalt
+        case "music": return Color(red: 0.68, green: 0.46, blue: 0.94)    // Violet
+        case "animal": return Color(red: 0.22, green: 0.74, blue: 0.50)   // Emerald
+        case "environment": return Color(red: 0.20, green: 0.70, blue: 0.76) // Teal
+        default: return Color.secondary
+        }
+    }
+
+    private func soundEventsLane(events: [MeetingSoundEvent]) -> some View {
+        let laneHeight: CGFloat = 24
+        let duration = totalDuration
+        let currentTime = audioPlayer.currentTime
+        let playheadVisible = audioPlayer.isAvailable
+
+        return HStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Image(systemName: "waveform.badge.magnifyingglass")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("Sounds")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("\(events.count)")
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.5)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .frame(width: headerWidth, height: laneHeight)
+            .background(scheme == .dark ? Color.white.opacity(0.015) : Color.black.opacity(0.015))
+
+            Rectangle()
+                .fill(Surface.hairline(scheme))
+                .frame(width: 0.5)
+
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    // Sound event markers placed at exact [start, end] on the timeline.
+                    ForEach(events) { ev in
+                        let x0 = max(0, min(width - 8, CGFloat(ev.start / duration) * width))
+                        let spanW = max(8, CGFloat((ev.end - ev.start) / duration) * width)
+                        let clampedW = min(spanW, width - x0)
+                        let color = soundEventColor(ev.category)
+                        let isActive = playheadVisible && currentTime >= ev.start && currentTime <= ev.end
+                        Button {
+                            if audioPlayer.isAvailable {
+                                audioPlayer.play(from: ev.start)
+                            }
+                        } label: {
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                .fill(color.opacity(isActive ? 0.92 : (scheme == .dark ? 0.55 : 0.45)))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                        .strokeBorder(color.opacity(0.85), lineWidth: isActive ? 1.0 : 0.5)
+                                )
+                                .frame(width: clampedW, height: isActive ? 12 : 9)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: x0)
+                        .help("\(ev.label) · \(MeetingFormatting.clock(ev.start))–\(MeetingFormatting.clock(ev.end)) (\(Int((ev.confidence * 100).rounded()))%) — click to play")
+                    }
+
+                    // Synchronized vertical playhead line aligned with speaker lanes above.
+                    if playheadVisible {
+                        let px = max(0, min(width, CGFloat(currentTime / duration) * width))
+                        Rectangle()
+                            .fill(Palette.accent)
+                            .frame(width: 1.5, height: laneHeight)
+                            .offset(x: px - 0.75)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(width: width, height: laneHeight, alignment: .leading)
+            }
+            .frame(height: laneHeight)
+        }
+        .frame(height: laneHeight)
+    }
+
+    private func soundEventsStrip(events: [MeetingSoundEvent]) -> some View {
+        let currentTime = audioPlayer.currentTime
+        let playheadVisible = audioPlayer.isAvailable
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(events) { ev in
+                    let color = soundEventColor(ev.category)
+                    let isActive = playheadVisible && currentTime >= ev.start && currentTime <= ev.end
+                    Button {
+                        if audioPlayer.isAvailable {
+                            audioPlayer.play(from: ev.start)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: ev.symbolName)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(color)
+                            Text(ev.label)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(isActive ? .primary : .secondary)
+                            Text(MeetingFormatting.clock(ev.start))
+                                .font(.system(size: 9.5).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(
+                            Capsule().fill(
+                                isActive
+                                    ? color.opacity(scheme == .dark ? 0.24 : 0.16)
+                                    : Surface.control(scheme)
+                            )
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isActive ? color.opacity(0.6) : Surface.hairline(scheme),
+                                lineWidth: 0.5
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Jump to \(ev.label) at \(MeetingFormatting.clock(ev.start))")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+        }
     }
 
     private func multitrackRows(

@@ -349,11 +349,15 @@ struct HomeNotetakerView: View {
                 $0.id != store.activeMeetingId && $0.status != .recording
             }
             let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let visibleSessions = libQuery.isEmpty ? savedSessions : savedSessions.filter { rec in
-                rec.title.localizedCaseInsensitiveContains(libQuery)
-                    || rec.previewText.localizedCaseInsensitiveContains(libQuery)
-                    || MeetingFormatting.shortDateTime(rec.createdAt).localizedCaseInsensitiveContains(libQuery)
-            }
+            let matchedSessions: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = {
+                if libQuery.isEmpty {
+                    return savedSessions.map { ($0, nil) }
+                }
+                return savedSessions.compactMap { rec in
+                    guard let m = MeetingStore.searchMatch(query: libQuery, in: rec) else { return nil }
+                    return (rec, m)
+                }
+            }()
 
             if savedSessions.isEmpty {
                 emptyLibraryState
@@ -363,7 +367,7 @@ struct HomeNotetakerView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .tracking(0.5)
                         .foregroundStyle(.secondary)
-                    Text("\(savedSessions.count)")
+                    Text(libQuery.isEmpty ? "\(savedSessions.count)" : "\(matchedSessions.count) / \(savedSessions.count)")
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 5)
@@ -400,50 +404,48 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
 
-                if savedSessions.count >= 3 {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        TextField("Search meetings…", text: $librarySearchQuery)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11.5))
-                            .onExitCommand { librarySearchQuery = "" }
-                        if !librarySearchQuery.isEmpty {
-                            Button {
-                                librarySearchQuery = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    TextField("Search title, speakers, transcript, sounds…", text: $librarySearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .onExitCommand { librarySearchQuery = "" }
+                    if !librarySearchQuery.isEmpty {
+                        Button {
+                            librarySearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Surface.control(scheme))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Surface.control(scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
 
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        if visibleSessions.isEmpty {
+                        if matchedSessions.isEmpty {
                             Text("No meetings match “\(libQuery)”.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 20)
                         } else {
-                            ForEach(visibleSessions) { session in
-                                meetingLibraryRow(session)
+                            ForEach(matchedSessions, id: \.session.id) { item in
+                                meetingLibraryRow(item.session, match: item.match, query: libQuery)
                             }
                         }
                     }
@@ -559,12 +561,16 @@ struct HomeNotetakerView: View {
         .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.06), radius: 6, y: 2)
     }
 
-    private func meetingLibraryRow(_ session: MeetingSessionRecord) -> some View {
+    private func meetingLibraryRow(
+        _ session: MeetingSessionRecord,
+        match: MeetingStore.SearchMatch? = nil,
+        query: String = ""
+    ) -> some View {
         let hovered = hoveredMeetingId == session.id
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let stamp = MeetingFormatting.shortDateTime(session.createdAt)
         return Button {
-            openMeeting(session.id)
+            openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
@@ -586,6 +592,8 @@ struct HomeNotetakerView: View {
                             statusPill("Finalizing", color: Palette.accent)
                         } else if session.status == .interrupted {
                             statusPill("Recover", color: .orange)
+                        } else if let badge = match?.badge {
+                            statusPill(badge, color: Palette.accent)
                         }
                     }
                     HStack(spacing: 5) {
@@ -596,7 +604,11 @@ struct HomeNotetakerView: View {
                         Text(MeetingFormatting.clock(session.durationSeconds))
                             .monospacedDigit()
                         Text("·")
-                        Text("\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")")
+                        if !session.speakerNames.isEmpty {
+                            Text(session.speakerNames.prefix(3).joined(separator: ", "))
+                        } else {
+                            Text("\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")")
+                        }
                         if session.wordCount > 0 {
                             Text("·")
                             Text("\(session.wordCount) words")
@@ -605,6 +617,13 @@ struct HomeNotetakerView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+
+                    if let snippet = match?.snippet, !snippet.isEmpty {
+                        Text(snippet)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary.opacity(0.9))
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -2645,10 +2664,10 @@ struct HomeNotetakerView: View {
         livePane = .transcript
     }
 
-    private func openMeeting(_ id: String) {
+    private func openMeeting(_ id: String, initialSearchQuery: String = "") {
         audioPlayer.stop()
         selectedSpeakerFilter = nil
-        searchQuery = ""
+        searchQuery = initialSearchQuery
         editingSpeakerId = nil
         editingTitle = false
         detailPane = .transcript

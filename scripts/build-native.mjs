@@ -78,6 +78,19 @@ if (hasRepairer) {
   process.exit(1)
 }
 
+// Bundle the open-source Apache-2.0 CED-Tiny Core ML audio event tagger (AudioSet-527, ~11 MB FP16)
+// when present so meetings automatically tag non-speech background & reaction sounds out of the box.
+const cachedSoundTagger = path.join(homedir(), 'Library', 'Application Support', 'FluidAudio', 'Models', 'yap-sound-tagger-coreml')
+const hasSoundTagger =
+  existsSync(path.join(cachedSoundTagger, 'YapSoundTagger.mlmodelc')) && existsSync(path.join(cachedSoundTagger, 'labels.json'))
+if (hasSoundTagger) {
+  cpSync(cachedSoundTagger, path.join(contents, 'Resources', 'yap-sound-tagger-coreml'), { recursive: true })
+} else if (requireModels) {
+  console.error(`yap: YAP_REQUIRE_MODELS is set, but missing ${cachedSoundTagger}`)
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
+}
+
 // FluidAudio's resource bundle is deliberately left out: it only holds a text-to-speech
 // lexicon, which dictation never loads.
 const executable = path.join(contents, 'MacOS', EXECUTABLE)
