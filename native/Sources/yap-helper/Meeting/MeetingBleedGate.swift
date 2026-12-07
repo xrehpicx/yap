@@ -168,16 +168,22 @@ enum MeetingBleedGate {
             activeMicFrames += 1
 
             let lag = lagPerFrame[f]
-            // Look across [lag-1, lag+1] to absorb sub-frame delay & room reverberation tail.
+            // Look across [lag-1, lag+2] to absorb sub-frame delay & room reverberation tail.
+            // On the very first frames of a buffer (f < lag - 1), clamp to 0...f so the range
+            // never inverts (lowerBound > upperBound) while still catching continuous bleed at t=0.
             var sPeak: Float = 0
             var sLoPeak: Float = 0
             var sHiPeak: Float = 0
-            for d in max(0, lag - 1)...min(f, lag + 2) {
-                let idx = f - d
-                if idx >= 0 && idx < numFrames {
-                    sPeak = max(sPeak, sysRMS[idx])
-                    sLoPeak = max(sLoPeak, sysLow[idx])
-                    sHiPeak = max(sHiPeak, sysHigh[idx])
+            let hi = min(f, lag + 2)
+            let lo = f < max(0, lag - 1) ? 0 : max(0, lag - 1)
+            if lo <= hi {
+                for d in lo...hi {
+                    let idx = f - d
+                    if idx >= 0 && idx < numFrames {
+                        sPeak = max(sPeak, sysRMS[idx])
+                        sLoPeak = max(sLoPeak, sysLow[idx])
+                        sHiPeak = max(sHiPeak, sysHigh[idx])
+                    }
                 }
             }
 
@@ -243,6 +249,7 @@ enum MeetingBleedGate {
         var bestLag = 0
         var bestCorr: Float = -1
         for lag in 0...maxLag {
+            guard end - (start + lag) >= 10 else { break }
             var dot: Float = 0
             var mNorm: Float = 0
             var sNorm: Float = 0

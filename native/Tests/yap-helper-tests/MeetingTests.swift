@@ -145,6 +145,36 @@ final class MeetingTests: XCTestCase {
         XCTAssertFalse(falseLocalInBleed, "Remote-only bleed leaked as local speech: \(analysis.localSpeechRegions)")
     }
 
+    func testBleedGateHandlesFrameZeroSpeechAndShortTailWindows() {
+        let sr = 16_000
+        // 1) Active speech at frame 0 (t = 0.0 s) where f < lag - 1 must never trap on inverted ClosedRange.
+        let n1 = sr * 2
+        let micActiveAtZero = (0..<n1).map { sin(Float($0) * 0.14) * 0.25 }
+        let sysQuiet = [Float](repeating: 0, count: n1)
+        let res1 = MeetingBleedGate.analyze(mic: micActiveAtZero, system: sysQuiet)
+        XCTAssertFalse(res1.localSpeechRegions.isEmpty)
+
+        // 2) Continuous remote bleed present from sample 0 must be suppressed without trapping.
+        let sysBleedAtZero = (0..<n1).map { sin(Float($0) * 0.11) * 0.30 }
+        let micBleedAtZero = sysBleedAtZero.map { $0 * 0.15 }
+        let res2 = MeetingBleedGate.analyze(mic: micBleedAtZero, system: sysBleedAtZero)
+        XCTAssertTrue(res2.localSpeechRegions.isEmpty, "Bleed at t=0 should stay suppressed: \(res2.localSpeechRegions)")
+
+        // 3) Very short buffer (< maxLag frames) and 10.06s buffer (tail window < maxLag frames)
+        // must not trap on (start + lag)..<end in estimateLag.
+        let shortN = 320 * 3 // 60 ms = 3 frames (< maxLag = 10)
+        let shortMic = (0..<shortN).map { sin(Float($0) * 0.12) * 0.2 }
+        let shortSys = [Float](repeating: 0, count: shortN)
+        let resShort = MeetingBleedGate.analyze(mic: shortMic, system: shortSys)
+        XCTAssertEqual(resShort.totalFrames, 3)
+
+        let tailN = sr * 10 + 320 * 3 // 10.06 s -> second window has only 3 frames
+        let tailMic = (0..<tailN).map { sin(Float($0) * 0.12) * 0.2 }
+        let tailSys = (0..<tailN).map { sin(Float($0) * 0.09) * 0.02 }
+        let resTail = MeetingBleedGate.analyze(mic: tailMic, system: tailSys)
+        XCTAssertEqual(resTail.totalFrames, 503)
+    }
+
     // MARK: - Viterbi Speaker Attribution, Backchannels & Dual-Channel Fusion
 
     func testViterbiAttributionSmoothsMidClauseJitterAndPreservesHinglishBackchannel() {

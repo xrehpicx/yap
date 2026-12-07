@@ -606,9 +606,10 @@ enum MeetingDiarizerRunner {
         let globalIDs = (0..<G).map { "SPEAKER_\(String(format: "%02d", $0))" }
 
         for wr in windows {
-            let startF = Int(round((wr.coreStart - wr.winStart) / dt))
+            let startF = max(0, Int(round((wr.coreStart - wr.winStart) / dt)))
             let endF = min(wr.frames, Int(round((wr.coreEnd - wr.winStart) / dt)))
-            for f in max(0, startF)..<endF {
+            guard startF < endF else { continue }
+            for f in startF..<endF {
                 let globalTime = wr.winStart + Double(f) * dt
                 let gf = Int(round(globalTime / dt))
                 guard gf >= 0 && gf < totalFrames else { continue }
