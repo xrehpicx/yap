@@ -238,35 +238,44 @@ struct MeetingCollabSessionLayout {
     }
 
     /// Fine acoustic stage: estimates each peer room mic's constant device latency against this
-    /// Mac's mic (median over speech windows) and applies it when confident (|lag| ≤ 250 ms).
+    /// Mac's mic (median over speech windows) and applies it when confident (|lag| ≤ 250 ms when
+    /// network clock sync was active, or ±5 s fallback when a peer had no clock-sync anchors).
     mutating func refineDeviceLags(windowSeconds: Double = 8, maxWindows: Int = 10) {
         guard let reference = roomTracks.first(where: { $0.ownerDeviceId == localDeviceId }),
               let r0 = reference.startSessionSeconds, let r1 = reference.endSessionSeconds
         else { return }
         for i in roomTracks.indices where roomTracks[i].ownerDeviceId != localDeviceId {
             guard let p0 = roomTracks[i].startSessionSeconds, let p1 = roomTracks[i].endSessionSeconds else { continue }
+            let owner = roomTracks[i].ownerDeviceId
+            let hasClockSync = owner.map { dev in
+                peerTimelines.contains { $0.deviceId == dev && $0.channel == .mic && $0.epochs.contains(where: \.usedClockSync) }
+            } ?? false
+            let maxLag: Double = hasClockSync ? 0.25 : 5.0
+            let winSec = hasClockSync ? windowSeconds : max(windowSeconds, 16)
             let s = max(r0, p0)
             let e = min(r1, p1)
-            guard e - s >= windowSeconds else { continue }
-            let available = Int((e - s) / windowSeconds)
-            let count = min(maxWindows, available)
-            let stride = (e - s - windowSeconds) / Double(max(1, count - 1))
+            guard e - s >= winSec else { continue }
+            let available = Int((e - s) / winSec)
+            let count = min(hasClockSync ? maxWindows : 4, available)
+            let stride = (e - s - winSec) / Double(max(1, count - 1))
             var windows: [(reference: [Float], other: [Float])] = []
             for k in 0..<count {
                 let t = s + Double(k) * (count > 1 ? stride : 0)
                 windows.append((
-                    reference.readSessionRange(startSeconds: t, endSeconds: t + windowSeconds),
-                    roomTracks[i].readSessionRange(startSeconds: t, endSeconds: t + windowSeconds)))
+                    reference.readSessionRange(startSeconds: t, endSeconds: t + winSec),
+                    roomTracks[i].readSessionRange(startSeconds: t, endSeconds: t + winSec)))
             }
-            if let lag = CollabAcousticRoomCheck.estimateDeviceLag(windows: windows), abs(lag.lagSeconds) <= 0.25 {
+            if let lag = CollabAcousticRoomCheck.estimateDeviceLag(windows: windows, maxLagSeconds: maxLag),
+               abs(lag.lagSeconds) <= maxLag
+            {
                 roomTracks[i].lagCorrectionSeconds += lag.lagSeconds
-                Log.info("meeting collab: \(roomTracks[i].id) device lag \(String(format: "%.1f", lag.lagSeconds * 1000)) ms over \(lag.windowsUsed) windows")
+                Log.info("meeting collab: \(roomTracks[i].id) device lag \(String(format: "%.1f", lag.lagSeconds * 1000)) ms over \(lag.windowsUsed) windows (clockSync=\(hasClockSync))")
             }
         }
     }
 
     /// Room participants with their Voice IDs from `voiceprints.json`: this Mac's own Voice ID for
-    /// the local device, and synced / same-named profiles for peers.
+    /// the local device (falling back to a same-named local profile), and synced / same-named profiles for peers.
     func participants(voiceprintEntries entries: [SpeakerVoiceprintStore.Entry]) -> [MeetingMultiMicFusion.RoomParticipant] {
         var devices = collab.participants.map(\.deviceId)
         for t in roomTracks { if let o = t.ownerDeviceId, !devices.contains(o) { devices.append(o) } }
@@ -275,7 +284,11 @@ struct MeetingCollabSessionLayout {
             var vectors: [[Float]] = []
             let matches: [SpeakerVoiceprintStore.Entry]
             if device == localDeviceId {
-                matches = SpeakerVoiceprintStore.selfEntry(in: entries).map { [$0] } ?? []
+                if let selfProfile = SpeakerVoiceprintStore.selfEntry(in: entries) {
+                    matches = [selfProfile]
+                } else {
+                    matches = entries.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                }
             } else {
                 matches = entries.filter { e in
                     !e.isSelfProfile && (e.name.caseInsensitiveCompare(name) == .orderedSame

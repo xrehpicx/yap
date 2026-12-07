@@ -1149,9 +1149,27 @@ enum Vocabulary {
             return score >= 0.5 && sound.count >= 3 && !isEveryday(term) && soundKey(span.text) == sound
         }
         // A word the model made up: close letters, or looser letters with the same sound and
-        // the same start ("Versal" for Vercel, "Lina" for Leena, but "Tanya" is not Danna).
-        return score >= 0.7
-            || (score >= 0.6 && span.key.first == termKey.first && soundKey(span.text) == soundKey(term))
+        // the same start ("Versal" for Vercel, "Lina" for Leena, "Yersh" for yash, but "Tanya" is not Danna).
+        if score >= 0.7 { return true }
+        if score >= 0.6 && span.key.first == termKey.first {
+            let spanSound = soundKey(span.text)
+            let termSound = soundKey(term)
+            if spanSound == termSound { return true }
+            if nonRhoticSoundKey(spanSound) == nonRhoticSoundKey(termSound) { return true }
+        }
+        return false
+    }
+
+    /// Drops non-initial `R` from a sound key so intrusive r-colored vowels in non-English
+    /// mishearings ("Yersh" vs "yash") still match their target name.
+    private static func nonRhoticSoundKey(_ key: [UInt8]) -> [UInt8] {
+        guard key.count > 1 else { return key }
+        let r = UInt8(ascii: "R")
+        var out: [UInt8] = [key[0]]
+        for byte in key.dropFirst() where byte != r && out.last != byte {
+            out.append(byte)
+        }
+        return out
     }
 
     /// Whether to accept the audio check's suggestion to replace `heard` with `term`. A learned Class A alias

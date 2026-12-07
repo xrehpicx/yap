@@ -80,11 +80,14 @@ private final class World: @unchecked Sendable {
     private let lock = NSLock()
     private var elapsed: UInt64 = 0
     private var extraWall: TimeInterval = 0
+    /// When non-zero, every clock read advances time (simulating real `CLOCK_UPTIME_RAW` ticks).
+    var perReadTickNanos: UInt64 = 0
     let wallBase = Date(timeIntervalSince1970: 1_796_000_000)
 
     var elapsedNanos: UInt64 {
         lock.lock()
         defer { lock.unlock() }
+        if perReadTickNanos > 0 { elapsed &+= perReadTickNanos }
         return elapsed
     }
 
@@ -936,5 +939,23 @@ final class CollabPhase3Tests: XCTestCase {
         XCTAssertEqual(sel.update(["a": (t("a", snr: 12), 2 * s), "b": (t("b", snr: 30), 2 * s)], now: 2 * s), "a", "1.0 s in")
         XCTAssertEqual(sel.update(["a": (t("a", snr: 12), 5 * s / 2), "b": (t("b", snr: 30), 5 * s / 2)], now: 5 * s / 2), "b", "1.5 s in")
         XCTAssertEqual(sel.update(["a": (t("a", snr: 30), 3 * s), "b": (t("b", snr: 30, muted: true), 3 * s)], now: 3 * s), "a", "muted loses at once")
+    }
+
+    /// Regression test: real `CLOCK_UPTIME_RAW` advances on every call; a host that called `now()`
+    /// twice while replying to a ping dropped 100% of clock-sync samples on real Macs.
+    func testClockSyncWorksWithAdvancingHardwareClock() async throws {
+        world.perReadTickNanos = 1_500
+        let h = makeMac("Host", offset: 0)
+        let p = makeMac("Peer", offset: 4.2)
+        try h.startSession()
+        try p.startSession()
+        try await connect(p, h)
+        p.manager.requestJoin(hostDeviceId: h.deviceId)
+        await eventually([h, p], "clockSyncAnchor written even when every clock read advances") {
+            MeetingStore.readManifest(in: h.sessionDir).contains {
+                if case .clockSyncAnchor(let a) = $0 { return a.peerId == p.deviceId }
+                return false
+            }
+        }
     }
 }

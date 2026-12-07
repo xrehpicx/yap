@@ -731,10 +731,10 @@ final class CollabSessionManager: @unchecked Sendable {
             switch message {
             case .clockPing(let ping):
                 let t2 = now()
-                pendingPongs[id, default: [:]][ping.sequence] = (ping.t0, t2, t2)
-                if (pendingPongs[id]?.count ?? 0) > 128 { pendingPongs[id] = [ping.sequence: (ping.t0, t2, t2)] }
-                link.send(.control(.clockPong(CollabClockPong(sequence: ping.sequence, t0: ping.t0, t1: t2, t2: now()))))
-                pendingPongs[id]?[ping.sequence]?.2 = now()
+                let t3 = now()
+                pendingPongs[id, default: [:]][ping.sequence] = (ping.t0, t2, t3)
+                if (pendingPongs[id]?.count ?? 0) > 128 { pendingPongs[id] = [ping.sequence: (ping.t0, t2, t3)] }
+                link.send(.control(.clockPong(CollabClockPong(sequence: ping.sequence, t0: ping.t0, t1: t2, t2: t3))))
             case .clockPong(let pong):
                 let sample = CollabClockSample(pong: pong, receivedAtPeerNanos: now())
                 senderClock[id, default: CollabClockEstimator()].add(sample)

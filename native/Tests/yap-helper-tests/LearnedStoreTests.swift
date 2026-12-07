@@ -249,8 +249,20 @@ final class LearnedStoreTests: XCTestCase {
         // non-everyday mishearings like "clawd" → "Claude" or "yesh" → "yash" start snapping right away
         // without hijacking everyday "cloud" or "yes".
         XCTAssertEqual(rules.alwaysTerms, ["Claude"])
-        XCTAssertEqual(rules.vocabSpecs, [VocabTermSpec(text: "Claude", aliases: [])])
+        XCTAssertEqual(rules.vocabSpecs, [VocabTermSpec(text: "Claude", aliases: [], minSimilarity: 0.5)])
         XCTAssertTrue(rules.classBTriggers.isEmpty)
+        XCTAssertTrue(Vocabulary.looksLikeMishearing("Yersh", of: "yash"))
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Have to call Yersh.", terms: ["yash"]), ["yash"])
+    }
+
+    func testPromoteAlwaysClearsKeptCount() {
+        var store = LearnedStore()
+        store.record(correction("yes", "yash", .termFromWord, before: ["call"]))
+        for _ in 0..<5 { store.recordKeep(id: "yes→yash") }
+        XCTAssertEqual(store.entry(id: "yes→yash")?.kept, 5)
+        store.promote(id: "yes→yash")
+        XCTAssertEqual(store.entry(id: "yes→yash")?.status, .active)
+        XCTAssertEqual(store.entry(id: "yes→yash")?.kept, 0)
     }
 
     func testCommonWordKeepsDoNotBlockExactNeighbourContext() {

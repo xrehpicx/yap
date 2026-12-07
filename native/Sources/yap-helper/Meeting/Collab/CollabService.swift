@@ -279,9 +279,12 @@ final class CollabService: @unchecked Sendable {
     /// Re-reads "Your Voice ID" (off the main thread) so it auto-shares when joining a room.
     func refreshSelfVoiceCard() {
         guard let manager = roomManager else { return }
+        let displayName = config.resolvedCollabDisplayName
         DispatchQueue.global(qos: .utility).async {
-            let card = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load())
-                .flatMap { $0.hasVoiceprint ? VoiceprintSyncCard(entry: $0).sanitized() : nil }
+            let entries = SpeakerVoiceprintStore.load()
+            let entry = SpeakerVoiceprintStore.selfEntry(in: entries)
+                ?? entries.first { $0.hasVoiceprint && $0.name.caseInsensitiveCompare(displayName) == .orderedSame }
+            let card = entry.flatMap { $0.hasVoiceprint ? VoiceprintSyncCard(entry: $0).sanitized() : nil }
             manager.update(voiceCard: .some(card))
         }
     }

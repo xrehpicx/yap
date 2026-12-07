@@ -112,11 +112,14 @@ final class CollabLevelMeter {
 /// for `hysteresisNanos` before captions switch, so they never jitter between laptops mid-sentence.
 struct CollabActiveMicSelector: Sendable {
     var hysteresisNanos: UInt64 = CollabRoomConstants.activeMicHysteresisNanos
+    /// Faster switch when the previously active mic has gone completely quiet.
+    var quietSwitchNanos: UInt64 = 400_000_000
     var marginDB: Float = 3
     var staleNanos: UInt64 = 1_000_000_000
     private(set) var current: String?
     private var challenger: String?
     private var challengerSince: UInt64 = 0
+    private var challengerLastSeen: UInt64 = 0
 
     init(hysteresisNanos: UInt64 = CollabRoomConstants.activeMicHysteresisNanos) {
         self.hysteresisNanos = hysteresisNanos
@@ -131,7 +134,8 @@ struct CollabActiveMicSelector: Sendable {
         let best = levels.keys.compactMap { id in eligible(id).map { (id, $0.snrDB) } }
             .max { $0.1 != $1.1 ? $0.1 < $1.1 : $0.0 > $1.0 }
         guard let best else {
-            challenger = nil
+            // Brief inter-word breaths (< 500 ms) shouldn't wipe a challenger's hysteresis progress.
+            if challenger != nil, now &- challengerLastSeen > 500_000_000 { challenger = nil }
             // A muted (or vanished) current mic loses the caption at once.
             if let c = current, let (t, at) = levels[c], t.isMuted || now &- at > staleNanos { current = nil }
             if let c = current, levels[c] == nil { current = nil }
@@ -151,16 +155,22 @@ struct CollabActiveMicSelector: Sendable {
             challenger = nil
             return current
         }
-        if let curT = eligible(cur), best.1 < curT.snrDB + marginDB {
+        let curEligible = eligible(cur)
+        if let curT = curEligible, best.1 < curT.snrDB + marginDB {
             challenger = nil
             return current
         }
+        let required = curEligible == nil ? min(hysteresisNanos, quietSwitchNanos) : hysteresisNanos
         if challenger != best.0 {
             challenger = best.0
             challengerSince = now
-        } else if now &- challengerSince >= hysteresisNanos {
-            current = best.0
-            challenger = nil
+            challengerLastSeen = now
+        } else {
+            challengerLastSeen = now
+            if now &- challengerSince >= required {
+                current = best.0
+                challenger = nil
+            }
         }
         return current
     }

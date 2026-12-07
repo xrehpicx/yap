@@ -295,6 +295,9 @@ enum MeetingMultiMicFusion {
         var releaseSNRdB: Float = 5
         /// A challenger must beat the current winner by this much to take over.
         var switchMarginDB: Float = 3
+        /// Consecutive frames (20 ms each) a challenger must beat an active winner before switching
+        /// (prevents 20–60 ms room-reflection dips from slicing one speaker into fake bleed blips).
+        var switchHoldFrames: Int = 5
         /// Double-talk: a second mic must exceed the predicted room bleed by this margin.
         var doubleTalkMarginDB: Float = 6
         /// Tie-breaker penalty for narrowband (Bluetooth HFP) mics on shared room voices.
@@ -329,6 +332,9 @@ enum MeetingMultiMicFusion {
         var maxEmbeddingSeconds: Double = 12.0
         var voiceprintMinCosine: Float = 0.62
         var voiceprintMinMargin: Float = 0.06
+        /// Only reject the mic's own owner as an unknown guest when their cosine falls below this
+        /// floor (avoids creating phantom guests from off-axis laptop mics or room reverb).
+        var guestRejectOwnerMaxCosine: Float = 0.45
         var echoWindowSeconds: Double = 0.35
         /// Guest audio is sent through the diarizer only when there is at least this much of it.
         var minGuestDiarizationSeconds: Double = 10
@@ -574,6 +580,8 @@ enum MeetingMultiMicFusion {
         var primaryFrames = [Int](repeating: 0, count: N)
         var doubleTalkFrames = [Int](repeating: 0, count: N)
         var prevWinner = -1
+        var challenger = -1
+        var challengerRun = 0
         var prevActive = [Bool](repeating: false, count: N)
         var eligible = [Bool](repeating: false, count: N)
         var score = [Float](repeating: -120, count: N)
@@ -597,7 +605,28 @@ enum MeetingMultiMicFusion {
             if prevWinner >= 0, eligible[prevWinner], snr[prevWinner][f] >= config.releaseSNRdB {
                 if w < 0 || (w != prevWinner && score[w] - score[prevWinner] < config.switchMarginDB) {
                     w = prevWinner
+                    challenger = -1
+                    challengerRun = 0
+                } else if w != prevWinner {
+                    if w == challenger {
+                        challengerRun += 1
+                    } else {
+                        challenger = w
+                        challengerRun = 1
+                    }
+                    if challengerRun < max(1, config.switchHoldFrames) {
+                        w = prevWinner
+                    } else {
+                        challenger = -1
+                        challengerRun = 0
+                    }
+                } else {
+                    challenger = -1
+                    challengerRun = 0
                 }
+            } else {
+                challenger = -1
+                challengerRun = 0
             }
             var frameActive = [Bool](repeating: false, count: N)
             if w >= 0 {
@@ -894,13 +923,13 @@ enum MeetingMultiMicFusion {
         }
         scored.sort { $0.score > $1.score }
         let owner = ownerDeviceId?.lowercased()
-        let ownerKnown = scored.contains { $0.deviceId == owner }
+        let ownerScore = scored.first { $0.deviceId == owner }?.score
         guard let top = scored.first else { return .owner }
         let second = scored.count > 1 ? scored[1].score : -1
         if top.score >= config.voiceprintMinCosine && top.score - second >= config.voiceprintMinMargin {
             return top.deviceId == owner ? .owner : .participant(deviceId: top.deviceId)
         }
-        if ownerKnown && top.score < config.voiceprintMinCosine {
+        if let ownerScore, ownerScore < config.guestRejectOwnerMaxCosine && top.score < config.voiceprintMinCosine {
             return .guest
         }
         return .owner
@@ -967,10 +996,24 @@ enum MeetingMultiMicFusion {
                     trackId: track.id, audio: audio, startSeconds: region.startSeconds,
                     channel: .mic, speakerId: ownerSpeaker))
                 let firstIndex = trackWords[m].count
+                let frameSec = analysis.grid.frameSeconds
+                let activeMask = ra.activeMask
+                let gridOrigin = analysis.grid.originSeconds
                 for w in raw {
                     var c = w
                     c.start = region.startSeconds + w.start
                     c.end = region.startSeconds + w.end
+                    // Padding (±250 ms) and merge gaps give ASR acoustic context, but any bleed word
+                    // whose span falls entirely outside this mic's active frames belongs to another mic.
+                    if !activeMask.isEmpty, frameSec > 0 {
+                        let f0 = max(0, Int(((c.start - gridOrigin) / frameSec).rounded(.down)) - 2)
+                        let f1 = min(activeMask.count - 1, Int(((c.end - gridOrigin) / frameSec).rounded(.up)) + 2)
+                        if f0 <= f1 {
+                            var hasActive = false
+                            for f in f0...f1 where activeMask[f] { hasActive = true; break }
+                            if !hasActive { continue }
+                        }
+                    }
                     c.speakerId = ownerSpeaker
                     c.channel = .mic
                     trackWords[m].append(c)
@@ -1002,6 +1045,51 @@ enum MeetingMultiMicFusion {
                     guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
                 }
             }
+        }
+
+        // Re-check tentative guest turns against each participant's *in-session* voice centroid
+        // (same mic & room acoustics). A participant whose saved Voice ID was recorded on a
+        // different mic/call may dip below the cross-device threshold on a few turns, yet those
+        // turns match their own in-session turns strongly and must not spawn phantom guests.
+        if !guestTurns.isEmpty, !embeddingsBySpeaker.isEmpty {
+            let sessionCentroids: [String: [Float]] = embeddingsBySpeaker.compactMapValues { list in
+                guard !list.isEmpty else { return nil }
+                var sum = [Float](repeating: 0, count: list[0].count)
+                for e in list where e.count == sum.count {
+                    let u = SpeakerVoiceprintStore.normalize(e)
+                    for k in 0..<sum.count { sum[k] += u[k] }
+                }
+                return SpeakerVoiceprintStore.normalize(sum)
+            }
+            var remaining: [GuestTurn] = []
+            for g in guestTurns {
+                let unit = SpeakerVoiceprintStore.normalize(g.embedding)
+                let ownerSpeaker = room[g.track].ownerDeviceId.map(speakerId(forDevice:))
+                var matchedSpeaker: String?
+                if let ownerSpeaker, let ownerCen = sessionCentroids[ownerSpeaker],
+                   ownerCen.count == unit.count,
+                   SpeakerVoiceprintStore.cosine(unit, ownerCen) >= 0.52
+                {
+                    matchedSpeaker = ownerSpeaker
+                } else {
+                    var bestId: String?
+                    var bestScore: Float = -1
+                    for (sid, cen) in sessionCentroids where cen.count == unit.count {
+                        let s = SpeakerVoiceprintStore.cosine(unit, cen)
+                        if s > bestScore { bestScore = s; bestId = sid }
+                    }
+                    if let bestId, bestScore >= config.voiceprintMinCosine {
+                        matchedSpeaker = bestId
+                    }
+                }
+                if let matchedSpeaker {
+                    for idx in g.wordIndices { trackWords[g.track][idx].speakerId = matchedSpeaker }
+                    embeddingsBySpeaker[matchedSpeaker, default: []].append(g.embedding)
+                } else {
+                    remaining.append(g)
+                }
+            }
+            guestTurns = remaining
         }
 
         // Guests: diarize their composite audio when there's enough of it, else cluster embeddings.

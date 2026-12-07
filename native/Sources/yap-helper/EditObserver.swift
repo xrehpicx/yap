@@ -315,11 +315,19 @@ final class EditObserver: @unchecked Sendable {
         }
         let callback = onResult
         let finalSpan = lastNonEmptySpan
+        let elapsed = Date().timeIntervalSince(startedAt)
         reset()
 
-        let outcome = EditDiff.analyze(
+        var outcome = EditDiff.analyze(
             original: baseline.span, edited: finalSpan, rawBeforePolish: request.rawBeforePolish,
             applied: request.applied, watched: request.watched)
+        // Deleting an unedited 1–2 word dictation right after paste ("Yes." → ⌘A Backspace) clears
+        // the field; do not treat that rapid clear as positive proof that the user kept the word.
+        if reason == .cleared, finalSpan == baseline.span, elapsed < 2.5,
+            EditDiff.tokens(in: baseline.span).count <= 2
+        {
+            outcome.keeps = []
+        }
         var line = "edit-learn: finalized reason=\(reason.rawValue) hunks=\(outcome.hunkCount) "
             + "corrections=\(outcome.corrections.count) keeps=\(outcome.keeps.count) reverts=\(outcome.reverts.count)"
         if outcome.skippedPolish > 0 { line += " skipped-polish=\(outcome.skippedPolish)" }

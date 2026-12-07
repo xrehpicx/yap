@@ -320,11 +320,12 @@ struct LearnedStore: Codable, Equatable {
         }
     }
 
-    /// "Always": trust this entry now.
+    /// "Always": trust this entry now and clear any prior negative evidence.
     mutating func promote(id: String) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[index].userPromoted = true
         entries[index].reverts = 0
+        entries[index].kept = 0
         entries[index].status = .active
     }
 
@@ -516,7 +517,7 @@ struct LearnedRules: Sendable {
                 // like "yesh" → "yash" start snapping immediately without ever hijacking everyday "yes".
                 if entry.kind == .termFromWord {
                     if !always.contains(entry.intended) { always.append(entry.intended) }
-                    specs.append(VocabTermSpec(text: entry.intended, aliases: []))
+                    specs.append(VocabTermSpec(text: entry.intended, aliases: [], minSimilarity: 0.5))
                 }
                 continue
             }
