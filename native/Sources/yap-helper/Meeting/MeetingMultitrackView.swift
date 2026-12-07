@@ -430,6 +430,7 @@ struct MeetingMultitrackTimeline: View {
             VStack(spacing: 0) {
                 ForEach(Array(speakers.enumerated()), id: \.element.id) { idx, spk in
                     let label = doc.resolvedLabel(for: spk.id)
+                    let isUnnamed = !spk.isYou && MeetingSpeaker.isUnnamedLabel(label)
                     let color = colorForSpeaker(spk, idx)
                     let isSolo = selectedSpeakerFilter == spk.id
                     let isSpeakingNow = activeSeg?.speakerId == spk.id
@@ -442,13 +443,19 @@ struct MeetingMultitrackTimeline: View {
                     }()
 
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(color)
-                            .frame(width: 6.5, height: 6.5)
+                        if isUnnamed {
+                            Circle()
+                                .strokeBorder(color.opacity(0.85), lineWidth: 1.4)
+                                .frame(width: 6.5, height: 6.5)
+                        } else {
+                            Circle()
+                                .fill(color)
+                                .frame(width: 6.5, height: 6.5)
+                        }
 
                         Menu {
-                            Button("Rename \(label)…") {
-                                onRenameSpeaker(spk.id, label)
+                            Button(isUnnamed ? "Name \(label)…" : "Rename \(label)…") {
+                                onRenameSpeaker(spk.id, isUnnamed ? "" : label)
                             }
                             if let profile = matchedProfile {
                                 Button("Open \(profile.name)’s Profile…") {
@@ -460,15 +467,31 @@ struct MeetingMultitrackTimeline: View {
                                 selectedSpeakerFilter = isSolo ? nil : spk.id
                             }
                         } label: {
-                            Text(label)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
+                            if isUnnamed {
+                                Text(label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .strokeBorder(
+                                                color.opacity(0.32),
+                                                style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 2])
+                                            )
+                                    )
+                            } else {
+                                Text(label)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
                         }
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize(horizontal: true, vertical: false)
-                        .help("Click to rename or open speaker profile")
+                        .help(isUnnamed ? "Unnamed speaker — click to assign a name" : "Click to rename or open speaker profile")
 
                         Text(channelTag)
                             .font(.system(size: 8, weight: .semibold, design: .monospaced))

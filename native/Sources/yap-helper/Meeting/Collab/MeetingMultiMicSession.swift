@@ -407,18 +407,10 @@ extension MeetingFinalizer {
         }
         let attrSeconds = Date().timeIntervalSince(attrStart)
 
-        // Voiceprint auto-naming for guests & call speakers (participants are already named).
-        var renames = layout.speakerRenames
-        var unnamed: [String: [Float]] = [:]
-        for spk in speakers where spk.deviceId == nil {
-            if let e = spk.embedding, !e.isEmpty { unnamed[spk.id] = e }
-        }
-        if !unnamed.isEmpty {
-            let selfless = entries.filter { !$0.isSelfProfile }
-            for (spkId, name) in SpeakerVoiceprintStore.match(embeddings: unnamed, against: selfless) where renames[spkId] == nil {
-                renames[spkId] = name
-            }
-        }
+        // Preserve explicit local speaker renames; room participants are already named from the
+        // room roster above, while unknown guests & remote callers stay neutral on the host so
+        // personal contacts from the host's voiceprint library are never leaked to peers.
+        let renames = layout.speakerRenames
         doc.speakerRenames = renames
         for i in speakers.indices { if let r = renames[speakers[i].id] { speakers[i].displayName = r } }
         for i in segments.indices { if let r = renames[segments[i].speakerId] { segments[i].speakerLabel = r } }

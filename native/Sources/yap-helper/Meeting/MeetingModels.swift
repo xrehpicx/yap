@@ -180,6 +180,22 @@ struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
         copy.isYou = deviceId.caseInsensitiveCompare(localDeviceId) == .orderedSame
         return copy
     }
+
+    /// True when `raw` is a system-generated placeholder (e.g. `"Speaker 1"`, `"Person 2"`,
+    /// `"Guest 1"`, `"Remote"`) rather than an identified person's name.
+    static func isUnnamedLabel(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower == "remote" || lower == "unknown" || lower == "speaker" || lower == "person" || lower == "guest" {
+            return true
+        }
+        return lower.range(
+            of: #"^(speaker|person|guest|participant|remote|unknown)[\s_-]*\d+$"#,
+            options: .regularExpression
+        ) != nil
+            || trimmed.range(of: #"^(SYS|MIC|GUEST|SPEAKER)_[0-9A-Za-z-]+$"#, options: .regularExpression) != nil
+    }
 }
 
 struct MeetingQualityMetadata: Codable, Equatable, Sendable {
@@ -2539,8 +2555,7 @@ enum SpeakerVoiceprintStore {
     ) -> [Entry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        let isGenericPlaceholder = lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote"
-        if isGenericPlaceholder {
+        if MeetingSpeaker.isUnnamedLabel(trimmed) {
             return Array(entries.prefix(limit))
         }
         var prefixMatches: [Entry] = []

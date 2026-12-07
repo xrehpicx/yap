@@ -190,9 +190,21 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(blank.speechRate, 2.5, accuracy: 0.001)
 
         let defaults = try decode("{}")
-        XCTAssertNil(defaults.readClipboardHotkey)
+        XCTAssertEqual(defaults.meetingHotkey, "double:right_option")
+        XCTAssertEqual(defaults.readClipboardHotkey, "right_option")
         XCTAssertEqual(defaults.speechRate, 1.0, accuracy: 0.001)
         XCTAssertTrue(defaults.autoCopyWhenNoField)
+
+        // Explicitly clearing a defaulted optional hotkey persists as nil across save/load.
+        let cleared = try decode(#"{"meetingHotkey": null, "readClipboardHotkey": null}"#)
+        XCTAssertNil(cleared.meetingHotkey)
+        XCTAssertNil(cleared.readClipboardHotkey)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yap-cfg-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        cleared.save(to: tmp)
+        let reloaded = Config.load(from: tmp)
+        XCTAssertNil(reloaded.meetingHotkey)
+        XCTAssertNil(reloaded.readClipboardHotkey)
 
         let noAutoCopy = try decode(#"{"autoCopyWhenNoField": false}"#)
         XCTAssertFalse(noAutoCopy.autoCopyWhenNoField)

@@ -2861,6 +2861,7 @@ struct HomeNotetakerView: View {
         let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
         let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
         let spkLabel = doc.resolvedLabel(for: seg.speakerId)
+        let isUnnamed = !isYou && MeetingSpeaker.isUnnamedLabel(spkLabel)
         let color = speakerColor(forLabel: spkLabel, fallbackIndex: spkIdx, isYou: isYou)
         let hovered = hoveredSegmentId == seg.id
         let segProfile = store.speakerProfiles.first {
@@ -2876,11 +2877,13 @@ struct HomeNotetakerView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Circle().fill(color).frame(width: 6, height: 6)
+                    if !isUnnamed {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                    }
                     Menu {
-                        Button("Rename \(spkLabel)…") {
+                        Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
                             editingSpeakerId = seg.speakerId
-                            editingSpeakerName = spkLabel
+                            editingSpeakerName = isUnnamed ? "" : spkLabel
                             highlightedSuggestionIndex = -1
                             speakerFieldFocused = true
                         }
@@ -2903,14 +2906,39 @@ struct HomeNotetakerView: View {
                             store.onCopyText?("\(spkLabel): \(seg.text)")
                         }
                     } label: {
-                        Text(spkLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(color)
+                        if isUnnamed {
+                            HStack(spacing: 4.5) {
+                                Circle()
+                                    .strokeBorder(color.opacity(0.85), lineWidth: 1.4)
+                                    .frame(width: 6, height: 6)
+                                Text(spkLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                if hovered {
+                                    Text("· Name")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(color.opacity(0.85))
+                                }
+                            }
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .strokeBorder(
+                                        color.opacity(hovered ? 0.50 : 0.28),
+                                        style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 2])
+                                    )
+                            )
+                        } else {
+                            Text(spkLabel)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(color)
+                        }
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("Click to rename, filter, or open speaker profile")
+                    .help(isUnnamed ? "Unnamed speaker — click to assign a name" : "Click to rename, filter, or open speaker profile")
 
                     Button {
                         if audioPlayer.isAvailable {

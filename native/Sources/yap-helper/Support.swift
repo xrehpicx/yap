@@ -194,10 +194,10 @@ struct Config: Codable, Equatable {
     var meetingDiarizer = MeetingDiarizerID.nemotron3Rolling.rawValue
     /// Exclude private hold-to-talk dictations made during a meeting from the "You" transcript.
     var meetingExcludeDictation = true
-    /// Optional global shortcut to start/stop meeting recording (e.g. "ctrl+opt+m", "f19").
-    var meetingHotkey: String? = nil
+    /// Optional global shortcut to start/stop meeting recording (e.g. "double:right_option", "f19").
+    var meetingHotkey: String? = "double:right_option"
     /// Optional global shortcut to read the clipboard aloud (or stop reading if active).
-    var readClipboardHotkey: String? = nil
+    var readClipboardHotkey: String? = "right_option"
     /// Optional shortcut that drops an instant timestamped bookmark while a meeting records.
     /// Only intercepted during a live meeting; otherwise the keys reach other apps untouched.
     var meetingBookmarkHotkey: String? = nil
@@ -258,25 +258,17 @@ struct Config: Codable, Equatable {
         meetingASRModel = decode(String.self, forKey: .meetingASRModel, default: meetingASRModel)
         meetingDiarizer = decode(String.self, forKey: .meetingDiarizer, default: meetingDiarizer)
         meetingExcludeDictation = decode(Bool.self, forKey: .meetingExcludeDictation, default: meetingExcludeDictation)
-        if let raw = try? c.decodeIfPresent(String.self, forKey: .meetingHotkey) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            meetingHotkey = trimmed.isEmpty ? nil : trimmed
-        } else {
-            meetingHotkey = nil
-        }
-        if let raw = try? c.decodeIfPresent(String.self, forKey: .readClipboardHotkey) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            readClipboardHotkey = trimmed.isEmpty ? nil : trimmed
-        } else {
-            readClipboardHotkey = nil
-        }
-        func optionalHotkey(_ key: CodingKeys) -> String? {
+        func optionalHotkey(_ key: CodingKeys, default fallback: String? = nil) -> String? {
+            guard c.contains(key) else { return fallback }
+            if (try? c.decodeNil(forKey: key)) == true { return nil }
             guard let raw = try? c.decodeIfPresent(String.self, forKey: key) else { return nil }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        meetingBookmarkHotkey = optionalHotkey(.meetingBookmarkHotkey)
-        meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey)
+        meetingHotkey = optionalHotkey(.meetingHotkey, default: meetingHotkey)
+        readClipboardHotkey = optionalHotkey(.readClipboardHotkey, default: readClipboardHotkey)
+        meetingBookmarkHotkey = optionalHotkey(.meetingBookmarkHotkey, default: meetingBookmarkHotkey)
+        meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
         collabEnabled = decode(Bool.self, forKey: .collabEnabled, default: collabEnabled)
@@ -333,6 +325,12 @@ struct Config: Codable, Equatable {
         {
             for (k, v) in dict { object[k] = v }
         }
+        // Explicitly persist cleared optional hotkeys as `null` so absent-key defaults don't
+        // resurrect a shortcut the user intentionally removed.
+        if meetingHotkey == nil { object["meetingHotkey"] = NSNull() }
+        if readClipboardHotkey == nil { object["readClipboardHotkey"] = NSNull() }
+        if meetingBookmarkHotkey == nil { object["meetingBookmarkHotkey"] = NSNull() }
+        if meetingNoteHotkey == nil { object["meetingNoteHotkey"] = NSNull() }
         Self.writeJSONDictionary(object, to: url)
     }
 
