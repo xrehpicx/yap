@@ -243,7 +243,9 @@ enum MeetingBleedGate {
         )
     }
 
-    private static func estimateLag(
+    /// Uncentered normalized envelope correlation over lags `0...maxLag` (frames). Shared with
+    /// `MeetingMultiMicFusion`; only valid when one signal is known to lead the other (speaker → mic).
+    static func estimateLag(
         micEnv: [Float], sysEnv: [Float], start: Int, end: Int, maxLag: Int
     ) -> (lag: Int, corr: Float) {
         var bestLag = 0
@@ -272,7 +274,10 @@ enum MeetingBleedGate {
         return (bestLag, bestCorr)
     }
 
-    private static func buildRegions(
+    /// Converts a per-frame activity mask into padded, merged regions (drops bursts shorter than
+    /// `minSpeechSeconds`, pads by `speechPadSeconds`, merges gaps under `mergeGapSeconds`).
+    /// Shared with `MeetingMultiMicFusion` so every gate uses identical hysteresis.
+    static func buildRegions(
         from mask: [Bool], totalDuration: Double, config: Config
     ) -> [Region] {
         var raw: [Region] = []

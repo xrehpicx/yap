@@ -1,0 +1,459 @@
+import Foundation
+
+// MARK: - Disk Layout of a Collaborative Multi-Mic Session
+
+/// Everything the out-of-process finalizer needs, read only from disk: `manifest.jsonl`, `mic/`,
+/// `sys/` and validated `peers/<uuid>/` (`peers/<uuid>/sys/` for a peer's call audio).
+struct MeetingCollabSessionLayout {
+    var sessionID: String
+    var title: String
+    var createdAt: String
+    var endedAt: String?
+    var languageMode: MeetingLanguageMode
+    var collab: MeetingCollabInfo
+    var roomTracks: [MeetingFusionTrack]
+    var systemTracks: [MeetingFusionTrack]
+    var exclusions: [MeetingMultiMicFusion.Exclusion]
+    var speakerRenames: [String: String]
+    var peerTimelines: [CollabEpochTimeline]
+
+    var localDeviceId: String { collab.localDeviceId.lowercased() }
+
+    /// A collab session with at least one peer's audio on disk. Solo and plain dual-channel
+    /// sessions (and collab sessions where no peer audio arrived) keep the original pipeline.
+    static func isMultiMicSession(_ sessionDir: URL, events: [MeetingManifestEvent]? = nil) -> Bool {
+        let events = events ?? MeetingStore.readManifest(in: sessionDir)
+        guard events.contains(where: { if case .collabStarted = $0 { return true } else { return false } }) else {
+            return false
+        }
+        if events.contains(where: { if case .peerChunk(let r) = $0 { return r.validatedPeerId != nil } else { return false } }) {
+            return true
+        }
+        return !peerDirectories(in: sessionDir).isEmpty
+    }
+
+    /// `peers/<uuid>/` directories that actually hold WAV audio (non-UUID names are ignored).
+    static func peerDirectories(in sessionDir: URL) -> [(peerId: String, url: URL)] {
+        let root = sessionDir.appendingPathComponent("peers", isDirectory: true)
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return [] }
+        return entries.compactMap { url -> (String, URL)? in
+            let name = url.lastPathComponent
+            guard UUID(uuidString: name) != nil,
+                  let dir = MeetingStore.peerDirectory(sessionDirectory: sessionDir, peerId: name),
+                  hasWAV(in: dir) || hasWAV(in: dir.appendingPathComponent("sys", isDirectory: true))
+            else { return nil }
+            return (name.lowercased(), dir)
+        }.sorted { $0.0 < $1.0 }
+    }
+
+    private static func hasWAV(in dir: URL) -> Bool {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0.lowercased().hasSuffix(".wav") }
+    }
+
+    /// Only `NNNNNN.wav`-style names are accepted from records (never paths from the wire).
+    static func safeChunkFilename(_ raw: String) -> String? {
+        let name = URL(fileURLWithPath: raw).lastPathComponent
+        guard name.range(of: #"^[0-9]{1,9}\.wav$"#, options: .regularExpression) != nil else { return nil }
+        return name
+    }
+
+    static func load(
+        sessionDir: URL,
+        excludeDictationSpans: Bool = true,
+        sampleRate: Double = 16_000
+    ) -> MeetingCollabSessionLayout? {
+        let events = MeetingStore.readManifest(in: sessionDir)
+        var sessionID = sessionDir.lastPathComponent
+        var title = MeetingFormatting.defaultTitle()
+        var createdAt = ISO8601DateFormatter().string(from: Date())
+        var endedAt: String?
+        var languageMode = MeetingLanguageMode.auto
+        var collab: MeetingCollabInfo?
+        var joined: [String: CollabParticipantInfo] = [:]
+        var localChunks: [MeetingChannel: [MeetingChunkRecord]] = [:]
+        var peerChunks: [String: [MeetingChannel: [MeetingChunkRecord]]] = [:]
+        var clockAnchors: [String: [MeetingClockSyncAnchor]] = [:]
+        var muteSpans: [(deviceId: String, start: Double, end: Double)] = []
+        var privateSpans: [(start: Double, end: Double)] = []
+        var renames: [String: String] = [:]
+
+        for ev in events {
+            switch ev {
+            case .sessionStart(let id, let t, let c, _, let lang, _):
+                sessionID = id
+                title = t
+                createdAt = c
+                languageMode = lang
+            case .chunkClosed(let rec):
+                localChunks[rec.channel, default: []].append(rec)
+            case .dictationSpan(let span):
+                if excludeDictationSpans { privateSpans.append((span.startSessionSeconds, span.endSessionSeconds)) }
+            case .speakerRenamed(let spk, let name):
+                renames[spk] = name
+            case .sessionEnd(let end, _):
+                endedAt = end
+            case .collabStarted(let info):
+                collab = info
+            case .peerJoined(let p, let at):
+                guard UUID(uuidString: p.deviceId) != nil else { continue }
+                var copy = p
+                copy.deviceId = p.deviceId.lowercased()
+                if copy.joinedAtSessionSeconds == nil { copy.joinedAtSessionSeconds = at }
+                joined[copy.deviceId] = copy
+            case .peerMuteSpan(let device, let s, let e):
+                muteSpans.append((device.lowercased(), s, e))
+            case .dictationMutedSpan(_, let span):
+                // Any room mic may have heard a private dictation: exclude it from all of them.
+                privateSpans.append((span.startSessionSeconds, span.endSessionSeconds))
+            case .clockSyncAnchor(let a):
+                guard UUID(uuidString: a.peerId) != nil else { continue }
+                clockAnchors[a.peerId.lowercased(), default: []].append(a)
+            case .peerChunk(let rec):
+                guard let pid = rec.validatedPeerId else { continue }
+                peerChunks[pid, default: [:]][rec.channel, default: []].append(rec)
+            case .gap, .peerLeft, .hostHandoff:
+                break
+            }
+        }
+        guard var info = collab else { return nil }
+        if let override = MeetingStore.loadTitleOverride(in: sessionDir) { title = override }
+
+        // Roster: collabStarted participants, updated/extended by peerJoined.
+        var participants = info.participants.map { p -> CollabParticipantInfo in
+            var c = p
+            c.deviceId = p.deviceId.lowercased()
+            return c
+        }
+        for (id, p) in joined {
+            if let i = participants.firstIndex(where: { $0.deviceId == id }) {
+                if participants[i].joinedAtSessionSeconds == nil { participants[i].joinedAtSessionSeconds = p.joinedAtSessionSeconds }
+                if participants[i].displayName.isEmpty { participants[i].displayName = p.displayName }
+            } else {
+                participants.append(p)
+            }
+        }
+        info.participants = participants
+        let localId = info.localDeviceId.lowercased()
+        func name(for device: String) -> String {
+            participants.first { $0.deviceId == device }?.displayName ?? "Mac \(device.prefix(4).uppercased())"
+        }
+
+        // Local tracks (this Mac).
+        var room: [MeetingFusionTrack] = []
+        var system: [MeetingFusionTrack] = []
+        for (channel, sub, kind) in [(MeetingChannel.mic, "mic", MeetingFusionTrack.Kind.room), (.system, "sys", .system)] {
+            let dir = sessionDir.appendingPathComponent(sub, isDirectory: true)
+            if let piece = localPiece(directory: dir, records: localChunks[channel] ?? [], sampleRate: sampleRate) {
+                let track = MeetingFusionTrack(
+                    id: "\(sub):\(localId)", kind: kind, ownerDeviceId: localId,
+                    displayName: kind == .room ? name(for: localId) : "Call audio (\(name(for: localId)))",
+                    pieces: [piece])
+                if kind == .room { room.append(track) } else { system.append(track) }
+            }
+        }
+
+        // Peer tracks: per-epoch clock fits, chunk files streamed from validated `peers/<uuid>/`.
+        var timelines: [CollabEpochTimeline] = []
+        var peerIds = Set(peerChunks.keys)
+        for (pid, _) in peerDirectories(in: sessionDir) { peerIds.insert(pid) }
+        for pid in peerIds.sorted() where pid != localId {
+            guard let peerDir = MeetingStore.peerDirectory(sessionDirectory: sessionDir, peerId: pid) else { continue }
+            let joinedAt = participants.first { $0.deviceId == pid }?.joinedAtSessionSeconds ?? 0
+            for (channel, kind) in [(MeetingChannel.mic, MeetingFusionTrack.Kind.room), (.system, .system)] {
+                let dir = channel == .system ? peerDir.appendingPathComponent("sys", isDirectory: true) : peerDir
+                let records = peerChunks[pid]?[channel] ?? []
+                var pieces: [MeetingFusionTrack.Piece] = []
+                if records.isEmpty {
+                    // Audio arrived without records: lay it out from the join time on the nominal clock.
+                    let src = MeetingChunkedWAVSampleSource.scanning(directory: dir)
+                    if src.sampleCount > 0 {
+                        pieces.append(.init(source: src, sessionStartSeconds: joinedAt, secondsPerSample: 1.0 / sampleRate))
+                    }
+                } else {
+                    let timeline = CollabEpochTimeline.build(
+                        deviceId: pid, channel: channel, chunks: records, clockAnchors: clockAnchors[pid] ?? [],
+                        sampleRate: sampleRate, fallbackStartSessionSeconds: joinedAt)
+                    timelines.append(timeline)
+                    for epoch in timeline.epochs {
+                        let chunks = epoch.chunks.compactMap { rec -> MeetingChunkedWAVSampleSource.Chunk? in
+                            guard let fname = safeChunkFilename(rec.filename) else { return nil }
+                            let url = dir.appendingPathComponent(fname)
+                            let frames = MeetingChunkedWAVSampleSource.frameCount(of: url)
+                            guard frames > 0 else { return nil }
+                            return .init(url: url, startIndex: rec.startSampleIndex - epoch.startSampleIndex, frames: frames)
+                        }
+                        let src = MeetingChunkedWAVSampleSource(chunks: chunks)
+                        guard src.sampleCount > 0 else { continue }
+                        pieces.append(.init(
+                            source: src,
+                            sessionStartSeconds: epoch.sessionSeconds(forSampleIndex: epoch.startSampleIndex),
+                            secondsPerSample: epoch.sampleToSession.slope))
+                    }
+                }
+                guard !pieces.isEmpty else { continue }
+                let sub = channel == .system ? "sys" : "mic"
+                let track = MeetingFusionTrack(
+                    id: "\(sub):\(pid)", kind: kind, ownerDeviceId: pid,
+                    displayName: kind == .room ? name(for: pid) : "Call audio (\(name(for: pid)))",
+                    pieces: pieces)
+                if kind == .room { room.append(track) } else { system.append(track) }
+            }
+        }
+
+        var exclusions: [MeetingMultiMicFusion.Exclusion] = privateSpans.map {
+            .init(trackIds: nil, startSeconds: $0.start, endSeconds: $0.end)
+        }
+        for span in muteSpans {
+            let ids = Set(room.filter { $0.ownerDeviceId == span.deviceId }.map(\.id))
+            guard !ids.isEmpty else { continue }
+            exclusions.append(.init(trackIds: ids, startSeconds: span.start, endSeconds: span.end))
+        }
+
+        return MeetingCollabSessionLayout(
+            sessionID: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
+            languageMode: languageMode, collab: info, roomTracks: room, systemTracks: system,
+            exclusions: exclusions, speakerRenames: renames, peerTimelines: timelines)
+    }
+
+    /// This Mac's own `mic/` or `sys/` chunks, mapped through the chunk anchors (OLS, unclamped).
+    private static func localPiece(directory: URL, records: [MeetingChunkRecord], sampleRate: Double) -> MeetingFusionTrack.Piece? {
+        var chunks: [MeetingChunkedWAVSampleSource.Chunk] = []
+        for rec in records {
+            guard let fname = safeChunkFilename(rec.filename) else { continue }
+            let url = directory.appendingPathComponent(fname)
+            let frames = MeetingChunkedWAVSampleSource.frameCount(of: url)
+            if frames > 0 { chunks.append(.init(url: url, startIndex: rec.startSampleIndex, frames: frames)) }
+        }
+        let source = chunks.isEmpty
+            ? MeetingChunkedWAVSampleSource.scanning(directory: directory)
+            : MeetingChunkedWAVSampleSource(chunks: chunks)
+        guard source.sampleCount > 0 else { return nil }
+        let anchors = records.flatMap(\.anchors)
+        let fit = CollabLinearFit.fit(
+            xs: anchors.map { Double($0.sampleIndex) }, ys: anchors.map(\.sessionSeconds), nominalSlope: 1.0 / sampleRate)
+            ?? CollabLinearFit(meanX: 0, meanY: 0, slope: 1.0 / sampleRate)
+        return .init(source: source, sessionStartSeconds: fit.y(atX: 0), secondsPerSample: fit.slope)
+    }
+
+    /// Fine acoustic stage: estimates each peer room mic's constant device latency against this
+    /// Mac's mic (median over speech windows) and applies it when confident (|lag| ≤ 250 ms).
+    mutating func refineDeviceLags(windowSeconds: Double = 8, maxWindows: Int = 10) {
+        guard let reference = roomTracks.first(where: { $0.ownerDeviceId == localDeviceId }),
+              let r0 = reference.startSessionSeconds, let r1 = reference.endSessionSeconds
+        else { return }
+        for i in roomTracks.indices where roomTracks[i].ownerDeviceId != localDeviceId {
+            guard let p0 = roomTracks[i].startSessionSeconds, let p1 = roomTracks[i].endSessionSeconds else { continue }
+            let s = max(r0, p0)
+            let e = min(r1, p1)
+            guard e - s >= windowSeconds else { continue }
+            let available = Int((e - s) / windowSeconds)
+            let count = min(maxWindows, available)
+            let stride = (e - s - windowSeconds) / Double(max(1, count - 1))
+            var windows: [(reference: [Float], other: [Float])] = []
+            for k in 0..<count {
+                let t = s + Double(k) * (count > 1 ? stride : 0)
+                windows.append((
+                    reference.readSessionRange(startSeconds: t, endSeconds: t + windowSeconds),
+                    roomTracks[i].readSessionRange(startSeconds: t, endSeconds: t + windowSeconds)))
+            }
+            if let lag = CollabAcousticRoomCheck.estimateDeviceLag(windows: windows), abs(lag.lagSeconds) <= 0.25 {
+                roomTracks[i].lagCorrectionSeconds += lag.lagSeconds
+                Log.info("meeting collab: \(roomTracks[i].id) device lag \(String(format: "%.1f", lag.lagSeconds * 1000)) ms over \(lag.windowsUsed) windows")
+            }
+        }
+    }
+
+    /// Room participants with their Voice IDs from `voiceprints.json`: this Mac's own Voice ID for
+    /// the local device, and synced / same-named profiles for peers.
+    func participants(voiceprintEntries entries: [SpeakerVoiceprintStore.Entry]) -> [MeetingMultiMicFusion.RoomParticipant] {
+        var devices = collab.participants.map(\.deviceId)
+        for t in roomTracks { if let o = t.ownerDeviceId, !devices.contains(o) { devices.append(o) } }
+        return devices.map { device in
+            let name = collab.participants.first { $0.deviceId == device }?.displayName ?? "Mac \(device.prefix(4).uppercased())"
+            var vectors: [[Float]] = []
+            let matches: [SpeakerVoiceprintStore.Entry]
+            if device == localDeviceId {
+                matches = SpeakerVoiceprintStore.selfEntry(in: entries).map { [$0] } ?? []
+            } else {
+                matches = entries.filter { e in
+                    !e.isSelfProfile && (e.name.caseInsensitiveCompare(name) == .orderedSame
+                        || e.samples.contains { $0.syncedFrom?.caseInsensitiveCompare(name) == .orderedSame })
+                }
+            }
+            for e in matches where e.hasVoiceprint {
+                if !e.centroid.isEmpty { vectors.append(e.centroid) }
+                vectors.append(contentsOf: e.samples.map(\.embedding).filter { !$0.isEmpty })
+            }
+            return .init(deviceId: device, displayName: name, voiceprints: vectors)
+        }
+    }
+}
+
+// MARK: - Multi-Mic Playback (shared by finalize and lazy UI regeneration)
+
+extension MeetingMultiMicFusion {
+    /// Re-runs the (model-free) DSP analysis from disk and streams the crossfaded multi-mic mix to
+    /// `audio.m4a`. Used whenever a collab session's playback file must be (re)built, so the UI's
+    /// lazy regeneration never overwrites a room mix with a host-only mix.
+    @discardableResult
+    static func writePlaybackAudio(in sessionDir: URL, config: Config = .default) -> URL? {
+        guard var layout = MeetingCollabSessionLayout.load(sessionDir: sessionDir) else { return nil }
+        layout.refineDeviceLags()
+        guard let grid = makeGrid(tracks: layout.roomTracks + layout.systemTracks, config: config) else { return nil }
+        let analysis = analyze(
+            room: layout.roomTracks, system: layout.systemTracks, grid: grid,
+            exclusions: layout.exclusions, config: config)
+        return writePlaybackAudio(in: sessionDir, room: layout.roomTracks, system: layout.systemTracks, analysis: analysis, config: config)
+    }
+
+    @discardableResult
+    static func writePlaybackAudio(
+        in sessionDir: URL,
+        room: [MeetingFusionTrack],
+        system: [MeetingFusionTrack],
+        analysis: Analysis,
+        config: Config = .default
+    ) -> URL? {
+        guard let writer = MeetingPlaybackAudioWriter(sessionDir: sessionDir, sampleRate: config.sampleRate) else { return nil }
+        do {
+            try renderPlaybackMix(room: room, system: system, analysis: analysis, config: config) { block in
+                try writer.append(block)
+            }
+        } catch {
+            Log.info("meeting collab: playback mix failed: \(error.localizedDescription)")
+        }
+        return writer.finish()
+    }
+}
+
+// MARK: - Out-of-Process Finalizer Entry Point
+
+extension MeetingFinalizer {
+    /// Finalizes a collaborative multi-Mac room meeting entirely from disk and writes
+    /// `transcript.json` / `.md` / `.rttm`, `embeddings.json` and the crossfaded `audio.m4a`.
+    ///
+    /// Providers default to the production Core ML stack and are injectable for deterministic tests.
+    static func processMultiMicSession(
+        at sessionDir: URL,
+        options: Options = Options(),
+        asr: MeetingASRProvider? = nil,
+        embedder: MeetingEmbeddingProvider? = nil,
+        diarizer: MeetingDiarizationProvider? = nil,
+        useDefaultProviders: Bool = true,
+        voiceprintRoot: URL? = nil,
+        fusionConfig: MeetingMultiMicFusion.Config = .default,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> MeetingTranscriptDocument {
+        let totalStart = Date()
+        guard var layout = MeetingCollabSessionLayout.load(
+            sessionDir: sessionDir, excludeDictationSpans: options.excludeDictationSpans)
+        else {
+            throw NSError(domain: "Yap", code: 41, userInfo: [NSLocalizedDescriptionKey: "Not a collaborative room meeting."])
+        }
+        progress?("Aligning \(layout.roomTracks.count) room mics…")
+        layout.refineDeviceLags()
+
+        let asrProvider: MeetingASRProvider = asr ?? MeetingASRRunnerProvider(engine: options.asrEngine, computeUnits: options.computeUnits)
+        let embedProvider: MeetingEmbeddingProvider? = embedder ?? (useDefaultProviders ? MeetingWeSpeakerEmbeddingProvider() : nil)
+        let diarizeProvider: MeetingDiarizationProvider? = diarizer
+            ?? (useDefaultProviders ? MeetingDiarizerRunnerProvider(engine: options.diarizerEngine, computeUnits: options.computeUnits) : nil)
+
+        let voiceRoot = voiceprintRoot ?? sessionDir.deletingLastPathComponent()
+        let entries = SpeakerVoiceprintStore.load(root: voiceRoot)
+        let participants = layout.participants(voiceprintEntries: entries)
+
+        var doc = MeetingTranscriptDocument(
+            id: layout.sessionID, title: layout.title, createdAt: layout.createdAt, endedAt: layout.endedAt,
+            status: .completed, captureMode: layout.systemTracks.isEmpty ? .singleMic : .dualChannel,
+            languageMode: layout.languageMode, collab: layout.collab)
+
+        guard let grid = MeetingMultiMicFusion.makeGrid(tracks: layout.roomTracks + layout.systemTracks, config: fusionConfig) else {
+            try MeetingStore.saveTranscript(doc, in: sessionDir)
+            return doc
+        }
+        progress?("Analyzing room mics & call audio…")
+        let analysis = MeetingMultiMicFusion.analyze(
+            room: layout.roomTracks, system: layout.systemTracks, grid: grid,
+            exclusions: layout.exclusions, config: fusionConfig)
+        let result = try await MeetingMultiMicFusion.transcribe(
+            room: layout.roomTracks, system: layout.systemTracks, analysis: analysis,
+            participants: participants, exclusions: layout.exclusions,
+            asr: asrProvider, embedder: embedProvider, diarizer: diarizeProvider,
+            config: fusionConfig, progress: progress)
+
+        // Transcript time 0 = earliest audio captured anywhere in the room, so the playback file
+        // and the words share one clock (pre-origin peer audio is shifted, never dropped).
+        let shift = min(0, grid.originSeconds)
+        let words = result.words.map { w -> MeetingTimedWord in
+            var c = w
+            c.start -= shift
+            c.end -= shift
+            return c
+        }
+
+        let localSpeaker = MeetingMultiMicFusion.speakerId(forDevice: layout.localDeviceId)
+        let attrStart = Date()
+        var (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+            from: words, speakerLabels: result.speakerLabels, speakerEmbeddings: result.speakerEmbeddings,
+            youSpeakerId: localSpeaker, config: options.attributionConfig)
+        for i in speakers.indices {
+            if let device = result.speakerDevices[speakers[i].id] {
+                speakers[i].deviceId = device
+                speakers[i].participantId = device
+            }
+            speakers[i] = speakers[i].resolvingIsYou(localDeviceId: layout.localDeviceId)
+        }
+        let attrSeconds = Date().timeIntervalSince(attrStart)
+
+        // Voiceprint auto-naming for guests & call speakers (participants are already named).
+        var renames = layout.speakerRenames
+        var unnamed: [String: [Float]] = [:]
+        for spk in speakers where spk.deviceId == nil {
+            if let e = spk.embedding, !e.isEmpty { unnamed[spk.id] = e }
+        }
+        if !unnamed.isEmpty {
+            let selfless = entries.filter { !$0.isSelfProfile }
+            for (spkId, name) in SpeakerVoiceprintStore.match(embeddings: unnamed, against: selfless) where renames[spkId] == nil {
+                renames[spkId] = name
+            }
+        }
+        doc.speakerRenames = renames
+        for i in speakers.indices { if let r = renames[speakers[i].id] { speakers[i].displayName = r } }
+        for i in segments.indices { if let r = renames[segments[i].speakerId] { segments[i].speakerLabel = r } }
+        doc.speakers = speakers
+        doc.segments = segments
+
+        let total = Date().timeIntervalSince(totalStart)
+        var metrics = MeetingQualityMetadata()
+        metrics.durationSeconds = grid.durationSeconds
+        metrics.processingSeconds = total
+        metrics.asrSeconds = max(0, result.asrSeconds)
+        metrics.diarizationSeconds = result.diarizationSeconds
+        metrics.attributionSeconds = attrSeconds
+        metrics.rtfx = total > 0 ? grid.durationSeconds / total : 0
+        metrics.peakMemoryMB = ProcessMemory.peakPhysicalFootprintMB()
+        metrics.wordCount = words.count
+        metrics.speakerCount = speakers.count
+        metrics.overlapWordRatio = words.isEmpty ? 0 : Double(words.filter(\.isOverlap).count) / Double(words.count)
+        let activeRoomFrames = analysis.room.reduce(0) { $0 + $1.bleedMask.filter { $0 }.count + $1.activeMask.filter { $0 }.count }
+        let bleedFrames = analysis.room.reduce(0) { $0 + $1.bleedMask.filter { $0 }.count }
+        metrics.bleedSuppressedRatio = activeRoomFrames > 0 ? Double(bleedFrames) / Double(activeRoomFrames) : 0
+        metrics.excludedDictationSeconds = layout.exclusions.filter { $0.trackIds == nil }.reduce(0.0) { $0 + max(0, $1.endSeconds - $1.startSeconds) }
+        metrics.asrEngine = (options.asrEngine.isNativeCoreML ? options.asrEngine : .fluidPro).rawValue
+        metrics.diarizerEngine = options.diarizerEngine.rawValue
+        metrics.captureMode = doc.captureMode
+        doc.metrics = metrics
+
+        try MeetingStore.saveTranscript(doc, in: sessionDir)
+        MeetingStore.saveSpeakerEmbeddings(result.speakerEmbeddings, in: sessionDir)
+        if !doc.segments.isEmpty || analysis.room.contains(where: { !$0.regions.isEmpty }) {
+            progress?("Saving room audio mix…")
+            MeetingMultiMicFusion.writePlaybackAudio(
+                in: sessionDir, room: layout.roomTracks, system: layout.systemTracks,
+                analysis: analysis, config: fusionConfig)
+        }
+        return doc
+    }
+}

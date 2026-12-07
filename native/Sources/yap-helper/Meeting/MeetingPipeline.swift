@@ -1416,26 +1416,8 @@ enum MeetingASRRunner {
         switch engine {
         case .fluidPro, .parakeetV3, .parakeetUltra, .parakeetV2:
             let manager = try await loadTDTManager(engine: engine, computeUnits: computeUnits, progress: progress)
-            let chunks = splitAtQuietValleys(audio, maxChunkSeconds: 28.0, searchSeconds: 6.0)
-            var allWords: [MeetingWord] = []
-
-            for (idx, chunk) in chunks.enumerated() {
-                guard hasSpeechEnergy(chunk.samples) else { continue }
-                if chunks.count > 1 && idx % 4 == 0 {
-                    progress?("Transcribing chunk \(idx + 1)/\(chunks.count)…")
-                }
-                var padded = chunk.samples
-                if padded.count < sr {
-                    padded.append(contentsOf: [Float](repeating: 0, count: sr - padded.count))
-                }
-                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-                let res = try await manager.transcribe(padded, decoderState: &state)
-                let chunkWords = extractWords(
-                    from: res, offsetSeconds: chunk.offsetSeconds,
-                    chunkDuration: Double(chunk.samples.count) / Double(sr),
-                    channel: channel, speakerId: speakerId)
-                allWords.append(contentsOf: chunkWords)
-            }
+            let allWords = try await transcribeTDT(
+                audio: audio, manager: manager, channel: channel, speakerId: speakerId, progress: progress)
             return (allWords, Date().timeIntervalSince(t0))
 
         case .nemotronLite:
@@ -1581,7 +1563,39 @@ enum MeetingASRRunner {
         return manager
     }
 
-    private static func loadTDTManager(
+    /// Transcribes with an already-loaded TDT manager (lets multi-mic finalization load the model
+    /// once instead of once per owned speech region).
+    static func transcribeTDT(
+        audio: [Float],
+        manager: AsrManager,
+        channel: MeetingChannel,
+        speakerId: String,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> [MeetingWord] {
+        guard !audio.isEmpty else { return [] }
+        let chunks = splitAtQuietValleys(audio, maxChunkSeconds: 28.0, searchSeconds: 6.0)
+        var allWords: [MeetingWord] = []
+        for (idx, chunk) in chunks.enumerated() {
+            guard hasSpeechEnergy(chunk.samples) else { continue }
+            if chunks.count > 1 && idx % 4 == 0 {
+                progress?("Transcribing chunk \(idx + 1)/\(chunks.count)…")
+            }
+            var padded = chunk.samples
+            if padded.count < sr {
+                padded.append(contentsOf: [Float](repeating: 0, count: sr - padded.count))
+            }
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            let res = try await manager.transcribe(padded, decoderState: &state)
+            let chunkWords = extractWords(
+                from: res, offsetSeconds: chunk.offsetSeconds,
+                chunkDuration: Double(chunk.samples.count) / Double(sr),
+                channel: channel, speakerId: speakerId)
+            allWords.append(contentsOf: chunkWords)
+        }
+        return allWords
+    }
+
+    static func loadTDTManager(
         engine: MeetingASREngineID,
         computeUnits: MLComputeUnits,
         progress: (@Sendable (String) -> Void)?
@@ -2016,7 +2030,7 @@ enum MeetingFinalizer {
                 break
             case .collabStarted, .peerJoined, .peerLeft, .hostHandoff, .peerMuteSpan,
                  .dictationMutedSpan, .clockSyncAnchor, .peerChunk:
-                // Collaborative-room events are merged by the room pipeline (Phase 3).
+                // Collaborative-room events are handled by `processMultiMicSession`.
                 break
             }
         }
@@ -2026,6 +2040,12 @@ enum MeetingFinalizer {
 
         var resolvedOpts = options
         resolvedOpts.languageMode = languageMode
+
+        // Collaborative multi-Mac rooms with peer audio on disk take the multi-mic fusion path;
+        // solo single-mic and dual-channel sessions continue below, untouched.
+        if MeetingCollabSessionLayout.isMultiMicSession(sessionDir, events: events) {
+            return try await processMultiMicSession(at: sessionDir, options: resolvedOpts, progress: progress)
+        }
 
         // Load 16 kHz mono Int16 WAV chunks directly into single preallocated Float buffers
         // (zero temporary concatenated WAV files, zero AudioConverter double-buffering).
@@ -2150,6 +2170,15 @@ enum MeetingFinalizer {
     /// (used by `yap-helper speaker-embed` when adding a recorded voice signature sample).
     static func extractVoiceprintEmbedding(fromWAV wavURL: URL) async throws -> [Float] {
         let samples = try PCM16WAVFile.readFloats(from: wavURL)
+        return try await extractVoiceprintEmbedding(fromSamples: samples)
+    }
+
+    /// Same as `extractVoiceprintEmbedding(fromWAV:)` for in-memory 16 kHz audio. Pass a prepared
+    /// `manager` to embed many clips (multi-mic turn verification) without reloading WeSpeaker.
+    static func extractVoiceprintEmbedding(
+        fromSamples samples: [Float],
+        manager existingManager: OfflineDiarizerManager? = nil
+    ) async throws -> [Float] {
         let dur = Double(samples.count) / 16_000.0
         guard dur >= 1.5 else {
             throw NSError(
@@ -2161,8 +2190,13 @@ enum MeetingFinalizer {
                 domain: "Yap", code: 22,
                 userInfo: [NSLocalizedDescriptionKey: "No clear speech detected in the voice sample. Check your microphone and try again."])
         }
-        let embedManager = OfflineDiarizerManager(config: .default)
-        try await embedManager.prepareModels()
+        let embedManager: OfflineDiarizerManager
+        if let existingManager {
+            embedManager = existingManager
+        } else {
+            embedManager = OfflineDiarizerManager(config: .default)
+            try await embedManager.prepareModels()
+        }
         let embs = try await embedManager.embedSpans(
             audioSource: ArrayAudioSampleSource(samples: samples),
             spans: [0.0..<min(dur, 12.0)])

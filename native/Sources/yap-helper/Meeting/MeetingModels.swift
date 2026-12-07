@@ -533,6 +533,11 @@ struct MeetingTimeAnchor: Codable, Equatable, Sendable {
     let hostTime: UInt64
     /// Seconds elapsed since session start on the master monotonic clock.
     let sessionSeconds: Double
+    /// Collaborative rooms: the capturing Mac's monotonic clock in **nanoseconds** (never raw mach
+    /// ticks, whose timebase differs between Intel and Apple Silicon). Set on `peerChunk` anchors so
+    /// `CollabEpochTimeline` can chain peer sample → peer ns → host session seconds. Nil for solo
+    /// meetings (omitted from JSON, so older files stay byte-identical).
+    var monotonicNanos: UInt64? = nil
 }
 
 /// Linear-regression mapper from a channel's cumulative sample index to the master session clock.
@@ -616,6 +621,10 @@ struct MeetingChunkRecord: Codable, Equatable, Sendable {
     /// Collaborative rooms: the device id of the peer Mac that captured this chunk (nil = this Mac).
     /// Arrives off the wire, so read it through `validatedPeerId` before touching the filesystem.
     var peerId: String? = nil
+    /// Collaborative rooms: capture epoch for this peer track. A new epoch starts whenever the peer
+    /// reconnects, hits a capture gap, or switches input device, and each epoch gets its own clock
+    /// fit (nil = infer epochs from sample-index/clock discontinuities).
+    var trackEpoch: Int? = nil
 
     /// `peerId` lowercased, but only when it is a real UUID; anything else is ignored.
     var validatedPeerId: String? {
@@ -646,13 +655,21 @@ struct MeetingCollabInfo: Codable, Equatable, Sendable {
     var role: CollabRole
 }
 
-/// A clock-offset measurement between this Mac and a peer, for Phase 2 alignment.
+/// A clock-offset measurement between the host Mac and a peer (see `CollabClockSync`).
+///
+/// Sign convention (unit-tested): **`t_host = t_peer + offset`**, i.e. `offsetSeconds` is host
+/// clock minus peer clock.
 struct MeetingClockSyncAnchor: Codable, Equatable, Sendable {
     var peerId: String
-    /// Peer clock minus host clock, in seconds.
+    /// Host clock minus peer clock, in seconds (`t_host = t_peer + offsetSeconds`).
     var offsetSeconds: Double
     var roundTripSeconds: Double
+    /// Host session seconds at the moment of the measurement (midpoint of the exchange).
     var sessionSeconds: Double
+    /// Peer monotonic nanoseconds at the measurement midpoint (pairs with `sessionSeconds`).
+    var peerMonotonicNanos: UInt64? = nil
+    /// Exact signed offset in nanoseconds (`t_host_ns = t_peer_ns + offsetNanos`).
+    var offsetNanos: Int64? = nil
 }
 
 enum MeetingManifestEvent: Codable, Equatable, Sendable {
@@ -1198,6 +1215,12 @@ enum MeetingStore {
             {
                 return wavURL
             }
+        }
+
+        // Collaborative rooms: rebuild the crossfaded multi-mic mix (all room mics + call audio),
+        // never a host-only mix over the room recording.
+        if MeetingCollabSessionLayout.isMultiMicSession(sessionDir) {
+            return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir)
         }
 
         let mic = micSamples ?? (try? PCM16WAVFile.loadChunksDirectly(in: sessionDir.appendingPathComponent("mic", isDirectory: true))) ?? []

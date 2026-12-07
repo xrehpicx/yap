@@ -1,5 +1,8 @@
 import Foundation
 
+/// A word with session-clock timing, speaker and channel (the unit every fusion stage exchanges).
+typealias MeetingTimedWord = MeetingWord
+
 /// Dense frame-level speaker probability matrix (`frameCount × speakerIDs.count`, frame-major).
 struct SpeakerProbabilityMatrix: Sendable {
     let speakerIDs: [String]
@@ -336,6 +339,108 @@ enum MeetingSpeakerAttribution {
                     fused[i].isOverlap = true
                     fused[j].isOverlap = true
                 }
+            }
+        }
+        return fused
+    }
+
+    /// One transcribed capture track for N-way fusion (`fuseMultiChannel`).
+    struct FusionTrack: Sendable {
+        var trackId: String
+        var speakerId: String
+        var words: [MeetingTimedWord]
+        /// Mean voice-band SNR (dB) of the track's owned speech: higher-SNR tracks win echo ties.
+        var meanSNR: Float
+    }
+
+    /// Fuses words from N room mics (+ system audio) into one chronological transcript.
+    ///
+    /// - Echo dedup: a word on a lower-SNR track is dropped only when it belongs to a **run of
+    ///   ≥ `minEchoRun` consecutive normalized tokens** that also appears, in order and each within
+    ///   `±echoWindowSeconds`, on a higher-SNR track. A single coinciding token ("yeah", "right") is
+    ///   real overlapping speech far more often than bleed, so it is kept.
+    /// - Overlap: words from distinct speakers that overlap in time get `isOverlap = true`.
+    static func fuseMultiChannel(
+        tracks: [(trackId: String, speakerId: String, words: [MeetingTimedWord], meanSNR: Float)],
+        echoWindowSeconds: Double = 0.35,
+        minEchoRun: Int = 2
+    ) -> [MeetingTimedWord] {
+        fuseMultiChannel(
+            tracks: tracks.map { FusionTrack(trackId: $0.trackId, speakerId: $0.speakerId, words: $0.words, meanSNR: $0.meanSNR) },
+            echoWindowSeconds: echoWindowSeconds, minEchoRun: minEchoRun)
+    }
+
+    static func fuseMultiChannel(
+        tracks: [FusionTrack],
+        echoWindowSeconds: Double = 0.35,
+        minEchoRun: Int = 2
+    ) -> [MeetingTimedWord] {
+        let run = max(2, minEchoRun)
+        // Highest SNR first (stable on trackId so the result never depends on input order).
+        let ordered = tracks.map { t -> FusionTrack in
+            var c = t
+            c.words.sort { $0.start < $1.start }
+            return c
+        }.sorted {
+            if $0.meanSNR != $1.meanSNR { return $0.meanSNR > $1.meanSNR }
+            return $0.trackId < $1.trackId
+        }
+        let tokens = ordered.map { $0.words.map { normalizeToken($0.text) } }
+        var keep = ordered.map { [Bool](repeating: true, count: $0.words.count) }
+
+        for lo in ordered.indices {
+            let lw = ordered[lo].words
+            let lt = tokens[lo]
+            guard lw.count >= run else { continue }
+            for hi in 0..<lo {
+                let hw = ordered[hi].words
+                let ht = tokens[hi]
+                guard hw.count >= run else { continue }
+                var j0 = 0
+                for i in lw.indices where !lt[i].isEmpty {
+                    // Advance the window start on the (sorted) reference track.
+                    while j0 < hw.count, hw[j0].start < lw[i].start - echoWindowSeconds { j0 += 1 }
+                    var j = j0
+                    while j < hw.count, hw[j].start <= lw[i].start + echoWindowSeconds {
+                        if ht[j] == lt[i] {
+                            var k = 0
+                            while i + k < lw.count, j + k < hw.count,
+                                  !lt[i + k].isEmpty, lt[i + k] == ht[j + k],
+                                  abs(lw[i + k].start - hw[j + k].start) <= echoWindowSeconds
+                            {
+                                k += 1
+                            }
+                            if k >= run {
+                                for m in 0..<k { keep[lo][i + m] = false }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+
+        var fused: [MeetingTimedWord] = []
+        for t in ordered.indices {
+            for (i, w) in ordered[t].words.enumerated() where keep[t][i] {
+                var copy = w
+                copy.isOverlap = false
+                fused.append(copy)
+            }
+        }
+        fused.sort { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            if a.speakerId != b.speakerId { return a.speakerId < b.speakerId }
+            return a.end < b.end
+        }
+        for i in fused.indices {
+            var j = i + 1
+            while j < fused.count, fused[j].start < fused[i].end {
+                if fused[i].speakerId != fused[j].speakerId {
+                    fused[i].isOverlap = true
+                    fused[j].isOverlap = true
+                }
+                j += 1
             }
         }
         return fused
