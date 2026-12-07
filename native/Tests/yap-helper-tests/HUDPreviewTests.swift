@@ -15,6 +15,8 @@ final class HUDPreviewTests: XCTestCase {
             ("hands-free", .listening(handsFree: true)),
             ("hands-free-meeting", .listening(handsFree: true, canSwitchToMeeting: true)),
             ("transcribing", .transcribing),
+            ("speaking", .speaking(paused: false, rate: 1.0)),
+            ("speaking-paused-fast", .speaking(paused: true, rate: 1.5)),
             ("copied", .message(symbol: "doc.on.clipboard.fill", title: "Copied", detail: "⌘V to paste")),
             ("no-speech", .message(symbol: "waveform.slash", title: "Didn’t catch that")),
         ]

@@ -203,11 +203,15 @@ final class HotkeyMonitor {
     let specs: [HotkeySpec]
     /// Optional separate hotkey that toggles Meeting Recording start/stop.
     let meetingSpec: HotkeySpec?
+    /// Optional separate hotkey that starts reading clipboard aloud or stops active narration.
+    let readClipboardSpec: HotkeySpec?
     /// Called with the hotkey that was pressed, and later with the same one when it is released.
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
     /// Called when `meetingSpec` is pressed to start or stop a meeting recording.
     var onMeetingToggle: (() -> Void)?
+    /// Called when `readClipboardSpec` is pressed to read the clipboard or stop narration.
+    var onReadClipboardToggle: (() -> Void)?
     /// A different key was pressed while a modifier-only hotkey was held.
     var onOtherKey: (() -> Void)?
     /// Escape was pressed. Return true to swallow it.
@@ -224,11 +228,15 @@ final class HotkeyMonitor {
     private var meetingHeldKeyCode: Int64?
     private var meetingHeldMouseButton: Int64?
     private var meetingModifierPending = false
+    /// Active key/mouse/modifier tracking for `readClipboardSpec`, kept independent from dictation/meeting.
+    private var readClipboardHeldKeyCode: Int64?
+    private var readClipboardHeldMouseButton: Int64?
+    private var readClipboardModifierPending = false
     /// The modifiers down at the last flagsChanged event.
     private var lastPressed: UInt64 = 0
     private var swallowSpaceUp = false
 
-    init(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil) {
+    init(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil) {
         precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
         self.specs = specs
         // Never allow meetingSpec to duplicate a dictation hotkey.
@@ -236,6 +244,15 @@ final class HotkeyMonitor {
             self.meetingSpec = meetingSpec
         } else {
             self.meetingSpec = nil
+        }
+        // Never allow readClipboardSpec to duplicate a dictation or meeting hotkey.
+        if let readClipboardSpec,
+            !specs.contains(where: { $0.sameKeys(as: readClipboardSpec) }),
+            self.meetingSpec.map({ !$0.sameKeys(as: readClipboardSpec) }) ?? true
+        {
+            self.readClipboardSpec = readClipboardSpec
+        } else {
+            self.readClipboardSpec = nil
         }
     }
 
@@ -258,7 +275,10 @@ final class HotkeyMonitor {
             (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
         // Mouse buttons are watched only when one is a hotkey, so clicks never pass through Yap otherwise.
-        if specs.contains(where: { $0.mouseButton != nil }) || meetingSpec?.mouseButton != nil {
+        if specs.contains(where: { $0.mouseButton != nil })
+            || meetingSpec?.mouseButton != nil
+            || readClipboardSpec?.mouseButton != nil
+        {
             mask |= (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
         }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
@@ -298,6 +318,9 @@ final class HotkeyMonitor {
         meetingHeldKeyCode = nil
         meetingHeldMouseButton = nil
         meetingModifierPending = false
+        readClipboardHeldKeyCode = nil
+        readClipboardHeldMouseButton = nil
+        readClipboardModifierPending = false
         lastPressed = 0
         swallowSpaceUp = false
         swallowedFnDown = false
@@ -312,6 +335,9 @@ final class HotkeyMonitor {
             meetingHeldKeyCode = nil
             meetingHeldMouseButton = nil
             meetingModifierPending = false
+            readClipboardHeldKeyCode = nil
+            readClipboardHeldMouseButton = nil
+            readClipboardModifierPending = false
             lastPressed = 0
             // If macOS disabled the tap while the hotkey was held and we missed the release,
             // check the real HID state so the microphone is never left stuck recording.
@@ -368,6 +394,14 @@ final class HotkeyMonitor {
                     }
                 }
             }
+            if readClipboardModifierPending, let readClipboardSpec, readClipboardSpec.isModifierOnly {
+                if !readClipboardSpec.modifiersMatch(event.flags) {
+                    readClipboardModifierPending = false
+                    if !pressedMore {
+                        onReadClipboardToggle?()
+                    }
+                }
+            }
             // Only a modifier going down starts a take. Adding ⌥ to a held ⌃ moves on to a ⌃⌥ hotkey,
             // but letting go of ⌥ in ⌃⌥ must not start a ⌃ one.
             guard pressedMore else { return shouldSwallowFn }
@@ -380,17 +414,32 @@ final class HotkeyMonitor {
                 }
             } else if held == nil, let meetingSpec, meetingSpec.isModifierOnly, meetingSpec.modifiersMatch(event.flags) {
                 meetingModifierPending = true
+            } else if held == nil, let readClipboardSpec, readClipboardSpec.isModifierOnly,
+                readClipboardSpec.modifiersMatch(event.flags)
+            {
+                readClipboardModifierPending = true
             }
             return shouldSwallowFn
 
         case .keyDown:
             if meetingModifierPending { meetingModifierPending = false }
+            if readClipboardModifierPending { readClipboardModifierPending = false }
             if let meetingHeldKeyCode {
                 if keyCode == meetingHeldKeyCode { return true }
+            }
+            if let readClipboardHeldKeyCode {
+                if keyCode == readClipboardHeldKeyCode { return true }
             }
             if let meetingSpec, meetingSpec.keyCode == keyCode, meetingSpec.modifiersMatch(event.flags) {
                 meetingHeldKeyCode = keyCode
                 onMeetingToggle?()
+                return true
+            }
+            if let readClipboardSpec, readClipboardSpec.keyCode == keyCode,
+                readClipboardSpec.modifiersMatch(event.flags)
+            {
+                readClipboardHeldKeyCode = keyCode
+                onReadClipboardToggle?()
                 return true
             }
             if keyCode == 53, onEscape?() == true { return true }
@@ -418,6 +467,10 @@ final class HotkeyMonitor {
                 self.meetingHeldKeyCode = nil
                 return true
             }
+            if let readClipboardHeldKeyCode, keyCode == readClipboardHeldKeyCode {
+                self.readClipboardHeldKeyCode = nil
+                return true
+            }
             if keyCode == 49, swallowSpaceUp {
                 swallowSpaceUp = false
                 return true
@@ -429,11 +482,20 @@ final class HotkeyMonitor {
 
         case .otherMouseDown:
             if meetingModifierPending { meetingModifierPending = false }
+            if readClipboardModifierPending { readClipboardModifierPending = false }
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             if let meetingHeldMouseButton, meetingHeldMouseButton == button { return true }
+            if let readClipboardHeldMouseButton, readClipboardHeldMouseButton == button { return true }
             if let meetingSpec, meetingSpec.mouseButton == button, meetingSpec.modifiersMatch(event.flags) {
                 meetingHeldMouseButton = button
                 onMeetingToggle?()
+                return true
+            }
+            if let readClipboardSpec, readClipboardSpec.mouseButton == button,
+                readClipboardSpec.modifiersMatch(event.flags)
+            {
+                readClipboardHeldMouseButton = button
+                onReadClipboardToggle?()
                 return true
             }
             if let held { return held.mouseButton == button }
@@ -448,6 +510,10 @@ final class HotkeyMonitor {
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             if let meetingHeldMouseButton, meetingHeldMouseButton == button {
                 self.meetingHeldMouseButton = nil
+                return true
+            }
+            if let readClipboardHeldMouseButton, readClipboardHeldMouseButton == button {
+                self.readClipboardHeldMouseButton = nil
                 return true
             }
             guard let held, held.mouseButton == button else { return false }

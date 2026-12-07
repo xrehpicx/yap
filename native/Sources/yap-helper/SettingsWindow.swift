@@ -355,6 +355,13 @@ final class AppStore: ObservableObject {
         return (try? HotkeySpec.parse(raw))?.displayName ?? raw
     }
 
+    var readClipboardHotkeyDisplay: String? {
+        guard let raw = config.readClipboardHotkey?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return (try? HotkeySpec.parse(raw))?.displayName ?? raw
+    }
+
     func setMeetingHotkey(_ spec: String) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -367,6 +374,10 @@ final class AppStore: ObservableObject {
                 hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different meeting shortcut."
                 return
             }
+            if let existingRead = config.readClipboardHotkey, HotkeySpec.same(existingRead, parsed.description) {
+                hotkeyError = "\(parsed.displayName) is already used to read the clipboard. Pick a different shortcut."
+                return
+            }
             hotkeyError = nil
             updateConfig { $0.meetingHotkey = parsed.description }
         } catch {
@@ -377,6 +388,34 @@ final class AppStore: ObservableObject {
     func clearMeetingHotkey() {
         hotkeyError = nil
         updateConfig { $0.meetingHotkey = nil }
+    }
+
+    func setReadClipboardHotkey(_ spec: String) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearReadClipboardHotkey()
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different narration shortcut."
+                return
+            }
+            if let existingMeeting = config.meetingHotkey, HotkeySpec.same(existingMeeting, parsed.description) {
+                hotkeyError = "\(parsed.displayName) is already used for meetings. Pick a different shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0.readClipboardHotkey = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearReadClipboardHotkey() {
+        hotkeyError = nil
+        updateConfig { $0.readClipboardHotkey = nil }
     }
 
     func hasHotkey(_ spec: String) -> Bool {
@@ -2527,6 +2566,21 @@ private struct SettingsView: View {
             } label: {
                 Text("Meeting toggle")
                 Text("Start or stop recording a meeting from any app")
+            }
+
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: store.readClipboardHotkeyDisplay.map { [$0] } ?? [],
+                    canAdd: store.readClipboardHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set shortcut…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setReadClipboardHotkey(spec) },
+                    onRemove: { _ in store.clearReadClipboardHotkey() }
+                )
+            } label: {
+                Text("Read clipboard")
+                Text("Read copied text aloud, or stop if already speaking")
             }
         } header: {
             Text("Hotkey")

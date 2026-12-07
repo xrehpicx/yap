@@ -12,12 +12,39 @@ final class Speaker: @unchecked Sendable {
         case verbatim
     }
 
-    /// Called on the main thread when playback begins, shows a status flash, or ends.
+    static let supportedRates: [Float] = [1.0, 1.25, 1.5, 1.75, 2.0]
+
+    static func nextRate(after current: Float) -> Float {
+        if let idx = supportedRates.firstIndex(where: { abs($0 - current) < 0.01 }) {
+            return supportedRates[(idx + 1) % supportedRates.count]
+        }
+        return supportedRates.first { $0 > current + 0.01 } ?? supportedRates[0]
+    }
+
+    static func clampedRate(_ rate: Float) -> Float {
+        min(max(rate, 0.5), 2.5)
+    }
+
+    static func formatRate(_ rate: Float) -> String {
+        let rounded = (rate * 100).rounded() / 100
+        if abs(rounded - rounded.rounded()) < 0.005 {
+            return "\(Int(rounded.rounded()))×"
+        }
+        let tenths = (rounded * 10).rounded() / 10
+        if abs(rounded - tenths) < 0.005 {
+            return String(format: "%.1f×", tenths)
+        }
+        return String(format: "%.2f×", rounded)
+    }
+
+    /// Called on the main thread when playback begins, pauses/resumes, changes speed, or ends.
     var onStateChange: ((Bool) -> Void)?
     var onStatusMessage: ((String, String, String?) -> Void)?
 
     private let lock = NSLock()
     private var _isSpeaking = false
+    private var _isPaused = false
+    private var _playbackRate: Float = 1.0
     private var _level: Float = 0
     private var generation: UInt64 = 0
 
@@ -27,11 +54,29 @@ final class Speaker: @unchecked Sendable {
         return _isSpeaking
     }
 
+    var isPaused: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isSpeaking && _isPaused
+    }
+
+    var isActivelyPlaying: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isSpeaking && !_isPaused
+    }
+
+    var playbackRate: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return _playbackRate
+    }
+
     /// Live smoothed output RMS (0...1) for driving the HUD pill waveform while speaking.
     var level: Float {
         lock.lock()
         defer { lock.unlock() }
-        return _level
+        return _isPaused ? 0 : _level
     }
 
     private let rewriter = SpeechRewriter.shared
@@ -42,7 +87,9 @@ final class Speaker: @unchecked Sendable {
     private let audioQueue = DispatchQueue(label: "yap.speaker.audio")
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var timePitchNode: AVAudioUnitTimePitch?
     private var playbackFormat: AVAudioFormat?
+    private var tapInstalled = false
     private var scheduledBuffers = 0
     private var streamFinished = false
 
@@ -79,6 +126,69 @@ final class Speaker: @unchecked Sendable {
         }
     }
 
+    /// Pauses or resumes the current narration without losing buffered audio.
+    func setPaused(_ paused: Bool, notify: Bool = true) {
+        let changed: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard _isSpeaking, _isPaused != paused else { return false }
+            _isPaused = paused
+            if paused { _level = 0 }
+            return true
+        }()
+        guard changed else { return }
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            if paused {
+                self.playerNode?.pause()
+            } else {
+                guard self.isSpeaking && !self.isPaused else { return }
+                if let eng = self.engine, !eng.isRunning {
+                    try? eng.start()
+                }
+                if self.scheduledBuffers == 0 && self.streamFinished {
+                    self.setLevel(0)
+                    _ = self.setStopped()
+                    DispatchQueue.main.async { self.onStateChange?(false) }
+                    return
+                }
+                self.playerNode?.play()
+            }
+        }
+        if notify {
+            DispatchQueue.main.async { self.onStateChange?(true) }
+        }
+    }
+
+    func togglePause() {
+        setPaused(!isPaused)
+    }
+
+    /// Sets playback speed (pitch-preserved via `AVAudioUnitTimePitch`).
+    func setPlaybackRate(_ rate: Float) {
+        let clamped = Self.clampedRate(rate)
+        lock.lock()
+        _playbackRate = clamped
+        let speaking = _isSpeaking
+        lock.unlock()
+
+        audioQueue.async { [weak self] in
+            self?.timePitchNode?.rate = clamped
+        }
+        if speaking {
+            DispatchQueue.main.async { self.onStateChange?(true) }
+        }
+    }
+
+    /// Cycles playback speed through `1× → 1.25× → 1.5× → 1.75× → 2× → 1×`.
+    @discardableResult
+    func cyclePlaybackRate() -> Float {
+        let next = Self.nextRate(after: playbackRate)
+        setPlaybackRate(next)
+        return next
+    }
+
     /// Stops current synthesis and audio playback immediately.
     func stop(notify: Bool = true) {
         let wasSpeaking = setStopped()
@@ -107,10 +217,15 @@ final class Speaker: @unchecked Sendable {
     func shutdown() {
         stop(notify: false)
         audioQueue.sync {
+            if tapInstalled {
+                timePitchNode?.removeTap(onBus: 0)
+                tapInstalled = false
+            }
             playerNode?.stop()
             engine?.stop()
             engine = nil
             playerNode = nil
+            timePitchNode = nil
         }
         rewriter.terminateProcessImmediately()
     }
@@ -268,20 +383,49 @@ final class Speaker: @unchecked Sendable {
             if engine == nil {
                 let eng = AVAudioEngine()
                 let node = AVAudioPlayerNode()
+                let pitch = AVAudioUnitTimePitch()
+                pitch.pitch = 0
+                pitch.rate = playbackRate
                 eng.attach(node)
-                eng.connect(node, to: eng.mainMixerNode, format: format)
+                eng.attach(pitch)
+                eng.connect(node, to: pitch, format: format)
+                eng.connect(pitch, to: eng.mainMixerNode, format: format)
+                pitch.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                    guard let self else { return }
+                    if self.isPaused || !self.isSpeaking {
+                        self.setLevel(0)
+                        return
+                    }
+                    let count = Int(buffer.frameLength)
+                    guard count > 0, let channel = buffer.floatChannelData?[0] else {
+                        self.setLevel(0)
+                        return
+                    }
+                    var sumSq: Float = 0
+                    for i in 0..<count {
+                        let s = channel[i]
+                        sumSq += s * s
+                    }
+                    let rms = sqrt(sumSq / Float(count))
+                    self.setLevel(min(1.0, rms * 5.5))
+                }
                 self.engine = eng
                 self.playerNode = node
+                self.timePitchNode = pitch
                 self.playbackFormat = format
+                self.tapInstalled = true
             }
             guard let eng = engine, let node = playerNode else { return }
+            timePitchNode?.rate = playbackRate
             if !eng.isRunning {
                 try eng.start()
             }
             node.stop()
             scheduledBuffers = 0
             streamFinished = false
-            node.play()
+            if !isPaused {
+                node.play()
+            }
         }
     }
 
@@ -302,12 +446,6 @@ final class Speaker: @unchecked Sendable {
                 channel.update(from: base, count: samples.count)
             }
 
-            // Compute frame RMS for the HUD pill waveform.
-            var sumSq: Float = 0
-            for s in samples { sumSq += s * s }
-            let rms = sqrt(sumSq / Float(samples.count))
-            let scaled = min(1.0, rms * 5.5)
-
             self.scheduledBuffers += 1
             node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 guard let self else { return }
@@ -323,10 +461,9 @@ final class Speaker: @unchecked Sendable {
                     }
                 }
             }
-            if !node.isPlaying {
+            if !node.isPlaying && !self.isPaused {
                 node.play()
             }
-            self.setLevel(scaled)
         }
     }
 
@@ -349,6 +486,7 @@ final class Speaker: @unchecked Sendable {
         defer { lock.unlock() }
         generation &+= 1
         _isSpeaking = speaking
+        _isPaused = false
         _level = 0
         return generation
     }
@@ -365,13 +503,71 @@ final class Speaker: @unchecked Sendable {
         let was = _isSpeaking
         generation &+= 1
         _isSpeaking = false
+        _isPaused = false
         _level = 0
         return was
     }
 
     private func setLevel(_ value: Float) {
         lock.lock()
-        _level = value
+        _level = _isPaused ? 0 : value
         lock.unlock()
+    }
+}
+
+/// Tracks narration state across a dictation take so starting dictation auto-pauses active narration
+/// and restores either active playback or the previously-paused HUD state once dictation finishes.
+struct NarrationInterruptionTracker: Equatable {
+    enum PriorState: Equatable {
+        case none
+        case wasPlaying
+        case wasPaused
+    }
+
+    enum RestoreAction: Equatable {
+        case none
+        case resumePlaying
+        case showPaused
+    }
+
+    private(set) var priorState: PriorState = .none
+
+    /// Records the pre-dictation narration state. Returns `true` when active playback should be paused.
+    mutating func beginDictation(isSpeaking: Bool, isPaused: Bool) -> Bool {
+        guard isSpeaking else {
+            priorState = .none
+            return false
+        }
+        if isPaused {
+            priorState = .wasPaused
+            return false
+        } else {
+            priorState = .wasPlaying
+            return true
+        }
+    }
+
+    /// Computes how narration should be restored when dictation finishes or cancels.
+    mutating func endDictation(isSpeaking: Bool) -> RestoreAction {
+        let saved = priorState
+        priorState = .none
+        guard isSpeaking else { return .none }
+        switch saved {
+        case .none: return .none
+        case .wasPlaying: return .resumePlaying
+        case .wasPaused: return .showPaused
+        }
+    }
+
+    /// Demotes an active auto-pause into a kept-paused state (e.g. when hands-free dictation is
+    /// promoted into a live meeting recording, where auto-resuming TTS would bleed into the mic).
+    mutating func keepPausedAfterDictation() {
+        if priorState == .wasPlaying {
+            priorState = .wasPaused
+        }
+    }
+
+    mutating func reset() {
+        priorState = .none
     }
 }

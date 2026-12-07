@@ -193,6 +193,10 @@ struct Config: Codable, Equatable {
     var meetingExcludeDictation = true
     /// Optional global shortcut to start/stop meeting recording (e.g. "ctrl+opt+m", "f19").
     var meetingHotkey: String? = nil
+    /// Optional global shortcut to read the clipboard aloud (or stop reading if active).
+    var readClipboardHotkey: String? = nil
+    /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
+    var speechRate: Double = 1.0
 
     init() {}
 
@@ -240,6 +244,14 @@ struct Config: Codable, Equatable {
         } else {
             meetingHotkey = nil
         }
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .readClipboardHotkey) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            readClipboardHotkey = trimmed.isEmpty ? nil : trimmed
+        } else {
+            readClipboardHotkey = nil
+        }
+        let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
+        speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }

@@ -156,6 +156,20 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(quoted.lowercased().contains(" uh "), "Expected filler 'uh' to still be removed, got: \(quoted)")
     }
 
+    func testReadClipboardHotkeyAndSpeechRateConfigRoundTrip() throws {
+        let cfg = try decode(#"{"readClipboardHotkey": " ctrl+opt+r ", "speechRate": 1.5}"#)
+        XCTAssertEqual(cfg.readClipboardHotkey, "ctrl+opt+r")
+        XCTAssertEqual(cfg.speechRate, 1.5, accuracy: 0.001)
+
+        let blank = try decode(#"{"readClipboardHotkey": "   ", "speechRate": 9.9}"#)
+        XCTAssertNil(blank.readClipboardHotkey)
+        XCTAssertEqual(blank.speechRate, 2.5, accuracy: 0.001)
+
+        let defaults = try decode("{}")
+        XCTAssertNil(defaults.readClipboardHotkey)
+        XCTAssertEqual(defaults.speechRate, 1.0, accuracy: 0.001)
+    }
+
     private func decode(_ json: String) throws -> Config {
         try JSONDecoder().decode(Config.self, from: Data(json.utf8))
     }

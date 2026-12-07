@@ -9,8 +9,8 @@ final class HUD {
         /// a button to seamlessly continue the take as a meeting note.
         case listening(handsFree: Bool, canSwitchToMeeting: Bool = false)
         case transcribing
-        /// Reading text aloud via local TTS. Shows live output waveform + stop button.
-        case speaking
+        /// Reading text aloud via local TTS. Shows live output waveform + pause/play, speed, and stop controls.
+        case speaking(paused: Bool = false, rate: Float = 1.0)
         case message(symbol: String, title: String, detail: String? = nil)
     }
 
@@ -26,10 +26,30 @@ final class HUD {
         set { model.onStop = newValue }
     }
 
+    /// Called when the pause/play button is clicked on the narration pill.
+    var onToggleSpeakerPause: (() -> Void)? {
+        get { model.onToggleSpeakerPause }
+        set { model.onToggleSpeakerPause = newValue }
+    }
+
+    /// Called when the speed button is clicked on the narration pill.
+    var onCycleSpeakerRate: (() -> Void)? {
+        get { model.onCycleSpeakerRate }
+        set { model.onCycleSpeakerRate = newValue }
+    }
+
     /// Called when the "Meeting" button is clicked on a hands-free take to continue it as a meeting note.
     var onSwitchToMeeting: (() -> Void)? {
         get { model.onSwitchToMeeting }
         set { model.onSwitchToMeeting = newValue }
+    }
+
+    /// Optional content to restore instead of hiding when idle (e.g. an active or paused narration).
+    var idleFallback: (() -> Content?)?
+
+    var isShowingMessage: Bool {
+        if case .message = model.content { return true }
+        return false
     }
 
     private let model = HUDModel()
@@ -85,6 +105,10 @@ final class HUD {
         hideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            if let fallback = self.idleFallback?() {
+                self.show(fallback)
+                return
+            }
             self.panel.ignoresMouseEvents = true
             self.model.content = nil
             // Let the exit animation finish before taking the window off screen.
@@ -113,6 +137,8 @@ final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     var levelProvider: (() -> Float)?
     var onStop: (() -> Void)?
+    var onToggleSpeakerPause: (() -> Void)?
+    var onCycleSpeakerRate: (() -> Void)?
     var onSwitchToMeeting: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
@@ -168,19 +194,28 @@ private struct Pill: View {
                     if case .listening(true, let canSwitch) = content { return canSwitch }
                     return false
                 }()
-                if content == .speaking {
-                    Image(systemName: "speaker.wave.2.fill")
+                let speakingState: (paused: Bool, rate: Float)? = {
+                    if case .speaking(let paused, let rate) = content { return (paused, rate) }
+                    return nil
+                }()
+                if let speaking = speakingState {
+                    Image(systemName: speaking.paused ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Palette.accent)
+                        .foregroundStyle(speaking.paused ? ink.opacity(0.45) : Palette.accent)
                         .transition(.opacity)
                 }
                 if isHandsFree {
-                    StopButton(ink: ink) { model.onStop?() }
+                    StopButton(ink: ink, help: "Stop and paste") { model.onStop?() }
                         .padding(.leading, -8)
                         .padding(.trailing, 2)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
-                Waveform(model: model, busy: content == .transcribing, ink: ink)
+                Waveform(
+                    model: model,
+                    busy: content == .transcribing,
+                    paused: speakingState?.paused ?? false,
+                    ink: ink
+                )
                     .frame(width: Waveform.width, height: 18)
                     .transition(.opacity)
                 if canSwitchToMeeting {
@@ -188,11 +223,21 @@ private struct Pill: View {
                         .padding(.leading, 2)
                         .padding(.trailing, -8)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
-                } else if content == .speaking {
-                    StopButton(ink: ink) { model.onStop?() }
-                        .padding(.leading, 2)
-                        .padding(.trailing, -8)
-                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+                } else if let speaking = speakingState {
+                    HStack(spacing: 4) {
+                        SpeakerPauseButton(paused: speaking.paused, ink: ink) {
+                            model.onToggleSpeakerPause?()
+                        }
+                        SpeakerRateButton(rate: speaking.rate, ink: ink) {
+                            model.onCycleSpeakerRate?()
+                        }
+                        StopButton(ink: ink, help: "Stop reading") {
+                            model.onStop?()
+                        }
+                    }
+                    .padding(.leading, 2)
+                    .padding(.trailing, -8)
+                    .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
             case .message(let symbol, let title, let detail):
                 Image(systemName: symbol)
@@ -250,9 +295,72 @@ private struct ContinueAsMeetingButton: View {
     }
 }
 
-/// Ends a hands-free take: an orange stop square in a soft ring.
+/// Pauses or resumes active clipboard narration.
+private struct SpeakerPauseButton: View {
+    let paused: Bool
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().fill(
+                    paused
+                        ? Palette.accent.opacity(hovering ? 0.24 : 0.14)
+                        : ink.opacity(hovering ? 0.16 : 0.08)
+                )
+                Image(systemName: paused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(paused || hovering ? Palette.accent : ink.opacity(0.84))
+                    .offset(x: paused ? 0.5 : 0)
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(paused ? "Resume reading" : "Pause reading")
+        .accessibilityLabel(paused ? "Resume reading" : "Pause reading")
+    }
+}
+
+/// Cycles clipboard narration playback speed (1×, 1.25×, 1.5×, 1.75×, 2×).
+private struct SpeakerRateButton: View {
+    let rate: Float
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let boosted = rate > 1.01
+        let label = Speaker.formatRate(rate)
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(boosted || hovering ? Palette.accent : ink.opacity(0.82))
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(
+                    Capsule().fill(
+                        boosted
+                            ? Palette.accent.opacity(hovering ? 0.22 : 0.12)
+                            : ink.opacity(hovering ? 0.16 : 0.08)
+                    )
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Playback speed (\(label)) — click to cycle")
+        .accessibilityLabel("Playback speed \(label)")
+    }
+}
+
+/// Ends a hands-free take or narration: an orange stop square in a soft ring.
 private struct StopButton: View {
     let ink: Color
+    var help: String = "Stop and paste"
     let action: () -> Void
     @State private var hovering = false
 
@@ -267,8 +375,8 @@ private struct StopButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("Stop and paste")
-        .accessibilityLabel("Stop and paste")
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -285,6 +393,7 @@ private struct Waveform: View {
 
     let model: HUDModel
     let busy: Bool
+    var paused: Bool = false
     let ink: Color
     @State private var motion = Motion()
 
@@ -293,7 +402,7 @@ private struct Waveform: View {
             Canvas { context, size in
                 let time = model.frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
                 let input = CGFloat(model.levelProvider?() ?? 0)
-                motion.advance(to: time, level: busy ? 0 : input, busy: busy)
+                motion.advance(to: time, level: (busy || paused) ? 0 : input, busy: busy)
                 draw(in: &context, size: size, time: time)
             }
         }
@@ -307,23 +416,31 @@ private struct Waveform: View {
         var x: CGFloat = 0
         for index in 0..<count {
             let position = CGFloat(index) / CGFloat(count - 1)
-            let envelope = 0.55 + 0.45 * sin(.pi * position)
-            let phase = time * (7.5 + Double(index % 3) * 1.9) + Double(index) * 1.7
-            let wobble = 0.62 + 0.38 * CGFloat(sin(phase))
-            // A little motion even in silence, so it is obvious the microphone is live.
-            let speaking = max(level, 0.07) * envelope * wobble
-            let wave = CGFloat(max(0, sin(time * 8 - Double(index) * 0.8)))
+            let height: CGFloat
+            let opacity: CGFloat
+            if paused {
+                height = dot + (size.height - dot) * min(1, level * 0.5)
+                opacity = 0.24 + 0.32 * position
+            } else {
+                let envelope = 0.55 + 0.45 * sin(.pi * position)
+                let phase = time * (7.5 + Double(index % 3) * 1.9) + Double(index) * 1.7
+                let wobble = 0.62 + 0.38 * CGFloat(sin(phase))
+                // A little motion even in silence, so it is obvious the microphone is live.
+                let speaking = max(level, 0.07) * envelope * wobble
+                let wave = CGFloat(max(0, sin(time * 8 - Double(index) * 0.8)))
 
-            let height = dot + (size.height - dot) * min(1, speaking * (1 - motion.busy))
-            let opacity = (0.3 + 0.7 * position) * (1 - motion.busy) + (0.2 + 0.8 * wave) * motion.busy
+                height = dot + (size.height - dot) * min(1, speaking * (1 - motion.busy))
+                opacity = (0.3 + 0.7 * position) * (1 - motion.busy) + (0.2 + 0.8 * wave) * motion.busy
+            }
             let rect = CGRect(x: x, y: (size.height - height) / 2, width: dot, height: height)
             context.fill(Capsule().path(in: rect), with: .color(ink.opacity(opacity)))
             x += dot + Waveform.spacing
         }
 
-        // The caret blinks like a real one while listening, and holds steady while transcribing.
+        // The caret blinks like a real one while listening, holds steady while transcribing,
+        // and dims calmly while narration is paused.
         let blink = 0.5 + 0.5 * CGFloat(cos(time * 2 * .pi / 1.1))
-        let caretOpacity = (0.3 + 0.7 * blink) * (1 - motion.busy) + motion.busy
+        let caretOpacity = paused ? 0.35 : ((0.3 + 0.7 * blink) * (1 - motion.busy) + motion.busy)
         let caret = CGRect(x: x - Waveform.spacing + Waveform.caretGap, y: 0, width: dot, height: size.height)
         context.fill(Capsule().path(in: caret), with: .color(Palette.accent.opacity(caretOpacity)))
     }

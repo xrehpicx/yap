@@ -54,4 +54,54 @@ final class SpeechFormatterTests: XCTestCase {
             XCTAssertLessThanOrEqual(chunk.split(separator: " ").count, 20)
         }
     }
+
+    func testSpeakerRateCyclingAndFormatting() {
+        XCTAssertEqual(Speaker.formatRate(1.0), "1×")
+        XCTAssertEqual(Speaker.formatRate(1.25), "1.25×")
+        XCTAssertEqual(Speaker.formatRate(1.5), "1.5×")
+        XCTAssertEqual(Speaker.formatRate(1.75), "1.75×")
+        XCTAssertEqual(Speaker.formatRate(2.0), "2×")
+
+        var rate: Float = 1.0
+        var sequence: [Float] = [rate]
+        for _ in 0..<5 {
+            rate = Speaker.nextRate(after: rate)
+            sequence.append(rate)
+        }
+        XCTAssertEqual(sequence, [1.0, 1.25, 1.5, 1.75, 2.0, 1.0])
+        XCTAssertEqual(Speaker.clampedRate(0.1), 0.5)
+        XCTAssertEqual(Speaker.clampedRate(9.0), 2.5)
+    }
+
+    func testNarrationInterruptionTrackerAutoPausesAndResumesPlaying() {
+        var tracker = NarrationInterruptionTracker()
+        XCTAssertTrue(tracker.beginDictation(isSpeaking: true, isPaused: false))
+        XCTAssertEqual(tracker.priorState, .wasPlaying)
+        XCTAssertEqual(tracker.endDictation(isSpeaking: true), .resumePlaying)
+        XCTAssertEqual(tracker.priorState, .none)
+    }
+
+    func testNarrationInterruptionTrackerPreservesAlreadyPausedState() {
+        var tracker = NarrationInterruptionTracker()
+        XCTAssertFalse(tracker.beginDictation(isSpeaking: true, isPaused: true))
+        XCTAssertEqual(tracker.priorState, .wasPaused)
+        XCTAssertEqual(tracker.endDictation(isSpeaking: true), .showPaused)
+        XCTAssertEqual(tracker.priorState, .none)
+    }
+
+    func testNarrationInterruptionTrackerHandlesIdleMeetingPromotionAndStopMidDictation() {
+        var tracker = NarrationInterruptionTracker()
+        // Not speaking -> no pause, no restore.
+        XCTAssertFalse(tracker.beginDictation(isSpeaking: false, isPaused: false))
+        XCTAssertEqual(tracker.endDictation(isSpeaking: false), .none)
+
+        // Playing -> dictation promoted to meeting -> stays paused rather than auto-resuming.
+        XCTAssertTrue(tracker.beginDictation(isSpeaking: true, isPaused: false))
+        tracker.keepPausedAfterDictation()
+        XCTAssertEqual(tracker.endDictation(isSpeaking: true), .showPaused)
+
+        // Playing -> narration stops while dictating -> nothing to restore.
+        XCTAssertTrue(tracker.beginDictation(isSpeaking: true, isPaused: false))
+        XCTAssertEqual(tracker.endDictation(isSpeaking: false), .none)
+    }
 }

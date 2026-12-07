@@ -66,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var transcriber: Transcriber!
     private var dictationSpanStartUptime: TimeInterval?
     private var ttsSpanStartUptime: TimeInterval?
+    private var narrationInterruption = NarrationInterruptionTracker()
     private var loadTask: Task<Void, Error>?
     private var loadGeneration = 0
     private var hotkey: HotkeyMonitor!
@@ -89,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     meetingController.recordExcludedSpan(
                         startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
                 }
+                restoreNarrationAfterDictation()
                 onUpdater { $0.notifyIdle() }
             }
         }
@@ -132,7 +134,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let specs = parseHotkeys(config.hotkeys)
         setHotkeyState(specs)
         let meetingSpec = parseMeetingHotkey(config.meetingHotkey, against: specs)
-        hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
+        let readClipboardSpec = parseReadClipboardHotkey(
+            config.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
+        hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -141,12 +145,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         state.model = model.rawValue
         transcriber = Transcriber(model: model)
+        speaker.setPlaybackRate(Float(config.speechRate))
         hud.levelProvider = { [weak self] in
             guard let self else { return 0 }
+            if !self.phase.isIdle { return self.recorder.level }
             return self.speaker.isSpeaking ? self.speaker.level : self.recorder.level
         }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
+        hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
+        hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
+        hud.idleFallback = { [weak self] in
+            guard let self, self.config.hud, self.phase.isIdle, self.speaker.isSpeaking else { return nil }
+            return .speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate)
+        }
         meetingHUD.levelProvider = { [weak self] in self?.meetingController.level ?? 0 }
         meetingHUD.onOpen = { [weak self] in
             self?.openActiveMeetingFromMenu()
@@ -163,15 +175,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
+            self.syncTTSSpan()
             if speaking {
-                self.ttsSpanStartUptime = ProcessInfo.processInfo.systemUptime
-                if self.config.hud && self.phase.isIdle { self.hud.show(.speaking) }
-            } else {
-                if let start = self.ttsSpanStartUptime {
-                    self.ttsSpanStartUptime = nil
-                    self.meetingController.recordExcludedSpan(
-                        startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
+                if self.config.hud && self.phase.isIdle {
+                    self.hud.show(.speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate))
                 }
+            } else {
+                self.narrationInterruption.reset()
                 if self.phase.isIdle {
                     self.hud.hide()
                 }
@@ -471,13 +481,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
-    private func makeHotkeyMonitor(specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil) -> HotkeyMonitor {
-        let monitor = HotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
+    private func parseReadClipboardHotkey(
+        _ raw: String?, against dictationSpecs: [HotkeySpec], meetingSpec: HotkeySpec?
+    ) -> HotkeySpec? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        do {
+            let spec = try HotkeySpec.parse(raw)
+            if dictationSpecs.contains(where: { $0.sameKeys(as: spec) }) {
+                Log.info("config: readClipboardHotkey \"\(raw)\" duplicates a dictation hotkey; ignoring")
+                return nil
+            }
+            if let meetingSpec, meetingSpec.sameKeys(as: spec) {
+                Log.info("config: readClipboardHotkey \"\(raw)\" duplicates meetingHotkey; ignoring")
+                return nil
+            }
+            return spec
+        } catch {
+            Log.info("config: invalid readClipboardHotkey \"\(raw)\": \(error)")
+            return nil
+        }
+    }
+
+    private func makeHotkeyMonitor(
+        specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil
+    ) -> HotkeyMonitor {
+        let monitor = HotkeyMonitor(specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
         monitor.onDown = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyDown(spec) } }
         monitor.onUp = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyUp(spec) } }
         monitor.onMeetingToggle = { [weak self] in DispatchQueue.main.async { self?.toggleMeetingRecording() } }
+        monitor.onReadClipboardToggle = { [weak self] in
+            DispatchQueue.main.async { self?.toggleReadClipboardFromHotkey() }
+        }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -497,18 +535,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             setPaused(normalized.paused)
         }
 
-        if previous.hotkeys != normalized.hotkeys || previous.meetingHotkey != normalized.meetingHotkey {
+        if previous.hotkeys != normalized.hotkeys
+            || previous.meetingHotkey != normalized.meetingHotkey
+            || previous.readClipboardHotkey != normalized.readClipboardHotkey
+        {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
             let meetingSpec = parseMeetingHotkey(normalized.meetingHotkey, against: specs)
+            let readClipboardSpec = parseReadClipboardHotkey(
+                normalized.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
             let wasRunning = hotkey.isRunning
             hotkey.stop()
-            hotkey = makeHotkeyMonitor(specs: specs, meetingSpec: meetingSpec)
+            hotkey = makeHotkeyMonitor(
+                specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec)
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
             }
-            Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", ")) (meeting: \(meetingSpec?.description ?? "none"))")
+            Log.info(
+                "hotkeys changed to \(state.hotkeys.joined(separator: ", ")) (meeting: \(meetingSpec?.description ?? "none"), readClipboard: \(readClipboardSpec?.description ?? "none"))"
+            )
+        }
+
+        if abs(previous.speechRate - normalized.speechRate) > 0.001 {
+            speaker.setPlaybackRate(Float(normalized.speechRate))
         }
 
         if previous.model != normalized.model, let model = ModelID(rawValue: normalized.model) {
@@ -893,12 +943,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func stopButtonClicked() {
-        if speaker.isSpeaking {
-            speaker.stop()
+        if case .recording = phase {
+            finishRecording()
             return
         }
-        guard case .recording = phase else { return }
-        finishRecording()
+        if speaker.isSpeaking {
+            speaker.stop()
+        }
     }
 
     /// Promotes an in-progress hands-free dictation take into a live meeting recording without
@@ -922,8 +973,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let initialSamples = Recorder.resample(rawSegments)
 
         // Clear dictationSpanStartUptime before returning to .idle so the promoted audio is
-        // never recorded as an excluded dictation span.
+        // never recorded as an excluded dictation span. Keep any interrupted narration paused so
+        // it doesn't auto-play into the new meeting recording.
         dictationSpanStartUptime = nil
+        narrationInterruption.keepPausedAfterDictation()
         phase = .idle
         hud.hide()
 
@@ -942,20 +995,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
     /// the tap on AVAudioEngine teardown or preparation.
     private func escapePressed() -> Bool {
+        if case .recording = phase {
+            handsFreeLimitWork?.cancel()
+            handsFreeLimitWork = nil
+            pendingHandsFreeStop = false
+            take += 1
+            phase = .idle
+            DispatchQueue.main.async { [weak self] in
+                self?.finishCancellingRecording()
+            }
+            return true
+        }
         if speaker.isSpeaking {
             DispatchQueue.main.async { [weak self] in self?.speaker.stop() }
             return true
         }
-        guard case .recording = phase else { return false }
-        handsFreeLimitWork?.cancel()
-        handsFreeLimitWork = nil
-        pendingHandsFreeStop = false
-        take += 1
-        phase = .idle
-        DispatchQueue.main.async { [weak self] in
-            self?.finishCancellingRecording()
-        }
-        return true
+        return false
     }
 
     private func toggleRecording() {
@@ -969,12 +1024,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Dictation
 
     private func beginRecording(click: Bool = true) {
-        if speaker.isSpeaking { speaker.stop() }
         editObserver.cancel()
         guard state.microphone == "granted" else {
             Log.info("hotkey pressed but microphone access is \(state.microphone)")
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
             return
+        }
+        if narrationInterruption.beginDictation(isSpeaking: speaker.isSpeaking, isPaused: speaker.isPaused) {
+            speaker.setPaused(true, notify: false)
+            syncTTSSpan()
         }
         // Install live streaming chunk tap before starting the microphone so the very first
         // audio buffer is never dropped before the stream is attached.
@@ -986,6 +1044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             stopLiveStreaming(cancel: true)
             Log.info("recorder: \(error.localizedDescription)")
             hud.flash(symbol: "mic.slash.fill", "No microphone found")
+            restoreNarrationAfterDictation()
             return
         }
         Log.info("recording (microphone opened in \(Self.milliseconds(since: started)) ms)")
@@ -1821,13 +1880,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         menu.addItem(.separator())
 
+        let readHotkeySuffix = store?.readClipboardHotkeyDisplay.map { " (\($0))" } ?? ""
         if speaker.isSpeaking {
-            menu.addItem(menuItem("Stop Reading", symbol: "stop.circle.fill", action: #selector(stopReading)))
+            let isPaused = speaker.isPaused
+            menu.addItem(
+                menuItem(
+                    isPaused ? "Resume Reading" : "Pause Reading",
+                    symbol: isPaused ? "play.circle" : "pause.circle",
+                    action: #selector(toggleReadingPauseFromMenu)))
+            menu.addItem(
+                menuItem(
+                    "Playback Speed (\(Speaker.formatRate(speaker.playbackRate)))",
+                    symbol: "gauge.with.needle",
+                    action: #selector(cycleReadingSpeedFromMenu)))
+            menu.addItem(
+                menuItem(
+                    "Stop Reading\(readHotkeySuffix)",
+                    symbol: "stop.circle.fill",
+                    action: #selector(stopReading)))
         } else {
             let clipboardText = NSPasteboard.general.string(forType: .string)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasClipboard = !clipboardText.isEmpty
-            let speak = menuItem("Read Clipboard", symbol: "waveform", action: #selector(readClipboard))
+            let speak = menuItem(
+                "Read Clipboard\(readHotkeySuffix)",
+                symbol: "waveform",
+                action: #selector(readClipboard))
             speak.isEnabled = hasClipboard
             if #available(macOS 14.4, *) {
                 speak.subtitle = hasClipboard ? Self.truncated(clipboardText, to: 44) : "Clipboard is empty"
@@ -1965,6 +2043,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func stopReading() {
         speaker.stop()
+    }
+
+    @objc private func toggleReadingPauseFromMenu() {
+        toggleSpeakerPause()
+    }
+
+    @objc private func cycleReadingSpeedFromMenu() {
+        cycleSpeakerRate()
+    }
+
+    private func toggleReadClipboardFromHotkey() {
+        guard !config.paused, phase.isIdle else { return }
+        if speaker.isSpeaking {
+            speaker.stop()
+        } else {
+            readClipboard()
+        }
+    }
+
+    private func toggleSpeakerPause() {
+        guard speaker.isSpeaking else { return }
+        speaker.togglePause()
+    }
+
+    private func cycleSpeakerRate() {
+        let next = speaker.cyclePlaybackRate()
+        config.speechRate = Double(next)
+        config.save()
+        refresh()
+    }
+
+    private func syncTTSSpan() {
+        if speaker.isActivelyPlaying {
+            if ttsSpanStartUptime == nil {
+                ttsSpanStartUptime = ProcessInfo.processInfo.systemUptime
+            }
+        } else if let start = ttsSpanStartUptime {
+            ttsSpanStartUptime = nil
+            meetingController.recordExcludedSpan(
+                startUptime: start, endUptime: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    private func restoreNarrationAfterDictation() {
+        let action = narrationInterruption.endDictation(isSpeaking: speaker.isSpeaking)
+        switch action {
+        case .none:
+            break
+        case .resumePlaying:
+            speaker.setPaused(false, notify: false)
+            syncTTSSpan()
+            if config.hud && phase.isIdle && !hud.isShowingMessage {
+                hud.show(.speaking(paused: false, rate: speaker.playbackRate))
+            }
+        case .showPaused:
+            if config.hud && phase.isIdle && !hud.isShowingMessage {
+                hud.show(.speaking(paused: true, rate: speaker.playbackRate))
+            }
+        }
     }
 
     @objc private func copyDictation(_ sender: NSMenuItem) {

@@ -235,6 +235,47 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(HotkeySpec.modifierToken(for: 179), "fn")
     }
 
+    func testReadClipboardHotkeyTriggersIndependentlyAndDeduplicates() throws {
+        let dictation = try [HotkeySpec.parse("fn")]
+        let meeting = try HotkeySpec.parse("ctrl+opt+m")
+        let readSpec = try HotkeySpec.parse("ctrl+opt+r")
+
+        // Duplicates against dictation or meeting hotkeys are rejected.
+        let dupDict = HotkeyMonitor(specs: dictation, meetingSpec: meeting, readClipboardSpec: try HotkeySpec.parse("fn"))
+        XCTAssertNil(dupDict.readClipboardSpec)
+        let dupMeeting = HotkeyMonitor(
+            specs: dictation, meetingSpec: meeting, readClipboardSpec: try HotkeySpec.parse("ctrl+opt+m"))
+        XCTAssertNil(dupMeeting.readClipboardSpec)
+
+        // Key-combo readClipboardSpec fires once on keyDown (swallowing keyDown, repeats, and keyUp).
+        let monitor = HotkeyMonitor(specs: dictation, meetingSpec: meeting, readClipboardSpec: readSpec)
+        var readToggles = 0
+        var meetingToggles = 0
+        monitor.onReadClipboardToggle = { readToggles += 1 }
+        monitor.onMeetingToggle = { meetingToggles += 1 }
+
+        // 'r' is virtual keyCode 15 on US ANSI keyboard.
+        XCTAssertTrue(key(monitor, 15, down: true, flags: ctrl | opt))
+        XCTAssertTrue(key(monitor, 15, down: true, flags: ctrl | opt)) // repeat swallowed without refiring
+        XCTAssertTrue(key(monitor, 15, down: false, flags: ctrl | opt))
+        XCTAssertEqual(readToggles, 1)
+        XCTAssertEqual(meetingToggles, 0)
+
+        // Modifier-only readClipboardSpec fires on clean release and is cancelled if another key is pressed.
+        let modMonitor = HotkeyMonitor(
+            specs: dictation, meetingSpec: meeting, readClipboardSpec: try HotkeySpec.parse("right_option"))
+        var modToggles = 0
+        modMonitor.onReadClipboardToggle = { modToggles += 1 }
+        _ = flagsChanged(modMonitor, opt | rightOption)
+        _ = flagsChanged(modMonitor, 0)
+        XCTAssertEqual(modToggles, 1)
+
+        _ = flagsChanged(modMonitor, opt | rightOption)
+        _ = key(modMonitor, 0, down: true, flags: opt | rightOption) // cancelled by typing 'a'
+        _ = flagsChanged(modMonitor, 0)
+        XCTAssertEqual(modToggles, 1)
+    }
+
     // MARK: - Helpers
 
     private final class Log {
