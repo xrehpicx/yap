@@ -395,6 +395,13 @@ final class FormatterTests: XCTestCase {
         assertFormats(
             "Open Settings. Never mind, open History.",
             "Open History.")
+        // Strategy 2d: Repeated trailing prepositional phrase self-correction
+        assertFormats(
+            "Also, let me change the color indicators for users, I mean for speakers that I've configured.",
+            "Also, let me change the color indicators for speakers that I've configured.")
+        assertFormats(
+            "Send the release link to John, I mean to Sarah from design.",
+            "Send the release link to Sarah from design.")
         // Tier 1a: Verbatim cross-punctuation prefix restarts
         assertFormats(
             "Can you run auto update? Can you run auto update on startup when there is a new release?",

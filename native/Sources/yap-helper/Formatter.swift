@@ -1246,6 +1246,25 @@ enum Formatter {
             }
         }
 
+        // Strategy 2d: Repeated trailing prepositional phrase after a strong cue
+        // ("change the color indicators for users, I mean for speakers that I've configured."
+        //  -> "change the color indicators for speakers that I've configured.").
+        let repairPrepositions: Set<String> = [
+            "for", "to", "in", "on", "at", "with", "from", "by", "about",
+            "into", "over", "under", "through", "after", "before", "without",
+        ]
+        if isStrongCue, (2...10).contains(wR.count), w1.count >= 2, repairPrepositions.contains(wR[0]) {
+            let searchLo = max(1, w1.count - 4)
+            let searchHi = w1.count - 2
+            if searchLo <= searchHi,
+                let i = (searchLo...searchHi).last(where: { w1[$0] == wR[0] }),
+                w1[i + 1] != wR[1]
+            {
+                let beforeAnchor = String(s1Body[..<tok1[i].lowerBound])
+                return beforeAnchor + repBody + finalTerm
+            }
+        }
+
         // Strategy 3: Multi-token same-category pattern splice
         // ("3 PM" <-> "4 PM", "10 seconds" <-> "30 seconds", "5 GB" <-> "10 GB", "Tuesday at 3" <-> "Wednesday at 4").
         if (2...4).contains(wR.count), w1.count >= wR.count {

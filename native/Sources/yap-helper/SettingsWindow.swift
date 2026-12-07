@@ -115,7 +115,7 @@ final class AppStore: ObservableObject {
     var onRenameActiveMeetingTitle: ((String) -> Void)?
     var onSaveMeetingNotes: ((String, String) -> Void)?
     var onSetupMeetingModels: (() -> Void)?
-    var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?) -> Void)?
+    var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?, _ colorHex: String?) -> Void)?
     var onClearSpeakerVoiceprint: ((_ name: String) -> Void)?
     var onDeleteSpeakerProfile: ((_ name: String) -> Void)?
     var onRemoveSpeakerVoiceSample: ((_ speakerName: String, _ sampleId: String) -> Void)?

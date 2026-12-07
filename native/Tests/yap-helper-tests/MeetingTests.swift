@@ -1109,4 +1109,37 @@ final class MeetingTests: XCTestCase {
         XCTAssertEqual(renamed.title, "Desktop Audio Release Sync")
         XCTAssertEqual(MeetingStore.loadTitleOverride(in: created.directory), "Desktop Audio Release Sync")
     }
+
+    func testSpeakerProfileCustomColorPersistenceUpdateAndReset() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-spk-color-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertEqual(SpeakerVoiceprintStore.normalizedHex("38bd80"), "#38BD80")
+        XCTAssertEqual(SpeakerVoiceprintStore.normalizedHex(" #4794f5 "), "#4794F5")
+        XCTAssertNil(SpeakerVoiceprintStore.normalizedHex("not-a-color"))
+        XCTAssertNil(SpeakerVoiceprintStore.normalizedHex(""))
+
+        // Create profile with custom color and verify persistence across load().
+        let created = SpeakerVoiceprintStore.ensureProfile(
+            name: "Syed", role: "Engineering", notes: nil, colorHex: "#38bd80", root: root)
+        XCTAssertEqual(created.first(where: { $0.name == "Syed" })?.colorHex, "#38BD80")
+
+        // Update color to a new hex value.
+        let updated = SpeakerVoiceprintStore.updateProfile(
+            oldName: "Syed", newName: "Syed", role: "Engineering", notes: nil,
+            colorHex: "#AD75F0", updateColor: true, propagateToMeetings: false, root: root)
+        XCTAssertEqual(updated.first(where: { $0.name == "Syed" })?.colorHex, "#AD75F0")
+
+        // Reset color back to Auto (nil).
+        let reset = SpeakerVoiceprintStore.updateProfile(
+            oldName: "Syed", newName: "Syed", role: "Engineering", notes: nil,
+            colorHex: nil, updateColor: true, propagateToMeetings: false, root: root)
+        XCTAssertNil(reset.first(where: { $0.name == "Syed" })?.colorHex)
+
+        // Color <-> hex conversion round-trip.
+        let swiftColor = try XCTUnwrap(HomeNotetakerView.color(fromHex: "#4794F5"))
+        XCTAssertEqual(HomeNotetakerView.hexString(from: swiftColor), "#4794F5")
+    }
 }

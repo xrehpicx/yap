@@ -290,8 +290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onSetupMeetingModels = { [weak self] in
             self?.meetingController.ensureModelsReadyInBackground()
         }
-        store.onSaveSpeakerProfile = { [weak self] oldName, newName, role, notes in
-            self?.saveSpeakerProfile(oldName: oldName, newName: newName, role: role, notes: notes)
+        store.onSaveSpeakerProfile = { [weak self] oldName, newName, role, notes, colorHex in
+            self?.saveSpeakerProfile(oldName: oldName, newName: newName, role: role, notes: notes, colorHex: colorHex)
         }
         store.onClearSpeakerVoiceprint = { [weak self] name in
             self?.clearSpeakerVoiceprint(name: name)
@@ -2579,16 +2579,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         MeetingStore.saveNotes(payload.notes, in: MeetingStore.sessionDirectory(id: payload.id))
     }
 
-    private func saveSpeakerProfile(oldName: String?, newName: String, role: String?, notes: String?) {
+    private func saveSpeakerProfile(oldName: String?, newName: String, role: String?, notes: String?, colorHex: String?) {
         if let oldName, !oldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             SpeakerVoiceprintStore.updateProfile(
                 oldName: oldName,
                 newName: newName,
                 role: role,
                 notes: notes,
+                colorHex: colorHex,
+                updateColor: true,
                 propagateToMeetings: true)
         } else {
-            SpeakerVoiceprintStore.ensureProfile(name: newName, role: role, notes: notes)
+            SpeakerVoiceprintStore.ensureProfile(name: newName, role: role, notes: notes, colorHex: colorHex)
         }
         store?.reloadMeetings()
     }

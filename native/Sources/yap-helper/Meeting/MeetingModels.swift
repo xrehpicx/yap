@@ -1661,6 +1661,7 @@ enum SpeakerVoiceprintStore {
         var name: String
         var role: String?
         var notes: String?
+        var colorHex: String?
         var centroid: [Float]
         var samples: [VoiceSample]
         var sampleCount: Int
@@ -1673,6 +1674,7 @@ enum SpeakerVoiceprintStore {
             name: String,
             role: String? = nil,
             notes: String? = nil,
+            colorHex: String? = nil,
             centroid: [Float] = [],
             samples: [VoiceSample] = [],
             sampleCount: Int? = nil,
@@ -1682,6 +1684,7 @@ enum SpeakerVoiceprintStore {
             self.name = name
             self.role = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             self.notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.colorHex = SpeakerVoiceprintStore.normalizedHex(colorHex)
             if !samples.isEmpty {
                 self.samples = samples
                 self.centroid = SpeakerVoiceprintStore.recomputeCentroid(from: samples)
@@ -1695,7 +1698,7 @@ enum SpeakerVoiceprintStore {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, role, notes, centroid, samples, sampleCount, updatedAt
+            case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt
         }
 
         init(from decoder: Decoder) throws {
@@ -1705,6 +1708,7 @@ enum SpeakerVoiceprintStore {
             self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? decodedName.lowercased()
             self.role = try c.decodeIfPresent(String.self, forKey: .role)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             self.notes = try c.decodeIfPresent(String.self, forKey: .notes)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.colorHex = SpeakerVoiceprintStore.normalizedHex(try c.decodeIfPresent(String.self, forKey: .colorHex))
             let decodedCentroid = try c.decodeIfPresent([Float].self, forKey: .centroid) ?? []
             let decodedUpdated = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
             var decodedSamples = try c.decodeIfPresent([VoiceSample].self, forKey: .samples) ?? []
@@ -1781,26 +1785,56 @@ enum SpeakerVoiceprintStore {
         return dot
     }
 
+    /// Curated indicator colors for configured speaker profiles (`#RRGGBB`).
+    static let presetColorHexes: [String] = [
+        "#E85A34", // Ember
+        "#4794F5", // Cobalt
+        "#38BD80", // Emerald
+        "#AD75F0", // Violet
+        "#EB992E", // Amber
+        "#E05C94", // Rose
+        "#33B2C2", // Teal
+        "#667EEA", // Indigo
+        "#84CC16", // Lime
+        "#EC4899", // Magenta
+    ]
+
+    /// Normalizes a 6-digit hex color string to uppercase `#RRGGBB`, or returns `nil` if invalid/empty.
+    static func normalizedHex(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if s.hasPrefix("#") { s.removeFirst() }
+        guard s.count == 6, s.allSatisfy({ ("0"..."9").contains($0) || ("A"..."F").contains($0) }) else {
+            return nil
+        }
+        return "#\(s)"
+    }
+
     /// Ensures a speaker profile exists (even when a meeting had no WeSpeaker embedding) without
-    /// clobbering any existing voiceprint, role, or notes.
+    /// clobbering any existing voiceprint, role, notes, or color.
     @discardableResult
     static func ensureProfile(
         name: String,
         role: String? = nil,
         notes: String? = nil,
+        colorHex: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return load(root: root) }
         let now = ISO8601DateFormatter().string(from: Date())
+        let cleanColor = normalizedHex(colorHex)
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
             entries[idx].name = clean
             if let role { entries[idx].role = role.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             if let notes { entries[idx].notes = notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            if let cleanColor { entries[idx].colorHex = cleanColor }
             entries[idx].updatedAt = now
         } else {
-            entries.append(Entry(name: clean, role: role, notes: notes, centroid: [], sampleCount: 0, updatedAt: now))
+            entries.append(Entry(
+                name: clean, role: role, notes: notes, colorHex: cleanColor,
+                centroid: [], sampleCount: 0, updatedAt: now))
         }
         save(entries, root: root)
         return load(root: root)
@@ -1876,7 +1910,7 @@ enum SpeakerVoiceprintStore {
         return load(root: root)
     }
 
-    /// Updates a saved speaker's profile (name, role, notes). If `newName` matches another existing
+    /// Updates a saved speaker's profile (name, role, notes, color). If `newName` matches another existing
     /// profile, merges both profiles and all their voice signature samples cleanly.
     @discardableResult
     static func updateProfile(
@@ -1884,6 +1918,8 @@ enum SpeakerVoiceprintStore {
         newName: String,
         role: String?,
         notes: String?,
+        colorHex: String? = nil,
+        updateColor: Bool = false,
         propagateToMeetings: Bool = true,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
@@ -1892,16 +1928,22 @@ enum SpeakerVoiceprintStore {
         guard !oldClean.isEmpty, !newClean.isEmpty else { return load(root: root) }
         let cleanRole = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanColor = normalizedHex(colorHex)
         let now = ISO8601DateFormatter().string(from: Date())
 
         var entries = load(root: root)
         guard let srcIdx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(oldClean) == .orderedSame }) else {
-            return ensureProfile(name: newClean, role: cleanRole, notes: cleanNotes, root: root)
+            return ensureProfile(name: newClean, role: cleanRole, notes: cleanNotes, colorHex: cleanColor, root: root)
         }
         var updated = entries[srcIdx]
         updated.name = newClean
         updated.role = cleanRole
         updated.notes = cleanNotes
+        if updateColor {
+            updated.colorHex = cleanColor
+        } else if let cleanColor {
+            updated.colorHex = cleanColor
+        }
         updated.updatedAt = now
 
         // Merge cleanly if renaming into an already-existing different speaker profile.
@@ -1923,6 +1965,7 @@ enum SpeakerVoiceprintStore {
             updated.sampleCount = combined.count
             if updated.role == nil { updated.role = other.role }
             if updated.notes == nil { updated.notes = other.notes }
+            if updated.colorHex == nil { updated.colorHex = other.colorHex }
             entries[dstIdx] = updated
             entries.remove(at: srcIdx)
         } else {

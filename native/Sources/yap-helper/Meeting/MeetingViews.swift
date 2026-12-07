@@ -120,6 +120,7 @@ struct HomeNotetakerView: View {
     @State private var profileDraftName = ""
     @State private var profileDraftRole = ""
     @State private var profileDraftNotes = ""
+    @State private var profileDraftColorHex: String? = nil
     @State private var profileMeetings: [MeetingSessionRecord] = []
     @State private var hoveredProfileId: String? = nil
     @State private var pendingDeleteProfileName: String? = nil
@@ -1947,6 +1948,7 @@ struct HomeNotetakerView: View {
             return trimmedDraft != existing.name
                 || profileDraftRole.trimmingCharacters(in: .whitespacesAndNewlines) != (existing.role ?? "")
                 || profileDraftNotes.trimmingCharacters(in: .whitespacesAndNewlines) != (existing.notes ?? "")
+                || SpeakerVoiceprintStore.normalizedHex(profileDraftColorHex) != existing.colorHex
         }()
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -2032,7 +2034,11 @@ struct HomeNotetakerView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     // Header avatar + name
                     HStack(spacing: 10) {
-                        speakerAvatarBadge(name: trimmedDraft.isEmpty ? "?" : trimmedDraft, size: 36)
+                        speakerAvatarBadge(
+                            name: trimmedDraft.isEmpty ? "?" : trimmedDraft,
+                            size: 36,
+                            colorOverride: profileDraftColorHex.flatMap { Self.color(fromHex: $0) }
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(isCreatingNewProfile ? "New Speaker Profile" : (existing?.name ?? trimmedDraft))
                                 .font(.system(size: 14.5, weight: .semibold))
@@ -2076,6 +2082,24 @@ struct HomeNotetakerView: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(.tertiary)
                             }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Indicator Color")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if profileDraftColorHex != nil {
+                                    Button("Reset to Auto") {
+                                        profileDraftColorHex = nil
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                            speakerColorPickerRow(name: trimmedDraft.isEmpty ? (existing?.name ?? "") : trimmedDraft)
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -2381,7 +2405,7 @@ struct HomeNotetakerView: View {
         .overlay(cardShape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
-    private func speakerAvatarBadge(name: String, size: CGFloat) -> some View {
+    private func speakerAvatarBadge(name: String, size: CGFloat, colorOverride: Color? = nil) -> some View {
         let parts = name.split(whereSeparator: \.isWhitespace)
         let initials: String = {
             if parts.count >= 2 {
@@ -2389,7 +2413,7 @@ struct HomeNotetakerView: View {
             }
             return String(name.prefix(2)).uppercased()
         }()
-        let color = speakerColor(forLabel: name, fallbackIndex: 0, isYou: false)
+        let color = colorOverride ?? speakerColor(forLabel: name, fallbackIndex: 0, isYou: false)
         return ZStack {
             Circle().fill(color.opacity(scheme == .dark ? 0.28 : 0.18))
             Text(initials.isEmpty ? "?" : initials)
@@ -2397,6 +2421,86 @@ struct HomeNotetakerView: View {
                 .foregroundStyle(color)
         }
         .frame(width: size, height: size)
+    }
+
+    private func speakerColorPickerRow(name: String) -> some View {
+        let resolvedCustom = profileDraftColorHex.flatMap { Self.color(fromHex: $0) }
+            ?? speakerColor(forLabel: name, fallbackIndex: 0, isYou: false)
+        let customColorBinding = Binding<Color>(
+            get: { resolvedCustom },
+            set: { newColor in
+                if let hex = Self.hexString(from: newColor) {
+                    profileDraftColorHex = hex
+                }
+            }
+        )
+        return HStack(spacing: 6) {
+            ForEach(SpeakerVoiceprintStore.presetColorHexes, id: \.self) { hex in
+                let swatch = Self.color(fromHex: hex) ?? Palette.accent
+                let isSelected = SpeakerVoiceprintStore.normalizedHex(profileDraftColorHex) == hex
+                Button {
+                    profileDraftColorHex = hex
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(swatch)
+                            .frame(width: 18, height: 18)
+                        if isSelected {
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.95), lineWidth: 2)
+                                .frame(width: 18, height: 18)
+                            Circle()
+                                .strokeBorder(swatch, lineWidth: 1.5)
+                                .frame(width: 22, height: 22)
+                        }
+                    }
+                    .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("Set speaker color \(hex)")
+            }
+
+            Rectangle()
+                .fill(Surface.hairline(scheme))
+                .frame(width: 0.5, height: 16)
+                .padding(.horizontal, 2)
+
+            ColorPicker("", selection: customColorBinding, supportsOpacity: false)
+                .labelsHidden()
+                .frame(width: 24, height: 22)
+                .help("Pick any custom color")
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Surface.control(scheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+        )
+    }
+
+    static func color(fromHex hex: String) -> Color? {
+        guard let norm = SpeakerVoiceprintStore.normalizedHex(hex) else { return nil }
+        let digits = String(norm.dropFirst())
+        guard let value = UInt32(digits, radix: 16) else { return nil }
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    static func hexString(from color: Color) -> String? {
+        let nsColor = NSColor(color)
+        guard let srgb = nsColor.usingColorSpace(.sRGB) else { return nil }
+        let r = Int((max(0, min(1, srgb.redComponent)) * 255.0).rounded())
+        let g = Int((max(0, min(1, srgb.greenComponent)) * 255.0).rounded())
+        let b = Int((max(0, min(1, srgb.blueComponent)) * 255.0).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
     }
 
     private func openSpeakerProfilesList(returnToMeetingId: String?) {
@@ -2422,6 +2526,7 @@ struct HomeNotetakerView: View {
         profileDraftName = entry.name
         profileDraftRole = entry.role ?? ""
         profileDraftNotes = entry.notes ?? ""
+        profileDraftColorHex = entry.colorHex
         profileMeetings = []
         store.voiceSampleStatusMessage = nil
         store.showingSpeakerProfiles = true
@@ -2439,6 +2544,7 @@ struct HomeNotetakerView: View {
         profileDraftName = ""
         profileDraftRole = ""
         profileDraftNotes = ""
+        profileDraftColorHex = nil
         profileMeetings = []
         store.voiceSampleStatusMessage = nil
         profileNameFocused = true
@@ -2471,7 +2577,7 @@ struct HomeNotetakerView: View {
         let newName = profileDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty else { return }
         let oldName = isCreatingNewProfile ? nil : selectedProfileName
-        store.onSaveSpeakerProfile?(oldName, newName, profileDraftRole, profileDraftNotes)
+        store.onSaveSpeakerProfile?(oldName, newName, profileDraftRole, profileDraftNotes, profileDraftColorHex)
         selectedProfileName = newName
         isCreatingNewProfile = false
         profileSavedFlash = true
@@ -2509,11 +2615,21 @@ struct HomeNotetakerView: View {
         }
     }
 
-    /// Consistent speaker colour keyed by resolved person name (falling back to slot index for
-    /// generic `"Speaker N"` labels) so a speaker keeps the same colour across chips, turns, and profile.
+    /// Consistent speaker colour keyed by configured speaker profile color first, then resolved
+    /// person name (falling back to slot index for generic `"Speaker N"` labels) so a speaker
+    /// keeps the same colour across chips, multitrack lanes, turns, and profile.
     private func speakerColor(forLabel label: String, fallbackIndex: Int, isYou: Bool) -> Color {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let configured = store.speakerProfiles.first(where: {
+               $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+           })?.colorHex,
+           let custom = Self.color(fromHex: configured)
+        {
+            return custom
+        }
         if isYou { return Palette.accent }
-        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = trimmed.lowercased()
         if lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote" || lower == "remote (live)" || lower == "room (live)" {
             return speakerPalette[(fallbackIndex + 1) % speakerPalette.count]
         }
