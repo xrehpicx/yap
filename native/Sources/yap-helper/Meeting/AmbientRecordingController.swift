@@ -109,20 +109,31 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var currentRoute: AmbientAudioRouter.RouteDecision = .unavailable(reason: "")
     private var sysSilentSeconds: Double = 0
 
-    // Open episode tracking
+    private struct PendingSliceJob {
+        let episodeToken: UUID
+        let episodeCreatedAt: Date
+        let captureMode: MeetingCaptureMode
+        let slice: SealedAudioSlice
+        let isEpisodeStart: Bool
+    }
+
+    // Open episode tracking (lazily materialized on disk only after a slice produces >= 2 words)
     private var activeEpisodeIndex: Int?
+    private var activeEpisodeToken: UUID?
     private var activeEpisodeSessionId: String?
     private var activeEpisodeDir: URL?
     private var activeEpisodeCreatedAt: Date?
     private var activeEpisodeStitcher: CrossSliceSpeakerStitcher?
     private var activeEpisodeMicSamplesCount: Int = 0
+    private var episodeMaterializedSessions: [UUID: (id: String, dir: URL, createdAt: Date, stitcher: CrossSliceSpeakerStitcher)] = [:]
+    private var forgottenEpisodeTokens: Set<UUID> = []
     private var recentAmbientEpisodeIds: [(id: String, createdAt: Date)] = []
 
     // Out-of-process warm-TTL off-ANE worker
     private var workerProcess: Process?
     private var workerStdin: FileHandle?
     private var workerStdout: FileHandle?
-    private var pendingFinalizeSlices: [(sessionDir: URL, sessionId: String, slice: SealedAudioSlice, isEpisodeStart: Bool)] = []
+    private var pendingFinalizeSlices: [PendingSliceJob] = []
     private var isDrainingFinalizeQueue = false
     private var scratchDrain: [Float] = []
     private var scratchMic16: [Float] = []
@@ -269,17 +280,34 @@ final class AmbientRecordingController: @unchecked Sendable {
             terminateWorkerLocked()
 
             var idsToScrub: Set<String> = []
+            if let token = activeEpisodeToken {
+                forgottenEpisodeTokens.insert(token)
+                if let mat = episodeMaterializedSessions.removeValue(forKey: token) {
+                    idsToScrub.insert(mat.id)
+                }
+            }
             if let activeId = activeEpisodeSessionId {
                 idsToScrub.insert(activeId)
-                activeEpisodeSessionId = nil
-                activeEpisodeDir = nil
-                activeEpisodeIndex = nil
-                activeEpisodeCreatedAt = nil
-                activeEpisodeStitcher = nil
             }
+            activeEpisodeToken = nil
+            activeEpisodeSessionId = nil
+            activeEpisodeDir = nil
+            activeEpisodeIndex = nil
+            activeEpisodeCreatedAt = nil
+            activeEpisodeStitcher = nil
+            activeEpisodeMicSamplesCount = 0
 
             if let windowSec = window.seconds {
                 let cutoff = Date().addingTimeInterval(-windowSec)
+                // Mark any queued in-flight draft episodes within the window as forgotten too.
+                for job in pendingFinalizeSlices where job.episodeCreatedAt >= cutoff {
+                    forgottenEpisodeTokens.insert(job.episodeToken)
+                }
+                for (tok, mat) in episodeMaterializedSessions where mat.createdAt >= cutoff {
+                    forgottenEpisodeTokens.insert(tok)
+                    idsToScrub.insert(mat.id)
+                    episodeMaterializedSessions.removeValue(forKey: tok)
+                }
                 // Scrub in-memory tracked ambient episodes + scan disk for any recent ambient episodes.
                 for item in recentAmbientEpisodeIds where item.createdAt >= cutoff {
                     idsToScrub.insert(item.id)
@@ -292,7 +320,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
             }
 
-            pendingFinalizeSlices.removeAll { idsToScrub.contains($0.sessionId) }
+            pendingFinalizeSlices.removeAll { forgottenEpisodeTokens.contains($0.episodeToken) }
             recentAmbientEpisodeIds.removeAll { idsToScrub.contains($0.id) }
 
             for id in idsToScrub {
@@ -504,24 +532,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    /// Starts an in-memory draft episode without creating any folder in `Meetings/`.
+    /// A real session folder is materialized lazily in `processSliceJob` only after a slice
+    /// produces at least 2 real transcribed words — preventing empty `[Recover]` rows.
     private func ensureActiveEpisodeLocked() {
-        if activeEpisodeSessionId != nil { return }
-        let now = Date()
-        let f = DateFormatter()
-        f.dateFormat = "MMM d, h:mm a"
-        let title = "Ambient — \(f.string(from: now))"
-        if let created = try? MeetingStore.createSession(
-            title: title,
-            captureMode: tapCaptureStorage != nil ? .dualChannel : .singleMic,
-            languageMode: config.meetingLanguage
-        ) {
-            activeEpisodeSessionId = created.id
-            activeEpisodeDir = created.directory
-            activeEpisodeCreatedAt = now
-            activeEpisodeStitcher = CrossSliceSpeakerStitcher()
-            activeEpisodeMicSamplesCount = 0
-            recentAmbientEpisodeIds.append((created.id, now))
-        }
+        if activeEpisodeToken != nil { return }
+        activeEpisodeToken = UUID()
+        activeEpisodeCreatedAt = Date()
+        activeEpisodeStitcher = CrossSliceSpeakerStitcher()
+        activeEpisodeMicSamplesCount = 0
     }
 
     private func handleSealedSliceLocked(_ slice: SealedAudioSlice) {
@@ -532,8 +551,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         ensureActiveEpisodeLocked()
         activeEpisodeIndex = slice.episodeIndex
 
-        guard let dir = activeEpisodeDir, let sid = activeEpisodeSessionId else { return }
-        pendingFinalizeSlices.append((sessionDir: dir, sessionId: sid, slice: slice, isEpisodeStart: activeEpisodeMicSamplesCount == 0))
+        guard let token = activeEpisodeToken else { return }
+        let job = PendingSliceJob(
+            episodeToken: token,
+            episodeCreatedAt: activeEpisodeCreatedAt ?? Date(),
+            captureMode: tapCaptureStorage != nil ? .dualChannel : .singleMic,
+            slice: slice,
+            isEpisodeStart: activeEpisodeMicSamplesCount == 0
+        )
+        pendingFinalizeSlices.append(job)
         activeEpisodeMicSamplesCount += slice.primarySamples.count
 
         // Respect battery/thermal governor before dispatching heavy off-ANE work.
@@ -567,14 +593,11 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
-    private func processSliceJob(
-        _ job: (sessionDir: URL, sessionId: String, slice: SealedAudioSlice, isEpisodeStart: Bool)
-    ) {
-        let sDir = job.sessionDir
-        guard FileManager.default.fileExists(atPath: sDir.path) else { return }
-
-        // Write temporary slice WAVs, invoke warm-TTL off-ANE `yap-helper ambient-finalize`, then delete temp WAVs.
-        let tmpDir = sDir.appendingPathComponent(".slice-\(job.slice.index)", isDirectory: true)
+    private func processSliceJob(_ job: PendingSliceJob) {
+        // Stage temporary slice WAVs in /tmp so noise / <2-word slices never create a
+        // phantom `Meetings/<id>/` directory that shows up as `[Recover] 00:00 · 0 speakers`.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-ambient-\(job.episodeToken.uuidString)-\(job.slice.index)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
@@ -593,9 +616,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
 
-        // Also archive non-overlapping audio cleanly into compact Tier 2 `.m4a` and update waveform.
         let req = AmbientFinalizeWorker.Request(
-            sessionDir: sDir.path,
+            sessionDir: tmpDir.path,
             sliceIndex: job.slice.index,
             startSeconds: job.slice.startSeconds,
             endSeconds: job.slice.endSeconds,
@@ -606,14 +628,48 @@ final class AmbientRecordingController: @unchecked Sendable {
         )
         guard let resp = sendToAmbientWorker(req), resp.ok, let sliceDoc = resp.document else { return }
 
-        // Discard near-empty noise slices (< 2 words).
+        // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
         let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
         guard sliceWords >= 2 else { return }
 
         workQueue.sync {
-            guard FileManager.default.fileExists(atPath: sDir.path) else { return }
-            let stitcher = activeEpisodeStitcher ?? CrossSliceSpeakerStitcher()
-            activeEpisodeStitcher = stitcher
+            // Respect privacy Forget if scrubbed while the slice was finalizing.
+            guard !forgottenEpisodeTokens.contains(job.episodeToken) else { return }
+
+            let sessionId: String
+            let sDir: URL
+            let createdAt: Date
+            let stitcher: CrossSliceSpeakerStitcher
+
+            if let existing = episodeMaterializedSessions[job.episodeToken] {
+                guard FileManager.default.fileExists(atPath: existing.dir.path) else { return }
+                sessionId = existing.id
+                sDir = existing.dir
+                createdAt = existing.createdAt
+                stitcher = existing.stitcher
+            } else {
+                let f = DateFormatter()
+                f.dateFormat = "MMM d, h:mm a"
+                let title = "Ambient — \(f.string(from: job.episodeCreatedAt))"
+                guard let created = try? MeetingStore.createSession(
+                    title: title,
+                    captureMode: sysPath != nil ? .dualChannel : job.captureMode,
+                    languageMode: config.meetingLanguage
+                ) else { return }
+                let st = (activeEpisodeToken == job.episodeToken ? activeEpisodeStitcher : nil) ?? CrossSliceSpeakerStitcher()
+                sessionId = created.id
+                sDir = created.directory
+                createdAt = job.episodeCreatedAt
+                stitcher = st
+                episodeMaterializedSessions[job.episodeToken] = (id: sessionId, dir: sDir, createdAt: createdAt, stitcher: stitcher)
+                recentAmbientEpisodeIds.append((sessionId, createdAt))
+                if activeEpisodeToken == job.episodeToken {
+                    activeEpisodeSessionId = sessionId
+                    activeEpisodeDir = sDir
+                    activeEpisodeStitcher = stitcher
+                }
+            }
+
             stitcher.ingestSlice(
                 sliceIndex: job.slice.index,
                 sliceStartSeconds: job.slice.startSeconds,
@@ -621,10 +677,10 @@ final class AmbientRecordingController: @unchecked Sendable {
                 overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
                 doc: sliceDoc
             )
-            let createdISO = ISO8601DateFormatter().string(from: activeEpisodeCreatedAt ?? Date())
+            let createdISO = ISO8601DateFormatter().string(from: createdAt)
             let nowISO = ISO8601DateFormatter().string(from: Date())
             var doc = stitcher.buildDocument(
-                id: job.sessionId,
+                id: sessionId,
                 title: MeetingStore.loadTranscript(in: sDir)?.title ?? "Ambient — \(MeetingFormatting.shortDateTime(createdISO))",
                 createdAt: createdISO,
                 endedAt: nowISO,
@@ -668,30 +724,36 @@ final class AmbientRecordingController: @unchecked Sendable {
             MeetingRetentionManager.enforcePolicy(
                 budgetBytes: budgetBytes,
                 maxAudioAgeDays: maxDays,
-                activeSessionId: job.sessionId
+                activeSessionId: sessionId
             )
 
             let cb = onEpisodeUpdated
-            DispatchQueue.main.async { cb?(job.sessionId) }
+            DispatchQueue.main.async { cb?(sessionId) }
         }
     }
 
     private func closeCurrentEpisodeLocked() {
-        guard let dir = activeEpisodeDir, let sid = activeEpisodeSessionId else { return }
-        if let stitcher = activeEpisodeStitcher {
+        let token = activeEpisodeToken
+        let dir = activeEpisodeDir
+        let stitcher = activeEpisodeStitcher
+        if let stitcher {
             _ = stitcher.retroactiveConsolidate()
         }
-        if let doc = MeetingStore.loadTranscript(in: dir) {
+        if let dir, let doc = MeetingStore.loadTranscript(in: dir) {
             let notes = MeetingStore.loadNotes(in: dir)
             let cb = onEpisodeClosedForTitle
             DispatchQueue.main.async { cb?(doc, notes) }
         }
+        if let token, !pendingFinalizeSlices.contains(where: { $0.episodeToken == token }) {
+            episodeMaterializedSessions.removeValue(forKey: token)
+        }
+        activeEpisodeToken = nil
         activeEpisodeSessionId = nil
         activeEpisodeDir = nil
         activeEpisodeIndex = nil
         activeEpisodeCreatedAt = nil
         activeEpisodeStitcher = nil
-        _ = sid
+        activeEpisodeMicSamplesCount = 0
     }
 
     // MARK: - Warm-TTL Out-of-Process Worker Client
@@ -784,7 +846,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         } else if case .pauseToProtectBluetooth(let r) = currentRoute {
             phase = .pausedClamshell
             reason = r
-        } else if stateMachine.state == .active, let sid = activeEpisodeSessionId {
+        } else if stateMachine.state == .active, let sid = activeEpisodeSessionId ?? activeEpisodeToken?.uuidString {
             phase = .capturingEpisode(sessionId: sid)
             if case .capture(_, let r) = currentRoute { reason = r } else { reason = "Capturing" }
         } else {

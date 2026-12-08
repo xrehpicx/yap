@@ -1728,23 +1728,58 @@ private struct TopBar: View {
     let chrome: WindowChrome
     @Environment(\.colorScheme) private var scheme
 
+    private var showsTransientStatus: Bool {
+        store.isRecordingDictation || store.isTranscribing || store.config.paused
+            || !store.state.modelReady || store.needsPermission || store.state.error != nil
+    }
+
+    private var ambientDotColor: Color {
+        guard store.config.ambientEnabled else { return Color.secondary.opacity(0.35) }
+        switch store.ambientSnapshot.phase {
+        case .capturingEpisode: return Palette.accent
+        case .idleListening: return .green
+        case .privacyMuted, .pausedClamshell, .pausedForManualMeeting, .sleeping: return .orange
+        case .off: return Color.secondary.opacity(0.35)
+        }
+    }
+
+    private var ambientTooltip: String {
+        guard store.config.ambientEnabled else {
+            return "Always-on ambient listening (off). Turn on to automatically group background conversations into Meetings."
+        }
+        let route = store.ambientSnapshot.routeReason.isEmpty ? "" : " · \(store.ambientSnapshot.routeReason)"
+        return "Always-on ambient listening: \(store.ambientSnapshot.phase.label)\(route)"
+    }
+
     var body: some View {
         ZStack {
             HStack(spacing: 8) {
                 Spacer(minLength: chrome.leadingInset)
-                StatusLabel(store: store)
-                    .frame(maxWidth: 182, alignment: .trailing)
-                Toggle(
-                    "Yap",
-                    isOn: Binding(
-                        get: { !store.config.paused },
-                        set: { store.onTogglePaused?(!$0) }
+                if showsTransientStatus {
+                    StatusLabel(store: store)
+                        .frame(maxWidth: 140, alignment: .trailing)
+                }
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(ambientDotColor)
+                            .frame(width: 6, height: 6)
+                        Text("Ambient")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(store.config.ambientEnabled ? .primary : .secondary)
+                    }
+                    Toggle(
+                        "Always-On Ambient Listening",
+                        isOn: Binding(
+                            get: { store.config.ambientEnabled },
+                            set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
+                        )
                     )
-                )
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .labelsHidden()
-                .help(store.config.paused ? "Turn Yap on" : "Turn Yap off")
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                }
+                .help(ambientTooltip)
             }
             .padding(.trailing, 14)
 
