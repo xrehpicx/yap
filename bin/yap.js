@@ -59,6 +59,8 @@ const DEFAULTS = {
   ambientExcludedApps: [],
   meetingStorageBudgetGB: 2.0,
   meetingAudioRetentionDays: 0,
+  hooksEnabled: true,
+  allowedAgentURLSchemes: [],
 }
 const CHOICES = {
   mode: ['hold', 'toggle'],
@@ -94,7 +96,9 @@ Usage: yap <command>
 
   transcribe <file>        Transcribe an audio file (--model <id>, --runs <n>, --raw, --json)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
-                           (start | stop | status | list | show <id> | transcribe <file> | rename | recover)
+                           (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
+  hook <subcommand>        Run local commands when meetings and dictations happen (approved in Yap)
+                           (list | add | remove | enable | disable | on | off | test | logs)
   skill <subcommand>       Install or inspect the Yap SKILL.md across detected coding agents
                            (status | install [--agent <id>] [--force] | uninstall [--agent <id>])
   download [model]         Download a model ahead of time
@@ -190,12 +194,15 @@ function writeConfig(config) {
   writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n')
 }
 
-/** Runs a helper subcommand that prints JSON on stdout. Progress goes to the terminal via stderr. */
-function helperJSON(args, { quiet = false } = {}) {
+/**
+ * Runs a helper subcommand that prints JSON on stdout. Progress goes to the terminal via stderr.
+ * Pass `stdin: 'inherit'` for commands that read piped JSON (e.g. `meeting panel upsert --stdin`).
+ */
+function helperJSON(args, { quiet = false, stdin = 'ignore' } = {}) {
   requireHelper()
   const result = spawnSync(helper, args, {
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', quiet ? 'pipe' : 'inherit'],
+    stdio: [stdin, 'pipe', quiet ? 'pipe' : 'inherit'],
     maxBuffer: 64 * 1024 * 1024,
   })
   if (result.status !== 0) {
@@ -593,7 +600,13 @@ async function meeting(args) {
   show <id> [--markdown|--json|--rttm]
   transcribe <audio-file> [--mic <wav> --sys <wav>] [--asr <id>] [--diarizer <id>] [--lang auto|en|multilingual] [--markdown|--json|--rttm]
   rename <id> <speaker-id> <new-name>
-  recover`
+  recover
+  panel list <id>
+  panel get <id> [--panel <panel-id>]
+  panel set <id> [--file <path> | --stdin] [--agent <name>]
+  panel upsert <id> [--file <path> | --stdin] [--agent <name>]
+  panel remove <id> (<panel-id> | --all)
+  panel check <id> <panel-id> <item-id> [--done | --undone]`
 
   if (!sub || sub === 'help' || sub === '--help' || sub === '-h') {
     console.log(USAGE_MEETING)
@@ -660,6 +673,11 @@ async function meeting(args) {
       console.log(`Recovered ${res.recovered?.length ?? 0} interrupted meeting session(s).`)
       break
     }
+    case 'panel':
+    case 'panels': {
+      await meetingPanel(rest)
+      break
+    }
     case 'transcribe': {
       const json = rest.includes('--json')
       const rttm = rest.includes('--rttm')
@@ -709,6 +727,148 @@ async function meeting(args) {
     }
     default:
       die(`unknown meeting subcommand "${sub}".\n\n${USAGE_MEETING}`)
+  }
+}
+
+/** `yap meeting panel …`: structured, agent-authored panels shown beside a meeting's transcript. */
+async function meetingPanel(args) {
+  const json = args.includes('--json')
+  const pass = args.filter((a) => a !== '--json')
+  const [sub] = pass
+  if (!sub || sub === 'help' || sub === '--help' || sub === '-h') {
+    console.log(`Usage: yap meeting panel <subcommand>
+
+  list <id>                                     Panels on a meeting
+  get <id> [--panel <panel-id>]                 Full JSON, with the user's check-offs merged in
+  set <id> [--file <path> | --stdin]            Replace all panels
+  upsert <id> [--file <path> | --stdin]         Add or update panels by id
+  remove <id> (<panel-id> | --all)
+  check <id> <panel-id> <item-id> [--done | --undone]
+
+Add --agent <name> to set/upsert to label who wrote the panel.`)
+    return
+  }
+  // stdin is inherited so `… | yap meeting panel upsert <id> --stdin` reaches the helper.
+  const result = helperJSON(['meeting', 'panel', ...pass], { quiet: json, stdin: 'inherit' })
+  if (json || sub === 'get' || sub === 'show') return console.log(JSON.stringify(result, null, 2))
+  switch (sub) {
+    case 'list':
+    case 'ls': {
+      const panels = result.panels ?? []
+      if (panels.length === 0) return console.log(`No agent panels on meeting ${result.meetingId}.`)
+      for (const p of panels) {
+        const by = p.source?.agent ? `  (${p.source.agent})` : ''
+        console.log(`${p.id.padEnd(20)} ${String(p.blockCount).padStart(2)} blocks  ${p.title}${by}`)
+      }
+      break
+    }
+    case 'set':
+    case 'upsert':
+      console.log(`Saved ${result.panels?.length ?? 0} panel(s) on meeting ${result.meetingId}: ${(result.panels ?? []).join(', ')}`)
+      break
+    case 'remove':
+    case 'rm':
+      console.log(result.removed === 'all' ? 'Removed all agent panels.' : `Removed panel ${result.removed}.`)
+      break
+    case 'check':
+      console.log(`${result.checked ? 'Checked' : 'Unchecked'} ${result.itemId} in ${result.panelId}.`)
+      break
+    default:
+      console.log(JSON.stringify(result, null, 2))
+  }
+}
+
+const USAGE_HOOK = `Usage: yap hook <subcommand>
+
+  list [--json]                         Show hooks and whether each is approved
+  add --id <id> --event <event> [--event <event> …] --cmd "<command>"
+      [--name "…"] [--timeout <sec>] [--cwd <dir>] [--env KEY=VAL …]
+      [--min-duration <sec>] [--min-words <n>] [--app <bundle-id> …] [--panel <panel-id> …]
+      [--created-by <agent>] [--allow-when-history-off] [--disabled] [--replace]
+  remove <id>
+  enable <id> | disable <id>
+  on | off                              Turn every hook on or off
+  test <id> [--event <event>] [--meeting <id>] [--dry-run] [--json]
+  logs [--limit <n>] [--hook <id>] [--json]
+
+Events: meeting.started, meeting.stopped, meeting.finalized, meeting.moment_added,
+        meeting.notes_updated, ambient.episode_finalized, dictation.completed, meeting.todo_toggled
+
+New hooks never run until you approve them in Yap → Settings → Agents → Event Hooks.`
+
+/** `yap hook …`: local commands Yap runs on meeting and dictation events. */
+async function hook(args) {
+  const json = args.includes('--json')
+  const pass = args.filter((a) => a !== '--json')
+  const [sub = 'list', ...rest] = pass
+  if (sub === 'help' || sub === '--help' || sub === '-h') return console.log(USAGE_HOOK)
+  const known = ['list', 'ls', 'add', 'remove', 'rm', 'enable', 'disable', 'on', 'off', 'test', 'logs', 'log']
+  if (!known.includes(sub)) die(`unknown hook subcommand "${sub}".\n\n${USAGE_HOOK}`)
+  const result = helperJSON(['hook', sub, ...rest], { quiet: json })
+  if (json) return console.log(JSON.stringify(result, null, 2))
+  switch (sub) {
+    case 'list':
+    case 'ls': {
+      if (result.failedClosed) console.log(`! ${result.error}\n`)
+      const hooks = result.hooks ?? []
+      console.log(`Event hooks are ${result.enabled ? 'on' : 'off'} (${result.hooksPath})`)
+      if (hooks.length === 0) return console.log('No hooks yet. Add one with `yap hook add`.')
+      for (const h of hooks) {
+        const mark = h.approvalStatus !== 'approved' ? '…' : h.autoDisabledReason ? '!' : h.enabled ? '✓' : '○'
+        const state =
+          h.approvalStatus !== 'approved'
+            ? h.approvalStatus === 'invalid_seal' ? 'changed, needs approval' : 'needs approval'
+            : h.autoDisabledReason ? `paused: ${h.autoDisabledReason}` : h.enabled ? 'on' : 'off'
+        console.log(`  ${mark} ${h.id.padEnd(22)} ${state.padEnd(16)} ${h.events.join(', ')}`)
+        console.log(`      ${h.command}`)
+      }
+      if (hooks.some((h) => h.approvalStatus !== 'approved')) {
+        console.log('\nApprove pending hooks in Yap → Settings → Agents → Event Hooks.')
+      }
+      break
+    }
+    case 'add':
+      console.log(`Added hook "${result.hook?.id}" (${(result.hook?.events ?? []).join(', ')}).`)
+      console.log('It is pending: approve it in Yap → Settings → Agents → Event Hooks before it runs.')
+      console.log(`Try it now with: yap hook test ${result.hook?.id}`)
+      break
+    case 'remove':
+    case 'rm':
+      console.log(`Removed hook "${result.id}".`)
+      break
+    case 'enable':
+    case 'disable':
+      console.log(`Hook "${result.id}" is ${result.enabled ? 'enabled' : 'disabled'}.`)
+      break
+    case 'on':
+    case 'off':
+      console.log(`Event hooks are ${result.enabled ? 'on' : 'off'}.`)
+      await reloadOrRestartIfRunning()
+      break
+    case 'test': {
+      if ('wouldRun' in result) return console.log(JSON.stringify(result, null, 2))
+      const exit = result.exitCode === null || result.exitCode === undefined ? '' : ` (exit ${result.exitCode})`
+      console.log(`${result.status}${exit} in ${result.durationMs} ms`)
+      if (result.stdout) console.log(`\n--- stdout\n${result.stdout.trimEnd()}`)
+      if (result.stderr) console.log(`\n--- stderr\n${result.stderr.trimEnd()}`)
+      if (result.diagnosticHint) console.log(`\n${result.diagnosticHint}`)
+      if (result.approvalStatus !== 'approved') {
+        console.log('\nNote: this hook is not approved yet, so Yap will not run it on real events.')
+      }
+      if (result.status !== 'succeeded') process.exitCode = 1
+      break
+    }
+    case 'logs':
+    case 'log': {
+      const runs = Array.isArray(result) ? result : []
+      if (runs.length === 0) return console.log('No hook runs yet.')
+      for (const r of runs) {
+        const when = new Date(r.startedAt).toLocaleString()
+        const exit = r.exitCode === null || r.exitCode === undefined ? '' : ` exit ${r.exitCode}`
+        console.log(`${when}  ${r.hookId.padEnd(20)} ${r.event.padEnd(26)} ${r.status}${exit} ${r.durationMs} ms${r.isTestRun ? ' (test)' : ''}`)
+      }
+      break
+    }
   }
 }
 
@@ -863,6 +1023,10 @@ switch (command) {
     console.log(result.message ?? result.status ?? 'Done.')
     break
   }
+  case 'hook':
+  case 'hooks':
+    await hook(args)
+    break
   case 'skill':
   case 'skills': {
     const [sub = 'status', ...rest] = args

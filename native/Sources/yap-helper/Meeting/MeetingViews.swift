@@ -6,6 +6,10 @@ import SwiftUI
 struct MeetingSideNotesPane: View {
     @ObservedObject var store: AppStore
     var onCollapse: (() -> Void)? = nil
+    /// False inside `MeetingCompanionRail` when its Agent/Notes header replaces this one.
+    var showsHeader = true
+    /// False when an enclosing rail already draws the card.
+    var drawsCard = true
     @Environment(\.colorScheme) private var scheme
     @State private var momentsCollapsed = false
     @FocusState private var editorFocused: Bool
@@ -46,33 +50,35 @@ struct MeetingSideNotesPane: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "note.text")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("Notes")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                Text("Auto-saved")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                if let onCollapse {
-                    Button(action: onCollapse) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
+            if showsHeader {
+                HStack(spacing: 6) {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("Notes")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text("Auto-saved")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                    if let onCollapse {
+                        Button(action: onCollapse) {
+                            Image(systemName: "sidebar.right")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(QuietButtonStyle())
+                        .help("Hide Notes")
+                        .accessibilityLabel("Hide Notes")
                     }
-                    .buttonStyle(QuietButtonStyle())
-                    .help("Hide Notes")
-                    .accessibilityLabel("Hide Notes")
                 }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
 
-            Rectangle()
-                .fill(Surface.faintHairline(scheme))
-                .frame(height: 0.5)
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+            }
 
             let moments = reviewMoments
             if !moments.isEmpty, let meetingId = store.selectedMeetingId {
@@ -142,9 +148,9 @@ struct MeetingSideNotesPane: View {
                 }
             }
         }
-        .background(shape.fill(Surface.card(scheme)))
+        .background(shape.fill(drawsCard ? Surface.card(scheme) : Color.clear))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .overlay(shape.strokeBorder(drawsCard ? Surface.hairline(scheme) : Color.clear, lineWidth: 0.5))
     }
 }
 
@@ -1575,7 +1581,7 @@ struct HomeNotetakerView: View {
                 Spacer(minLength: 4)
 
                 Menu {
-                    Button("Copy Markdown (Notes + Transcript)") {
+                    Button(store.selectedMeetingHasAgentPanels ? "Copy Markdown (Notes + Panels + Transcript)" : "Copy Markdown (Notes + Transcript)") {
                         copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
                     }
                     Button("Copy Plain Text") {
@@ -1673,25 +1679,8 @@ struct HomeNotetakerView: View {
                 .buttonStyle(MatteButtonStyle())
                 .help("Copy Notes & Transcript as Markdown")
 
-                if sideBySideNotesActive && !store.showsSavedMeetingNotesPane {
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            store.meetingNotesPaneOverride = true
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "note.text")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text("Notes")
-                            if store.selectedMeetingHasNotesOrMoments {
-                                Circle()
-                                    .fill(Palette.accent)
-                                    .frame(width: 5, height: 5)
-                            }
-                        }
-                    }
-                    .buttonStyle(MatteButtonStyle())
-                    .help(store.selectedMeetingHasNotesOrMoments ? "Show Notes" : "Add Notes")
+                if sideBySideNotesActive && !store.showsSavedMeetingCompanionRail {
+                    companionRailToggleButton
                 }
             }
             .padding(.leading, windowChrome?.leadingInset ?? 12)
@@ -4103,11 +4092,55 @@ struct HomeNotetakerView: View {
     }
 
     private func combinedMarkdown(for doc: MeetingTranscriptDocument, notes: String) -> String {
-        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedNotes.isEmpty else { return doc.renderMarkdown() }
-        return "# \(doc.title)\n\n## Notes\n\n\(trimmedNotes)\n\n## Transcript\n\n"
-            + doc.segments.map { "**[\(MeetingFormatting.clock($0.start))] \(doc.resolvedLabel(for: $0.speakerId))**: \($0.text)" }.joined(separator: "\n\n")
-            + "\n"
+        let isSelected = store.selectedMeetingId == doc.id
+        return combinedMarkdown(
+            for: doc, notes: notes,
+            agentSurface: isSelected ? store.selectedMeetingAgentSurface : nil,
+            panelState: isSelected ? store.selectedMeetingAgentPanelState : MeetingAgentPanelState())
+    }
+
+    /// Notes, then each agent panel as `## <title>` (merged check-offs), then the transcript.
+    private func combinedMarkdown(
+        for doc: MeetingTranscriptDocument, notes: String, agentSurface: MeetingAgentSurface?,
+        panelState: MeetingAgentPanelState
+    ) -> String {
+        MeetingExport.combinedMarkdown(for: doc, notes: notes, agentSurface: agentSurface, panelState: panelState)
+    }
+
+    /// Reopens the collapsed companion rail. Shows "Agent" with a caret-orange dot when panels
+    /// changed while the rail was closed, so live arrivals never move the layout on their own.
+    private var companionRailToggleButton: some View {
+        let hasPanels = store.selectedMeetingHasAgentPanels
+        let opensAgent = hasPanels && (store.hasUnseenAgentPanelsUpdate || !store.selectedMeetingHasNotesOrMoments)
+        let dot: Color? = store.hasUnseenAgentPanelsUpdate
+            ? Palette.accent
+            : (store.selectedMeetingHasNotesOrMoments ? Palette.accent : nil)
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) {
+                if opensAgent {
+                    store.showAgentPanels()
+                } else {
+                    store.meetingNotesPaneOverride = true
+                    store.selectCompanionRailTab(.notes)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: opensAgent ? "sidebar.right" : "note.text")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(opensAgent ? "Agent" : "Notes")
+                if let dot {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 5, height: 5)
+                }
+            }
+        }
+        .buttonStyle(MatteButtonStyle())
+        .help(
+            opensAgent
+                ? (store.hasUnseenAgentPanelsUpdate ? "Agent panels updated" : "Show Agent Panels")
+                : (store.selectedMeetingHasNotesOrMoments ? "Show Notes" : "Add Notes"))
     }
 }
 

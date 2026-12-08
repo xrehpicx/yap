@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+/// Which side of the meeting companion rail is showing.
+enum CompanionRailTab: String, Sendable {
+    case agent
+    case notes
+}
+
 /// Observable bridge between `AppDelegate` and the native macOS window.
 /// Used exclusively on the main thread, matching `AppDelegate` and `HUDModel`.
 final class AppStore: ObservableObject {
@@ -173,10 +179,46 @@ final class AppStore: ObservableObject {
             || !selectedMeetingMoments.isEmpty
     }
 
-    var showsSavedMeetingNotesPane: Bool {
+    /// The right-hand companion rail (Notes, plus Agent panels when present) while reviewing a
+    /// saved meeting. An explicit user choice wins; otherwise it shows when the meeting has notes
+    /// or moments, or when it was first opened with agent panels and nothing else.
+    var showsSavedMeetingCompanionRail: Bool {
         if let override = meetingNotesPaneOverride { return override }
-        return selectedMeetingHasNotesOrMoments
+        return selectedMeetingHasNotesOrMoments || initialAutoOpenForAgentPanels
     }
+
+    var showsSavedMeetingNotesPane: Bool { showsSavedMeetingCompanionRail }
+
+    // Dynamic per-meeting agent panels (`agent_panels.json` + `agent_panel_state.json`).
+    @Published var selectedMeetingAgentSurface: MeetingAgentSurface? = nil
+    @Published var selectedMeetingAgentPanelState = MeetingAgentPanelState()
+    @Published var companionRailTab: CompanionRailTab = .notes
+    /// Panels arrived or changed while the rail was collapsed or showing Notes.
+    @Published var hasUnseenAgentPanelsUpdate = false
+    /// Set only when a meeting is opened with agent panels and no notes/moments.
+    @Published private(set) var initialAutoOpenForAgentPanels = false
+    /// True between a selection change and its first load, so that load decides the rail layout
+    /// (and is never mistaken for a live arrival).
+    private var pendingCompanionRailDecision = false
+
+    /// Panels with something to draw, with the user's check-offs applied.
+    var selectedMeetingRenderablePanels: [AgentPanel] {
+        guard let surface = selectedMeetingAgentSurface else { return [] }
+        return surface.merged(with: selectedMeetingAgentPanelState).renderablePanels
+    }
+
+    var selectedMeetingHasAgentPanels: Bool {
+        !(selectedMeetingAgentSurface?.renderablePanels.isEmpty ?? true)
+    }
+
+    // Event hooks (Settings → Agents).
+    @Published var hooksSnapshot = HookEngineSnapshot()
+    @Published var hookTestResults: [String: HookRunRecord] = [:]
+    @Published var testingHookIds: Set<String> = []
+    @Published var hookActionError: String? = nil
+    var hooksDocument: HookStoreDocument { hooksSnapshot.document }
+    var hookApprovalStates: [String: HookApprovalStatus] { hooksSnapshot.approvals }
+    var recentHookRuns: [HookRunRecord] { hooksSnapshot.recentRuns }
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     private var meetingLoadGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
@@ -272,6 +314,19 @@ final class AppStore: ObservableObject {
     var onPromoteLearned: ((String) -> Void)?
     var onForgetLearned: ((String) -> Void)?
     var onForgetAllLearned: (() -> Void)?
+    /// A checklist item in an agent panel was clicked (persists state and fires `meeting.todo_toggled`).
+    var onToggleAgentChecklistItem: ((
+        _ meetingId: String, _ panelId: String, _ blockId: String, _ item: ChecklistItem, _ checked: Bool,
+        _ previousChecked: Bool
+    ) -> Void)?
+    /// Persists a change to `agent_panel_state.json` (collapsed panels).
+    var onUpdateAgentPanelState: ((_ meetingId: String, _ change: @escaping (inout MeetingAgentPanelState) -> Void) -> Void)?
+    var onApproveHook: ((String) -> Void)?
+    var onRemoveHook: ((String) -> Void)?
+    var onSetHookEnabled: ((_ id: String, _ enabled: Bool) -> Void)?
+    var onSetHooksEnabled: ((Bool) -> Void)?
+    var onTestHook: ((String) -> Void)?
+    var onClearHookHistory: (() -> Void)?
 
     func markLearnedSeen() {
         if hasUnseenLearned { hasUnseenLearned = false }
@@ -587,6 +642,7 @@ final class AppStore: ObservableObject {
         selectedMeetingId = id
         if changed {
             meetingNotesPaneOverride = nil
+            resetAgentPanelsForSelection(pendingDecision: id != nil)
         }
         if id != nil {
             viewingLiveMeeting = false
@@ -609,14 +665,108 @@ final class AppStore: ObservableObject {
             let notes = MeetingStore.loadNotes(in: dir)
             let liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
             let moments = MeetingStore.loadMoments(in: dir)
+            let surface = MeetingAgentPanelStore.loadSurface(in: dir)
+            var panelState = MeetingAgentPanelStore.loadState(in: dir)
+            if let surface { panelState.prune(against: surface) }
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
                 self.selectedMeetingDocument = doc
                 self.selectedMeetingLiveSegments = liveSegs
                 self.selectedMeetingNotes = notes
                 self.selectedMeetingMoments = moments
+                self.applyAgentPanels(meetingId: id, surface: surface, state: panelState)
             }
         }
+    }
+
+    // MARK: Agent panels
+
+    private func resetAgentPanelsForSelection(pendingDecision: Bool) {
+        selectedMeetingAgentSurface = nil
+        selectedMeetingAgentPanelState = MeetingAgentPanelState()
+        hasUnseenAgentPanelsUpdate = false
+        initialAutoOpenForAgentPanels = false
+        companionRailTab = .notes
+        pendingCompanionRailDecision = pendingDecision
+    }
+
+    /// Applies panels read from disk (selection load or the live watcher). The first load after a
+    /// selection change decides the rail layout; later changes never move the layout and only
+    /// raise the quiet update dot when the panels are not already on screen.
+    func applyAgentPanels(meetingId: String, surface: MeetingAgentSurface?, state: MeetingAgentPanelState) {
+        guard meetingId == selectedMeetingId else { return }
+        let previous = selectedMeetingAgentSurface?.renderablePanels ?? []
+        let surfaceChanged = surface != selectedMeetingAgentSurface
+        if surfaceChanged { selectedMeetingAgentSurface = surface }
+        if state != selectedMeetingAgentPanelState { selectedMeetingAgentPanelState = state }
+        if pendingCompanionRailDecision {
+            decideCompanionRailOnSelection()
+            return
+        }
+        let next = surface?.renderablePanels ?? []
+        guard surfaceChanged, !next.isEmpty, next != previous else { return }
+        if !showsSavedMeetingCompanionRail || companionRailTab == .notes {
+            hasUnseenAgentPanelsUpdate = true
+        }
+    }
+
+    private func decideCompanionRailOnSelection() {
+        pendingCompanionRailDecision = false
+        if selectedMeetingHasNotesOrMoments {
+            // The user's own writing always outranks machine output.
+            companionRailTab = .notes
+            initialAutoOpenForAgentPanels = false
+        } else if selectedMeetingHasAgentPanels {
+            companionRailTab = .agent
+            initialAutoOpenForAgentPanels = true
+        } else {
+            companionRailTab = .notes
+            initialAutoOpenForAgentPanels = false
+        }
+    }
+
+    func selectCompanionRailTab(_ tab: CompanionRailTab) {
+        companionRailTab = tab
+        if tab == .agent { hasUnseenAgentPanelsUpdate = false }
+    }
+
+    /// Opens the rail on the Agent tab (top-bar button or update dot).
+    func showAgentPanels() {
+        meetingNotesPaneOverride = true
+        companionRailTab = .agent
+        hasUnseenAgentPanelsUpdate = false
+    }
+
+    func toggleAgentChecklistItem(panelId: String, blockId: String, itemId: String) {
+        guard let meetingId = selectedMeetingId, let surface = selectedMeetingAgentSurface,
+              let panel = surface.panels.first(where: { $0.id == panelId })
+        else { return }
+        for case .checklist(let list) in panel.blocks where list.id == blockId {
+            guard let item = list.items.first(where: { $0.id == itemId }) else { continue }
+            let previous = selectedMeetingAgentPanelState.effectiveChecked(
+                panelId: panelId, itemId: itemId, contentChecked: item.checked)
+            selectedMeetingAgentPanelState.setChecked(
+                !previous, panelId: panelId, itemId: itemId, contentChecked: item.checked)
+            onToggleAgentChecklistItem?(meetingId, panelId, blockId, item, !previous, previous)
+            return
+        }
+    }
+
+    func toggleAgentPanelCollapsed(_ panelId: String) {
+        guard let meetingId = selectedMeetingId else { return }
+        let collapse = !selectedMeetingAgentPanelState.collapsedPanelIds.contains(panelId)
+        let change: (inout MeetingAgentPanelState) -> Void = { state in
+            state.collapsedPanelIds.removeAll { $0 == panelId }
+            if collapse { state.collapsedPanelIds.append(panelId) }
+        }
+        change(&selectedMeetingAgentPanelState)
+        onUpdateAgentPanelState?(meetingId, change)
+    }
+
+    /// Test/preview hook: injects hooks without touching `~/.config/yap/hooks.json`.
+    func setPreviewHooks(_ snapshot: HookEngineSnapshot, testResults: [String: HookRunRecord] = [:]) {
+        hooksSnapshot = snapshot
+        hookTestResults = testResults
     }
 
     /// Populates an in-memory meeting document for deterministic UI preview tests.
@@ -624,7 +774,9 @@ final class AppStore: ObservableObject {
         doc: MeetingTranscriptDocument,
         notes: String,
         sessions: [MeetingSessionRecord] = [],
-        moments: [MeetingMoment] = []
+        moments: [MeetingMoment] = [],
+        agentSurface: MeetingAgentSurface? = nil,
+        panelState: MeetingAgentPanelState = MeetingAgentPanelState()
     ) {
         skipDiskMeetingReload = true
         meetingLoadGeneration &+= 1
@@ -637,6 +789,8 @@ final class AppStore: ObservableObject {
         meetingNotesPaneOverride = nil
         viewingLiveMeeting = false
         showingSpeakerProfiles = false
+        resetAgentPanelsForSelection(pendingDecision: true)
+        applyAgentPanels(meetingId: doc.id, surface: agentSurface, state: panelState)
     }
 
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
@@ -2184,8 +2338,8 @@ private struct HomeView: View {
                         .padding(.bottom, 10)
                         .transition(.opacity)
                 } else if isSavedMeetingFocus {
-                    if store.showsSavedMeetingNotesPane {
-                        MeetingSideNotesPane(store: store) {
+                    if store.showsSavedMeetingCompanionRail {
+                        MeetingCompanionRail(store: store) {
                             withAnimation(.snappy(duration: 0.22)) {
                                 store.meetingNotesPaneOverride = false
                             }
@@ -2230,7 +2384,7 @@ private struct HomeView: View {
                     .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
                 }
             }
-            .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingNotesPane)
+            .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)
 
             if showsLibraryDashboard {
                 bottomBar

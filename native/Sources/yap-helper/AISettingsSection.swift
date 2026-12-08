@@ -15,6 +15,8 @@ struct AISettingsSection: View {
     @State private var customSkillsPathDraft: String = ""
     @State private var customDetectPathDraft: String = ""
     @State private var copiedSkillNotice = false
+    @State private var showHooksSheet = false
+    @State private var copiedHookExample = false
     @Environment(\.colorScheme) private var scheme
 
     private var statuses: [AgentSkillManager.AgentStatus] {
@@ -61,8 +63,18 @@ struct AISettingsSection: View {
         return detected + rest
     }
 
+    /// The hooks row stays out of sight until a hook exists or something needs the user.
+    private var showsHooksRow: Bool {
+        store.hooksSnapshot.hasAnything
+    }
+
     var body: some View {
         primarySection
+        if showsHooksRow {
+            Section {
+                HooksSummaryRow(store: store) { showHooksSheet = true }
+            }
+        }
         advancedSection
     }
 
@@ -287,6 +299,13 @@ struct AISettingsSection: View {
     // MARK: - Opt-in Advanced Configuration
 
     private var advancedSection: some View {
+        advancedSectionContent
+            .sheet(isPresented: $showHooksSheet) {
+                HooksManagerSheet(store: store) { showHooksSheet = false }
+            }
+    }
+
+    private var advancedSectionContent: some View {
         Section {
             DisclosureGroup(isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -297,6 +316,8 @@ struct AISettingsSection: View {
                     allAgentsBlock
                     Divider().opacity(0.45)
                     customAgentsBlock
+                    Divider().opacity(0.45)
+                    eventHooksBlock
                     Divider().opacity(0.45)
                     advancedUtilityFooter
                 }
@@ -696,6 +717,43 @@ struct AISettingsSection: View {
                         .controlSize(.small)
                         .disabled(!canAddCustomAgent)
                 }
+            }
+        }
+    }
+
+    /// One quiet entry for event hooks: a pointer to the CLI when there are none, else a way in.
+    private var eventHooksBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Event hooks")
+                .font(.system(size: 12, weight: .medium))
+            Text(
+                store.hooksSnapshot.document.hooks.isEmpty
+                    ? "No hooks configured. Register local hooks with yap hook add."
+                    : "\(store.hooksSnapshot.document.hooks.count) configured in ~/.config/yap/hooks.json."
+            )
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if store.hooksSnapshot.document.hooks.isEmpty {
+                    Button(copiedHookExample ? "Copied!" : "Copy CLI example") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(HookUIFormat.cliExample, forType: .string)
+                        copiedHookExample = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedHookExample = false }
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button("Manage Hooks…") { showHooksSheet = true }
+                        .controlSize(.small)
+                }
+                Button("Open hooks.json") {
+                    if FileManager.default.fileExists(atPath: Paths.hooks.path) {
+                        NSWorkspace.shared.open(Paths.hooks)
+                    } else {
+                        NSWorkspace.shared.open(Paths.hooks.deletingLastPathComponent())
+                    }
+                }
+                .controlSize(.small)
             }
         }
     }

@@ -134,6 +134,40 @@ final class WindowPreviewTests: XCTestCase {
                 store.previewAudioState = (duration: 961, currentTime: 0, micBins: micBins, sysBins: [])
                 store.setPreviewMeeting(doc: doc, notes: "", moments: [])
             }),
+            // No notes, no agent panels: full-width transcript and zero extra chrome.
+            ("home-meeting-review-empty-clean", CGSize(width: 820, height: 540), { store in
+                store.previewAudioState = Self.previewAudio(duration: 600)
+                store.setPreviewMeeting(doc: Self.sampleReviewDoc(id: "preview-empty"), notes: "")
+            }),
+            // Agent panels and no notes: the 288pt rail opens on the Agent tab.
+            ("home-meeting-review-agent-panels", CGSize(width: 820, height: 540), { store in
+                store.previewAudioState = Self.previewAudio(duration: 600)
+                let surface = Self.sampleAgentSurface()
+                var state = MeetingAgentPanelState()
+                if case .checklist(let list)? = surface.panels.first(where: { $0.id == "action-items" })?.blocks.first {
+                    state.setChecked(true, panelId: "action-items", itemId: list.items[1].id, contentChecked: false)
+                }
+                store.setPreviewMeeting(
+                    doc: Self.sampleReviewDoc(id: "preview-agent"), notes: "", agentSurface: surface, panelState: state)
+            }),
+            // Notes and panels: opens on Notes; a live panel update shows the caret-orange dot.
+            ("home-meeting-review-agent-and-notes", CGSize(width: 820, height: 540), { store in
+                store.previewAudioState = Self.previewAudio(duration: 600)
+                let doc = Self.sampleReviewDoc(id: "preview-agent-notes")
+                let moments = [
+                    MeetingMoment(
+                        id: "n1", timestampSeconds: 72, userNote: "Pricing tiers need a second look",
+                        segmentId: doc.segments[1].id, createdAt: "2026-12-07T10:00:00Z"),
+                ]
+                let notes = MeetingStore.syncMomentsToNotesMarkdown(
+                    moments: moments, existingNotes: "• Ship the rail Friday\n• Ask legal about the EU rollout\n")
+                store.setPreviewMeeting(doc: doc, notes: notes, moments: moments, agentSurface: Self.sampleAgentSurface())
+                var updated = Self.sampleAgentSurface()
+                updated.updatedAt = "2026-12-08T10:05:00Z"
+                updated.panels[0].title = "Summary"
+                updated.panels.removeLast()
+                store.applyAgentPanels(meetingId: doc.id, surface: updated, state: MeetingAgentPanelState())
+            }),
             ("home-meetings-nearby-room", CGSize(width: 780, height: 500), { store in
                 // Made-up library only (never this Mac's real meetings).
                 let sessions = [("Weekly Planning", 2_710.0, ["Alex", "Priya"]), ("Design Review", 1_840.0, ["Sam", "Alex"])]
@@ -269,6 +303,13 @@ final class WindowPreviewTests: XCTestCase {
                 let sampleStatuses = Self.sampleAgentSkillStatuses(installed: true)
                 store.setPreviewAgentSkills(sampleStatuses, canonicalState: .installed, expandAdvanced: true)
             }),
+            ("settings-ai-with-hooks", CGSize(width: 680, height: 520), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .ai
+                store.setPreviewAgentSkills(
+                    Self.sampleAgentSkillStatuses(installed: true), canonicalState: .installed, expandAdvanced: false)
+                store.setPreviewHooks(Self.sampleHooksSnapshot())
+            }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
                 store.setPreviewSpeakerProfiles([
                     SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [
@@ -308,7 +349,29 @@ final class WindowPreviewTests: XCTestCase {
                 try png.write(to: directory.appendingPathComponent("\(screen)-\(name).png"))
             }
         }
+        // The hooks manager sheet, rendered on its own.
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            let store = Self.sampleStore()
+            store.setPreviewHooks(Self.sampleHooksSnapshot(), testResults: Self.sampleHookTestResults())
+            let size = CGSize(width: 620, height: 520)
+            let image = try renderView(HooksManagerSheet(store: store, onDone: {}), size: size, appearance: appearance)
+            XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
+            let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            try png.write(to: directory.appendingPathComponent("settings-ai-hooks-sheet-\(name).png"))
+        }
         print("Window previews: \(directory.path)")
+    }
+
+    /// Zero hooks: Settings → Agents shows no hooks row at all.
+    @MainActor
+    func testHooksRowStaysHiddenWithoutHooks() {
+        let store = Self.sampleStore()
+        XCTAssertFalse(store.hooksSnapshot.hasAnything)
+        store.setPreviewHooks(Self.sampleHooksSnapshot())
+        XCTAssertTrue(store.hooksSnapshot.hasAnything)
+        XCTAssertEqual(store.hooksSnapshot.pendingHooks.map(\.id), ["standup-digest"])
+        XCTAssertTrue(HookUIFormat.needsAttention(store.hooksSnapshot))
+        XCTAssertTrue(HookUIFormat.summary(store.hooksSnapshot).contains("1 hook waiting for approval"))
     }
 
     /// The top bar must share the traffic lights' centre line, whatever macOS draws them at.
@@ -438,10 +501,15 @@ final class WindowPreviewTests: XCTestCase {
     /// Hosts the real window content off screen and captures what it draws.
     @MainActor
     private func render(_ store: AppStore, size: CGSize, appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
+        try renderView(MainWindowView(store: store), size: size, appearance: appearance)
+    }
+
+    @MainActor
+    private func renderView<V: View>(_ view: V, size: CGSize, appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: appearance)
-        let host = NSHostingView(rootView: MainWindowView(store: store))
+        let host = NSHostingView(rootView: view)
         host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: size)
         window.contentView = host
@@ -458,6 +526,107 @@ final class WindowPreviewTests: XCTestCase {
         bitmap.size = size
         host.cacheDisplay(in: host.bounds, to: bitmap)
         return bitmap
+    }
+
+    // MARK: Agent panels & hooks sample data (made up)
+
+    private static func previewAudio(duration: Double) -> (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float]) {
+        let mic: [Float] = (0..<240).map { i in
+            Float(min(1.0, max(0.12, abs(sin(Double(i) * 0.42)) * 0.65 + abs(cos(Double(i) * 1.15)) * 0.35)))
+        }
+        let sys: [Float] = (0..<240).map { i in
+            Float(min(1.0, max(0.14, abs(cos(Double(i) * 0.37)) * 0.6 + abs(sin(Double(i) * 0.93)) * 0.4)))
+        }
+        return (duration, 0, mic, sys)
+    }
+
+    private static func sampleReviewDoc(id: String) -> MeetingTranscriptDocument {
+        MeetingTranscriptDocument(
+            id: id,
+            title: "Pricing & Launch Plan",
+            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600)),
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "Alex", isYou: true, totalSpeakingSeconds: 240, turnCount: 6, wordCount: 610),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Priya", totalSpeakingSeconds: 300, turnCount: 7, wordCount: 720),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Priya", start: 2, end: 18, text: "Let's lock the launch for Friday if legal signs off on the EU wording."),
+                MeetingSegment(speakerId: "YOU", speakerLabel: "Alex", start: 64, end: 90, text: "The pricing deck still shows three tiers. I think we drop the middle one."),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Priya", start: 95, end: 120, text: "Agreed. Keep the free tier and revisit annual discounts in Q2."),
+            ],
+            metrics: MeetingQualityMetadata(durationSeconds: 600, wordCount: 1330, speakerCount: 2))
+    }
+
+    private static func sampleAgentSurface() -> MeetingAgentSurface {
+        let stamp = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-240))
+        return MeetingAgentSurface(updatedAt: stamp, panels: [
+            AgentPanel(
+                id: "summary", title: "Meeting Summary", source: AgentPanelSource(agent: "claude-code", updatedAt: stamp),
+                blocks: [
+                    .markdown(MarkdownBlock(text: "Launch moves to **Friday** pending legal. Pricing drops the middle tier [01:12].")),
+                    .callout(CalloutBlock(tone: .accent, title: "Risk", text: "EU copy still needs legal sign-off.")),
+                ]),
+            AgentPanel(
+                id: "action-items", title: "Action Items", source: AgentPanelSource(agent: "claude-code", updatedAt: stamp),
+                blocks: [
+                    .checklist(ChecklistBlock(items: [
+                        ChecklistItem(text: "Send the revised pricing deck", assignee: "Priya", due: "Fri Dec 12", timestampSeconds: 72),
+                        ChecklistItem(text: "Book legal review", assignee: "Alex"),
+                        ChecklistItem(text: "Draft launch post", checked: true),
+                    ])),
+                ]),
+            AgentPanel(
+                id: "decisions", title: "Decisions", source: AgentPanelSource(agent: "codex", updatedAt: stamp),
+                blocks: [
+                    .list(ListBlock(items: [
+                        ListItem(text: "Keep the free tier", detail: "Revisit annual discounts in Q2", timestampSeconds: 95),
+                        ListItem(text: "Two paid tiers, not three"),
+                    ])),
+                    .facts(FactsBlock(items: [
+                        FactItem(label: "Launch", value: "Fri Dec 12"),
+                        FactItem(label: "Owner", value: "Priya"),
+                    ])),
+                ]),
+        ])
+    }
+
+    private static func sampleHooksSnapshot() -> HookEngineSnapshot {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let summarize = EventHook(
+            id: "summarize-meeting", name: "Summarize meeting", events: [.meetingFinalized],
+            command: "$HOME/bin/summarize-meeting.sh", filter: HookFilter(minDurationSeconds: 120), createdBy: "claude-code",
+            approvalSeal: String(repeating: "a", count: 64))
+        let digest = EventHook(
+            id: "standup-digest", name: "Stand-up digest", events: [.meetingFinalized, .meetingTodoToggled],
+            command: "codex exec --sandbox read-only \"Summarize $YAP_TRANSCRIPT_PATH into panels\"", createdBy: "codex")
+        func run(_ id: String, _ hook: EventHook, _ status: HookRunStatus, ago: TimeInterval, ms: Int, test: Bool = false) -> HookRunRecord {
+            HookRunRecord(
+                id: id, hookId: hook.id, hookName: hook.displayName, event: hook.events[0], eventId: "evt_\(id)",
+                startedAt: iso.string(from: now.addingTimeInterval(-ago)), durationMs: ms,
+                exitCode: status == .succeeded ? 0 : (status == .failed ? 1 : nil), status: status,
+                stdoutSnippet: status == .succeeded ? "Wrote 3 panels to agent_panels.json" : nil,
+                stderrSnippet: status == .failed ? "error: transcript not found" : nil, diagnosticHint: nil, isTestRun: test)
+        }
+        return HookEngineSnapshot(
+            document: HookStoreDocument(enabled: true, hooks: [summarize, digest]),
+            approvals: [summarize.id: .approved, digest.id: .pending],
+            recentRuns: [
+                run("r1", summarize, .succeeded, ago: 180, ms: 41_200),
+                run("r2", digest, .skippedUnapproved, ago: 182, ms: 0),
+                run("r3", summarize, .failed, ago: 7200, ms: 1_850),
+            ])
+    }
+
+    private static func sampleHookTestResults() -> [String: HookRunRecord] {
+        let hook = sampleHooksSnapshot().document.hooks[1]
+        return [hook.id: HookRunRecord(
+            id: "t1", hookId: hook.id, hookName: hook.displayName, event: .meetingFinalized, eventId: "evt_t1",
+            startedAt: ISO8601DateFormatter().string(from: Date()), durationMs: 920, exitCode: 0, status: .succeeded,
+            stdoutSnippet: "Read 1,330 words · wrote 2 panels", stderrSnippet: nil, diagnosticHint: nil, isTestRun: true)]
     }
 
     private static func sampleAgentSkillStatuses(installed: Bool = false) -> [AgentSkillManager.AgentStatus] {

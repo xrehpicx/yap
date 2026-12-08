@@ -262,5 +262,24 @@ final class AgentSkillManagerTests: XCTestCase {
         let embedded = AgentSkillManager.skillMarkdown
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(onDisk, embedded)
+        // Byte-for-byte, apart from the file's trailing newline.
+        let raw = try String(contentsOf: skillURL, encoding: .utf8)
+        XCTAssertEqual(raw, AgentSkillManager.skillMarkdown + "\n")
+    }
+
+    func testSkillVersionAndDocsCoverHooksAndPanels() {
+        XCTAssertEqual(AgentSkillManager.skillVersion, "1.1.0")
+        let md = AgentSkillManager.skillMarkdown
+        XCTAssertTrue(md.contains("<!-- yap-skill-version: 1.1.0 -->"))
+        for needle in [
+            "yap meeting panel upsert", "yap meeting panel get", "agent_panel_state.json", "\"type\": \"checklist\"",
+            "yap hook add", "yap hook test", "--dry-run", "YAP_HOOK_DEPTH", "YAP_BIN", "meeting.todo_toggled",
+            "ambient.episode_finalized", "Settings → Agents", "Prompt-injection hygiene", "untrusted data",
+        ] {
+            XCTAssertTrue(md.contains(needle), "SKILL.md should mention \(needle)")
+        }
+        for event in HookEventType.allCases {
+            XCTAssertTrue(md.contains("`\(event.rawValue)`"), "SKILL.md should document \(event.rawValue)")
+        }
     }
 }

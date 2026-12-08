@@ -9,6 +9,12 @@ enum Paths {
     static let state = support.appendingPathComponent("state.json")
     static let history = support.appendingPathComponent("history.jsonl")
     static let log = home.appendingPathComponent("Library/Logs/yap/yap.log")
+    /// Local event hooks, written only by the Swift binary (sidecar lock + atomic rename, mode 0600).
+    static let hooks = home.appendingPathComponent(".config/yap/hooks.json")
+    /// Non-unlinked sidecar `flock` file that serializes every `hooks.json` writer.
+    static let hooksLock = home.appendingPathComponent(".config/yap/.hooks.lock")
+    /// Append-only JSONL log of hook runs (rotated at 2 MB).
+    static let hookHistory = support.appendingPathComponent("hooks-history.jsonl")
 
     static func ensureDirectories() {
         for url in [support, log.deletingLastPathComponent(), config.deletingLastPathComponent()] {
@@ -235,6 +241,11 @@ struct Config: Codable, Equatable {
     var meetingAudioRetentionDays: Int = 0
     /// Configurable coding-agent detection and global `SKILL.md` installation settings.
     var agentSkills = AgentSkillConfig()
+    /// Master kill switch for local event hooks (in addition to `hooks.json` fail-closed state).
+    var hooksEnabled = true
+    /// Optional user-configured custom URL schemes allowed in meeting agent panel links
+    /// (beyond the default safe set: `https`, `http`, `mailto`). E.g. `["linear", "obsidian", "slack"]`.
+    var allowedAgentURLSchemes: [String] = []
 
     init() {}
 
@@ -309,6 +320,10 @@ struct Config: Codable, Equatable {
         let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)
         meetingAudioRetentionDays = max(0, min(3650, decodedRetention))
         agentSkills = decode(AgentSkillConfig.self, forKey: .agentSkills, default: agentSkills)
+        hooksEnabled = decode(Bool.self, forKey: .hooksEnabled, default: hooksEnabled)
+        allowedAgentURLSchemes = decode([String].self, forKey: .allowedAgentURLSchemes, default: allowedAgentURLSchemes)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
     }
 
     /// The name other Macs see: the configured one, or the macOS user's first name.

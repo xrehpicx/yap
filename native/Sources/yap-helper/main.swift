@@ -520,9 +520,11 @@ case "meeting-preview":
     }
 
 case "meeting":
-    // meeting <start|stop|list|show|rename|recover>
+    // meeting <start|stop|list|show|rename|recover|panel>
     let rest = Array(arguments.dropFirst())
     let sub = rest.first ?? ""
+    // Set when a hook drives Yap, so the daemon can stop runaway hook → meeting → hook chains.
+    let hookDepth = Int(ProcessInfo.processInfo.environment["YAP_HOOK_DEPTH"] ?? "")
     func resolveUniqueSession(_ prefix: String, in sessions: [MeetingSessionRecord]) -> MeetingSessionRecord {
         if let exact = sessions.first(where: { $0.id == prefix }) {
             return exact
@@ -543,7 +545,8 @@ case "meeting":
             command: "start",
             title: value(of: "--title", in: rest),
             mode: value(of: "--mode", in: rest),
-            lang: value(of: "--lang", in: rest)
+            lang: value(of: "--lang", in: rest),
+            hookDepth: hookDepth
         )
         guard let resp = MeetingIPC.send(req) else {
             fail("Yap is not running. Launch Yap first (`yap start`) before starting a meeting.")
@@ -558,7 +561,7 @@ case "meeting":
         ])
 
     case "stop":
-        let req = MeetingIPCRequest(command: "stop", title: nil, mode: nil, lang: nil)
+        let req = MeetingIPCRequest(command: "stop", title: nil, mode: nil, lang: nil, hookDepth: hookDepth)
         guard let resp = MeetingIPC.send(req) else {
             fail("Yap is not running.")
         }
@@ -634,8 +637,13 @@ case "meeting":
             printJSON(["recovered": recovered])
         }
 
+    case "panel", "panels":
+        MeetingPanelCLI.run(Array(rest.dropFirst())) { prefix in
+            resolveUniqueSession(prefix, in: MeetingStore.listSessions())
+        }
+
     default:
-        fail("usage: meeting <start|stop|list|show|rename|recover>")
+        fail("usage: meeting <start|stop|list|show|rename|recover|panel>")
     }
 
 case "ambient":
@@ -812,6 +820,9 @@ case "skill":
     default:
         fail("usage: skill <status|install|uninstall> [--agent <id>] [--force]")
     }
+
+case "hook", "hooks":
+    HookCLI.run(Array(arguments.dropFirst()))
 
 case "login-item":
     let action = arguments.dropFirst().first ?? "status"

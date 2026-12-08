@@ -95,6 +95,9 @@ struct MeetingIPCRequest: Codable {
     let lang: String?
     let window: String?
     let minutes: Int?
+    /// `YAP_HOOK_DEPTH` of the CLI process that sent this (set when a hook drives Yap), so events
+    /// it causes carry the depth forward and the loop guard can stop runaway chains.
+    let hookDepth: Int?
 
     init(
         command: String,
@@ -102,7 +105,8 @@ struct MeetingIPCRequest: Codable {
         mode: String? = nil,
         lang: String? = nil,
         window: String? = nil,
-        minutes: Int? = nil
+        minutes: Int? = nil,
+        hookDepth: Int? = nil
     ) {
         self.command = command
         self.title = title
@@ -110,6 +114,7 @@ struct MeetingIPCRequest: Codable {
         self.lang = lang
         self.window = window
         self.minutes = minutes
+        self.hookDepth = hookDepth
     }
 }
 
@@ -470,7 +475,7 @@ final class MeetingController: @unchecked Sendable {
     private var activePreviewTask: Task<Void, Never>?
 
     // Serialized FIFO finalization queue (main-thread owned).
-    private var finalizationQueue: [(dir: URL, config: Config)] = []
+    private var finalizationQueue: [(dir: URL, config: Config, reason: MeetingFinalizedReason)] = []
     private var activeFinalizeProcess: Process?
     private(set) var activeFinalizingSessionId: String?
 
@@ -509,7 +514,8 @@ final class MeetingController: @unchecked Sendable {
     var onStateChange: (() -> Void)?
     /// Called at 1 Hz while recording to refresh UI timers without rewriting `state.json`.
     var onTick: (() -> Void)?
-    var onSessionFinalized: ((MeetingTranscriptDocument) -> Void)?
+    /// Called on main with the finalized transcript and why this finalization happened.
+    var onSessionFinalized: ((MeetingTranscriptDocument, MeetingFinalizedReason) -> Void)?
     var onError: ((String) -> Void)?
 
     /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
@@ -945,7 +951,7 @@ final class MeetingController: @unchecked Sendable {
         statusMessage = "Queued for diarization & transcription…"
         onStateChange?()
 
-        enqueueFinalization(sessionDir: stopped.directory, config: config)
+        enqueueFinalization(sessionDir: stopped.directory, config: config, reason: wasResumed ? .resumed : .initial)
         return true
     }
 
@@ -998,7 +1004,7 @@ final class MeetingController: @unchecked Sendable {
             onError?("This room meeting already has the host’s full transcript; re-transcribing this Mac’s partial audio would replace it.")
             return
         }
-        enqueueFinalization(sessionDir: dir, config: config)
+        enqueueFinalization(sessionDir: dir, config: config, reason: .recovered)
     }
 
     /// Scans on startup for unfinished sessions, repairs truncated WAV headers, and automatically
@@ -1020,7 +1026,7 @@ final class MeetingController: @unchecked Sendable {
                 }
                 if hasCleanEnd {
                     Log.info("meeting: auto-resuming finalization for cleanly-stopped session \(dir.lastPathComponent)")
-                    enqueueFinalization(sessionDir: dir, config: cfg)
+                    enqueueFinalization(sessionDir: dir, config: cfg, reason: .recovered)
                 }
             }
         }
@@ -1029,14 +1035,14 @@ final class MeetingController: @unchecked Sendable {
 
     // MARK: - Serialized FIFO Child-Process Finalization
 
-    private func enqueueFinalization(sessionDir: URL, config: Config) {
+    private func enqueueFinalization(sessionDir: URL, config: Config, reason: MeetingFinalizedReason) {
         let id = sessionDir.lastPathComponent
         if activeFinalizingSessionId == id || finalizationQueue.contains(where: { $0.dir.lastPathComponent == id }) {
             return
         }
         // Never clobber a room package that already replaced this Mac's partial recording.
         if CollabSessionState.blocksLocalFinalize(sessionDir) { return }
-        finalizationQueue.append((sessionDir, config))
+        finalizationQueue.append((sessionDir, config, reason))
         refreshBusyIds()
         drainFinalizationQueue()
     }
@@ -1069,6 +1075,7 @@ final class MeetingController: @unchecked Sendable {
         let next = finalizationQueue.removeFirst()
         let sessionDir = next.dir
         let config = next.config
+        let reason = next.reason
         let sessionId = sessionDir.lastPathComponent
 
         isFinalizing = true
@@ -1154,11 +1161,11 @@ final class MeetingController: @unchecked Sendable {
                        let doc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: outData)
                     {
                         self.publishRoomPackageIfHost(sessionDir)
-                        self.onSessionFinalized?(doc)
+                        self.onSessionFinalized?(doc, reason)
                         enforceRetention()
                     } else if let saved = MeetingStore.loadTranscript(in: sessionDir) {
                         self.publishRoomPackageIfHost(sessionDir)
-                        self.onSessionFinalized?(saved)
+                        self.onSessionFinalized?(saved, reason)
                         enforceRetention()
                     } else {
                         self.onError?("Meeting finalization failed (exit \(proc.terminationStatus)). Audio is safely saved on disk; click Recover to retry.")
