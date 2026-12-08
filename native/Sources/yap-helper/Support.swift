@@ -233,6 +233,8 @@ struct Config: Codable, Equatable {
     var meetingStorageBudgetGB: Double = 2.0
     /// Optional audio retention age limit in days (`0` = keep audio until disk budget is reached).
     var meetingAudioRetentionDays: Int = 0
+    /// Configurable coding-agent detection and global `SKILL.md` installation settings.
+    var agentSkills = AgentSkillConfig()
 
     init() {}
 
@@ -306,6 +308,7 @@ struct Config: Codable, Equatable {
         meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))
         let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)
         meetingAudioRetentionDays = max(0, min(3650, decodedRetention))
+        agentSkills = decode(AgentSkillConfig.self, forKey: .agentSkills, default: agentSkills)
     }
 
     /// The name other Macs see: the configured one, or the macOS user's first name.

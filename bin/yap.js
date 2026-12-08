@@ -95,6 +95,8 @@ Usage: yap <command>
   transcribe <file>        Transcribe an audio file (--model <id>, --runs <n>, --raw, --json)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover)
+  skill <subcommand>       Install or inspect the Yap SKILL.md across detected coding agents
+                           (status | install [--agent <id>] [--force] | uninstall [--agent <id>])
   download [model]         Download a model ahead of time
   history [n]              Show the last n dictations (default 10)
   logs [-f]                Show the log
@@ -859,6 +861,47 @@ switch (command) {
     }
     const result = helperJSON(['ambient', sub, ...rest], { quiet: false })
     console.log(result.message ?? result.status ?? 'Done.')
+    break
+  }
+  case 'skill':
+  case 'skills': {
+    const [sub = 'status', ...rest] = args
+    if (sub === 'help' || sub === '--help' || sub === '-h') {
+      console.log(`Usage: yap skill <subcommand>
+
+  status [--json]                     Show detected coding agents and Yap skill install state
+  install [--agent <id>] [--force]    Install Yap SKILL.md globally across detected coding agents
+  uninstall [--agent <id>]            Remove Yap SKILL.md from installed coding agents`)
+      break
+    }
+    const json = rest.includes('--json')
+    const pass = rest.filter((a) => a !== '--json')
+    const result = helperJSON(['skill', sub, ...pass], { quiet: json })
+    if (json) {
+      console.log(JSON.stringify(result, null, 2))
+      break
+    }
+    if (sub === 'status' || sub === 'list') {
+      const agents = result.agents ?? []
+      const targeted = agents.filter((a) => a.isTargeted || a.installState !== 'notInstalled')
+      console.log(`Yap skill v${result.skillVersion} (${result.installMethod} · ${result.canonicalDir}: ${result.canonicalState})`)
+      if (targeted.length === 0) {
+        console.log('No coding agents detected automatically. Run `yap skill install` to install to the universal root.')
+      } else {
+        for (const a of targeted) {
+          const mark = a.installState === 'installed' ? '✓' : a.installState === 'outdated' ? '↻' : '·'
+          const via = a.detectedVia ? ` (${a.detectedVia})` : ''
+          console.log(`  ${mark} ${a.name.padEnd(16)} ${a.installState.padEnd(13)} ${a.displaySkillsPath}${via}`)
+        }
+      }
+    } else if (sub === 'install') {
+      console.log(`Installed Yap skill for ${result.installedCount ?? 0} target(s).`)
+      for (const e of result.entries ?? []) {
+        console.log(`  · ${e.agentName}: ${e.outcome} (${e.targetPath})`)
+      }
+    } else if (sub === 'uninstall') {
+      console.log(`Removed Yap skill from ${result.removedCount ?? 0} target(s).`)
+    }
     break
   }
   case 'download':

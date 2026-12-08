@@ -231,6 +231,18 @@ final class WindowPreviewTests: XCTestCase {
                     staticPublicKey: Data(repeating: 7, count: 32), signingPublicKey: Data(repeating: 8, count: 32),
                     lastSeenAt: "2026-12-07T10:00:00Z", trustedAt: "2026-12-01T10:00:00Z")]
             }),
+            ("settings-ai", CGSize(width: 680, height: 480), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .ai
+                let sampleStatuses = Self.sampleAgentSkillStatuses()
+                store.setPreviewAgentSkills(sampleStatuses, canonicalState: .notInstalled, expandAdvanced: false)
+            }),
+            ("settings-ai-advanced", CGSize(width: 680, height: 860), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .ai
+                let sampleStatuses = Self.sampleAgentSkillStatuses(installed: true)
+                store.setPreviewAgentSkills(sampleStatuses, canonicalState: .installed, expandAdvanced: true)
+            }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
                 store.setPreviewSpeakerProfiles([
                     SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [
@@ -420,5 +432,59 @@ final class WindowPreviewTests: XCTestCase {
         bitmap.size = size
         host.cacheDisplay(in: host.bounds, to: bitmap)
         return bitmap
+    }
+
+    private static func sampleAgentSkillStatuses(installed: Bool = false) -> [AgentSkillManager.AgentStatus] {
+        let detectedSpecs: [(id: String, name: String, path: String, via: String)] = [
+            ("claude-code", "Claude Code", "~/.claude/skills", "~/.claude"),
+            ("codex", "Codex", "~/.codex/skills", "~/.codex"),
+            ("cursor", "Cursor", "~/.cursor/skills", "Cursor.app"),
+            ("antigravity", "Antigravity", "~/.gemini/antigravity/skills", "Antigravity.app"),
+            ("opencode", "OpenCode", "~/.config/opencode/skills", "~/.config/opencode"),
+            ("gemini-cli", "Gemini CLI", "~/.gemini/skills", "~/.gemini"),
+        ]
+        var list = detectedSpecs.map { spec in
+            let dir = URL(fileURLWithPath: "/nonexistent/\(spec.id)", isDirectory: true)
+            return AgentSkillManager.AgentStatus(
+                id: spec.id,
+                name: spec.name,
+                isCustom: false,
+                defaultSkillsPath: spec.path,
+                configuredSkillsPath: spec.path,
+                resolvedSkillsDir: dir,
+                skillTargetURL: dir.appendingPathComponent("yap", isDirectory: true),
+                detected: true,
+                detectedVia: spec.via,
+                isTargeted: true,
+                isOverriddenOn: false,
+                isOverriddenOff: false,
+                hasPathOverride: false,
+                installState: installed ? .installed : .notInstalled,
+                installedVersion: installed ? AgentSkillManager.skillVersion : nil,
+                isSymlink: installed,
+                note: nil
+            )
+        }
+        let undetected = AgentSkillManager.AgentStatus(
+            id: "windsurf",
+            name: "Windsurf",
+            isCustom: false,
+            defaultSkillsPath: "~/.codeium/windsurf/skills",
+            configuredSkillsPath: "~/.codeium/windsurf/skills",
+            resolvedSkillsDir: URL(fileURLWithPath: "/nonexistent/windsurf", isDirectory: true),
+            skillTargetURL: URL(fileURLWithPath: "/nonexistent/windsurf/yap", isDirectory: true),
+            detected: false,
+            detectedVia: nil,
+            isTargeted: false,
+            isOverriddenOn: false,
+            isOverriddenOff: false,
+            hasPathOverride: false,
+            installState: .notInstalled,
+            installedVersion: nil,
+            isSymlink: false,
+            note: nil
+        )
+        list.append(undetected)
+        return list
     }
 }

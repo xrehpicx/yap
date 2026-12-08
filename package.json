@@ -1,6 +1,6 @@
 {
   "name": "yap-dictate",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "Hold a key, talk, and the text lands where you are typing. Fully local dictation for macOS.",
   "keywords": [
     "dictation",
@@ -36,7 +36,8 @@
     "native/Package.resolved",
     "native/Sources",
     "native/Tests",
-    "native/Resources"
+    "native/Resources",
+    "skills"
   ],
   "scripts": {
     "build:app": "node scripts/build-native.mjs",

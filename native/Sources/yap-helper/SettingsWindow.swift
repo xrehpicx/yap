@@ -18,6 +18,7 @@ final class AppStore: ObservableObject {
         case dictation
         case vocabulary
         case meetings
+        case ai
         case general
 
         var id: String { rawValue }
@@ -29,6 +30,7 @@ final class AppStore: ObservableObject {
             case .dictation: return "Dictation"
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
+            case .ai: return "AI"
             case .general: return "General"
             }
         }
@@ -40,6 +42,7 @@ final class AppStore: ObservableObject {
             case .dictation: return "text.cursor"
             case .vocabulary: return "character.book.closed"
             case .meetings: return "person.2.wave.2"
+            case .ai: return "sparkles"
             case .general: return "gearshape"
             }
         }
@@ -49,6 +52,7 @@ final class AppStore: ObservableObject {
             case "hotkey": return .shortcuts
             case "model": return .models
             case "meetings", "nearby": return .meetings
+            case "ai", "skills", "agents": return .ai
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
             case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
@@ -163,8 +167,21 @@ final class AppStore: ObservableObject {
     private var meetingLoadGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
     var skipDiskMeetingReload: Bool = false
+    /// Disables live filesystem agent probing in deterministic UI preview tests.
+    var skipDiskAgentSkillRefresh: Bool = false
+    /// Preview hook to render the Settings → AI Advanced disclosure expanded.
+    var previewExpandAIAdvanced: Bool = false
     /// Optional preview playback state for deterministic Multitrack UI rendering tests.
     var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
+
+    // AI Coding-Agent Skill installer state
+    @Published private(set) var agentSkillStatuses: [AgentSkillManager.AgentStatus] = []
+    @Published private(set) var canonicalSkillState: AgentSkillManager.InstallState = .notInstalled
+    @Published var agentSkillStatusMessage: String? = nil
+    @Published var agentSkillErrorMessage: String? = nil
+    @Published var isBusyWithAgentSkills: Bool = false
+    private let agentSkillIOQueue = DispatchQueue(label: "yap.agent.skills.io", qos: .userInitiated)
+    private var agentSkillRefreshGeneration: UInt64 = 0
 
     private static let dismissedUpdateKey = "yap.updater.dismissedTag"
     static let nearbyIntroKey = "yap.collab.introSeen"
@@ -263,6 +280,165 @@ final class AppStore: ObservableObject {
     func setPreviewSpeakerProfiles(_ profiles: [SpeakerVoiceprintStore.Entry]) {
         skipDiskMeetingReload = true
         speakerProfiles = profiles
+    }
+
+    /// Test/preview hook: injects deterministic coding-agent statuses without touching the user's home directory.
+    func setPreviewAgentSkills(
+        _ statuses: [AgentSkillManager.AgentStatus],
+        canonicalState: AgentSkillManager.InstallState = .notInstalled,
+        expandAdvanced: Bool = false
+    ) {
+        skipDiskAgentSkillRefresh = true
+        previewExpandAIAdvanced = expandAdvanced
+        agentSkillStatuses = statuses
+        canonicalSkillState = canonicalState
+    }
+
+    func refreshAgentSkills() {
+        guard !skipDiskAgentSkillRefresh else { return }
+        agentSkillRefreshGeneration &+= 1
+        let gen = agentSkillRefreshGeneration
+        let skillConfig = config.agentSkills
+        agentSkillIOQueue.async { [weak self] in
+            let manager = AgentSkillManager()
+            let statuses = manager.detectAll(config: skillConfig)
+            let canonical = manager.canonicalStatus(config: skillConfig)
+            DispatchQueue.main.async {
+                guard let self, self.agentSkillRefreshGeneration == gen else { return }
+                self.agentSkillStatuses = statuses
+                self.canonicalSkillState = canonical.state
+            }
+        }
+    }
+
+    func installAllAgentSkills(forceOverwriteConflicts: Bool = false) {
+        guard !isBusyWithAgentSkills else { return }
+        isBusyWithAgentSkills = true
+        agentSkillErrorMessage = nil
+        agentSkillStatusMessage = nil
+        let skillConfig = config.agentSkills
+        agentSkillIOQueue.async { [weak self] in
+            let manager = AgentSkillManager()
+            let result = manager.installAll(config: skillConfig, forceOverwriteConflicts: forceOverwriteConflicts)
+            let statuses = manager.detectAll(config: skillConfig)
+            let canonical = manager.canonicalStatus(config: skillConfig)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isBusyWithAgentSkills = false
+                self.agentSkillStatuses = statuses
+                self.canonicalSkillState = canonical.state
+                if let firstFailure = result.failures.first {
+                    self.agentSkillErrorMessage = "Failed for \(firstFailure.0): \(firstFailure.1)"
+                } else if result.conflictCount > 0 {
+                    self.agentSkillErrorMessage = "Skipped \(result.conflictCount) existing non-Yap folder(s)."
+                } else {
+                    let agentCount = statuses.filter { $0.isTargeted && $0.installState == .installed }.count
+                    if agentCount > 0 {
+                        self.agentSkillStatusMessage = "Installed globally for \(agentCount) \(agentCount == 1 ? "agent" : "agents")."
+                    } else {
+                        self.agentSkillStatusMessage = "Installed to \(skillConfig.canonicalSkillsDir)."
+                    }
+                }
+            }
+        }
+    }
+
+    func uninstallAllAgentSkills() {
+        guard !isBusyWithAgentSkills else { return }
+        isBusyWithAgentSkills = true
+        agentSkillErrorMessage = nil
+        agentSkillStatusMessage = nil
+        let skillConfig = config.agentSkills
+        agentSkillIOQueue.async { [weak self] in
+            let manager = AgentSkillManager()
+            let result = manager.uninstallAll(config: skillConfig)
+            let statuses = manager.detectAll(config: skillConfig)
+            let canonical = manager.canonicalStatus(config: skillConfig)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isBusyWithAgentSkills = false
+                self.agentSkillStatuses = statuses
+                self.canonicalSkillState = canonical.state
+                if let firstFailure = result.failures.first {
+                    self.agentSkillErrorMessage = "Could not remove from \(firstFailure.0): \(firstFailure.1)"
+                } else {
+                    self.agentSkillStatusMessage = result.removedCount > 0
+                        ? "Removed Yap skill from \(result.removedCount) \(result.removedCount == 1 ? "location" : "locations")."
+                        : "Yap skill is not installed."
+                }
+            }
+        }
+    }
+
+    func installSingleAgentSkill(id: String) {
+        guard !isBusyWithAgentSkills else { return }
+        isBusyWithAgentSkills = true
+        agentSkillErrorMessage = nil
+        agentSkillStatusMessage = nil
+        let skillConfig = config.agentSkills
+        agentSkillIOQueue.async { [weak self] in
+            let manager = AgentSkillManager()
+            let result = manager.installAgent(id: id, config: skillConfig)
+            let statuses = manager.detectAll(config: skillConfig)
+            let canonical = manager.canonicalStatus(config: skillConfig)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isBusyWithAgentSkills = false
+                self.agentSkillStatuses = statuses
+                self.canonicalSkillState = canonical.state
+                if let firstFailure = result.failures.first {
+                    self.agentSkillErrorMessage = "Failed for \(firstFailure.0): \(firstFailure.1)"
+                } else if result.conflictCount > 0 {
+                    self.agentSkillErrorMessage = "Skipped existing non-Yap folder."
+                } else if let name = result.entries.first?.agentName {
+                    self.agentSkillStatusMessage = "Installed for \(name)."
+                }
+            }
+        }
+    }
+
+    func uninstallSingleAgentSkill(id: String) {
+        guard !isBusyWithAgentSkills else { return }
+        isBusyWithAgentSkills = true
+        agentSkillErrorMessage = nil
+        agentSkillStatusMessage = nil
+        let skillConfig = config.agentSkills
+        agentSkillIOQueue.async { [weak self] in
+            let manager = AgentSkillManager()
+            let result = manager.uninstallAgent(id: id, config: skillConfig)
+            let statuses = manager.detectAll(config: skillConfig)
+            let canonical = manager.canonicalStatus(config: skillConfig)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isBusyWithAgentSkills = false
+                self.agentSkillStatuses = statuses
+                self.canonicalSkillState = canonical.state
+                if let firstFailure = result.failures.first {
+                    self.agentSkillErrorMessage = "Could not remove from \(firstFailure.0): \(firstFailure.1)"
+                } else if let name = result.entries.first?.agentName {
+                    self.agentSkillStatusMessage = "Removed from \(name)."
+                }
+            }
+        }
+    }
+
+    func setAgentTargeted(id: String, isCustom: Bool, detected: Bool, enabled: Bool) {
+        updateConfig { cfg in
+            if isCustom {
+                if let idx = cfg.agentSkills.customAgents.firstIndex(where: { $0.id == id }) {
+                    cfg.agentSkills.customAgents[idx].enabled = enabled
+                }
+            } else {
+                cfg.agentSkills.disabledAgentIDs.removeAll { $0 == id }
+                cfg.agentSkills.forcedEnabledAgentIDs.removeAll { $0 == id }
+                if enabled && !detected {
+                    cfg.agentSkills.forcedEnabledAgentIDs.append(id)
+                } else if !enabled && detected {
+                    cfg.agentSkills.disabledAgentIDs.append(id)
+                }
+            }
+        }
+        refreshAgentSkills()
     }
 
     init(config: Config, state: DaemonState) {
@@ -3117,6 +3293,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker", category: .meetings),
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
+        SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
@@ -3178,6 +3355,7 @@ private struct SettingsView: View {
                                 if ids.contains("replacements") { replacementsSection.id("replacements") }
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
+                                if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
@@ -3200,6 +3378,8 @@ private struct SettingsView: View {
                             case .meetings:
                                 meetingsSection.id("meetings")
                                 NearbySettingsSection(store: store).id("nearby")
+                            case .ai:
+                                AISettingsSection(store: store).id("ai")
                             case .general:
                                 homeSection.id("homeHeader")
                                 feedbackSection.id("feedback")
@@ -4469,7 +4649,7 @@ private struct ModelRow: View {
     }
 }
 
-private struct RemoveButton: View {
+struct RemoveButton: View {
     let label: String
     var help = "Remove"
     let action: () -> Void
@@ -4560,7 +4740,7 @@ private struct WordChip: View {
 }
 
 /// Lays chips out left to right, wrapping onto new lines.
-private struct FlowLayout: Layout {
+struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

@@ -1,0 +1,1085 @@
+import Foundation
+
+/// Configurable detection and global installer for the Yap coding-agent skill (`SKILL.md`).
+///
+/// Supports auto-detecting installed coding agents via config directories (`~/`), macOS app bundles
+/// (`/Applications` and `~/Applications`), and CLI binaries on `$PATH`, while allowing every aspect
+/// of detection and targeting to be customized in `config.json` or the Settings → AI → Advanced UI.
+struct AgentSkillConfig: Codable, Equatable {
+    enum InstallMethod: String, Codable, CaseIterable, Identifiable {
+        case symlink
+        case copy
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .symlink: return "Symlink"
+            case .copy: return "Copy"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .symlink:
+                return "Writes one canonical copy and links each agent to it, so updates apply everywhere at once."
+            case .copy:
+                return "Writes an independent copy of SKILL.md into every agent's skills directory."
+            }
+        }
+    }
+
+    struct DetectionOptions: Codable, Equatable {
+        /// Probe agent config directories under `$HOME` (e.g. `~/.claude`, `~/.cursor`).
+        var checkConfigDirs: Bool = true
+        /// Probe macOS `.app` bundles under `/Applications` and `~/Applications`.
+        var checkApplications: Bool = true
+        /// Probe CLI binaries along `$PATH` and standard Homebrew/local bin paths.
+        var checkCLIPath: Bool = true
+        /// Additional directories to search for CLI binaries or `.app` bundles.
+        var extraSearchPaths: [String] = []
+        /// Include the universal canonical skills directory (`~/.agents/skills`) when installing.
+        var includeUniversalRoot: Bool = true
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            checkConfigDirs = (try? c.decodeIfPresent(Bool.self, forKey: .checkConfigDirs)) ?? true
+            checkApplications = (try? c.decodeIfPresent(Bool.self, forKey: .checkApplications)) ?? true
+            checkCLIPath = (try? c.decodeIfPresent(Bool.self, forKey: .checkCLIPath)) ?? true
+            extraSearchPaths = (try? c.decodeIfPresent([String].self, forKey: .extraSearchPaths)) ?? []
+            includeUniversalRoot = (try? c.decodeIfPresent(Bool.self, forKey: .includeUniversalRoot)) ?? true
+        }
+    }
+
+    /// Optional per-agent detection probe overrides/extensions (configurable via `config.json`).
+    struct ProbeOverride: Codable, Equatable {
+        /// Extra or replacement config paths to check (relative to `~` or absolute).
+        var configPaths: [String]? = nil
+        /// Extra or replacement `.app` bundle names to check.
+        var appBundles: [String]? = nil
+        /// Extra or replacement CLI binary names to check.
+        var cliBinaries: [String]? = nil
+        /// When true, replaces the built-in probes instead of appending to them.
+        var replaceDefaults: Bool = false
+
+        init(
+            configPaths: [String]? = nil,
+            appBundles: [String]? = nil,
+            cliBinaries: [String]? = nil,
+            replaceDefaults: Bool = false
+        ) {
+            self.configPaths = configPaths
+            self.appBundles = appBundles
+            self.cliBinaries = cliBinaries
+            self.replaceDefaults = replaceDefaults
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            configPaths = try? c.decodeIfPresent([String].self, forKey: .configPaths)
+            appBundles = try? c.decodeIfPresent([String].self, forKey: .appBundles)
+            cliBinaries = try? c.decodeIfPresent([String].self, forKey: .cliBinaries)
+            replaceDefaults = (try? c.decodeIfPresent(Bool.self, forKey: .replaceDefaults)) ?? false
+        }
+    }
+
+    /// User-defined custom coding agent target.
+    struct CustomAgent: Codable, Equatable, Identifiable {
+        var id: String
+        var name: String
+        /// Global skills directory for this agent (e.g. `~/.my-agent/skills`).
+        var skillsPath: String
+        /// Optional paths to probe for auto-detection. When empty (along with `detectBinaries`),
+        /// the agent is treated as manually configured and targeted whenever `enabled` is true.
+        var detectPaths: [String] = []
+        /// Optional CLI binary names on `$PATH` to probe for auto-detection.
+        var detectBinaries: [String] = []
+        var enabled: Bool = true
+
+        init(
+            id: String = UUID().uuidString,
+            name: String,
+            skillsPath: String,
+            detectPaths: [String] = [],
+            detectBinaries: [String] = [],
+            enabled: Bool = true
+        ) {
+            self.id = id
+            self.name = name
+            self.skillsPath = skillsPath
+            self.detectPaths = detectPaths
+            self.detectBinaries = detectBinaries
+            self.enabled = enabled
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+            name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "Custom Agent"
+            skillsPath = (try? c.decodeIfPresent(String.self, forKey: .skillsPath)) ?? ""
+            detectPaths = (try? c.decodeIfPresent([String].self, forKey: .detectPaths)) ?? []
+            detectBinaries = (try? c.decodeIfPresent([String].self, forKey: .detectBinaries)) ?? []
+            enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        }
+    }
+
+    var installMethod: InstallMethod = .symlink
+    /// Canonical shared skills folder (standard `~/.agents/skills` convention).
+    var canonicalSkillsDir: String = "~/.agents/skills"
+    /// Skill folder name installed inside each skills directory.
+    var skillName: String = "yap"
+    var detection: DetectionOptions = DetectionOptions()
+    /// Built-in agent IDs explicitly excluded even if auto-detected.
+    var disabledAgentIDs: [String] = []
+    /// Built-in agent IDs explicitly included even if not auto-detected.
+    var forcedEnabledAgentIDs: [String] = []
+    /// Per-agent skills directory overrides keyed by agent ID.
+    var pathOverrides: [String: String] = [:]
+    /// Per-agent probe overrides keyed by agent ID.
+    var probeOverrides: [String: ProbeOverride] = [:]
+    /// Additional user-defined agents.
+    var customAgents: [CustomAgent] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        installMethod = (try? c.decodeIfPresent(InstallMethod.self, forKey: .installMethod)) ?? .symlink
+        let rawCanonical = (try? c.decodeIfPresent(String.self, forKey: .canonicalSkillsDir)) ?? "~/.agents/skills"
+        canonicalSkillsDir = rawCanonical.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "~/.agents/skills" : rawCanonical
+        let rawSkillName = (try? c.decodeIfPresent(String.self, forKey: .skillName)) ?? "yap"
+        skillName = Self.sanitizedSkillName(rawSkillName)
+        detection = (try? c.decodeIfPresent(DetectionOptions.self, forKey: .detection)) ?? DetectionOptions()
+        disabledAgentIDs = (try? c.decodeIfPresent([String].self, forKey: .disabledAgentIDs)) ?? []
+        forcedEnabledAgentIDs = (try? c.decodeIfPresent([String].self, forKey: .forcedEnabledAgentIDs)) ?? []
+        pathOverrides = (try? c.decodeIfPresent([String: String].self, forKey: .pathOverrides)) ?? [:]
+        probeOverrides = (try? c.decodeIfPresent([String: ProbeOverride].self, forKey: .probeOverrides)) ?? [:]
+        customAgents = (try? c.decodeIfPresent([CustomAgent].self, forKey: .customAgents)) ?? []
+    }
+
+    static func sanitizedSkillName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed = trimmed.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return allowed.isEmpty ? "yap" : allowed
+    }
+}
+
+/// Manages coding-agent detection and global `SKILL.md` installation.
+struct AgentSkillManager {
+    static let skillVersion = "1.0.0"
+    static let versionMarkerPrefix = "<!-- yap-skill-version: "
+    static let versionMarkerSuffix = " -->"
+
+    struct Descriptor: Equatable, Identifiable {
+        let id: String
+        let name: String
+        /// Default global skills root (tilde-prefixed or absolute).
+        let defaultSkillsPath: String
+        /// Home-relative or absolute config paths indicating installation.
+        let configPaths: [String]
+        /// macOS `.app` bundle names to check in `/Applications` & `~/Applications`.
+        let appBundles: [String]
+        /// Executable names to check on `$PATH`.
+        let cliBinaries: [String]
+        /// Short hint shown in Advanced view.
+        let note: String?
+
+        init(
+            id: String,
+            name: String,
+            defaultSkillsPath: String,
+            configPaths: [String],
+            appBundles: [String] = [],
+            cliBinaries: [String] = [],
+            note: String? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.defaultSkillsPath = defaultSkillsPath
+            self.configPaths = configPaths
+            self.appBundles = appBundles
+            self.cliBinaries = cliBinaries
+            self.note = note
+        }
+    }
+
+    enum InstallState: String, Equatable, Codable {
+        case notInstalled
+        case installed
+        case outdated
+        case conflict
+
+        var label: String {
+            switch self {
+            case .notInstalled: return "Not installed"
+            case .installed: return "Installed"
+            case .outdated: return "Update available"
+            case .conflict: return "Existing non-Yap folder"
+            }
+        }
+    }
+
+    struct AgentStatus: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let isCustom: Bool
+        let defaultSkillsPath: String
+        let configuredSkillsPath: String
+        let resolvedSkillsDir: URL
+        let skillTargetURL: URL
+        let detected: Bool
+        let detectedVia: String?
+        let isTargeted: Bool
+        let isOverriddenOn: Bool
+        let isOverriddenOff: Bool
+        let hasPathOverride: Bool
+        let installState: InstallState
+        let installedVersion: String?
+        let isSymlink: Bool
+        let note: String?
+
+        var displaySkillsPath: String {
+            configuredSkillsPath
+        }
+    }
+
+    struct ActionResult: Equatable {
+        struct Entry: Equatable {
+            let agentID: String
+            let agentName: String
+            let targetPath: String
+            let outcome: Outcome
+        }
+
+        enum Outcome: Equatable {
+            case installed(viaSymlink: Bool)
+            case removed
+            case skippedConflict
+            case failed(String)
+        }
+
+        let canonicalSkillFile: URL?
+        let entries: [Entry]
+
+        var installedCount: Int {
+            entries.filter {
+                if case .installed = $0.outcome { return true }
+                return false
+            }.count
+        }
+
+        var removedCount: Int {
+            entries.filter { $0.outcome == .removed }.count
+        }
+
+        var conflictCount: Int {
+            entries.filter { $0.outcome == .skippedConflict }.count
+        }
+
+        var failures: [(String, String)] {
+            entries.compactMap { entry in
+                if case .failed(let msg) = entry.outcome {
+                    return (entry.agentName, msg)
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Built-in catalog of widely used coding agents on macOS.
+    /// Every entry can be overridden, excluded, force-included, or supplemented by custom agents.
+    static let builtInCatalog: [Descriptor] = [
+        Descriptor(
+            id: "claude-code",
+            name: "Claude Code",
+            defaultSkillsPath: "~/.claude/skills",
+            configPaths: ["~/.claude", "~/.claude.json"],
+            cliBinaries: ["claude"]
+        ),
+        Descriptor(
+            id: "codex",
+            name: "Codex",
+            defaultSkillsPath: "~/.codex/skills",
+            configPaths: ["~/.codex"],
+            appBundles: ["Codex.app"],
+            cliBinaries: ["codex"]
+        ),
+        Descriptor(
+            id: "cursor",
+            name: "Cursor",
+            defaultSkillsPath: "~/.cursor/skills",
+            configPaths: ["~/.cursor"],
+            appBundles: ["Cursor.app"],
+            cliBinaries: ["cursor"]
+        ),
+        Descriptor(
+            id: "antigravity",
+            name: "Antigravity",
+            defaultSkillsPath: "~/.gemini/antigravity/skills",
+            configPaths: ["~/.gemini/antigravity", "~/.antigravity"],
+            appBundles: ["Antigravity.app", "Antigravity IDE.app"],
+            cliBinaries: ["agy"]
+        ),
+        Descriptor(
+            id: "opencode",
+            name: "OpenCode",
+            defaultSkillsPath: "~/.config/opencode/skills",
+            configPaths: ["~/.config/opencode", "~/.opencode"],
+            appBundles: ["OpenCode.app"],
+            cliBinaries: ["opencode"]
+        ),
+        Descriptor(
+            id: "gemini-cli",
+            name: "Gemini CLI",
+            defaultSkillsPath: "~/.gemini/skills",
+            configPaths: ["~/.gemini"],
+            cliBinaries: ["gemini"]
+        ),
+        Descriptor(
+            id: "copilot",
+            name: "GitHub Copilot",
+            defaultSkillsPath: "~/.copilot/skills",
+            configPaths: ["~/.copilot"],
+            cliBinaries: ["copilot"]
+        ),
+        Descriptor(
+            id: "windsurf",
+            name: "Windsurf",
+            defaultSkillsPath: "~/.codeium/windsurf/skills",
+            configPaths: ["~/.codeium/windsurf"],
+            appBundles: ["Windsurf.app"],
+            cliBinaries: ["windsurf"]
+        ),
+        Descriptor(
+            id: "cline",
+            name: "Cline",
+            defaultSkillsPath: "~/.cline/skills",
+            configPaths: ["~/.cline"],
+            cliBinaries: ["cline"]
+        ),
+        Descriptor(
+            id: "roo-code",
+            name: "Roo Code",
+            defaultSkillsPath: "~/.roo/skills",
+            configPaths: ["~/.roo"]
+        ),
+        Descriptor(
+            id: "amp",
+            name: "Amp",
+            defaultSkillsPath: "~/.config/agents/skills",
+            configPaths: ["~/.amp", "~/.config/amp"],
+            cliBinaries: ["amp"]
+        ),
+        Descriptor(
+            id: "goose",
+            name: "Goose",
+            defaultSkillsPath: "~/.config/goose/skills",
+            configPaths: ["~/.config/goose"],
+            appBundles: ["Goose.app"],
+            cliBinaries: ["goose"]
+        ),
+        Descriptor(
+            id: "kiro",
+            name: "Kiro",
+            defaultSkillsPath: "~/.kiro/skills",
+            configPaths: ["~/.kiro"],
+            appBundles: ["Kiro.app"],
+            cliBinaries: ["kiro"]
+        ),
+        Descriptor(
+            id: "droid",
+            name: "Factory Droid",
+            defaultSkillsPath: "~/.factory/skills",
+            configPaths: ["~/.factory"],
+            cliBinaries: ["droid"]
+        ),
+        Descriptor(
+            id: "trae",
+            name: "Trae",
+            defaultSkillsPath: "~/.trae/skills",
+            configPaths: ["~/.trae"],
+            appBundles: ["Trae.app"]
+        ),
+        Descriptor(
+            id: "qwen-code",
+            name: "Qwen Code",
+            defaultSkillsPath: "~/.qwen/skills",
+            configPaths: ["~/.qwen"],
+            cliBinaries: ["qwen"]
+        ),
+    ]
+
+    let homeDirectory: URL
+    let applicationsDirectories: [URL]
+    let binarySearchPaths: [String]
+    let catalog: [Descriptor]
+    private let fm: FileManager
+
+    init(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectories: [URL]? = nil,
+        binarySearchPaths: [String]? = nil,
+        catalog: [Descriptor] = AgentSkillManager.builtInCatalog,
+        fileManager: FileManager = .default
+    ) {
+        self.homeDirectory = homeDirectory
+        self.applicationsDirectories = applicationsDirectories ?? [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            homeDirectory.appendingPathComponent("Applications", isDirectory: true),
+        ]
+        self.binarySearchPaths = binarySearchPaths ?? Self.defaultBinarySearchPaths(home: homeDirectory)
+        self.catalog = catalog
+        self.fm = fileManager
+    }
+
+    static func defaultBinarySearchPaths(home: URL) -> [String] {
+        var paths: [String] = []
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            paths.append(contentsOf: envPath.split(separator: ":").map(String.init))
+        }
+        // GUI apps launched from Finder/LaunchServices often inherit a minimal PATH;
+        // include standard macOS package manager & toolchain locations as fallbacks.
+        let standard = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            home.appendingPathComponent(".local/bin").path,
+            home.appendingPathComponent(".bun/bin").path,
+            home.appendingPathComponent(".cargo/bin").path,
+            home.appendingPathComponent(".npm-global/bin").path,
+            home.appendingPathComponent(".volta/bin").path,
+            home.appendingPathComponent(".mise/shims").path,
+            home.appendingPathComponent(".asdf/shims").path,
+            home.appendingPathComponent("bin").path,
+        ]
+        for candidate in standard where !paths.contains(candidate) {
+            paths.append(candidate)
+        }
+        return paths.filter { !$0.isEmpty }
+    }
+
+    // MARK: - Path helpers
+
+    func expandPath(_ raw: String) -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" {
+            return homeDirectory
+        }
+        if trimmed.hasPrefix("~/") {
+            let rel = String(trimmed.dropFirst(2))
+            return homeDirectory.appendingPathComponent(rel)
+        }
+        return URL(fileURLWithPath: trimmed)
+    }
+
+    func abbreviatePath(_ url: URL) -> String {
+        let homePath = homeDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path == homePath { return "~" }
+        if path.hasPrefix(homePath + "/") {
+            return "~" + String(path.dropFirst(homePath.count))
+        }
+        return path
+    }
+
+    func canonicalSkillsDirectory(for config: AgentSkillConfig) -> URL {
+        expandPath(config.canonicalSkillsDir).standardizedFileURL
+    }
+
+    func canonicalSkillDirectory(for config: AgentSkillConfig) -> URL {
+        canonicalSkillsDirectory(for: config)
+            .appendingPathComponent(AgentSkillConfig.sanitizedSkillName(config.skillName), isDirectory: true)
+    }
+
+    // MARK: - Detection
+
+    func detectAll(config: AgentSkillConfig) -> [AgentStatus] {
+        let skillSlug = AgentSkillConfig.sanitizedSkillName(config.skillName)
+        let disabledSet = Set(config.disabledAgentIDs)
+        let forcedSet = Set(config.forcedEnabledAgentIDs)
+
+        var results: [AgentStatus] = []
+
+        for descriptor in catalog {
+            let probe = effectiveProbes(for: descriptor, overrides: config.probeOverrides[descriptor.id])
+            let detectedVia = probeForAgent(
+                configPaths: probe.configPaths,
+                appBundles: probe.appBundles,
+                cliBinaries: probe.cliBinaries,
+                options: config.detection
+            )
+            let detected = detectedVia != nil
+            let rawOverride = config.pathOverrides[descriptor.id]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasPathOverride = rawOverride != nil && !(rawOverride ?? "").isEmpty
+            let configuredPath = hasPathOverride ? rawOverride! : descriptor.defaultSkillsPath
+            let resolvedDir = expandPath(configuredPath).standardizedFileURL
+            let targetURL = resolvedDir.appendingPathComponent(skillSlug, isDirectory: true)
+
+            let overriddenOff = disabledSet.contains(descriptor.id)
+            let overriddenOn = forcedSet.contains(descriptor.id) && !overriddenOff
+            let isTargeted = !overriddenOff && (detected || overriddenOn)
+            let inspection = inspectInstalledSkill(at: targetURL)
+
+            results.append(AgentStatus(
+                id: descriptor.id,
+                name: descriptor.name,
+                isCustom: false,
+                defaultSkillsPath: descriptor.defaultSkillsPath,
+                configuredSkillsPath: configuredPath,
+                resolvedSkillsDir: resolvedDir,
+                skillTargetURL: targetURL,
+                detected: detected,
+                detectedVia: detectedVia,
+                isTargeted: isTargeted,
+                isOverriddenOn: overriddenOn,
+                isOverriddenOff: overriddenOff,
+                hasPathOverride: hasPathOverride,
+                installState: inspection.state,
+                installedVersion: inspection.version,
+                isSymlink: inspection.isSymlink,
+                note: descriptor.note
+            ))
+        }
+
+        for custom in config.customAgents {
+            let trimmedPath = custom.skillsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else { continue }
+            let hasProbes = !custom.detectPaths.isEmpty || !custom.detectBinaries.isEmpty
+            let detectedVia: String?
+            if hasProbes {
+                detectedVia = probeForAgent(
+                    configPaths: custom.detectPaths,
+                    appBundles: [],
+                    cliBinaries: custom.detectBinaries,
+                    options: config.detection
+                )
+            } else {
+                detectedVia = "Custom target"
+            }
+            let detected = hasProbes ? (detectedVia != nil) : true
+            let resolvedDir = expandPath(trimmedPath).standardizedFileURL
+            let targetURL = resolvedDir.appendingPathComponent(skillSlug, isDirectory: true)
+            let inspection = inspectInstalledSkill(at: targetURL)
+
+            results.append(AgentStatus(
+                id: custom.id,
+                name: custom.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Custom Agent" : custom.name,
+                isCustom: true,
+                defaultSkillsPath: trimmedPath,
+                configuredSkillsPath: trimmedPath,
+                resolvedSkillsDir: resolvedDir,
+                skillTargetURL: targetURL,
+                detected: detected,
+                detectedVia: detectedVia,
+                isTargeted: custom.enabled && detected,
+                isOverriddenOn: false,
+                isOverriddenOff: !custom.enabled,
+                hasPathOverride: false,
+                installState: inspection.state,
+                installedVersion: inspection.version,
+                isSymlink: inspection.isSymlink,
+                note: "Custom agent"
+            ))
+        }
+
+        return results
+    }
+
+    func canonicalStatus(config: AgentSkillConfig) -> (url: URL, state: InstallState, version: String?) {
+        let dir = canonicalSkillDirectory(for: config)
+        let inspection = inspectInstalledSkill(at: dir)
+        return (dir, inspection.state, inspection.version)
+    }
+
+    private func effectiveProbes(
+        for descriptor: Descriptor,
+        overrides: AgentSkillConfig.ProbeOverride?
+    ) -> (configPaths: [String], appBundles: [String], cliBinaries: [String]) {
+        guard let overrides else {
+            return (descriptor.configPaths, descriptor.appBundles, descriptor.cliBinaries)
+        }
+        if overrides.replaceDefaults {
+            return (
+                overrides.configPaths ?? [],
+                overrides.appBundles ?? [],
+                overrides.cliBinaries ?? []
+            )
+        }
+        return (
+            descriptor.configPaths + (overrides.configPaths ?? []),
+            descriptor.appBundles + (overrides.appBundles ?? []),
+            descriptor.cliBinaries + (overrides.cliBinaries ?? [])
+        )
+    }
+
+    private func probeForAgent(
+        configPaths: [String],
+        appBundles: [String],
+        cliBinaries: [String],
+        options: AgentSkillConfig.DetectionOptions
+    ) -> String? {
+        if options.checkConfigDirs {
+            for rawPath in configPaths {
+                let url = expandPath(rawPath)
+                if fm.fileExists(atPath: url.path) {
+                    return abbreviatePath(url)
+                }
+            }
+        }
+
+        let extraDirs = options.extraSearchPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { expandPath($0) }
+
+        if options.checkApplications {
+            let appRoots = applicationsDirectories + extraDirs
+            for bundleName in appBundles {
+                for root in appRoots {
+                    let candidate = root.appendingPathComponent(bundleName)
+                    if fm.fileExists(atPath: candidate.path) {
+                        return bundleName
+                    }
+                }
+            }
+        }
+
+        if options.checkCLIPath {
+            let binRoots = binarySearchPaths + extraDirs.map(\.path)
+            for bin in cliBinaries {
+                for dir in binRoots {
+                    let candidate = URL(fileURLWithPath: dir).appendingPathComponent(bin).path
+                    if fm.isExecutableFile(atPath: candidate) {
+                        return "\(bin) CLI"
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func inspectInstalledSkill(at skillDir: URL) -> (state: InstallState, version: String?, isSymlink: Bool) {
+        var isSymlink = false
+        if let attrs = try? fm.attributesOfItem(atPath: skillDir.path),
+           let type = attrs[.type] as? FileAttributeType,
+           type == .typeSymbolicLink
+        {
+            isSymlink = true
+        }
+
+        let skillFile = skillDir.appendingPathComponent("SKILL.md")
+        guard let content = try? String(contentsOf: skillFile, encoding: .utf8) else {
+            // Broken symlink pointing to a missing canonical target is treated as not installed
+            // so reinstall repairs it; a real non-empty folder without SKILL.md is a conflict.
+            if isSymlink {
+                return (.notInstalled, nil, true)
+            }
+            if fm.fileExists(atPath: skillDir.path) {
+                return (.conflict, nil, false)
+            }
+            return (.notInstalled, nil, false)
+        }
+
+        if let version = Self.extractVersion(from: content) {
+            return (version == Self.skillVersion ? .installed : .outdated, version, isSymlink)
+        }
+
+        // Recognize an existing Yap SKILL.md even without the version comment so upgrading is smooth.
+        if Self.looksLikeYapSkill(content) {
+            return (.outdated, nil, isSymlink)
+        }
+
+        return (.conflict, nil, isSymlink)
+    }
+
+    static func extractVersion(from markdown: String) -> String? {
+        guard let start = markdown.range(of: versionMarkerPrefix),
+              let end = markdown.range(of: versionMarkerSuffix, range: start.upperBound..<markdown.endIndex)
+        else { return nil }
+        let version = markdown[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return version.isEmpty ? nil : version
+    }
+
+    static func looksLikeYapSkill(_ markdown: String) -> Bool {
+        let head = String(markdown.prefix(400))
+        return head.contains("name: yap\n") || head.contains("name: \"yap\"") || head.contains("name: 'yap'")
+    }
+
+    // MARK: - Install & Uninstall
+
+    @discardableResult
+    func installAll(config: AgentSkillConfig, forceOverwriteConflicts: Bool = false) -> ActionResult {
+        let statuses = detectAll(config: config)
+        let targeted = statuses.filter(\.isTargeted)
+        let canonicalDir = canonicalSkillDirectory(for: config)
+        let canonicalFile = canonicalDir.appendingPathComponent("SKILL.md")
+        let needsCanonical = config.installMethod == .symlink || config.detection.includeUniversalRoot || targeted.isEmpty
+
+        var entries: [ActionResult.Entry] = []
+
+        if needsCanonical {
+            do {
+                try writeSkillMarkdown(to: canonicalDir)
+                if targeted.isEmpty || config.detection.includeUniversalRoot {
+                    entries.append(ActionResult.Entry(
+                        agentID: "universal",
+                        agentName: "Universal (\(abbreviatePath(canonicalSkillsDirectory(for: config))))",
+                        targetPath: canonicalDir.path,
+                        outcome: .installed(viaSymlink: false)
+                    ))
+                }
+            } catch {
+                entries.append(ActionResult.Entry(
+                    agentID: "universal",
+                    agentName: "Universal (\(abbreviatePath(canonicalSkillsDirectory(for: config))))",
+                    targetPath: canonicalDir.path,
+                    outcome: .failed(error.localizedDescription)
+                ))
+            }
+        }
+
+        for status in targeted {
+            // Skip duplicate work if an agent's skills directory IS the canonical directory.
+            if status.skillTargetURL.standardizedFileURL == canonicalDir.standardizedFileURL {
+                if !needsCanonical {
+                    let entry = installSingle(
+                        status: status,
+                        canonicalDir: canonicalDir,
+                        method: .copy,
+                        forceOverwriteConflicts: forceOverwriteConflicts
+                    )
+                    entries.append(entry)
+                } else {
+                    entries.append(ActionResult.Entry(
+                        agentID: status.id,
+                        agentName: status.name,
+                        targetPath: status.skillTargetURL.path,
+                        outcome: .installed(viaSymlink: false)
+                    ))
+                }
+                continue
+            }
+
+            let entry = installSingle(
+                status: status,
+                canonicalDir: canonicalDir,
+                method: config.installMethod,
+                forceOverwriteConflicts: forceOverwriteConflicts
+            )
+            entries.append(entry)
+        }
+
+        return ActionResult(canonicalSkillFile: needsCanonical ? canonicalFile : nil, entries: entries)
+    }
+
+    @discardableResult
+    func installAgent(id: String, config: AgentSkillConfig, forceOverwriteConflicts: Bool = false) -> ActionResult {
+        let statuses = detectAll(config: config)
+        guard let status = statuses.first(where: { $0.id == id }) else {
+            return ActionResult(canonicalSkillFile: nil, entries: [
+                ActionResult.Entry(agentID: id, agentName: id, targetPath: "", outcome: .failed("Unknown agent ID"))
+            ])
+        }
+        let canonicalDir = canonicalSkillDirectory(for: config)
+        let canonicalFile = canonicalDir.appendingPathComponent("SKILL.md")
+        if config.installMethod == .symlink {
+            do {
+                try writeSkillMarkdown(to: canonicalDir)
+            } catch {
+                return ActionResult(canonicalSkillFile: nil, entries: [
+                    ActionResult.Entry(agentID: status.id, agentName: status.name, targetPath: status.skillTargetURL.path, outcome: .failed(error.localizedDescription))
+                ])
+            }
+        }
+        let entry = installSingle(
+            status: status,
+            canonicalDir: canonicalDir,
+            method: status.skillTargetURL.standardizedFileURL == canonicalDir.standardizedFileURL ? .copy : config.installMethod,
+            forceOverwriteConflicts: forceOverwriteConflicts
+        )
+        return ActionResult(canonicalSkillFile: config.installMethod == .symlink ? canonicalFile : nil, entries: [entry])
+    }
+
+    @discardableResult
+    func uninstallAll(config: AgentSkillConfig) -> ActionResult {
+        let statuses = detectAll(config: config)
+        var entries: [ActionResult.Entry] = []
+
+        for status in statuses where status.installState == .installed || status.installState == .outdated || status.isSymlink {
+            entries.append(removeSingle(status: status))
+        }
+
+        // Also remove canonical root if it belongs to Yap.
+        let canonicalDir = canonicalSkillDirectory(for: config)
+        let canonicalInspection = inspectInstalledSkill(at: canonicalDir)
+        if canonicalInspection.state == .installed || canonicalInspection.state == .outdated {
+            do {
+                try fm.removeItem(at: canonicalDir)
+                entries.append(ActionResult.Entry(
+                    agentID: "universal",
+                    agentName: "Universal (\(abbreviatePath(canonicalSkillsDirectory(for: config))))",
+                    targetPath: canonicalDir.path,
+                    outcome: .removed
+                ))
+            } catch {
+                entries.append(ActionResult.Entry(
+                    agentID: "universal",
+                    agentName: "Universal (\(abbreviatePath(canonicalSkillsDirectory(for: config))))",
+                    targetPath: canonicalDir.path,
+                    outcome: .failed(error.localizedDescription)
+                ))
+            }
+        }
+
+        return ActionResult(canonicalSkillFile: nil, entries: entries)
+    }
+
+    @discardableResult
+    func uninstallAgent(id: String, config: AgentSkillConfig) -> ActionResult {
+        let statuses = detectAll(config: config)
+        guard let status = statuses.first(where: { $0.id == id }) else {
+            return ActionResult(canonicalSkillFile: nil, entries: [])
+        }
+        return ActionResult(canonicalSkillFile: nil, entries: [removeSingle(status: status)])
+    }
+
+    private func installSingle(
+        status: AgentStatus,
+        canonicalDir: URL,
+        method: AgentSkillConfig.InstallMethod,
+        forceOverwriteConflicts: Bool
+    ) -> ActionResult.Entry {
+        if status.installState == .conflict && !forceOverwriteConflicts {
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .skippedConflict
+            )
+        }
+
+        do {
+            try fm.createDirectory(at: status.resolvedSkillsDir, withIntermediateDirectories: true)
+
+            // Remove previous symlink or Yap skill folder before installing cleanly.
+            if pathExistsOrIsSymlink(status.skillTargetURL.path) {
+                try fm.removeItem(at: status.skillTargetURL)
+            }
+
+            switch method {
+            case .symlink:
+                let destination = relativeSymlinkDestination(
+                    fromParent: status.resolvedSkillsDir,
+                    to: canonicalDir
+                )
+                do {
+                    try fm.createSymbolicLink(atPath: status.skillTargetURL.path, withDestinationPath: destination)
+                    return ActionResult.Entry(
+                        agentID: status.id,
+                        agentName: status.name,
+                        targetPath: status.skillTargetURL.path,
+                        outcome: .installed(viaSymlink: true)
+                    )
+                } catch {
+                    // Fallback to copy if symlinking is disallowed on the volume.
+                    try writeSkillMarkdown(to: status.skillTargetURL)
+                    return ActionResult.Entry(
+                        agentID: status.id,
+                        agentName: status.name,
+                        targetPath: status.skillTargetURL.path,
+                        outcome: .installed(viaSymlink: false)
+                    )
+                }
+            case .copy:
+                try writeSkillMarkdown(to: status.skillTargetURL)
+                return ActionResult.Entry(
+                    agentID: status.id,
+                    agentName: status.name,
+                    targetPath: status.skillTargetURL.path,
+                    outcome: .installed(viaSymlink: false)
+                )
+            }
+        } catch {
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .failed(error.localizedDescription)
+            )
+        }
+    }
+
+    private func removeSingle(status: AgentStatus) -> ActionResult.Entry {
+        guard status.installState != .conflict else {
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .skippedConflict
+            )
+        }
+        guard pathExistsOrIsSymlink(status.skillTargetURL.path) else {
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .removed
+            )
+        }
+        do {
+            try fm.removeItem(at: status.skillTargetURL)
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .removed
+            )
+        } catch {
+            return ActionResult.Entry(
+                agentID: status.id,
+                agentName: status.name,
+                targetPath: status.skillTargetURL.path,
+                outcome: .failed(error.localizedDescription)
+            )
+        }
+    }
+
+    private func writeSkillMarkdown(to skillDir: URL) throws {
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        let fileURL = skillDir.appendingPathComponent("SKILL.md")
+        guard let data = Self.skillMarkdown.data(using: .utf8) else {
+            throw NSError(domain: "yap.skill", code: 1, userInfo: [NSLocalizedDescriptionKey: "UTF-8 encoding failed"])
+        }
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    private func pathExistsOrIsSymlink(_ path: String) -> Bool {
+        if fm.fileExists(atPath: path) { return true }
+        return (try? fm.attributesOfItem(atPath: path)) != nil
+    }
+
+    private func relativeSymlinkDestination(fromParent parent: URL, to target: URL) -> String {
+        let fromParts = parent.standardizedFileURL.pathComponents
+        let toParts = target.standardizedFileURL.pathComponents
+        var common = 0
+        while common < min(fromParts.count, toParts.count), fromParts[common] == toParts[common] {
+            common += 1
+        }
+        guard common > 1 else {
+            return target.standardizedFileURL.path
+        }
+        let ups = Array(repeating: "..", count: fromParts.count - common)
+        let downs = Array(toParts.dropFirst(common))
+        let rel = (ups + downs).joined(separator: "/")
+        return rel.isEmpty ? target.standardizedFileURL.path : rel
+    }
+
+    // MARK: - Canonical SKILL.md content
+
+    static var skillMarkdown: String {
+        """
+        ---
+        name: yap
+        description: Read and search local Yap meeting transcripts, notes, moments, and dictation history on macOS; transcribe audio files locally; and control Yap meeting or ambient recordings. Use whenever the user asks about a recent meeting, conversation, voice note, dictation, or wants to transcribe audio or control Yap.
+        ---
+
+        \(versionMarkerPrefix)\(skillVersion)\(versionMarkerSuffix)
+
+        # Yap (Local macOS Dictation & Meeting Notetaker)
+
+        Yap runs 100% locally on Apple Silicon macOS. Use the CLI or inspect Yap's local files directly—nothing leaves this Mac.
+
+        ## Invoking Yap
+
+        Prefer `yap <command>` if `yap` is on `$PATH`. If `yap` is not installed on `$PATH` (DMG install), invoke the bundled helper binary directly:
+
+        ```bash
+        YAP_BIN="/Applications/Yap.app/Contents/MacOS/Yap"
+        ```
+
+        Both interfaces share the same local store and config.
+
+        ## Reading & Searching Meetings
+
+        ### List meetings
+        ```bash
+        yap meeting list --json
+        # or via app binary:
+        "$YAP_BIN" meeting list
+        ```
+        Returns JSON array with `id`, `title`, `createdAt`, `durationSeconds`, `speakerCount`, `wordCount`, `status`, `captureMode`, `isAmbient`, `isCollaborative`, and `directoryPath`.
+
+        ### Read a meeting transcript
+        ```bash
+        yap meeting show <id> --markdown
+        yap meeting show <id> --json
+        # or via app binary:
+        "$YAP_BIN" meeting show <id> --format markdown
+        "$YAP_BIN" meeting show <id> --format json
+        ```
+
+        ### Direct local files (fast, read-only)
+        Every meeting lives under `~/Library/Application Support/yap/Meetings/<id>/`:
+        - `transcript.json` — structured diarized segments (`speakerId`, `speakerLabel`, `start`, `end`, `text`, `words`), `speakers`, `metrics`, and `collab` metadata.
+        - `notes.md` — user's scratchpad notes and timestamped moments.
+        - `moments.json` — bookmarked timestamps and quick notes taken during the meeting.
+
+        ### Full-text search across all meetings (SQLite FTS5)
+        ```bash
+        sqlite3 "$HOME/Library/Application Support/yap/Meetings/meetings.sqlite" \\
+          "SELECT id, title, speaker_names, snippet(sessions_fts, 4, '[', ']', '…', 18) FROM sessions_fts WHERE sessions_fts MATCH 'roadmap' LIMIT 20;"
+        ```
+
+        ### Rename a speaker in a meeting
+        ```bash
+        yap meeting rename <id> <speaker-id> "<New Name>"
+        # or: "$YAP_BIN" meeting rename <id> <speaker-id> "<New Name>"
+        ```
+
+        ## Controlling Recordings & Always-On Ambient Mode
+
+        ```bash
+        yap meeting status
+        yap meeting start --title "Design Review" [--mode dual-channel|single-mic] [--lang auto|en|multilingual]
+        yap meeting stop
+        yap meeting recover
+
+        yap ambient status
+        yap ambient on | off
+        yap ambient pause [minutes]
+        yap ambient resume
+        yap ambient forget [15m|1h|episode]
+        ```
+
+        ## Local Audio Transcription
+
+        Transcribe any local audio file fully offline on Apple Silicon:
+        ```bash
+        # Single-track dictation/speech transcription
+        yap transcribe /path/to/audio.wav --json
+        # or: "$YAP_BIN" transcribe /path/to/audio.wav
+
+        # Multi-speaker diarized meeting transcription
+        yap meeting transcribe /path/to/recording.m4a --markdown
+        yap meeting transcribe --mic mic.wav --sys sys.wav --json
+        ```
+
+        ## Dictation History & Configuration
+
+        - **Recent dictations:** `yap history 20` or read `~/Library/Application Support/yap/history.jsonl` (one JSON object per line with `timestamp`, `text`, `app`, `model`, `durationSeconds`).
+        - **Status & diagnostics:** `yap status`, `yap doctor`, `yap on`, `yap off`.
+        - **Configuration:** `~/.config/yap/config.json` (hotkeys, models, vocabulary, replacements, voice commands, meetings, ambient settings, and `agentSkills` detection rules).
+        - **Live daemon state:** `~/Library/Application Support/yap/state.json`.
+        - **Logs:** `~/Library/Logs/yap/yap.log`.
+
+        ## Tips for Agents
+
+        1. When the user mentions "my last meeting" or a meeting by topic/person, run `yap meeting list --json` (or `"$YAP_BIN" meeting list`) first to find the exact `id`, then read both the transcript (`meeting show <id> --markdown`) and `notes.md` if present.
+        2. Use `notes.md` and `moments.json` alongside `transcript.json`—moments mark the exact timestamps the user considered important.
+        3. Never transmit raw audio or private transcripts externally unless the user explicitly asks.
+        """
+    }
+}

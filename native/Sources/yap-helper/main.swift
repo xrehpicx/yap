@@ -728,6 +728,91 @@ case "check-hotkey":
         fail("\(error)")
     }
 
+case "skill":
+    let sub = arguments.dropFirst().first ?? "status"
+    let rest = Array(arguments.dropFirst(2))
+    let skillConfig = Config.load().agentSkills
+    let manager = AgentSkillManager()
+    let targetAgentID = value(of: "--agent", in: rest)
+    let force = rest.contains("--force")
+
+    func serializeStatuses(_ statuses: [AgentSkillManager.AgentStatus]) -> [[String: Any]] {
+        statuses.map { status in
+            [
+                "id": status.id,
+                "name": status.name,
+                "isCustom": status.isCustom,
+                "detected": status.detected,
+                "detectedVia": status.detectedVia as Any,
+                "isTargeted": status.isTargeted,
+                "skillsDir": status.resolvedSkillsDir.path,
+                "displaySkillsPath": status.displaySkillsPath,
+                "installState": status.installState.rawValue,
+                "installedVersion": status.installedVersion as Any,
+                "isSymlink": status.isSymlink,
+            ]
+        }
+    }
+
+    func serializeResult(_ result: AgentSkillManager.ActionResult) -> [String: Any] {
+        let entries: [[String: Any]] = result.entries.map { entry in
+            let outcomeStr: String
+            var detail: String? = nil
+            switch entry.outcome {
+            case .installed(let viaSymlink):
+                outcomeStr = viaSymlink ? "linked" : "installed"
+            case .removed:
+                outcomeStr = "removed"
+            case .skippedConflict:
+                outcomeStr = "conflict"
+            case .failed(let message):
+                outcomeStr = "failed"
+                detail = message
+            }
+            var dict: [String: Any] = [
+                "agentID": entry.agentID,
+                "agentName": entry.agentName,
+                "targetPath": entry.targetPath,
+                "outcome": outcomeStr,
+            ]
+            if let detail { dict["error"] = detail }
+            return dict
+        }
+        return [
+            "ok": result.failures.isEmpty,
+            "installedCount": result.installedCount,
+            "removedCount": result.removedCount,
+            "conflictCount": result.conflictCount,
+            "canonicalSkillFile": result.canonicalSkillFile?.path as Any,
+            "entries": entries,
+        ]
+    }
+
+    switch sub {
+    case "status", "list":
+        let statuses = manager.detectAll(config: skillConfig)
+        let canonical = manager.canonicalStatus(config: skillConfig)
+        printJSON([
+            "skillVersion": AgentSkillManager.skillVersion,
+            "installMethod": skillConfig.installMethod.rawValue,
+            "canonicalDir": canonical.url.path,
+            "canonicalState": canonical.state.rawValue,
+            "agents": serializeStatuses(statuses),
+        ])
+    case "install":
+        let result = targetAgentID.map {
+            manager.installAgent(id: $0, config: skillConfig, forceOverwriteConflicts: force)
+        } ?? manager.installAll(config: skillConfig, forceOverwriteConflicts: force)
+        printJSON(serializeResult(result))
+    case "uninstall":
+        let result = targetAgentID.map {
+            manager.uninstallAgent(id: $0, config: skillConfig)
+        } ?? manager.uninstallAll(config: skillConfig)
+        printJSON(serializeResult(result))
+    default:
+        fail("usage: skill <status|install|uninstall> [--agent <id>] [--force]")
+    }
+
 case "login-item":
     let action = arguments.dropFirst().first ?? "status"
     switch action {
