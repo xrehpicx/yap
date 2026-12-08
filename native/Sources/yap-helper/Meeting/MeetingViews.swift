@@ -183,6 +183,24 @@ struct HomeNotetakerView: View {
     @FocusState private var transcriptSearchFocused: Bool
     @State private var selectedSpeakerFilter: String? = nil
 
+    private struct TranscriptSpeakerMeta {
+        let index: Int
+        let isYou: Bool
+        let label: String
+        let isUnnamed: Bool
+        let color: Color
+        let profile: SpeakerVoiceprintStore.Entry?
+    }
+
+    private struct TranscriptLayoutCache {
+        var key: String = ""
+        var filteredSegments: [MeetingSegment] = []
+        var displayBlocks: [TranscriptDisplayBlock] = []
+        var blockIdForSegment: [String: String] = [:]
+        var speakerMetaById: [String: TranscriptSpeakerMeta] = [:]
+    }
+    @State private var transcriptCache = TranscriptLayoutCache()
+
     @State private var editingSpeakerId: String? = nil
     @State private var editingSpeakerName = ""
     @State private var highlightedSuggestionIndex: Int = -1
@@ -224,7 +242,6 @@ struct HomeNotetakerView: View {
     @State private var isRunningCombine = false
     @State private var combineErrorMessage: String? = nil
     @State private var hoveredMeetingId: String? = nil
-    @State private var hoveredSegmentId: String? = nil
     /// Transcript turn highlighted after clicking a moment's `[14:22]`.
     @State private var momentHighlightSegmentId: String? = nil
     @StateObject private var audioPlayer = MeetingAudioPlayer()
@@ -1552,14 +1569,11 @@ struct HomeNotetakerView: View {
 
     private func meetingDetailCanvas(_ doc: MeetingTranscriptDocument) -> some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredSegments = doc.segments.filter { seg in
-            if let spk = selectedSpeakerFilter, seg.speakerId != spk { return false }
-            if !query.isEmpty {
-                return seg.text.localizedCaseInsensitiveContains(query)
-                    || doc.resolvedLabel(for: seg.speakerId).localizedCaseInsensitiveContains(query)
-            }
-            return true
-        }
+        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")"
+        let layout = transcriptCache.key == layoutKey
+            ? transcriptCache
+            : buildTranscriptLayout(doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: layoutKey)
+        let filteredSegments = layout.filteredSegments
 
         return VStack(alignment: .leading, spacing: 0) {
             // Header row: Back + inline-editable Title + Copy + Overflow menu
@@ -1995,20 +2009,9 @@ struct HomeNotetakerView: View {
                     let primaryActiveSegmentId = playbackActive
                         ? MeetingAudioPlayer.activeSegmentID(in: filteredSegments, at: audioPlayer.currentTime)
                         : nil
-                    let displayBlocks = Self.groupTranscriptBlocks(filteredSegments, pauseEvents: visiblePauseEvents)
-                    let blockIdForSegment: [String: String] = {
-                        var map: [String: String] = [:]
-                        for block in displayBlocks {
-                            switch block {
-                            case .single(let seg): map[seg.id] = block.id
-                            case .overlap(let id, let group):
-                                for seg in group { map[seg.id] = id }
-                            case .pause:
-                                break
-                            }
-                        }
-                        return map
-                    }()
+                    let displayBlocks = layout.displayBlocks
+                    let blockIdForSegment = layout.blockIdForSegment
+                    let speakerMetaById = layout.speakerMetaById
 
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -2016,16 +2019,21 @@ struct HomeNotetakerView: View {
                                 ForEach(displayBlocks) { block in
                                     switch block {
                                     case .single(let seg):
+                                        let playingTurn = activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id
                                         transcriptTurnRow(
                                             doc: doc, seg: seg,
-                                            isPlayingTurn: activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id)
+                                            isPlayingTurn: playingTurn,
+                                            activeWordTime: playingTurn ? audioPlayer.currentTime : nil,
+                                            speakerMetaById: speakerMetaById)
                                             .id(block.id)
                                     case .overlap(_, let group):
                                         overlapClusterCard(
                                             doc: doc,
                                             segments: group,
                                             activeSegmentIds: activeSegmentIds,
-                                            momentHighlightSegmentId: momentHighlightSegmentId)
+                                            momentHighlightSegmentId: momentHighlightSegmentId,
+                                            activeWordTime: playbackActive ? audioPlayer.currentTime : nil,
+                                            speakerMetaById: speakerMetaById)
                                             .id(block.id)
                                     case .pause(let ev):
                                         pauseAuditRow(ev)
@@ -2052,7 +2060,16 @@ struct HomeNotetakerView: View {
                             }
                         }
                         .onAppear {
+                            if transcriptCache.key != layoutKey {
+                                transcriptCache = layout
+                            }
                             if let id = momentHighlightSegmentId { proxy.scrollTo(id, anchor: .center) }
+                        }
+                        .onChange(of: layoutKey) { _, newKey in
+                            if transcriptCache.key != newKey {
+                                transcriptCache = buildTranscriptLayout(
+                                    doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: newKey)
+                            }
                         }
                     }
                 }
@@ -3569,11 +3586,65 @@ struct HomeNotetakerView: View {
         .padding(.vertical, 3)
     }
 
+    private func buildTranscriptLayout(
+        doc: MeetingTranscriptDocument,
+        query: String,
+        speakerFilter: String?,
+        key: String
+    ) -> TranscriptLayoutCache {
+        var metaById: [String: TranscriptSpeakerMeta] = [:]
+        metaById.reserveCapacity(doc.speakers.count)
+        for (idx, spk) in doc.speakers.enumerated() {
+            let label = doc.resolvedLabel(for: spk.id)
+            let isUnnamed = !spk.isYou && MeetingSpeaker.isUnnamedLabel(label)
+            let color = speakerColor(forLabel: label, fallbackIndex: idx, isYou: spk.isYou)
+            let profile = store.speakerProfiles.first {
+                $0.name.caseInsensitiveCompare(label) == .orderedSame
+            }
+            metaById[spk.id] = TranscriptSpeakerMeta(
+                index: idx, isYou: spk.isYou, label: label,
+                isUnnamed: isUnnamed, color: color, profile: profile
+            )
+        }
+
+        let filteredSegments = doc.segments.filter { seg in
+            if let spk = speakerFilter, seg.speakerId != spk { return false }
+            if !query.isEmpty {
+                let label = metaById[seg.speakerId]?.label ?? doc.resolvedLabel(for: seg.speakerId)
+                return seg.text.localizedCaseInsensitiveContains(query)
+                    || label.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }
+        let visiblePauseEvents = (query.isEmpty && speakerFilter == nil) ? doc.pauseEvents : []
+        let displayBlocks = Self.groupTranscriptBlocks(filteredSegments, pauseEvents: visiblePauseEvents)
+        var blockIdForSegment: [String: String] = [:]
+        blockIdForSegment.reserveCapacity(filteredSegments.count)
+        for block in displayBlocks {
+            switch block {
+            case .single(let seg): blockIdForSegment[seg.id] = block.id
+            case .overlap(let id, let group):
+                for seg in group { blockIdForSegment[seg.id] = id }
+            case .pause:
+                break
+            }
+        }
+        return TranscriptLayoutCache(
+            key: key,
+            filteredSegments: filteredSegments,
+            displayBlocks: displayBlocks,
+            blockIdForSegment: blockIdForSegment,
+            speakerMetaById: metaById
+        )
+    }
+
     private func overlapClusterCard(
         doc: MeetingTranscriptDocument,
         segments: [MeetingSegment],
         activeSegmentIds: Set<String>,
-        momentHighlightSegmentId: String?
+        momentHighlightSegmentId: String?,
+        activeWordTime: Double?,
+        speakerMetaById: [String: TranscriptSpeakerMeta]
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let spanStart = segments.map(\.start).min() ?? 0
@@ -3603,10 +3674,9 @@ struct HomeNotetakerView: View {
                     Spacer(minLength: 6)
                     HStack(spacing: 6) {
                         ForEach(seenSpeakers, id: \.self) { spkId in
-                            let spkIdx = doc.speakers.firstIndex(where: { $0.id == spkId }) ?? 0
-                            let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
-                            let label = doc.resolvedLabel(for: spkId)
-                            let color = speakerColor(forLabel: label, fallbackIndex: spkIdx, isYou: isYou)
+                            let meta = speakerMetaById[spkId]
+                            let label = meta?.label ?? doc.resolvedLabel(for: spkId)
+                            let color = meta?.color ?? speakerColor(forLabel: label, fallbackIndex: 0, isYou: false)
                             HStack(spacing: 3.5) {
                                 Circle().fill(color).frame(width: 5, height: 5)
                                 Text(label)
@@ -3633,10 +3703,13 @@ struct HomeNotetakerView: View {
                                 .frame(height: 0.5)
                                 .padding(.leading, 14)
                         }
+                        let playingTurn = activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id
                         transcriptTurnRow(
                             doc: doc,
                             seg: seg,
-                            isPlayingTurn: activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id,
+                            isPlayingTurn: playingTurn,
+                            activeWordTime: playingTurn ? activeWordTime : nil,
+                            speakerMetaById: speakerMetaById,
                             insideOverlapGroup: true
                         )
                     }
@@ -3655,177 +3728,59 @@ struct HomeNotetakerView: View {
         doc: MeetingTranscriptDocument,
         seg: MeetingSegment,
         isPlayingTurn: Bool,
+        activeWordTime: Double?,
+        speakerMetaById: [String: TranscriptSpeakerMeta],
         insideOverlapGroup: Bool = false
     ) -> some View {
-        let spkIdx = doc.speakers.firstIndex(where: { $0.id == seg.speakerId }) ?? 0
-        let isYou = doc.speakers.indices.contains(spkIdx) ? doc.speakers[spkIdx].isYou : false
-        let spkLabel = doc.resolvedLabel(for: seg.speakerId)
-        let isUnnamed = !isYou && MeetingSpeaker.isUnnamedLabel(spkLabel)
-        let color = speakerColor(forLabel: spkLabel, fallbackIndex: spkIdx, isYou: isYou)
-        let hovered = hoveredSegmentId == seg.id
-        let segProfile = store.speakerProfiles.first {
-            $0.name.caseInsensitiveCompare(spkLabel) == .orderedSame
-        }
+        let meta = speakerMetaById[seg.speakerId]
+        let isYou = meta?.isYou ?? false
+        let spkLabel = meta?.label ?? doc.resolvedLabel(for: seg.speakerId)
+        let isUnnamed = meta?.isUnnamed ?? (!isYou && MeetingSpeaker.isUnnamedLabel(spkLabel))
+        let color = meta?.color ?? speakerColor(forLabel: spkLabel, fallbackIndex: 0, isYou: isYou)
+        let segProfile = meta?.profile
 
-        return HStack(alignment: .top, spacing: 0) {
-            Capsule()
-                .fill(isPlayingTurn ? Palette.accent.opacity(0.82) : Color.clear)
-                .frame(width: 2)
-                .padding(.vertical, 3)
-                .padding(.trailing, 7)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    if !isUnnamed {
-                        Circle().fill(color).frame(width: 6, height: 6)
-                    }
-                    let turnSpeakerIsYou = doc.speakers.first(where: { $0.id == seg.speakerId })?.isYou ?? false
-                    Menu {
-                        if !turnSpeakerIsYou {
-                            Button("That’s me (\(store.config.resolvedCollabDisplayName))") {
-                                editingSpeakerId = nil
-                                highlightedSuggestionIndex = -1
-                                store.onTagMeetingSpeakerAsMe?(doc.id, seg.speakerId)
-                            }
-                            Divider()
-                        }
-                        Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
-                            editingSpeakerId = seg.speakerId
-                            editingSpeakerName = isUnnamed ? "" : spkLabel
-                            highlightedSuggestionIndex = -1
-                            speakerFieldFocused = true
-                        }
-                        if let segProfile {
-                            Button("Open \(segProfile.name)’s Profile…") {
-                                openSpeakerProfile(segProfile, returnToMeetingId: doc.id)
-                            }
-                        }
-                        Button(selectedSpeakerFilter == seg.speakerId ? "Show All Speakers" : "Filter to \(spkLabel)") {
-                            selectedSpeakerFilter = selectedSpeakerFilter == seg.speakerId ? nil : seg.speakerId
-                        }
-                        if audioPlayer.isAvailable {
-                            Divider()
-                            Button("Play from \(MeetingFormatting.clock(seg.start))") {
-                                audioPlayer.play(from: seg.start)
-                            }
-                        }
-                        Divider()
-                        Button("Copy Turn") {
-                            store.onCopyText?("\(spkLabel): \(seg.text)")
-                        }
-                    } label: {
-                        if isUnnamed {
-                            HStack(spacing: 4.5) {
-                                Circle()
-                                    .strokeBorder(color.opacity(0.85), lineWidth: 1.4)
-                                    .frame(width: 6, height: 6)
-                                Text(spkLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                if hovered {
-                                    Text("· Name")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(color.opacity(0.85))
-                                }
-                            }
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                                    .strokeBorder(
-                                        color.opacity(hovered ? 0.50 : 0.28),
-                                        style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 2])
-                                    )
-                            )
-                        } else {
-                            Text(spkLabel)
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(color)
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help(isUnnamed ? "Unnamed speaker — click to assign a name" : "Click to rename, filter, or open speaker profile")
-
-                    Button {
-                        if audioPlayer.isAvailable {
-                            audioPlayer.play(from: seg.start)
-                        }
-                    } label: {
-                        Text(MeetingFormatting.clock(seg.start))
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(
-                                isPlayingTurn
-                                    ? Color.primary.opacity(0.72)
-                                    : (hovered && audioPlayer.isAvailable ? Color.primary.opacity(0.72) : Color.secondary)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!audioPlayer.isAvailable)
-                    .help(audioPlayer.isAvailable ? "Play audio from \(MeetingFormatting.clock(seg.start))" : "")
-
-                    if seg.isOverlap && !insideOverlapGroup {
-                        statusPill("overlap", color: .orange)
-                    }
-                    Spacer()
-                    if audioPlayer.isAvailable {
-                        Button {
-                            if isPlayingTurn && audioPlayer.isPlaying {
-                                audioPlayer.togglePlayPause()
-                            } else {
-                                audioPlayer.play(from: seg.start)
-                            }
-                        } label: {
-                            Image(systemName: (isPlayingTurn && audioPlayer.isPlaying) ? "pause.fill" : "play.fill")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(isPlayingTurn ? Color.primary.opacity(0.72) : Color.secondary)
-                                .frame(width: 20, height: 14)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .opacity((hovered || isPlayingTurn) ? 1 : 0)
-                        .allowsHitTesting(hovered || isPlayingTurn)
-                        .help((isPlayingTurn && audioPlayer.isPlaying) ? "Pause playback" : "Play from \(MeetingFormatting.clock(seg.start))")
-                    }
-                    Button {
-                        let line = "\(spkLabel): \(seg.text)"
-                        store.onCopyText?(line)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 14)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(hovered ? 1 : 0)
-                    .allowsHitTesting(hovered)
-                    .help("Copy turn")
-                }
-                .frame(minHeight: 16)
-
-                highlightedTurnText(seg, isActive: isPlayingTurn)
-                    .font(.system(size: 12.5))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+        return TranscriptTurnRowContainer(
+            seg: seg,
+            spkLabel: spkLabel,
+            isYou: isYou,
+            isUnnamed: isUnnamed,
+            color: color,
+            isPlayingTurn: isPlayingTurn,
+            isAudioPlaying: audioPlayer.isPlaying,
+            isAudioAvailable: audioPlayer.isAvailable,
+            isFilteredToSpeaker: selectedSpeakerFilter == seg.speakerId,
+            insideOverlapGroup: insideOverlapGroup,
+            collabDisplayName: store.config.resolvedCollabDisplayName,
+            segProfile: segProfile,
+            scheme: scheme,
+            turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
+            onTagAsMe: {
+                editingSpeakerId = nil
+                highlightedSuggestionIndex = -1
+                store.onTagMeetingSpeakerAsMe?(doc.id, seg.speakerId)
+            },
+            onRename: {
+                editingSpeakerId = seg.speakerId
+                editingSpeakerName = isUnnamed ? "" : spkLabel
+                highlightedSuggestionIndex = -1
+                speakerFieldFocused = true
+            },
+            onOpenProfile: { profile in
+                openSpeakerProfile(profile, returnToMeetingId: doc.id)
+            },
+            onToggleFilter: {
+                selectedSpeakerFilter = selectedSpeakerFilter == seg.speakerId ? nil : seg.speakerId
+            },
+            onPlayFrom: {
+                audioPlayer.play(from: seg.start)
+            },
+            onTogglePlayPause: {
+                audioPlayer.togglePlayPause()
+            },
+            onCopy: {
+                store.onCopyText?("\(spkLabel): \(seg.text)")
             }
-        }
-        .padding(.leading, 4)
-        .padding(.trailing, 8)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(
-                    isPlayingTurn
-                        ? Color.primary.opacity(scheme == .dark ? 0.055 : 0.045)
-                        : (hovered ? Surface.wash(scheme) : Color.clear)
-                )
         )
-        .onHover {
-            hoveredSegmentId = $0 ? seg.id : (hoveredSegmentId == seg.id ? nil : hoveredSegmentId)
-        }
     }
 
     /// A moment's `[14:22]` was clicked: play from there, show the transcript and highlight the turn.
@@ -4006,11 +3961,11 @@ struct HomeNotetakerView: View {
         .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
-    private func highlightedTurnText(_ seg: MeetingSegment, isActive: Bool) -> Text {
-        guard isActive, !seg.words.isEmpty else {
+    private func highlightedTurnText(_ seg: MeetingSegment, isActive: Bool, activeTime: Double?) -> Text {
+        guard isActive, let activeTime, !seg.words.isEmpty else {
             return Text(seg.text).foregroundColor(.primary)
         }
-        let activeIdx = MeetingAudioPlayer.activeWordIndex(in: seg.words, at: audioPlayer.currentTime)
+        let activeIdx = MeetingAudioPlayer.activeWordIndex(in: seg.words, at: activeTime)
         var attributed = AttributedString()
         var isFirst = true
         for (idx, word) in seg.words.enumerated() {
@@ -4141,6 +4096,195 @@ struct HomeNotetakerView: View {
             opensAgent
                 ? (store.hasUnseenAgentPanelsUpdate ? "Agent panels updated" : "Show Agent Panels")
                 : (store.selectedMeetingHasNotesOrMoments ? "Show Notes" : "Add Notes"))
+    }
+}
+
+/// Isolated transcript turn row that owns its own local `@State private var isHovered` so
+/// hovering or scrolling across hundreds of turns never invalidates `HomeNotetakerView` or
+/// `MeetingMultitrackTimeline`.
+private struct TranscriptTurnRowContainer: View {
+    let seg: MeetingSegment
+    let spkLabel: String
+    let isYou: Bool
+    let isUnnamed: Bool
+    let color: Color
+    let isPlayingTurn: Bool
+    let isAudioPlaying: Bool
+    let isAudioAvailable: Bool
+    let isFilteredToSpeaker: Bool
+    let insideOverlapGroup: Bool
+    let collabDisplayName: String
+    let segProfile: SpeakerVoiceprintStore.Entry?
+    let scheme: ColorScheme
+    let turnText: Text
+    let onTagAsMe: () -> Void
+    let onRename: () -> Void
+    let onOpenProfile: (SpeakerVoiceprintStore.Entry) -> Void
+    let onToggleFilter: () -> Void
+    let onPlayFrom: () -> Void
+    let onTogglePlayPause: () -> Void
+    let onCopy: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            Capsule()
+                .fill(isPlayingTurn ? Palette.accent.opacity(0.82) : Color.clear)
+                .frame(width: 2)
+                .padding(.vertical, 3)
+                .padding(.trailing, 7)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if !isUnnamed {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                    }
+                    Menu {
+                        if !isYou {
+                            Button("That’s me (\(collabDisplayName))") {
+                                onTagAsMe()
+                            }
+                            Divider()
+                        }
+                        Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
+                            onRename()
+                        }
+                        if let segProfile {
+                            Button("Open \(segProfile.name)’s Profile…") {
+                                onOpenProfile(segProfile)
+                            }
+                        }
+                        Button(isFilteredToSpeaker ? "Show All Speakers" : "Filter to \(spkLabel)") {
+                            onToggleFilter()
+                        }
+                        if isAudioAvailable {
+                            Divider()
+                            Button("Play from \(MeetingFormatting.clock(seg.start))") {
+                                onPlayFrom()
+                            }
+                        }
+                        Divider()
+                        Button("Copy Turn") {
+                            onCopy()
+                        }
+                    } label: {
+                        if isUnnamed {
+                            HStack(spacing: 4.5) {
+                                Circle()
+                                    .strokeBorder(color.opacity(0.85), lineWidth: 1.4)
+                                    .frame(width: 6, height: 6)
+                                Text(spkLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                if isHovered {
+                                    Text("· Name")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(color.opacity(0.85))
+                                }
+                            }
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .strokeBorder(
+                                        color.opacity(isHovered ? 0.50 : 0.28),
+                                        style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 2])
+                                    )
+                            )
+                        } else {
+                            Text(spkLabel)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(color)
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(isUnnamed ? "Unnamed speaker — click to assign a name" : "Click to rename, filter, or open speaker profile")
+
+                    Button {
+                        if isAudioAvailable {
+                            onPlayFrom()
+                        }
+                    } label: {
+                        Text(MeetingFormatting.clock(seg.start))
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(
+                                isPlayingTurn
+                                    ? Color.primary.opacity(0.72)
+                                    : (isHovered && isAudioAvailable ? Color.primary.opacity(0.72) : Color.secondary)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isAudioAvailable)
+                    .help(isAudioAvailable ? "Play audio from \(MeetingFormatting.clock(seg.start))" : "")
+
+                    if seg.isOverlap && !insideOverlapGroup {
+                        Text("overlap")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                    }
+                    Spacer()
+                    if isAudioAvailable {
+                        Button {
+                            if isPlayingTurn && isAudioPlaying {
+                                onTogglePlayPause()
+                            } else {
+                                onPlayFrom()
+                            }
+                        } label: {
+                            Image(systemName: (isPlayingTurn && isAudioPlaying) ? "pause.fill" : "play.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(isPlayingTurn ? Color.primary.opacity(0.72) : Color.secondary)
+                                .frame(width: 20, height: 14)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .opacity((isHovered || isPlayingTurn) ? 1 : 0)
+                        .allowsHitTesting(isHovered || isPlayingTurn)
+                        .help((isPlayingTurn && isAudioPlaying) ? "Pause playback" : "Play from \(MeetingFormatting.clock(seg.start))")
+                    }
+                    Button {
+                        onCopy()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 14)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(isHovered ? 1 : 0)
+                    .allowsHitTesting(isHovered)
+                    .help("Copy turn")
+                }
+                .frame(minHeight: 16)
+
+                turnText
+                    .font(.system(size: 12.5))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(
+                    isPlayingTurn
+                        ? Color.primary.opacity(scheme == .dark ? 0.055 : 0.045)
+                        : (isHovered ? Surface.wash(scheme) : Color.clear)
+                )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 }
 

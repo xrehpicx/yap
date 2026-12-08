@@ -296,6 +296,9 @@ struct MeetingMultitrackTimeline: View {
         let duration = totalDuration
         let currentTime = audioPlayer.currentTime
         let playheadVisible = audioPlayer.isAvailable
+        let activeEventId: String? = playheadVisible
+            ? events.first(where: { currentTime >= $0.start && currentTime <= $0.end })?.id
+            : nil
 
         return HStack(spacing: 0) {
             HStack(spacing: 5) {
@@ -324,31 +327,34 @@ struct MeetingMultitrackTimeline: View {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 ZStack(alignment: .leading) {
-                    // Sound event markers placed at exact [start, end] on the timeline.
-                    ForEach(events) { ev in
-                        let x0 = max(0, min(width - 8, CGFloat(ev.start / duration) * width))
-                        let spanW = max(8, CGFloat((ev.end - ev.start) / duration) * width)
-                        let clampedW = min(spanW, width - x0)
-                        let color = soundEventColor(ev.category)
-                        let isActive = playheadVisible && currentTime >= ev.start && currentTime <= ev.end
-                        Button {
-                            if audioPlayer.isAvailable {
-                                audioPlayer.play(from: ev.start)
+                    SoundEventsCanvas(
+                        docId: doc.id,
+                        events: events,
+                        activeEventId: activeEventId,
+                        duration: duration,
+                        scheme: scheme
+                    )
+                    .equatable()
+                    .frame(width: width, height: laneHeight)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { value in
+                                guard audioPlayer.isAvailable else { return }
+                                let clickX = min(width, max(0, value.location.x))
+                                let clickTime = Double(clickX / width) * duration
+                                // Snap to a sound marker under the cursor if present; otherwise seek directly.
+                                if let hit = events.first(where: { ev in
+                                    let x0 = max(0, min(width - 8, CGFloat(ev.start / duration) * width))
+                                    let spanW = max(8, CGFloat((ev.end - ev.start) / duration) * width)
+                                    return clickX >= x0 - 2 && clickX <= x0 + spanW + 2
+                                }) {
+                                    audioPlayer.play(from: hit.start)
+                                } else {
+                                    audioPlayer.seek(to: clickTime)
+                                }
                             }
-                        } label: {
-                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                .fill(color.opacity(isActive ? 0.92 : (scheme == .dark ? 0.55 : 0.45)))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                        .strokeBorder(color.opacity(0.85), lineWidth: isActive ? 1.0 : 0.5)
-                                )
-                                .frame(width: clampedW, height: isActive ? 12 : 9)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .offset(x: x0)
-                        .help("\(ev.label) · \(MeetingFormatting.clock(ev.start))–\(MeetingFormatting.clock(ev.end)) (\(Int((ev.confidence * 100).rounded()))%) — click to play")
-                    }
+                    )
 
                     // Synchronized vertical playhead line aligned with speaker lanes above.
                     if playheadVisible {
@@ -370,11 +376,15 @@ struct MeetingMultitrackTimeline: View {
     private func soundEventsStrip(events: [MeetingSoundEvent]) -> some View {
         let currentTime = audioPlayer.currentTime
         let playheadVisible = audioPlayer.isAvailable
+        let activeEventId: String? = playheadVisible
+            ? events.first(where: { currentTime >= $0.start && currentTime <= $0.end })?.id
+            : nil
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
+            // LazyHStack keeps view count O(visible pills) instead of materializing hundreds of off-screen buttons.
+            LazyHStack(spacing: 5) {
                 ForEach(events) { ev in
                     let color = soundEventColor(ev.category)
-                    let isActive = playheadVisible && currentTime >= ev.start && currentTime <= ev.end
+                    let isActive = activeEventId == ev.id
                     Button {
                         if audioPlayer.isAvailable {
                             audioPlayer.play(from: ev.start)
@@ -547,102 +557,45 @@ struct MeetingMultitrackTimeline: View {
                 .fill(Surface.hairline(scheme))
                 .frame(width: 0.5)
 
-            // Right multitrack waveform lanes + interactive scrub playhead
+            // Right multitrack waveform lanes (Equatable batched Canvas) + lightweight 30 Hz scrub playhead overlay
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
-                let hairColor = scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.07)
-                let tickColor = scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.04)
+                let speakerColors = speakers.enumerated().map { colorForSpeaker($0.element, $0.offset) }
 
-                Canvas { ctx, size in
-                    // Subtle vertical time guide lines every ~15–60 s
-                    let stepSec: Double = duration > 600 ? 120 : (duration > 180 ? 30 : (duration > 60 ? 15 : 5))
-                    var t = stepSec
-                    while t < duration {
-                        let gx = CGFloat(t / duration) * size.width
-                        var line = Path()
-                        line.move(to: CGPoint(x: gx, y: 0))
-                        line.addLine(to: CGPoint(x: gx, y: size.height))
-                        ctx.stroke(line, with: .color(tickColor), lineWidth: 0.5)
-                        t += stepSec
-                    }
+                ZStack(alignment: .topLeading) {
+                    MultitrackWaveformCanvas(
+                        docId: doc.id,
+                        segments: doc.segments,
+                        speakers: speakers,
+                        speakerColors: speakerColors,
+                        selectedSpeakerFilter: selectedSpeakerFilter,
+                        activeSegId: activeSegId,
+                        duration: duration,
+                        captureMode: doc.captureMode,
+                        micBins: audioPlayer.envelopeBins(for: .mic),
+                        sysBins: audioPlayer.envelopeBins(for: .system),
+                        mixedBins: audioPlayer.envelopeBins(for: .mixed),
+                        moments: moments,
+                        rowHeight: rowHeight,
+                        scheme: scheme
+                    )
+                    .equatable()
+                    .frame(width: width, height: totalHeight)
 
-                    // Horizontal lane dividers + colored clips with REAL audio waveform bars
-                    for (rowIdx, spk) in speakers.enumerated() {
-                        let laneTop = CGFloat(rowIdx) * rowHeight
-                        if rowIdx > 0 {
-                            var divider = Path()
-                            divider.move(to: CGPoint(x: 0, y: laneTop))
-                            divider.addLine(to: CGPoint(x: size.width, y: laneTop))
-                            ctx.stroke(divider, with: .color(hairColor), lineWidth: 0.5)
-                        }
-
-                        let color = colorForSpeaker(spk, rowIdx)
-                        let dimmed = selectedSpeakerFilter != nil && selectedSpeakerFilter != spk.id
-                        let channel: MeetingChannel = (doc.captureMode == .dualChannel && spk.isYou)
-                            ? .mic
-                            : (doc.captureMode == .dualChannel ? .system : .mixed)
-                        let bins = audioPlayer.envelopeBins(for: channel)
-
-                        for seg in doc.segments where seg.speakerId == spk.id {
-                            let x0 = CGFloat(max(0, seg.start) / duration) * size.width
-                            let x1 = CGFloat(min(duration, max(seg.start, seg.end)) / duration) * size.width
-                            let clipW = max(3.5, x1 - x0)
-                            let clipRect = CGRect(x: x0, y: laneTop + 5, width: clipW, height: rowHeight - 10)
-                            let clipPath = Path(roundedRect: clipRect, cornerRadius: 3.5)
-                            let isActive = activeSegId == seg.id
-
-                            let fillOpacity: Double = dimmed ? 0.18 : (isActive ? 0.92 : (scheme == .dark ? 0.56 : 0.68))
-                            ctx.fill(clipPath, with: .color(color.opacity(fillOpacity)))
-                            if isActive {
-                                ctx.stroke(clipPath, with: .color(Color.white.opacity(scheme == .dark ? 0.55 : 0.7)), lineWidth: 0.75)
-                            }
-
-                            // Draw REAL RMS audio amplitude bars inside the clip!
-                            if clipW >= 6 {
-                                let barStep: CGFloat = 2.6
-                                let barW: CGFloat = 1.4
-                                var bx = clipRect.minX + 2.0
-                                let maxBarH = clipRect.height - 4.0
-                                let midY = clipRect.midY
-                                let barColor = Color.white.opacity(dimmed ? 0.25 : (isActive ? 0.92 : 0.72))
-
-                                while bx + barW <= clipRect.maxX - 1.5 {
-                                    let normPos = min(0.9999, max(0.0, Double(bx / size.width)))
-                                    let amp: CGFloat
-                                    if !bins.isEmpty {
-                                        let binIdx = min(bins.count - 1, Int(normPos * Double(bins.count)))
-                                        amp = CGFloat(bins[binIdx])
-                                    } else {
-                                        amp = 0.22
-                                    }
-                                    let bh = max(2.0, min(maxBarH, 2.0 + amp * (maxBarH - 2.0)))
-                                    let barRect = CGRect(x: bx, y: midY - bh / 2, width: barW, height: bh)
-                                    ctx.fill(Path(roundedRect: barRect, cornerRadius: 0.7), with: .color(barColor))
-                                    bx += barStep
-                                }
-                            }
-                        }
-                    }
-
-                    // Faint guides continuing each moment tick down through the lanes.
-                    for moment in moments {
-                        let mx = CGFloat(min(1, max(0, moment.timestampSeconds / duration))) * size.width
-                        var guide = Path()
-                        guide.move(to: CGPoint(x: mx, y: 0))
-                        guide.addLine(to: CGPoint(x: mx, y: size.height))
-                        ctx.stroke(guide, with: .color(Palette.accent.opacity(scheme == .dark ? 0.30 : 0.26)), lineWidth: 0.75)
-                    }
-
-                    // Live ember playhead sweeping across all speaker lanes
+                    // Lightweight 30 Hz ember playhead overlay (never re-rasterizes clip/waveform paths).
                     if playheadVisible {
-                        let px = CGFloat(min(1, max(0, currentTime / duration))) * size.width
-                        var headLine = Path()
-                        headLine.move(to: CGPoint(x: px, y: 0))
-                        headLine.addLine(to: CGPoint(x: px, y: size.height))
-                        ctx.stroke(headLine, with: .color(Palette.accent), lineWidth: 1.5)
-
-                        let capRect = CGRect(x: min(max(0, px - 3.5), max(0, size.width - 7)), y: 0, width: 7, height: 4.5)
-                        ctx.fill(Path(roundedRect: capRect, cornerRadius: 1.5), with: .color(Palette.accent))
+                        let px = CGFloat(min(1, max(0, currentTime / duration))) * width
+                        ZStack(alignment: .topLeading) {
+                            Rectangle()
+                                .fill(Palette.accent)
+                                .frame(width: 1.5, height: totalHeight)
+                                .offset(x: px - 0.75)
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(Palette.accent)
+                                .frame(width: 7, height: 4.5)
+                                .offset(x: min(max(0, px - 3.5), max(0, width - 7)))
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
                 .frame(width: width, height: totalHeight)
@@ -657,6 +610,194 @@ struct MeetingMultitrackTimeline: View {
                 )
             }
             .frame(height: totalHeight)
+        }
+    }
+}
+
+/// Equatable static Canvas for multitrack speaker clips & waveform bars so 30 Hz playhead ticks
+/// only move the lightweight playhead overlay without re-rasterizing paths.
+private struct MultitrackWaveformCanvas: View, Equatable {
+    let docId: String
+    let segments: [MeetingSegment]
+    let speakers: [MeetingSpeaker]
+    let speakerColors: [Color]
+    let selectedSpeakerFilter: String?
+    let activeSegId: String?
+    let duration: Double
+    let captureMode: MeetingCaptureMode
+    let micBins: [Float]
+    let sysBins: [Float]
+    let mixedBins: [Float]
+    let moments: [MeetingMoment]
+    let rowHeight: CGFloat
+    let scheme: ColorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.docId == rhs.docId
+            && lhs.segments.count == rhs.segments.count
+            && lhs.speakers.count == rhs.speakers.count
+            && lhs.selectedSpeakerFilter == rhs.selectedSpeakerFilter
+            && lhs.activeSegId == rhs.activeSegId
+            && lhs.duration == rhs.duration
+            && lhs.captureMode == rhs.captureMode
+            && lhs.micBins.count == rhs.micBins.count
+            && lhs.sysBins.count == rhs.sysBins.count
+            && lhs.mixedBins.count == rhs.mixedBins.count
+            && lhs.moments.count == rhs.moments.count
+            && lhs.rowHeight == rhs.rowHeight
+            && lhs.scheme == rhs.scheme
+    }
+
+    var body: some View {
+        let hairColor = scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.07)
+        let tickColor = scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.04)
+        let segmentsBySpeaker = Dictionary(grouping: segments, by: \.speakerId)
+
+        Canvas { ctx, size in
+            // Subtle vertical time guide lines every ~15–120 s (single batched path)
+            let stepSec: Double = duration > 600 ? 120 : (duration > 180 ? 30 : (duration > 60 ? 15 : 5))
+            var guidePath = Path()
+            var t = stepSec
+            while t < duration {
+                let gx = CGFloat(t / duration) * size.width
+                guidePath.move(to: CGPoint(x: gx, y: 0))
+                guidePath.addLine(to: CGPoint(x: gx, y: size.height))
+                t += stepSec
+            }
+            ctx.stroke(guidePath, with: .color(tickColor), lineWidth: 0.5)
+
+            // Horizontal lane dividers + batched colored clips + batched REAL audio waveform bars
+            var dividerPath = Path()
+            for (rowIdx, spk) in speakers.enumerated() {
+                let laneTop = CGFloat(rowIdx) * rowHeight
+                if rowIdx > 0 {
+                    dividerPath.move(to: CGPoint(x: 0, y: laneTop))
+                    dividerPath.addLine(to: CGPoint(x: size.width, y: laneTop))
+                }
+
+                let color = rowIdx < speakerColors.count ? speakerColors[rowIdx] : Palette.accent
+                let dimmed = selectedSpeakerFilter != nil && selectedSpeakerFilter != spk.id
+                let bins: [Float] = {
+                    if captureMode == .dualChannel && spk.isYou { return micBins }
+                    if captureMode == .dualChannel { return sysBins }
+                    return mixedBins
+                }()
+                let spkSegments = segmentsBySpeaker[spk.id] ?? []
+
+                var inactiveClips = Path()
+                var activeClips = Path()
+                var inactiveBars = Path()
+                var activeBars = Path()
+
+                for seg in spkSegments {
+                    let x0 = CGFloat(max(0, seg.start) / duration) * size.width
+                    let x1 = CGFloat(min(duration, max(seg.start, seg.end)) / duration) * size.width
+                    let clipW = max(3.5, x1 - x0)
+                    let clipRect = CGRect(x: x0, y: laneTop + 5, width: clipW, height: rowHeight - 10)
+                    let isActive = activeSegId == seg.id
+
+                    if isActive {
+                        activeClips.addRoundedRect(in: clipRect, cornerSize: CGSize(width: 3.5, height: 3.5))
+                    } else {
+                        inactiveClips.addRoundedRect(in: clipRect, cornerSize: CGSize(width: 3.5, height: 3.5))
+                    }
+
+                    // Draw REAL RMS audio amplitude bars inside the clip (batched into 1 path).
+                    if clipW >= 6 {
+                        let barStep: CGFloat = 2.6
+                        let barW: CGFloat = 1.4
+                        var bx = clipRect.minX + 2.0
+                        let maxBarH = clipRect.height - 4.0
+                        let midY = clipRect.midY
+
+                        while bx + barW <= clipRect.maxX - 1.5 {
+                            let normPos = min(0.9999, max(0.0, Double(bx / size.width)))
+                            let amp: CGFloat
+                            if !bins.isEmpty {
+                                let binIdx = min(bins.count - 1, Int(normPos * Double(bins.count)))
+                                amp = CGFloat(bins[binIdx])
+                            } else {
+                                amp = 0.22
+                            }
+                            let bh = max(2.0, min(maxBarH, 2.0 + amp * (maxBarH - 2.0)))
+                            let barRect = CGRect(x: bx, y: midY - bh / 2, width: barW, height: bh)
+                            if isActive {
+                                activeBars.addRoundedRect(in: barRect, cornerSize: CGSize(width: 0.7, height: 0.7))
+                            } else {
+                                inactiveBars.addRoundedRect(in: barRect, cornerSize: CGSize(width: 0.7, height: 0.7))
+                            }
+                            bx += barStep
+                        }
+                    }
+                }
+
+                let baseOpacity: Double = dimmed ? 0.18 : (scheme == .dark ? 0.56 : 0.68)
+                ctx.fill(inactiveClips, with: .color(color.opacity(baseOpacity)))
+                ctx.fill(inactiveBars, with: .color(Color.white.opacity(dimmed ? 0.25 : 0.72)))
+                if !activeClips.isEmpty {
+                    ctx.fill(activeClips, with: .color(color.opacity(dimmed ? 0.18 : 0.92)))
+                    ctx.stroke(activeClips, with: .color(Color.white.opacity(scheme == .dark ? 0.55 : 0.7)), lineWidth: 0.75)
+                    ctx.fill(activeBars, with: .color(Color.white.opacity(dimmed ? 0.25 : 0.92)))
+                }
+            }
+            ctx.stroke(dividerPath, with: .color(hairColor), lineWidth: 0.5)
+
+            // Faint guides continuing each moment tick down through the lanes (single batched path).
+            if !moments.isEmpty {
+                var momentPath = Path()
+                for moment in moments {
+                    let mx = CGFloat(min(1, max(0, moment.timestampSeconds / duration))) * size.width
+                    momentPath.move(to: CGPoint(x: mx, y: 0))
+                    momentPath.addLine(to: CGPoint(x: mx, y: size.height))
+                }
+                ctx.stroke(momentPath, with: .color(Palette.accent.opacity(scheme == .dark ? 0.30 : 0.26)), lineWidth: 0.75)
+            }
+        }
+    }
+}
+
+/// Equatable single-Canvas renderer for sound event markers (O(1) SwiftUI view count even with 200+ events).
+private struct SoundEventsCanvas: View, Equatable {
+    let docId: String
+    let events: [MeetingSoundEvent]
+    let activeEventId: String?
+    let duration: Double
+    let scheme: ColorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.docId == rhs.docId
+            && lhs.events.count == rhs.events.count
+            && lhs.activeEventId == rhs.activeEventId
+            && lhs.duration == rhs.duration
+            && lhs.scheme == rhs.scheme
+    }
+
+    private func categoryColor(_ category: String) -> Color {
+        switch category {
+        case "reaction": return Color(red: 0.92, green: 0.60, blue: 0.18)
+        case "alert": return Color(red: 0.90, green: 0.30, blue: 0.30)
+        case "workspace": return Color(red: 0.28, green: 0.58, blue: 0.96)
+        case "music": return Color(red: 0.68, green: 0.46, blue: 0.94)
+        case "animal": return Color(red: 0.22, green: 0.74, blue: 0.50)
+        case "environment": return Color(red: 0.20, green: 0.70, blue: 0.76)
+        default: return Color.secondary
+        }
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            for ev in events {
+                let x0 = max(0, min(size.width - 8, CGFloat(ev.start / duration) * size.width))
+                let spanW = max(8, CGFloat((ev.end - ev.start) / duration) * size.width)
+                let clampedW = min(spanW, size.width - x0)
+                let color = categoryColor(ev.category)
+                let isActive = activeEventId == ev.id
+                let h: CGFloat = isActive ? 12 : 9
+                let rect = CGRect(x: x0, y: (size.height - h) * 0.5, width: clampedW, height: h)
+                let path = Path(roundedRect: rect, cornerRadius: 3.5)
+                ctx.fill(path, with: .color(color.opacity(isActive ? 0.92 : (scheme == .dark ? 0.55 : 0.45))))
+                ctx.stroke(path, with: .color(color.opacity(0.85)), lineWidth: isActive ? 1.0 : 0.5)
+            }
         }
     }
 }

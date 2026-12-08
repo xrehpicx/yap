@@ -984,8 +984,20 @@ enum MeetingLongSessionFinalizer {
 
         let micMapper = MeetingTimelineMapper(anchors: micAnchors)
         let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
-        let isDual = captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty
-            && MeetingASRRunner.hasSpeechEnergy(sysSamples, thresholdRMS: 0.008)
+        let isDual: Bool
+        if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+            progress?("Checking system audio for remote speakers…")
+            isDual = await MeetingASRRunner.systemTrackHasRemoteSpeech(
+                sysSamples: sysSamples,
+                engine: options.asrEngine,
+                computeUnits: options.computeUnits
+            )
+            if !isDual {
+                Log.info("meeting: bounded finalizer found no remote speech on system track; switching to single-mic speaker diarization")
+            }
+        } else {
+            isDual = false
+        }
 
         let stitcher = CrossSliceSpeakerStitcher()
         var actualASR = options.asrEngine.rawValue
@@ -1014,7 +1026,8 @@ enum MeetingLongSessionFinalizer {
                     micSamples: mSlice, sysSamples: sysSlice,
                     micSourceURL: micSourceURL, sysSourceURL: sysSourceURL,
                     micAnchors: sliceMicAnchors, sysAnchors: sliceSysAnchors,
-                    excludedSpans: sliceExcluded, options: options)
+                    excludedSpans: sliceExcluded, options: options,
+                    fallbackToSingleMicWhenRemoteSilent: false)
             } else {
                 let src = !micSamples.isEmpty ? micSamples : sysSamples
                 let srcURL = !micSamples.isEmpty ? micSourceURL : sysSourceURL

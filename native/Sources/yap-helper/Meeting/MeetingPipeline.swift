@@ -1142,6 +1142,143 @@ enum MeetingASRRunner {
         return active >= 3
     }
 
+    /// Scans 16 kHz mono audio in 20 ms frames and returns the total active duration (in seconds)
+    /// plus merged, padded sample ranges where RMS meets `thresholdRMS`.
+    static func activeAudioSpans(
+        _ samples: [Float],
+        thresholdRMS: Float = 0.008,
+        mergeGapSeconds: Double = 0.8,
+        padSeconds: Double = 0.3
+    ) -> (activeSeconds: Double, spans: [(startSample: Int, endSample: Int)]) {
+        guard !samples.isEmpty else { return (0, []) }
+        let frame = 320 // 20 ms at 16 kHz
+        let n = samples.count / frame
+        guard n > 0 else { return (0, []) }
+
+        let padFrames = max(0, Int((padSeconds / 0.02).rounded()))
+        let mergeGapFrames = max(0, Int((mergeGapSeconds / 0.02).rounded()))
+
+        var activeFrames = 0
+        var rawRanges: [(start: Int, end: Int)] = []
+        var curStart: Int? = nil
+
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for f in 0..<n {
+                var rms: Float = 0
+                vDSP_rmsqv(base + f * frame, 1, &rms, vDSP_Length(frame))
+                if rms >= thresholdRMS {
+                    activeFrames += 1
+                    if curStart == nil { curStart = f }
+                } else if let s = curStart {
+                    rawRanges.append((s, f))
+                    curStart = nil
+                }
+            }
+        }
+        if let s = curStart {
+            rawRanges.append((s, n))
+        }
+        guard !rawRanges.isEmpty else { return (0, []) }
+
+        var merged: [(start: Int, end: Int)] = []
+        for r in rawRanges {
+            let s = max(0, r.start - padFrames)
+            let e = min(n, r.end + padFrames)
+            if let last = merged.last, s <= last.end + mergeGapFrames {
+                merged[merged.count - 1].end = max(last.end, e)
+            } else {
+                merged.append((s, e))
+            }
+        }
+        let spans = merged.map { (startSample: $0.start * frame, endSample: min(samples.count, $0.end * frame)) }
+        return (Double(activeFrames) * 0.02, spans)
+    }
+
+    /// Extracts a compact (<= `maxProbeSeconds`) probe audio buffer from the active spans of a
+    /// system-audio track so long sessions can verify in ~100 ms whether system audio contains
+    /// genuine remote speech versus brief macOS chimes, sound effects, or instrumental audio.
+    static func buildSystemSpeechProbeBuffer(
+        _ samples: [Float],
+        thresholdRMS: Float = 0.008,
+        maxProbeSeconds: Double = 25.0
+    ) -> (activeSeconds: Double, probeSamples: [Float]) {
+        let (activeSec, spans) = activeAudioSpans(samples, thresholdRMS: thresholdRMS)
+        guard activeSec >= 0.4, !spans.isEmpty else { return (activeSec, []) }
+
+        let maxSamples = max(sr, Int((maxProbeSeconds * Double(sr)).rounded()))
+        let sep = [Float](repeating: 0, count: sr / 4) // 0.25 s silence between stitched spans
+        let totalSpanSamples = spans.reduce(0) { $0 + ($1.endSample - $1.startSample) }
+
+        var probe: [Float] = []
+        probe.reserveCapacity(min(totalSpanSamples, maxSamples) + sep.count * 6)
+
+        if totalSpanSamples <= maxSamples {
+            for (idx, span) in spans.enumerated() {
+                if idx > 0 { probe.append(contentsOf: sep) }
+                probe.append(contentsOf: samples[span.startSample..<span.endSample])
+            }
+        } else {
+            // Sample up to 5 evenly-spaced 5 s windows across the active spans (start -> end).
+            let slotCount = 5
+            let slotSamples = max(sr, maxSamples / slotCount)
+            var cumulative = 0
+            var targets: [Int] = []
+            for k in 0..<slotCount {
+                let frac = Double(k) / Double(max(1, slotCount - 1))
+                let offset = Int(frac * Double(max(0, totalSpanSamples - slotSamples)))
+                targets.append(offset)
+            }
+            var targetIdx = 0
+            for span in spans {
+                let len = span.endSample - span.startSample
+                while targetIdx < targets.count && targets[targetIdx] < cumulative + len {
+                    let localStart = max(0, targets[targetIdx] - cumulative)
+                    let s0 = span.startSample + localStart
+                    let s1 = min(span.endSample, s0 + slotSamples)
+                    if s1 > s0 {
+                        if !probe.isEmpty { probe.append(contentsOf: sep) }
+                        probe.append(contentsOf: samples[s0..<s1])
+                    }
+                    targetIdx += 1
+                }
+                cumulative += len
+                if targetIdx >= targets.count { break }
+            }
+        }
+        return (activeSec, probe)
+    }
+
+    /// Returns `true` only when the system-audio track contains actual transcribed remote speech
+    /// (preventing isolated macOS chimes, music, or SFX in an in-person room recording from
+    /// disabling microphone multi-speaker diarization).
+    static func systemTrackHasRemoteSpeech(
+        sysSamples: [Float],
+        engine: MeetingASREngineID,
+        computeUnits: MLComputeUnits
+    ) async -> Bool {
+        let (activeSec, probe) = buildSystemSpeechProbeBuffer(sysSamples, thresholdRMS: 0.008)
+        guard activeSec >= 0.4, !probe.isEmpty else { return false }
+        let coreEngine: MeetingASREngineID = engine.isNativeCoreML ? engine : .fluidPro
+        do {
+            let res = try await transcribeLongForm(
+                engine: coreEngine,
+                audio: probe,
+                channel: .system,
+                computeUnits: computeUnits
+            )
+            let meaningfulWords = res.words.filter { w in
+                w.text.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+            }
+            let minWords = (Double(sysSamples.count) / Double(sr)) < 10.0 ? 1 : 2
+            return meaningfulWords.count >= minWords
+        } catch {
+            // If probe ASR fails unexpectedly, fall back conservatively to active duration check
+            // (> 3 s of sustained system audio) rather than silently dropping a real remote call.
+            return activeSec >= 3.0
+        }
+    }
+
     /// Builds non-overlapping speech units covering the UNION of acoustic speech energy and
     /// `max_s P[t,s] > 0.30` (never dropping diarizer-missed speech!), cut at stable speaker
     /// changes (>= 0.8 s each side), pauses (>= 0.5 s), or <= 20 s max duration.
@@ -1870,6 +2007,7 @@ enum MeetingFinalizer {
         sysAnchors: [MeetingTimeAnchor] = [],
         excludedSpans: [(start: Double, end: Double)] = [],
         options: Options = Options(),
+        fallbackToSingleMicWhenRemoteSilent: Bool = true,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
@@ -1934,6 +2072,17 @@ enum MeetingFinalizer {
                 speakerEmbeddings: [:], processingSeconds: 0)
             remoteAttributed = []
             remoteASRSec = 0
+        }
+
+        // If the system track produced zero transcribed remote words (e.g. a room meeting
+        // recorded in dual-channel mode where only brief macOS chimes or SFX played on sys),
+        // fall back to full single-mic speaker diarization instead of stamping all mic audio "YOU".
+        if fallbackToSingleMicWhenRemoteSilent && remoteAttributed.isEmpty && !micSamples.isEmpty {
+            Log.info("meeting: system track produced 0 remote words; falling back to single-mic speaker diarization")
+            return try await processSingleChannelSamples(
+                id: id, title: title,
+                samples: micSamples, audioSourceURL: micSourceURL,
+                excludedSpans: excludedSpans, options: options, progress: progress)
         }
 
         // Transcribe "You" ONLY inside confirmed local non-bleed regions on the mic channel.
@@ -2109,7 +2258,8 @@ enum MeetingFinalizer {
         let sysSamples = MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
 
         var doc: MeetingTranscriptDocument
-        let sysHasSpeech = !sysSamples.isEmpty && MeetingASRRunner.hasSpeechEnergy(sysSamples, thresholdRMS: 0.008)
+        let sysHasSpeech = !sysSamples.isEmpty
+            && MeetingASRRunner.activeAudioSpans(sysSamples, thresholdRMS: 0.008).activeSeconds >= 0.4
         let totalDurSec = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
         if resolvedOpts.enableBoundedSlicing && totalDurSec > MeetingLongSessionFinalizer.rollingThresholdSeconds {
             doc = try await MeetingLongSessionFinalizer.processBounded(

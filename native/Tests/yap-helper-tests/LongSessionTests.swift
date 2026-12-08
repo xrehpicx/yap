@@ -483,4 +483,33 @@ final class LongSessionTests: XCTestCase {
         XCTAssertEqual(custom.meetingStorageBudgetGB, 5.0, accuracy: 0.001)
         XCTAssertEqual(custom.meetingAudioRetentionDays, 30)
     }
+
+    // MARK: - 9. System Track Speech Probe (Silent-System Dual-Channel Fallback)
+
+    func testSystemSpeechProbeRejectsBriefChimeAndExtractsCompactActiveWindow() {
+        let sr = 16_000
+        // 1. 60-second silent track with a single 80 ms chime (4 frames >= 0.008) -> rejected (< 0.4 s)!
+        var chimeTrack = [Float](repeating: 0, count: 60 * sr)
+        let chime = makeTone(seconds: 0.08, freq: 880, amp: 0.15)
+        chimeTrack.replaceSubrange((20 * sr)..<(20 * sr + chime.count), with: chime)
+        let chimeProbe = MeetingASRRunner.buildSystemSpeechProbeBuffer(chimeTrack, thresholdRMS: 0.008)
+        XCTAssertLessThan(chimeProbe.activeSeconds, 0.4)
+        XCTAssertTrue(chimeProbe.probeSamples.isEmpty, "brief notification chime must not produce a probe buffer")
+
+        // 2. 120-second silent track with one 4-second active clip -> extracts only that ~4.6 s window.
+        var clipTrack = [Float](repeating: 0, count: 120 * sr)
+        let clip = makeTone(seconds: 4.0, freq: 320, amp: 0.12)
+        clipTrack.replaceSubrange((50 * sr)..<(50 * sr + clip.count), with: clip)
+        let clipProbe = MeetingASRRunner.buildSystemSpeechProbeBuffer(clipTrack, thresholdRMS: 0.008, maxProbeSeconds: 25.0)
+        XCTAssertEqual(clipProbe.activeSeconds, 4.0, accuracy: 0.1)
+        XCTAssertGreaterThan(clipProbe.probeSamples.count, Int(3.8 * Double(sr)))
+        XCTAssertLessThan(clipProbe.probeSamples.count, Int(6.0 * Double(sr)))
+
+        // 3. 120-second fully active track -> caps probe buffer around maxProbeSeconds (25 s + separators).
+        let fullActive = makeTone(seconds: 120.0, freq: 280, amp: 0.10)
+        let cappedProbe = MeetingASRRunner.buildSystemSpeechProbeBuffer(fullActive, thresholdRMS: 0.008, maxProbeSeconds: 25.0)
+        XCTAssertEqual(cappedProbe.activeSeconds, 120.0, accuracy: 0.2)
+        XCTAssertGreaterThan(cappedProbe.probeSamples.count, Int(20.0 * Double(sr)))
+        XCTAssertLessThanOrEqual(cappedProbe.probeSamples.count, Int(27.0 * Double(sr)))
+    }
 }
