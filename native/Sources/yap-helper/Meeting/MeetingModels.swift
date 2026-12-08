@@ -273,7 +273,7 @@ struct MeetingSoundEvent: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
-    static let currentSearchSchemaVersion = 2
+    static let currentSearchSchemaVersion = 3
 
     var id: String
     var title: String
@@ -295,6 +295,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     var searchSchemaVersion: Int
     var isPinned: Bool
     var isAmbient: Bool
+    var isCollaborative: Bool
+    var collabParticipantCount: Int
 
     var createdDate: Date? {
         Self.isoFormatter.date(from: createdAt)
@@ -322,7 +324,9 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         searchIndexText: String = "",
         searchSchemaVersion: Int = MeetingSessionRecord.currentSearchSchemaVersion,
         isPinned: Bool = false,
-        isAmbient: Bool = false
+        isAmbient: Bool = false,
+        isCollaborative: Bool = false,
+        collabParticipantCount: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -344,13 +348,15 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         self.searchSchemaVersion = searchSchemaVersion
         self.isPinned = isPinned
         self.isAmbient = isAmbient
+        self.isCollaborative = isCollaborative
+        self.collabParticipantCount = collabParticipantCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case durationSeconds, speakerCount, wordCount, asrEngine, diarizerEngine
         case previewText, directoryPath, speakerNames, soundLabels, searchIndexText, searchSchemaVersion
-        case isPinned, isAmbient
+        case isPinned, isAmbient, isCollaborative, collabParticipantCount
     }
 
     init(from decoder: Decoder) throws {
@@ -375,6 +381,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         searchSchemaVersion = try c.decodeIfPresent(Int.self, forKey: .searchSchemaVersion) ?? 1
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isAmbient = try c.decodeIfPresent(Bool.self, forKey: .isAmbient) ?? false
+        isCollaborative = try c.decodeIfPresent(Bool.self, forKey: .isCollaborative) ?? false
+        collabParticipantCount = try c.decodeIfPresent(Int.self, forKey: .collabParticipantCount) ?? 0
     }
 }
 
@@ -1192,7 +1200,9 @@ enum MeetingStore {
             searchIndexText: boundedCorpus,
             searchSchemaVersion: MeetingSessionRecord.currentSearchSchemaVersion,
             isPinned: doc.isPinned,
-            isAmbient: doc.isAmbient
+            isAmbient: doc.isAmbient,
+            isCollaborative: doc.collab != nil,
+            collabParticipantCount: doc.collab?.participants.count ?? 0
         )
     }
 

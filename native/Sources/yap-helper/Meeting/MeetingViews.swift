@@ -995,16 +995,7 @@ struct HomeNotetakerView: View {
                     Image(systemName: isSelectedForCombine ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(isSelectedForCombine ? Palette.accent : .secondary.opacity(0.6))
-                        .frame(width: 24, height: 24)
-                } else {
-                    Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Surface.control(scheme))
-                        )
+                        .frame(width: 20, height: 20)
                 }
 
                 VStack(alignment: .leading, spacing: 2.5) {
@@ -1061,6 +1052,24 @@ struct HomeNotetakerView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if session.isCollaborative {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Palette.accent)
+                            .frame(width: 5, height: 5)
+                        Text(session.collabParticipantCount > 1
+                            ? "\(session.collabParticipantCount) Yappers"
+                            : "Room")
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Surface.control(scheme)))
+                    .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+                    .help("Collaborative multi-Mac room meeting")
+                }
 
                 if !isCombiningMeetings {
                     Image(systemName: "chevron.right")
@@ -2889,9 +2898,6 @@ struct HomeNotetakerView: View {
                                     openMeeting(session.id)
                                 } label: {
                                     HStack(spacing: 8) {
-                                        Image(systemName: session.captureMode == .dualChannel ? "person.2.wave.2" : "mic")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
                                         VStack(alignment: .leading, spacing: 1.5) {
                                             Text(session.title)
                                                 .font(.system(size: 12, weight: .semibold))
@@ -2905,6 +2911,22 @@ struct HomeNotetakerView: View {
                                             .foregroundStyle(.secondary)
                                         }
                                         Spacer()
+                                        if session.isCollaborative {
+                                            HStack(spacing: 4) {
+                                                Circle()
+                                                    .fill(Palette.accent)
+                                                    .frame(width: 5, height: 5)
+                                                Text(session.collabParticipantCount > 1
+                                                    ? "\(session.collabParticipantCount) Yappers"
+                                                    : "Room")
+                                                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.horizontal, 6.5)
+                                            .padding(.vertical, 2.5)
+                                            .background(Capsule().fill(Surface.card(scheme)))
+                                            .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+                                        }
                                         Image(systemName: "chevron.right")
                                             .font(.system(size: 9.5, weight: .semibold))
                                             .foregroundStyle(.tertiary)

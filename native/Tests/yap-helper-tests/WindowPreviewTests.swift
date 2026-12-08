@@ -112,7 +112,7 @@ final class WindowPreviewTests: XCTestCase {
                 // Made-up library only (never this Mac's real meetings).
                 let sessions = [("Weekly Planning", 2_710.0, ["Alex", "Priya"]), ("Design Review", 1_840.0, ["Sam", "Alex"])]
                     .enumerated().map { i, item in
-                        MeetingStore.summaryRecord(
+                        var rec = MeetingStore.summaryRecord(
                             for: MeetingTranscriptDocument(
                                 id: "preview-\(i)", title: item.0,
                                 createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-Double(i + 1) * 5_400)),
@@ -120,6 +120,11 @@ final class WindowPreviewTests: XCTestCase {
                                 speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0) },
                                 metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 900, speakerCount: 2)),
                             directoryPath: "/nonexistent/preview-\(i)")
+                        if i == 0 {
+                            rec.isCollaborative = true
+                            rec.collabParticipantCount = 3
+                        }
+                        return rec
                     }
                 store.setPreviewMeeting(
                     doc: MeetingTranscriptDocument(id: "preview-0", title: "", createdAt: ""), notes: "", sessions: sessions)
