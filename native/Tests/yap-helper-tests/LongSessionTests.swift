@@ -512,4 +512,52 @@ final class LongSessionTests: XCTestCase {
         XCTAssertGreaterThan(cappedProbe.probeSamples.count, Int(20.0 * Double(sr)))
         XCTAssertLessThanOrEqual(cappedProbe.probeSamples.count, Int(27.0 * Double(sr)))
     }
+
+    // MARK: - 10. Playback Mixer Plan & Tuned Sound Event Filtering
+
+    func testAudioMixerPlanMutesSpecificSpeakerPreservesDoubleTalkAndGatesSounds() {
+        let segs: [MeetingSegment] = [
+            MeetingSegment(speakerId: "A", start: 1.0, end: 5.0, text: "Hello from A"),
+            MeetingSegment(speakerId: "B", start: 6.0, end: 10.0, text: "Muted turn from B"),
+            // Simultaneous double-talk: A speaks [12..15] while muted B overlaps [13..16]
+            MeetingSegment(speakerId: "A", start: 12.0, end: 15.0, text: "A keeps talking"),
+            MeetingSegment(speakerId: "B", start: 13.0, end: 16.0, text: "B overlaps then continues"),
+        ]
+
+        // 1. Pass-through when nothing muted or soloed.
+        let pass = MeetingAudioMixerPlan.build(segments: segs, mutedSpeakerIds: [])
+        XCTAssertTrue(pass.isPassThrough)
+        XCTAssertEqual(pass.gain(at: 8.0), 1.0, accuracy: 0.001)
+
+        // 2. Muting B silences B's exclusive turn [6..10] & exclusive tail [15.2..16],
+        //    while keeping A's turn [1..5] AND double-talk [12..15] audible!
+        let muteB = MeetingAudioMixerPlan.build(segments: segs, mutedSpeakerIds: ["B"])
+        XCTAssertEqual(muteB.gain(at: 3.0), 1.0, accuracy: 0.01)
+        XCTAssertEqual(muteB.gain(at: 8.0), 0.0, accuracy: 0.01)
+        XCTAssertEqual(muteB.gain(at: 13.5), 1.0, accuracy: 0.01)
+        XCTAssertEqual(muteB.gain(at: 15.6), 0.0, accuracy: 0.01)
+
+        // 3. Mute Background Sounds silences non-speech gaps [0..0.8] and [10.3..11.8] while preserving voices.
+        let voicesOnly = MeetingAudioMixerPlan.build(segments: segs, mutedSpeakerIds: [], muteBackgroundSounds: true)
+        XCTAssertEqual(voicesOnly.gain(at: 0.2), 0.0, accuracy: 0.01)
+        XCTAssertEqual(voicesOnly.gain(at: 3.0), 1.0, accuracy: 0.01)
+        XCTAssertEqual(voicesOnly.gain(at: 11.0), 0.0, accuracy: 0.01)
+        XCTAssertEqual(voicesOnly.nextAudibleTime(after: 0.2) ?? -1, 0.92, accuracy: 0.05)
+
+        // 4. Tuned sound detector blocks unfiltered AudioSet-527 noise ("Fart", "Owl", "Mantra") and folds
+        //    orchestral/soundtrack classes ("Scary music", "Timpani") cleanly into "Music" with 12 s coalescing.
+        let labels = ["Fart", "Owl", "Scary music", "Timpani", "Crying"]
+        let probs: [Float] = [0.85, 0.80, 0.58, 0.82, 0.42]
+        let hits = MeetingSoundEventDetector.extractWindowEvents(probs: probs, labels: labels, start: 0, end: 2.55)
+        XCTAssertEqual(hits.map(\.label), ["Music"], "only curated Music should pass; Fart/Owl/low-conf Crying must be filtered")
+
+        let mergedMusic = MeetingSoundEventDetector.mergeWindowHits(
+            [
+                (label: "Music", category: "music", start: 0.0, end: 3.0, confidence: 0.6),
+                (label: "Music", category: "music", start: 11.0, end: 14.0, confidence: 0.7),
+            ],
+            channel: .mic
+        )
+        XCTAssertEqual(mergedMusic.count, 1, "continuous background music within 12 s gap should coalesce into one span")
+    }
 }

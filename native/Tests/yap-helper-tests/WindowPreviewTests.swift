@@ -168,6 +168,34 @@ final class WindowPreviewTests: XCTestCase {
                 updated.panels.removeLast()
                 store.applyAgentPanels(meetingId: doc.id, surface: updated, state: MeetingAgentPanelState())
             }),
+            // 81-minute, 21-speaker meeting with 227 sound events: zoomed 6× around the music
+            // section, hovering Pooja's lane, searching "pricing", Music chip selected.
+            ("home-meeting-review-long", CGSize(width: 1040, height: 720), { store in
+                let doc = Self.longMeetingDoc()
+                // Hover 60% into Pooja's first turn after 36:40 so the card shows a real snippet.
+                let hovered = doc.segments.first { $0.speakerId == "SPEAKER_01" && $0.start > 2_200 }
+                let hoverTime = hovered.map { $0.start + ($0.end - $0.start) * 0.6 } ?? 2_240
+                store.previewAudioState = Self.previewAudio(duration: 4_849, currentTime: 1_903, bins: 320)
+                store.previewTimeline = MeetingTimelinePreviewState(
+                    zoom: 6, center: 2_150, hoverTime: hoverTime, hoverSpeakerId: "SPEAKER_01", soundCategory: "music")
+                store.previewTranscriptSearch = "pricing"
+                store.setPreviewMeeting(doc: doc, notes: "", moments: Self.longMeetingMoments(doc))
+            }),
+            // Same meeting at Fit: folded minor speakers, overview strip, calm sound runs.
+            ("home-meeting-review-long-fit", CGSize(width: 820, height: 600), { store in
+                let doc = Self.longMeetingDoc()
+                store.previewAudioState = Self.previewAudio(duration: 4_849, currentTime: 0, bins: 320)
+                store.setPreviewMeeting(doc: doc, notes: "", moments: Self.longMeetingMoments(doc))
+            }),
+            // Re-transcribe running on the open meeting: inline progress banner under the title.
+            ("home-meeting-review-retranscribing", CGSize(width: 820, height: 540), { store in
+                store.previewAudioState = Self.previewAudio(duration: 600)
+                let doc = Self.sampleReviewDoc(id: "preview-retranscribe")
+                store.setPreviewMeeting(doc: doc, notes: "")
+                store.isFinalizingMeeting = true
+                store.finalizingMeetingIds = [doc.id]
+                store.meetingStatusMessage = "Processing slice 3/9…"
+            }),
             ("home-meetings-nearby-room", CGSize(width: 780, height: 500), { store in
                 // Made-up library only (never this Mac's real meetings).
                 let sessions = [("Weekly Planning", 2_710.0, ["Alex", "Priya"]), ("Design Review", 1_840.0, ["Sam", "Alex"])]
@@ -530,14 +558,115 @@ final class WindowPreviewTests: XCTestCase {
 
     // MARK: Agent panels & hooks sample data (made up)
 
-    private static func previewAudio(duration: Double) -> (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float]) {
-        let mic: [Float] = (0..<240).map { i in
+    private static func previewAudio(
+        duration: Double, currentTime: Double = 0, bins: Int = 240
+    ) -> (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float]) {
+        let mic: [Float] = (0..<bins).map { i in
             Float(min(1.0, max(0.12, abs(sin(Double(i) * 0.42)) * 0.65 + abs(cos(Double(i) * 1.15)) * 0.35)))
         }
-        let sys: [Float] = (0..<240).map { i in
+        let sys: [Float] = (0..<bins).map { i in
             Float(min(1.0, max(0.14, abs(cos(Double(i) * 0.37)) * 0.6 + abs(sin(Double(i) * 0.93)) * 0.4)))
         }
-        return (duration, 0, mic, sys)
+        return (duration, currentTime, mic, sys)
+    }
+
+    /// A made-up 1:20:49 engineering sync: 21 speakers (4 main, a few regulars, 13 one-turn
+    /// guests), 639 turns, ~6,900 words and 227 sound events (187 Music). Deterministic.
+    private static func longMeetingDoc() -> MeetingTranscriptDocument {
+        var rng = SeededRandom(seed: 81)
+        let duration = 4_849.0
+        let names = [
+            ("YOU", "Raj"), ("SPEAKER_01", "Pooja"), ("SPEAKER_02", "Hitesh"), ("SPEAKER_03", "Mayank"),
+            ("SPEAKER_04", "Ana"), ("SPEAKER_05", "Speaker 6"), ("SPEAKER_06", "Divya"), ("SPEAKER_07", "Leo"),
+        ] + (8..<21).map { ("SPEAKER_\(String(format: "%02d", $0))", $0 % 3 == 0 ? "Guest \($0 - 7)" : "Speaker \($0 + 1)") }
+        // Talk-time weights: four main voices, a few regulars, then one-turn guests.
+        let weights: [Double] = [0.22, 0.25, 0.18, 0.14, 0.07, 0.05, 0.04, 0.03]
+        let phrases = [
+            "the pricing page still shows three tiers and we should drop the middle one",
+            "agar room mic hai toh noise floor alag hoga so let's test both setups",
+            "can we cap voice samples at three or four per speaker",
+            "the slice engine finished nine slices in under a minute",
+            "let's wire the real waveforms straight into the multitrack lanes",
+            "I think the overview strip should stay visible on long meetings",
+            "legal still needs to sign off on the EU wording before Friday",
+            "we can ship the timeline behind the beta flag first",
+            "the music bed during the demo confused the sound detector",
+            "pricing for teams should probably start at the annual plan",
+            "that one turn speaker was actually the conference room speakerphone",
+            "search should show where every match lands on the timeline",
+        ]
+        var segments: [MeetingSegment] = []
+        var t = 6.0
+        var guestQueue = Array(8..<21)
+        var turn = 0
+        while turn < 639 && t < 4_555 {
+            let speakerIdx: Int
+            if !guestQueue.isEmpty && turn % 48 == 23 {
+                speakerIdx = guestQueue.removeFirst()
+            } else {
+                var r = rng.next() * weights.reduce(0, +)
+                var picked = 0
+                for (i, w) in weights.enumerated() {
+                    if r < w { picked = i; break }
+                    r -= w
+                    picked = i
+                }
+                speakerIdx = picked
+            }
+            let wordCount = speakerIdx >= 8 ? 4 + Int(rng.next() * 4) : 5 + Int(rng.next() * 16)
+            var words: [String] = []
+            while words.count < wordCount {
+                words += phrases[Int(rng.next() * Double(phrases.count))].split(separator: " ").map(String.init)
+            }
+            let text = words.prefix(wordCount).joined(separator: " ").capitalizingFirst + "."
+            let dur = Double(wordCount) * (0.40 + rng.next() * 0.1)
+            // Occasional crosstalk.
+            let start = rng.next() < 0.08 ? max(0, t - 1.2) : t
+            let (id, name) = names[speakerIdx]
+            segments.append(MeetingSegment(id: "long-\(turn)", speakerId: id, speakerLabel: name, start: start, end: start + dur, text: text))
+            t = start + dur + 0.3 + rng.next() * 1.4
+            // A music break (demo video) around 31:30–35:10.
+            if t > 1_880 && t < 2_120 { t = 2_125 }
+            turn += 1
+        }
+        let speakers = names.enumerated().map { idx, pair in
+            MeetingSpeaker(id: pair.0, displayName: pair.1, isYou: idx == 0)
+        }
+
+        var events: [MeetingSoundEvent] = []
+        func add(_ label: String, _ category: String, _ start: Double, _ len: Double = 2) {
+            events.append(MeetingSoundEvent(id: "snd-\(events.count)", label: label, category: category, start: start, end: start + len, confidence: 0.8))
+        }
+        for i in 0..<34 { add("Music", "music", 1_895 + Double(i) * 6.6) }          // demo video
+        for i in 0..<9 { add("Music", "music", 2 + Double(i) * 0.6, 0.6) }          // intro sting
+        for i in 0..<144 { add("Music", "music", 4_560 + Double(i) * 1.6, 1.4) }    // outro while people drop off
+        for i in 0..<8 { add("Laughter", "reaction", 400 + Double(i) * 520) }
+        for i in 0..<4 { add("Applause", "reaction", 2_130 + Double(i) * 700) }
+        for i in 0..<18 { add("Keyboard typing", "workspace", 250 + Double(i) * 180, 4) }
+        for i in 0..<3 { add("Door knock", "workspace", 1_200 + Double(i) * 1_100) }
+        add("Phone ring", "alert", 980); add("Phone ring", "alert", 3_310)
+        add("Dog bark", "animal", 2_750)
+        for i in 0..<4 { add("Traffic", "environment", 4_300 + Double(i) * 90, 6) }
+        let wordTotal = segments.reduce(0) { $0 + $1.text.split(separator: " ").count }
+
+        return MeetingTranscriptDocument(
+            id: "preview-long-meeting",
+            title: "Q1 Platform Sync — Timeline, Pricing & Voice ID",
+            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7_200)),
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: speakers,
+            segments: segments.sorted { $0.start < $1.start },
+            soundEvents: events.sorted { $0.start < $1.start },
+            metrics: MeetingQualityMetadata(durationSeconds: duration, wordCount: wordTotal, speakerCount: speakers.count))
+    }
+
+    private static func longMeetingMoments(_ doc: MeetingTranscriptDocument) -> [MeetingMoment] {
+        [(612.0, "Drop the middle pricing tier"), (1_890, "Demo video starts"), (2_410, "Cap voice samples at 4"), (4_020, "Follow up with legal")]
+            .enumerated().map { i, item in
+                MeetingMoment(id: "long-m\(i)", timestampSeconds: item.0, userNote: item.1, createdAt: "2026-12-07T10:00:00Z")
+            }
     }
 
     private static func sampleReviewDoc(id: String) -> MeetingTranscriptDocument {
@@ -682,4 +811,8 @@ final class WindowPreviewTests: XCTestCase {
         list.append(undetected)
         return list
     }
+}
+
+private extension String {
+    var capitalizingFirst: String { prefix(1).uppercased() + dropFirst() }
 }

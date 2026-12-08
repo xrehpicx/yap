@@ -198,6 +198,8 @@ struct HomeNotetakerView: View {
         var displayBlocks: [TranscriptDisplayBlock] = []
         var blockIdForSegment: [String: String] = [:]
         var speakerMetaById: [String: TranscriptSpeakerMeta] = [:]
+        /// O(log N) active-turn lookup over `filteredSegments` for 30 Hz playback highlighting.
+        var timelineIndex = MeetingTimelineIndex([])
     }
     @State private var transcriptCache = TranscriptLayoutCache()
 
@@ -242,8 +244,14 @@ struct HomeNotetakerView: View {
     @State private var isRunningCombine = false
     @State private var combineErrorMessage: String? = nil
     @State private var hoveredMeetingId: String? = nil
-    /// Transcript turn highlighted after clicking a moment's `[14:22]`.
+    /// Transcript turn highlighted after clicking a moment's `[14:22]`, a timeline scrub, or a search step.
     @State private var momentHighlightSegmentId: String? = nil
+    /// Bumped on every highlight so only the latest one fades the highlight out.
+    @State private var highlightNonce: Int = 0
+    /// Search stepping position when there is no playable audio.
+    @State private var searchCursorTime: Double = 0
+    /// Scroll the transcript to a block (timeline click/scrub, search step), even while paused.
+    @State private var transcriptScrollRequest: TranscriptScrollRequest? = nil
     @StateObject private var audioPlayer = MeetingAudioPlayer()
 
     private let speakerPalette: [Color] = [
@@ -314,6 +322,7 @@ struct HomeNotetakerView: View {
             .onAppear {
                 store.reloadMeetings()
                 syncAudioPlayerToSelectedMeeting()
+                if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
                 // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
                 store.onSetNearbyDemand?("meetings", true)
             }
@@ -1167,6 +1176,7 @@ struct HomeNotetakerView: View {
                     Button("Re-transcribe…") {
                         pendingRetranscribeId = session.id
                     }
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
                 }
             }
             Button("Reveal in Finder") {
@@ -1638,6 +1648,7 @@ struct HomeNotetakerView: View {
                     Button("Re-transcribe…") {
                         pendingRetranscribeId = doc.id
                     }
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
                     Divider()
                     Button("Move to Trash…", role: .destructive) {
                         if let rec = store.meetingSessions.first(where: { $0.id == doc.id }) {
@@ -1763,6 +1774,13 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
+            if store.isFinalizingMeeting {
+                finalizingInlineBanner(docId: doc.id)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                    .transition(.opacity)
+            }
+
             if doc.collab != nil && !store.selectedMeetingRoomVoiceIDs.isEmpty {
                 RoomVoiceIDSaveBanner(store: store, meetingId: doc.id)
                     .padding(.horizontal, 14)
@@ -1801,6 +1819,10 @@ struct HomeNotetakerView: View {
                     onSelectMoment: { moment in
                         store.meetingMomentJump = MeetingMomentJump(
                             meetingId: doc.id, timestampSeconds: moment.timestampSeconds, segmentId: moment.segmentId)
+                    },
+                    searchMatches: query.isEmpty ? nil : filteredSegments,
+                    onSeekCommitted: { time in
+                        revealTranscriptTurn(at: time, in: layout.timelineIndex)
                     },
                     colorForSpeaker: { spk, idx in
                         speakerColor(forLabel: doc.resolvedLabel(for: spk.id), fallbackIndex: idx, isYou: spk.isYou)
@@ -1942,11 +1964,16 @@ struct HomeNotetakerView: View {
                         font: .system(size: 12)
                     )
                     .focused($transcriptSearchFocused)
+                    .onSubmit {
+                        stepSearchMatch(forward: true, index: layout.timelineIndex)
+                    }
                     .onExitCommand {
                         searchQuery = ""
                         transcriptSearchFocused = false
                     }
-                    if !query.isEmpty || selectedSpeakerFilter != nil {
+                    if !query.isEmpty && !filteredSegments.isEmpty {
+                        searchMatchStepper(index: layout.timelineIndex)
+                    } else if !query.isEmpty || selectedSpeakerFilter != nil {
                         Text("\(filteredSegments.count)/\(doc.segments.count)")
                             .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.tertiary)
@@ -1975,10 +2002,18 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
                 .background {
-                    Button("Search Transcript") { transcriptSearchFocused = true }
-                        .keyboardShortcut("f", modifiers: .command)
-                        .opacity(0)
-                        .accessibilityHidden(true)
+                    ZStack {
+                        Button("Search Transcript") { transcriptSearchFocused = true }
+                            .keyboardShortcut("f", modifiers: .command)
+                        Button("Next Match") { stepSearchMatch(forward: true, index: layout.timelineIndex) }
+                            .keyboardShortcut("g", modifiers: .command)
+                            .disabled(query.isEmpty || filteredSegments.isEmpty)
+                        Button("Previous Match") { stepSearchMatch(forward: false, index: layout.timelineIndex) }
+                            .keyboardShortcut("g", modifiers: [.command, .shift])
+                            .disabled(query.isEmpty || filteredSegments.isEmpty)
+                    }
+                    .opacity(0)
+                    .accessibilityHidden(true)
                 }
 
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
@@ -2004,10 +2039,10 @@ struct HomeNotetakerView: View {
                 } else {
                     let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || audioPlayer.currentTime > 0)
                     let activeSegmentIds: Set<String> = playbackActive
-                        ? MeetingAudioPlayer.activeSegmentIDs(in: filteredSegments, at: audioPlayer.currentTime)
+                        ? layout.timelineIndex.activeSegmentIDs(at: audioPlayer.currentTime)
                         : []
                     let primaryActiveSegmentId = playbackActive
-                        ? MeetingAudioPlayer.activeSegmentID(in: filteredSegments, at: audioPlayer.currentTime)
+                        ? layout.timelineIndex.activeSegmentID(at: audioPlayer.currentTime)
                         : nil
                     let displayBlocks = layout.displayBlocks
                     let blockIdForSegment = layout.blockIdForSegment
@@ -2056,6 +2091,13 @@ struct HomeNotetakerView: View {
                             guard let newId else { return }
                             let target = blockIdForSegment[newId] ?? newId
                             withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
+                        }
+                        .onChange(of: transcriptScrollRequest) { _, request in
+                            guard let request else { return }
+                            let target = blockIdForSegment[request.segmentId] ?? request.segmentId
+                            withAnimation(.easeInOut(duration: 0.22)) {
                                 proxy.scrollTo(target, anchor: .center)
                             }
                         }
@@ -3456,6 +3498,7 @@ struct HomeNotetakerView: View {
         audioPlayer.stop()
         selectedSpeakerFilter = nil
         searchQuery = initialSearchQuery
+        searchCursorTime = 0
         editingSpeakerId = nil
         editingTitle = false
         detailPane = .transcript
@@ -3466,6 +3509,7 @@ struct HomeNotetakerView: View {
         audioPlayer.stop()
         selectedSpeakerFilter = nil
         searchQuery = ""
+        searchCursorTime = 0
         editingSpeakerId = nil
         editingTitle = false
         store.selectMeeting(id: nil)
@@ -3634,7 +3678,8 @@ struct HomeNotetakerView: View {
             filteredSegments: filteredSegments,
             displayBlocks: displayBlocks,
             blockIdForSegment: blockIdForSegment,
-            speakerMetaById: metaById
+            speakerMetaById: metaById,
+            timelineIndex: MeetingTimelineIndex(filteredSegments)
         )
     }
 
@@ -3800,11 +3845,121 @@ struct HomeNotetakerView: View {
             selectedSpeakerFilter = nil
         }
         momentHighlightSegmentId = target
+        highlightNonce += 1
+        let localNonce = highlightNonce
         let nonce = jump.nonce
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
-            guard store.meetingMomentJump?.nonce == nonce else { return }
+            guard store.meetingMomentJump?.nonce == nonce, highlightNonce == localNonce else { return }
             withAnimation(.easeOut(duration: 0.4)) { momentHighlightSegmentId = nil }
         }
+    }
+
+    // MARK: Timeline ↔ Transcript sync
+
+    private struct TranscriptScrollRequest: Equatable {
+        let segmentId: String
+        let nonce: Int
+    }
+
+    /// A click or scrub on the timeline was released: bring the transcript to that turn, even
+    /// while paused (while playing, the playing-turn auto-scroll already follows).
+    private func revealTranscriptTurn(at time: Double, in index: MeetingTimelineIndex) {
+        guard let seg = index.nearestSegment(to: time) else { return }
+        searchCursorTime = time
+        focusTranscriptTurn(seg.id, highlight: !audioPlayer.isPlaying)
+    }
+
+    private func focusTranscriptTurn(_ segmentId: String, highlight: Bool) {
+        transcriptScrollRequest = TranscriptScrollRequest(
+            segmentId: segmentId, nonce: (transcriptScrollRequest?.nonce ?? 0) &+ 1)
+        guard highlight else { return }
+        highlightNonce += 1
+        let nonce = highlightNonce
+        momentHighlightSegmentId = segmentId
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            guard highlightNonce == nonce else { return }
+            withAnimation(.easeOut(duration: 0.4)) { momentHighlightSegmentId = nil }
+        }
+    }
+
+    /// ⌘G / ⇧⌘G / Return: jump playback + transcript to the next or previous search hit.
+    private func stepSearchMatch(forward: Bool, index: MeetingTimelineIndex) {
+        let matches = index.segments
+        let base = audioPlayer.isAvailable ? audioPlayer.currentTime : searchCursorTime
+        guard let i = MeetingTimelineSearch.step(starts: matches.map(\.start), from: base, forward: forward) else { return }
+        let seg = matches[i]
+        searchCursorTime = seg.start
+        if audioPlayer.isAvailable { audioPlayer.seek(to: seg.start) }
+        focusTranscriptTurn(seg.id, highlight: true)
+    }
+
+    private func searchMatchStepper(index: MeetingTimelineIndex) -> some View {
+        let starts = index.segments.map(\.start)
+        let base = audioPlayer.isAvailable ? audioPlayer.currentTime : searchCursorTime
+        let ordinal = MeetingTimelineSearch.ordinal(starts: starts, at: base)
+        return HStack(spacing: 1) {
+            Text(ordinal.map { "\($0)/\(starts.count)" } ?? "\(starts.count) found")
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 3)
+            ForEach([false, true], id: \.self) { forward in
+                Button {
+                    stepSearchMatch(forward: forward, index: index)
+                } label: {
+                    Image(systemName: forward ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(forward ? "Next match (⌘G)" : "Previous match (⇧⌘G)")
+                .accessibilityLabel(forward ? "Next match" : "Previous match")
+            }
+        }
+        .fixedSize()
+    }
+
+    /// Re-transcribe / finalize progress, inline under the title of an open meeting.
+    private func finalizingInlineBanner(docId: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let isThisMeeting = store.finalizingMeetingIds.contains(docId)
+        let title = isThisMeeting
+            ? "Re-transcribing this meeting"
+            : (store.finalizingMeetingIds.isEmpty ? "Processing audio" : "Finalizing another meeting")
+        return HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+            Text(store.meetingStatusMessage ?? "Re-transcribing and diarizing speakers…")
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            if isThisMeeting {
+                Text("Transcript refreshes when done")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .background(shape.fill(Surface.control(scheme).opacity(scheme == .dark ? 0.6 : 0.9)))
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(Palette.accent)
+                .frame(width: 2, height: 14)
+                .padding(.leading, 0.5)
+        }
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .accessibilityElement(children: .combine)
     }
 
     private func syncAudioPlayerToSelectedMeeting() {

@@ -770,7 +770,10 @@ final class CrossSliceSpeakerStitcher {
     /// `seenSlices` are completely disjoint (never co-occurred in any slice) and whose episode-wide
     /// centroids exceed `mergeCosine` (0.68), healing transient early-slice over-splits.
     @discardableResult
-    func retroactiveConsolidate(mergeCosine: Float = 0.68) -> Int {
+    func retroactiveConsolidate(
+        mergeCosine: Float = 0.68,
+        sameSliceMergeCosine: Float = 0.75
+    ) -> Int {
         var merges = 0
         while true {
             let ids = canonical.keys.filter { canonical[$0]?.isYou == false }.sorted()
@@ -779,15 +782,21 @@ final class CrossSliceSpeakerStitcher {
                 guard let a = canonical[ids[i]], let embA = a.centroid else { continue }
                 for j in (i + 1)..<ids.count {
                     guard let b = canonical[ids[j]], let embB = b.centroid else { continue }
-                    guard a.seenSlices.isDisjoint(with: b.seenSlices) else { continue }
+                    let disjointSlices = a.seenSlices.isDisjoint(with: b.seenSlices)
                     let sim = SpeakerVoiceprintStore.cosine(embA, embB)
-                    if sim >= mergeCosine, sim > (bestPair?.sim ?? 0) {
-                        // Keep the speaker with more accumulated clean speech (tie-break by ID).
-                        if a.cleanSeconds >= b.cleanSeconds {
-                            bestPair = (ids[i], ids[j], sim)
-                        } else {
-                            bestPair = (ids[j], ids[i], sim)
-                        }
+                    let threshold = disjointSlices ? mergeCosine : sameSliceMergeCosine
+                    guard sim >= threshold, sim > (bestPair?.sim ?? 0) else { continue }
+                    if !disjointSlices {
+                        // Only merge same-slice over-splits when they don't genuinely speak simultaneously.
+                        let overlapSec = segmentOverlapSeconds(ids[i], ids[j])
+                        let minSpeak = max(1.0, min(a.cleanSeconds, b.cleanSeconds))
+                        guard overlapSec < minSpeak * 0.15 else { continue }
+                    }
+                    // Keep the speaker with more accumulated clean speech (tie-break by ID).
+                    if a.cleanSeconds >= b.cleanSeconds {
+                        bestPair = (ids[i], ids[j], sim)
+                    } else {
+                        bestPair = (ids[j], ids[i], sim)
                     }
                 }
             }
@@ -821,6 +830,25 @@ final class CrossSliceSpeakerStitcher {
             merges += 1
         }
         return merges
+    }
+
+    private func segmentOverlapSeconds(_ idA: String, _ idB: String) -> Double {
+        let segsA = committedSegments.filter { $0.speakerId == idA }
+        let segsB = committedSegments.filter { $0.speakerId == idB }
+        guard !segsA.isEmpty, !segsB.isEmpty else { return 0 }
+        var overlap = 0.0
+        var j = 0
+        for a in segsA {
+            while j < segsB.count && segsB[j].end <= a.start { j += 1 }
+            var k = j
+            while k < segsB.count && segsB[k].start < a.end {
+                let lo = max(a.start, segsB[k].start)
+                let hi = min(a.end, segsB[k].end)
+                if hi > lo { overlap += hi - lo }
+                k += 1
+            }
+        }
+        return overlap
     }
 
     /// Builds a finalized `MeetingTranscriptDocument` with clean speaker labels (`You`, `Speaker 1`, …),

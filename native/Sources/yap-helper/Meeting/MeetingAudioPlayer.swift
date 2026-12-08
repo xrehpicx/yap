@@ -18,16 +18,35 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var micWaveformBins: [Float] = []
     @Published private(set) var sysWaveformBins: [Float] = []
 
+    // Multitrack playback mixer & on-device Core ML Voice Isolation (LocalVQE)
+    @Published private(set) var mutedSpeakerIds: Set<String> = []
+    @Published private(set) var muteBackgroundSounds: Bool = false
+    @Published var skipMutedSections: Bool = false
+    @Published private(set) var voiceIsolationEnabled: Bool = false
+    @Published private(set) var isIsolatingVoices: Bool = false
+    @Published private(set) var voiceIsolationProgress: Double = 0
+    @Published private(set) var voiceIsolationStatus: String? = nil
+    @Published private(set) var hasCachedIsolatedVoices: Bool = false
+
     private static let supportedRates: [Float] = [1.0, 1.25, 1.5, 2.0]
     static let defaultWaveformBinCount = 320
 
     private var player: AVAudioPlayer?
     private var tickTimer: Timer?
+    private var tickCounter: UInt64 = 0
     private var loadGeneration: UInt64 = 0
     private var loadedRevisionKey: String?
+    private var sessionDirectory: URL?
+    private var originalAudioURL: URL?
+    private var isolatedVoicesURL: URL?
+    private var isolationTask: Task<Void, Never>?
+    private var mixerSegments: [MeetingSegment] = []
+    private var soloSpeakerId: String? = nil
+    private var mixerPlan: MeetingAudioMixerPlan = .passThrough
     private let prepQueue = DispatchQueue(label: "yap.meeting.audio.prep", qos: .userInitiated)
 
     deinit {
+        isolationTask?.cancel()
         stopTimer()
         player?.stop()
     }
@@ -39,6 +58,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         loadGeneration &+= 1
         sessionId = nil
         loadedRevisionKey = nil
+        sessionDirectory = nil
+        originalAudioURL = nil
+        isolatedVoicesURL = nil
         isLoading = false
         isAvailable = false
         audioURL = nil
@@ -48,6 +70,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         currentTime = 0
         duration = 0
         player = nil
+        resetMixerState()
     }
 
     func load(sessionId: String, directory: URL, fallbackDuration: Double, revision: String = "") {
@@ -60,6 +83,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         let gen = loadGeneration
         self.sessionId = sessionId
         self.loadedRevisionKey = key
+        self.sessionDirectory = directory
+        self.originalAudioURL = nil
+        self.isolatedVoicesURL = nil
         self.isLoading = true
         self.isAvailable = false
         self.audioURL = nil
@@ -68,6 +94,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         self.sysWaveformBins = []
         self.currentTime = 0
         self.duration = max(0, fallbackDuration)
+        self.resetMixerState()
 
         prepQueue.async { [weak self] in
             let url = MeetingStore.ensurePlaybackAudio(in: directory)
@@ -109,6 +136,8 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             } else {
                 preparedPlayer = nil
             }
+            let hasVoices = MeetingVoiceIsolator.hasIsolatedVoices(in: directory)
+            let voicesURL = hasVoices ? MeetingVoiceIsolator.voicesAudioURL(in: directory) : nil
             DispatchQueue.main.async {
                 guard let self, self.loadGeneration == gen else { return }
                 self.isLoading = false
@@ -117,14 +146,21 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                     p.rate = self.playbackRate
                     self.player = p
                     self.audioURL = url
+                    self.originalAudioURL = url
+                    self.isolatedVoicesURL = voicesURL
+                    self.hasCachedIsolatedVoices = hasVoices
                     self.waveformBins = mixedBins
                     self.micWaveformBins = micBins
                     self.sysWaveformBins = sysBins
                     self.duration = p.duration > 0 ? p.duration : max(0, fallbackDuration)
                     self.isAvailable = true
+                    self.applyMixerGain(at: self.currentTime)
                 } else {
                     self.player = nil
                     self.audioURL = nil
+                    self.originalAudioURL = nil
+                    self.isolatedVoicesURL = nil
+                    self.hasCachedIsolatedVoices = false
                     self.waveformBins = mixedBins
                     self.micWaveformBins = micBins
                     self.sysWaveformBins = sysBins
@@ -180,6 +216,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                 currentTime = 0
             }
             player.rate = playbackRate
+            applyMixerGain(at: player.currentTime)
             if player.play() {
                 isPlaying = true
                 startTimer()
@@ -193,6 +230,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         player.currentTime = clamped
         currentTime = clamped
         player.rate = playbackRate
+        applyMixerGain(at: clamped)
         if player.play() {
             isPlaying = true
             startTimer()
@@ -203,6 +241,158 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         let clamped = min(max(0, seconds), max(0, duration))
         currentTime = clamped
         player?.currentTime = clamped
+        applyMixerGain(at: clamped)
+    }
+
+    // MARK: - Per-Speaker Mute / Solo & On-Device Voice Isolation (LocalVQE)
+
+    func updateMixerContext(segments: [MeetingSegment], soloSpeakerId: String?) {
+        self.mixerSegments = segments
+        self.soloSpeakerId = soloSpeakerId
+        rebuildMixerPlan()
+    }
+
+    func toggleMuteSpeaker(_ speakerId: String) {
+        if mutedSpeakerIds.contains(speakerId) {
+            mutedSpeakerIds.remove(speakerId)
+        } else {
+            mutedSpeakerIds.insert(speakerId)
+        }
+        rebuildMixerPlan()
+    }
+
+    func clearMutedSpeakers() {
+        guard !mutedSpeakerIds.isEmpty else { return }
+        mutedSpeakerIds.removeAll()
+        rebuildMixerPlan()
+    }
+
+    func toggleMuteBackgroundSounds() {
+        muteBackgroundSounds.toggle()
+        rebuildMixerPlan()
+    }
+
+    func toggleVoiceIsolation() {
+        if isIsolatingVoices { return }
+        if voiceIsolationEnabled {
+            voiceIsolationEnabled = false
+            voiceIsolationStatus = nil
+            if let orig = originalAudioURL {
+                swapAudioSource(to: orig)
+            }
+            return
+        }
+        if let cached = isolatedVoicesURL, FileManager.default.fileExists(atPath: cached.path) {
+            voiceIsolationEnabled = true
+            voiceIsolationStatus = nil
+            swapAudioSource(to: cached)
+            return
+        }
+        guard let dir = sessionDirectory else { return }
+        let targetSessionId = sessionId
+        isIsolatingVoices = true
+        voiceIsolationProgress = 0.02
+        voiceIsolationStatus = "Preparing voice isolator…"
+        isolationTask?.cancel()
+        isolationTask = Task { [weak self] in
+            do {
+                let url = try await MeetingVoiceIsolator.shared.isolateVoices(in: dir) { frac, status in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.sessionId == targetSessionId else { return }
+                        self.voiceIsolationProgress = frac
+                        self.voiceIsolationStatus = status
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionId == targetSessionId else { return }
+                    self.isIsolatingVoices = false
+                    self.voiceIsolationProgress = 1.0
+                    self.voiceIsolationStatus = nil
+                    self.isolatedVoicesURL = url
+                    self.hasCachedIsolatedVoices = true
+                    self.voiceIsolationEnabled = true
+                    self.swapAudioSource(to: url)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionId == targetSessionId else { return }
+                    self.isIsolatingVoices = false
+                    self.voiceIsolationProgress = 0
+                    self.voiceIsolationStatus = "Voice isolation failed"
+                    Log.info("meeting: LocalVQE voice isolation failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func resetMixerState() {
+        isolationTask?.cancel()
+        isolationTask = nil
+        mutedSpeakerIds = []
+        muteBackgroundSounds = false
+        voiceIsolationEnabled = false
+        isIsolatingVoices = false
+        voiceIsolationProgress = 0
+        voiceIsolationStatus = nil
+        hasCachedIsolatedVoices = false
+        mixerPlan = .passThrough
+    }
+
+    private func rebuildMixerPlan() {
+        mixerPlan = MeetingAudioMixerPlan.build(
+            segments: mixerSegments,
+            mutedSpeakerIds: mutedSpeakerIds,
+            soloSpeakerId: soloSpeakerId,
+            muteBackgroundSounds: muteBackgroundSounds
+        )
+        applyMixerGain(at: currentTime)
+        if isPlaying {
+            startTimer()
+        }
+    }
+
+    private func applyMixerGain(at time: Double) {
+        guard let player else { return }
+        if mixerPlan.isPassThrough {
+            if player.volume != 1.0 { player.volume = 1.0 }
+            return
+        }
+        let g = mixerPlan.gain(at: time)
+        player.volume = g
+        if skipMutedSections && isPlaying && g <= 0.01,
+           let next = mixerPlan.nextAudibleTime(after: time),
+           next > time + 0.15,
+           next < duration
+        {
+            player.currentTime = next
+            currentTime = next
+            player.volume = mixerPlan.gain(at: next)
+        }
+    }
+
+    private func swapAudioSource(to url: URL) {
+        let wasPlaying = isPlaying
+        let savedTime = player?.currentTime ?? currentTime
+        let savedRate = playbackRate
+        guard let nextPlayer = try? AVAudioPlayer(contentsOf: url) else { return }
+        nextPlayer.delegate = self
+        nextPlayer.enableRate = true
+        nextPlayer.rate = savedRate
+        nextPlayer.prepareToPlay()
+
+        player?.stop()
+        player = nextPlayer
+        audioURL = url
+        let clamped = min(max(0, savedTime), max(0, nextPlayer.duration))
+        nextPlayer.currentTime = clamped
+        currentTime = clamped
+        applyMixerGain(at: clamped)
+        if wasPlaying {
+            if nextPlayer.play() {
+                isPlaying = true
+                startTimer()
+            }
+        }
     }
 
     func skip(by delta: Double) {
@@ -340,29 +530,48 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         return out
     }
 
-    /// Returns the index of the word actively being spoken at `time` within a turn's `words`.
+    /// Returns the index of the word actively being spoken at `time` within a turn's `words`
+    /// (sorted by start). Binary search, so 30 Hz highlighting stays O(log N) on long turns.
     static func activeWordIndex(in words: [MeetingWord], at time: Double) -> Int? {
         guard !words.isEmpty else { return nil }
-        if let exact = words.firstIndex(where: { time >= ($0.start - 0.04) && time <= ($0.end + 0.06) }) {
-            return exact
+        // Last word whose (lead-adjusted) start is at or before `time`.
+        var lo = 0
+        var hi = words.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if words[mid].start - 0.04 <= time { lo = mid + 1 } else { hi = mid }
         }
+        let candidate = lo - 1
+        guard candidate >= 0 else { return nil }
+        // Prefer the earliest word whose tail still covers `time` (matches the old linear scan).
+        var j = candidate
+        var exact: Int?
+        while j >= 0 && j >= candidate - 3 {
+            if time <= words[j].end + 0.06 { exact = j }
+            j -= 1
+        }
+        if let exact { return exact }
         // Between words inside the same active turn: keep the most recently started word lit.
-        var lastStarted: Int?
-        for (idx, w) in words.enumerated() {
-            if w.start <= time {
-                lastStarted = idx
-            } else {
-                break
-            }
-        }
-        return lastStarted
+        var started = candidate
+        while started >= 0 && words[started].start > time { started -= 1 }
+        return started >= 0 ? started : nil
     }
 
     private func startTimer() {
         stopTimer()
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        // Run at 60 Hz when active gain-gating is enabled so cosine mute/unmute fades stay silky,
+        // while keeping SwiftUI `currentTime` updates at 30 Hz.
+        let highFreq = !mixerPlan.isPassThrough
+        let interval = highFreq ? (1.0 / 60.0) : (1.0 / 30.0)
+        tickCounter = 0
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self, let player = self.player, self.isPlaying else { return }
-            self.currentTime = player.currentTime
+            let t = player.currentTime
+            self.applyMixerGain(at: t)
+            self.tickCounter &+= 1
+            if !highFreq || (self.tickCounter % 2 == 0) {
+                self.currentTime = t
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         tickTimer = timer

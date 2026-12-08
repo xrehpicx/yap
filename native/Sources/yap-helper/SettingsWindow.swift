@@ -229,6 +229,10 @@ final class AppStore: ObservableObject {
     var previewExpandAIAdvanced: Bool = false
     /// Optional preview playback state for deterministic Multitrack UI rendering tests.
     var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
+    /// Optional preview timeline state (zoom, hover, sound filter) for deterministic renders.
+    var previewTimeline: MeetingTimelinePreviewState? = nil
+    /// Optional transcript search query applied when a preview meeting opens.
+    var previewTranscriptSearch: String? = nil
 
     // AI Coding-Agent Skill installer state
     @Published private(set) var agentSkillStatuses: [AgentSkillManager.AgentStatus] = []

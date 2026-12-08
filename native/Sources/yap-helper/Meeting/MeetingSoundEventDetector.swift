@@ -69,7 +69,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         CuratedRule(
             canonicalLabel: "Crying",
             category: "reaction",
-            threshold: 0.35,
+            threshold: 0.56,
             rawLabels: ["Crying", "Baby cry", "Whimper", "Wail"]
         ),
         CuratedRule(
@@ -121,12 +121,16 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         CuratedRule(
             canonicalLabel: "Music",
             category: "music",
-            threshold: 0.34,
+            threshold: 0.36,
             rawLabels: [
                 "Music", "Singing", "Song", "Background music", "Musical instrument",
                 "Guitar", "Acoustic guitar", "Electric guitar", "Piano", "Keyboard (musical)",
                 "Drum", "Drum kit", "Pop music", "Rock music", "Jazz", "Classical music",
                 "Electronic music", "Hip hop music", "Whistling", "Humming",
+                "Scary music", "Sad music", "Happy music", "Exciting music", "Theme music",
+                "Soundtrack music", "Lullaby", "Orchestra", "Synthesizer", "Timpani",
+                "Brass instrument", "Bowed string instrument", "Flute", "Violin, fiddle",
+                "Cello", "Choir", "Chant", "Mantra", "Soundtrack",
             ]
         ),
         CuratedRule(
@@ -156,7 +160,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         CuratedRule(
             canonicalLabel: "Traffic / Horn",
             category: "environment",
-            threshold: 0.34,
+            threshold: 0.48,
             rawLabels: [
                 "Vehicle horn", "Car", "Traffic noise", "Motorcycle", "Truck", "Bus",
                 "Train", "Train horn", "Aircraft", "Helicopter", "Engine",
@@ -201,9 +205,15 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         "Thump", "Thunk", "Tick", "Hiss", "Whoosh",
     ]
 
-    /// High-confidence threshold for specific non-speech AudioSet classes outside `curatedRules`
-    /// (e.g. "Shatter", "Fireworks", "Snoring", "Camera").
-    static let fallbackGenericThreshold: Float = 0.52
+    /// Allowlisted high-signal non-speech AudioSet classes outside `curatedRules`.
+    /// Arbitrary unfiltered AudioSet-527 classes (e.g. "Fart", "Owl", "Sine wave", "Timpani") are
+    /// intentionally blocked because room acoustics and TV/anime SFX trigger high-confidence false hits.
+    static let allowlistedGenericRawLabels: Set<String> = [
+        "Fireworks", "Glass", "Shatter", "Snoring", "Camera", "Explosion",
+    ]
+
+    /// High-confidence threshold for `allowlistedGenericRawLabels`.
+    static let fallbackGenericThreshold: Float = 0.58
 
     private let lock = NSLock()
     private var model: MLModel?
@@ -332,7 +342,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
                 } else {
                     bestByLabel[rule.canonicalLabel] = (rule.category, p)
                 }
-            } else if p >= fallbackGenericThreshold {
+            } else if allowlistedGenericRawLabels.contains(raw), p >= fallbackGenericThreshold {
                 if let prev = bestByLabel[raw] {
                     if p > prev.prob { bestByLabel[raw] = ("other", p) }
                 } else {
@@ -359,13 +369,16 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
 
         for (label, group) in byLabel {
             let sorted = group.sorted { $0.start < $1.start }
+            let category = sorted[0].category
+            // Coalesce continuous background music over brief spoken/quiet gaps so soundtracks
+            // become clean spans instead of dozens of 3-second fragments.
+            let effectiveGap = category == "music" ? max(mergeGapSeconds, 12.0) : mergeGapSeconds
             var curStart = sorted[0].start
             var curEnd = sorted[0].end
             var curConf = sorted[0].confidence
-            let category = sorted[0].category
 
             for item in sorted.dropFirst() {
-                if item.start <= curEnd + mergeGapSeconds {
+                if item.start <= curEnd + effectiveGap {
                     curEnd = max(curEnd, item.end)
                     curConf = max(curConf, item.confidence)
                 } else {
