@@ -110,30 +110,136 @@ if (notarize) {
 }
 
 const staging = path.join(tmpdir(), `yap-dmg-${process.pid}`)
+const rwDmgPath = path.join(tmpdir(), `yap-rw-${process.pid}.dmg`)
+const mountPoint = path.join(tmpdir(), `yap-mnt-${process.pid}`)
 rmSync(staging, { recursive: true, force: true })
+rmSync(rwDmgPath, { force: true })
+rmSync(mountPoint, { recursive: true, force: true })
 mkdirSync(staging, { recursive: true })
+mkdirSync(path.join(staging, '.background'), { recursive: true })
 mkdirSync(distDir, { recursive: true })
 
+let mountedDev = null
 try {
   // Preserve code signature extended attributes, stapled ticket, and symlinks via `ditto`.
   run('ditto', [appPath, path.join(staging, 'Yap.app')])
   symlinkSync('/Applications', path.join(staging, 'Applications'))
 
-  rmSync(dmgPath, { force: true })
+  // Render Retina (@2x) background artwork matching the hero DMG design.
+  const bgPath = path.join(staging, '.background', 'background.png')
+  run('swift', [path.join(root, 'scripts', 'make-dmg-bg.swift'), bgPath])
+
+  // Copy Yap's app icon as the mounted DMG's volume icon.
+  const appIconPath = path.join(appPath, 'Contents', 'Resources', 'AppIcon.icns')
+  if (existsSync(appIconPath)) {
+    run('cp', [appIconPath, path.join(staging, '.VolumeIcon.icns')])
+  }
+
+  // Create a temporary read-write DMG so Finder can persist custom window geometry,
+  // Retina background, icon size (128pt), and clean icon placement into `.DS_Store`.
   run('hdiutil', [
     'create',
     '-volname',
     'Yap',
     '-srcfolder',
     staging,
+    '-fs',
+    'HFS+',
+    '-format',
+    'UDRW',
     '-ov',
+    rwDmgPath,
+  ])
+
+  // Detach any stale `/Volumes/Yap` before attaching our writable image so Finder resolves `disk "Yap"`.
+  if (existsSync('/Volumes/Yap')) {
+    spawnSync('hdiutil', ['detach', '-force', '/Volumes/Yap'], { stdio: 'ignore' })
+  }
+
+  const attach = spawnSync(
+    'hdiutil',
+    ['attach', '-readwrite', '-noverify', '-noautoopen', rwDmgPath],
+    { encoding: 'utf8' },
+  )
+  if (attach.status !== 0) {
+    console.error(attach.stderr || attach.stdout)
+    process.exit(attach.status ?? 1)
+  }
+  const devMatch = (attach.stdout ?? '').match(/^(\/dev\/\S+)/m)
+  mountedDev = devMatch ? devMatch[1] : null
+  const volMatch = (attach.stdout ?? '').match(/(\/Volumes\/[^\r\n]+)$/m)
+  const actualMount = volMatch ? volMatch[1].trim() : '/Volumes/Yap'
+  const volName = path.basename(actualMount)
+
+  // Mark custom volume icon bit (`SetFile -a C`) if developer tools provide SetFile.
+  if (existsSync(path.join(actualMount, '.VolumeIcon.icns'))) {
+    spawnSync('SetFile', ['-a', 'C', actualMount], { stdio: 'ignore' })
+  }
+  // Hide `.background` from Finder cleanly.
+  spawnSync('chflags', ['hidden', path.join(actualMount, '.background')], { stdio: 'ignore' })
+
+  // Configure clean Finder icon view: 660x380 content area, no toolbar/sidebar/statusbar,
+  // 128pt icons centered left & right of the dotted arrow ("Drag to Applications").
+  const finderScript = `
+    tell application "Finder"
+      tell disk "${volName}"
+        open
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        set pathbar visible of container window to false
+        set the bounds of container window to {200, 140, 860, 548}
+        set opts to the icon view options of container window
+        set arrangement of opts to not arranged
+        set icon size of opts to 128
+        set text size of opts to 13
+        set background picture of opts to file ".background:background.png"
+        set position of item "Yap.app" to {175, 172}
+        set position of item "Applications" to {485, 172}
+        close
+        open
+        update without registering applications
+        delay 1.2
+        close
+      end tell
+    end tell
+  `
+  const osa = spawnSync('osascript', ['-e', finderScript], { encoding: 'utf8' })
+  if (osa.status !== 0) {
+    console.warn('yap: Finder DMG layout AppleScript warning (continuing):', (osa.stderr ?? '').trim())
+  }
+  spawnSync('sync', [], { stdio: 'ignore' })
+
+  // Detach cleanly before compressing to final UDZO.
+  const detachTarget = mountedDev || actualMount
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const det = spawnSync('hdiutil', ['detach', detachTarget], { encoding: 'utf8' })
+    if (det.status === 0) {
+      mountedDev = null
+      break
+    }
+    spawnSync('sleep', ['1'])
+  }
+  if (mountedDev) {
+    run('hdiutil', ['detach', '-force', mountedDev])
+    mountedDev = null
+  }
+
+  rmSync(dmgPath, { force: true })
+  run('hdiutil', [
+    'convert',
+    rwDmgPath,
     '-format',
     'UDZO',
     '-imagekey',
     'zlib-level=9',
+    '-o',
     dmgPath,
   ])
 } finally {
+  if (mountedDev) spawnSync('hdiutil', ['detach', '-force', mountedDev], { stdio: 'ignore' })
+  rmSync(rwDmgPath, { force: true })
+  rmSync(mountPoint, { recursive: true, force: true })
   rmSync(staging, { recursive: true, force: true })
 }
 
