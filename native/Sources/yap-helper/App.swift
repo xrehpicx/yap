@@ -2667,11 +2667,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc private func readClipboard() {
-        speaker.speak(textToNarrate(), mode: .smart)
+        speaker.speak(textToNarrate(), mode: .smart, voice: SpeakOptions.fromConfig(config))
     }
 
     @objc private func readClipboardVerbatim() {
-        speaker.speak(textToNarrate(), mode: .verbatim)
+        speaker.speak(textToNarrate(), mode: .verbatim, voice: SpeakOptions.fromConfig(config))
     }
 
     private func replayLastNarration() {

@@ -11,6 +11,10 @@ enum ModelID: String, CaseIterable {
     case unified = "parakeet-unified"
     case unifiedStreaming = "parakeet-unified-streaming"
     case fluidMini = "fluid-speech-mini"
+    /// Experimental: NVIDIA Canary-1B-v2 (attention encoder-decoder) with CTC keyword boosting and en ↔ X translation.
+    case canary = "canary-1b-v2"
+    /// Experimental: Liquid AI LFM3-Audio-2B audio language model. macOS 15+.
+    case lfm3 = "lfm3-audio-2b"
 
     static let fluidProDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-pro-coreml", isDirectory: true)
@@ -21,6 +25,36 @@ enum ModelID: String, CaseIterable {
     /// leaving only the trailing audio to flush at key release.
     var isStreaming: Bool { self == .unifiedStreaming }
 
+    /// Beta model conversions offered for trying out; never the default.
+    var isExperimental: Bool { self == .canary || self == .lfm3 }
+
+    /// LFM3-Audio's language model keeps its KV cache in Core ML `MLState`.
+    var requiresMacOS15: Bool { self == .lfm3 }
+
+    /// Canary-1B-v2 can translate speech to or from English instead of transcribing it.
+    var supportsTranslation: Bool { self == .canary }
+
+    /// Whether the Parakeet CTC 110M keyword spotter can check vocabulary terms for this model
+    /// (TDT rescoring, or Canary's `CanaryKeywordBooster`).
+    var usesCtcVocabulary: Bool {
+        switch self {
+        case .unified, .unifiedStreaming, .lfm3: return false
+        case .fluidPro, .v2, .v3, .ultra, .fluidMini, .canary: return true
+        }
+    }
+
+    /// int4 Canary weights need macOS 15; the fp16 build is the macOS 14 fallback.
+    static var canaryPrecision: CanaryPrecision {
+        if #available(macOS 15.0, *) { return .int4 }
+        return .fp16
+    }
+
+    static var fluidAudioModelsRoot: URL {
+        (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent("FluidAudio/Models", isDirectory: true)
+    }
+
     var displayName: String {
         switch self {
         case .fluidPro: return "Fluid Speech Pro"
@@ -30,6 +64,8 @@ enum ModelID: String, CaseIterable {
         case .unified: return "Parakeet Unified"
         case .unifiedStreaming: return "Parakeet Unified Streaming"
         case .fluidMini: return "Fluid Speech Mini"
+        case .canary: return "Canary 1B v2"
+        case .lfm3: return "LFM3-Audio 2B"
         }
     }
 
@@ -42,13 +78,17 @@ enum ModelID: String, CaseIterable {
         case .unified: return "English only, FastConformer-RNNT with punctuation and capitalization"
         case .unifiedStreaming: return "English only. Streams live while you talk for faster paste at key-up"
         case .fluidMini: return "English only. Compact 253 MB model, fast on Apple Silicon"
+        case .canary:
+            return "Experimental. NVIDIA Canary-1B-v2: 25 European languages, keyword boosting, --translate-to en ↔ X"
+        case .lfm3: return "Experimental. Liquid AI LFM3-Audio-2B audio language model (macOS 15+)"
         }
     }
 
     var languages: String {
         switch self {
         case .v2, .unified, .unifiedStreaming, .fluidMini: return "English"
-        case .fluidPro, .v3, .ultra: return "25 European languages"
+        case .fluidPro, .v3, .ultra, .canary: return "25 European languages"
+        case .lfm3: return "Multilingual"
         }
     }
 
@@ -61,6 +101,8 @@ enum ModelID: String, CaseIterable {
         case .v3: return "~480 MB"
         case .ultra: return "~630 MB"
         case .unified: return "~600 MB"
+        case .canary: return "~573 MB"
+        case .lfm3: return "~2.5 GB"
         }
     }
 
@@ -92,7 +134,8 @@ enum ModelID: String, CaseIterable {
     static let speedPresets: [ModelID] = [.unifiedStreaming, .fluidMini, .fluidPro]
 
     /// Additional Parakeet models tucked under an expandable "More models" disclosure.
-    static let otherModels: [ModelID] = [.v2, .ultra, .unified, .v3]
+    /// Additional Parakeet models plus experimental engines (badged "Experimental") under "More models".
+    static let otherModels: [ModelID] = [.v2, .ultra, .unified, .v3, .canary, .lfm3]
 
     var speedProfile: SpeedProfile {
         switch self {
@@ -187,6 +230,33 @@ enum ModelID: String, CaseIterable {
                 sizeTag: "480 MB",
                 note: "Original NVIDIA multilingual Parakeet release."
             )
+        case .canary:
+            return SpeedProfile(
+                title: "Canary 1B v2",
+                badge: "Experimental",
+                keyUpLatency: "Slower",
+                accuracySummary: "Not yet benchmarked in Yap",
+                benchmarkTag: "Keyword boost · translate",
+                speedScore: 0.4,
+                accuracyScore: 0.5,
+                languageTag: "25 langs",
+                sizeTag: "573 MB",
+                note: "NVIDIA's encoder-decoder. Screen and vocabulary terms are boosted with CanaryKeywordBooster; "
+                    + "can also translate speech to or from English from the CLI."
+            )
+        case .lfm3:
+            return SpeedProfile(
+                title: "LFM3-Audio 2B",
+                badge: "Experimental",
+                keyUpLatency: "Slower",
+                accuracySummary: "Not yet benchmarked in Yap",
+                benchmarkTag: "2B audio LM",
+                speedScore: 0.3,
+                accuracyScore: 0.5,
+                languageTag: "Multilingual",
+                sizeTag: "2.5 GB",
+                note: "Liquid AI's audio language model. Needs macOS 15 and a large download; no vocabulary boosting."
+            )
         }
     }
 
@@ -212,6 +282,16 @@ enum ModelID: String, CaseIterable {
     ]
 
     var isCached: Bool {
+        if self == .canary {
+            let dir = Self.fluidAudioModelsRoot.appendingPathComponent(Repo.canary1bV2.folderName, isDirectory: true)
+            return CanaryModels.modelsExist(at: dir, precision: Self.canaryPrecision)
+        }
+        if self == .lfm3 {
+            let dir = Self.fluidAudioModelsRoot.appendingPathComponent(Repo.lfm3Audio.folderName, isDirectory: true)
+            return ModelNames.LFM3Audio.recognitionModels.allSatisfy {
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path)
+            }
+        }
         if self == .fluidPro || self == .fluidMini {
             let dir = self == .fluidPro ? Self.fluidProDirectory : Self.fluidMiniDirectory
             return Self.fluidProRequiredFiles.allSatisfy { rel in
@@ -244,7 +324,7 @@ enum ModelID: String, CaseIterable {
 
     fileprivate var tdtVersion: AsrModelVersion? {
         switch self {
-        case .fluidPro, .fluidMini, .unified, .unifiedStreaming: return nil
+        case .fluidPro, .fluidMini, .unified, .unifiedStreaming, .canary, .lfm3: return nil
         case .v2: return .v2
         case .v3: return .v3
         case .ultra: return .ultra
@@ -269,8 +349,15 @@ actor Transcriber {
     private static let minimumSamples = 16_000
 
     let model: ModelID
+    /// Source language / translation target for Canary, spoken-language hint for LFM3-Audio.
+    let options: ASROptions
     private let compute: ComputeUnits
     private var tdt: AsrManager?
+    /// Experimental Canary-1B-v2 engine, plus its CTC keyword booster once vocabulary support loads.
+    private var canary: CanaryManager?
+    private var canaryBooster: CanaryKeywordBooster?
+    /// Experimental LFM3-Audio-2B engine (`LFM3AudioManager`, macOS 15+), held as AnyObject for macOS 14 builds.
+    private var lfm3: AnyObject?
     private var unified: UnifiedAsrManager?
     /// Live streaming ASR engine (`parakeet-unified-1120ms` [70, 7, 7]): decodes incrementally
     /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
@@ -292,9 +379,10 @@ actor Transcriber {
 
     // On an M4 Max the Neural Engine beat the GPU for every model here: ~4× for Ultra's int8 encoder,
     // ~25% for v2. FluidAudio's own notes found the GPU slightly faster for v3 on an M4 Pro.
-    init(model: ModelID, compute: ComputeUnits = .ane) {
+    init(model: ModelID, compute: ComputeUnits = .ane, options: ASROptions = ASROptions()) {
         self.model = model
         self.compute = compute
+        self.options = options
     }
 
     /// Downloads the model on first use (a few hundred MB), then loads and warms it.
@@ -326,6 +414,18 @@ actor Transcriber {
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
             tdt = manager
+        } else if model == .canary {
+            let pair = try options.canaryLanguages()
+            canary = try await CanaryManager.load(
+                precision: ModelID.canaryPrecision, source: pair.source, target: pair.target,
+                progressHandler: handler)
+        } else if model == .lfm3 {
+            #if arch(arm64)
+                guard #available(macOS 15.0, *) else { throw ASROptionsError.requiresMacOS15(model) }
+                lfm3 = try await LFM3AudioManager.downloadAndLoad(includeSpeech: false, progressHandler: handler)
+            #else
+                throw ASROptionsError.requiresAppleSilicon(model)
+            #endif
         } else if model == .unifiedStreaming && Self.labSpeculate {
             if !cached {
                 // Download the required Parakeet Unified streaming bundles via FluidAudio first.
@@ -541,11 +641,11 @@ actor Transcriber {
 
     // MARK: - Vocabulary
 
-    var supportsVocabulary: Bool { model != .unified && model != .unifiedStreaming && ctcModels != nil }
+    var supportsVocabulary: Bool { model.usesCtcVocabulary && ctcModels != nil }
 
     /// Loads the small CTC model that vocabulary boosting needs (106 MB, downloaded once).
     func loadVocabularySupport() async throws {
-        guard model != .unified && model != .unifiedStreaming else { return }
+        guard model.usesCtcVocabulary else { return }
         guard ctcModels == nil else { return }
         if let existing = ctcLoadTask {
             try await existing.value
@@ -569,6 +669,10 @@ actor Transcriber {
     private func finishLoadingVocabulary(models: CtcModels, tokenizer: CtcTokenizer) {
         ctcTokenizer = tokenizer
         ctcModels = models
+        if model == .canary {
+            canaryBooster = CanaryKeywordBooster(
+                spotter: CtcKeywordSpotter(models: models, blankId: models.vocabulary.count), tokenizer: tokenizer)
+        }
     }
 
     /// Prepares words to listen for, such as names and terms on screen. Takes 10–20 ms, so
@@ -636,6 +740,8 @@ actor Transcriber {
         /// Raw CTC margin (vocabulary score − original score, before any context-biasing boost) for learned
         /// Class B candidates, keyed by `LearnedRules.acousticKey(heard:intended:)`.
         var acoustic: [String: Float] = [:]
+        /// Terms `CanaryKeywordBooster` injected into a Canary transcript.
+        var boostedTerms: [String] = []
     }
 
     func transcribe(_ samples: [Float]) async throws -> String {
@@ -694,6 +800,34 @@ actor Transcriber {
                     }
                 }
             }
+        } else if let canary {
+            let raw = try await canary.transcribe(audio: samples)
+            lastInferenceAt = Date()
+            transcript.text = raw
+            // Boosting source-language terms into a translation would corrupt it, so only when transcribing.
+            if let plan, let canaryBooster, !options.isTranslating {
+                let context = Self.canaryBoostContext(plan.context, excluding: plan.classBOnly)
+                if !context.terms.isEmpty {
+                    transcript.checkedVocabulary = true
+                    if let boosted = try? await canaryBooster.boost(
+                        transcript: raw, audioSamples: samples, vocabulary: context)
+                    {
+                        transcript.text = boosted.text
+                        transcript.fixes = boosted.applied.count
+                        transcript.boostedTerms = boosted.applied
+                    }
+                }
+            }
+        } else if let lfm3 {
+            #if arch(arm64)
+                guard #available(macOS 15.0, *), let manager = lfm3 as? LFM3AudioManager else {
+                    throw ASRError.notInitialized
+                }
+                transcript.text = try await manager.transcribe(samples, language: options.lfm3LanguageName).text
+                lastInferenceAt = Date()
+            #else
+                throw ASRError.notInitialized
+            #endif
         } else if let unified {
             transcript.text = try await unified.transcribe(samples)
             lastInferenceAt = Date()
@@ -718,6 +852,19 @@ actor Transcriber {
 }
 
 extension Transcriber {
+    /// The vocabulary `CanaryKeywordBooster` may inject into a Canary transcript: the take's prepared terms
+    /// (screen context, user vocabulary, learned Class A spellings with their aliases and CTC token ids), minus
+    /// learned Class B terms, which are context-only and must never be force-inserted.
+    static func canaryBoostContext(
+        _ context: CustomVocabularyContext, excluding blocked: Set<String>
+    ) -> CustomVocabularyContext {
+        let terms = context.terms.filter { !blocked.contains($0.textLowercased) }
+        return CustomVocabularyContext(
+            terms: terms, alpha: context.alpha, minCtcScore: context.minCtcScore,
+            minSimilarity: context.minSimilarity, minCombinedConfidence: context.minCombinedConfidence,
+            minTermLength: context.minTermLength)
+    }
+
     /// Raw acoustic support for learned Class B candidates, read from FluidAudio's evidence API rather than
     /// its rewritten transcript, so no blind context-biasing boost is involved. Only evaluated when the
     /// transcript holds a learned Class B trigger word.
@@ -740,6 +887,106 @@ extension Transcriber {
             margins[key] = max(margins[key] ?? -.infinity, vocab - original)
         }
         return margins
+    }
+}
+
+enum ASROptionsError: LocalizedError, Equatable {
+    case missingValue(String)
+    case unknownLanguage(String, ModelID)
+    case translationNeedsCanary(ModelID)
+    case unsupportedTranslation(source: String, target: String)
+    case languageNotSupported(ModelID)
+    case requiresMacOS15(ModelID)
+    case requiresAppleSilicon(ModelID)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingValue(let flag):
+            return "\(flag) needs a value"
+        case .unknownLanguage(let code, let model):
+            let known = model == .canary ? CanaryLanguage.allCases.map(\.rawValue).sorted().joined(separator: ", ") : "ISO 639-1 codes or auto"
+            return "\(model.rawValue) does not know language \"\(code)\". Available: \(known)"
+        case .translationNeedsCanary(let model):
+            return "--translate-to needs --model canary-1b-v2 (\(model.rawValue) only transcribes)"
+        case .unsupportedTranslation(let source, let target):
+            return "canary-1b-v2 translates to or from English only; \(source) → \(target) is not supported"
+        case .languageNotSupported(let model):
+            return "--lang applies to canary-1b-v2 and lfm3-audio-2b; \(model.rawValue) detects the language itself"
+        case .requiresMacOS15(let model):
+            return "\(model.displayName) needs macOS 15 or later. fluid-speech-pro works on macOS 14."
+        case .requiresAppleSilicon(let model):
+            return "\(model.displayName) needs an Apple Silicon Mac"
+        }
+    }
+}
+
+/// Per-engine transcription options for the experimental engines (`--lang`, `--translate-to`).
+struct ASROptions: Equatable, Sendable {
+    /// ISO 639-1 code of the spoken language. Canary defaults to English; LFM3-Audio uses "auto" to infer.
+    var language: String?
+    /// Canary only: translate the speech into this ISO 639-1 language (en ↔ X).
+    var translateTo: String?
+
+    var isTranslating: Bool {
+        guard let translateTo else { return false }
+        return translateTo != (language ?? "en")
+    }
+
+    /// Reads `--lang` / `--translate-to` from transcribe arguments and checks them against `model`.
+    static func parse(_ arguments: [String], model: ModelID) throws -> ASROptions {
+        func flag(_ names: [String]) throws -> String? {
+            guard let index = arguments.firstIndex(where: { names.contains($0) }) else { return nil }
+            guard index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else {
+                throw ASROptionsError.missingValue(arguments[index])
+            }
+            return arguments[index + 1].trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        let options = ASROptions(
+            language: try flag(["--lang", "--language"]), translateTo: try flag(["--translate-to", "--translate"]))
+        try options.validate(for: model)
+        return options
+    }
+
+    func validate(for model: ModelID) throws {
+        if translateTo != nil, !model.supportsTranslation { throw ASROptionsError.translationNeedsCanary(model) }
+        switch model {
+        case .canary:
+            _ = try canaryLanguages()
+        case .lfm3:
+            if let language, language != "auto", lfm3LanguageName == nil {
+                throw ASROptionsError.unknownLanguage(language, model)
+            }
+        default:
+            if language != nil { throw ASROptionsError.languageNotSupported(model) }
+        }
+    }
+
+    /// Canary's source/target pair. Same language transcribes; English ↔ X translates.
+    func canaryLanguages() throws -> (source: CanaryLanguage, target: CanaryLanguage) {
+        let sourceCode = language ?? "en"
+        guard let source = CanaryLanguage(rawValue: sourceCode) else {
+            throw ASROptionsError.unknownLanguage(sourceCode, .canary)
+        }
+        let targetCode = translateTo ?? sourceCode
+        guard let target = CanaryLanguage(rawValue: targetCode) else {
+            throw ASROptionsError.unknownLanguage(targetCode, .canary)
+        }
+        if source != target && source != .english && target != .english {
+            throw ASROptionsError.unsupportedTranslation(source: sourceCode, target: targetCode)
+        }
+        return (source, target)
+    }
+
+    /// LFM3-Audio takes the English name of the spoken language ("French"), or nil to infer it.
+    /// Defaults to English, matching FluidAudio.
+    var lfm3LanguageName: String? {
+        guard let language else { return "English" }
+        if language == "auto" { return nil }
+        guard language.count == 2 || language.count == 3,
+            let name = Locale(identifier: "en_US").localizedString(forLanguageCode: language),
+            name.lowercased() != language
+        else { return nil }
+        return name
     }
 }
 
