@@ -45,14 +45,17 @@ func resolveModel(_ arguments: [String]) -> ModelID {
 switch arguments.first {
 case "transcribe":
     // transcribe <audio-file> [--model id] [--compute ane|gpu] [--runs n] [--raw] [--vocab "a,b,c"] [--no-learned]
+    //            [--lang <code>] [--translate-to <code>]   (canary-1b-v2 / lfm3-audio-2b)
     let rest = Array(arguments.dropFirst())
     guard let path = rest.first, !path.hasPrefix("--") else { fail("usage: transcribe <audio-file>") }
     let model = resolveModel(rest)
     let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
     let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
+    let asrOptions: ASROptions
+    do { asrOptions = try ASROptions.parse(rest, model: model) } catch { fail(error.localizedDescription) }
     runAsync {
         let samples = try AudioConverter().resampleAudioFile(path: path)
-        let transcriber = Transcriber(model: model, compute: compute)
+        let transcriber = Transcriber(model: model, compute: compute, options: asrOptions)
         let loadStarted = Date()
         try await transcriber.load { message in Log.info(message) }
         let loadMs = Date().timeIntervalSince(loadStarted) * 1000
@@ -84,12 +87,14 @@ case "transcribe":
         var raw = ""
         var text = ""
         var fixes = 0
+        var boosted: [String] = []
         var timings: [Double] = []
         for _ in 0..<runs {
             let started = Date()
             let transcript = try await transcriber.transcribe(samples, plan: plan)
             raw = transcript.text
             fixes = transcript.fixes
+            boosted = transcript.boostedTerms
             text = await Dictation.finalize(
                 from: raw, format: format, localPolish: localPolish, screen: screen, learned: learned,
                 acoustic: transcript.acoustic)
@@ -98,7 +103,7 @@ case "transcribe":
         if localPolish {
             await SpeechRewriter.shared.shutdown()
         }
-        printJSON([
+        var output: [String: Any] = [
             "text": text,
             "raw": raw,
             "model": model.rawValue,
@@ -109,7 +114,12 @@ case "transcribe":
             "vocabularyFixes": fixes,
             "vocabularyPrepareMs": vocabularyMs,
             "transcribeMs": timings,
-        ])
+        ]
+        if model.isExperimental { output["experimental"] = true }
+        if let language = asrOptions.language { output["language"] = language }
+        if let target = asrOptions.translateTo { output["translateTo"] = target }
+        if !boosted.isEmpty { output["boostedTerms"] = boosted }
+        printJSON(output)
     }
 
 case "batch-eval":
@@ -726,7 +736,82 @@ case "download":
     }
 
 case "models":
-    printJSON(ModelID.allCases.map { ["id": $0.rawValue, "summary": $0.summary] })
+    printJSON(ModelID.allCases.map { ["id": $0.rawValue, "summary": $0.summary, "experimental": $0.isExperimental] })
+
+case "speak":
+    // speak [text...] [--tts-engine phonon|neutts|supertonic3|chatterbox] [--emotion e] [--speaker s]
+    //       [--lang code] [--output file.wav] [--no-play]      (text from stdin when none is given)
+    let rest = Array(arguments.dropFirst())
+    let speakOptions: SpeakOptions
+    do {
+        speakOptions = try SpeakOptions.parse(rest)
+        try speakOptions.checkAvailability()
+    } catch {
+        fail(error.localizedDescription)
+    }
+    var speakText = speakOptions.text ?? ""
+    if speakText.isEmpty || speakText == "-" {
+        speakText = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+    }
+    guard !speakText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        fail(SpeakError.emptyText.localizedDescription)
+    }
+    if !speakOptions.play && speakOptions.output == nil {
+        fail("--no-play needs --output <file.wav>, or there is nothing to do")
+    }
+    runAsync {
+        let tts = ExpressiveTTS.shared
+        let loadStarted = Date()
+        try await tts.prepare(speakOptions)
+        let loadMs = (Date().timeIntervalSince(loadStarted) * 1000).rounded()
+        let player = speakOptions.play ? try PCMStreamPlayer(sampleRate: speakOptions.engine.sampleRate) : nil
+        let synthStarted = Date()
+        let firstAudio = OnceFlag()
+        let firstAudioMs = LockedValue<Double?>(nil)
+        let audio = try await tts.synthesize(speakText, options: speakOptions) { chunk in
+            if firstAudio.claim() {
+                firstAudioMs.set((Date().timeIntervalSince(synthStarted) * 1000).rounded())
+            }
+            player?.enqueue(chunk.samples)
+            return true
+        }
+        let synthMs = (Date().timeIntervalSince(synthStarted) * 1000).rounded()
+        var output: [String: Any] = [
+            "engine": speakOptions.engine.rawValue,
+            "sampleRate": audio.sampleRate,
+            "audioSeconds": (audio.duration * 100).rounded() / 100,
+            "loadMs": loadMs,
+            "synthesizeMs": synthMs,
+            "firstAudioMs": firstAudioMs.get() ?? synthMs,
+            "played": speakOptions.play,
+        ]
+        if speakOptions.engine.supportsEmotion { output["emotion"] = speakOptions.resolvedEmotion }
+        if let speaker = speakOptions.resolvedSpeaker { output["speaker"] = speaker }
+        if speakOptions.engine.supportsLanguageChoice { output["language"] = speakOptions.resolvedLanguage }
+        if let path = speakOptions.output {
+            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            try WAVFile.data(samples: audio.samples, sampleRate: audio.sampleRate).write(to: url, options: .atomic)
+            output["output"] = url.path
+        }
+        await player?.waitUntilDone()
+        printJSON(output)
+    }
+
+case "tts-engines":
+    let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    printJSON(TTSEngineID.allCases.map { engine -> [String: Any] in
+        [
+            "id": engine.rawValue,
+            "name": engine.displayName,
+            "summary": engine.summary,
+            "sampleRate": engine.sampleRate,
+            "default": engine == .default,
+            "available": !(engine.requiresMacOS15 && major < 15),
+            "emotions": engine.emotions,
+            "speakers": engine.speakers,
+            "languages": engine.languages,
+        ]
+    })
 
 case "check-hotkey":
     do {

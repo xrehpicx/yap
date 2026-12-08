@@ -217,6 +217,14 @@ struct Config: Codable, Equatable {
     var meetingNoteHotkey: String? = "double:right_command"
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
+    /// Read-aloud TTS engine: "phonon" (default, ~10 ms first audio), "neutts", "supertonic3", or "chatterbox".
+    var ttsEngine = TTSEngineID.default.rawValue
+    /// NeuTTS-2E emotion ("neutral", "happy", "sad", "angry", "surprised", "fearful", "disgusted").
+    var ttsEmotion: String?
+    /// Engine speaker/voice (NeuTTS: emily/paul/sophie/steven; Supertonic-3: f1–f5, m1–m5).
+    var ttsSpeaker: String?
+    /// ISO 639-1 language for Supertonic-3 / Chatterbox (e.g. "de", "fr").
+    var ttsLanguage: String?
     /// Nearby: find other Yap Macs on this network for Voice ID sync and multi-mic rooms. Discovery
     /// runs on a background queue and starts only after the walkthrough has explained it.
     var collabEnabled = true
@@ -304,6 +312,10 @@ struct Config: Codable, Equatable {
         meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
+        ttsEngine = decode(String.self, forKey: .ttsEngine, default: ttsEngine)
+        ttsEmotion = decode(String?.self, forKey: .ttsEmotion, default: nil)
+        ttsSpeaker = decode(String?.self, forKey: .ttsSpeaker, default: nil)
+        ttsLanguage = decode(String?.self, forKey: .ttsLanguage, default: nil)
         collabEnabled = decode(Bool.self, forKey: .collabEnabled, default: collabEnabled)
         collabVisible = decode(Bool.self, forKey: .collabVisible, default: collabVisible)
         collabDisplayName = String(

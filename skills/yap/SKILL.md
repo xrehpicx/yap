@@ -1,9 +1,9 @@
 ---
 name: yap
-description: Read and search local Yap meeting transcripts, notes, moments, and dictation history on macOS; transcribe audio files locally; and control Yap meeting or ambient recordings. Use whenever the user asks about a recent meeting, conversation, voice note, dictation, or wants to transcribe audio or control Yap.
+description: Read and search local Yap meeting transcripts, notes, moments, and dictation history on macOS; transcribe audio files and read text aloud locally; and control Yap meeting or ambient recordings. Use whenever the user asks about a recent meeting, conversation, voice note, dictation, or wants to transcribe audio, hear text spoken, or control Yap.
 ---
 
-<!-- yap-skill-version: 1.1.0 -->
+<!-- yap-skill-version: 1.2.0 -->
 
 # Yap (Local macOS Dictation & Meeting Notetaker)
 
@@ -84,6 +84,28 @@ yap transcribe /path/to/audio.wav --json
 yap meeting transcribe /path/to/recording.m4a --markdown
 yap meeting transcribe --mic mic.wav --sys sys.wav --json
 ```
+
+### Experimental ASR engines
+
+`canary-1b-v2` (NVIDIA Canary-1B-v2) and `lfm3-audio-2b` (Liquid AI LFM3-Audio-2B, macOS 15+) are opt-in and slower than the default `fluid-speech-pro`. Try them on any file:
+```bash
+yap transcribe audio.wav --model canary-1b-v2 --vocab "retryQueue,Supabase,Priya" --json  # terms boosted by CanaryKeywordBooster
+yap transcribe audio.wav --model canary-1b-v2 --lang de --translate-to en  # speech translation, en <-> 25 European languages
+yap transcribe audio.wav --model lfm3-audio-2b --lang fr                   # or --lang auto
+```
+`yap model canary-1b-v2` makes one the dictation model; `yap model fluid-speech-pro` switches back.
+
+## Reading Text Aloud (Local TTS)
+
+```bash
+yap speak "Build finished."                                    # Phonon 31M, the default (~10 ms to first audio)
+yap speak "We shipped it!" --emotion happy                     # NeuTTS-2E; --speaker emily|paul|sophie|steven
+yap speak "Guten Morgen." --tts-engine supertonic3 --lang de   # 31 languages, 44.1 kHz; --speaker f1-f5|m1-m5
+yap speak "Bonjour à tous." --tts-engine chatterbox --lang fr  # 18 languages
+echo "Release notes…" | yap speak --output notes.wav --no-play # text from stdin, saved as WAV
+yap speak --engines                                            # engines, emotions, speakers, languages
+```
+`--emotion` (NeuTTS-2E only): neutral, happy, sad, angry, surprised, fearful, disgusted. NeuTTS-2E and Chatterbox need macOS 15. The read-aloud hotkey uses Phonon unless the user sets `yap config set ttsEngine neutts` (plus `ttsEmotion`, `ttsSpeaker`, `ttsLanguage`).
 
 ## Attaching Structured Meeting Panels
 

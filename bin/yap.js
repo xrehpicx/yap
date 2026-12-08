@@ -61,6 +61,10 @@ const DEFAULTS = {
   meetingAudioRetentionDays: 0,
   hooksEnabled: true,
   allowedAgentURLSchemes: [],
+  ttsEngine: 'phonon',
+  ttsEmotion: '',
+  ttsSpeaker: '',
+  ttsLanguage: '',
 }
 const CHOICES = {
   mode: ['hold', 'toggle'],
@@ -69,6 +73,8 @@ const CHOICES = {
   meetingLanguage: ['auto', 'en', 'multilingual'],
   meetingASRModel: ['fluid-speech-pro', 'parakeet-v2', 'parakeet-v3', 'parakeet-ultra', 'nemotron-lite', 'mlx-qwen3-asr'],
   meetingDiarizer: ['nemotron3-rolling', 'nemotron3-offline', 'pyannote-vbx', 'sortformer-offline', 'lseend'],
+  ttsEngine: ['phonon', 'neutts', 'supertonic3', 'chatterbox'],
+  ttsEmotion: ['', 'neutral', 'happy', 'sad', 'angry', 'surprised', 'fearful', 'disgusted'],
 }
 
 const USAGE = `yap — hold a key, talk, and the text lands where you are typing. Fully local.
@@ -89,12 +95,15 @@ Usage: yap <command>
   send                     List apps where Yap presses Return after pasting
   send add|remove <app>    Turn that on or off for an app, e.g. yap send add Slack
   send all|off             Turn it on for every app, or off everywhere
-  model [id]               List speech models, or switch to one
+  model [id]               List speech models, or switch to one (canary-1b-v2, lfm3-audio-2b are experimental)
   config                   Print the config and where it lives
   config set <key> <value>
   config unset <key>
 
   transcribe <file>        Transcribe an audio file (--model <id>, --runs <n>, --raw, --json)
+                           canary-1b-v2: --lang <code>, --translate-to <code> (en <-> 25 European languages)
+  speak [text]             Read text aloud locally (stdin when no text; --tts-engine, --emotion, --speaker,
+                           --lang, --output <file.wav>, --no-play, --json; --engines lists them)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
   hook <subcommand>        Run local commands when meetings and dictations happen (approved in Yap)
@@ -558,7 +567,7 @@ function transcribe(args) {
   const json = args.includes('--json')
   const rest = args.filter((arg) => arg !== '--json')
   if (rest.length === 0 || rest[0].startsWith('--')) {
-    die('usage: yap transcribe <audio-file> [--model <id>] [--runs <n>] [--raw]')
+    die('usage: yap transcribe <audio-file> [--model <id>] [--runs <n>] [--raw] [--lang <code>] [--translate-to <code>]')
   }
   if (!existsSync(rest[0])) die(`no such file: ${rest[0]}`)
 
@@ -568,9 +577,53 @@ function transcribe(args) {
   const best = Math.min(...result.transcribeMs)
   const speed = Math.round((result.audioSeconds * 1000) / best)
   console.log(result.text)
+  const task = result.translateTo ? `, translated ${result.language ?? 'en'} → ${result.translateTo}` : ''
+  const boosted = result.boostedTerms?.length ? `, boosted: ${result.boostedTerms.join(', ')}` : ''
   console.error(
-    `\n${result.audioSeconds.toFixed(1)} s of audio → ${best.toFixed(0)} ms with ${result.model} ` +
-      `(${speed}× real time, model load ${Math.round(result.loadMs)} ms)`,
+    `\n${result.audioSeconds.toFixed(1)} s of audio → ${best.toFixed(0)} ms with ${result.model}` +
+      `${result.experimental ? ' (experimental)' : ''} ` +
+      `(${speed}× real time, model load ${Math.round(result.loadMs)} ms${task}${boosted})`,
+  )
+}
+
+const SPEAK_VALUE_FLAGS = new Set(['--tts-engine', '--engine', '--emotion', '--speaker', '--voice', '--lang', '--language', '--output', '-o'])
+const SPEAK_USAGE = `Usage: yap speak [text] [options]      (reads stdin when no text is given)
+
+  --tts-engine <id>   phonon (default, ~10 ms first audio) | neutts | supertonic3 | chatterbox
+  --emotion <e>       NeuTTS-2E: neutral | happy | sad | angry | surprised | fearful | disgusted
+                      (picks neutts automatically when no engine is given)
+  --speaker <name>    neutts: emily | paul | sophie | steven   supertonic3: f1-f5 | m1-m5
+  --lang <code>       supertonic3 (31 languages) or chatterbox (18 languages), e.g. de, fr, ja
+  --output <file.wav> Also save the audio as a WAV file
+  --no-play           Do not play it (use with --output)
+  --engines           List engines, emotions, speakers, and languages
+  --json              Print the result as JSON`
+
+function speak(args) {
+  if (args.includes('--help') || args.includes('-h')) return console.log(SPEAK_USAGE)
+  if (args.includes('--engines') || args.includes('--list-engines')) {
+    for (const e of helperJSON(['tts-engines'])) {
+      const note = e.available ? '' : ' (needs macOS 15)'
+      console.log(`${e.default ? '*' : ' '} ${e.id.padEnd(12)} ${e.summary}${note}`)
+      if (e.emotions.length) console.log(`  ${''.padEnd(12)} emotions: ${e.emotions.join(', ')}`)
+      if (e.speakers.length) console.log(`  ${''.padEnd(12)} speakers: ${e.speakers.join(', ')}`)
+      if (e.languages.length > 1) console.log(`  ${''.padEnd(12)} languages: ${e.languages.join(', ')}`)
+    }
+    return
+  }
+  const json = args.includes('--json')
+  const rest = args.filter((arg) => arg !== '--json')
+  // Words that are not flags or flag values; `-` (or no words) reads the text from stdin.
+  const hasText = rest.some((arg, i) => !arg.startsWith('-') && !SPEAK_VALUE_FLAGS.has(rest[i - 1]))
+  if (!hasText && process.stdin.isTTY) die(`nothing to speak.\n\n${SPEAK_USAGE}`)
+
+  const result = helperJSON(['speak', ...rest], { quiet: json, stdin: hasText ? 'ignore' : 'inherit' })
+  if (json) return console.log(JSON.stringify(result, null, 2))
+  const voice = [result.speaker, result.emotion, result.language].filter(Boolean).join(', ')
+  console.error(
+    `${result.audioSeconds.toFixed(1)} s of speech with ${result.engine}${voice ? ` (${voice})` : ''}: ` +
+      `first audio ${Math.round(result.firstAudioMs)} ms, model load ${Math.round(result.loadMs)} ms` +
+      `${result.output ? `, saved ${result.output}` : ''}`,
   )
 }
 
@@ -1001,6 +1054,10 @@ switch (command) {
     break
   case 'transcribe':
     transcribe(args)
+    break
+  case 'speak':
+  case 'say':
+    speak(args)
     break
   case 'meeting':
   case 'meetings':

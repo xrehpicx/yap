@@ -49,6 +49,7 @@ final class Speaker: @unchecked Sendable {
     private var _didFinishNaturally = false
     private var _lastSpokenText: String?
     private var _lastSpokenMode: Mode = .smart
+    private var _lastSpokenVoice: SpeakOptions?
     private var waveformBuffer = AudioWaveformBuffer()
     private var generation: UInt64 = 0
 
@@ -123,12 +124,19 @@ final class Speaker: @unchecked Sendable {
     private var voiceWarmed = false
 
     /// Begins reading `text` aloud. Stops any currently playing speech first.
-    func speak(_ text: String, mode: Mode = .smart) {
+    /// `voice` selects a non-default engine (NeuTTS-2E, Supertonic-3, Chatterbox); nil or Phonon
+    /// keeps the streaming Phonon fast path exactly as before.
+    func speak(_ text: String, mode: Mode = .smart, voice: SpeakOptions? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             DispatchQueue.main.async {
                 self.onStatusMessage?("clipboard", "Nothing selected or copied", nil)
             }
+            return
+        }
+
+        if let voice, voice.engine != .phonon {
+            speakExpressive(trimmed, mode: mode, voice: voice)
             return
         }
 
@@ -142,6 +150,7 @@ final class Speaker: @unchecked Sendable {
         lock.lock()
         _lastSpokenText = trimmed
         _lastSpokenMode = mode
+        _lastSpokenVoice = nil
         lock.unlock()
 
         stop(notify: false)
@@ -154,15 +163,42 @@ final class Speaker: @unchecked Sendable {
         }
     }
 
+    private func speakExpressive(_ text: String, mode: Mode, voice: SpeakOptions) {
+        do {
+            try voice.checkAvailability()
+        } catch {
+            DispatchQueue.main.async {
+                self.onStatusMessage?("exclamationmark.triangle", error.localizedDescription, nil)
+            }
+            return
+        }
+
+        lock.lock()
+        _lastSpokenText = text
+        _lastSpokenMode = mode
+        _lastSpokenVoice = voice
+        lock.unlock()
+
+        stop(notify: false)
+        let myGen = nextGeneration(speaking: true)
+        DispatchQueue.main.async { self.onStateChange?(true) }
+
+        activeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await self.runExpressivePipeline(text: text, voice: voice, generation: myGen)
+        }
+    }
+
     /// Replays the most recently spoken text using the same mode and current playback speed.
     @discardableResult
     func replayLast() -> Bool {
         lock.lock()
         let text = _lastSpokenText
         let mode = _lastSpokenMode
+        let voice = _lastSpokenVoice
         lock.unlock()
         guard let text, !text.isEmpty else { return false }
-        speak(text, mode: mode)
+        speak(text, mode: mode, voice: voice)
         return true
     }
 
@@ -393,6 +429,52 @@ final class Speaker: @unchecked Sendable {
         }
     }
 
+    /// Non-default engines synthesize sentence-sized pieces and schedule each one as soon as it is
+    /// ready, at the engine's own sample rate (24 kHz NeuTTS / Chatterbox, 44.1 kHz Supertonic-3).
+    private func runExpressivePipeline(text: String, voice: SpeakOptions, generation myGen: UInt64) async {
+        let started = Date()
+        let tts = ExpressiveTTS.shared
+        do {
+            DispatchQueue.main.async {
+                if self.isCurrent(myGen) {
+                    self.onStatusMessage?("waveform", "Loading voice…", voice.engine.displayName)
+                }
+            }
+            try await tts.prepare(voice)
+            guard isCurrent(myGen) else { return }
+
+            try prepareAudioEngine(sampleRate: Double(voice.engine.sampleRate))
+            DispatchQueue.main.async {
+                if self.isCurrent(myGen) { self.onStateChange?(true) }
+            }
+
+            let firstAudio = OnceFlag()
+            try await tts.synthesize(text, options: voice) { [weak self] chunk in
+                guard let self, self.isCurrent(myGen) else { return false }
+                self.schedulePCM(chunk.samples, generation: myGen)
+                if firstAudio.claim() {
+                    let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
+                    Log.info("speak: \(voice.engine.rawValue) first audio in \(ms) ms (\(text.count) chars)")
+                }
+                return true
+            }
+            markStreamFinished(generation: myGen)
+            let totalMs = Int((Date().timeIntervalSince(started) * 1000).rounded())
+            Log.info("speak: \(voice.engine.rawValue) synthesis finished in \(totalMs) ms")
+        } catch is CancellationError {
+            return
+        } catch {
+            Log.info("speak (\(voice.engine.rawValue)) failed: \(error.localizedDescription)")
+            guard isCurrent(myGen) else { return }
+            _ = setStopped()
+            let message = (error as? SpeakError)?.errorDescription ?? "Could not speak text"
+            DispatchQueue.main.async {
+                self.onStateChange?(false)
+                self.onStatusMessage?("exclamationmark.triangle", message, voice.engine.displayName)
+            }
+        }
+    }
+
     @available(macOS 15.0, *)
     private func ensurePhononReady(generation myGen: UInt64) async throws -> PocketTtsSmallManager {
         if let existing = phononStorage as? PocketTtsSmallManager, phononReady {
@@ -418,9 +500,11 @@ final class Speaker: @unchecked Sendable {
 
     // MARK: - AVAudioEngine streaming playback
 
-    private func prepareAudioEngine() throws {
+    /// Phonon / NeuTTS / Chatterbox play at 24 kHz (the default); Supertonic-3 at 44.1 kHz. A rate
+    /// change rewires the player → time-pitch → mixer graph; the same rate reuses it untouched.
+    private func prepareAudioEngine(sampleRate: Double = 24_000) throws {
         try audioQueue.sync {
-            guard let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
                 throw NSError(domain: "Speaker", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
             }
             if engine == nil {
@@ -433,31 +517,26 @@ final class Speaker: @unchecked Sendable {
                 eng.attach(pitch)
                 eng.connect(node, to: pitch, format: format)
                 eng.connect(pitch, to: eng.mainMixerNode, format: format)
-                pitch.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                    guard let self else { return }
-                    if self.isPaused || !self.isSpeaking {
-                        self.setLevel(0)
-                        return
-                    }
-                    let count = Int(buffer.frameLength)
-                    guard count > 0, let channel = buffer.floatChannelData?[0] else {
-                        self.setLevel(0)
-                        return
-                    }
-                    var sumSq: Float = 0
-                    for i in 0..<count {
-                        let s = channel[i]
-                        sumSq += s * s
-                    }
-                    let rms = sqrt(sumSq / Float(count))
-                    self.ingestPlaybackAudio(
-                        samples: UnsafeBufferPointer(start: channel, count: count),
-                        sampleRate: format.sampleRate,
-                        level: min(1.0, rms * 5.5))
-                }
+                installLevelTap(on: pitch, format: format)
                 self.engine = eng
                 self.playerNode = node
                 self.timePitchNode = pitch
+                self.playbackFormat = format
+                self.tapInstalled = true
+            } else if let current = playbackFormat, current.sampleRate != sampleRate,
+                let eng = engine, let node = playerNode, let pitch = timePitchNode
+            {
+                node.stop()
+                eng.stop()
+                if tapInstalled {
+                    pitch.removeTap(onBus: 0)
+                    tapInstalled = false
+                }
+                eng.disconnectNodeOutput(node)
+                eng.disconnectNodeOutput(pitch)
+                eng.connect(node, to: pitch, format: format)
+                eng.connect(pitch, to: eng.mainMixerNode, format: format)
+                installLevelTap(on: pitch, format: format)
                 self.playbackFormat = format
                 self.tapInstalled = true
             }
@@ -472,6 +551,31 @@ final class Speaker: @unchecked Sendable {
             if !isPaused {
                 node.play()
             }
+        }
+    }
+
+    private func installLevelTap(on pitch: AVAudioUnitTimePitch, format: AVAudioFormat) {
+        pitch.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            if self.isPaused || !self.isSpeaking {
+                self.setLevel(0)
+                return
+            }
+            let count = Int(buffer.frameLength)
+            guard count > 0, let channel = buffer.floatChannelData?[0] else {
+                self.setLevel(0)
+                return
+            }
+            var sumSq: Float = 0
+            for i in 0..<count {
+                let s = channel[i]
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Float(count))
+            self.ingestPlaybackAudio(
+                samples: UnsafeBufferPointer(start: channel, count: count),
+                sampleRate: format.sampleRate,
+                level: min(1.0, rms * 5.5))
         }
     }
 
