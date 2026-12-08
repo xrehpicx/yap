@@ -1,0 +1,162 @@
+import FluidAudio
+import Foundation
+
+// MARK: - Emotion vocabulary
+
+/// The five moods Yap shows on the timeline. SenseVoice's nine emotion tags fold into these.
+enum MeetingEmotion: String, CaseIterable, Codable, Sendable {
+    case happy
+    case surprised
+    case angry
+    case sad
+    case neutral
+
+    /// Maps a SenseVoice emotion tag (`HAPPY`, `FEARFUL`, …) to a Yap mood; nil for
+    /// `OTHER` / `EMO_UNKNOWN` / anything unrecognized.
+    init?(senseVoiceTag tag: String) {
+        switch tag.uppercased() {
+        case "HAPPY": self = .happy
+        case "SURPRISED": self = .surprised
+        case "ANGRY", "DISGUSTED": self = .angry
+        case "SAD", "FEARFUL": self = .sad
+        case "NEUTRAL": self = .neutral
+        default: return nil
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .happy: return "Upbeat"
+        case .surprised: return "Excited"
+        case .angry: return "Heated"
+        case .sad: return "Reflective"
+        case .neutral: return "Calm"
+        }
+    }
+
+    var isExpressive: Bool { self != .neutral }
+}
+
+// MARK: - Pure tag → mood mapping
+
+enum MeetingEmotionTagger {
+    struct Tag: Equatable, Sendable {
+        let emotion: MeetingEmotion
+        let score: Float
+    }
+
+    /// An expressive mood must carry at least this much probability; below it the turn reads calm.
+    static let minExpressiveProbability: Float = 0.45
+    /// When the model spends most of its mass on OTHER / EMO_UNKNOWN the turn stays untagged.
+    static let minMappedProbability: Float = 0.25
+
+    /// Folds SenseVoice's per-slot emotion probabilities into one Yap mood.
+    static func tag(from scores: [SenseVoiceTagScore]) -> Tag? {
+        var mass: [MeetingEmotion: Float] = [:]
+        for s in scores where s.probability.isFinite && s.probability > 0 {
+            guard let e = MeetingEmotion(senseVoiceTag: s.tag) else { continue }
+            mass[e, default: 0] += s.probability
+        }
+        let mapped = mass.values.reduce(0, +)
+        guard mapped >= minMappedProbability else { return nil }
+        let expressive = mass
+            .filter { $0.key.isExpressive }
+            .max { a, b in a.value == b.value ? a.key.rawValue > b.key.rawValue : a.value < b.value }
+        if let expressive, expressive.value >= minExpressiveProbability {
+            return Tag(emotion: expressive.key, score: min(1, expressive.value))
+        }
+        let calm = mass[.neutral] ?? 0
+        guard calm > 0 else { return nil }
+        return Tag(emotion: .neutral, score: min(1, calm))
+    }
+
+    /// The audio a turn's mood is read from: the channel that carried it, clipped to the turn and
+    /// capped at `maxSeconds` around its middle. Nil when the turn is too short to judge.
+    static func audioWindow(
+        for segment: MeetingSegment,
+        mic: [Float],
+        sys: [Float],
+        sampleRate: Double = 16_000,
+        minSeconds: Double = 0.8,
+        maxSeconds: Double = 25
+    ) -> [Float]? {
+        let source: [Float]
+        switch segment.channel {
+        case .system: source = sys.isEmpty ? mic : sys
+        case .mic: source = mic.isEmpty ? sys : mic
+        default: source = mic.isEmpty ? sys : mic
+        }
+        guard !source.isEmpty else { return nil }
+        var start = max(0, segment.start)
+        var end = min(Double(source.count) / sampleRate, segment.end)
+        guard end - start >= minSeconds else { return nil }
+        if end - start > maxSeconds {
+            let mid = 0.5 * (start + end)
+            start = mid - maxSeconds / 2
+            end = mid + maxSeconds / 2
+        }
+        let s0 = max(0, Int((start * sampleRate).rounded()))
+        let s1 = min(source.count, Int((end * sampleRate).rounded()))
+        guard s1 > s0 else { return nil }
+        return Array(source[s0..<s1])
+    }
+}
+
+// MARK: - SenseVoice runner
+
+/// Tags each finalized meeting turn with a mood using SenseVoice-Small (int8, Neural Engine).
+/// Runs only when the user turned on the Mood ribbon and the model is already on disk, after the
+/// transcript is built, so it never delays dictation or the transcript itself.
+actor MeetingEmotionAnalyzer {
+    static let shared = MeetingEmotionAnalyzer()
+    static let precision: SenseVoiceEncoderPrecision = .int8
+
+    private var manager: SenseVoiceManager?
+
+    static var isModelCached: Bool { MeetingEnhancementModel.senseVoice.isCached }
+
+    /// Returns `segments` with `emotion` / `emotionScore` filled where the model was confident.
+    /// Any failure leaves the transcript exactly as it was.
+    func annotate(
+        segments: [MeetingSegment],
+        mic: [Float],
+        sys: [Float],
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async -> [MeetingSegment] {
+        guard !segments.isEmpty, Self.isModelCached else { return segments }
+        let started = Date()
+        let mgr: SenseVoiceManager
+        do {
+            mgr = try loadManager()
+        } catch {
+            Log.info("meeting-emotion: SenseVoice unavailable (\(error.localizedDescription)); skipping mood tags")
+            return segments
+        }
+        var out = segments
+        var tagged = 0
+        for i in out.indices {
+            if i % 25 == 0 { progress?("Reading the room… \(i)/\(out.count) turns") }
+            guard !out[i].isProvisional,
+                  let audio = MeetingEmotionTagger.audioWindow(for: out[i], mic: mic, sys: sys)
+            else { continue }
+            guard let result = try? await mgr.transcribeDetailed(audio: audio),
+                  let tag = MeetingEmotionTagger.tag(from: result.scores.emotion)
+            else { continue }
+            out[i].emotion = tag.emotion.rawValue
+            out[i].emotionScore = (tag.score * 1000).rounded() / 1000
+            tagged += 1
+        }
+        Log.info(String(
+            format: "meeting-emotion: tagged %d/%d turns in %.2fs", tagged, out.count, Date().timeIntervalSince(started)))
+        return out
+    }
+
+    private func loadManager() throws -> SenseVoiceManager {
+        if let manager { return manager }
+        let models = try SenseVoiceModels.load(
+            from: MeetingEnhancementModel.senseVoice.directory, precision: Self.precision)
+        let mgr = SenseVoiceManager(models: models)
+        manager = mgr
+        return mgr
+    }
+}

@@ -444,6 +444,10 @@ final class CrossSliceSpeakerStitcher {
         var cleanSeconds: Double
         var seenSlices: Set<Int>
         var isYou: Bool
+        /// Optional CAM++ centroid (192-d), kept apart from the WeSpeaker `centroid` so the two
+        /// embedding spaces are never mixed.
+        var auxCentroid: [Float]? = nil
+        var auxSeconds: Double = 0
     }
 
     let embedMergeThreshold: Float
@@ -460,7 +464,9 @@ final class CrossSliceSpeakerStitcher {
         self.overlapGuardCosine = overlapGuardCosine
     }
 
-    private func newSpeaker(embedding: [Float]?, seconds: Double, sliceIndex: Int, isYou: Bool) -> String {
+    private func newSpeaker(
+        embedding: [Float]?, aux: [Float]? = nil, seconds: Double, sliceIndex: Int, isYou: Bool
+    ) -> String {
         let gid: String
         if isYou {
             gid = "YOU"
@@ -476,7 +482,35 @@ final class CrossSliceSpeakerStitcher {
             seenSlices: [sliceIndex],
             isYou: isYou
         )
+        if let aux, !aux.isEmpty {
+            canonical[gid]?.auxCentroid = SpeakerVoiceprintStore.normalize(aux)
+            canonical[gid]?.auxSeconds = max(0.5, seconds)
+        }
         return gid
+    }
+
+    /// Seconds-weighted running mean of the CAM++ centroid (dimension-guarded).
+    private func updateAuxCentroid(globalId: String, aux: [Float]?, seconds: Double) {
+        guard let aux, !aux.isEmpty, var cs = canonical[globalId] else { return }
+        let u = SpeakerVoiceprintStore.normalize(aux)
+        guard !u.isEmpty else { return }
+        let w = max(0.5, seconds)
+        if let existing = cs.auxCentroid, MeetingSpeakerEmbedder.isCompatible(existing, u) {
+            let wOld = Float(cs.auxSeconds)
+            let wNew = Float(w)
+            cs.auxCentroid = SpeakerVoiceprintStore.normalize(zip(existing, u).map { $0 * wOld + $1 * wNew })
+            cs.auxSeconds += w
+        } else {
+            cs.auxCentroid = u
+            cs.auxSeconds = w
+        }
+        canonical[globalId] = cs
+    }
+
+    /// CAM++ cosine between a local speaker and a canonical one, nil when either lacks a vector.
+    private func auxCosine(_ local: [Float]?, globalId: String) -> Float? {
+        guard let local, let global = canonical[globalId]?.auxCentroid else { return nil }
+        return MeetingSpeakerEmbedder.guardedCosine(local, global)
     }
 
     private func updateCentroid(globalId: String, embedding: [Float]?, seconds: Double, sliceIndex: Int) {
@@ -510,7 +544,8 @@ final class CrossSliceSpeakerStitcher {
         sliceStartSeconds: Double,
         sliceEndSeconds: Double,
         overlapPrefixSeconds: Double,
-        doc: MeetingTranscriptDocument
+        doc: MeetingTranscriptDocument,
+        auxEmbeddings: [String: [Float]] = [:]
     ) -> [String: String] {
         var localSpks: [String: (emb: [Float]?, sec: Double, isYou: Bool)] = [:]
         for spk in doc.speakers {
@@ -528,9 +563,11 @@ final class CrossSliceSpeakerStitcher {
         // 0. Dedicated dual-channel "YOU" lock.
         for (sid, info) in localSpks where info.isYou {
             if canonical["YOU"] == nil {
-                _ = newSpeaker(embedding: info.emb, seconds: info.sec, sliceIndex: sliceIndex, isYou: true)
+                _ = newSpeaker(
+                    embedding: info.emb, aux: auxEmbeddings[sid], seconds: info.sec, sliceIndex: sliceIndex, isYou: true)
             } else {
                 updateCentroid(globalId: "YOU", embedding: info.emb, seconds: info.sec, sliceIndex: sliceIndex)
+                updateAuxCentroid(globalId: "YOU", aux: auxEmbeddings[sid], seconds: info.sec)
             }
             localToGlobal[sid] = "YOU"
             usedGlobals.insert("YOU")
@@ -598,14 +635,19 @@ final class CrossSliceSpeakerStitcher {
                         guard !usedGlobals.contains(pgid) else { continue }
                         let cEmb = localSpks[csid]?.emb
                         let pEmb = canonical[pgid]?.centroid
-                        if let cEmb, let pEmb, SpeakerVoiceprintStore.cosine(cEmb, pEmb) < overlapGuardCosine {
-                            continue
+                        let ws: Float? = (cEmb != nil && pEmb != nil) ? SpeakerVoiceprintStore.cosine(cEmb!, pEmb!) : nil
+                        if let ws {
+                            let fused = MeetingSpeakerEmbedder.stitchSimilarity(
+                                wespeaker: ws, campPlus: auxCosine(auxEmbeddings[csid], globalId: pgid),
+                                threshold: overlapGuardCosine)
+                            if fused < overlapGuardCosine { continue }
                         }
                         localToGlobal[csid] = pgid
                         usedGlobals.insert(pgid)
                         updateCentroid(
                             globalId: pgid, embedding: cEmb, seconds: localSpks[csid]?.sec ?? 1.0,
                             sliceIndex: sliceIndex)
+                        updateAuxCentroid(globalId: pgid, aux: auxEmbeddings[csid], seconds: localSpks[csid]?.sec ?? 1.0)
                     }
                 }
             }
@@ -616,7 +658,7 @@ final class CrossSliceSpeakerStitcher {
         let availGlobal = canonical.keys
             .filter { gid in
                 guard !usedGlobals.contains(gid), let cs = canonical[gid] else { return false }
-                return !cs.isYou && cs.centroid != nil
+                return !cs.isYou && (cs.centroid != nil || cs.auxCentroid != nil)
             }
             .sorted()
 
@@ -624,11 +666,17 @@ final class CrossSliceSpeakerStitcher {
             let n = max(unmatchedLocal.count, availGlobal.count)
             var sim = [Float](repeating: -1, count: n * n)
             for (i, sid) in unmatchedLocal.enumerated() {
-                guard let emb = localSpks[sid]?.emb else { continue }
+                let emb = localSpks[sid]?.emb
+                let aux = auxEmbeddings[sid]
+                guard emb != nil || aux != nil else { continue }
                 for (j, gid) in availGlobal.enumerated() {
-                    if let cEmb = canonical[gid]?.centroid {
-                        sim[i * n + j] = SpeakerVoiceprintStore.cosine(emb, cEmb)
+                    var ws: Float? = nil
+                    if let emb, let cEmb = canonical[gid]?.centroid, MeetingSpeakerEmbedder.isCompatible(emb, cEmb) {
+                        ws = SpeakerVoiceprintStore.cosine(emb, cEmb)
                     }
+                    // CAM++ (when present) rescues borderline or vetoes doubtful WeSpeaker matches.
+                    sim[i * n + j] = MeetingSpeakerEmbedder.stitchSimilarity(
+                        wespeaker: ws, campPlus: auxCosine(aux, globalId: gid), threshold: embedMergeThreshold)
                 }
             }
             let scale = 10_000.0
@@ -651,13 +699,15 @@ final class CrossSliceSpeakerStitcher {
                 updateCentroid(
                     globalId: gid, embedding: localSpks[sid]?.emb, seconds: localSpks[sid]?.sec ?? 1.0,
                     sliceIndex: sliceIndex)
+                updateAuxCentroid(globalId: gid, aux: auxEmbeddings[sid], seconds: localSpks[sid]?.sec ?? 1.0)
             }
         }
 
         // Mint fresh global IDs for genuinely new speakers.
         for sid in localSpks.keys.sorted() where localToGlobal[sid] == nil {
             let info = localSpks[sid]!
-            let gid = newSpeaker(embedding: info.emb, seconds: info.sec, sliceIndex: sliceIndex, isYou: info.isYou)
+            let gid = newSpeaker(
+                embedding: info.emb, aux: auxEmbeddings[sid], seconds: info.sec, sliceIndex: sliceIndex, isYou: info.isYou)
             localToGlobal[sid] = gid
             usedGlobals.insert(gid)
         }
@@ -1029,6 +1079,10 @@ enum MeetingLongSessionFinalizer {
 
         let stitcher = CrossSliceSpeakerStitcher()
         var actualASR = options.asrEngine.rawValue
+        let embedderBackend = MeetingSpeakerEmbedder.resolveBackend(options.speakerEmbedder)
+        if embedderBackend == .campplus {
+            Log.info("meeting: stitching slices with WeSpeaker + CAM++ speaker embeddings")
+        }
 
         for win in windows {
             progress?("Processing slice \(win.index + 1)/\(windows.count) (\(MeetingFormatting.clock(win.startSeconds))–\(MeetingFormatting.clock(win.endSeconds)))…")
@@ -1043,9 +1097,16 @@ enum MeetingLongSessionFinalizer {
             }
 
             let sliceDoc: MeetingTranscriptDocument
+            var mSlice = s0 < micSamples.count ? Array(micSamples[s0..<min(s1, micSamples.count)]) : []
+            var sysSlice = s0 < sysSamples.count ? Array(sysSamples[s0..<min(s1, sysSamples.count)]) : []
+            if options.denoiseBeforeTranscribe,
+               let cleaned = await MeetingFinalizer.denoiseForTranscription(
+                mic: mSlice, sys: sysSlice, dualChannel: isDual, progress: progress)
+            {
+                mSlice = cleaned.mic
+                sysSlice = cleaned.sys
+            }
             if isDual {
-                let mSlice = s0 < micSamples.count ? Array(micSamples[s0..<min(s1, micSamples.count)]) : []
-                let sysSlice = s0 < sysSamples.count ? Array(sysSamples[s0..<min(s1, sysSamples.count)]) : []
                 // Shift anchors into slice-local coordinates for accurate drift alignment.
                 let sliceMicAnchors = sliceAnchors(from: micMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
                 let sliceSysAnchors = sliceAnchors(from: sysMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
@@ -1057,21 +1118,29 @@ enum MeetingLongSessionFinalizer {
                     excludedSpans: sliceExcluded, options: options,
                     fallbackToSingleMicWhenRemoteSilent: false)
             } else {
-                let src = !micSamples.isEmpty ? micSamples : sysSamples
                 let srcURL = !micSamples.isEmpty ? micSourceURL : sysSourceURL
-                let slice = s0 < src.count ? Array(src[s0..<min(s1, src.count)]) : []
+                let slice = !micSamples.isEmpty ? mSlice : sysSlice
                 sliceDoc = try await MeetingFinalizer.processSingleChannelSamples(
                     id: "\(id)-s\(win.index)", title: title,
                     samples: slice, audioSourceURL: srcURL,
                     excludedSpans: sliceExcluded, options: options)
             }
             if !sliceDoc.metrics.asrEngine.isEmpty { actualASR = sliceDoc.metrics.asrEngine }
+            var auxEmbeddings: [String: [Float]] = [:]
+            if embedderBackend == .campplus {
+                auxEmbeddings = await MeetingSpeakerEmbedder.shared.campPlusEmbeddings(
+                    segments: sliceDoc.segments,
+                    speakerIds: sliceDoc.speakers.map(\.id),
+                    mic: isDual || !micSamples.isEmpty ? mSlice : [],
+                    sys: sysSlice)
+            }
             stitcher.ingestSlice(
                 sliceIndex: win.index,
                 sliceStartSeconds: win.startSeconds,
                 sliceEndSeconds: win.endSeconds,
                 overlapPrefixSeconds: win.overlapPrefixSeconds,
-                doc: sliceDoc
+                doc: sliceDoc,
+                auxEmbeddings: auxEmbeddings
             )
         }
 

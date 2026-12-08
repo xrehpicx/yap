@@ -106,11 +106,45 @@ actor MeetingVoiceIsolator {
         return dest
     }
 
+    static let modelConfig = LocalVqeConfig(variant: .v13, chunk: .batch256ms, computeUnits: .cpuAndGPU)
+    static var modelFileName: String {
+        ModelNames.LocalVQE.modelFile(variant: modelConfig.variant, chunk: modelConfig.chunk)
+    }
+
+    /// True when the LocalVQE bundle is already on disk (never downloads).
+    static var isModelCached: Bool { MeetingEnhancementModel.localVqe.isCached }
+
+    /// Downloads (if needed) and loads LocalVQE, e.g. from the Settings toggle.
+    func prepareModel(progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        _ = try await loadManager(onDownloadProgress: progress)
+    }
+
+    /// Enhances 16 kHz mono `samples` (noise, reverb, and — with a far-end `reference` — echo
+    /// removal) and returns a sample-aligned signal of the same length. Throws when the model is
+    /// not on disk and `allowDownload` is false.
+    func enhanceSamples(
+        _ samples: [Float],
+        reference: [Float]? = nil,
+        allowDownload: Bool = false,
+        progress: (@Sendable (Double, String) -> Void)? = nil,
+        label: String = "Cleaning room audio…"
+    ) async throws -> [Float] {
+        guard !samples.isEmpty else { return samples }
+        guard allowDownload || Self.isModelCached || cachedManager != nil else {
+            throw LocalVqeError.modelLoadingFailed("LocalVQE model is not downloaded")
+        }
+        let manager = try await loadManager(onDownloadProgress: nil)
+        let ref = reference.map { pad($0, to: samples.count) }
+        let out = try await enhanceStreaming(
+            manager: manager, mic: samples, reference: ref, progressRange: 0...1, label: label, progress: progress)
+        return pad(out, to: samples.count)
+    }
+
     private func loadManager(
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> LocalVqeManager {
         if let cached = cachedManager { return cached }
-        let config = LocalVqeConfig(variant: .v13, chunk: .batch256ms, computeUnits: .cpuAndGPU)
+        let config = Self.modelConfig
         let manager = try await LocalVqeManager(config: config) { prog in
             onDownloadProgress?(min(1.0, max(0.0, prog.fractionCompleted)))
         }

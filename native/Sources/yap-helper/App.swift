@@ -954,6 +954,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.store?.refreshSystemChecks()
                 // Serialize Core ML warm-up before loading the CTC vocabulary model to avoid
                 // concurrent compilation memory spikes at startup.
+                if self.config.format && self.config.enableITN {
+                    Task.detached(priority: .utility) { InverseTextNormalization.warmUp() }
+                }
                 if self.config.format && DisfluencyCleaner.shared.isAvailable {
                     Task.detached(priority: .userInitiated) {
                         DisfluencyCleaner.shared.warmUp()
@@ -1520,10 +1523,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 else { continue }
 
                 let t0 = Date()
-                let (shouldFormat, shouldPolish, screen, frontBundleID) = await MainActor.run {
+                let (shouldFormat, shouldPolish, screen, frontBundleID, shouldITN) = await MainActor.run {
                     (
                         self.config.format, self.config.localPolish, self.screenVocabulary,
-                        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        NSWorkspace.shared.frontmostApplication?.bundleIdentifier, self.config.enableITN
                     )
                 }
                 let raw: String
@@ -1557,7 +1560,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let learned = await MainActor.run { self.learnedRules }
                 let output = await Dictation.finalizeDetailed(
                     from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
-                    bundleIdentifier: frontBundleID, inlineCode: inline, learned: learned, acoustic: acoustic)
+                    bundleIdentifier: frontBundleID, inlineCode: inline, learned: learned, acoustic: acoustic,
+                    itn: shouldITN)
                 let text = output.text
                 self.speculation.store(
                     take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: actualCoveredEnd,
@@ -1759,6 +1763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
                 let shouldFormat = self.config.format
                 let shouldPolish = self.config.localPolish
+                let shouldITN = self.config.enableITN
                 let learned = self.learnedRules
                 Task { @MainActor in
                     do {
@@ -1805,7 +1810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             await Dictation.finalizeDetailed(
                                 from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
                                 bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode, learned: learned,
-                                acoustic: acoustic)
+                                acoustic: acoustic, itn: shouldITN)
                         }.value
                         let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)

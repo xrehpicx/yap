@@ -1848,6 +1848,53 @@ enum MeetingFinalizer {
         var archiveToCompactTier: Bool = true
         /// Automatically slices long sessions (> 12 min) into bounded 10–12 min rolling windows with 25 s overlap.
         var enableBoundedSlicing: Bool = true
+        /// Run LocalVQE over the audio before diarization and ASR (only when the model is on disk).
+        var denoiseBeforeTranscribe: Bool = false
+        /// Tag each turn with a SenseVoice mood (only when the model is on disk).
+        var emotionTagging: Bool = false
+        /// Embedder used to stitch speakers across bounded slices.
+        var speakerEmbedder: MeetingSpeakerEmbedderChoice = .wespeaker
+
+        /// Copies the opt-in Core ML enhancements from the user's config.
+        mutating func applyEnhancements(from config: Config) {
+            denoiseBeforeTranscribe = config.meetingDenoiseBeforeTranscribe
+            emotionTagging = config.meetingEmotionHeatmap
+            speakerEmbedder = MeetingSpeakerEmbedderChoice(configValue: config.meetingSpeakerEmbedder)
+        }
+    }
+
+    /// LocalVQE pre-pass for noisy rooms. Returns cleaned `(mic, sys)` aligned sample-for-sample with
+    /// the input, or nil (use the raw audio) when the model is missing or anything fails. In
+    /// dual-channel calls the system track doubles as the echo reference for the mic.
+    static func denoiseForTranscription(
+        mic: [Float],
+        sys: [Float],
+        dualChannel: Bool,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async -> (mic: [Float], sys: [Float])? {
+        guard !mic.isEmpty || !sys.isEmpty else { return nil }
+        guard MeetingVoiceIsolator.isModelCached else {
+            Log.info("meeting-denoise: LocalVQE model not downloaded; transcribing raw audio")
+            return nil
+        }
+        let started = Date()
+        progress?("Cleaning room audio (LocalVQE)…")
+        do {
+            let isolator = MeetingVoiceIsolator.shared
+            let cleanMic = mic.isEmpty
+                ? mic
+                : try await isolator.enhanceSamples(mic, reference: dualChannel && !sys.isEmpty ? sys : nil)
+            let cleanSys = sys.isEmpty ? sys : try await isolator.enhanceSamples(sys)
+            let audioSec = Double(max(mic.count, sys.count)) / 16_000.0
+            let took = Date().timeIntervalSince(started)
+            Log.info(String(
+                format: "meeting-denoise: LocalVQE cleaned %.1fs of audio in %.2fs (%.0fx realtime)",
+                audioSec, took, took > 0 ? audioSec / took : 0))
+            return (cleanMic, cleanSys)
+        } catch {
+            Log.info("meeting-denoise: LocalVQE failed (\(error.localizedDescription)); transcribing raw audio")
+            return nil
+        }
     }
 
     static func processSingleChannel(
@@ -2261,10 +2308,27 @@ enum MeetingFinalizer {
         let sysHasSpeech = !sysSamples.isEmpty
             && MeetingASRRunner.activeAudioSpans(sysSamples, thresholdRMS: 0.008).activeSeconds >= 0.4
         let totalDurSec = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
-        if resolvedOpts.enableBoundedSlicing && totalDurSec > MeetingLongSessionFinalizer.rollingThresholdSeconds {
+
+        // Optional LocalVQE pass: diarization and ASR read the cleaned audio, while sound tagging
+        // and the archived recording keep the original. Long sessions clean each bounded slice
+        // instead, so memory never holds a second copy of a multi-hour recording.
+        let useBoundedSlicing = resolvedOpts.enableBoundedSlicing
+            && totalDurSec > MeetingLongSessionFinalizer.rollingThresholdSeconds
+        var procMic = micSamples
+        var procSys = sysSamples
+        if resolvedOpts.denoiseBeforeTranscribe, !useBoundedSlicing,
+           let cleaned = await denoiseForTranscription(
+            mic: micSamples, sys: sysSamples, dualChannel: captureMode == .dualChannel && sysHasSpeech,
+            progress: progress)
+        {
+            procMic = cleaned.mic
+            procSys = cleaned.sys
+        }
+
+        if useBoundedSlicing {
             doc = try await MeetingLongSessionFinalizer.processBounded(
                 id: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
-                micSamples: micSamples, sysSamples: sysSamples,
+                micSamples: procMic, sysSamples: procSys,
                 micSourceURL: micDir, sysSourceURL: sysDir,
                 micAnchors: micAnchors, sysAnchors: sysAnchors,
                 excludedSpans: dictationSpans, captureMode: captureMode,
@@ -2272,17 +2336,17 @@ enum MeetingFinalizer {
         } else if captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
             doc = try await processDualChannelSamples(
                 id: sessionID, title: title,
-                micSamples: micSamples, sysSamples: sysSamples,
+                micSamples: procMic, sysSamples: procSys,
                 micSourceURL: micDir, sysSourceURL: sysDir,
                 micAnchors: micAnchors, sysAnchors: sysAnchors,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
         } else if !micSamples.isEmpty {
             doc = try await processSingleChannelSamples(
-                id: sessionID, title: title, samples: micSamples, audioSourceURL: micDir,
+                id: sessionID, title: title, samples: procMic, audioSourceURL: micDir,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
         } else if !sysSamples.isEmpty {
             doc = try await processSingleChannelSamples(
-                id: sessionID, title: title, samples: sysSamples, audioSourceURL: sysDir,
+                id: sessionID, title: title, samples: procSys, audioSourceURL: sysDir,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
         } else {
             doc = MeetingTranscriptDocument(
@@ -2321,6 +2385,18 @@ enum MeetingFinalizer {
                     channel: .system,
                     mapper: sysMapper
                 )
+            }
+        }
+
+        // Optional SenseVoice mood tags for the timeline's Mood ribbon (after the transcript exists,
+        // so a missing or failing model can never cost the user their transcript).
+        if resolvedOpts.emotionTagging && !doc.segments.isEmpty {
+            if MeetingEmotionAnalyzer.isModelCached {
+                progress?("Reading the room…")
+                doc.segments = await MeetingEmotionAnalyzer.shared.annotate(
+                    segments: doc.segments, mic: procMic, sys: procSys, progress: progress)
+            } else {
+                Log.info("meeting-emotion: SenseVoice model not downloaded; skipping mood tags")
             }
         }
 

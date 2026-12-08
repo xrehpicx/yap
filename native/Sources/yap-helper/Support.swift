@@ -167,6 +167,10 @@ struct Config: Codable, Equatable {
     /// Use the local language model (LFM2.5 via llama-server) to format and polish dictation
     /// with app-aware tone. Off by default to preserve ~0–20 ms instant paste.
     var localPolish = false
+    /// Inverse text normalization: write spoken amounts, dates, and percentages the way people type
+    /// them ("five dollars and fifty cents" → "$5.50") with a native ~0.1 ms pass. Code identifiers,
+    /// file names, and URLs are never touched.
+    var enableITN = true
     var restoreClipboard = true
     /// When no text input is focused in Auto mode, copy dictated text to the clipboard automatically.
     /// When false, leaves the clipboard untouched and shows an interactive Copy button on the HUD pill.
@@ -204,6 +208,16 @@ struct Config: Codable, Equatable {
     var meetingASRModel = MeetingASREngineID.fluidPro.rawValue
     /// Speaker diarizer used when finalizing meeting recordings.
     var meetingDiarizer = MeetingDiarizerID.nemotron3Rolling.rawValue
+    /// Tag each finalized meeting turn with an emotion (SenseVoice on the Neural Engine) and draw a
+    /// Mood ribbon above the timeline. Off by default; needs the SenseVoice model downloaded.
+    var meetingEmotionHeatmap = false
+    /// Clean noisy-room audio with LocalVQE before diarization and transcription (stored audio is
+    /// never modified). Off by default; runs only when the LocalVQE model is already downloaded.
+    var meetingDenoiseBeforeTranscribe = false
+    /// Speaker embedder for cross-slice speaker stitching: "auto" (CAM++ when downloaded, else
+    /// WeSpeaker), "campplus", or "wespeaker". Saved Voice IDs always stay WeSpeaker.
+    var meetingSpeakerEmbedder = "auto"
+
     /// Exclude private hold-to-talk dictations made during a meeting from the "You" transcript.
     var meetingExcludeDictation = true
     /// Optional global shortcut to start/stop meeting recording (e.g. "double:right_option", "f19").
@@ -269,6 +283,7 @@ struct Config: Codable, Equatable {
         paste = decode(Paste.self, forKey: .paste, default: paste)
         format = decode(Bool.self, forKey: .format, default: format)
         localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
+        enableITN = decode(Bool.self, forKey: .enableITN, default: enableITN)
         restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
         autoCopyWhenNoField = decode(Bool.self, forKey: .autoCopyWhenNoField, default: autoCopyWhenNoField)
         trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
@@ -290,6 +305,12 @@ struct Config: Codable, Equatable {
         meetingLanguage = decode(MeetingLanguageMode.self, forKey: .meetingLanguage, default: meetingLanguage)
         meetingASRModel = decode(String.self, forKey: .meetingASRModel, default: meetingASRModel)
         meetingDiarizer = decode(String.self, forKey: .meetingDiarizer, default: meetingDiarizer)
+        meetingEmotionHeatmap = decode(Bool.self, forKey: .meetingEmotionHeatmap, default: meetingEmotionHeatmap)
+        meetingDenoiseBeforeTranscribe = decode(
+            Bool.self, forKey: .meetingDenoiseBeforeTranscribe, default: meetingDenoiseBeforeTranscribe)
+        meetingSpeakerEmbedder = MeetingSpeakerEmbedderChoice(
+            configValue: decode(String.self, forKey: .meetingSpeakerEmbedder, default: meetingSpeakerEmbedder)
+        ).rawValue
         meetingExcludeDictation = decode(Bool.self, forKey: .meetingExcludeDictation, default: meetingExcludeDictation)
         func optionalHotkey(_ key: CodingKeys, default fallback: String? = nil) -> String? {
             guard c.contains(key) else { return fallback }

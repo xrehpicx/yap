@@ -29,6 +29,7 @@ const DEFAULTS = {
   paste: 'auto',
   format: true,
   localPolish: false,
+  enableITN: true,
   restoreClipboard: true,
   trailingSpace: true,
   sounds: true,
@@ -51,6 +52,9 @@ const DEFAULTS = {
   meetingLanguage: 'auto',
   meetingASRModel: 'fluid-speech-pro',
   meetingDiarizer: 'nemotron3-rolling',
+  meetingEmotionHeatmap: false,
+  meetingDenoiseBeforeTranscribe: false,
+  meetingSpeakerEmbedder: 'auto',
   meetingExcludeDictation: true,
   meetingHotkey: 'double:right_option',
   readClipboardHotkey: 'right_option',
@@ -69,6 +73,7 @@ const CHOICES = {
   meetingLanguage: ['auto', 'en', 'multilingual'],
   meetingASRModel: ['fluid-speech-pro', 'parakeet-v2', 'parakeet-v3', 'parakeet-ultra', 'nemotron-lite', 'mlx-qwen3-asr'],
   meetingDiarizer: ['nemotron3-rolling', 'nemotron3-offline', 'pyannote-vbx', 'sortformer-offline', 'lseend'],
+  meetingSpeakerEmbedder: ['auto', 'campplus', 'wespeaker'],
 }
 
 const USAGE = `yap — hold a key, talk, and the text lands where you are typing. Fully local.

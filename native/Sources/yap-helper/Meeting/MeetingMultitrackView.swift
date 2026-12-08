@@ -57,6 +57,7 @@ struct MeetingMultitrackTimeline: View {
     private let headerWidth: CGFloat = 148
     private let rulerHeight: CGFloat = 20
     private let momentsHeight: CGFloat = 18
+    private let moodHeight: CGFloat = 18
     private let soundLaneHeight: CGFloat = 22
     private let chipsHeight: CGFloat = 28
     private let minimapHeight: CGFloat = 24
@@ -91,6 +92,11 @@ struct MeetingMultitrackTimeline: View {
             hairline
             rulerRow(snap: snap, vp: vp, search: search)
                 .zIndex(3)
+
+            if snap.hasMood {
+                hairline
+                moodLane(snap: snap, vp: vp)
+            }
 
             if !moments.isEmpty {
                 hairline
@@ -582,6 +588,80 @@ struct MeetingMultitrackTimeline: View {
         let t = audioPlayer.currentTime
         if audioPlayer.isAvailable && (audioPlayer.isPlaying || t > 0) && vp.contains(t) { return t }
         return vp.start + vp.span / 2
+    }
+
+    // MARK: Mood ribbon
+
+    /// SenseVoice mood per turn, binned into a calm heat strip: amber upbeat, emerald excited,
+    /// crimson heated, indigo reflective. Hover reads out the turn's mood; click jumps to it.
+    private func moodLane(snap: TimelineSnapshot, vp: MeetingTimelineViewport) -> some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 5) {
+                HStack(spacing: 1.5) {
+                    ForEach([MeetingEmotion.happy, .angry, .sad], id: \.self) { mood in
+                        Circle()
+                            .fill(MeetingMoodPalette.color(mood, scheme: scheme))
+                            .frame(width: 3.5, height: 3.5)
+                    }
+                }
+                Text("Mood")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if snap.moodExpressiveCount > 0 {
+                    Text("\(snap.moodExpressiveCount)")
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .frame(width: headerWidth, height: moodHeight)
+            .background(headerCellBackground)
+            .help("Mood of each turn, read on this Mac by SenseVoice")
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Mood, \(snap.moodExpressiveCount) expressive turns")
+
+            columnDivider
+
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                ZStack(alignment: .topLeading) {
+                    MoodRibbonCanvas(
+                        contentKey: snap.key,
+                        segments: snap.index.segments,
+                        viewStart: vp.start,
+                        viewSpan: vp.span,
+                        scheme: scheme
+                    )
+                    .equatable()
+                    .frame(width: width, height: moodHeight)
+
+                    TimelineHoverGhost(hover: hover, color: Palette.ink(scheme))
+                }
+                .frame(width: width, height: moodHeight, alignment: .topLeading)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onEnded { value in
+                            let clickX = Double(min(width, max(0, value.location.x)))
+                            let clickTime = vp.time(forX: clickX, width: Double(width))
+                            // Snap to the tagged turn under the cursor (3 px of slack), else seek there.
+                            let slack = vp.span / Double(width) * 3
+                            let hit = MeetingMoodTimeline.segment(at: clickTime, in: snap.index.segments, tolerance: slack)
+                            let target = hit?.start ?? clickTime
+                            if audioPlayer.isAvailable {
+                                if hit != nil { audioPlayer.play(from: target) } else { audioPlayer.seek(to: target) }
+                            }
+                            onSeekCommitted?(target)
+                        }
+                )
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    handleHover(phase, snap: snap, vp: vp, width: width, rows: nil)
+                }
+            }
+            .frame(height: moodHeight)
+        }
+        .frame(height: moodHeight)
     }
 
     // MARK: Moments lane
@@ -1464,7 +1544,8 @@ struct MeetingMultitrackTimeline: View {
             speaker: label,
             color: colorForSpeaker(spk, idx),
             snippet: MeetingTimelineSnippet.snippet(for: seg, at: t),
-            isUnnamed: !spk.isYou && MeetingSpeaker.isUnnamedLabel(label))
+            isUnnamed: !spk.isYou && MeetingSpeaker.isUnnamedLabel(label),
+            mood: seg.moodEmotion.flatMap { $0.isExpressive ? $0 : nil })
     }
 
     /// Trackpad: horizontal swipe pans, pinch zooms around the pointer. Mouse: ⌘/⌥ + wheel zooms,
@@ -1602,6 +1683,8 @@ struct TimelineSnapshot {
     let soundGroups: [MeetingSoundGroup]
     let soundRuns: [MeetingSoundRun]
     let runsByCategory: [String: [MeetingSoundRun]]
+    var hasMood: Bool = false
+    var moodExpressiveCount: Int = 0
 }
 
 struct TimelineSearchInfo {
@@ -1619,7 +1702,7 @@ final class TimelineModelCache {
     func snapshot(doc: MeetingTranscriptDocument, audioDuration: Double, pinned: String?) -> TimelineSnapshot {
         let segMax = doc.segments.last?.end ?? 0
         let renames = doc.speakerRenames.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
-        let key = "\(doc.id)|\(doc.segments.count)|\(doc.speakers.count)|\(doc.soundEvents.count)|\(Int((audioDuration * 10).rounded()))|\(Int((doc.metrics.durationSeconds * 10).rounded()))|\(Int(segMax))|\(pinned ?? "")|\(renames)"
+        let key = "\(doc.id)|\(doc.segments.count)|\(doc.speakers.count)|\(doc.soundEvents.count)|\(Int((audioDuration * 10).rounded()))|\(Int((doc.metrics.durationSeconds * 10).rounded()))|\(Int(segMax))|\(pinned ?? "")|\(renames)|\(Int((doc.metrics.processingSeconds * 100).rounded()))"
         if let last = lastSnapshot, last.key == key { return last }
 
         let index = MeetingTimelineIndex(doc.segments)
@@ -1640,7 +1723,9 @@ final class TimelineModelCache {
                 speakers: doc.speakers, segments: index.segments, pinned: pinned.map { [$0] } ?? []),
             soundGroups: MeetingSoundTimeline.groups(doc.soundEvents),
             soundRuns: runs,
-            runsByCategory: Dictionary(grouping: runs, by: \.category))
+            runsByCategory: Dictionary(grouping: runs, by: \.category),
+            hasMood: MeetingMoodTimeline.hasMood(index.segments),
+            moodExpressiveCount: MeetingMoodTimeline.expressiveCount(index.segments))
         lastSnapshot = snap
         return snap
     }
@@ -1663,6 +1748,8 @@ struct TimelineHoverReadout: Equatable {
     let color: Color
     let snippet: String
     let isUnnamed: Bool
+    /// Expressive mood of the hovered turn, when the meeting was mood-tagged.
+    var mood: MeetingEmotion? = nil
 }
 
 /// Hover/scrub state observed only by the ghost hairlines and the hover card.
@@ -1788,6 +1875,16 @@ private struct TimelineHoverCard: View {
                 Text(speaker.count > 18 ? String(speaker.prefix(17)) + "…" : speaker)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.primary.opacity(0.9))
+                if let mood = r.mood {
+                    Text(mood.label)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(MeetingMoodPalette.color(mood, scheme: scheme))
+                        .padding(.horizontal, 4)
+                        .frame(height: 13)
+                        .background(
+                            Capsule().fill(MeetingMoodPalette.color(mood, scheme: scheme).opacity(scheme == .dark ? 0.2 : 0.13))
+                        )
+                }
                 if !snippet.isEmpty {
                     Text(snippet)
                         .font(.system(size: 10))
@@ -1840,7 +1937,73 @@ enum MeetingSoundPalette {
     }
 }
 
+/// Mood colors: warm amber / emerald for upbeat & excited, crimson for heated, cool indigo for
+/// reflective, and plain ink for calm so the caret orange stays the only accent that means "you".
+enum MeetingMoodPalette {
+    static func color(_ mood: MeetingEmotion, scheme: ColorScheme) -> Color {
+        let dark = scheme == .dark
+        switch mood {
+        case .happy: return dark ? Color(red: 0.96, green: 0.72, blue: 0.27) : Color(red: 0.84, green: 0.55, blue: 0.06)
+        case .surprised: return dark ? Color(red: 0.30, green: 0.80, blue: 0.58) : Color(red: 0.10, green: 0.60, blue: 0.40)
+        case .angry: return dark ? Color(red: 0.95, green: 0.38, blue: 0.45) : Color(red: 0.80, green: 0.18, blue: 0.28)
+        case .sad: return dark ? Color(red: 0.55, green: 0.60, blue: 0.98) : Color(red: 0.33, green: 0.38, blue: 0.86)
+        case .neutral: return dark ? Color.white : Color.black
+        }
+    }
+}
+
 // MARK: - Equatable Canvas layers
+
+/// One-Canvas Mood ribbon: ~3 pt columns over a faint track, each tinted by its dominant mood.
+private struct MoodRibbonCanvas: View, Equatable {
+    let contentKey: String
+    let segments: [MeetingSegment]
+    let viewStart: Double
+    let viewSpan: Double
+    let scheme: ColorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.contentKey == rhs.contentKey
+            && lhs.viewStart == rhs.viewStart
+            && lhs.viewSpan == rhs.viewSpan
+            && lhs.scheme == rhs.scheme
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let trackHeight: CGFloat = 8
+            let track = CGRect(x: 0, y: (size.height - trackHeight) / 2, width: size.width, height: trackHeight)
+            let trackPath = Path(roundedRect: track, cornerRadius: trackHeight / 2)
+            ctx.fill(trackPath, with: .color((scheme == .dark ? Color.white : Color.black).opacity(0.04)))
+            let binCount = max(1, Int(size.width / 3))
+            let bins = MeetingMoodTimeline.bins(
+                segments: segments, viewStart: viewStart, viewSpan: viewSpan, binCount: binCount)
+            let binWidth = size.width / CGFloat(binCount)
+            ctx.clip(to: trackPath)
+            func opacity(_ bin: MeetingMoodBin) -> Double {
+                bin.emotion.isExpressive
+                    ? 0.22 + 0.73 * bin.intensity
+                    : (scheme == .dark ? 0.08 : 0.06) + 0.06 * bin.intensity
+            }
+            // Merge neighbouring columns of the same mood and (quantized) strength into one rect,
+            // so a turn reads as one smooth band instead of hairline-seamed columns.
+            var i = 0
+            while i < bins.count {
+                guard let bin = bins[i] else { i += 1; continue }
+                let level = (opacity(bin) * 20).rounded()
+                var j = i + 1
+                while j < bins.count, let next = bins[j], next.emotion == bin.emotion, (opacity(next) * 20).rounded() == level {
+                    j += 1
+                }
+                let rect = CGRect(
+                    x: CGFloat(i) * binWidth, y: track.minY, width: CGFloat(j - i) * binWidth, height: trackHeight)
+                ctx.fill(Path(rect), with: .color(MeetingMoodPalette.color(bin.emotion, scheme: scheme).opacity(level / 20)))
+                i = j
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
 
 /// Adaptive monospaced ruler + ink search-hit ticks.
 private struct TimeRulerCanvas: View, Equatable {

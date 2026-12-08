@@ -110,6 +110,11 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
     var channel: MeetingChannel
     var isOverlap: Bool
     var isProvisional: Bool
+    /// SenseVoice emotion for this turn (`happy`, `angry`, `sad`, `surprised`, `neutral`), or nil
+    /// when the turn was never analyzed. Absent in transcripts written before emotion tagging.
+    var emotion: String?
+    /// Model confidence for `emotion`, 0…1.
+    var emotionScore: Float?
 
     init(
         id: String = UUID().uuidString,
@@ -121,7 +126,9 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
         words: [MeetingWord] = [],
         channel: MeetingChannel = .mixed,
         isOverlap: Bool = false,
-        isProvisional: Bool = false
+        isProvisional: Bool = false,
+        emotion: String? = nil,
+        emotionScore: Float? = nil
     ) {
         self.id = id
         self.speakerId = speakerId
@@ -133,7 +140,12 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
         self.channel = channel
         self.isOverlap = isOverlap
         self.isProvisional = isProvisional
+        self.emotion = emotion
+        self.emotionScore = emotionScore
     }
+
+    /// The parsed emotion tag, ignoring values this build does not know.
+    var moodEmotion: MeetingEmotion? { emotion.flatMap(MeetingEmotion.init(rawValue:)) }
 }
 
 struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
@@ -2438,6 +2450,21 @@ enum SpeakerVoiceprintStore {
         }
     }
 
+    /// The embedding length a profile already uses (its centroid's, else its first sample's), or
+    /// nil for a profile with no voiceprint yet.
+    static func embeddingDimension(of entry: Entry) -> Int? {
+        if !entry.centroid.isEmpty { return entry.centroid.count }
+        return entry.samples.first(where: { !$0.embedding.isEmpty })?.embedding.count
+    }
+
+    /// True when `embedding` can join `entry` without mixing embedding spaces: a 192-d CAM++ vector
+    /// must never be averaged into (or compared with) a 256-d WeSpeaker voiceprint.
+    static func acceptsEmbedding(_ embedding: [Float], into entry: Entry) -> Bool {
+        guard !embedding.isEmpty else { return false }
+        guard let dim = embeddingDimension(of: entry) else { return true }
+        return dim == embedding.count
+    }
+
     static func recomputeCentroid(from samples: [VoiceSample]) -> [Float] {
         guard let dim = samples.first?.embedding.count, dim > 0 else { return [] }
         var sum = [Float](repeating: 0, count: dim)
@@ -2581,6 +2608,10 @@ enum SpeakerVoiceprintStore {
 
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            guard acceptsEmbedding(unit, into: entries[idx]) else {
+                Log.info("voiceprints: skipped a \(unit.count)-d sample for \(clean) (profile uses \(embeddingDimension(of: entries[idx]) ?? 0)-d)")
+                return entries
+            }
             var samples = entries[idx].samples
             if let mid = meetingId, let sid = speakerId,
                let dupIdx = samples.firstIndex(where: { $0.meetingId == mid && $0.speakerId == sid })
@@ -2738,6 +2769,10 @@ enum SpeakerVoiceprintStore {
         var entries = load(root: root)
         let index = entries.firstIndex(where: { $0.isSelfProfile })
             ?? entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame })
+        if let index, !acceptsEmbedding(unit, into: entries[index]) {
+            Log.info("voiceprints: skipped a \(unit.count)-d Voice ID sample (profile uses \(embeddingDimension(of: entries[index]) ?? 0)-d)")
+            return entries
+        }
         for i in entries.indices { entries[i].isSelf = nil }
         if let index {
             var samples = entries[index].samples
@@ -2791,6 +2826,7 @@ enum SpeakerVoiceprintStore {
         var entries = load(root: root)
         let result: SyncImportResult
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            guard acceptsEmbedding(unit, into: entries[idx]) else { return .rejected }
             var samples = entries[idx].samples
             if let dup = samples.firstIndex(where: { $0.id == sample.id }) {
                 if samples[dup].embedding == unit { return .alreadyPresent }

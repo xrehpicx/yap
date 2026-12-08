@@ -92,7 +92,7 @@ case "transcribe":
             fixes = transcript.fixes
             text = await Dictation.finalize(
                 from: raw, format: format, localPolish: localPolish, screen: screen, learned: learned,
-                acoustic: transcript.acoustic)
+                acoustic: transcript.acoustic, itn: loadedConfig.enableITN)
             timings.append((Date().timeIntervalSince(started) * 10_000).rounded() / 10)
         }
         if localPolish {
@@ -125,6 +125,7 @@ case "batch-eval":
     let format = !rest.contains("--raw")
     let localPolish = rest.contains("--polish")
     let useFDT = !rest.contains("--no-fdt")
+    let itn = rest.contains("--itn")
     let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
     runAsync {
         let transcriber = Transcriber(model: model, compute: compute)
@@ -159,7 +160,7 @@ case "batch-eval":
                 output["raw"] = transcript
                 output["text"] = await Dictation.finalize(
                     from: transcript, format: format, localPolish: localPolish, useFDT: useFDT,
-                    screen: screen, bundleIdentifier: bundleID)
+                    screen: screen, bundleIdentifier: bundleID, itn: itn)
                 output["formatMs"] = milliseconds(since: started)
             } else if let path = take["wav"] as? String {
                 if !loaded {
@@ -184,7 +185,7 @@ case "batch-eval":
                     let formatStarted = Date()
                     let text = await Dictation.finalize(
                         from: transcript.text, format: format, localPolish: localPolish, useFDT: useFDT,
-                        screen: screen, bundleIdentifier: bundleID)
+                        screen: screen, bundleIdentifier: bundleID, itn: itn)
                     output["formatMs"] = milliseconds(since: formatStarted)
                     fastest = min(fastest, milliseconds(since: started))
                     output["raw"] = transcript.text
@@ -396,9 +397,18 @@ case "meeting-finalize":
     // meeting-finalize --session <dir> [--asr id] [--diarizer id] [--lang auto|en|multilingual] [--include-dictation]
     let rest = Array(arguments.dropFirst())
     guard let sessionPath = value(of: "--session", in: rest) else {
-        fail("usage: meeting-finalize --session <dir> [--asr id] [--diarizer id]")
+        fail("usage: meeting-finalize --session <dir> [--asr id] [--diarizer id] [--denoise] [--emotion] [--embedder auto|campplus|wespeaker]")
     }
     var opts = MeetingFinalizer.Options()
+    // Opt-in Core ML enhancements follow the user's config; flags can force them for evals.
+    opts.applyEnhancements(from: Config.load())
+    if rest.contains("--denoise") { opts.denoiseBeforeTranscribe = true }
+    if rest.contains("--no-denoise") { opts.denoiseBeforeTranscribe = false }
+    if rest.contains("--emotion") { opts.emotionTagging = true }
+    if rest.contains("--no-emotion") { opts.emotionTagging = false }
+    if let embedder = value(of: "--embedder", in: rest) {
+        opts.speakerEmbedder = MeetingSpeakerEmbedderChoice(configValue: embedder)
+    }
     if let asrName = value(of: "--asr", in: rest), let asr = MeetingASREngineID(rawValue: asrName) {
         opts.asrEngine = asr
     }
@@ -630,6 +640,7 @@ case "meeting":
             opts.diarizerEngine = MeetingDiarizerID(rawValue: cfg.meetingDiarizer) ?? .nemotron3Rolling
             opts.languageMode = cfg.meetingLanguage
             opts.excludeDictationSpans = cfg.meetingExcludeDictation
+            opts.applyEnhancements(from: cfg)
             for dir in dirs {
                 _ = try await MeetingFinalizer.finalizeSession(at: dir, options: opts) { msg in Log.info(msg) }
                 recovered.append(dir.lastPathComponent)

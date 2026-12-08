@@ -454,3 +454,82 @@ enum MeetingTimelineSearch {
         return idx > 0 ? idx : nil
     }
 }
+
+// MARK: - Mood ribbon
+
+/// One column of the Mood ribbon: the mood that dominates a slice of time and how strongly.
+struct MeetingMoodBin: Equatable {
+    let start: Double
+    let end: Double
+    let emotion: MeetingEmotion
+    /// 0…1: how much of the bin the mood covers, weighted by model confidence.
+    let intensity: Double
+}
+
+/// Pure helpers behind the Mood ribbon (bins, hit-testing, counts) so they stay unit-testable.
+enum MeetingMoodTimeline {
+    /// Calm turns count for less than expressive ones so a single heated exchange still shows.
+    static let neutralWeight = 0.35
+
+    static func hasMood(_ segments: [MeetingSegment]) -> Bool {
+        segments.contains { $0.moodEmotion != nil }
+    }
+
+    /// Number of turns tagged with an expressive (non-calm) mood.
+    static func expressiveCount(_ segments: [MeetingSegment]) -> Int {
+        segments.reduce(0) { $0 + (($1.moodEmotion?.isExpressive ?? false) ? 1 : 0) }
+    }
+
+    /// Splits `[viewStart, viewStart + viewSpan]` into `binCount` columns and picks each column's
+    /// dominant mood (overlap × confidence). Columns with no tagged speech are nil.
+    static func bins(
+        segments: [MeetingSegment],
+        viewStart: Double,
+        viewSpan: Double,
+        binCount: Int
+    ) -> [MeetingMoodBin?] {
+        guard binCount > 0, viewSpan > 0 else { return [] }
+        let width = viewSpan / Double(binCount)
+        var weights = [[Double]](repeating: [Double](repeating: 0, count: MeetingEmotion.allCases.count), count: binCount)
+        let order = Dictionary(uniqueKeysWithValues: MeetingEmotion.allCases.enumerated().map { ($1, $0) })
+        let viewEnd = viewStart + viewSpan
+        for seg in segments {
+            guard let emotion = seg.moodEmotion, seg.end > viewStart, seg.start < viewEnd else { continue }
+            let score = Double(max(0, min(1, seg.emotionScore ?? 0.6)))
+            let weight = score * (emotion.isExpressive ? 1 : neutralWeight)
+            let first = max(0, Int((max(seg.start, viewStart) - viewStart) / width))
+            let last = min(binCount - 1, Int((min(seg.end, viewEnd) - viewStart) / width))
+            guard first <= last, let slot = order[emotion] else { continue }
+            for b in first...last {
+                let b0 = viewStart + Double(b) * width
+                let overlap = min(seg.end, b0 + width) - max(seg.start, b0)
+                if overlap > 0 { weights[b][slot] += overlap / width * weight }
+            }
+        }
+        return weights.enumerated().map { b, w in
+            guard let best = w.indices.max(by: { w[$0] < w[$1] }), w[best] > 0 else { return nil }
+            let emotion = MeetingEmotion.allCases[best]
+            let raw = emotion.isExpressive ? w[best] : w[best] / neutralWeight
+            return MeetingMoodBin(
+                start: viewStart + Double(b) * width,
+                end: viewStart + Double(b + 1) * width,
+                emotion: emotion,
+                intensity: min(1, raw))
+        }
+    }
+
+    /// The tagged turn at `time` (expressive turns win over calm ones), within `tolerance` seconds.
+    static func segment(at time: Double, in segments: [MeetingSegment], tolerance: Double = 0) -> MeetingSegment? {
+        let hits = segments.filter {
+            $0.moodEmotion != nil && time >= $0.start - tolerance && time <= $0.end + tolerance
+        }
+        func distance(_ s: MeetingSegment) -> Double { max(0, s.start - time, time - s.end) }
+        return hits.max { a, b in
+            let ea = a.moodEmotion?.isExpressive == true ? 1 : 0
+            let eb = b.moodEmotion?.isExpressive == true ? 1 : 0
+            if ea != eb { return ea < eb }
+            if distance(a) != distance(b) { return distance(a) > distance(b) }
+            return (a.emotionScore ?? 0) < (b.emotionScore ?? 0)
+        }
+    }
+}

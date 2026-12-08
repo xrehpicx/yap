@@ -663,3 +663,118 @@ final class FormatterTests: XCTestCase {
         XCTAssertLessThan(perCall, 2)
     }
 }
+
+// MARK: - Inverse text normalization (FluidAudio TextNormalizer)
+
+final class InverseTextNormalizationTests: XCTestCase {
+    private func assertITN(_ input: String, _ expected: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(InverseTextNormalization.apply(input), expected, file: file, line: line)
+    }
+
+    func testCurrencyBecomesWrittenForm() {
+        assertITN("five dollars and fifty cents", "$5.50")
+        assertITN("It cost five dollars and fifty cents.", "It cost $5.50.")
+        assertITN("We raised two point five million dollars.", "We raised $2.5 million.")
+    }
+
+    func testDatesGetMonthCapitalAndYearComma() {
+        assertITN("january fifth twenty twenty five", "January 5, 2025")
+        assertITN("The launch is on January fifth twenty twenty five.", "The launch is on January 5, 2025.")
+    }
+
+    func testPercentagesClocksAndBigNumbers() {
+        assertITN("We grew twenty five percent this quarter.", "We grew 25% this quarter.")
+        assertITN("Meet at three thirty p.m. tomorrow.", "Meet at 3:30 p.m. tomorrow.")
+        assertITN("There were one thousand two hundred people.", "There were 1200 people.")
+        assertITN("I need forty two widgets.", "I need 42 widgets.")
+    }
+
+    func testEverydaySmallNumbersStayWords() {
+        assertITN("One of them said no one knows.", "One of them said no one knows.")
+        assertITN("I have two kids and three dogs.", "I have two kids and three dogs.")
+    }
+
+    func testOrdinalsOutsideDatesStayWords() {
+        assertITN("First of all, the second option is better.", "First of all, the second option is better.")
+        assertITN("Give me a second and I'll check the third one.", "Give me a second and I'll check the third one.")
+    }
+
+    func testNeverManglesCodeFilesOrURLs() {
+        let untouched = [
+            "Open App.swift and fix the bug.",
+            "Visit https://example.com/one-two now.",
+            "Call useState in the component.",
+            "Send it to raj@example.com, please.",
+            "Set `max_retries` to five.",
+            "Rename config_v2.json before the release.",
+            "Run npm install in ~/projects/yap first.",
+        ]
+        for text in untouched { assertITN(text, text) }
+        // Numbers next to protected tokens still convert, the tokens themselves do not move.
+        assertITN("Bump app_version.json by twenty five percent", "Bump app_version.json by 25%")
+        assertITN("Set max_retries to forty two in App.swift.", "Set max_retries to 42 in App.swift.")
+    }
+
+    func testSpokenOperatorsAndVersionsStayReadable() {
+        assertITN("Plus one to that idea.", "Plus one to that idea.")
+        assertITN("The point is we ship.", "The point is we ship.")
+        assertITN("Version one point two point three ships today.", "Version 1.2.3 ships today.")
+        // In the full pipeline Yap's digit rules run first, so room numbers never read as clocks.
+        XCTAssertEqual(
+            Dictation.text(from: "Meet me in room four oh four.", format: true, useFDT: false, screen: nil, itn: true),
+            "Meet me in room 404.")
+    }
+
+    func testMaskingRoundTripsProtectedTokens() {
+        let input = "Ping @raj about src/Formatter.swift, twenty five times."
+        let (masked, restore) = InverseTextNormalization.maskProtectedSpans(in: input)
+        XCTAssertFalse(masked.contains("src/Formatter.swift"))
+        XCTAssertFalse(masked.contains("@raj"))
+        var restored = masked
+        for (sentinel, original) in restore { restored = restored.replacingOccurrences(of: String(sentinel), with: original) }
+        XCTAssertEqual(restored, input)
+    }
+
+    func testFastPathSkipsTextWithoutNumberWords() {
+        XCTAssertFalse(InverseTextNormalization.needsNormalization("Hey, how's it going? Let's ship it."))
+        XCTAssertFalse(InverseTextNormalization.needsNormalization("The period of time was long."))
+        XCTAssertTrue(InverseTextNormalization.needsNormalization("twenty-five apples"))
+        XCTAssertTrue(InverseTextNormalization.needsNormalization("It's due March third."))
+        let text = "Hey, how's it going? Let's ship it."
+        assertITN(text, text)
+    }
+
+    func testDictationPipelineRunsITNOnlyWhenEnabled() {
+        let raw = "It cost five dollars and fifty cents."
+        XCTAssertEqual(Dictation.text(from: raw, format: true, useFDT: false, screen: nil, itn: true), "It cost $5.50.")
+        XCTAssertEqual(Dictation.text(from: raw, format: true, useFDT: false, screen: nil, itn: false), raw)
+        // Raw mode (format off) never normalizes, even if asked to.
+        XCTAssertEqual(Dictation.text(from: raw, format: false, useFDT: false, screen: nil, itn: true), raw)
+    }
+
+    func testConfigEnablesITNByDefaultAndDecodesBackwardCompatibly() throws {
+        XCTAssertTrue(Config().enableITN)
+        let legacy = try JSONDecoder().decode(Config.self, from: Data(#"{"hotkey": "fn"}"#.utf8))
+        XCTAssertTrue(legacy.enableITN)
+        let off = try JSONDecoder().decode(Config.self, from: Data(#"{"enableITN": false}"#.utf8))
+        XCTAssertFalse(off.enableITN)
+        let bad = try JSONDecoder().decode(Config.self, from: Data(#"{"enableITN": "nope", "history": false}"#.utf8))
+        XCTAssertTrue(bad.enableITN)
+        XCTAssertFalse(bad.history, "a malformed ITN key must not wipe unrelated settings")
+    }
+
+    func testAddsEssentiallyNoLatency() {
+        InverseTextNormalization.warmUp()
+        let texts = [
+            "Okay so I think we refactor the authentication middleware first, then move the session store.",
+            "It cost five dollars and fifty cents and we grew twenty five percent since January fifth.",
+        ]
+        for text in texts {
+            let started = Date()
+            for _ in 0..<200 { _ = InverseTextNormalization.apply(text) }
+            let perCall = Date().timeIntervalSince(started) / 200 * 1000
+            print("ITN: \(String(format: "%.3f", perCall)) ms per call for \(text.count) characters")
+            XCTAssertLessThan(perCall, 3)
+        }
+    }
+}

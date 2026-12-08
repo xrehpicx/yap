@@ -7,6 +7,21 @@ enum CompanionRailTab: String, Sendable {
     case notes
 }
 
+/// Hands model-download progress from a background task back to the store on the main queue.
+final class EnhancementModelStateSink: @unchecked Sendable {
+    private weak var store: AppStore?
+
+    init(store: AppStore) { self.store = store }
+
+    func post(_ model: MeetingEnhancementModel, _ state: MeetingEnhancementModelState, onlyWhileDownloading: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let store = self?.store else { return }
+            if onlyWhileDownloading && !store.enhancementModelState(model).isDownloading { return }
+            store.enhancementModels[model] = state
+        }
+    }
+}
+
 /// Observable bridge between `AppDelegate` and the native macOS window.
 /// Used exclusively on the main thread, matching `AppDelegate` and `HUDModel`.
 final class AppStore: ObservableObject {
@@ -136,6 +151,9 @@ final class AppStore: ObservableObject {
     @Published var meetingModelsReady: Bool = MeetingModelsSetup.isReady
     @Published var isSettingUpMeetingModels: Bool = false
     @Published var meetingSetupMessage: String? = nil
+    /// Download state of the optional meeting enhancement models (Mood, LocalVQE, CAM++).
+    @Published var enhancementModels: [MeetingEnhancementModel: MeetingEnhancementModelState] =
+        AppStore.diskEnhancementModelStates()
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
     @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
@@ -832,6 +850,35 @@ final class AppStore: ObservableObject {
             }
         }
         loginItemEnabled = LoginItem.isEnabled
+    }
+
+    static func diskEnhancementModelStates() -> [MeetingEnhancementModel: MeetingEnhancementModelState] {
+        var out: [MeetingEnhancementModel: MeetingEnhancementModelState] = [:]
+        for model in MeetingEnhancementModel.allCases {
+            out[model] = model.isCached ? .ready : .notDownloaded
+        }
+        return out
+    }
+
+    func enhancementModelState(_ model: MeetingEnhancementModel) -> MeetingEnhancementModelState {
+        enhancementModels[model] ?? .notDownloaded
+    }
+
+    /// One-click download for an optional meeting model; progress and errors show inline.
+    func downloadEnhancementModel(_ model: MeetingEnhancementModel) {
+        let current = enhancementModelState(model)
+        guard !current.isDownloading, !current.isReady else { return }
+        enhancementModels[model] = .downloading(0)
+        let sink = EnhancementModelStateSink(store: self)
+        Task.detached(priority: .utility) {
+            do {
+                try await model.download { fraction in sink.post(model, .downloading(fraction), onlyWhileDownloading: true) }
+                sink.post(model, model.isCached ? .ready : .failed("Download incomplete"))
+            } catch {
+                Log.info("settings: \(model.displayName) download failed: \(error.localizedDescription)")
+                sink.post(model, .failed(error.localizedDescription))
+            }
+        }
     }
 
     func updateConfig(_ mutate: (inout Config) -> Void) {
@@ -3473,13 +3520,13 @@ private struct SettingsView: View {
         SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
-        SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections", category: .dictation),
+        SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections numbers digits dates currency dollars percent itn inverse text normalization", category: .dictation),
         SearchEntry(id: "dictation-voice-commands", sectionID: "voicecommands", title: "Voice commands", keywords: "voice command trigger phrase send message submit return shortcut undo clear", category: .dictation),
         SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
         SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
-        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker", category: .meetings),
+        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder", category: .meetings),
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
@@ -3767,6 +3814,40 @@ private struct SettingsView: View {
             } label: {
                 Text("Speaker diarization models")
                 Text("NVIDIA Nemotron 3 + WeSpeaker voiceprints run locally on this Mac.")
+            }
+
+            Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
+                Text("Show the mood of each turn on the timeline")
+                Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")
+            }
+            if store.config.meetingEmotionHeatmap {
+                enhancementModelRow(.senseVoice, title: "Mood model")
+            }
+
+            Toggle(isOn: enhancementBinding(\.meetingDenoiseBeforeTranscribe, model: .localVqe)) {
+                Text("Clean noisy room audio before transcribing (LocalVQE)")
+                Text("Removes hum, echo, and reverb before finding speakers and words. Your recording stays untouched.")
+            }
+            if store.config.meetingDenoiseBeforeTranscribe {
+                enhancementModelRow(.localVqe, title: "Noise cleanup model")
+            }
+
+            Picker(selection: Binding(
+                get: { MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) },
+                set: { choice in
+                    store.updateConfig { $0.meetingSpeakerEmbedder = choice.rawValue }
+                    if choice == .campplus { store.downloadEnhancementModel(.campPlus) }
+                }
+            )) {
+                Text("Auto").tag(MeetingSpeakerEmbedderChoice.auto)
+                Text("CAM++ + WeSpeaker").tag(MeetingSpeakerEmbedderChoice.campplus)
+                Text("WeSpeaker only").tag(MeetingSpeakerEmbedderChoice.wespeaker)
+            } label: {
+                Text("Speaker matching in long meetings")
+                Text("CAM++ double-checks who is who across 10-minute slices. Saved Voice IDs are not affected.")
+            }
+            if MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) != .wespeaker {
+                enhancementModelRow(.campPlus, title: "CAM++ speaker model", optional: true)
             }
 
             Toggle(isOn: binding(\.ambientEnabled)) {
@@ -4086,6 +4167,11 @@ private struct SettingsView: View {
                 Text("Tidy up what I say")
                 Text("Drops filler words, follows “new line” and “scratch that”, and numbers spoken lists.")
             }
+            Toggle(isOn: binding(\.enableITN)) {
+                Text("Write amounts and dates as digits")
+                Text("“Five dollars and fifty cents” becomes $5.50. Code, file names, and links stay as you said them.")
+            }
+            .disabled(!store.config.format)
             Toggle(isOn: binding(\.localPolish)) {
                 Text("Polish & format with local AI")
                 Text(localPolishNote)
@@ -4486,6 +4572,55 @@ private struct SettingsView: View {
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    }
+
+    /// A toggle that also fetches its model the first time it is switched on.
+    private func enhancementBinding(
+        _ keyPath: WritableKeyPath<Config, Bool>, model: MeetingEnhancementModel
+    ) -> Binding<Bool> {
+        Binding(
+            get: { store.config[keyPath: keyPath] },
+            set: { value in
+                store.updateConfig { $0[keyPath: keyPath] = value }
+                if value { store.downloadEnhancementModel(model) }
+            }
+        )
+    }
+
+    /// Inline status for an optional meeting model: nothing once it is ready.
+    @ViewBuilder
+    private func enhancementModelRow(
+        _ model: MeetingEnhancementModel, title: String, optional: Bool = false
+    ) -> some View {
+        let state = store.enhancementModelState(model)
+        if !state.isReady {
+            LabeledContent {
+                switch state {
+                case .downloading(let fraction):
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(fraction > 0.01 ? "Downloading \(Int((fraction * 100).rounded()))%" : "Downloading…")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                case .failed:
+                    Button("Try Again") { store.downloadEnhancementModel(model) }
+                        .buttonStyle(MatteButtonStyle())
+                default:
+                    Button("Download") { store.downloadEnhancementModel(model) }
+                        .buttonStyle(MatteButtonStyle())
+                }
+            } label: {
+                Text(title)
+                if case .failed(let message) = state {
+                    Text("Download failed: \(message)")
+                } else {
+                    Text(optional
+                        ? "\(model.displayName) runs on this Mac. Until it’s downloaded, WeSpeaker is used."
+                        : "\(model.displayName) runs on this Mac. Until it’s downloaded, meetings finish without it.")
+                }
+            }
+        }
     }
 
     private func binding(_ keyPath: WritableKeyPath<Config, Bool>) -> Binding<Bool> {

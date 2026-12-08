@@ -844,11 +844,11 @@ enum Dictation {
     static func text(
         from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
         inlineCode: Bool? = nil, learned: LearnedRules? = nil, bundleIdentifier: String? = nil,
-        acoustic: [String: Float] = [:]
+        acoustic: [String: Float] = [:], itn: Bool = false
     ) -> String {
         process(
             from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: inlineCode,
-            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic
+            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic, itn: itn
         ).text
     }
 
@@ -856,7 +856,7 @@ enum Dictation {
     static func process(
         from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
         inlineCode: Bool? = nil, learned: LearnedRules? = nil, bundleIdentifier: String? = nil,
-        acoustic: [String: Float] = [:]
+        acoustic: [String: Float] = [:], itn: Bool = false
     ) -> (text: String, learned: LearnedOutcome) {
         var text = transcript
         if format {
@@ -874,6 +874,12 @@ enum Dictation {
                 text = Formatter.tidy(text)
             }
             text = Vocabulary.unifyWithinNote(text)
+            // 4) Inverse text normalization ("five dollars and fifty cents" → "$5.50"): a native FST
+            //    pass (~0.1 ms, skipped outright when no number/date/currency word is present) that
+            //    masks code identifiers, file names, and URLs so they come through untouched.
+            if itn {
+                text = InverseTextNormalization.apply(text)
+            }
         }
         if let screen {
             text = Vocabulary.snapPaths(text, to: screen.filePaths)
@@ -899,23 +905,24 @@ enum Dictation {
     static func finalize(
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
         screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
-        learned: LearnedRules? = nil, acoustic: [String: Float] = [:]
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false
     ) async -> String {
         await finalizeDetailed(
             from: transcript, format: format, localPolish: localPolish, useFDT: useFDT, screen: screen,
-            bundleIdentifier: bundleIdentifier, inlineCode: inlineCode, learned: learned, acoustic: acoustic
+            bundleIdentifier: bundleIdentifier, inlineCode: inlineCode, learned: learned, acoustic: acoustic,
+            itn: itn
         ).text
     }
 
     static func finalizeDetailed(
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
         screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
-        learned: LearnedRules? = nil, acoustic: [String: Float] = [:]
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false
     ) async -> Output {
         let wantsInlineCode = inlineCode ?? screen?.supportsInlineCode ?? false
         let processed = Self.process(
             from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode,
-            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic)
+            learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic, itn: itn)
         var text = processed.text
         var trace = DictationTrace(rawBeforePolish: nil, learned: processed.learned)
         guard localPolish else { return Output(text: text, trace: trace) }

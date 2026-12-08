@@ -181,6 +181,13 @@ final class WindowPreviewTests: XCTestCase {
                 store.previewTranscriptSearch = "pricing"
                 store.setPreviewMeeting(doc: doc, notes: "", moments: Self.longMeetingMoments(doc))
             }),
+            // SenseVoice mood tags: the Mood ribbon under the ruler, hovering a heated turn.
+            ("home-meeting-review-mood", CGSize(width: 820, height: 540), { store in
+                let doc = Self.moodReviewDoc()
+                store.previewAudioState = Self.previewAudio(duration: 600, currentTime: 212)
+                store.previewTimeline = MeetingTimelinePreviewState(hoverTime: 262, hoverSpeakerId: "SPEAKER_01")
+                store.setPreviewMeeting(doc: doc, notes: "")
+            }),
             // Same meeting at Fit: folded minor speakers, overview strip, calm sound runs.
             ("home-meeting-review-long-fit", CGSize(width: 820, height: 600), { store in
                 let doc = Self.longMeetingDoc()
@@ -318,6 +325,15 @@ final class WindowPreviewTests: XCTestCase {
                     deviceId: "6f1d2c3b-0000-4000-8000-000000000001", displayName: "Studio Mac",
                     staticPublicKey: Data(repeating: 7, count: 32), signingPublicKey: Data(repeating: 8, count: 32),
                     lastSeenAt: "2026-12-07T10:00:00Z", trustedAt: "2026-12-01T10:00:00Z")]
+            }),
+            // Mood + LocalVQE switched on: one model downloading, one ready; CAM++ waiting.
+            ("settings-meetings-enhancements", CGSize(width: 680, height: 820), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .meetings
+                store.config.meetingEmotionHeatmap = true
+                store.config.meetingDenoiseBeforeTranscribe = true
+                store.config.meetingSpeakerEmbedder = "campplus"
+                store.enhancementModels = [.senseVoice: .downloading(0.42), .localVqe: .ready, .campPlus: .notDownloaded]
             }),
             ("settings-ai", CGSize(width: 680, height: 480), { store in
                 store.selectedTab = .settings
@@ -506,6 +522,8 @@ final class WindowPreviewTests: XCTestCase {
         config.replacements = ["clod code": "Claude Code"]
 
         let store = AppStore(config: config, state: state)
+        // Previews never depend on which optional models this Mac happens to have downloaded.
+        store.enhancementModels = [.senseVoice: .notDownloaded, .localVqe: .notDownloaded, .campPlus: .ready]
         store.showOnboarding = false
         store.fnKeyFree = true
         store.phaseLabel = "Ready"
@@ -667,6 +685,42 @@ final class WindowPreviewTests: XCTestCase {
             .enumerated().map { i, item in
                 MeetingMoment(id: "long-m\(i)", timestampSeconds: item.0, userNote: item.1, createdAt: "2026-12-07T10:00:00Z")
             }
+    }
+
+    /// A 10-minute call with mood tags: a calm start, a heated pricing debate, an upbeat close.
+    static func moodReviewDoc() -> MeetingTranscriptDocument {
+        let turns: [(String, String, Double, Double, String, String, Float)] = [
+            ("SPEAKER_01", "Priya", 4, 38, "Okay, let's start with where launch prep stands this week.", "neutral", 0.82),
+            ("YOU", "Alex", 42, 80, "Docs are done and the onboarding flow finally feels right.", "happy", 0.74),
+            ("SPEAKER_01", "Priya", 84, 120, "That's great. The demo video came out really well too.", "happy", 0.81),
+            ("YOU", "Alex", 126, 168, "Pricing is where I'm stuck. Three tiers just confuses people.", "neutral", 0.66),
+            ("SPEAKER_01", "Priya", 172, 214, "We can't drop the middle tier a week before launch. No way.", "angry", 0.77),
+            ("YOU", "Alex", 218, 250, "We've had this exact argument three times now!", "angry", 0.88),
+            ("SPEAKER_01", "Priya", 254, 290, "Because nobody has shown me the conversion numbers yet.", "angry", 0.71),
+            ("YOU", "Alex", 300, 344, "Fair. Honestly I'm worried we're shipping something half-baked.", "sad", 0.63),
+            ("SPEAKER_01", "Priya", 350, 392, "Let's pull the funnel data tonight and decide tomorrow.", "neutral", 0.79),
+            ("YOU", "Alex", 400, 436, "Wait, signups doubled after the beta email? I didn't know that.", "surprised", 0.84),
+            ("SPEAKER_01", "Priya", 440, 492, "Yes! Forty percent of them came from the waitlist.", "happy", 0.86),
+            ("YOU", "Alex", 498, 552, "Then two tiers it is. This is going to be a great launch.", "happy", 0.9),
+            ("SPEAKER_01", "Priya", 556, 590, "I'll send the revised deck before Friday.", "neutral", 0.75),
+        ]
+        return MeetingTranscriptDocument(
+            id: "preview-mood",
+            title: "Pricing & Launch Plan",
+            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600)),
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "Alex", isYou: true, totalSpeakingSeconds: 280, turnCount: 6, wordCount: 640),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Priya", totalSpeakingSeconds: 290, turnCount: 7, wordCount: 700),
+            ],
+            segments: turns.map {
+                MeetingSegment(
+                    speakerId: $0.0, speakerLabel: $0.1, start: $0.2, end: $0.3, text: $0.4,
+                    channel: $0.0 == "YOU" ? .mic : .system, emotion: $0.5, emotionScore: $0.6)
+            },
+            metrics: MeetingQualityMetadata(durationSeconds: 600, wordCount: 1340, speakerCount: 2))
     }
 
     private static func sampleReviewDoc(id: String) -> MeetingTranscriptDocument {
