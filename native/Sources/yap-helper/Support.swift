@@ -184,6 +184,10 @@ struct Config: Codable, Equatable {
     /// Log extra detail, including the words picked from the screen. Off by default.
     var debug = false
     var replacements: [String: String] = [:]
+    /// Enable trailing spoken voice commands (e.g. "send message" presses Return automatically).
+    var voiceCommandsEnabled = true
+    /// User-configurable spoken voice commands triggered at the end of a dictation take.
+    var voiceCommands: [VoiceCommandRule] = VoiceCommandRule.defaults
     /// Automatically detect Online Call vs Room Mic (captures call audio while ignoring music/media apps).
     var meetingCaptureAuto = true
     /// Meeting recording capture mode when `meetingCaptureAuto` is off ("dual-channel" = mic + system audio, "single-mic" = room meeting).
@@ -266,6 +270,8 @@ struct Config: Codable, Equatable {
         vocabulary = decode([String].self, forKey: .vocabulary, default: vocabulary)
         debug = decode(Bool.self, forKey: .debug, default: debug)
         replacements = decode([String: String].self, forKey: .replacements, default: replacements)
+        voiceCommandsEnabled = decode(Bool.self, forKey: .voiceCommandsEnabled, default: voiceCommandsEnabled)
+        voiceCommands = decode([VoiceCommandRule].self, forKey: .voiceCommands, default: voiceCommands)
         meetingCaptureAuto = decode(Bool.self, forKey: .meetingCaptureAuto, default: meetingCaptureAuto)
         meetingCaptureMode = decode(MeetingCaptureMode.self, forKey: .meetingCaptureMode, default: meetingCaptureMode)
         meetingLanguage = decode(MeetingLanguageMode.self, forKey: .meetingLanguage, default: meetingLanguage)

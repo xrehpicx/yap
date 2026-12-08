@@ -3077,6 +3077,9 @@ private struct SettingsView: View {
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
+    @State private var newVoiceCommandPhrase = ""
+    @State private var newVoiceCommandAction: VoiceCommandRule.Action = .pressReturn
+    @State private var newVoiceCommandShortcut = ""
     @State private var showMoreModels = false
     @State private var searchQuery = ""
     @State private var confirmForgetAllLearned = false
@@ -3107,6 +3110,7 @@ private struct SettingsView: View {
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
         SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections", category: .dictation),
+        SearchEntry(id: "dictation-voice-commands", sectionID: "voicecommands", title: "Voice commands", keywords: "voice command trigger phrase send message submit return shortcut undo clear", category: .dictation),
         SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
         SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
@@ -3167,6 +3171,7 @@ private struct SettingsView: View {
                                 if ids.contains("hotkey") { hotkeySection.id("hotkey") }
                                 if ids.contains("model") { modelSection.id("model") }
                                 if ids.contains("text") { textSection.id("text") }
+                                if ids.contains("voicecommands") { voiceCommandsSection.id("voicecommands") }
                                 if ids.contains("autosend") { autoSendSection.id("autosend") }
                                 if ids.contains("learned") { learnedSection.id("learned") }
                                 if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
@@ -3186,6 +3191,7 @@ private struct SettingsView: View {
                                 modelSection.id("model")
                             case .dictation:
                                 textSection.id("text")
+                                voiceCommandsSection.id("voicecommands")
                                 autoSendSection.id("autosend")
                             case .vocabulary:
                                 if showsLearnedSection { learnedSection.id("learned") }
@@ -3781,6 +3787,121 @@ private struct SettingsView: View {
                 Text("Saved on this Mac only.")
             }
         }
+    }
+
+    private var voiceCommandsSection: some View {
+        Section {
+            Toggle(isOn: binding(\.voiceCommandsEnabled)) {
+                Text("Enable voice commands")
+                Text("Say a trigger phrase at the end of a dictation (e.g. “send message”) to trigger an action instead of typing it.")
+            }
+
+            if store.config.voiceCommandsEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        TextField("Phrase", text: $newVoiceCommandPhrase, prompt: Text("When Yap hears at end (e.g. send message)"))
+                            .labelsHidden()
+                            .onSubmit { addVoiceCommand() }
+
+                        Picker("Action", selection: $newVoiceCommandAction) {
+                            ForEach(VoiceCommandRule.Action.allCases, id: \.self) { action in
+                                Text(action.label).tag(action)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+
+                        Button("Add") { addVoiceCommand() }
+                            .disabled(!canAddVoiceCommand)
+                    }
+
+                    if newVoiceCommandAction == .keyCombo {
+                        HStack(spacing: 8) {
+                            Text("Shortcut:")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            TextField("Shortcut", text: $newVoiceCommandShortcut, prompt: Text("e.g. cmd+return, cmd+shift+p, tab"))
+                                .labelsHidden()
+                                .onSubmit { addVoiceCommand() }
+                        }
+                    }
+                }
+
+                ForEach(store.config.voiceCommands) { rule in
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: Binding(
+                            get: { rule.enabled },
+                            set: { enabled in
+                                store.updateConfig { cfg in
+                                    if let idx = cfg.voiceCommands.firstIndex(where: { $0.id == rule.id }) {
+                                        cfg.voiceCommands[idx].enabled = enabled
+                                    }
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.checkbox)
+
+                        Text("“\(rule.phrase)”")
+                            .foregroundStyle(rule.enabled ? .primary : .secondary)
+                            .lineLimit(1)
+
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+
+                        Text(rule.action == .keyCombo && !(rule.shortcut ?? "").isEmpty
+                            ? (rule.shortcut ?? rule.action.label)
+                            : rule.action.label)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        RemoveButton(label: "Remove \(rule.phrase)") {
+                            store.updateConfig { cfg in
+                                cfg.voiceCommands.removeAll { $0.id == rule.id }
+                            }
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Voice Commands")
+        } footer: {
+            footnote("Matches only at the end of a dictation (or spoken on its own) so phrases inside normal sentences stay untouched.")
+        }
+    }
+
+    private var canAddVoiceCommand: Bool {
+        let phrase = newVoiceCommandPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phrase.isEmpty else { return false }
+        if newVoiceCommandAction == .keyCombo {
+            return ShortcutKeyParser.parse(newVoiceCommandShortcut) != nil
+        }
+        return true
+    }
+
+    private func addVoiceCommand() {
+        let phrase = newVoiceCommandPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phrase.isEmpty else { return }
+        let shortcut = newVoiceCommandAction == .keyCombo
+            ? newVoiceCommandShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        if newVoiceCommandAction == .keyCombo, ShortcutKeyParser.parse(shortcut) == nil { return }
+
+        store.updateConfig { cfg in
+            cfg.voiceCommands.removeAll { $0.phrase.caseInsensitiveCompare(phrase) == .orderedSame }
+            cfg.voiceCommands.append(VoiceCommandRule(
+                phrase: phrase,
+                action: newVoiceCommandAction,
+                shortcut: shortcut,
+                enabled: true
+            ))
+        }
+        newVoiceCommandPhrase = ""
+        newVoiceCommandShortcut = ""
     }
 
     private var autoSendSection: some View {

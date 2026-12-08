@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 /// Cleans up Parakeet's output with plain text rules: spoken commands, filler words, false
 /// starts and spoken lists. Parakeet already punctuates, capitalizes and writes most numbers, so
@@ -2243,6 +2244,323 @@ enum Formatter {
         }
         if slashRouteRegex.firstMatch(in: core, range: range) != nil { return true }
         if cliFlagRegex.firstMatch(in: core, range: range) != nil { return true }
+        return false
+    }
+
+    // MARK: - Context-aware mid-sentence insertion formatting
+
+    struct InsertionPlan: Equatable, Sendable {
+        /// Contextualized text with casing & trailing punctuation fitted to the surrounding
+        /// sentence (no synthetic leading/trailing glue spaces — used for History & EditObserver).
+        let text: String
+        /// Exact payload to paste into the focused field (includes any required leading/trailing
+        /// glue space and omits redundant spaces before existing whitespace or punctuation).
+        let pasteText: String
+    }
+
+    /// Fits dictated `input` into the surrounding `context` at the caret (or active selection) so
+    /// mid-sentence insertions don't add standalone capitalization, unwanted periods, or broken
+    /// spacing. Returns unchanged standalone formatting when `context` is `nil` or empty.
+    static func fitIntoContext(
+        _ input: String,
+        context: InsertionContext?,
+        screen: ScreenVocabulary? = nil,
+        trailingSpace: Bool = true,
+        pressReturn: Bool = false
+    ) -> InsertionPlan {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            return InsertionPlan(text: "", pasteText: "")
+        }
+        guard let context, !context.isEmpty else {
+            let paste = (trailingSpace && !pressReturn) ? text + " " : text
+            return InsertionPlan(text: text, pasteText: paste)
+        }
+
+        let beforeLine = String(context.before.split(separator: "\n", omittingEmptySubsequences: false).last ?? "")
+        let beforeTrimmed = beforeLine.trimmingCharacters(in: .whitespaces)
+        let afterLine = String(context.after.split(separator: "\n", omittingEmptySubsequences: false).first ?? "")
+        let afterTrimmed = afterLine.trimmingCharacters(in: .whitespaces)
+
+        let isMidSentenceBefore = isMidSentence(beforeTrimmed: beforeTrimmed)
+        let continuesSentenceAfter = continuesSentence(afterTrimmed: afterTrimmed, isMidSentenceBefore: isMidSentenceBefore)
+        let isMultilineOrList = text.contains("\n") || text.hasPrefix("- ") || text.hasPrefix("1. ")
+
+        // 1) Leading capitalization: when inserting mid-sentence, lowercase sentence-initial cap
+        //    unless the first word is "I", an acronym/camelCase/code token, a screen-context term,
+        //    or a proper noun.
+        if isMidSentenceBefore, !isMultilineOrList, let firstChar = text.first, firstChar.isUppercase {
+            let firstWord = leadingWordToken(in: text)
+            if !firstWord.isEmpty, !shouldKeepLeadingCapital(firstWord, in: text, screen: screen) {
+                text = firstChar.lowercased() + text.dropFirst()
+            }
+        }
+
+        // 2) Trailing punctuation: strip auto-added trailing period (or duplicate punctuation) when
+        //    inserting into an existing sentence or right before existing punctuation.
+        if !isMultilineOrList {
+            text = adjustTrailingPunctuationForContext(
+                text,
+                afterTrimmed: afterTrimmed,
+                isMidSentenceBefore: isMidSentenceBefore,
+                continuesSentenceAfter: continuesSentenceAfter,
+                beforeLine: beforeLine
+            )
+        }
+
+        // 3) Smart boundary spacing (leading + trailing glue).
+        let leadingGlue: String = {
+            guard let lastBefore = context.before.last else { return "" }
+            if lastBefore.isWhitespace { return "" }
+            if "([{\"“'‘/\\-–—@#$~`".contains(lastBefore) { return "" }
+            if let firstIns = text.first, firstIns.isWhitespace || ".,;:!?)]}”’'\"".contains(firstIns) {
+                return ""
+            }
+            return " "
+        }()
+
+        let trailingGlue: String = {
+            guard !pressReturn else { return "" }
+            if let firstAfter = context.after.first {
+                if firstAfter.isWhitespace { return "" }
+                if ".,;:!?)]}”’'\"-–—/".contains(firstAfter) { return "" }
+                if let lastIns = text.last, lastIns.isWhitespace || "([{\"“'‘/\\-–—".contains(lastIns) {
+                    return ""
+                }
+                return " "
+            }
+            return trailingSpace ? " " : ""
+        }()
+
+        return InsertionPlan(text: text, pasteText: leadingGlue + text + trailingGlue)
+    }
+
+    private static let nonTerminalAbbreviations: Set<String> = [
+        "e.g.", "i.e.", "vs.", "etc.", "approx.", "fig.", "no.", "nos.", "vol.", "pp.", "al.",
+    ]
+
+    private static let protectedTrailingAbbreviations: Set<String> = [
+        "e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "jr.", "sr.",
+        "st.", "a.m.", "p.m.", "u.s.", "u.k.", "inc.", "ltd.", "corp.", "approx.",
+    ]
+
+    private static let bulletPrefixRegex = regex(#"^(?:[-*•>]|#+|\d+[.)]|\[[ xX]\]|—)$"#)
+    private static let labelColonPrefixRegex = regex(#"^[A-Za-z][A-Za-z0-9_-]{0,16}:$"#)
+
+    private static func isMidSentence(beforeTrimmed: String) -> Bool {
+        if beforeTrimmed.isEmpty { return false }
+        if bulletPrefixRegex.firstMatch(in: beforeTrimmed, range: beforeTrimmed.fullRange) != nil {
+            return false
+        }
+        // Single-word label prefixes ("Note:", "TODO:", "Subject:") start a new thought/sentence.
+        if labelColonPrefixRegex.firstMatch(in: beforeTrimmed, range: beforeTrimmed.fullRange) != nil {
+            return false
+        }
+        // Direct quote openings after sentence start, comma, or colon ("He said, \"|") keep capital.
+        if let last = beforeTrimmed.last, last == "\"" || last == "“" {
+            let prior = beforeTrimmed.dropLast().trimmingCharacters(in: .whitespaces)
+            if prior.isEmpty { return false }
+            if let pLast = prior.last, ",:.!?".contains(pLast) { return false }
+        }
+
+        // Peel trailing closing quotes/parens to inspect the actual terminator before the cursor.
+        var core = beforeTrimmed[...]
+        while let last = core.last, ")]}\"”'’".contains(last) {
+            core = core.dropLast()
+        }
+        guard let lastCore = core.last else { return false }
+        if lastCore == "!" || lastCore == "?" { return false }
+        if lastCore == "." {
+            if core.hasSuffix("...") { return true }
+            let lastWord = core.split(whereSeparator: { $0.isWhitespace }).last.map { String($0).lowercased() } ?? ""
+            if nonTerminalAbbreviations.contains(lastWord) { return true }
+            return false
+        }
+        return true
+    }
+
+    private static func continuesSentence(afterTrimmed: String, isMidSentenceBefore: Bool) -> Bool {
+        guard let first = afterTrimmed.first else { return false }
+        if ",;:.!?)]}\"”'’-–—/".contains(first) { return true }
+        if first.isLowercase || first.isNumber { return true }
+        // If `before` did not end a sentence and `after` has more words on the same line
+        // (even a capitalized proper noun like "Friday" or "Sarah"), we are inside that sentence.
+        if isMidSentenceBefore { return true }
+        return false
+    }
+
+    private static func currentSentenceStartsLowercase(in beforeLine: String) -> Bool {
+        // Find the start of the active sentence on the current line (after the last `. `, `! `, `? `).
+        var start = beforeLine.startIndex
+        var i = beforeLine.startIndex
+        while i < beforeLine.endIndex {
+            let ch = beforeLine[i]
+            if ch == "." || ch == "!" || ch == "?" {
+                let next = beforeLine.index(after: i)
+                if next < beforeLine.endIndex && beforeLine[next].isWhitespace {
+                    start = next
+                }
+            }
+            i = beforeLine.index(after: i)
+        }
+        let slice = beforeLine[start...].drop(while: { $0.isWhitespace || "([{\"“'‘-*•>#".contains($0) })
+        guard let firstLetter = slice.first(where: \.isLetter) else { return false }
+        return firstLetter.isLowercase
+    }
+
+    private static func adjustTrailingPunctuationForContext(
+        _ input: String,
+        afterTrimmed: String,
+        isMidSentenceBefore: Bool,
+        continuesSentenceAfter: Bool,
+        beforeLine: String
+    ) -> String {
+        var text = input
+        guard let last = text.last else { return text }
+
+        let endsWithProtectedDot: Bool = {
+            guard last == "." else { return false }
+            if text.hasSuffix("...") { return true }
+            let lastToken = text.split(whereSeparator: { $0.isWhitespace }).last.map { String($0).lowercased() } ?? ""
+            return protectedTrailingAbbreviations.contains(lastToken)
+        }()
+
+        // 1) Right before existing punctuation on the same line: prevent duplicates ("..", ".,", "??", ",,").
+        if let firstAfter = afterTrimmed.first, ".!?,;:".contains(firstAfter) {
+            if last == "." && !endsWithProtectedDot {
+                text.removeLast()
+                return text.trimmingCharacters(in: .whitespaces)
+            }
+            if last == firstAfter {
+                text.removeLast()
+                return text.trimmingCharacters(in: .whitespaces)
+            }
+            if last == "," && ".!?;:".contains(firstAfter) {
+                text.removeLast()
+                return text.trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        // 2) Inserting before more words/closers of the same sentence: drop auto-added trailing period.
+        if continuesSentenceAfter {
+            if last == "." && !endsWithProtectedDot {
+                text.removeLast()
+                return text.trimmingCharacters(in: .whitespaces)
+            }
+            return text
+        }
+
+        // 3) Appending to the end of a casual lowercase sentence (e.g. "can you check |"):
+        //    drop a single-clause auto-added trailing period while preserving explicit ? or !.
+        if isMidSentenceBefore && afterTrimmed.isEmpty && last == "." && !endsWithProtectedDot
+            && currentSentenceStartsLowercase(in: beforeLine)
+        {
+            let body = text.dropLast()
+            let hasInternalSentenceBreak = body.contains(". ") || body.contains("! ") || body.contains("? ")
+            if !hasInternalSentenceBreak {
+                text.removeLast()
+                return text.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return text
+    }
+
+    private static func leadingWordToken(in text: String) -> String {
+        var token = ""
+        for ch in text {
+            if ch.isLetter || ch.isNumber || ch == "'" || ch == "’" || ch == "-" || ch == "_" || ch == "." || ch == "`" {
+                token.append(ch)
+            } else {
+                break
+            }
+        }
+        while let last = token.last, ".,;:!?".contains(last) {
+            token.removeLast()
+        }
+        return token
+    }
+
+    private static let alwaysCapitalizedFirstWords: Set<String> = [
+        "i", "i'm", "i've", "i'll", "i'd", "i’m", "i’ve", "i’ll", "i’d",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        "christmas", "thanksgiving", "easter", "diwali", "hanukkah", "ramadan",
+        "english", "spanish", "french", "german", "hindi", "hinglish", "japanese", "chinese", "korean", "portuguese", "italian", "arabic",
+        "american", "british", "indian", "european", "asian",
+        "apple", "google", "microsoft", "amazon", "meta", "nvidia", "anthropic", "claude", "gemini", "slack", "zoom", "discord",
+        "notion", "linear", "figma", "stripe", "vercel", "docker", "kubernetes", "linux", "windows", "chrome", "safari", "firefox",
+        "swift", "python", "rust", "java", "react", "cursor", "xcode", "finder", "airpods", "mac", "macbook", "spotlight", "siri", "yap",
+        "cloudflare", "supabase", "postgres", "postgresql", "redis", "sqlite", "github", "gitlab", "openai", "chatgpt",
+    ]
+
+    /// High-frequency English words that should NEVER be kept capitalized mid-sentence even if
+    /// `NLTagger` guesses an organization/name tag on a short fragment.
+    private static let commonLowercaseMidSentenceWords: Set<String> = [
+        "the", "a", "an", "this", "that", "these", "those", "it", "its", "it's", "we", "we're", "we'll", "we've",
+        "you", "you're", "you'll", "you've", "they", "they're", "they'll", "he", "he's", "she", "she's",
+        "there", "there's", "here", "here's", "what", "what's", "when", "where", "why", "how", "who", "which",
+        "if", "because", "since", "although", "though", "while", "whereas", "unless", "until",
+        "and", "but", "or", "so", "yet", "nor", "also", "actually", "basically", "honestly", "just", "only",
+        "maybe", "perhaps", "probably", "definitely", "certainly", "please", "thanks", "thank", "sorry",
+        "let", "let's", "make", "run", "running", "check", "checking", "fix", "fixing", "add", "adding",
+        "update", "updating", "remove", "removing", "delete", "change", "changing", "move", "moving",
+        "send", "sending", "call", "calling", "ship", "shipping", "deploy", "deploying", "use", "using",
+        "try", "trying", "keep", "keeping", "take", "taking", "give", "giving", "get", "getting",
+        "set", "setting", "put", "putting", "need", "needing", "want", "wanting", "think", "thinking",
+        "know", "like", "going", "looking", "working", "testing", "building", "writing", "reading",
+        "yes", "no", "not", "never", "always", "still", "even", "all", "some", "any", "each", "every",
+        "more", "most", "much", "many", "very", "really", "pretty", "too", "quite", "rather",
+        "now", "then", "today", "tomorrow", "yesterday", "tonight", "before", "after", "during",
+        "about", "with", "without", "from", "into", "onto", "over", "under", "between", "through",
+        "for", "to", "in", "on", "at", "by", "of", "as", "out", "up", "down", "off", "back", "again",
+        "him", "her", "his", "their", "our", "my", "your", "them", "us", "me",
+        "new", "old", "good", "great", "better", "best", "bad", "worse", "first", "last", "next", "same", "other",
+        "should", "would", "could", "can", "will", "might", "must", "have", "has", "had", "do", "does", "did", "is", "are", "was", "were", "be", "been", "being",
+    ]
+
+    private static func shouldKeepLeadingCapital(
+        _ word: String,
+        in fullText: String,
+        screen: ScreenVocabulary?
+    ) -> Bool {
+        if word.hasPrefix("`") { return true }
+        // Acronyms & mixed-case identifiers/brands (API, SQL, URL, GitHub, SwiftUI, OpenAI, iPhone).
+        if word.dropFirst().contains(where: \.isUppercase) { return true }
+        // Single uppercase letter (e.g. "I", "A" — keep "I", lowercase "A" when followed by a word!).
+        if word == "I" { return true }
+        if word == "A" { return false }
+
+        let lower = word.lowercased()
+        if alwaysCapitalizedFirstWords.contains(lower) { return true }
+
+        // Check screen vocabulary for explicitly capitalized terms/names/identifiers visible on screen.
+        if let screen {
+            let allTerms = screen.alwaysTerms + screen.identifiers + screen.terms
+            for term in allTerms {
+                let firstTermWord = term.split(separator: " ").first.map(String.init) ?? term
+                if firstTermWord.caseInsensitiveCompare(word) == .orderedSame,
+                    firstTermWord.first?.isUppercase == true
+                {
+                    return true
+                }
+            }
+        }
+
+        if commonLowercaseMidSentenceWords.contains(lower) { return false }
+
+        // Contextual NER via local NaturalLanguage.NLTagger: frame the phrase mid-sentence
+        // ("We met " + fullText) with English language hint so sentence-initial bias is removed,
+        // preserving true person / place / organization names (e.g. "Sarah", "Raj", "London").
+        let prefix = "We met "
+        let probe = prefix + fullText
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = probe
+        tagger.setLanguage(.english, range: probe.startIndex..<probe.endIndex)
+        let startIdx = probe.index(probe.startIndex, offsetBy: prefix.count)
+        let (tag, _) = tagger.tag(at: startIdx, unit: .word, scheme: .nameType)
+        if tag == .personalName || tag == .placeName || tag == .organizationName {
+            return true
+        }
         return false
     }
 

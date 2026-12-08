@@ -138,6 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// AX focus + clipboard snapshot captured at key-down (and maybe pre-armed with a speculative
     /// transcript) so key-up delivery skips the AX IPC and pasteboard snapshot.
     private var preparedDelivery: Inserter.PreparedDelivery?
+    /// Surrounding text before/after the caret captured asynchronously at key-down so inserted
+    /// text fits naturally into an existing sentence without adding any key-up latency.
+    private var capturedInsertionContext: (take: Int, pid: pid_t, context: InsertionContext)?
     private weak var statusMenuItem: NSMenuItem?
     private weak var hintMenuItem: NSMenuItem?
     private weak var pauseMeetingMenuItem: NSMenuItem?
@@ -1382,6 +1385,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             Inserter.disarm(preparedDelivery)
             preparedDelivery = Inserter.prepare(config: config)
         }
+        captureInsertionContextForCurrentTake()
+    }
+
+    private func captureInsertionContextForCurrentTake() {
+        capturedInsertionContext = nil
+        guard config.format, config.paste != .clipboard else { return }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
+        let takeNum = self.take
+        let pid = frontApp.processIdentifier
+        let focusedElement = preparedDelivery?.targetSnapshot?.pid == pid
+            ? preparedDelivery?.targetSnapshot?.element
+            : nil
+        if pid == getpid() {
+            if let ctx = ScreenContext.insertionContext(of: frontApp), !ctx.isEmpty {
+                capturedInsertionContext = (take: takeNum, pid: pid, context: ctx)
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let ctx = ScreenContext.insertionContext(of: frontApp, focusedElement: focusedElement),
+                  !ctx.isEmpty
+            else { return }
+            DispatchQueue.main.async {
+                guard let self, self.take == takeNum else { return }
+                self.capturedInsertionContext = (take: takeNum, pid: pid, context: ctx)
+            }
+        }
     }
 
     /// Streams audio chunks in strict serial FIFO order into `Transcriber` off the main actor
@@ -1522,10 +1552,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         guard case .recording(_, handsFree: false) = self.phase,
                             self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
                         else { return }
-                        let final = self.applyReplacements(to: text)
-                        guard !final.isEmpty else { return }
-                        let bundle = prepared.targetSnapshot?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                        Inserter.preArm(final, prepared: prepared, config: self.config, pressReturn: self.config.sendsReturn(in: bundle))
+                        let resolved = self.resolveDeliveryPayload(
+                            formatted: text, targetFocus: prepared.targetSnapshot, screen: screen)
+                        guard !resolved.text.isEmpty else { return }
+                        Inserter.preArm(
+                            resolved.text,
+                            prepared: prepared,
+                            config: self.config,
+                            pressReturn: resolved.postAction?.action.suppressesTrailingSpace ?? false,
+                            preformattedPasteText: resolved.pasteText)
                     }
                 }
             }
@@ -1774,7 +1809,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             lowLatencyAudio: lowLatencyAudio)
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
-                            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace)
+                            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace,
+                            screen: screen)
                     } catch is CancellationError {
                         Log.info("transcription cancelled")
                     } catch {
@@ -1829,6 +1865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     ) {
         let readyMs = Self.milliseconds(since: keyUpAt)
         let audioSeconds = recorder.recordedSeconds
+        let capturedScreen = screenVocabulary
         screenVocabulary = nil
         Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
         let telemetry = HistoryTelemetry(
@@ -1843,7 +1880,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             lowLatencyAudio: lowLatencyAudio)
         deliver(
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
-            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace)
+            keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace,
+            screen: capturedScreen)
 
         // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
         let feedTask = streamingFeedTask
@@ -1862,13 +1900,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
     }
 
+    private func resolveDeliveryPayload(
+        formatted: String,
+        targetFocus: Inserter.FocusSnapshot?,
+        screen: ScreenVocabulary?
+    ) -> (text: String, pasteText: String, postAction: PostPasteAction?, matchedRule: VoiceCommandRule?) {
+        let app = NSWorkspace.shared.frontmostApplication
+        let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
+
+        // 1) Check configurable trailing voice commands (e.g. "send message" → Return).
+        let matched = config.voiceCommandsEnabled
+            ? VoiceCommandMatcher.match(in: formatted, rules: config.voiceCommands)
+            : nil
+        let body = matched?.remainingText ?? formatted
+        let replaced = body.isEmpty ? "" : applyReplacements(to: body)
+
+        let voiceAction = matched.map {
+            PostPasteAction(action: $0.rule.action, shortcut: $0.rule.shortcut, phrase: $0.rule.phrase)
+        }
+        let effectiveAction: PostPasteAction? = voiceAction ?? (config.sendsReturn(in: sendBundleID) ? .pressReturn : nil)
+        let suppressesTrailing = effectiveAction?.action.suppressesTrailingSpace ?? false
+
+        guard !replaced.isEmpty else {
+            return ("", "", effectiveAction, matched?.rule)
+        }
+
+        // 2) Fit dictated text into the surrounding sentence when cursor context was captured for
+        //    this take and focus is still in the same app.
+        let activeContext: InsertionContext? = {
+            guard config.format,
+                  let captured = capturedInsertionContext,
+                  captured.take == self.take,
+                  let frontPID = app?.processIdentifier,
+                  captured.pid == frontPID
+            else { return nil }
+            return captured.context
+        }()
+
+        if config.format {
+            let plan = Formatter.fitIntoContext(
+                replaced,
+                context: activeContext,
+                screen: screen,
+                trailingSpace: config.trailingSpace,
+                pressReturn: suppressesTrailing)
+            return (plan.text, plan.pasteText, effectiveAction, matched?.rule)
+        }
+        let paste = (config.trailingSpace && !suppressesTrailing) ? replaced + " " : replaced
+        return (replaced, paste, effectiveAction, matched?.rule)
+    }
+
     private func deliver(
         _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpAt: Date,
-        targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none
+        targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none,
+        screen: ScreenVocabulary? = nil
     ) {
-        let text = applyReplacements(to: formatted)
+        let resolved = resolveDeliveryPayload(formatted: formatted, targetFocus: targetFocus, screen: screen ?? screenVocabulary)
+        let text = resolved.text
+        let pasteText = resolved.pasteText
+        let postAction = resolved.postAction
+        let matchedRule = resolved.matchedRule
         let prepared = preparedDelivery
         preparedDelivery = nil
+        capturedInsertionContext = nil
+
+        // Standalone voice command (e.g. user only said "send message" or "undo that"):
+        // execute the action directly without pasting empty text.
+        if text.isEmpty, let matchedRule, let postAction {
+            Inserter.disarm(prepared)
+            let ran = Inserter.performAction(postAction, expectedFocus: targetFocus)
+            Log.info("voice command \"\(matchedRule.phrase)\" → \(matchedRule.action.rawValue) (\(ran ? "ok" : "suppressed"))")
+            if config.hud {
+                hud.flash(
+                    symbol: matchedRule.action.hudSymbol,
+                    ran ? matchedRule.action.hudTitle : "Couldn’t run command",
+                    detail: matchedRule.phrase,
+                    for: 1.5)
+            }
+            return
+        }
+
         guard !text.isEmpty else {
             Inserter.disarm(prepared)
             let keyUpMs = Self.milliseconds(since: keyUpAt)
@@ -1879,11 +1990,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
-        let send = config.sendsReturn(in: sendBundleID)
         let deliveryTake = self.take
         let insertStart = CFAbsoluteTimeGetCurrent()
         let result = Inserter.deliver(
-            text, config: config, pressReturn: send, targetSnapshot: targetFocus, prepared: prepared
+            text,
+            config: config,
+            postPasteAction: postAction,
+            preformattedPasteText: pasteText,
+            targetSnapshot: targetFocus,
+            prepared: prepared
         ) { [weak self] resolvedDelivery in
             guard let self else { return }
             if self.pendingDeliveryProbeTake == deliveryTake {
@@ -1902,7 +2017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             case .pasted, .pastedAndCopied, .probing:
                 self.hud.hide()
-                if !send {
+                if postAction == nil {
                     self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
                 }
             }

@@ -42,6 +42,11 @@ const DEFAULTS = {
   vocabulary: [],
   debug: false,
   replacements: {},
+  voiceCommandsEnabled: true,
+  voiceCommands: [
+    { id: 'default-send-message', phrase: 'send message', action: 'return', enabled: true },
+    { id: 'default-submit-message', phrase: 'submit message', action: 'cmd_return', enabled: true },
+  ],
   meetingCaptureMode: 'dual-channel',
   meetingLanguage: 'auto',
   meetingASRModel: 'fluid-speech-pro',

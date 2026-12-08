@@ -1,6 +1,6 @@
 {
   "name": "yap-dictate",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "description": "Hold a key, talk, and the text lands where you are typing. Fully local dictation for macOS.",
   "keywords": [
     "dictation",

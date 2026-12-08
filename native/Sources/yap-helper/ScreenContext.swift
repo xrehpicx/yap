@@ -1,6 +1,17 @@
 import AppKit
 import ApplicationServices
 
+/// Text immediately surrounding the caret (or active selection) in the focused text field,
+/// captured at dictation start so inserted text fits naturally into an existing sentence.
+struct InsertionContext: Equatable, Sendable {
+    /// Bounded tail of text before the caret / selection start (up to ~200 characters).
+    var before: String
+    /// Bounded head of text after the caret / selection end (up to ~200 characters).
+    var after: String
+
+    var isEmpty: Bool { before.isEmpty && after.isEmpty }
+}
+
 /// Reads the text visible in the frontmost window through the Accessibility API, so the words
 /// on screen can guide transcription. Text stays in memory and is never logged or stored.
 enum ScreenContext {
@@ -77,6 +88,217 @@ enum ScreenContext {
             return text
         }
         return nil
+    }
+
+    /// Reads a small window of text before and after the caret (or active selection) in the
+    /// focused text field so dictated text can be formatted to fit naturally into an existing
+    /// sentence. Never reads `AXSecureTextField` and never logs literal content.
+    static func insertionContext(
+        of target: NSRunningApplication? = nil,
+        focusedElement overrideElement: AXUIElement? = nil,
+        timeout: Float = 0.05,
+        maxWindow: Int = 200
+    ) -> InsertionContext? {
+        let app = target ?? NSWorkspace.shared.frontmostApplication
+        // Avoid cross-thread AX deadlocks when Yap itself is frontmost: read firstResponder directly.
+        if let app, app.processIdentifier == getpid() {
+            let readLocal: () -> InsertionContext? = {
+                guard let textView = NSApp.keyWindow?.firstResponder as? NSText else { return nil }
+                // Never inspect NSSecureTextField editors.
+                if let field = (textView as? NSTextView)?.delegate as? NSView,
+                    field is NSSecureTextField
+                {
+                    return nil
+                }
+                let ns = textView.string as NSString
+                let range = textView.selectedRange
+                guard range.location != NSNotFound, range.location >= 0,
+                    NSMaxRange(range) <= ns.length
+                else { return nil }
+                let bStart = max(0, range.location - maxWindow)
+                let before = sanitizeInsertionSlice(ns.substring(with: NSRange(location: bStart, length: range.location - bStart)))
+                let aStart = NSMaxRange(range)
+                let aLen = min(maxWindow, ns.length - aStart)
+                let after = sanitizeInsertionSlice(ns.substring(with: NSRange(location: aStart, length: aLen)))
+                return InsertionContext(before: before, after: after)
+            }
+            return Thread.isMainThread ? readLocal() : DispatchQueue.main.sync(execute: readLocal)
+        }
+
+        guard let app, AXIsProcessTrusted() else { return nil }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, timeout)
+        enableElectronAccessibility(app, element: appElement)
+
+        let focused = overrideElement ?? element(appElement, kAXFocusedUIElementAttribute)
+        guard let focused else { return nil }
+        AXUIElementSetMessagingTimeout(focused, timeout)
+
+        if let ctx = insertionContext(from: focused, maxWindow: maxWindow) {
+            return ctx
+        }
+        // Some web/Electron controls focus an inner static text or group inside a web area whose
+        // parent carries the text marker range.
+        if let parent = element(focused, kAXParentAttribute) {
+            AXUIElementSetMessagingTimeout(parent, timeout)
+            if let ctx = insertionContext(from: parent, maxWindow: maxWindow) {
+                return ctx
+            }
+        }
+        return nil
+    }
+
+    private static func insertionContext(from element: AXUIElement, maxWindow: Int) -> InsertionContext? {
+        // Privacy: never inspect password / secure fields.
+        if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
+        let role = string(element, kAXRoleAttribute) ?? ""
+        guard isLikelyEditableTextElement(element, role: role) else { return nil }
+
+        // 1) Standard AppKit / Chromium AXSelectedTextRange path (fast bounded slice via AXStringForRange).
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+            let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID()
+        {
+            var sel = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel),
+                sel.location >= 0, sel.length >= 0
+            {
+                let totalChars: Int? = {
+                    var countRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+                        let num = countRef as? NSNumber
+                    {
+                        return max(0, num.intValue)
+                    }
+                    return nil
+                }()
+
+                let bStart = max(0, sel.location - maxWindow)
+                let bLen = sel.location - bStart
+                let aStart = sel.location + sel.length
+                let aLen = totalChars.map { max(0, min(maxWindow, $0 - aStart)) } ?? maxWindow
+
+                let beforeStr: String? = bLen == 0 ? "" : stringForCFRange(element, location: bStart, length: bLen)
+                let afterStr: String? = aLen == 0 ? "" : stringForCFRange(element, location: aStart, length: aLen)
+
+                if let beforeStr, let afterStr {
+                    return InsertionContext(
+                        before: sanitizeInsertionSlice(beforeStr),
+                        after: sanitizeInsertionSlice(afterStr))
+                }
+
+                // Fallback: read AXValue when bounded and slice UTF-16 around [sel.location, sel.location + sel.length].
+                if (totalChars ?? 0) <= 200_000, let full = string(element, kAXValueAttribute) {
+                    let ns = full as NSString
+                    if sel.location <= ns.length {
+                        let clampedEnd = min(ns.length, sel.location + sel.length)
+                        let s0 = max(0, sel.location - maxWindow)
+                        let before = sanitizeInsertionSlice(ns.substring(with: NSRange(location: s0, length: sel.location - s0)))
+                        let afterLen = min(maxWindow, ns.length - clampedEnd)
+                        let after = sanitizeInsertionSlice(ns.substring(with: NSRange(location: clampedEnd, length: afterLen)))
+                        return InsertionContext(before: before, after: after)
+                    }
+                }
+            }
+        }
+
+        // 2) WebKit / Safari / Chromium / Electron contenteditable path via AXSelectedTextMarkerRange.
+        var selMarkerRange: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &selMarkerRange) == .success,
+            let selMarkerRange
+        {
+            var fullMarkerRange: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element, "AXTextMarkerRangeForUIElement" as CFString, element, &fullMarkerRange) == .success,
+                let fullMarkerRange
+            {
+                var selStart: CFTypeRef?
+                var selEnd: CFTypeRef?
+                var fullStart: CFTypeRef?
+                var fullEnd: CFTypeRef?
+                let ok1 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStartTextMarkerForTextMarkerRange" as CFString, selMarkerRange, &selStart) == .success
+                let ok2 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXEndTextMarkerForTextMarkerRange" as CFString, selMarkerRange, &selEnd) == .success
+                let ok3 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStartTextMarkerForTextMarkerRange" as CFString, fullMarkerRange, &fullStart) == .success
+                let ok4 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXEndTextMarkerForTextMarkerRange" as CFString, fullMarkerRange, &fullEnd) == .success
+
+                if ok1, ok2, ok3, ok4,
+                    let selStart, let selEnd, let fullStart, let fullEnd
+                {
+                    let beforeText = stringBetweenTextMarkers(element, start: fullStart, end: selStart)
+                    let afterText = stringBetweenTextMarkers(element, start: selEnd, end: fullEnd)
+                    if let beforeText, let afterText {
+                        return InsertionContext(
+                            before: sanitizeInsertionSlice(String(beforeText.suffix(maxWindow))),
+                            after: sanitizeInsertionSlice(String(afterText.prefix(maxWindow))))
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func isLikelyEditableTextElement(_ element: AXUIElement, role: String) -> Bool {
+        if role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole || role == "AXSearchField" {
+            return true
+        }
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success,
+            settable.boolValue
+        {
+            return true
+        }
+        if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+            settable.boolValue
+        {
+            return true
+        }
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
+            (editableRef as? Bool) == true
+        {
+            return true
+        }
+        return role == "AXWebArea"
+    }
+
+    private static func stringForCFRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
+        guard location >= 0, length >= 0 else { return nil }
+        if length == 0 { return "" }
+        var range = CFRange(location: location, length: length)
+        guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
+        var textRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, kAXStringForRangeParameterizedAttribute as CFString, axRange, &textRef) == .success,
+            let str = textRef as? String
+        else { return nil }
+        return str
+    }
+
+    private static func stringBetweenTextMarkers(
+        _ element: AXUIElement, start: CFTypeRef, end: CFTypeRef
+    ) -> String? {
+        let pair: CFArray = [start, end] as CFArray
+        var markerRange: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, "AXTextMarkerRangeForUnorderedTextMarkers" as CFString, pair, &markerRange) == .success,
+            let markerRange
+        else { return nil }
+        var textRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, "AXStringForTextMarkerRange" as CFString, markerRange, &textRef) == .success
+        else { return nil }
+        return (textRef as? String) ?? ""
+    }
+
+    private static func sanitizeInsertionSlice(_ raw: String) -> String {
+        // Strip Unicode object-replacement characters (inline images/attachments) and normalize NBSP.
+        raw.replacingOccurrences(of: "\u{FFFC}", with: "")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
     }
 
     private static func selectedText(from element: AXUIElement) -> String? {

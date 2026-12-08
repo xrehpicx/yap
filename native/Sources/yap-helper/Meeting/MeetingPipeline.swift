@@ -311,8 +311,16 @@ enum MeetingDiarizerRunner {
                         targetSlot: 0,
                         frameSeconds: matrix.frameDurationSeconds,
                         maxSeconds: 12.0)
-                    if let emb = await embedConcatenatedAudio(clean.samples, using: embedManager) {
+                    if let emb = await embedConcatenatedAudio(clean.samples, using: embedManager, minDuration: 0.8) {
                         embMap[String(format: "SPEAKER_%02d", 0)] = emb
+                    } else {
+                        let relaxed = extractCleanConcatenatedSpeech(
+                            audio: audio, probs: matrix.probabilities, frameCount: matrix.numFrames,
+                            numSpeakers: 1, targetSlot: 0, frameSeconds: matrix.frameDurationSeconds,
+                            maxSeconds: 12.0, minTargetProb: 0.42, maxOtherProb: 0.30, minRunSeconds: 0.30)
+                        if let emb = await embedConcatenatedAudio(relaxed.samples, using: embedManager, minDuration: 0.7) {
+                            embMap[String(format: "SPEAKER_%02d", 0)] = emb
+                        }
                     }
                 }
             }
@@ -663,7 +671,10 @@ enum MeetingDiarizerRunner {
         frameSeconds: Double,
         startFrame: Int = 0,
         endFrame: Int? = nil,
-        maxSeconds: Double = 12.0
+        maxSeconds: Double = 12.0,
+        minTargetProb: Float = 0.60,
+        maxOtherProb: Float = 0.20,
+        minRunSeconds: Double = 0.50
     ) -> (samples: [Float], cleanSeconds: Double) {
         let fLo = max(0, startFrame)
         let fHi = min(frameCount, endFrame ?? frameCount)
@@ -674,10 +685,10 @@ enum MeetingDiarizerRunner {
         for f in fLo..<fHi {
             let base = f * numSpeakers
             let pTarget = probs[base + targetSlot]
-            var clean = pTarget >= 0.60
+            var clean = pTarget >= minTargetProb
             if clean {
                 for other in 0..<numSpeakers where other != targetSlot {
-                    if probs[base + other] > 0.20 {
+                    if probs[base + other] > maxOtherProb {
                         clean = false
                         break
                     }
@@ -687,13 +698,13 @@ enum MeetingDiarizerRunner {
                 if runStart == nil { runStart = f }
             } else if let rs = runStart {
                 let dur = Double(f - rs) * frameSeconds
-                if dur >= 0.50 { runs.append((rs, f)) }
+                if dur >= minRunSeconds { runs.append((rs, f)) }
                 runStart = nil
             }
         }
         if let rs = runStart {
             let dur = Double(fHi - rs) * frameSeconds
-            if dur >= 0.50 { runs.append((rs, fHi)) }
+            if dur >= minRunSeconds { runs.append((rs, fHi)) }
         }
         guard !runs.isEmpty else { return ([], 0) }
 
@@ -729,10 +740,11 @@ enum MeetingDiarizerRunner {
 
     private static func embedConcatenatedAudio(
         _ samples: [Float],
-        using manager: OfflineDiarizerManager
+        using manager: OfflineDiarizerManager,
+        minDuration: Double = 1.5
     ) async -> [Float]? {
         let dur = Double(samples.count) / Double(sr)
-        guard dur >= 1.5 else { return nil }
+        guard dur >= minDuration else { return nil }
         guard let embs = try? await manager.embedSpans(
             audioSource: ArrayAudioSampleSource(samples: samples),
             spans: [0.0..<dur]),
@@ -891,6 +903,26 @@ enum MeetingDiarizerRunner {
             let embs = turns.filter { $0.speaker == s }.compactMap(\.embedding)
             if let avg = averageNormalizedEmbedding(embs) {
                 embMap[matrix.speakerIDs[s]] = avg
+            } else {
+                // Short-turn speaker fallback (e.g. a moderator/operator rejoining briefly for
+                // 1.5–4 s turns): concatenate ALL clean frames across the slice so cross-slice
+                // stitching and voiceprint matching never lose speaker identity.
+                let (cleanAll, _) = extractCleanConcatenatedSpeech(
+                    audio: audio, probs: updatedProbs, frameCount: F, numSpeakers: S,
+                    targetSlot: s, frameSeconds: dt,
+                    startFrame: 0, endFrame: F, maxSeconds: 12.0)
+                if let emb = await embedConcatenatedAudio(cleanAll, using: embedManager, minDuration: 0.8) {
+                    embMap[matrix.speakerIDs[s]] = emb
+                } else {
+                    let (relaxedAll, _) = extractCleanConcatenatedSpeech(
+                        audio: audio, probs: updatedProbs, frameCount: F, numSpeakers: S,
+                        targetSlot: s, frameSeconds: dt,
+                        startFrame: 0, endFrame: F, maxSeconds: 12.0,
+                        minTargetProb: 0.42, maxOtherProb: 0.30, minRunSeconds: 0.30)
+                    if let emb = await embedConcatenatedAudio(relaxedAll, using: embedManager, minDuration: 0.7) {
+                        embMap[matrix.speakerIDs[s]] = emb
+                    }
+                }
             }
         }
 
