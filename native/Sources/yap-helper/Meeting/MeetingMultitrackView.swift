@@ -424,6 +424,7 @@ struct MeetingMultitrackTimeline: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
         }
+        .frame(height: 30)
     }
 
     private func multitrackRows(
