@@ -108,6 +108,32 @@ final class WindowPreviewTests: XCTestCase {
                     existingNotes: "• Cap voice samples at 3–4 per speaker\n• Real audio RMS waveforms in Multitrack\n- [02:21] Keep waveforms inside every clip\n")
                 store.setPreviewMeeting(doc: doc, notes: notes, moments: moments)
             }),
+            ("home-meeting-review-no-notes", CGSize(width: 820, height: 540), { store in
+                let doc = MeetingTranscriptDocument(
+                    id: "preview-meeting-no-notes",
+                    title: "UI Improvements & Pipeline Updates",
+                    createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-1800)),
+                    status: .completed,
+                    captureMode: .singleMic,
+                    languageMode: .auto,
+                    speakers: [
+                        MeetingSpeaker(id: "YOU", displayName: "Raj", isYou: true, totalSpeakingSeconds: 420, turnCount: 14, wordCount: 980),
+                        MeetingSpeaker(id: "SPEAKER_01", displayName: "Mayank", totalSpeakingSeconds: 540, turnCount: 18, wordCount: 1441),
+                    ],
+                    segments: [
+                        MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Mayank", start: 0, end: 14, text: "This used to happen with Claude and OpenAI a lot more, but somehow they fixed that flickering issue."),
+                        MeetingSegment(speakerId: "YOU", speakerLabel: "Raj", start: 16, end: 19, text: "When usually do you think it's happening?"),
+                        MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Mayank", start: 19, end: 39, text: "Even while it is actually working on it, sometimes it shows a file, hides it after five seconds, and reappears in the final output."),
+                    ],
+                    metrics: MeetingQualityMetadata(durationSeconds: 961, wordCount: 2421, speakerCount: 2)
+                )
+                let micBins: [Float] = (0..<240).map { i in
+                    let p = abs(sin(Double(i) * 0.42)) * 0.65 + abs(cos(Double(i) * 1.15)) * 0.35
+                    return Float(min(1.0, max(0.12, p)))
+                }
+                store.previewAudioState = (duration: 961, currentTime: 0, micBins: micBins, sysBins: [])
+                store.setPreviewMeeting(doc: doc, notes: "", moments: [])
+            }),
             ("home-meetings-nearby-room", CGSize(width: 780, height: 500), { store in
                 // Made-up library only (never this Mac's real meetings).
                 let sessions = [("Weekly Planning", 2_710.0, ["Alex", "Priya"]), ("Design Review", 1_840.0, ["Sam", "Alex"])]

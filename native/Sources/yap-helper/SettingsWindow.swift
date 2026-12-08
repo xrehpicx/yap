@@ -30,7 +30,7 @@ final class AppStore: ObservableObject {
             case .dictation: return "Dictation"
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
-            case .ai: return "AI"
+            case .ai: return "Agents"
             case .general: return "General"
             }
         }
@@ -163,6 +163,20 @@ final class AppStore: ObservableObject {
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
     @Published var selectedMeetingNotes: String = ""
+    /// Per-meeting manual override for the right-hand Notes pane while reviewing a saved meeting.
+    /// `nil` means auto: visible only when the meeting has notes or moments, hidden when empty so
+    /// the multitrack timeline and transcript use the full window width.
+    @Published var meetingNotesPaneOverride: Bool? = nil
+
+    var selectedMeetingHasNotesOrMoments: Bool {
+        !selectedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !selectedMeetingMoments.isEmpty
+    }
+
+    var showsSavedMeetingNotesPane: Bool {
+        if let override = meetingNotesPaneOverride { return override }
+        return selectedMeetingHasNotesOrMoments
+    }
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     private var meetingLoadGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
@@ -569,7 +583,11 @@ final class AppStore: ObservableObject {
     func selectMeeting(id: String?) {
         meetingLoadGeneration &+= 1
         let gen = meetingLoadGeneration
+        let changed = selectedMeetingId != id
         selectedMeetingId = id
+        if changed {
+            meetingNotesPaneOverride = nil
+        }
         if id != nil {
             viewingLiveMeeting = false
             showingSpeakerProfiles = false
@@ -580,6 +598,10 @@ final class AppStore: ObservableObject {
             selectedMeetingNotes = ""
             selectedMeetingMoments = []
             return
+        }
+        if changed {
+            selectedMeetingNotes = ""
+            selectedMeetingMoments = []
         }
         meetingIOQueue.async { [weak self] in
             let dir = MeetingStore.sessionDirectory(id: id)
@@ -612,6 +634,7 @@ final class AppStore: ObservableObject {
         selectedMeetingLiveSegments = []
         selectedMeetingNotes = notes
         selectedMeetingMoments = moments
+        meetingNotesPaneOverride = nil
         viewingLiveMeeting = false
         showingSpeakerProfiles = false
     }
@@ -2161,12 +2184,18 @@ private struct HomeView: View {
                         .padding(.bottom, 10)
                         .transition(.opacity)
                 } else if isSavedMeetingFocus {
-                    MeetingSideNotesPane(store: store)
+                    if store.showsSavedMeetingNotesPane {
+                        MeetingSideNotesPane(store: store) {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                store.meetingNotesPaneOverride = false
+                            }
+                        }
                         .frame(width: 288)
                         .padding(.trailing, 10)
                         .padding(.top, 10)
                         .padding(.bottom, 10)
-                        .transition(.opacity)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 } else if showsLibraryDashboard {
                     if store.historyEntries.isEmpty {
                         Stage {
@@ -2201,6 +2230,7 @@ private struct HomeView: View {
                     .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
                 }
             }
+            .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingNotesPane)
 
             if showsLibraryDashboard {
                 bottomBar

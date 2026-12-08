@@ -5,8 +5,10 @@ import SwiftUI
 /// finalizing, or open for review — so you can read the transcript and write/dictate notes together.
 struct MeetingSideNotesPane: View {
     @ObservedObject var store: AppStore
+    var onCollapse: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @State private var momentsCollapsed = false
+    @FocusState private var editorFocused: Bool
 
     /// Moments shown in review: `moments.json` plus `- [14:22]` lines typed straight into notes.
     private var reviewMoments: [MeetingMoment] {
@@ -54,6 +56,16 @@ struct MeetingSideNotesPane: View {
                 Text("Auto-saved")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+                if let onCollapse {
+                    Button(action: onCollapse) {
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .help("Hide Notes")
+                    .accessibilityLabel("Hide Notes")
+                }
             }
             .padding(.horizontal, 12)
             .frame(height: 32)
@@ -106,6 +118,7 @@ struct MeetingSideNotesPane: View {
                 TextEditor(text: notesBinding)
                     .font(.system(size: 12.5))
                     .scrollContentBackground(.hidden)
+                    .focused($editorFocused)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,6 +136,11 @@ struct MeetingSideNotesPane: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if !isLive && store.meetingNotesPaneOverride == true && notesBinding.wrappedValue.isEmpty {
+                    DispatchQueue.main.async { editorFocused = true }
+                }
+            }
         }
         .background(shape.fill(Surface.card(scheme)))
         .clipShape(shape)
@@ -1654,6 +1672,27 @@ struct HomeNotetakerView: View {
                 }
                 .buttonStyle(MatteButtonStyle())
                 .help("Copy Notes & Transcript as Markdown")
+
+                if sideBySideNotesActive && !store.showsSavedMeetingNotesPane {
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            store.meetingNotesPaneOverride = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "note.text")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("Notes")
+                            if store.selectedMeetingHasNotesOrMoments {
+                                Circle()
+                                    .fill(Palette.accent)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                    }
+                    .buttonStyle(MatteButtonStyle())
+                    .help(store.selectedMeetingHasNotesOrMoments ? "Show Notes" : "Add Notes")
+                }
             }
             .padding(.leading, windowChrome?.leadingInset ?? 12)
             .padding(.trailing, 12)
@@ -2067,6 +2106,21 @@ struct HomeNotetakerView: View {
                     Text("Finalizing…")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Palette.accent)
+                    if sideBySideNotesActive && !store.showsSavedMeetingNotesPane {
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                store.meetingNotesPaneOverride = true
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "note.text")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text("Notes")
+                            }
+                        }
+                        .buttonStyle(MatteButtonStyle())
+                        .help("Add Notes")
+                    }
                 }
             }
             .padding(.leading, windowChrome?.leadingInset ?? 12)
@@ -2079,7 +2133,12 @@ struct HomeNotetakerView: View {
                 Text(rec.title)
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                Text(store.meetingStatusMessage ?? "Diarizing speakers and refining transcript… Keep editing notes on the right.")
+                Text(
+                    store.meetingStatusMessage
+                        ?? (store.showsSavedMeetingNotesPane
+                            ? "Diarizing speakers and refining transcript… Keep editing notes on the right."
+                            : "Diarizing speakers and refining transcript…")
+                )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
