@@ -2,14 +2,19 @@ import Darwin
 import Foundation
 import os
 
-/// Runs `LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf` locally via a managed loopback `llama-server`
-/// process so dense Markdown, code, URLs, and multi-paragraph text stream into spoken prose
-/// in ~15–25 ms TTFT (~290 tok/s on Apple Silicon).
+/// Yap's on-device language model engine, shared by Read Aloud rewording (`Speaker`), Dictation Polish
+/// (`DictationRewriter`), meeting titles (`MeetingTitleGenerator`), moments (`MeetingMoments`), and
+/// open-loop cleanup (`resolveOpenLoop`).
 ///
-/// Falls back cleanly to deterministic `SpeechFormatter` if `llama-server` is not installed.
+/// Prefers the bundled `yap-mlx` helper running the hardware-tiered `LocalLLMModelChoice` (Qwen 3.5 0.8B,
+/// Gemma 4 E2B, or LFM 2.5 8B-A1B on MLX — no Homebrew needed). Falls back to `LFM2.5-1.2B` GGUF on a
+/// loopback `llama-server` when the user picks the legacy model or `yap-mlx` is not available. Both speak
+/// the same OpenAI-style loopback API, and `yap-mlx` exits on its own when idle so its unified memory
+/// goes back to macOS.
+///
+/// Falls back cleanly to deterministic `SpeechFormatter` when no engine is available.
 actor SpeechRewriter {
-    /// Shared loopback `llama-server` instance so Read Aloud (`Speaker`) and Dictation Polish
-    /// (`DictationRewriter`) share one warmed model in memory instead of spawning two servers.
+    /// One shared engine so every feature reuses one warmed model instead of spawning several.
     static let shared = SpeechRewriter()
 
     static let modelFileName = "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf"
@@ -26,42 +31,167 @@ actor SpeechRewriter {
         + "Never output markdown, backticks, bullets, raw URLs, or code blocks—translate code, paths, or links briefly into plain speech. "
         + "Spell out arrows, units, and versions naturally. Output ONLY the spoken sentences."
 
+    /// Which engine process serves requests.
+    enum Backend: Equatable, Sendable {
+        case mlx(model: LocalLLMModelChoice, binary: URL)
+        case llamaServer(binary: String)
+
+        var label: String {
+            switch self {
+            case .mlx(let model, _): return "\(model.shortName) (MLX)"
+            case .llamaServer: return "LFM2.5-1.2B (llama-server)"
+            }
+        }
+    }
+
+    /// `yap-mlx` exits after this long without requests, returning its memory to macOS.
+    static let mlxIdleTimeoutSeconds = 600
+
     private var serverProcess: Process?
     private var serverPort: UInt16 = 0
     private var serverReady = false
+    private var runningBackend: Backend?
     private var startupTask: Task<Bool, Never>?
     private var nextRetryAfter: Date?
+    /// Bumped on every shutdown / model switch so a stale startup can never adopt or kill the new process.
+    private var epoch = 0
     private let trackedPID = OSAllocatedUnfairLock<pid_t>(initialState: 0)
 
-    /// Cooldown after a failed `llama-server` start so broken environments never spin-spawn.
+    /// Cooldown after a failed engine start so broken environments never spin-spawn.
     private static let failureCooldownSeconds: TimeInterval = 60
+
+    // MARK: - Model selection
+
+    private static let selection = OSAllocatedUnfairLock<LocalLLMModelChoice>(initialState: .auto)
+
+    /// The model picked in Settings (may be `.auto`).
+    static var selectedModel: LocalLLMModelChoice { selection.withLock { $0 } }
+
+    /// Applies the Settings choice. Switching restarts the engine in the background (never blocks the UI);
+    /// an idle engine just starts with the new model next time it is needed.
+    nonisolated static func setPreferredModel(_ choice: LocalLLMModelChoice) {
+        let changed = selection.withLock { current -> Bool in
+            defer { current = choice }
+            return current != choice
+        }
+        guard changed else { return }
+        Task { await shared.selectionChanged() }
+    }
+
+    private func selectionChanged() {
+        let desired = Self.currentBackend
+        let active = isRunning || startupTask != nil
+        guard active, desired != runningBackend || startupTask != nil else {
+            nextRetryAfter = nil
+            return
+        }
+        Log.info("local llm: switching to \(desired?.label ?? "no engine")")
+        shutdown()
+        nextRetryAfter = nil
+        warmUpInBackground()
+    }
+
+    /// Resolves the engine for `choice`: MLX whenever `yap-mlx` is available and the model is an MLX one,
+    /// else `llama-server` (the legacy GGUF), else nil.
+    static func backend(
+        for choice: LocalLLMModelChoice,
+        mlxBinary: URL?,
+        llamaServer: String?,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Backend? {
+        let model = choice.resolved(physicalMemory: physicalMemory)
+        if model.engine == .mlx, let mlxBinary {
+            return .mlx(model: model, binary: mlxBinary)
+        }
+        if let llamaServer {
+            return .llamaServer(binary: llamaServer)
+        }
+        return nil
+    }
+
+    static var currentBackend: Backend? {
+        backend(for: selectedModel, mlxBinary: LocalLLMPaths.mlxBinary(), llamaServer: locateLlamaServer())
+    }
+
+    /// True when some local engine can run (bundled `yap-mlx` or Homebrew `llama-server`).
+    static var isEngineAvailable: Bool { currentBackend != nil }
 
     static var isLlamaServerInstalled: Bool { locateLlamaServer() != nil }
 
-    var isBinaryAvailable: Bool { Self.locateLlamaServer() != nil }
+    static var isMLXHelperAvailable: Bool { LocalLLMPaths.mlxBinary() != nil }
+
+    static var isGGUFCached: Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: modelPath.path),
+            let size = attrs[.size] as? NSNumber
+        else { return false }
+        return size.int64Value > 100_000_000
+    }
+
+    var isBinaryAvailable: Bool { Self.isEngineAvailable }
 
     var isRunning: Bool { serverReady && (serverProcess?.isRunning == true) }
 
-    /// Kicks off background server warm-up without blocking the caller (respects failure cooldown).
+    /// The engine currently serving requests, if any.
+    var activeBackend: Backend? { isRunning ? runningBackend : nil }
+
+    // MARK: - Request formatting
+
+    /// OpenAI-style request body for the active engine. MLX gets the model id, `enable_thinking: false`,
+    /// and the empty `<think></think>` prefill for always-thinking models; `llama-server` gets prompt caching.
+    static func requestBody(
+        messages: [[String: String]],
+        maxTokens: Int,
+        temperature: Double,
+        stream: Bool,
+        backend: Backend?
+    ) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": "local",
+            "stream": stream,
+            "temperature": temperature,
+            "max_tokens": maxTokens,
+            "messages": messages,
+        ]
+        switch backend {
+        case .mlx(let model, _):
+            body["model"] = model.mlxRepoID ?? "local"
+            body["enable_thinking"] = false
+            if model.requiresNoThinkPrefill {
+                body["assistant_prefill"] = LocalLLMModelChoice.noThinkPrefill
+            }
+        case .llamaServer, nil:
+            body["cache_prompt"] = true
+        }
+        return body
+    }
+
+    // MARK: - Lifecycle
+
+    /// Kicks off background engine warm-up without blocking the caller (respects failure cooldown).
     func warmUpInBackground(statusUpdate: (@Sendable (String) -> Void)? = nil) {
         if isRunning || startupTask != nil { return }
         if let retryAfter = nextRetryAfter, Date() < retryAfter { return }
-        let task = Task<Bool, Never>(priority: .userInitiated) { [weak self] in
-            guard let self else { return false }
-            let ok = await self.startServer(statusUpdate: statusUpdate)
-            await self.finishStartup(ok: ok)
-            return ok
-        }
-        startupTask = task
+        startupTask = makeStartupTask(statusUpdate: statusUpdate)
     }
 
-    private func finishStartup(ok: Bool) {
+    private func makeStartupTask(statusUpdate: (@Sendable (String) -> Void)?) -> Task<Bool, Never> {
+        let startEpoch = epoch
+        return Task<Bool, Never>(priority: .userInitiated) { [weak self] in
+            guard let self else { return false }
+            let ok = await self.startServer(statusUpdate: statusUpdate, epoch: startEpoch)
+            await self.finishStartup(ok: ok, epoch: startEpoch)
+            return ok
+        }
+    }
+
+    private func finishStartup(ok: Bool, epoch startEpoch: Int) {
+        guard startEpoch == epoch else { return }
         startupTask = nil
         nextRetryAfter = ok ? nil : Date().addingTimeInterval(Self.failureCooldownSeconds)
     }
 
-    /// Non-streaming chat completion against the shared loopback `llama-server`.
-    /// Returns `nil` if the server is not ready, errors, or times out.
+    /// Non-streaming chat completion against the shared loopback engine.
+    /// Returns `nil` if the engine is not ready, errors, or times out.
     func complete(
         messages: [[String: String]],
         maxTokens: Int,
@@ -76,14 +206,8 @@ actor SpeechRewriter {
         request.httpMethod = "POST"
         request.timeoutInterval = timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "model": "local",
-            "stream": false,
-            "temperature": temperature,
-            "max_tokens": maxTokens,
-            "cache_prompt": true,
-            "messages": messages,
-        ]
+        let body = Self.requestBody(
+            messages: messages, maxTokens: maxTokens, temperature: temperature, stream: false, backend: runningBackend)
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         request.httpBody = httpBody
 
@@ -101,31 +225,23 @@ actor SpeechRewriter {
         }
     }
 
-    /// Ensures the GGUF model is present and the local loopback `llama-server` is running and warmed.
+    /// Ensures the model is present and the local engine is running and warmed.
     /// When `maxWaitSeconds` is set, bounds how long this caller waits without cancelling the shared
-    /// background startup (so a cold Metal shader compile can finish and populate the cache).
+    /// background startup (so a cold Metal shader compile or download can finish in the background).
     func ensureReady(
         maxWaitSeconds: Double? = nil,
         statusUpdate: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
-        if serverReady, let proc = serverProcess, proc.isRunning {
-            return true
-        }
+        if isRunning { return true }
         if startupTask == nil {
             if let retryAfter = nextRetryAfter, Date() < retryAfter {
                 return false
             }
-            let task = Task<Bool, Never>(priority: .userInitiated) { [weak self] in
-                guard let self else { return false }
-                let ok = await self.startServer(statusUpdate: statusUpdate)
-                await self.finishStartup(ok: ok)
-                return ok
-            }
-            startupTask = task
+            startupTask = makeStartupTask(statusUpdate: statusUpdate)
         }
         guard let task = startupTask else { return isRunning }
         guard let maxWaitSeconds else {
-            return await task.value
+            return await task.value && isRunning
         }
         if maxWaitSeconds <= 0 {
             return isRunning
@@ -137,6 +253,77 @@ actor SpeechRewriter {
             try? await Task.sleep(for: .milliseconds(50))
         }
         return isRunning
+    }
+
+    // MARK: - Open loops
+
+    /// Turns a vague spoken commitment ("I have to send this to my manager") plus the surrounding turns into
+    /// one concrete, self-contained action item ("Send Q4 benchmark deck to manager"). Never starts the engine
+    /// unless `allowStartingEngine` is set, so it costs nothing when the model is cold. Returns nil when the
+    /// engine is unavailable, slow, or the answer fails validation.
+    func resolveOpenLoop(
+        rawClause: String,
+        contextTurns: [String],
+        sessionTitle: String,
+        allowStartingEngine: Bool = false,
+        timeoutSeconds: Double = 3.0
+    ) async -> String? {
+        let clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clause.isEmpty else { return nil }
+        if !isRunning {
+            guard allowStartingEngine, await ensureReady(maxWaitSeconds: 20) else { return nil }
+        }
+        let messages = Self.openLoopMessages(rawClause: clause, contextTurns: contextTurns, sessionTitle: sessionTitle)
+        guard let raw = await complete(
+            messages: messages, maxTokens: Self.openLoopMaxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds)
+        else { return nil }
+        return Self.sanitizeOpenLoop(raw)
+    }
+
+    static let openLoopMaxTokens = 28
+
+    static func openLoopMessages(rawClause: String, contextTurns: [String], sessionTitle: String) -> [[String: String]] {
+        let system =
+            "Rewrite the spoken commitment as one short, self-contained action item in imperative mood (at most 12 words). "
+            + "Use the context to replace vague words like this, that, it, or them with the concrete thing. "
+            + "Do not invent details that are not in the context. Output only the action item."
+        var user = ""
+        let title = sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { user += "Conversation: \(title)\n" }
+        let turns = contextTurns
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .suffix(6)
+            .map { String($0.prefix(280)) }
+        if !turns.isEmpty {
+            user += "Context:\n" + turns.map { "- \($0)" }.joined(separator: "\n") + "\n"
+        }
+        user += "Commitment: \(String(rawClause.prefix(400)))"
+        return [
+            ["role": "system", "content": system],
+            ["role": "user", "content": user],
+        ]
+    }
+
+    /// First line, without quotes, bullets, labels, or a trailing period. Rejects empty or rambling output.
+    static func sanitizeOpenLoop(_ raw: String) -> String? {
+        guard
+            var line = raw.components(separatedBy: .newlines)
+                .map({ $0.trimmingCharacters(in: .whitespaces) })
+                .first(where: { !$0.isEmpty })
+        else { return nil }
+        let quotes = CharacterSet(charactersIn: "\"'“”‘’`*_ ")
+        line = line.trimmingCharacters(in: quotes)
+        for label in ["action item:", "action:", "task:", "todo:", "to-do:"] where line.lowercased().hasPrefix(label) {
+            line = String(line.dropFirst(label.count)).trimmingCharacters(in: .whitespaces)
+        }
+        line = String(line.drop(while: { "-*•0123456789.) ".contains($0) }))
+        line = line.trimmingCharacters(in: quotes)
+        while line.hasSuffix(".") || line.hasSuffix("!") { line.removeLast() }
+        line = line.trimmingCharacters(in: .whitespaces)
+        let words = line.split(whereSeparator: \.isWhitespace)
+        guard !line.isEmpty, words.count <= 18, line.count <= 140 else { return nil }
+        return line.prefix(1).uppercased() + line.dropFirst()
     }
 
     /// Splits longer clipboard text into natural paragraph/section chunks (~550 chars target, ~900 chars max)
@@ -249,11 +436,13 @@ actor SpeechRewriter {
         return sentences
     }
 
-    /// Streams rewritten spoken text tokens from `LFM2.5-1.2B` over SSE, chunking longer text into
-    /// independent sections so playback starts immediately on section 1 without summarizing away later details.
+
+    /// Streams rewritten spoken text tokens over SSE, chunking longer text into independent sections so
+    /// playback starts immediately on section 1 without summarizing away later details.
     func streamRewrite(_ input: String) -> AsyncThrowingStream<String, Error> {
         let ready = serverReady
         let port = serverPort
+        let backend = runningBackend
         return AsyncThrowingStream { continuation in
             let task = Task {
                 guard ready, port != 0,
@@ -277,24 +466,19 @@ actor SpeechRewriter {
                         request.httpMethod = "POST"
                         request.timeoutInterval = 30
                         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                        let body: [String: Any] = [
-                            "model": "local",
-                            "stream": true,
-                            "temperature": 0.1,
-                            "max_tokens": maxTokens,
-                            "cache_prompt": true,
-                            "messages": [
+                        let body = Self.requestBody(
+                            messages: [
                                 ["role": "system", "content": Self.systemPrompt],
                                 ["role": "user", "content": chunk],
                             ],
-                        ]
+                            maxTokens: maxTokens, temperature: 0.1, stream: true, backend: backend)
                         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
                         let (bytes, response) = try await URLSession.shared.bytes(for: request)
                         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                             throw NSError(
                                 domain: "SpeechRewriter", code: http.statusCode,
-                                userInfo: [NSLocalizedDescriptionKey: "llama-server HTTP \(http.statusCode)"])
+                                userInfo: [NSLocalizedDescriptionKey: "local engine HTTP \(http.statusCode)"])
                         }
 
                         if chunkIndex > 0 {
@@ -325,6 +509,7 @@ actor SpeechRewriter {
     }
 
     func shutdown() {
+        epoch += 1
         startupTask?.cancel()
         startupTask = nil
         let pid = trackedPID.withLock { current -> pid_t in
@@ -340,9 +525,10 @@ actor SpeechRewriter {
         serverProcess = nil
         serverReady = false
         serverPort = 0
+        runningBackend = nil
     }
 
-    /// Synchronous best-effort cleanup for process exit / signal handlers (avoids orphaned `llama-server`).
+    /// Synchronous best-effort cleanup for process exit / signal handlers (avoids orphaned engines).
     nonisolated func terminateProcessImmediately() {
         let pid = trackedPID.withLock { current -> pid_t in
             let p = current
@@ -356,18 +542,152 @@ actor SpeechRewriter {
 
     // MARK: - Server lifecycle
 
-    private func startServer(statusUpdate: (@Sendable (String) -> Void)?) async -> Bool {
-        guard let binary = Self.locateLlamaServer() else {
-            Log.info("speech rewriter: llama-server not found; using deterministic SpeechFormatter")
+    private func startServer(statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int) async -> Bool {
+        guard let backend = Self.currentBackend else {
+            Log.info("local llm: no engine (yap-mlx missing and llama-server not installed); using deterministic SpeechFormatter")
             return false
         }
+        switch backend {
+        case .mlx(let model, let binary):
+            return await startMLX(model: model, binary: binary, statusUpdate: statusUpdate, epoch: startEpoch)
+        case .llamaServer(let binary):
+            return await startLlamaServer(binary: binary, statusUpdate: statusUpdate, epoch: startEpoch)
+        }
+    }
 
+    /// Adopts a freshly launched process as the engine, or terminates it when a newer startup won.
+    private func adopt(_ process: Process, epoch startEpoch: Int) -> Bool {
+        guard startEpoch == epoch, !Task.isCancelled else {
+            if process.isRunning { process.terminate() }
+            return false
+        }
+        serverProcess = process
+        let launchedPID = process.processIdentifier
+        trackedPID.withLock { $0 = launchedPID }
+        process.terminationHandler = { [weak self] proc in
+            let pid = proc.processIdentifier
+            Task { await self?.processExited(pid: pid) }
+        }
+        return true
+    }
+
+    /// Kills `process` and clears engine state, but only when it still belongs to the current epoch.
+    private func abandon(_ process: Process, epoch startEpoch: Int) {
+        if process.isRunning { process.terminate() }
+        guard startEpoch == epoch, serverProcess === process else { return }
+        trackedPID.withLock { $0 = 0 }
+        serverProcess = nil
+        serverReady = false
+        serverPort = 0
+        runningBackend = nil
+    }
+
+    /// `yap-mlx` exits by itself when idle; forget it so the next request starts a fresh one.
+    private func processExited(pid: pid_t) {
+        guard let proc = serverProcess, proc.processIdentifier == pid else { return }
+        if case .mlx(let model, _) = runningBackend {
+            Log.info("local llm: \(model.shortName) engine exited (status \(proc.terminationStatus)); memory returned")
+        }
+        trackedPID.withLock { if $0 == pid { $0 = 0 } }
+        serverProcess = nil
+        serverReady = false
+        serverPort = 0
+        runningBackend = nil
+    }
+
+    private func startMLX(
+        model: LocalLLMModelChoice, binary: URL, statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int
+    ) async -> Bool {
+        guard let repo = model.mlxRepoID else { return false }
+        if !LocalLLMPaths.isCached(model) {
+            statusUpdate?("Downloading \(model.shortName)…")
+            Log.info("local llm: downloading \(repo)…")
+            let ok = await MLXModelDownloads.shared.download(model) { fraction in
+                statusUpdate?("Downloading \(model.shortName)… \(Int((fraction * 100).rounded()))%")
+            }
+            guard ok else {
+                Log.info("local llm: \(repo) download failed")
+                return false
+            }
+            guard startEpoch == epoch, !Task.isCancelled else { return false }
+        }
+
+        let started = Date()
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = [
+            "--model", repo,
+            "--port", "0",
+            "--cache-dir", LocalLLMPaths.mlxCacheDirectory.path,
+            "--idle-timeout", "\(Self.mlxIdleTimeoutSeconds)",
+            "--parent-pid", "\(getpid())",
+        ]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        let stdoutLines = LineCollector()
+        let stderrTail = TailBuffer()
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { stdoutLines.append(chunk) }
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { stderrTail.append(chunk) }
+        }
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
         do {
-            try await ensureModelDownloaded(statusUpdate: statusUpdate)
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            Log.info("local llm: failed to launch yap-mlx: \(error.localizedDescription)")
+            return false
+        }
+        guard adopt(process, epoch: startEpoch) else { return false }
+
+        // READY 127.0.0.1:<port> arrives in ~50 ms; weights load separately below.
+        var port: UInt16?
+        for _ in 0..<300 {
+            if let found = stdoutLines.readyPort() {
+                port = found
+                break
+            }
+            if Task.isCancelled || !process.isRunning || startEpoch != epoch { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard let port, startEpoch == epoch, process.isRunning else {
+            Log.info("local llm: yap-mlx did not become ready (\(stderrTail.lastLine ?? "no output"))")
+            abandon(process, epoch: startEpoch)
+            return false
+        }
+        serverPort = port
+
+        // Load weights from disk (first run also compiles Metal kernels).
+        let loaded = await Self.post(port: port, path: "/v1/load", timeout: 180)
+        guard loaded, startEpoch == epoch, process.isRunning, !Task.isCancelled else {
+            Log.info("local llm: \(model.shortName) failed to load (\(stderrTail.lastLine ?? "no output"))")
+            abandon(process, epoch: startEpoch)
+            return false
+        }
+        runningBackend = .mlx(model: model, binary: binary)
+        serverReady = true
+        await warmPrefixCache()
+        let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
+        Log.info("local llm: \(model.shortName) (MLX) ready on 127.0.0.1:\(port) in \(ms) ms")
+        return true
+    }
+
+    private func startLlamaServer(
+        binary: String, statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int
+    ) async -> Bool {
+        do {
+            try await Self.ensureGGUFDownloaded(statusUpdate: statusUpdate)
         } catch {
             Log.info("speech rewriter: model download failed: \(error.localizedDescription)")
             return false
         }
+        guard startEpoch == epoch, !Task.isCancelled else { return false }
 
         let port = Self.pickUnusedLocalPort() ?? 18421
         let process = Process()
@@ -383,19 +703,14 @@ actor SpeechRewriter {
             "--parallel", "1",
         ]
         let stderrPipe = Pipe()
-        let stderrBuffer = OSAllocatedUnfairLock<Data>(initialState: Data())
+        let stderrTail = TailBuffer()
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 return
             }
-            stderrBuffer.withLock { buf in
-                buf.append(chunk)
-                if buf.count > 4096 {
-                    buf.removeFirst(buf.count - 4096)
-                }
-            }
+            stderrTail.append(chunk)
         }
         process.standardOutput = FileHandle.nullDevice
         process.standardError = stderrPipe
@@ -407,15 +722,12 @@ actor SpeechRewriter {
             Log.info("speech rewriter: failed to launch llama-server: \(error.localizedDescription)")
             return false
         }
-
-        serverProcess = process
+        guard adopt(process, epoch: startEpoch) else { return false }
         serverPort = port
-        let launchedPID = process.processIdentifier
-        trackedPID.withLock { $0 = launchedPID }
 
         guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health") else {
             stderrPipe.fileHandleForReading.readabilityHandler = nil
-            shutdown()
+            abandon(process, epoch: startEpoch)
             return false
         }
 
@@ -423,15 +735,12 @@ actor SpeechRewriter {
         // always finishes and populates the Metal shader archive instead of getting killed mid-compile.
         let started = Date()
         for _ in 0..<600 {
-            if Task.isCancelled || !process.isRunning {
+            if Task.isCancelled || !process.isRunning || startEpoch != epoch {
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
-                let tail = stderrBuffer.withLock { String(data: $0, encoding: .utf8) ?? "" }
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !tail.isEmpty {
-                    let lastLine = tail.components(separatedBy: .newlines).last ?? tail
+                if let lastLine = stderrTail.lastLine {
                     Log.info("speech rewriter: llama-server exited early: \(lastLine)")
                 }
-                shutdown()
+                abandon(process, epoch: startEpoch)
                 return false
             }
             if let (data, resp) = try? await URLSession.shared.data(from: healthURL),
@@ -439,6 +748,11 @@ actor SpeechRewriter {
                 String(data: data, encoding: .utf8)?.contains("ok") == true
             {
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
+                guard startEpoch == epoch, process.isRunning else {
+                    abandon(process, epoch: startEpoch)
+                    return false
+                }
+                runningBackend = .llamaServer(binary: binary)
                 serverReady = true
                 await warmPrefixCache()
                 let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
@@ -449,16 +763,26 @@ actor SpeechRewriter {
         }
 
         stderrPipe.fileHandleForReading.readabilityHandler = nil
-        let tail = stderrBuffer.withLock { String(data: $0, encoding: .utf8) ?? "" }
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tail.isEmpty {
-            let lastLine = tail.components(separatedBy: .newlines).last ?? tail
+        if let lastLine = stderrTail.lastLine {
             Log.info("speech rewriter: timed out waiting for llama-server health check (last stderr: \(lastLine))")
         } else {
             Log.info("speech rewriter: timed out waiting for llama-server health check")
         }
-        shutdown()
+        abandon(process, epoch: startEpoch)
         return false
+    }
+
+    private static func post(port: UInt16, path: String, timeout: TimeInterval) async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+            let http = response as? HTTPURLResponse
+        else { return false }
+        return (200..<300).contains(http.statusCode)
     }
 
     private func warmPrefixCache() async {
@@ -469,42 +793,34 @@ actor SpeechRewriter {
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "model": "local",
-            "temperature": 0.0,
-            "max_tokens": 4,
-            "cache_prompt": true,
-            "messages": [
+        let body = Self.requestBody(
+            messages: [
                 ["role": "system", "content": Self.systemPrompt],
                 ["role": "user", "content": "ok"],
             ],
-        ]
+            maxTokens: 4, temperature: 0.0, stream: false, backend: runningBackend)
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await URLSession.shared.data(for: request)
     }
 
-    private func ensureModelDownloaded(statusUpdate: (@Sendable (String) -> Void)?) async throws {
+    /// Downloads the legacy LFM2.5-1.2B GGUF when missing (used by the `llama-server` fallback).
+    static func ensureGGUFDownloaded(statusUpdate: (@Sendable (String) -> Void)? = nil) async throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath: Self.modelPath.path),
-            let attrs = try? fm.attributesOfItem(atPath: Self.modelPath.path),
-            let size = attrs[.size] as? NSNumber, size.int64Value > 100_000_000
-        {
-            return
-        }
-        try fm.createDirectory(at: Self.modelDirectory, withIntermediateDirectories: true)
+        if isGGUFCached { return }
+        try fm.createDirectory(at: modelDirectory, withIntermediateDirectories: true)
         statusUpdate?("Downloading rewriter…")
-        Log.info("speech rewriter: downloading \(Self.modelFileName)…")
-        let (tmpURL, response) = try await URLSession.shared.download(from: Self.modelDownloadURL)
+        Log.info("speech rewriter: downloading \(modelFileName)…")
+        let (tmpURL, response) = try await URLSession.shared.download(from: modelDownloadURL)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(
                 domain: "SpeechRewriter", code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) downloading \(Self.modelFileName)"])
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) downloading \(modelFileName)"])
         }
-        if fm.fileExists(atPath: Self.modelPath.path) {
-            try fm.removeItem(at: Self.modelPath)
+        if fm.fileExists(atPath: modelPath.path) {
+            try fm.removeItem(at: modelPath)
         }
-        try fm.moveItem(at: tmpURL, to: Self.modelPath)
-        Log.info("speech rewriter: saved \(Self.modelPath.path)")
+        try fm.moveItem(at: tmpURL, to: modelPath)
+        Log.info("speech rewriter: saved \(modelPath.path)")
     }
 
     private static func locateLlamaServer() -> String? {
@@ -553,5 +869,64 @@ actor SpeechRewriter {
         }
         guard nameResult == 0 else { return nil }
         return UInt16(bigEndian: bound.sin_port)
+    }
+}
+
+/// Collects a child's stdout lines (thread-safe) to spot `READY 127.0.0.1:<port>`.
+final class LineCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var port: UInt16?
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard port == nil else { return }
+        buffer.append(data)
+        let text = String(decoding: buffer, as: UTF8.self)
+        for line in text.components(separatedBy: .newlines) {
+            if let found = Self.parseReady(line) {
+                port = found
+                buffer.removeAll()
+                return
+            }
+        }
+        if buffer.count > 16_384 { buffer.removeFirst(buffer.count - 16_384) }
+    }
+
+    func readyPort() -> UInt16? {
+        lock.lock()
+        defer { lock.unlock() }
+        return port
+    }
+
+    /// Parses `READY 127.0.0.1:<port>`.
+    static func parseReady(_ line: String) -> UInt16? {
+        let prefix = "READY 127.0.0.1:"
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        guard let port = UInt16(trimmed.dropFirst(prefix.count)), port != 0 else { return nil }
+        return port
+    }
+}
+
+/// Keeps the last 4 KB of a child's stderr for diagnostics.
+final class TailBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func append(_ data: Data) {
+        lock.lock()
+        buffer.append(data)
+        if buffer.count > 4096 { buffer.removeFirst(buffer.count - 4096) }
+        lock.unlock()
+    }
+
+    var lastLine: String? {
+        lock.lock()
+        let text = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.unlock()
+        guard !text.isEmpty else { return nil }
+        return text.components(separatedBy: .newlines).last
     }
 }

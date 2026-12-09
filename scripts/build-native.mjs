@@ -6,9 +6,22 @@
 //   node scripts/build-native.mjs --install    # builds and installs to /Applications/Yap.app
 //   YAP_APP_DIR=/custom/dir node scripts/build-native.mjs
 //   YAP_CODESIGN_IDENTITY="..." node scripts/build-native.mjs
+//   YAP_SKIP_MLX=1 node scripts/build-native.mjs   # skip the MLX helper (llama-server fallback only)
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { sourceHash } from './source-hash.mjs'
@@ -29,12 +42,18 @@ const { version: pkgVersion } = JSON.parse(readFileSync(path.join(root, 'package
 const version = process.env.YAP_VERSION || pkgVersion
 const requireSigning = process.env.YAP_REQUIRE_SIGNING === '1' || process.env.YAP_REQUIRE_SIGNING === 'true'
 const requireModels = process.env.YAP_REQUIRE_MODELS === '1' || process.env.YAP_REQUIRE_MODELS === 'true'
+// Production builds (YAP_REQUIRE_MODELS) must ship the MLX helper; dev builds warn and fall back.
+const requireMLX = process.env.YAP_REQUIRE_MLX
+  ? process.env.YAP_REQUIRE_MLX === '1' || process.env.YAP_REQUIRE_MLX === 'true'
+  : requireModels
+const skipMLX = process.env.YAP_SKIP_MLX === '1' || process.env.YAP_SKIP_MLX === 'true'
 
 const BUNDLE_ID = 'com.yap-dictate.app'
 const EXECUTABLE = 'Yap'
 const entitlements = path.join(native, 'Resources', 'Yap.entitlements')
 
-const buildArgs = ['build', '-c', 'release', '--arch', 'arm64', '--scratch-path', scratch]
+// `--product yap-helper` skips the CLI/test products, so app rebuilds compile only what ships.
+const buildArgs = ['build', '-c', 'release', '--arch', 'arm64', '--product', 'yap-helper', '--scratch-path', scratch]
 const build = spawnSync('swift', buildArgs, { cwd: native, stdio: 'inherit' })
 if (build.error?.code === 'ENOENT') {
   console.error('yap: `swift` was not found. Install the Xcode Command Line Tools: xcode-select --install')
@@ -42,6 +61,87 @@ if (build.error?.code === 'ENOENT') {
 }
 if (build.status !== 0) process.exit(build.status ?? 1)
 const binDir = execFileSync('swift', [...buildArgs, '--show-bin-path'], { cwd: native, encoding: 'utf8' }).trim()
+
+// The on-device MLX language model helper (`native/mlx-llm` -> `yap-mlx`) is a separate package built
+// with xcodebuild (MLX needs its Metal shaders compiled into a metallib). It is cached by a hash of its
+// sources, so editing Yap itself never recompiles mlx-c / mlx-swift-lm.
+const mlxPackage = path.join(native, 'mlx-llm')
+const mlxCache = path.join(homedir(), 'Library', 'Caches', 'yap', 'mlx-build')
+const mlxProducts = path.join(mlxCache, 'products')
+
+function mlxSourceHash() {
+  const hash = createHash('sha256')
+  const walk = (relative) => {
+    const absolute = path.join(mlxPackage, relative)
+    const stat = statSync(absolute, { throwIfNoEntry: false })
+    if (!stat) return
+    if (stat.isDirectory()) {
+      for (const entry of readdirSync(absolute).sort()) walk(path.join(relative, entry))
+      return
+    }
+    hash.update(relative)
+    hash.update(readFileSync(absolute))
+  }
+  for (const input of ['Package.swift', 'Package.resolved', 'Sources']) walk(input)
+  return hash.digest('hex')
+}
+
+/** Returns the products dir holding `yap-mlx` + its resources, or null when unavailable. */
+function buildMLXHelper() {
+  if (skipMLX || !existsSync(path.join(mlxPackage, 'Package.swift'))) return null
+  const stamp = path.join(mlxProducts, '.source-hash')
+  const want = mlxSourceHash()
+  const productFiles = ['yap-mlx', 'mlx.metallib', 'mlx-swift_Cmlx.bundle', 'swift-transformers_Hub.bundle']
+  const cached =
+    existsSync(stamp) &&
+    readFileSync(stamp, 'utf8').trim() === want &&
+    productFiles.every((name) => existsSync(path.join(mlxProducts, name)))
+  if (cached) {
+    console.log('yap: MLX helper unchanged; reusing cached yap-mlx')
+    return mlxProducts
+  }
+  console.log('yap: building the MLX helper (yap-mlx) with xcodebuild…')
+  const derived = path.join(mlxCache, 'DerivedData')
+  const result = spawnSync(
+    'xcodebuild',
+    [
+      '-scheme', 'yap-mlx',
+      '-configuration', 'Release',
+      '-destination', 'platform=macOS,arch=arm64',
+      '-derivedDataPath', derived,
+      '-skipMacroValidation',
+      '-skipPackagePluginValidation',
+      '-quiet',
+      'build',
+    ],
+    { cwd: mlxPackage, stdio: 'inherit' },
+  )
+  const release = path.join(derived, 'Build', 'Products', 'Release')
+  const metallib = path.join(release, 'mlx-swift_Cmlx.bundle', 'Contents', 'Resources', 'default.metallib')
+  if (result.error || result.status !== 0 || !existsSync(path.join(release, 'yap-mlx')) || !existsSync(metallib)) {
+    const why = result.error?.code === 'ENOENT' ? '`xcodebuild` was not found (install Xcode)' : 'xcodebuild failed'
+    const hint = 'If it mentions the Metal Toolchain, run: xcodebuild -downloadComponent MetalToolchain'
+    if (requireMLX) {
+      console.error(`yap: ${why} building yap-mlx (required for this build). ${hint}`)
+      process.exit(1)
+    }
+    console.warn(`yap: ${why} building yap-mlx; Yap will use llama-server for local AI instead. ${hint}`)
+    return null
+  }
+  rmSync(mlxProducts, { recursive: true, force: true })
+  mkdirSync(mlxProducts, { recursive: true })
+  cpSync(path.join(release, 'yap-mlx'), path.join(mlxProducts, 'yap-mlx'))
+  chmodSync(path.join(mlxProducts, 'yap-mlx'), 0o755)
+  spawnSync('strip', [path.join(mlxProducts, 'yap-mlx')], { encoding: 'utf8' })
+  // Beside the binary for dev runs (MLX's first lookup); the bundles are what Yap.app ships.
+  cpSync(metallib, path.join(mlxProducts, 'mlx.metallib'))
+  for (const bundle of ['mlx-swift_Cmlx.bundle', 'swift-transformers_Hub.bundle']) {
+    cpSync(path.join(release, bundle), path.join(mlxProducts, bundle), { recursive: true })
+  }
+  writeFileSync(stamp, want + '\n')
+  return mlxProducts
+}
+const mlxHelper = buildMLXHelper()
 
 rmSync(staging, { recursive: true, force: true })
 const contents = path.join(app, 'Contents')
@@ -99,6 +199,18 @@ chmodSync(executable, 0o755)
 // Strip local/debug symbols from the release executable (~8 MB smaller on disk).
 spawnSync('strip', [executable], { encoding: 'utf8' })
 
+// yap-mlx sits beside Yap in Contents/MacOS. Its Metal library ships in the standard SwiftPM resource
+// bundle under Contents/Resources (MLX finds it through the app's main bundle): a bare mlx.metallib in
+// Contents/MacOS is unsigned non-code there, which fails `codesign --verify --strict` and notarization.
+const mlxExecutable = path.join(contents, 'MacOS', 'yap-mlx')
+if (mlxHelper) {
+  cpSync(path.join(mlxHelper, 'yap-mlx'), mlxExecutable)
+  chmodSync(mlxExecutable, 0o755)
+  for (const bundle of ['mlx-swift_Cmlx.bundle', 'swift-transformers_Hub.bundle']) {
+    cpSync(path.join(mlxHelper, bundle), path.join(contents, 'Resources', bundle), { recursive: true })
+  }
+}
+
 writeFileSync(
   path.join(contents, 'Info.plist'),
   `<?xml version="1.0" encoding="UTF-8"?>
@@ -142,6 +254,17 @@ function signingIdentity() {
 
 function sign(identity) {
   const isDeveloperID = identity.startsWith('Developer ID Application')
+  // Inside-out: the nested helper first (Hardened Runtime + timestamp, no entitlements needed), then the app.
+  if (existsSync(mlxExecutable)) {
+    const helperArgs = ['--force', '--sign', identity, '--identifier', `${BUNDLE_ID}.mlx`]
+    if (identity !== '-') {
+      helperArgs.push('--options', 'runtime')
+      if (isDeveloperID) helperArgs.push('--timestamp')
+    }
+    helperArgs.push(mlxExecutable)
+    const helper = spawnSync('codesign', helperArgs, { encoding: 'utf8', timeout: 60_000 })
+    if (helper.status !== 0) return helper
+  }
   const signArgs = ['--force', '--sign', identity, '--identifier', BUNDLE_ID]
   if (identity !== '-') {
     signArgs.push('--options', 'runtime')

@@ -13,6 +13,9 @@ const inputs = [
   'native/Package.resolved',
   'native/Sources',
   'native/Resources',
+  'native/mlx-llm/Package.swift',
+  'native/mlx-llm/Package.resolved',
+  'native/mlx-llm/Sources',
 ]
 
 function files(relative) {

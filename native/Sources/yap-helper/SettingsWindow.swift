@@ -3999,6 +3999,7 @@ private struct SettingsView: View {
         SearchEntry(id: "hotkey-meeting", sectionID: "hotkey", title: "Meeting toggle shortcut", keywords: "meeting record hotkey shortcut keybind", category: .shortcuts),
         SearchEntry(id: "hotkey-bookmark", sectionID: "hotkey", title: "Meeting bookmark & note shortcuts", keywords: "bookmark meeting note timestamp moment mark pin quick note keybind shortcut", category: .shortcuts),
         SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
+        SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
         SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections numbers digits dates currency dollars percent itn inverse text normalization", category: .dictation),
@@ -4072,6 +4073,7 @@ private struct SettingsView: View {
                             } else {
                                 if ids.contains("hotkey") { hotkeySection.id("hotkey") }
                                 if ids.contains("model") { modelSection.id("model") }
+                                if ids.contains("localllm") { LocalLLMModelSection(store: store).id("localllm") }
                                 if ids.contains("text") { textSection.id("text") }
                                 if ids.contains("voicecommands") { voiceCommandsSection.id("voicecommands") }
                                 if ids.contains("autosend") { autoSendSection.id("autosend") }
@@ -4095,6 +4097,7 @@ private struct SettingsView: View {
                                 hotkeySection.id("hotkey")
                             case .models:
                                 modelSection.id("model")
+                                LocalLLMModelSection(store: store).id("localllm")
                                 readAloudVoiceSection.id("tts")
                             case .dictation:
                                 textSection.id("text")
@@ -4855,9 +4858,9 @@ private struct SettingsView: View {
 
     private var localPolishNote: String {
         if DictationRewriter.isAvailable {
-            return "Uses a local language model (LFM2.5) for grammar, formatting, and app-aware tone. Adds ~150 ms."
+            return "Uses the local language model (Settings → Models) for grammar, formatting, and app-aware tone. Adds ~150–300 ms."
         }
-        return "Needs llama-server (brew install llama.cpp). Falls back cleanly to standard formatting when unavailable."
+        return "No local language model is available in this build. Falls back cleanly to standard formatting."
     }
 
     private var deliveryNote: String {

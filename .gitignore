@@ -1,6 +1,8 @@
 node_modules/
 dist/
 native/.build/
+native/mlx-llm/.build/
+native/mlx-llm/.swiftpm/
 .DS_Store
 *.tgz
 __pycache__/

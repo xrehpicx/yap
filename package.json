@@ -37,6 +37,9 @@
     "native/Sources",
     "native/Tests",
     "native/Resources",
+    "native/mlx-llm/Package.swift",
+    "native/mlx-llm/Package.resolved",
+    "native/mlx-llm/Sources",
     "skills"
   ],
   "scripts": {

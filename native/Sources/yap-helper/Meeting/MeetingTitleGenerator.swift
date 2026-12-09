@@ -107,7 +107,7 @@ actor MeetingTitleServerLease {
 /// `LFM2.5-1.2B-Instruct` server (`SpeechRewriter.shared`). Falls back cleanly to keeping
 /// the default timestamp title if `llama-server` is unavailable or the output fails validation.
 enum MeetingTitleGenerator {
-    static var isAvailable: Bool { SpeechRewriter.isLlamaServerInstalled }
+    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
 
     private static let minimumWordsForTitle = 12
 

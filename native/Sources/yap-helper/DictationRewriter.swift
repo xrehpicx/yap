@@ -64,7 +64,7 @@ enum DictationStyle: String, Sendable, Equatable {
 }
 
 /// Optional local LLM dictation formatter and light polisher powered by the shared `SpeechRewriter`
-/// (`LFM2.5-1.2B-Instruct` via loopback `llama-server`).
+/// (the hardware-tiered MLX model via `yap-mlx`, or legacy `LFM2.5-1.2B` via `llama-server`).
 ///
 /// Designed to be strictly opt-in (`Config.localPolish`) and fail-safe: every output passes
 /// deterministic guardrails that reject chatbot drift, negation flips, dropped numbers/code tokens,
@@ -74,7 +74,7 @@ enum DictationRewriter {
     /// Short 1–4 word utterances stay at 0 ms overhead unless formatting raw speech.
     static let minimumPolishWords = 5
 
-    static var isAvailable: Bool { SpeechRewriter.isLlamaServerInstalled }
+    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
 
     private static let systemPrompt =
         "Punctuate, format, and lightly clean dictated text without paraphrasing. "
