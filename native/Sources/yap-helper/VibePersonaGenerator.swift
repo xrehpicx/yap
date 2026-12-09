@@ -18,6 +18,7 @@ enum VibePersonaGenerator {
     typealias Completer = @Sendable (_ messages: [[String: String]]) async -> String?
 
     static var defaultCacheURL: URL { Paths.support.appendingPathComponent("vibe-persona.json") }
+    static var speakerCacheURL: URL { Paths.support.appendingPathComponent("vibe-circle-personas.json") }
 
     /// Phrases a persona must never use.
     static let bannedPhrases = ["zen operator", "synergy", "passionate communicator"]
@@ -55,6 +56,52 @@ enum VibePersonaGenerator {
     static func cachedPersona(for report: VibeAnalytics.Report, cacheURL: URL = defaultCacheURL) -> VibePersona? {
         guard let cached = loadCached(from: cacheURL), cached.fingerprint == fingerprint(for: report) else { return nil }
         return cached
+    }
+
+    // MARK: Circle Speaker Cache
+
+    static func loadCachedSpeakers(from url: URL = speakerCacheURL) -> [String: VibePersona] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: VibePersona].self, from: data)) ?? [:]
+    }
+
+    static func saveSpeakerPersona(_ persona: VibePersona, for speakerID: String, to url: URL = speakerCacheURL) {
+        var map = loadCachedSpeakers(from: url)
+        map[speakerID] = persona
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(map) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func generateForSpeaker(
+        speakerID: String,
+        from report: VibeAnalytics.Report,
+        force: Bool = false,
+        cacheURL: URL = speakerCacheURL,
+        completer: Completer? = nil,
+        now: Date = Date()
+    ) async -> VibePersona? {
+        guard report.totalYourSamples > 0 || report.voiceDNA.turnCount > 0 else { return nil }
+        let print = fingerprint(for: report)
+        if !force, let cached = loadCachedSpeakers(from: cacheURL)[speakerID], cached.fingerprint == print {
+            return cached
+        }
+
+        let complete = completer ?? { messages in await defaultCompleter(messages: messages, force: force) }
+        guard let raw = await complete(messages(for: report)),
+              let parsed = parse(raw)
+        else { return nil }
+
+        let persona = VibePersona(
+            title: parsed.title,
+            tagline: parsed.tagline,
+            fingerprint: print,
+            generatedAt: ISO8601DateFormatter().string(from: now)
+        )
+        saveSpeakerPersona(persona, for: speakerID, to: cacheURL)
+        return persona
     }
 
     // MARK: Generate
@@ -118,6 +165,9 @@ enum VibePersonaGenerator {
     static func userPrompt(for report: VibeAnalytics.Report) -> String {
         let dna = report.voiceDNA
         var lines: [String] = []
+        if let name = report.subjectName, !name.isEmpty {
+            lines.append("Speaker: \(name) (from meeting audio)")
+        }
         if let wpm = dna.wordsPerMinute { lines.append("Pace: \(wpm) words per minute") }
         if let n = dna.avgWordsPerTurn { lines.append("Words per turn: \(n)") }
         if let share = dna.meetingTalkSharePercent { lines.append("Meeting talk share: \(share)%") }

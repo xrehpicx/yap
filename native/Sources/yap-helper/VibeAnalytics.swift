@@ -131,6 +131,80 @@ enum VibeAnalytics {
         var dominantMood: MeetingEmotion { distribution.dominantMood }
     }
 
+    /// One meeting in which a circle speaker had tagged turns (raw, unadjusted meeting audio).
+    struct SpeakerCallSummary: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let date: Date?
+        let turnCount: Int
+        let distribution: MoodDistribution
+
+        var chillScore: Int { distribution.chillScore }
+        var dominantMood: MeetingEmotion { distribution.dominantMood }
+    }
+
+    /// Full Voice Vibe & Voice DNA profile for a single person from your circle,
+    /// built exclusively from their meeting audio without dictation-bias adjustment.
+    struct SpeakerProfile: Identifiable, Equatable, Sendable {
+        let id: String
+        let displayName: String
+        let meetingCount: Int
+        let turnCount: Int
+        /// Strictly raw, unadjusted meeting-audio mood counts (`weights` is always empty).
+        let distribution: MoodDistribution
+        let voiceDNA: VoiceDNA
+        let timeline: [DailyPoint]
+        let meetings: [SpeakerCallSummary]
+        /// Your meeting-only chill score (when ≥ 2 meeting turns exist) for apples-to-apples comparison.
+        let yourMeetingChillScore: Int?
+
+        var chillScore: Int { distribution.chillScore }
+        var upbeatPercent: Int { distribution.upbeatEnergyScore }
+        var heatedPercent: Int { Int((distribution.fraction(for: .angry) * 100).rounded()) }
+        var reflectivePercent: Int { Int((distribution.fraction(for: .sad) * 100).rounded()) }
+        var dominantMood: MeetingEmotion { distribution.dominantMood }
+
+        var archetype: (title: String, tagline: String) {
+            guard distribution.total > 0 else {
+                return ("No vibes yet", "Tag a meeting with \(displayName) to build their voice profile.")
+            }
+            return VibeAnalytics.archetype(for: distribution, dna: voiceDNA)
+        }
+
+        /// Comparison of this speaker against your meeting voice, or nil if you don't have ≥ 2 meeting turns.
+        var comparisonToYou: (delta: Int, summary: String)? {
+            guard let yours = yourMeetingChillScore else { return nil }
+            let diff = chillScore - yours
+            if diff == 0 {
+                return (0, "Same composure as you in meetings (\(yours)%).")
+            } else if diff > 0 {
+                return (diff, "+\(diff) pts calmer than you in meetings (\(yours)%).")
+            } else {
+                return (diff, "\(abs(diff)) pts more animated than you in meetings (\(yours)%).")
+            }
+        }
+
+        /// Converts this person's unadjusted meeting-audio profile into a `Report` for sharing
+        /// (`VibeExportSnapshot`) and on-device LLM persona generation (`VibePersonaGenerator`).
+        func asReport(persona: VibePersona? = nil) -> Report {
+            Report(
+                yourOverall: distribution,
+                yourDictations: MoodDistribution(),
+                yourMeetings: distribution,
+                modelsObserved: [],
+                speakers: [],
+                awards: [],
+                timeline: timeline,
+                taggedMeetingCount: meetingCount,
+                untaggedMeetingCount: 0,
+                voiceDNA: voiceDNA,
+                persona: persona,
+                subjectName: displayName,
+                subjectVsYouDelta: yourMeetingChillScore.map { chillScore - $0 }
+            )
+        }
+    }
+
     struct Award: Identifiable, Equatable, Sendable {
         let id: String
         let title: String
@@ -181,6 +255,18 @@ enum VibeAnalytics {
         var voiceDNA: VoiceDNA = .empty
         /// Cached on-device LLM persona; when set it replaces the deterministic archetype on screen.
         var persona: VibePersona? = nil
+        /// Non-nil when this report represents a single circle speaker built purely from meeting audio.
+        var subjectName: String? = nil
+        /// For a person profile (`subjectName != nil`), their chill score minus your meeting chill score.
+        var subjectVsYouDelta: Int? = nil
+        /// Full unadjusted meeting-audio profiles keyed by `SpeakerVibe.id` for every named circle speaker.
+        var speakerProfiles: [String: SpeakerProfile] = [:]
+
+        var isPersonProfile: Bool { subjectName != nil }
+
+        func speakerProfile(for id: String) -> SpeakerProfile? {
+            speakerProfiles[id]
+        }
 
         /// The persona when one is cached, otherwise the deterministic Voice DNA archetype.
         var displayArchetype: (title: String, tagline: String) {
@@ -328,6 +414,9 @@ enum VibeAnalytics {
 
         var accum: [String: SpeakerAccum] = [:]
         var paceBySpeaker: [String: PaceAccumulator] = [:]
+        var dnaBySpeaker: [String: VoiceDNABuilder] = [:]
+        var dailyBySpeaker: [String: [String: MoodDistribution]] = [:]
+        var callsBySpeaker: [String: [String: (title: String, date: Date?, turns: Int, dist: MoodDistribution)]] = [:]
         var taggedMeetingCount = 0
         var untaggedMeetingCount = 0
         let iso = ISO8601DateFormatter()
@@ -348,10 +437,12 @@ enum VibeAnalytics {
 
             // Voice DNA + per-speaker pace read every finalized turn, mood-tagged or not.
             var durationBySpeaker: [String: Double] = [:]
+            var namedSpeakersInMeeting: Set<String> = []
             for seg in finalSegments {
                 let who = identity(seg)
                 let duration = max(0, seg.end - seg.start)
-                durationBySpeaker[who.isYou ? "__you__" : "id:\(seg.speakerId)", default: 0] += duration
+                let durationKey = who.isYou ? "__you__" : (isUnlabeledSpeakerName(who.name) ? "id:\(seg.speakerId)" : who.key)
+                durationBySpeaker[durationKey, default: 0] += duration
                 paceBySpeaker[who.key, default: PaceAccumulator()].add(words: VoiceDNABuilder.wordCount(seg.text), seconds: duration)
                 if who.isYou {
                     dna.addTurn(
@@ -360,9 +451,22 @@ enum VibeAnalytics {
                         at: meetingDate.map { $0.addingTimeInterval(seg.start) },
                         includeInPace: false
                     )
+                } else if !isUnlabeledSpeakerName(who.name) {
+                    namedSpeakersInMeeting.insert(who.key)
+                    var spDNA = dnaBySpeaker[who.key] ?? VoiceDNABuilder(calendar: calendar)
+                    spDNA.addTurn(
+                        text: seg.text,
+                        seconds: duration,
+                        at: meetingDate.map { $0.addingTimeInterval(seg.start) },
+                        includeInPace: false
+                    )
+                    dnaBySpeaker[who.key] = spDNA
                 }
             }
-            dna.addMeeting(durationBySpeaker: durationBySpeaker)
+            dna.addMeeting(durationBySpeaker: durationBySpeaker, subjectKey: "__you__")
+            for spKey in namedSpeakersInMeeting {
+                dnaBySpeaker[spKey]?.addMeeting(durationBySpeaker: durationBySpeaker, subjectKey: spKey)
+            }
 
             let taggedSegments = finalSegments.filter { $0.parsedEmotion != nil }
             if taggedSegments.isEmpty {
@@ -372,6 +476,7 @@ enum VibeAnalytics {
             }
             taggedMeetingCount += 1
             let dayKey = meetingDate.map { dayFmt.string(from: $0) }
+            let cleanTitle = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled meeting" : doc.title
 
             for seg in taggedSegments {
                 guard let mood = seg.parsedEmotion else { continue }
@@ -385,6 +490,20 @@ enum VibeAnalytics {
                     }
                 } else if isUnlabeledSpeakerName(who.name) {
                     continue
+                } else {
+                    if let dayKey, dayDates[dayKey] != nil {
+                        var spDaily = dailyBySpeaker[who.key] ?? [:]
+                        var dayDist = spDaily[dayKey] ?? MoodDistribution()
+                        dayDist.add(mood)
+                        spDaily[dayKey] = dayDist
+                        dailyBySpeaker[who.key] = spDaily
+                    }
+                    var spCalls = callsBySpeaker[who.key] ?? [:]
+                    var callEntry = spCalls[doc.id] ?? (title: cleanTitle, date: meetingDate, turns: 0, dist: MoodDistribution())
+                    callEntry.turns += 1
+                    callEntry.dist.add(mood)
+                    spCalls[doc.id] = callEntry
+                    callsBySpeaker[who.key] = spCalls
                 }
 
                 var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name, isYou: who.isYou)
@@ -437,6 +556,8 @@ enum VibeAnalytics {
                 wordsPerMinute: voiceDNA.wordsPerMinute
             ))
         }
+        var profiles: [String: SpeakerProfile] = [:]
+        let yourMeetingBaseline = yourMeetings.total >= 2 ? yourMeetings.chillScore : nil
         for (k, v) in accum where v.dist.total > 0 {
             rows.append(SpeakerVibe(
                 id: k,
@@ -448,6 +569,41 @@ enum VibeAnalytics {
                 distribution: v.dist,
                 wordsPerMinute: paceBySpeaker[k]?.wordsPerMinute
             ))
+
+            var spDNA = dnaBySpeaker[k] ?? VoiceDNABuilder(calendar: calendar)
+            if let pace = paceBySpeaker[k] { spDNA.mergeMeetingPace(pace) }
+            let spTimeline = dayKeys.compactMap { key -> DailyPoint? in
+                guard let d = dayDates[key] else { return nil }
+                let dist = dailyBySpeaker[k]?[key] ?? MoodDistribution()
+                return DailyPoint(id: key, date: d, shortLabel: shortFmt.string(from: d), distribution: dist)
+            }
+            let spCalls = (callsBySpeaker[k] ?? [:]).map { (callId, info) in
+                SpeakerCallSummary(
+                    id: callId,
+                    title: info.title,
+                    date: info.date,
+                    turnCount: info.turns,
+                    distribution: info.dist
+                )
+            }.sorted { a, b in
+                switch (a.date, b.date) {
+                case let (da?, db?) where da != db: return da > db
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return a.turnCount > b.turnCount
+                }
+            }
+            profiles[k] = SpeakerProfile(
+                id: k,
+                displayName: v.displayName,
+                meetingCount: v.meetingIDs.count,
+                turnCount: v.turnCount,
+                distribution: v.dist,
+                voiceDNA: spDNA.build(),
+                timeline: spTimeline,
+                meetings: spCalls,
+                yourMeetingChillScore: yourMeetingBaseline
+            )
         }
         rows.sort { a, b in
             if a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
@@ -471,7 +627,8 @@ enum VibeAnalytics {
             timeline: timeline,
             taggedMeetingCount: taggedMeetingCount,
             untaggedMeetingCount: untaggedMeetingCount,
-            voiceDNA: voiceDNA
+            voiceDNA: voiceDNA,
+            speakerProfiles: profiles
         )
     }
 
@@ -685,10 +842,10 @@ extension VibeAnalytics {
             pace.merge(meetingPace)
         }
 
-        /// Counts a meeting toward talk share when ≥ 2 speakers (including you) spoke ≥ 15 s in total.
-        mutating func addMeeting(durationBySpeaker: [String: Double]) {
+        /// Counts a meeting toward talk share when ≥ 2 speakers (including `subjectKey`) spoke ≥ 15 s in total.
+        mutating func addMeeting(durationBySpeaker: [String: Double], subjectKey: String = "__you__") {
             let spoken = durationBySpeaker.filter { $0.value > 0 }
-            guard spoken.count >= 2, let yours = spoken["__you__"] else { return }
+            guard spoken.count >= 2, let yours = spoken[subjectKey] else { return }
             let total = spoken.values.reduce(0, +)
             guard total >= 15 else { return }
             yourMeetingSeconds += yours

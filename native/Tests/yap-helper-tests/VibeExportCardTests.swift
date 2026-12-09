@@ -247,4 +247,23 @@ final class VibeExportCardTests: XCTestCase {
             try plainPNG.write(to: URL(fileURLWithPath: "/tmp/yap-vibe-export-preview-dna-fallback.png"))
         }
     }
+
+    @MainActor
+    func testPersonProfileShareCardRendersFromUnadjustedMeetingAudio() throws {
+        _ = NSApplication.shared
+        let report = dnaReport()
+        let mayank = try XCTUnwrap(report.speakerProfile(for: "mayank"))
+        let spReport = mayank.asReport()
+
+        XCTAssertTrue(VibeExportSnapshot.footerLine(for: spReport).contains("from meeting audio"))
+        let rows = VibeExportSnapshot.circleRows(for: spReport)
+        XCTAssertFalse(rows.isEmpty)
+        XCTAssertTrue(rows.contains(where: { $0.name == "Calm" || $0.name == "Upbeat" }))
+
+        let rep = try XCTUnwrap(VibeExportSnapshot.renderBitmap(report: spReport, date: now))
+        XCTAssertEqual(rep.pixelsWide, 1520)
+        XCTAssertGreaterThan(rep.pixelsHigh, 500)
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 10_000)
+    }
 }

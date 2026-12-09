@@ -522,4 +522,71 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(report.yourDictations.total, 1)
         XCTAssertEqual(report.yourDictations.dominantMood, .happy)
     }
+
+    // MARK: - Clickable Circle Speaker Profiles (Unadjusted Meeting Audio)
+
+    func testSpeakerProfileUsesUnadjustedMeetingAudioAndBuildsFullVoiceDNA() throws {
+        let m1 = MeetingTranscriptDocument(
+            id: "call-1",
+            title: "Launch Review",
+            createdAt: "2026-12-08T11:30:00Z",
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "S0", displayName: "Mayank", isYou: false),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 10, text: "Let's check launch readiness.", channel: .mic, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 10, end: 20, text: "Actually that makes sense, should we ship the benchmark?", channel: .system, emotion: "neutral", emotionScore: 0.92),
+                MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 20, end: 30, text: "Actually that makes sense to me, can we test it now?", channel: .system, emotion: "happy", emotionScore: 0.88),
+            ]
+        )
+        let m2 = MeetingTranscriptDocument(
+            id: "call-2",
+            title: "Design Sync",
+            createdAt: "2026-12-09T11:30:00Z",
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "S0", displayName: "Mayank", isYou: false),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 10, text: "Looks solid on my end.", channel: .mic, emotion: "neutral", emotionScore: 0.91),
+                MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 10, end: 20, text: "Actually that makes sense, let's roll it out today.", channel: .system, emotion: "neutral", emotionScore: 0.95),
+            ]
+        )
+
+        let report = VibeAnalytics.buildReport(history: [], meetings: [m1, m2], now: dnaNow, calendar: utc)
+        let profile = try XCTUnwrap(report.speakerProfile(for: "mayank"))
+
+        // Strictly raw, unadjusted meeting audio (weights empty: 2 calm + 1 happy = (2 + 0.85)/3 = 95%).
+        XCTAssertTrue(profile.distribution.weights.isEmpty)
+        XCTAssertEqual(profile.turnCount, 3)
+        XCTAssertEqual(profile.meetingCount, 2)
+        XCTAssertEqual(profile.chillScore, 95)
+
+        // Full Voice DNA built from Mayank's meeting turns (30 s / 50 s total = 60% airtime).
+        XCTAssertEqual(profile.voiceDNA.meetingTalkSharePercent, 60)
+        XCTAssertEqual(profile.voiceDNA.questionRatePercent, 67)
+        XCTAssertEqual(profile.voiceDNA.peakHour, 11)
+        XCTAssertTrue(profile.voiceDNA.signaturePhrases.contains("makes sense"))
+        XCTAssertNotNil(profile.voiceDNA.wordsPerMinute)
+
+        // Calls list ordered newest first.
+        XCTAssertEqual(profile.meetings.map(\.id), ["call-2", "call-1"])
+        XCTAssertEqual(profile.yourMeetingChillScore, 100)
+        XCTAssertEqual(profile.comparisonToYou?.delta, -5)
+
+        // Converts cleanly to a person-scoped Report for share cards & local LLM personas.
+        let asReport = profile.asReport()
+        XCTAssertTrue(asReport.isPersonProfile)
+        XCTAssertEqual(asReport.subjectName, "Mayank")
+        XCTAssertEqual(asReport.yourChillScore, 95)
+        XCTAssertEqual(asReport.yourDictations.total, 0)
+        XCTAssertEqual(asReport.subjectVsYouDelta, -5)
+    }
 }
