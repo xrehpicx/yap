@@ -51,12 +51,14 @@ enum MeetingEmotionTagger {
         let score: Float
     }
 
-    /// An expressive mood must carry at least this much probability; below it the turn reads calm.
+    /// An expressive mood must carry at least this share of the *known* emotion probability mass
+    /// (excluding `EMO_UNKNOWN` / `OTHER`, which often absorb 55–80% of raw SenseVoice mass on English).
     static let minExpressiveProbability: Float = 0.45
-    /// When the model spends most of its mass on OTHER / EMO_UNKNOWN the turn stays untagged.
-    static let minMappedProbability: Float = 0.25
+    /// When the model spends nearly all of its mass (> 92%) on OTHER / EMO_UNKNOWN, stay untagged.
+    static let minMappedProbability: Float = 0.08
 
-    /// Folds SenseVoice's per-slot emotion probabilities into one Yap mood.
+    /// Folds SenseVoice's per-slot emotion probabilities into one Yap mood, conditioning on the
+    /// known emotion vocabulary (`{NEUTRAL, HAPPY, SURPRISED, ANGRY/DISGUSTED, SAD/FEARFUL}`).
     static func tag(from scores: [SenseVoiceTagScore]) -> Tag? {
         var mass: [MeetingEmotion: Float] = [:]
         for s in scores where s.probability.isFinite && s.probability > 0 {
@@ -68,10 +70,13 @@ enum MeetingEmotionTagger {
         let expressive = mass
             .filter { $0.key.isExpressive }
             .max { a, b in a.value == b.value ? a.key.rawValue > b.key.rawValue : a.value < b.value }
-        if let expressive, expressive.value >= minExpressiveProbability {
-            return Tag(emotion: expressive.key, score: min(1, expressive.value))
+        if let expressive {
+            let conditional = expressive.value / mapped
+            if conditional >= minExpressiveProbability {
+                return Tag(emotion: expressive.key, score: min(1, conditional))
+            }
         }
-        let calm = mass[.neutral] ?? 0
+        let calm = (mass[.neutral] ?? 0) / mapped
         guard calm > 0 else { return nil }
         return Tag(emotion: .neutral, score: min(1, calm))
     }

@@ -121,4 +121,35 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertFalse(VibeAnalytics.isUnlabeledSpeakerName("mkbhd"))
         XCTAssertFalse(VibeAnalytics.isUnlabeledSpeakerName("Sam"))
     }
+
+    func testBuildReportMergesSelfVoiceProfileAliasIntoYou() {
+        let iso = ISO8601DateFormatter()
+        let now = iso.date(from: "2026-12-09T08:00:00Z")!
+        let todayStr = iso.string(from: now)
+
+        let meeting = MeetingTranscriptDocument(
+            id: "m3",
+            title: "Room Sync",
+            createdAt: todayStr,
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Raj", isYou: false),
+                MeetingSpeaker(id: "SPEAKER_02", displayName: "Mayank", isYou: false),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 3, text: "Hi", channel: .mic, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Raj", start: 4, end: 8, text: "Same person", channel: .mixed, emotion: "happy", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_02", speakerLabel: "Mayank", start: 9, end: 13, text: "Hey", channel: .mixed, emotion: "neutral", emotionScore: 0.9),
+            ]
+        )
+
+        let report = VibeAnalytics.buildReport(history: [], meetings: [meeting], youAliases: ["raj"], now: now)
+        let names = report.speakers.map(\.displayName)
+        XCTAssertEqual(Set(names), Set(["You", "Mayank"]))
+        XCTAssertEqual(report.totalYourSamples, 2)
+        XCTAssertEqual(report.speakers.first(where: { $0.isYou })?.turnCount, 2)
+    }
 }

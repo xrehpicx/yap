@@ -47,9 +47,16 @@ final class MeetingEnhancementTests: XCTestCase {
     }
 
     func testUnknownOrGarbageScoresStayUntagged() {
-        XCTAssertNil(MeetingEmotionTagger.tag(from: scores([("EMO_UNKNOWN", 0.85), ("NEUTRAL", 0.1), ("HAPPY", 0.05)])))
+        XCTAssertNil(MeetingEmotionTagger.tag(from: scores([("EMO_UNKNOWN", 0.95), ("NEUTRAL", 0.03), ("HAPPY", 0.02)])))
         XCTAssertNil(MeetingEmotionTagger.tag(from: []))
         XCTAssertNil(MeetingEmotionTagger.tag(from: scores([("HAPPY", .nan), ("SAD", .infinity)])))
+    }
+
+    func testConditionalRenormalizationRecoversExpressiveMoodUnderEmoUnknown() {
+        // Real SenseVoice behavior on English speech: EMO_UNKNOWN takes ~66%, HAPPY takes 33%, NEUTRAL 1%.
+        let tag = MeetingEmotionTagger.tag(from: scores([("EMO_UNKNOWN", 0.66), ("HAPPY", 0.33), ("NEUTRAL", 0.01)]))
+        XCTAssertEqual(tag?.emotion, .happy)
+        XCTAssertGreaterThan(tag?.score ?? 0, 0.95)
     }
 
     func testAudioWindowPicksTheTurnsChannelAndCapsLength() {

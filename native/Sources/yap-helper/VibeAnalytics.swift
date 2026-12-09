@@ -185,12 +185,19 @@ enum VibeAnalytics {
     }
 
     /// Computes a full `Report` from dictation history entries and finalized meeting documents.
+    /// Pass `youAliases` (lowercased names of Voice ID profiles marked `isSelf == true`) so meetings
+    /// where the user's voice was labeled by their own name (e.g. "Raj") merge into "You".
     static func buildReport(
         history: [HistoryEntry],
         meetings: [MeetingTranscriptDocument],
+        youAliases: Set<String> = [],
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> Report {
+        let normalizedYouAliases = Set(
+            youAliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
         var yourOverall = MoodDistribution()
         var yourDictations = MoodDistribution()
         var yourMeetings = MoodDistribution()
@@ -251,7 +258,8 @@ enum VibeAnalytics {
         for doc in meetings {
             let taggedSegments = doc.segments.filter { !$0.isProvisional && $0.parsedEmotion != nil }
             if taggedSegments.isEmpty {
-                if !doc.segments.isEmpty { untaggedMeetingCount += 1 }
+                let hasScannableTurn = doc.segments.contains { !$0.isProvisional && ($0.end - $0.start) >= 0.8 }
+                if hasScannableTurn { untaggedMeetingCount += 1 }
                 continue
             }
             taggedMeetingCount += 1
@@ -262,8 +270,10 @@ enum VibeAnalytics {
 
             for seg in taggedSegments {
                 guard let mood = seg.parsedEmotion else { continue }
-                let isYou = seg.speakerId == "YOU" || seg.channel == .mic || youSpeakerIDs.contains(seg.speakerId)
-                let resolved = isYou ? "You" : doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawResolved = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+                let matchesSelfProfile = !normalizedYouAliases.isEmpty && normalizedYouAliases.contains(rawResolved.lowercased())
+                let isYou = seg.speakerId == "YOU" || seg.channel == .mic || youSpeakerIDs.contains(seg.speakerId) || matchesSelfProfile
+                let resolved = isYou ? "You" : rawResolved
                 let cleanName = resolved.isEmpty ? "Speaker" : resolved
                 let key = isYou ? "__you__" : cleanName.lowercased()
 

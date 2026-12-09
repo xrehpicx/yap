@@ -145,7 +145,13 @@ struct VibeInsightsView: View {
             let docs: [MeetingTranscriptDocument] = summaries.compactMap { summary in
                 MeetingStore.loadTranscript(in: MeetingStore.sessionDirectory(id: summary.id))
             }
-            let built = VibeAnalytics.buildReport(history: entries, meetings: docs)
+            let selfAliases = Set(
+                SpeakerVoiceprintStore.load()
+                    .filter { $0.isSelf == true }
+                    .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+            let built = VibeAnalytics.buildReport(history: entries, meetings: docs, youAliases: selfAliases)
             await MainActor.run {
                 self.report = built
                 self.loading = false
