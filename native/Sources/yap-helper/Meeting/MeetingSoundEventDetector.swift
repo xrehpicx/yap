@@ -15,6 +15,8 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
     static let shared = MeetingSoundEventDetector()
     /// Off-ANE instance for the Always-On Ambient worker so it never contends with dictation.
     static let offANE = MeetingSoundEventDetector(computeUnits: .cpuAndGPU)
+    /// Pure CPU instance (0% ANE, 0% GPU, tiny RSS) for low-power Ambient live room alerts.
+    static let cpuOnly = MeetingSoundEventDetector(computeUnits: .cpuOnly)
 
     let computeUnits: MLComputeUnits
 
@@ -256,6 +258,45 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
 
     var isAvailable: Bool {
         activeDirectory != nil
+    }
+
+    var isLoaded: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return model != nil
+    }
+
+    /// Releases the Core ML `MLModel` from memory so idle Ambient RSS returns to baseline.
+    func unload() {
+        lock.lock()
+        model = nil
+        loaded = false
+        loadFailed = false
+        lock.unlock()
+    }
+
+    /// Classifies a single `<= 2.55 s` window and returns both curated events AND top raw AudioSet
+    /// `(label, prob)` pairs (used by AmbientRoomAwareness for steady-noise self-suppression).
+    func classifySingleWindow(
+        samples16k: [Float],
+        channel: MeetingChannel
+    ) -> (events: [MeetingSoundEvent], topRaw: [(label: String, prob: Float)]) {
+        guard !samples16k.isEmpty, ensureLoaded(), let model, !labels.isEmpty else {
+            return ([], [])
+        }
+        let count = min(samples16k.count, Self.windowSamples)
+        guard let probs = predictWindow(samples16k, offset: 0, count: count, model: model) else {
+            return ([], [])
+        }
+        let dur = Double(count) / Double(Self.sampleRate)
+        let rawHits = Self.extractWindowEvents(probs: probs, labels: labels, start: 0, end: dur)
+        let events = Self.mergeWindowHits(rawHits, channel: channel)
+        let n = min(probs.count, labels.count)
+        var top: [(label: String, prob: Float)] = []
+        for i in 0..<n where probs[i] >= 0.05 {
+            top.append((labels[i], probs[i]))
+        }
+        top.sort { $0.prob > $1.prob }
+        return (events, Array(top.prefix(8)))
     }
 
     /// Detects non-voice acoustic events across 16 kHz mono audio and merges adjacent hits into

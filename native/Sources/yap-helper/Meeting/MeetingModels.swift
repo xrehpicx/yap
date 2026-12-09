@@ -1174,9 +1174,14 @@ enum MeetingStore {
         let url = sessionDir.appendingPathComponent("live.jsonl")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         let decoder = JSONDecoder()
-        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
-            try? decoder.decode(MeetingSegment.self, from: Data(line.utf8))
+        var orderedIds: [String] = []
+        var byId: [String: MeetingSegment] = [:]
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let seg = try? decoder.decode(MeetingSegment.self, from: Data(line.utf8)) else { continue }
+            if byId[seg.id] == nil { orderedIds.append(seg.id) }
+            byId[seg.id] = seg
         }
+        return orderedIds.compactMap { byId[$0] }.sorted { $0.start < $1.start }
     }
 
     // MARK: - Live Session Advisory Locking (Cross-Process Safety)

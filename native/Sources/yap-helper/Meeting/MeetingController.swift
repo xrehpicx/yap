@@ -374,6 +374,108 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var isClosed = false
+    private var isSuspended = false
+    private var sessionInitialized = false
+    private var sessionCaptureMode: MeetingCaptureMode = .dualChannel
+    private var sessionLocalDisplayName: String = "You"
+
+    func configureSession(captureMode: MeetingCaptureMode, localDisplayName: String) {
+        lock.lock()
+        sessionCaptureMode = captureMode
+        sessionLocalDisplayName = localDisplayName
+        sessionInitialized = false
+        lock.unlock()
+    }
+
+    /// Immediately pauses (`SIGSTOP`) the off-ANE preview worker while hold-to-talk dictation is
+    /// active so GPU/CPU work never competes with key-up -> paste latency.
+    func setSuspended(_ suspend: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let proc = process, proc.isRunning else {
+            isSuspended = false
+            return
+        }
+        guard isSuspended != suspend else { return }
+        let sig: Int32 = suspend ? SIGSTOP : SIGCONT
+        _ = kill(proc.processIdentifier, sig)
+        isSuspended = suspend
+    }
+
+    func ingestDiarizedAudio(
+        channel: MeetingChannel,
+        samples16k: [Float],
+        startSeconds: Double,
+        systemSamplesForBleed: [Float]? = nil
+    ) -> LiveMeetingPreviewEngine.ProcessReply? {
+        guard !samples16k.isEmpty else { return nil }
+        let tmpWav = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-preview-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tmpWav) }
+        do {
+            let wav = try PCM16WAVFile(creating: tmpWav, sampleRate: 16_000)
+            try wav.append(floats: samples16k)
+            wav.close(sync: false)
+        } catch {
+            return nil
+        }
+
+        var bleedWav: URL? = nil
+        if let bleed = systemSamplesForBleed, !bleed.isEmpty {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yap-preview-bleed-\(UUID().uuidString).wav")
+            if let wav = try? PCM16WAVFile(creating: url, sampleRate: 16_000) {
+                try? wav.append(floats: bleed)
+                wav.close(sync: false)
+                bleedWav = url
+            }
+        }
+        defer { if let bleedWav { try? FileManager.default.removeItem(at: bleedWav) } }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, !isSuspended else { return nil }
+
+        if process == nil || process?.isRunning == false {
+            guard launchLocked() else { return nil }
+            sessionInitialized = false
+        }
+        if !sessionInitialized {
+            guard sendInitLocked() else { return nil }
+            sessionInitialized = true
+        }
+
+        struct AudioReq: Encodable {
+            let op: String
+            let channel: String
+            let wavPath: String
+            let startSeconds: Double
+            let bleedWavPath: String?
+        }
+        struct StreamResp: Decodable {
+            let ok: Bool
+            let upserted: [MeetingSegment]
+            let removedIds: [String]
+            let diarizerActive: Bool
+        }
+        let req = AudioReq(
+            op: "audio",
+            channel: channel.rawValue,
+            wavPath: tmpWav.path,
+            startSeconds: startSeconds,
+            bleedWavPath: bleedWav?.path
+        )
+        guard let lineData = sendJSONLocked(req),
+              let resp = try? JSONDecoder().decode(StreamResp.self, from: lineData),
+              resp.ok
+        else { return nil }
+
+        return LiveMeetingPreviewEngine.ProcessReply(
+            upserted: resp.upserted,
+            removedIds: resp.removedIds,
+            diarizerActive: resp.diarizerActive
+        )
+    }
 
     func transcribe(samples16k: [Float]) -> String? {
         guard !samples16k.isEmpty else { return nil }
@@ -390,42 +492,18 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        guard !isClosed else { return nil }
+        guard !isClosed, !isSuspended else { return nil }
 
         if process == nil || process?.isRunning == false {
             guard launchLocked() else { return nil }
+            sessionInitialized = false
         }
-        guard let stdinHandle, let stdoutHandle else { return nil }
 
         struct PreviewReq: Encodable { let wavPath: String }
         struct PreviewResp: Decodable { let text: String? }
-        guard var line = try? JSONEncoder().encode(PreviewReq(wavPath: tmpWav.path)) else { return nil }
-        line.append(0x0A)
-        do {
-            try stdinHandle.write(contentsOf: line)
-        } catch {
-            terminateLocked()
-            return nil
-        }
-
-        // Read one newline-delimited JSON response line from the worker.
-        var lineData = Data()
-        while true {
-            let byte = (try? stdoutHandle.read(upToCount: 1)) ?? Data()
-            if byte.isEmpty {
-                terminateLocked()
-                return nil
-            }
-            if byte[0] == 0x0A { break }
-            lineData.append(byte)
-            if lineData.count > 262_144 {
-                terminateLocked()
-                return nil
-            }
-        }
-        guard let resp = try? JSONDecoder().decode(PreviewResp.self, from: lineData) else {
-            return nil
-        }
+        guard let lineData = sendJSONLocked(PreviewReq(wavPath: tmpWav.path)),
+              let resp = try? JSONDecoder().decode(PreviewResp.self, from: lineData)
+        else { return nil }
         return resp.text?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -440,7 +518,52 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         lock.lock()
         terminateLocked()
         isClosed = false
+        sessionInitialized = false
         lock.unlock()
+    }
+
+    private func sendInitLocked() -> Bool {
+        struct InitReq: Encodable {
+            let op: String
+            let captureMode: String
+            let localDisplayName: String
+        }
+        struct InitResp: Decodable { let ok: Bool }
+        guard let data = sendJSONLocked(InitReq(
+            op: "init",
+            captureMode: sessionCaptureMode.rawValue,
+            localDisplayName: sessionLocalDisplayName
+        )),
+              let resp = try? JSONDecoder().decode(InitResp.self, from: data)
+        else { return false }
+        return resp.ok
+    }
+
+    private func sendJSONLocked<T: Encodable>(_ payload: T) -> Data? {
+        guard let stdinHandle, let stdoutHandle else { return nil }
+        guard var line = try? JSONEncoder().encode(payload) else { return nil }
+        line.append(0x0A)
+        do {
+            try stdinHandle.write(contentsOf: line)
+        } catch {
+            terminateLocked()
+            return nil
+        }
+        var lineData = Data()
+        while true {
+            let byte = (try? stdoutHandle.read(upToCount: 1)) ?? Data()
+            if byte.isEmpty {
+                terminateLocked()
+                return nil
+            }
+            if byte[0] == 0x0A { break }
+            lineData.append(byte)
+            if lineData.count > 2_097_152 {
+                terminateLocked()
+                return nil
+            }
+        }
+        return lineData
     }
 
     private func launchLocked() -> Bool {
@@ -467,6 +590,7 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
             self.process = proc
             self.stdinHandle = inPipe.fileHandleForWriting
             self.stdoutHandle = outPipe.fileHandleForReading
+            self.isSuspended = false
             return true
         } catch {
             errPipe.fileHandleForReading.readabilityHandler = nil
@@ -480,9 +604,14 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         stdinHandle = nil
         stdoutHandle = nil
         if let proc = process {
+            if isSuspended && proc.isRunning {
+                _ = kill(proc.processIdentifier, SIGCONT)
+            }
             if proc.isRunning { proc.terminate() }
             process = nil
         }
+        isSuspended = false
+        sessionInitialized = false
     }
 }
 
@@ -502,6 +631,7 @@ final class MeetingController: @unchecked Sendable {
     private let recorder = MeetingRecorder()
     private let previewWorker = MeetingPreviewWorkerClient()
     private var tickTimer: Timer?
+    private var previewTimer: Timer?
     private var activePreviewTask: Task<Void, Never>?
 
     // Serialized FIFO finalization queue (main-thread owned).
@@ -633,6 +763,7 @@ final class MeetingController: @unchecked Sendable {
         statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
 
         previewWorker.resetForNewSession()
+        previewWorker.configureSession(captureMode: activeCaptureMode, localDisplayName: localDisplayName)
         previewLock.lock()
         previewSysRing.reset()
         previewMicRing.reset()
@@ -688,6 +819,7 @@ final class MeetingController: @unchecked Sendable {
         statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
 
         previewWorker.resetForNewSession()
+        previewWorker.configureSession(captureMode: activeCaptureMode, localDisplayName: localDisplayName)
         previewLock.lock()
         previewSysRing.reset()
         previewMicRing.reset()
@@ -870,10 +1002,12 @@ final class MeetingController: @unchecked Sendable {
         onStateChange?()
     }
 
-    /// Hold-to-talk dictation started/ended. In a room the mic is zeroed at the source for the
-    /// span; outside rooms this is a no-op (solo meetings exclude dictation at finalize instead).
+    /// Hold-to-talk dictation started/ended. Immediately yields (`SIGSTOP`/`SIGCONT`) the off-ANE
+    /// live preview worker so dictation & MLX post-processing never contend on GPU/CPU. In a room
+    /// the mic is also zeroed at the source for the span.
     /// Cheap enough for the hotkey path: one uncontended lock and one async enqueue.
     func setDictationActive(_ active: Bool) {
+        previewWorker.setSuspended(active)
         guard isRecording, isInCollabRoom || !active else { return }
         recorder.sourceZeroGate.setDictating(active)
         collabManager?.setDictationActive(active)
@@ -1235,18 +1369,32 @@ final class MeetingController: @unchecked Sendable {
             guard let self, self.isRecording else { return }
             self.elapsedSeconds = self.recorder.elapsedSeconds
             self.onTick?()
-            // Kick off lightweight out-of-process off-ANE preview every ~7 seconds if dictation isn't active.
-            if !self.isPaused && Int(self.elapsedSeconds) > 0 && Int(self.elapsedSeconds) % 7 == 0 {
-                self.scheduleLivePreviewPass()
-            }
         }
         RunLoop.main.add(timer, forMode: .common)
         tickTimer = timer
+
+        // Stream live diarized preview chunks every 1.5 s (or 7 s for collaborative rooms) when
+        // recording is active and dictation is idle.
+        let pTimer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, self.isRecording, !self.isPaused else { return }
+            if self.collabSnapshot.phase == .hosting {
+                if Int(self.elapsedSeconds) > 0 && Int(self.elapsedSeconds) % 7 == 0 {
+                    self.scheduleLivePreviewPass()
+                }
+            } else {
+                self.scheduleLivePreviewPass()
+            }
+        }
+        pTimer.tolerance = 0.15
+        RunLoop.main.add(pTimer, forMode: .common)
+        previewTimer = pTimer
     }
 
     private func stopTimers() {
         tickTimer?.invalidate()
         tickTimer = nil
+        previewTimer?.invalidate()
+        previewTimer = nil
     }
 
     /// Host: transcribes the cleanest active room mic (1.5 s hysteresis) with the same isolated
@@ -1314,9 +1462,8 @@ final class MeetingController: @unchecked Sendable {
         previewLock.unlock()
 
         let dual = activeCaptureMode == .dualChannel
-        let (normMicBuf, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(micBuf)
-        let hasSys = dual && sysBuf.count >= 16_000 && MeetingASRRunner.hasSpeechEnergy(sysBuf, thresholdRMS: 0.008)
-        let hasMic = normMicBuf.count >= 16_000 && MeetingASRRunner.hasSpeechEnergy(normMicBuf, thresholdRMS: 0.012)
+        let hasSys = dual && sysBuf.count >= 4_800
+        let hasMic = micBuf.count >= 4_800
         guard hasSys || hasMic else { return }
 
         let worker = self.previewWorker
@@ -1327,47 +1474,60 @@ final class MeetingController: @unchecked Sendable {
             }
             guard !Task.isCancelled, !self.isDictationActive() else { return }
 
-            var newSegments: [MeetingSegment] = []
+            var allUpserts: [MeetingSegment] = []
+            var allRemovals: [String] = []
+
             if hasSys, !Task.isCancelled, !self.isDictationActive() {
-                if let clean = worker.transcribe(samples16k: sysBuf), !clean.isEmpty {
-                    let dur = Double(sysBuf.count) / 16_000.0
-                    let seg = MeetingSegment(
-                        speakerId: "REMOTE", speakerLabel: "Remote (live)",
-                        start: sysStart, end: sysStart + dur, text: clean,
-                        channel: .system, isProvisional: true)
-                    newSegments.append(seg)
-                    try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
-                }
-            }
-            if hasMic, !Task.isCancelled, !self.isDictationActive() {
-                let shouldTranscribeMic: Bool
-                if dual && !sysBuf.isEmpty {
-                    let gate = MeetingBleedGate.analyze(mic: normMicBuf, system: sysBuf)
-                    shouldTranscribeMic = !gate.localSpeechRegions.isEmpty
-                } else {
-                    shouldTranscribeMic = true
-                }
-                if shouldTranscribeMic, !Task.isCancelled, !self.isDictationActive() {
-                    if let clean = worker.transcribe(samples16k: normMicBuf), !clean.isEmpty {
-                        let dur = Double(normMicBuf.count) / 16_000.0
-                        let seg = MeetingSegment(
-                            speakerId: dual ? "YOU" : "ROOM",
-                            speakerLabel: dual ? "You (live)" : "Room (live)",
-                            start: micStart, end: micStart + dur, text: clean,
-                            channel: .mic, isProvisional: true)
-                        if self.pairingSpeechFilter?(seg) != true {
-                            newSegments.append(seg)
-                            try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
-                        }
+                if let reply = worker.ingestDiarizedAudio(
+                    channel: .system, samples16k: sysBuf, startSeconds: sysStart
+                ) {
+                    allUpserts.append(contentsOf: reply.upserted)
+                    allRemovals.append(contentsOf: reply.removedIds)
+                    for seg in reply.upserted where !seg.isProvisional {
+                        try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
                     }
                 }
             }
-            guard !newSegments.isEmpty, !Task.isCancelled else { return }
-            let segmentsToAppend = newSegments
+            if hasMic, !Task.isCancelled, !self.isDictationActive() {
+                if let reply = worker.ingestDiarizedAudio(
+                    channel: .mic,
+                    samples16k: micBuf,
+                    startSeconds: micStart,
+                    systemSamplesForBleed: dual && !sysBuf.isEmpty ? sysBuf : nil
+                ) {
+                    let filtered = reply.upserted.filter { self.pairingSpeechFilter?($0) != true }
+                    allUpserts.append(contentsOf: filtered)
+                    allRemovals.append(contentsOf: reply.removedIds)
+                    for seg in filtered where !seg.isProvisional {
+                        try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
+                    }
+                }
+            }
+
+            guard (!allUpserts.isEmpty || !allRemovals.isEmpty), !Task.isCancelled else { return }
+            let upserts = allUpserts
+            let removals = Set(allRemovals)
             await MainActor.run {
                 guard self.isRecording, self.activeSessionID == sessionId else { return }
-                self.liveSegments.append(contentsOf: segmentsToAppend)
+                self.applyLivePreviewDelta(upserts: upserts, removedIds: removals)
                 self.onTick?()
+            }
+        }
+    }
+
+    /// Applies incremental live diarization upserts & tentative-tail replacements in-place using
+    /// stable segment IDs so SwiftUI never flickers or jumps scroll position on label upgrades.
+    private func applyLivePreviewDelta(upserts: [MeetingSegment], removedIds: Set<String>) {
+        if !removedIds.isEmpty {
+            liveSegments.removeAll { removedIds.contains($0.id) }
+        }
+        for seg in upserts {
+            if let idx = liveSegments.firstIndex(where: { $0.id == seg.id }) {
+                liveSegments[idx] = seg
+            } else if let ins = liveSegments.firstIndex(where: { $0.start > seg.start }) {
+                liveSegments.insert(seg, at: ins)
+            } else {
+                liveSegments.append(seg)
             }
         }
     }

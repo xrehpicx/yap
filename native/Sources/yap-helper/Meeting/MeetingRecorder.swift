@@ -683,6 +683,8 @@ final class MeetingMicCapture: @unchecked Sendable {
     private var recoveryStartHostTime: UInt64 = 0
     private var recoveryGeneration: UInt64 = 0
     private var preferredInputDeviceID: AudioDeviceID?
+    private var activeFormatSnapshot: (deviceID: AudioDeviceID, sampleRate: Double, channels: AVAudioChannelCount)?
+    private var recentRebuildTimestamps: [TimeInterval] = []
     private let tapLock = NSLock()
     private var lastTapUptime: TimeInterval = 0
     private let tapBufferSize: AVAudioFrameCount
@@ -787,11 +789,24 @@ final class MeetingMicCapture: @unchecked Sendable {
 
     private func scheduleRecoveryLocked(reason: String) {
         guard isStarted, !recoveryPending else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        recentRebuildTimestamps.removeAll { now - $0 > 10.0 }
+        let burstCount = recentRebuildTimestamps.count
+        recentRebuildTimestamps.append(now)
+
         recoveryPending = true
         recoveryAttempt = 0
         recoveryStartHostTime = mach_absolute_time()
         recoveryGeneration &+= 1
         let gen = recoveryGeneration
+        if burstCount >= 3 {
+            let backoff = min(4.0, pow(2.0, Double(burstCount - 3)))
+            Log.info(String(format: "meeting-mic: circuit breaker (%d rebuilds in 10s, %@); backing off %.1f s", burstCount + 1, reason, backoff))
+            lifecycleQueue.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                self?.attemptRecoveryLocked(generation: gen)
+            }
+            return
+        }
         Log.info("meeting-mic: recovering off-main (\(reason))")
         attemptRecoveryLocked(generation: gen)
     }
@@ -845,24 +860,35 @@ final class MeetingMicCapture: @unchecked Sendable {
     private func openAndStartEngineLocked() throws {
         let eng = AVAudioEngine()
         let input = eng.inputNode
-        if let devID = preferredInputDeviceID, let au = input.audioUnit {
-            var target = devID
-            let st = AudioUnitSetProperty(
-                au,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &target,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            if st != noErr {
-                Log.info("meeting-mic: could not bind preferred input device \(devID) (OSStatus \(st)); falling back to default")
+        var boundDevID = AudioDeviceID(kAudioObjectUnknown)
+        if let au = input.audioUnit {
+            var curSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+            _ = AudioUnitGetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &boundDevID, &curSize)
+            // Idempotent device selection: only call AudioUnitSetProperty if the current device
+            // actually differs, preventing AVAudioEngine from posting a spurious
+            // AVAudioEngineConfigurationChange loop on every start.
+            if let devID = preferredInputDeviceID, devID != boundDevID {
+                var target = devID
+                let st = AudioUnitSetProperty(
+                    au,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &target,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                if st == noErr {
+                    boundDevID = devID
+                } else {
+                    Log.info("meeting-mic: could not bind preferred input device \(devID) (OSStatus \(st)); falling back to default")
+                }
             }
         }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw Recorder.RecorderError.noInputDevice
         }
+        activeFormatSnapshot = (boundDevID, format.sampleRate, format.channelCount)
         let sr = format.sampleRate
         input.installTap(onBus: 0, bufferSize: tapBufferSize, format: format) { [weak self] buffer, when in
             guard let self, let channels = buffer.floatChannelData else { return }
@@ -932,7 +958,23 @@ final class MeetingMicCapture: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.lifecycleQueue.async { [weak self] in
-                guard let self, self.isStarted else { return }
+                guard let self, self.isStarted, let curEng = self.engine else { return }
+                // Ignore spurious configuration-change notifications when the engine is still
+                // running with the exact same (deviceID, sampleRate, channels).
+                if curEng.isRunning, let snap = self.activeFormatSnapshot {
+                    let curFmt = curEng.inputNode.outputFormat(forBus: 0)
+                    var curDev = AudioDeviceID(kAudioObjectUnknown)
+                    if let au = curEng.inputNode.audioUnit {
+                        var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
+                        _ = AudioUnitGetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &curDev, &sz)
+                    }
+                    if curDev == snap.deviceID
+                        && abs(curFmt.sampleRate - snap.sampleRate) < 1.0
+                        && curFmt.channelCount == snap.channels
+                    {
+                        return
+                    }
+                }
                 self.scheduleRecoveryLocked(reason: "audio-configuration-changed")
             }
         }
