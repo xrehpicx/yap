@@ -2650,6 +2650,10 @@ enum SpeakerVoiceprintStore {
         var modelVersion: String?
         /// Display name of the nearby Mac this sample was synced from (nil = recorded here).
         var syncedFrom: String?
+        /// How a shared sample arrived (`"collab-room"` for room speaker auto-sync); nil = recorded here.
+        var source: String?
+        /// The shared room a `"collab-room"` sample came from.
+        var roomId: String?
 
         init(
             id: String = UUID().uuidString,
@@ -2659,7 +2663,9 @@ enum SpeakerVoiceprintStore {
             embedding: [Float],
             createdAt: String = ISO8601DateFormatter().string(from: Date()),
             modelVersion: String? = SpeakerVoiceprintStore.currentModelVersion,
-            syncedFrom: String? = nil
+            syncedFrom: String? = nil,
+            source: String? = nil,
+            roomId: String? = nil
         ) {
             self.id = id
             self.label = label
@@ -2669,7 +2675,12 @@ enum SpeakerVoiceprintStore {
             self.createdAt = createdAt
             self.modelVersion = modelVersion
             self.syncedFrom = syncedFrom
+            self.source = source
+            self.roomId = roomId
         }
+
+        /// True for samples that came from another Mac (Voice ID sync or a shared room).
+        var isShared: Bool { syncedFrom != nil || source != nil }
 
         var resolvedModelVersion: String { modelVersion ?? SpeakerVoiceprintStore.currentModelVersion }
     }
@@ -2686,6 +2697,10 @@ enum SpeakerVoiceprintStore {
         var updatedAt: String
         /// True for this Mac's own user ("Your Voice ID"). Nil/false for everyone else.
         var isSelf: Bool?
+        /// The Yap Mac (`CollabHello.deviceId`) this person records with in shared rooms.
+        var linkedDeviceId: String?
+        /// That Mac's display name when it was linked, for display only.
+        var linkedDeviceName: String?
 
         var hasVoiceprint: Bool { (!samples.isEmpty || !centroid.isEmpty) && sampleCount > 0 }
         var isSelfProfile: Bool { isSelf == true }
@@ -2700,7 +2715,9 @@ enum SpeakerVoiceprintStore {
             samples: [VoiceSample] = [],
             sampleCount: Int? = nil,
             updatedAt: String = ISO8601DateFormatter().string(from: Date()),
-            isSelf: Bool? = nil
+            isSelf: Bool? = nil,
+            linkedDeviceId: String? = nil,
+            linkedDeviceName: String? = nil
         ) {
             self.id = id
             self.name = name
@@ -2718,10 +2735,13 @@ enum SpeakerVoiceprintStore {
             }
             self.updatedAt = updatedAt
             self.isSelf = isSelf == true ? true : nil
+            self.linkedDeviceId = linkedDeviceId?.lowercased().nilIfEmpty
+            self.linkedDeviceName = linkedDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         }
 
         private enum CodingKeys: String, CodingKey {
             case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt, isSelf
+            case linkedDeviceId, linkedDeviceName
         }
 
         func encode(to encoder: Encoder) throws {
@@ -2737,6 +2757,8 @@ enum SpeakerVoiceprintStore {
             try c.encode(updatedAt, forKey: .updatedAt)
             // Written only when true, so files stay byte-identical for everyone else.
             if isSelf == true { try c.encode(true, forKey: .isSelf) }
+            try c.encodeIfPresent(linkedDeviceId, forKey: .linkedDeviceId)
+            try c.encodeIfPresent(linkedDeviceName, forKey: .linkedDeviceName)
         }
 
         init(from decoder: Decoder) throws {
@@ -2767,6 +2789,8 @@ enum SpeakerVoiceprintStore {
                 : decodedSamples.count
             self.updatedAt = decodedUpdated
             self.isSelf = (try? c.decodeIfPresent(Bool.self, forKey: .isSelf)) == true ? true : nil
+            self.linkedDeviceId = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceId))??.lowercased().nilIfEmpty
+            self.linkedDeviceName = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceName))??.nilIfEmpty
         }
     }
 
@@ -3029,6 +3053,10 @@ enum SpeakerVoiceprintStore {
             updated.centroid = recomputeCentroid(from: combined)
             updated.sampleCount = combined.count
             if updated.isSelf == nil { updated.isSelf = other.isSelf }
+            if updated.linkedDeviceId == nil {
+                updated.linkedDeviceId = other.linkedDeviceId
+                updated.linkedDeviceName = other.linkedDeviceName
+            }
             if updated.role == nil { updated.role = other.role }
             if updated.notes == nil { updated.notes = other.notes }
             if updated.colorHex == nil { updated.colorHex = other.colorHex }

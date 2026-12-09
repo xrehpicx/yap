@@ -184,6 +184,8 @@ final class CollabService: @unchecked Sendable {
     var onRoomLiveSegment: ((MeetingSegment) -> Void)?
     var onRoomEnded: ((String) -> Void)?
     var onRoomPackageImported: ((String, MeetingTranscriptDocument) -> Void)?
+    /// Room speaker auto-sync renamed speakers in a finished room meeting (session id).
+    var onRoomSpeakersSynced: ((String) -> Void)?
     /// Called once a room link is up and this Mac must be recording to join (main thread).
     var ensureRecordingForRoom: (() -> Bool)?
     private var roomSnapshot = CollabRoomSnapshot.idle
@@ -241,7 +243,9 @@ final class CollabService: @unchecked Sendable {
     func apply(config: Config, discoveryAllowed: Bool) {
         self.config = config
         self.discoveryAllowed = discoveryAllowed
-        roomManager?.update(displayName: config.resolvedCollabDisplayName, shareSystemAudio: config.collabShareSystemAudio)
+        roomManager?.update(
+            displayName: config.resolvedCollabDisplayName, shareSystemAudio: config.collabShareSystemAudio,
+            autoSyncRoomSpeakers: config.collabAutoSyncRoomSpeakers)
         reconcileDiscovery()
     }
 
@@ -336,6 +340,7 @@ final class CollabService: @unchecked Sendable {
         var cfg = CollabSessionManager.Configuration(
             identity: identity, displayName: config.resolvedCollabDisplayName, storageDirectory: directory)
         cfg.shareSystemAudio = config.collabShareSystemAudio
+        cfg.autoSyncRoomSpeakers = config.collabAutoSyncRoomSpeakers
         cfg.serviceToken = discovery.currentToken
         let manager = CollabSessionManager(configuration: cfg)
         manager.onSnapshot = { [weak self] snapshot in self?.roomSnapshotChanged(snapshot) }
@@ -343,6 +348,7 @@ final class CollabService: @unchecked Sendable {
         manager.onLiveSegment = { [weak self] seg in self?.onRoomLiveSegment?(seg) }
         manager.onRoomEnded = { [weak self] roomId in self?.onRoomEnded?(roomId) }
         manager.onPackageImported = { [weak self] id, doc in self?.onRoomPackageImported?(id, doc) }
+        manager.onRoomSpeakersSynced = { [weak self] id in self?.onRoomSpeakersSynced?(id) }
         roomManager = manager
         refreshSelfVoiceCard()
         onRoomManagerReady?(manager)

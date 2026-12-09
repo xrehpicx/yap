@@ -361,6 +361,9 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
     case finalPackageRequest(FinalPackageRequest)
     case finalPackageChunk(FinalPackageChunk)
     case finalPackageAck(FinalPackageAck)
+    /// Room-scoped speaker auto-sync: who spoke in this room's final transcript, as one Mac knows
+    /// them. Additive: Macs without it drop the frame (`CollabRoomWire.decode` fails, link skips it).
+    case roomSpeakerSync(CollabRoomSpeakerSyncPayload)
 
     var kind: String {
         switch self {
@@ -391,6 +394,7 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
         case .finalPackageRequest: return "finalPackageRequest"
         case .finalPackageChunk: return "finalPackageChunk"
         case .finalPackageAck: return "finalPackageAck"
+        case .roomSpeakerSync: return "roomSpeakerSync"
         }
     }
 }

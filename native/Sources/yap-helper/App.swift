@@ -613,6 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.refresh()
         }
         collab.onRoomLiveSegment = { [weak self] segment in self?.meetingController.appendRoomCaption(segment) }
+        collab.onRoomSpeakersSynced = { [weak self] _ in self?.store?.reloadMeetings() }
         collab.onRoomEnded = { [weak self] _ in
             guard let self, self.meetingController.isRecording else { return }
             Log.info("collab room: the host ended the room; stopping this Mac's recording")
