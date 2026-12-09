@@ -503,7 +503,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.cancelVoiceSampleRecording(message: nil)
         }
         store.onSyncVoiceprintsWithPeer = { [weak self] peerId in self?.collab.startVoiceprintSync(peerId: peerId) }
-        store.onSubmitPairingCode = { [weak self] code in self?.collab.submitCode(code) }
+        store.onSubmitHostPairingCode = { [weak self] id, code in self?.collab.submitHostPairingCode(id: id, code: code) }
+        store.onReplayRoomChime = { [weak self] in self?.collab.replayRoomChime() }
         store.onApplyVoiceprintSync = { [weak self] pull, push in
             self?.collab.applyVoiceprintSync(pullIds: pull, pushIds: push)
         }
@@ -517,7 +518,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onNearbyIntroSeen = { [weak self] in self?.applyCollabConfig() }
         store.onJoinNearbyRoom = { [weak self] peerId in self?.collab.joinRoom(peerId: peerId) }
-        store.onSubmitRoomJoinCode = { [weak self] code in self?.collab.submitRoomCode(code) }
         store.onCancelRoomJoin = { [weak self] in self?.collab.cancelRoomJoin() }
         store.onToggleCollabMute = { [weak self] in
             guard let self else { return }
@@ -603,6 +603,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.hud.flash(symbol: "checkmark.circle.fill", "Room transcript ready", detail: "Updated with every Yapper's mic", for: 2.4)
             }
             Log.info("collab room: session \(id.prefix(8)) upgraded to the full room transcript")
+        }
+        // Room check: the host's chime decoder and spoken-word matcher reuse the recorder's own
+        // 16 kHz batches and live transcript; both return at once while no Mac is waiting to join.
+        let collabService = collab
+        meetingController.pairingAudioTap = { channel, samples, sessionSeconds in
+            collabService.ingestPairingAudio(channel: channel, samples: samples, sessionSeconds: sessionSeconds)
+        }
+        meetingController.pairingSpeechFilter = { segment in
+            collabService.consumePairingSpeech(
+                text: segment.text, startSessionSeconds: segment.start, endSessionSeconds: segment.end)
+        }
+        collab.pairingAudioTapAttached = true
+        let recorderSpans = meetingController
+        collab.onExcludeSessionSpan = { start, end in
+            recorderSpans.recordExcludedSessionSpan(startSessionSeconds: start, endSessionSeconds: end)
+        }
+        collab.onExcludeUptimeSpan = { [weak self] start, end in
+            self?.meetingController.recordExcludedSpan(startUptime: start, endUptime: end)
         }
         collab.ensureRecordingForRoom = { [weak self] in
             guard let self else { return false }
@@ -865,6 +883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.collabDisplayName != normalized.collabDisplayName
             || previous.collabAutoAcceptTrusted != normalized.collabAutoAcceptTrusted
             || previous.collabShareSystemAudio != normalized.collabShareSystemAudio
+            || previous.collabRequireSameRoom != normalized.collabRequireSameRoom
         {
             applyCollabConfig()
         }

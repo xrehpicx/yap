@@ -250,6 +250,9 @@ struct Config: Codable, Equatable {
     var collabAutoAcceptTrusted = false
     /// In a room, also share this Mac's call audio (system audio) with the host.
     var collabShareSystemAudio = true
+    /// Only let a Mac join after this Mac heard its Yap Chime or spoken words (or you typed the code
+    /// shown on it). Off: you may also allow an unverified Mac.
+    var collabRequireSameRoom = true
     /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
     var ambientEnabled = false
     /// Defer background ambient finalization when on battery below 30% or macOS thermal state >= serious.
@@ -352,6 +355,7 @@ struct Config: Codable, Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         collabAutoAcceptTrusted = decode(Bool.self, forKey: .collabAutoAcceptTrusted, default: collabAutoAcceptTrusted)
         collabShareSystemAudio = decode(Bool.self, forKey: .collabShareSystemAudio, default: collabShareSystemAudio)
+        collabRequireSameRoom = decode(Bool.self, forKey: .collabRequireSameRoom, default: collabRequireSameRoom)
         ambientEnabled = decode(Bool.self, forKey: .ambientEnabled, default: ambientEnabled)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)

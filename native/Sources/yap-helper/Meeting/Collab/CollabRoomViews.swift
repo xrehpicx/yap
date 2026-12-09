@@ -53,8 +53,6 @@ private struct RoomBannerText: View {
 /// "Raj is hosting a room nearby — Join / Record Solo". Shown above Record while this Mac is idle.
 struct NearbyRoomBanner: View {
     @ObservedObject var store: AppStore
-    @State private var code = ""
-    @FocusState private var codeFocused: Bool
 
     private var room: NearbyRoomAnnouncement? {
         if let id = store.roomJoinPhase.peerId, let joining = store.nearbyRooms.first(where: { $0.id == id }) {
@@ -95,27 +93,8 @@ struct NearbyRoomBanner: View {
             ProgressView().controlSize(.small)
             Button("Cancel") { store.onCancelRoomJoin?() }
                 .buttonStyle(QuietButtonStyle())
-        case .enterCode(let id, let prompt) where id == room.id:
-            RoomBannerText(
-                title: prompt.lastAttemptWrong ? "That code didn’t match" : "Enter the code on \(prompt.peerName)’s Mac",
-                detail: prompt.lastAttemptWrong ? "\(prompt.attemptsRemaining) tries left" : "4 digits, shown on their screen")
-            Spacer(minLength: 6)
-            TextField("0000", text: $code)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .frame(width: 64)
-                .focused($codeFocused)
-                .onAppear { codeFocused = true }
-                .onSubmit(submit)
-                .onChange(of: code) { _, value in
-                    let digits = CollabPairingCode.normalize(value)
-                    if digits != value { code = digits }
-                }
-            Button("Join", action: submit)
-                .buttonStyle(MatteButtonStyle(prominent: true))
-                .disabled(code.count != CollabPairingCode.digits)
-            Button("Cancel") { store.onCancelRoomJoin?() }
-                .buttonStyle(QuietButtonStyle())
+        case .roomCheck(let id, let check) where id == room.id:
+            roomCheck(check)
         case .waitingForApproval(let id, let peerName) where id == room.id:
             RoomBannerText(title: "Waiting for \(peerName) to let you in…", detail: "They’ll see your name on their Mac")
             Spacer(minLength: 6)
@@ -134,18 +113,44 @@ struct NearbyRoomBanner: View {
             .buttonStyle(QuietButtonStyle())
             .help("Record on this Mac only")
             Button("Join") {
-                code = ""
                 store.onJoinNearbyRoom?(room.id)
             }
             .buttonStyle(MatteButtonStyle(prominent: true))
-            .help(room.isTrusted ? "Join right away (Trusted Mac)" : "Join with a 4-digit code from their Mac")
+            .help(room.isTrusted ? "Join right away (Trusted Mac)" : "Your Mac plays a short chime so theirs knows you’re in the room")
         }
     }
 
-    private func submit() {
-        guard code.count == CollabPairingCode.digits else { return }
-        store.onSubmitRoomJoinCode?(code)
-        code = ""
+    /// Chime → two spoken words → code, inline in the banner.
+    @ViewBuilder
+    private func roomCheck(_ check: CollabGuestRoomCheck) -> some View {
+        if check.verification.isVerified {
+            RoomBannerText(title: "\(check.verification.badge)", detail: "Waiting for \(check.peerName) to let you in…")
+            Spacer(minLength: 6)
+            ProgressView().controlSize(.small)
+        } else {
+            switch check.stage {
+            case .chiming:
+                RoomBannerText(title: "Playing the Yap chime…", detail: "So \(check.peerName)’s Mac can hear you’re in the room")
+                Spacer(minLength: 6)
+                ProgressView().controlSize(.small)
+            case .sayWords:
+                RoomBannerText(title: "Say out loud: \(check.words)", detail: "Or read \(check.peerName) the code \(check.pin)")
+                Spacer(minLength: 6)
+                Button {
+                    store.onReplayRoomChime?()
+                } label: {
+                    Image(systemName: "speaker.wave.2")
+                }
+                .buttonStyle(QuietButtonStyle())
+                .help("Play the chime again")
+                .accessibilityLabel("Play the chime again")
+            case .readCode:
+                RoomBannerText(title: "Read this code to \(check.peerName): \(check.pin)", detail: "They type it on their Mac")
+                Spacer(minLength: 6)
+            }
+        }
+        Button("Cancel") { store.onCancelRoomJoin?() }
+            .buttonStyle(QuietButtonStyle())
     }
 }
 
