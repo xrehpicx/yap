@@ -231,6 +231,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var processingSeconds: Double = 0
         /// User renames applied while the episode is open (authoritative over voiceprint matches).
         var speakerRenames: [String: String] = [:]
+        /// Speakers the user marked as unknown while the episode is open: no name, never re-guessed.
+        var unknownSpeakerIds: Set<String> = []
         var selfSpeakerIds: Set<String> = []
         /// Explicit Save / Unsave from the UI; nil = keep what's on disk.
         var pinnedOverride: Bool?
@@ -262,6 +264,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let pinnedOverride: Bool?
         let pinOnCommit: Bool
         let merges: [(drop: String, keep: String)]
+        let sensitivity: SpeakerMatchSensitivity
     }
 
     private struct CommitPlan {
@@ -637,6 +640,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 if ep.selfSpeakerIds.remove(speakerId) != nil { ep.selfSpeakerIds.insert(other) }
             }
             ep.speakerRenames[target] = clean
+            ep.unknownSpeakerIds.remove(speakerId)
+            ep.unknownSpeakerIds.remove(target)
             if markAsSelf { ep.selfSpeakerIds.insert(target) }
 
             guard let plan = persistPlanLocked(ep) else {
@@ -657,6 +662,50 @@ final class AmbientRecordingController: @unchecked Sendable {
                     MeetingStore.enrollRenamedSpeakerVoiceprint(
                         name: clean, embedding: embedding, markAsSelf: markAsSelf,
                         sourceLabel: doc?.title ?? title, meetingId: sessionId, speakerId: speakerId, root: root)
+                }
+                DispatchQueue.main.async {
+                    cb?(sessionId)
+                    completion?(doc)
+                }
+            }
+        }
+    }
+
+    /// "Mark as Unknown": drops a speaker's name and `?` guess, back to `Speaker N`, and
+    /// remembers the decision so later slice commits never re-guess that speaker. Serialized with
+    /// the open episode's transcript writes; closed sessions go through `MeetingStore`.
+    func markSpeakerUnknown(
+        sessionId: String,
+        speakerId: String,
+        completion: ((MeetingTranscriptDocument?) -> Void)? = nil
+    ) {
+        workQueue.async { [self] in
+            let root = storage.meetingsRoot
+            let cb = onEpisodeUpdated
+            guard let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
+                ioQueue.async {
+                    let doc = MeetingStore.markSpeakerUnknown(
+                        speakerId: speakerId, in: MeetingStore.sessionDirectory(id: sessionId, root: root))
+                    DispatchQueue.main.async {
+                        cb?(sessionId)
+                        completion?(doc)
+                    }
+                }
+                return
+            }
+            ep.speakerRenames.removeValue(forKey: speakerId)
+            ep.selfSpeakerIds.remove(speakerId)
+            ep.unknownSpeakerIds.insert(speakerId)
+            guard let plan = persistPlanLocked(ep) else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
+            }
+            let io = ep.io
+            ioQueue.async { [self] in
+                var doc: MeetingTranscriptDocument? = nil
+                if io.materialized, FileManager.default.fileExists(atPath: dir.path) {
+                    try? MeetingStore.appendManifestEvent(.speakerMarkedUnknown(speakerId: speakerId), in: dir)
+                    doc = persistMergedIO(plan).doc
                 }
                 DispatchQueue.main.async {
                     cb?(sessionId)
@@ -1712,6 +1761,10 @@ final class AmbientRecordingController: @unchecked Sendable {
                 ep.speakerRenames[keep] = r
             }
             if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+            // An "unknown" speaker folded into another one follows it unless that one is named.
+            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
+                ep.unknownSpeakerIds.insert(keep)
+            }
         }
         ep.durationSeconds = max(ep.durationSeconds, job.slice.episodeRelativeEndSeconds)
         if !(job.slice.secondaryMicSamples ?? []).isEmpty { ep.captureMode = .dualChannel }
@@ -1772,6 +1825,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
+        doc.speakerMatchDecisions = Dictionary(
+            uniqueKeysWithValues: ep.unknownSpeakerIds.filter(present.contains).map { ($0, SpeakerMatchDecision.unknown) })
         for i in doc.speakers.indices where ep.selfSpeakerIds.contains(doc.speakers[i].id) {
             doc.speakers[i].isYou = true
         }
@@ -1782,12 +1837,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard let dir = ep.dir, let snapshot = buildSnapshotLocked(ep) else { return nil }
         return PersistPlan(
             snapshot: snapshot, dir: dir, pinnedOverride: ep.pinnedOverride,
-            pinOnCommit: ep.pinOnCommit, merges: merges)
+            pinOnCommit: ep.pinOnCommit, merges: merges, sensitivity: config.speakerMatchSensitivity)
     }
 
     /// ioQueue: writes the snapshot while preserving what the user (or another writer) put on
-    /// disk: title, promote-to-meeting, Saved, renames. Voiceprint matches fill only speakers
-    /// with no rename; a match to your own (`isSelf`) Voice ID marks the speaker as You.
+    /// disk: title, promote-to-meeting, Saved, renames, `?` guesses and "unknown" decisions.
+    /// Voiceprint matching only ever touches speakers the user has not named, confirmed or marked
+    /// unknown: a clear match is labeled outright (a match to your own `isSelf` Voice ID marks
+    /// the speaker as You), an unsure one shows the assumed name plus a `?` suggestion, and a
+    /// speaker still on a guess is re-scored on every commit as their voiceprint fills in.
     @discardableResult
     private func persistMergedIO(_ plan: PersistPlan) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry]) {
         let dir = plan.dir
@@ -1808,22 +1866,51 @@ final class AmbientRecordingController: @unchecked Sendable {
         doc.isPinned = plan.pinnedOverride ?? ((prior?.isPinned ?? false) || plan.pinOnCommit)
 
         var renames = prior?.speakerRenames ?? [:]
+        var suggestions = prior?.speakerSuggestions ?? [:]
+        var unknown = Set((prior?.speakerMatchDecisions ?? [:]).filter { $0.value == .unknown }.keys)
         for (drop, keep) in plan.merges {
-            if let r = renames.removeValue(forKey: drop), renames[keep] == nil { renames[keep] = r }
+            let droppedGuess = suggestions.removeValue(forKey: drop)
+            if let r = renames.removeValue(forKey: drop), renames[keep] == nil {
+                renames[keep] = r
+                suggestions[keep] = droppedGuess
+            }
+            if unknown.remove(drop) != nil, renames[keep] == nil { unknown.insert(keep) }
         }
-        for (k, v) in plan.snapshot.speakerRenames { renames[k] = v }
+        // What the user did while the episode is open wins over anything on disk.
+        for (k, v) in plan.snapshot.speakerRenames {
+            renames[k] = v
+            suggestions[k] = nil
+            unknown.remove(k)
+        }
+        for k in (plan.snapshot.speakerMatchDecisions ?? [:]).keys {
+            renames[k] = nil
+            suggestions[k] = nil
+            unknown.insert(k)
+        }
         var selfIds = Set(prior?.speakers.filter(\.isYou).map(\.id) ?? [])
         selfIds.formUnion(plan.snapshot.speakers.filter(\.isYou).map(\.id))
+        selfIds.subtract(unknown)
 
         let enrolled = SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
         var embs: [String: [Float]] = [:]
         for spk in doc.speakers where !spk.isYou {
             if let e = spk.embedding, !e.isEmpty { embs[spk.id] = e }
         }
-        let unnamed = embs.filter { renames[$0.key] == nil }
-        if !unnamed.isEmpty, !enrolled.isEmpty {
-            for (spkId, name) in SpeakerVoiceprintStore.match(embeddings: unnamed, against: enrolled) {
-                renames[spkId] = name
+        // Guessable: no name yet, or a name that is itself still a guess.
+        let guessable = embs.filter { id, _ in
+            !unknown.contains(id) && (renames[id] == nil || suggestions[id] != nil)
+        }
+        if !guessable.isEmpty {
+            let matches = SpeakerVoiceprintStore.matchDetailed(
+                embeddings: guessable, against: enrolled, sensitivity: plan.sensitivity)
+            let confident = MeetingTranscriptDocument.applyMatches(
+                matches,
+                guessed: Set(guessable.keys),
+                originalLabels: Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a }),
+                renames: &renames,
+                suggestions: &suggestions)
+            for spkId in confident {
+                guard let name = renames[spkId] else { continue }
                 if enrolled.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.isSelf == true }) {
                     selfIds.insert(spkId)
                 }
@@ -1831,6 +1918,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = renames.filter { present.contains($0.key) }
+        doc.speakerSuggestions = suggestions.filter { present.contains($0.key) && doc.speakerRenames[$0.key] != nil }
+        doc.speakerMatchDecisions = Dictionary(
+            uniqueKeysWithValues: unknown.filter(present.contains).map { ($0, SpeakerMatchDecision.unknown) })
         for i in doc.speakers.indices {
             if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
             if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
@@ -1993,6 +2083,10 @@ final class AmbientRecordingController: @unchecked Sendable {
                 ep.speakerRenames[keep] = r
             }
             if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+            // An "unknown" speaker folded into another one follows it unless that one is named.
+            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
+                ep.unknownSpeakerIds.insert(keep)
+            }
         }
         guard let plan = persistPlanLocked(ep, merges: merges), let sid = ep.sessionId else {
             ioQueue.async { [self] in releaseEpisodeIO(ep) }

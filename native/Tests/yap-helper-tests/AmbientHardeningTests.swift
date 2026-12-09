@@ -431,7 +431,7 @@ final class AmbientHardeningTests: XCTestCase {
         // The next slice commit re-extracts from the whole episode transcript.
         doc.segments.append(segment("YOU", 6, 9, "Let me check the deploy logs after lunch."))
         let second = AmbientOpenLoopStore.ingest(document: doc, in: url)
-        XCTAssertEqual(second.map(\.text), ["Let me check the deploy logs after lunch"])
+        XCTAssertEqual(second.map(\.text), ["Check the deploy logs after lunch"])
         XCTAssertFalse(second.contains { $0.text.lowercased().contains("pricing") }, "dismissed loop stays dismissed")
 
         // Forgetting the session clears its dismissed keys too.

@@ -186,6 +186,12 @@ struct AmbientSpeakerInfo: Identifiable, Equatable {
     let index: Int
     /// True when the transcript already carries a voice embedding for this speaker.
     let hasEmbedding: Bool
+    /// The unsure voiceprint guess behind `name`, while it is still unconfirmed (`Mayank ?`).
+    var suggestion: SpeakerMatchSuggestion? = nil
+    /// `Speaker 3`: what "Mark as Unknown" reverts this speaker to.
+    var placeholderLabel: String = ""
+
+    var isUnsure: Bool { suggestion != nil }
 
     /// Speakers who actually say something, longest-speaking first.
     static func list(for doc: MeetingTranscriptDocument) -> [AmbientSpeakerInfo] {
@@ -199,6 +205,7 @@ struct AmbientSpeakerInfo: Identifiable, Equatable {
         return order.enumerated().map { firstSeen, id in
             let speaker = doc.speakers.first { $0.id == id }
             let name = doc.resolvedLabel(for: id)
+            let suggestion = doc.activeSuggestion(for: id)
             return AmbientSpeakerInfo(
                 id: id,
                 name: name,
@@ -206,7 +213,9 @@ struct AmbientSpeakerInfo: Identifiable, Equatable {
                 isYou: speaker?.isYou ?? (id == "YOU"),
                 seconds: seconds[id] ?? 0,
                 index: slots[id] ?? firstSeen,
-                hasEmbedding: !(speaker?.embedding ?? []).isEmpty)
+                hasEmbedding: !(speaker?.embedding ?? []).isEmpty,
+                suggestion: suggestion,
+                placeholderLabel: suggestion == nil ? "" : doc.placeholderLabel(for: id))
         }
         .sorted { $0.seconds != $1.seconds ? $0.seconds > $1.seconds : $0.index < $1.index }
     }
@@ -242,8 +251,9 @@ struct DottedUnderline: View {
     }
 }
 
-/// A speaker name as an inline text token. Unnamed speakers carry a dotted underline. When
-/// `interactive`, a click opens the rename popover anchored right on the name.
+/// A speaker name as an inline text token. Unnamed speakers carry a dotted underline; an unsure
+/// voiceprint guess reads `Mayank ?` on the same dotted rule. When `interactive`, a click opens
+/// the popover anchored right on the name (confirm / switch / mark unknown / rename).
 struct AmbientSpeakerToken: View {
     let speaker: AmbientSpeakerInfo
     let sessionId: String
@@ -261,9 +271,9 @@ struct AmbientSpeakerToken: View {
             Button { renaming = true } label: { label }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
-                .help(speaker.isUnnamed ? "Name this speaker" : "Rename \(speaker.name)")
-                .accessibilityLabel(speaker.isUnnamed ? "\(speaker.name), unnamed speaker" : speaker.name)
-                .accessibilityHint("Opens rename")
+                .help(Self.tooltip(for: speaker))
+                .accessibilityLabel(Self.accessibilityLabel(for: speaker))
+                .accessibilityHint(speaker.isUnsure ? "Opens confirm or change" : "Opens rename")
                 .popover(isPresented: $renaming, arrowEdge: .bottom) {
                     AmbientSpeakerRenamePopover(
                         speaker: speaker,
@@ -273,6 +283,14 @@ struct AmbientSpeakerToken: View {
                             renaming = false
                             store.onRenameAmbientSpeaker?(sessionId, speaker.id, name, isMe, saveVoiceID)
                         },
+                        onConfirm: { name, addSample in
+                            renaming = false
+                            store.onConfirmAmbientSpeaker?(sessionId, speaker.id, name, addSample)
+                        },
+                        onMarkUnknown: {
+                            renaming = false
+                            store.onMarkAmbientSpeakerUnknown?(sessionId, speaker.id)
+                        },
                         onCancel: { renaming = false }
                     )
                 }
@@ -281,73 +299,193 @@ struct AmbientSpeakerToken: View {
         }
     }
 
+    static func tooltip(for speaker: AmbientSpeakerInfo) -> String {
+        if let guess = speaker.suggestion {
+            return "Assumed \(guess.assumedName) · \(guess.confidencePercent)% match — click to confirm or change"
+        }
+        return speaker.isUnnamed ? "Name this speaker" : "Rename \(speaker.name)"
+    }
+
+    static func accessibilityLabel(for speaker: AmbientSpeakerInfo) -> String {
+        if let guess = speaker.suggestion {
+            return "\(guess.assumedName), assumed, \(guess.confidencePercent) percent match"
+        }
+        return speaker.isUnnamed ? "\(speaker.name), unnamed speaker" : speaker.name
+    }
+
     private var label: some View {
-        Text(speaker.name)
-            .font(font)
-            .foregroundStyle(color)
+        UnsureSpeakerName(name: speaker.name, isUnsure: speaker.isUnsure, font: font, color: color)
             .opacity(hovering ? 0.7 : 1)
-            .lineLimit(1)
             .overlay(alignment: .bottom) {
                 // Hung below the text so named and unnamed rows keep the same height.
-                if speaker.isUnnamed { DottedUnderline(color: color).offset(y: 2) }
+                if speaker.isUnnamed || speaker.isUnsure { DottedUnderline(color: color).offset(y: 2) }
             }
             .contentShape(Rectangle())
     }
 }
 
+/// `Mayank ?`: a name with the quiet question mark of an unconfirmed voiceprint guess. The mark
+/// never truncates, so a long name still shows that it is a guess.
+struct UnsureSpeakerName: View {
+    let name: String
+    let isUnsure: Bool
+    var font: Font
+    var color: Color
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(name)
+                .lineLimit(1)
+            if isUnsure {
+                Text("?")
+                    .opacity(0.62)
+                    .fixedSize()
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(font)
+        .foregroundStyle(color)
+    }
+}
+
 // MARK: - Inline rename popover
 
-/// Names a voice without leaving the timeline. Saving a Voice ID is opt-in here: ambient audio is
-/// far-field, so a name is the default and a voiceprint is only kept when asked for.
+/// Names a voice without leaving the timeline. For an unsure `Mayank ?` guess it leads with the
+/// three 1-click answers (confirm, switch to the runner-up, mark as unknown) and keeps the name
+/// field below for anyone else. Ambient audio is far-field, so a brand-new name saves no Voice ID
+/// unless asked; confirming someone already enrolled adds this clip to their Voice ID by default.
 struct AmbientSpeakerRenamePopover: View {
     let speaker: AmbientSpeakerInfo
     let directory: URL
     let profiles: [SpeakerVoiceprintStore.Entry]
     /// Preview/test override for "is there a voice centroid to enroll from".
     var voiceprintOverride: Bool? = nil
+    /// Whether a brand-new name saves a Voice ID by default (off for Ambient, on for meetings).
+    var savesVoiceIDForNewNames = false
     let onCommit: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
+    /// 1-click confirm / switch of an unsure guess. Falls back to `onCommit` when nil.
+    var onConfirm: ((_ name: String, _ addSampleToVoiceID: Bool) -> Void)? = nil
+    /// "Mark as Unknown" for an unsure guess; nil hides the action.
+    var onMarkUnknown: (() -> Void)? = nil
     let onCancel: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var name = ""
     @State private var isMe = false
     @State private var saveVoiceID = false
+    /// Until the checkbox is touched it follows the default for whoever is being named.
+    @State private var saveTouched = false
     @State private var hasCentroid: Bool? = nil
     @FocusState private var nameFocused: Bool
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canEnroll: Bool { hasCentroid == true }
     private var selfProfile: SpeakerVoiceprintStore.Entry? { profiles.first(where: \.isSelfProfile) }
+    private var guess: SpeakerMatchSuggestion? { speaker.suggestion }
+    /// Who the checkbox currently applies to: the typed name, else the assumed one.
+    private var targetName: String { trimmed.isEmpty ? (guess?.assumedName ?? "") : trimmed }
+
+    private func profile(named n: String) -> SpeakerVoiceprintStore.Entry? {
+        profiles.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }
+    }
+
+    private func isEnrolled(_ n: String) -> Bool { profile(named: n)?.hasVoiceprint == true }
+
+    /// The Voice ID choice for `n`: the checkbox once touched, otherwise on for an enrolled
+    /// person being confirmed and `savesVoiceIDForNewNames` for anyone else.
+    private func savesVoiceID(for n: String) -> Bool {
+        guard canEnroll else { return false }
+        if saveTouched { return saveVoiceID }
+        if guess != nil, isEnrolled(n) { return true }
+        return savesVoiceIDForNewNames
+    }
+
+    private var saveBinding: Binding<Bool> {
+        Binding(
+            get: { savesVoiceID(for: targetName) },
+            set: {
+                saveVoiceID = $0
+                saveTouched = true
+            })
+    }
 
     private var suggestions: [SpeakerVoiceprintStore.Entry] {
         let q = trimmed.lowercased()
+        // The assumed name and the runner-up already have their own 1-click rows.
+        let offered = Set([guess?.assumedName, guess?.runnerUpName].compactMap { $0?.lowercased() })
         return profiles
             .filter { entry in
                 let lower = entry.name.lowercased()
-                guard !lower.isEmpty, lower != q else { return false }
+                guard !lower.isEmpty, lower != q, !offered.contains(lower) else { return false }
                 return q.isEmpty || lower.hasPrefix(q) || lower.contains(" " + q)
             }
-            .prefix(4)
+            .prefix(guess == nil ? 4 : 3)
             .map { $0 }
     }
 
     private var footer: String {
         guard let hasCentroid else { return "Checking for a voiceprint…" }
         if !hasCentroid { return "Name only — no voiceprint yet" }
-        if saveVoiceID {
-            return "Saves a Voice ID from ~\(AmbientFormat.duration(max(1, speaker.seconds))) of speech"
+        let clip = "~\(AmbientFormat.duration(max(1, speaker.seconds)))"
+        let who = targetName
+        if savesVoiceID(for: who) {
+            return isEnrolled(who)
+                ? "Adds \(clip) of this voice to \(who)’s Voice ID"
+                : "Saves a Voice ID from \(clip) of speech"
         }
-        return "Name only. Yap won’t recognize this voice later."
+        return isEnrolled(who)
+            ? "Name only. \(who)’s Voice ID stays as it is."
+            : "Name only. Yap won’t recognize this voice later."
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(speaker.isUnnamed ? "NAME THIS VOICE" : "RENAME")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .tracking(1.0)
-                .foregroundStyle(.tertiary)
+            if let guess {
+                Text("ASSUMED · \(guess.confidencePercent)% MATCH")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(.tertiary)
 
-            StablePlaceholderTextField(placeholder: "Who is this?", text: $name, font: .system(size: 13, weight: .medium))
+                VStack(alignment: .leading, spacing: 2) {
+                    DecisionRow(title: "Confirm \(guess.assumedName)", detail: nil, kind: .primary) {
+                        confirm(guess.assumedName)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .help("Yes, this is \(guess.assumedName)")
+
+                    if let runnerUp = guess.runnerUpName {
+                        DecisionRow(
+                            title: "Switch to \(runnerUp)",
+                            detail: guess.runnerUpPercent.map { "(\($0)%)" },
+                            kind: .plain
+                        ) {
+                            confirm(runnerUp)
+                        }
+                        .help("No, this is \(runnerUp)")
+                    }
+                    if let onMarkUnknown {
+                        DecisionRow(
+                            title: "Mark as Unknown",
+                            detail: speaker.placeholderLabel.isEmpty ? nil : "(\(speaker.placeholderLabel))",
+                            kind: .plain,
+                            action: onMarkUnknown
+                        )
+                        .help("Nobody I know. Yap stops guessing this voice here.")
+                    }
+                }
+                .padding(.horizontal, -6)
+
+                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+            } else {
+                Text(speaker.isUnnamed ? "NAME THIS VOICE" : "RENAME")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(.tertiary)
+            }
+
+            StablePlaceholderTextField(
+                placeholder: guess == nil ? "Who is this?" : "Someone else?",
+                text: $name, font: .system(size: 13, weight: .medium))
                 .focused($nameFocused)
                 .onSubmit(commit)
                 .onExitCommand(perform: onCancel)
@@ -375,13 +513,13 @@ struct AmbientSpeakerRenamePopover: View {
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("That’s me", isOn: $isMe)
                     .onChange(of: isMe) { _, on in
-                        if on, trimmed.isEmpty || trimmed == speaker.name, speaker.isUnnamed,
+                        if on, trimmed.isEmpty || trimmed == speaker.name, speaker.isUnnamed || guess != nil,
                            let mine = selfProfile?.name
                         {
                             name = mine
                         }
                     }
-                Toggle("Save Voice ID", isOn: $saveVoiceID)
+                Toggle(isEnrolled(targetName) ? "Add sample to Voice ID" : "Save Voice ID", isOn: saveBinding)
                     .disabled(!canEnroll)
             }
             .toggleStyle(.checkbox)
@@ -394,19 +532,27 @@ struct AmbientSpeakerRenamePopover: View {
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                Button("Save", action: commit)
-                    .buttonStyle(TimelineActionStyle(emphasized: true))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(trimmed.isEmpty)
+                if guess == nil {
+                    Button("Save", action: commit)
+                        .buttonStyle(TimelineActionStyle(emphasized: true))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(trimmed.isEmpty)
+                } else {
+                    // Return belongs to Confirm; a typed name saves from the field or here.
+                    Button("Save", action: commit)
+                        .buttonStyle(TimelineActionStyle(emphasized: !trimmed.isEmpty))
+                        .disabled(trimmed.isEmpty)
+                }
             }
         }
         .padding(14)
         .frame(width: 252, alignment: .leading)
         .background(VibePalette.popoverSurface(scheme))
         .onAppear {
-            name = speaker.isUnnamed ? "" : speaker.name
+            // An unsure guess keeps the field empty: the assumed name has its own Confirm row.
+            name = speaker.isUnnamed || guess != nil ? "" : speaker.name
             isMe = speaker.isYou
-            DispatchQueue.main.async { nameFocused = true }
+            if guess == nil { DispatchQueue.main.async { nameFocused = true } }
         }
         .task {
             if let voiceprintOverride {
@@ -425,7 +571,72 @@ struct AmbientSpeakerRenamePopover: View {
 
     private func commit() {
         guard !trimmed.isEmpty else { return }
-        onCommit(trimmed, isMe, saveVoiceID && canEnroll)
+        onCommit(trimmed, isMe, savesVoiceID(for: trimmed))
+    }
+
+    /// 1-click answer for an unsure guess: `person` is the assumed name or the runner-up.
+    private func confirm(_ person: String) {
+        let addSample = savesVoiceID(for: person)
+        if let onConfirm {
+            onConfirm(person, addSample)
+        } else {
+            onCommit(person, profile(named: person)?.isSelfProfile == true, addSample)
+        }
+    }
+
+    /// One full-width answer row: the primary one sits on a caret-orange wash, the others stay
+    /// quiet until hovered.
+    private struct DecisionRow: View {
+        enum Kind { case primary, plain }
+
+        let title: String
+        let detail: String?
+        let kind: Kind
+        let action: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: action) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(title)
+                        .font(.system(size: 12, weight: kind == .primary ? .semibold : .regular))
+                        .foregroundStyle(kind == .primary ? Palette.accent : Color.primary.opacity(hovering ? 1 : 0.85))
+                        .lineLimit(1)
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    if kind == .primary {
+                        Image(systemName: "return")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Palette.accent.opacity(0.7))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(height: kind == .primary ? 26 : 22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(fill)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .accessibilityLabel(detail.map { "\(title) \($0)" } ?? title)
+        }
+
+        private var fill: Color {
+            switch kind {
+            case .primary: return Palette.accent.opacity(hovering ? 0.20 : 0.12)
+            case .plain: return hovering ? Color.primary.opacity(0.06) : Color.clear
+            }
+        }
     }
 
     private struct SuggestionRow: View {

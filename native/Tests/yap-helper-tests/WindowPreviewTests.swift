@@ -36,6 +36,30 @@ final class WindowPreviewTests: XCTestCase {
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),
+            // Open loops as compact pills straight on Home: no card, no header, context tags.
+            ("home-open-loops", Self.compact, { $0.openLoops = Self.sampleOpenLoops() }),
+            // More than six loops: the rest fold into a quiet "+N more".
+            ("home-open-loops-overflow", Self.compact, { store in
+                let base = Self.sampleOpenLoops()
+                store.openLoops = base + (base + base).enumerated().map { i, loop in
+                    var copy = AmbientOpenLoop(
+                        id: "more-\(i)", text: ["Book the eval box for Thursday", "Reply to the pricing thread", "Order two USB-C hubs", "Review the retention PR"][i % 4],
+                        withSpeaker: loop.withSpeaker, sessionId: "more-\(i)", sessionTitle: "", timestampSeconds: 12,
+                        createdAt: loop.createdAt, completed: false)
+                    copy.contextLines = loop.contextLines
+                    return copy
+                }
+            }),
+            // Voice Vibes has its own Settings category: the layout picker and Mood Analysis.
+            ("settings-vibes", CGSize(width: 680, height: 1240), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .vibes
+            }),
+            ("settings-vibes-mood-ready", CGSize(width: 680, height: 1240), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .vibes
+                $0.enhancementModels = [.senseVoice: .ready, .localVqe: .notDownloaded, .campPlus: .ready]
+            }),
             // A normal day: meeting marker, mood dot, sound glyphs, an unnamed speaker, saved + quotes.
             ("ambient-timeline", CGSize(width: 780, height: 560), { store in
                 Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
@@ -190,6 +214,16 @@ final class WindowPreviewTests: XCTestCase {
             ("home-meeting-review-empty-clean", CGSize(width: 820, height: 540), { store in
                 store.previewAudioState = Self.previewAudio(duration: 600)
                 store.setPreviewMeeting(doc: Self.sampleReviewDoc(id: "preview-empty"), notes: "")
+            }),
+            // A saved meeting where one voice is an unsure guess: `Priya ?` in the transcript.
+            ("home-meeting-review-unsure-speaker", CGSize(width: 820, height: 540), { store in
+                store.previewAudioState = Self.previewAudio(duration: 600)
+                var doc = Self.sampleReviewDoc(id: "preview-unsure")
+                doc.speakerRenames["SPEAKER_01"] = "Priya"
+                doc.speakerSuggestions = ["SPEAKER_01": SpeakerMatchSuggestion(
+                    assumedName: "Priya", confidencePercent: 81, runnerUpName: "Pooja", runnerUpPercent: 74,
+                    originalLabel: "Speaker 1")]
+                store.setPreviewMeeting(doc: doc, notes: "")
             }),
             // Agent panels and no notes: the 288pt rail opens on the Agent tab.
             ("home-meeting-review-agent-panels", CGSize(width: 820, height: 540), { store in
@@ -462,15 +496,29 @@ final class WindowPreviewTests: XCTestCase {
                 SpeakerVoiceprintStore.Entry(name: "Pooja", centroid: [0.3, 0.4]),
                 SpeakerVoiceprintStore.Entry(name: "Raj", centroid: [0.5, 0.1], isSelf: true),
             ]
-            let states: [(String, AmbientSpeakerInfo, Bool)] = [
-                ("voice", AmbientSpeakerInfo(id: "S3", name: "Speaker 3", isUnnamed: true, isYou: false, seconds: 14, index: 2, hasEmbedding: true), true),
-                ("name-only", AmbientSpeakerInfo(id: "S1", name: "Hitesh", isUnnamed: false, isYou: false, seconds: 6, index: 0, hasEmbedding: false), false),
+            let unsure = SpeakerMatchSuggestion(
+                assumedName: "Mayank", confidencePercent: 84, runnerUpName: "Bishal", runnerUpPercent: 78,
+                originalLabel: "Speaker 3")
+            let states: [(String, AmbientSpeakerInfo, Bool, CGFloat)] = [
+                ("voice", AmbientSpeakerInfo(id: "S3", name: "Speaker 3", isUnnamed: true, isYou: false, seconds: 14, index: 2, hasEmbedding: true), true, 250),
+                ("name-only", AmbientSpeakerInfo(id: "S1", name: "Hitesh", isUnnamed: false, isYou: false, seconds: 6, index: 0, hasEmbedding: false), false, 250),
+                // An unsure `Mayank ?` guess: 1-click Confirm / Switch / Mark as Unknown lead.
+                ("unsure", AmbientSpeakerInfo(
+                    id: "S3", name: "Mayank", isUnnamed: false, isYou: false, seconds: 14, index: 2, hasEmbedding: true,
+                    suggestion: unsure, placeholderLabel: "Speaker 3"), true, 330),
+                ("unsure-no-runner-up", AmbientSpeakerInfo(
+                    id: "S3", name: "Mayank", isUnnamed: false, isYou: false, seconds: 14, index: 2, hasEmbedding: true,
+                    suggestion: SpeakerMatchSuggestion(assumedName: "Mayank", confidencePercent: 76, originalLabel: "Speaker 3"),
+                    placeholderLabel: "Speaker 3"), true, 310),
             ]
-            for (state, speaker, hasVoice) in states {
-                let size = CGSize(width: 252, height: 250)
+            for (state, speaker, hasVoice, height) in states {
+                let size = CGSize(width: 252, height: height)
                 let view = AmbientSpeakerRenamePopover(
-                    speaker: speaker, directory: URL(fileURLWithPath: "/nonexistent"), profiles: profiles,
-                    voiceprintOverride: hasVoice, onCommit: { _, _, _ in }, onCancel: {})
+                    speaker: speaker, directory: URL(fileURLWithPath: "/nonexistent"), profiles: profiles + [
+                        SpeakerVoiceprintStore.Entry(name: "Bishal", centroid: [0.1, 0.6]),
+                    ],
+                    voiceprintOverride: hasVoice, onCommit: { _, _, _ in }, onConfirm: { _, _ in },
+                    onMarkUnknown: {}, onCancel: {})
                     .frame(maxHeight: .infinity, alignment: .top)
                 let image = try renderView(view, size: size, appearance: appearance)
                 XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
@@ -478,7 +526,62 @@ final class WindowPreviewTests: XCTestCase {
                 try png.write(to: directory.appendingPathComponent("ambient-rename-popover-\(state)-\(name).png"))
             }
         }
+        // The open-loop context popover: the conversation around a commitment, the commitment
+        // line marked, and Jump / Done / Dismiss.
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            let size = CGSize(width: 320, height: 250)
+            let view = OpenLoopContextPopover(loop: Self.sampleOpenLoops()[0], onJump: {}, onDone: {}, onDismiss: {})
+                .frame(maxHeight: .infinity, alignment: .top)
+            let image = try renderView(view, size: size, appearance: appearance)
+            XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
+            let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            try png.write(to: directory.appendingPathComponent("open-loop-context-popover-\(name).png"))
+        }
         print("Window previews: \(directory.path)")
+    }
+
+    /// Made-up open loops with the conversation around each.
+    private static func sampleOpenLoops() -> [AmbientOpenLoop] {
+        let cal = Calendar.current
+        let started = cal.date(bySettingHour: 11, minute: 40, second: 0, of: Date()) ?? Date()
+        let iso = ISO8601DateFormatter().string(from: started)
+        typealias Line = AmbientOpenLoop.ContextLine
+        return [
+            AmbientOpenLoop(
+                id: "ol-1", text: "Send this to my manager", withSpeaker: "Bishal", sessionId: "amb-3",
+                sessionTitle: "Q3 benchmark sync", timestampSeconds: 124, createdAt: iso, completed: false,
+                contextLines: [
+                    Line(speaker: "Bishal", text: "The decoder run finished, the long clips are twelve percent faster now.", isMatch: false),
+                    Line(speaker: "Bishal", text: "I put the numbers in a one-page summary with the old baseline next to it.", isMatch: false),
+                    Line(speaker: "You", text: "Nice. I have to send this to my manager before the Thursday review.", isMatch: true),
+                    Line(speaker: "Bishal", text: "I’ll export it as a PDF so it reads well on a phone.", isMatch: false),
+                ]),
+            AmbientOpenLoop(
+                id: "ol-2", text: "Send link after lunch", withSpeaker: "Pooja", sessionId: "amb-2",
+                sessionTitle: "Ambient — Dec 9, 11:40 AM", timestampSeconds: 40, createdAt: iso, completed: false,
+                contextLines: [
+                    Line(speaker: "Pooja", text: "Where did the staging dashboard move to?", isMatch: false),
+                    Line(speaker: "You", text: "I’ll send link after lunch.", isMatch: true),
+                ]),
+            AmbientOpenLoop(
+                id: "ol-3", text: "Add the benchmark script to the repo", withSpeaker: "Bishal", sessionId: "amb-3",
+                sessionTitle: "Q3 benchmark sync", timestampSeconds: 310, createdAt: iso, completed: false),
+        ]
+    }
+
+    /// Voice Vibes lives in its own Settings category, right after Ambient.
+    @MainActor
+    func testVibesHasItsOwnSettingsCategory() {
+        typealias Category = AppStore.SettingsCategory
+        XCTAssertEqual(Category.forAnchor("vibes"), .vibes)
+        XCTAssertEqual(Category.forAnchor("vibesLayout"), .vibes)
+        XCTAssertEqual(Category.forAnchor("vibesMood"), .vibes)
+        XCTAssertEqual(Category.forAnchor("homeHeader"), .general)
+        XCTAssertEqual(Category.forAnchor("updates"), .general)
+        XCTAssertEqual(Category.vibes.title, "Vibes")
+        XCTAssertEqual(Category.vibes.symbol, "waveform.path.ecg")
+        let all = Category.allCases
+        XCTAssertEqual(all.firstIndex(of: .vibes), all.firstIndex(of: .ambient).map { $0 + 1 })
     }
 
     /// Zero hooks: Settings → Agents shows no hooks row at all.
@@ -630,12 +733,13 @@ final class WindowPreviewTests: XCTestCase {
             return d
         }
 
-        let benchmark = doc(
+        // S3 is an unsure voiceprint guess: `Mayank ?` until confirmed, switched or marked unknown.
+        var benchmark = doc(
             "amb-3",
             speakers: [
                 MeetingSpeaker(id: "S1", displayName: "Pooja", embedding: [0.1, 0.2]),
                 MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
-                MeetingSpeaker(id: "S3", displayName: "Speaker 3"),
+                MeetingSpeaker(id: "S3", displayName: "Mayank", embedding: [0.2, 0.3]),
             ],
             [
                 ("t1", "S1", 0.5, 14, "Can we move the benchmark to Thursday? The eval box is booked solid until then.", "neutral"),
@@ -654,6 +758,10 @@ final class WindowPreviewTests: XCTestCase {
                 MeetingSoundEvent(id: "m1", label: "Music", category: "music", start: 150, end: 170, confidence: 0.7),
                 MeetingSoundEvent(id: "m2", label: "Music", category: "music", start: 178, end: 240, confidence: 0.7),
             ])
+        benchmark.speakerRenames["S3"] = "Mayank"
+        benchmark.speakerSuggestions = ["S3": SpeakerMatchSuggestion(
+            assumedName: "Mayank", confidencePercent: 84, runnerUpName: "Bishal", runnerUpPercent: 78,
+            originalLabel: "Speaker 3")]
         let coffee = doc(
             "amb-2", speakers: [MeetingSpeaker(id: "S1", displayName: "Speaker 1")],
             [("c1", "S1", 0.5, 12, "Two oat flat whites and the almond croissant, thanks.", "neutral")])
@@ -686,7 +794,7 @@ final class WindowPreviewTests: XCTestCase {
                 sourceQuote: "Send me the false positives and I'll label them.", speakerNames: ["Pooja"], segmentId: "s4"),
         ]
 
-        let amb3 = rec("amb-3", "Ambient — x", at(11, 42), 252, "Can we move the benchmark to Thursday? I'll send you the link after lunch.", ["Pooja", "You", "Speaker 3"], words: 318, pinned: true, quotes: 1)
+        let amb3 = rec("amb-3", "Ambient — x", at(11, 42), 252, "Can we move the benchmark to Thursday? I'll send you the link after lunch.", ["Pooja", "You", "Mayank"], words: 318, pinned: true, quotes: 1)
         let amb1 = rec("amb-1", "Ambient — y", at(9, 12), 136, "The knock detector fired twice during standup, we should raise the threshold a bit.", ["Hitesh", "Pooja"], words: 172, quotes: 2)
         let ambY = rec("amb-y", "Storage budget", at(16, 20, dayOffset: -1), 96, "The retro went long but we finally agreed on the storage budget.", ["Mayank"], words: 124, pinned: true)
 
@@ -710,7 +818,7 @@ final class WindowPreviewTests: XCTestCase {
                 AmbientTimelineCue(id: "c3", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(11, 42).addingTimeInterval(95), sessionId: nil, confidence: 0.81),
             ],
             loops: [
-                AmbientOpenLoop(id: "l1", text: "I'll send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
+                AmbientOpenLoop(id: "l1", text: "Send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
                                 sessionTitle: "", timestampSeconds: 40, createdAt: iso.string(from: at(11, 42)), completed: false),
             ],
             snapshot: AmbientRecordingController.Snapshot(
@@ -749,6 +857,8 @@ final class WindowPreviewTests: XCTestCase {
         // Previews never depend on which optional models this Mac happens to have downloaded.
         store.enhancementModels = [.senseVoice: .notDownloaded, .localVqe: .notDownloaded, .campPlus: .ready]
         store.showOnboarding = false
+        // Never the real open loops of whoever runs the tests.
+        store.openLoops = []
         store.fnKeyFree = true
         store.phaseLabel = "Ready"
         store.statusColor = .green

@@ -217,6 +217,9 @@ struct Config: Codable, Equatable {
     /// Speaker embedder for cross-slice speaker stitching: "auto" (CAM++ when downloaded, else
     /// WeSpeaker), "campplus", or "wespeaker". Saved Voice IDs always stay WeSpeaker.
     var meetingSpeakerEmbedder = "auto"
+    /// How readily enrolled voices are auto-labeled in meetings and Ambient: `strict`, `balanced`
+    /// (default) or `relaxed`. Unsure matches show the assumed name with a `?` to confirm.
+    var speakerMatchSensitivity = SpeakerMatchSensitivity.balanced
 
     /// Exclude private hold-to-talk dictations made during a meeting from the "You" transcript.
     var meetingExcludeDictation = true
@@ -327,6 +330,8 @@ struct Config: Codable, Equatable {
         meetingSpeakerEmbedder = MeetingSpeakerEmbedderChoice(
             configValue: decode(String.self, forKey: .meetingSpeakerEmbedder, default: meetingSpeakerEmbedder)
         ).rawValue
+        speakerMatchSensitivity = decode(
+            SpeakerMatchSensitivity.self, forKey: .speakerMatchSensitivity, default: speakerMatchSensitivity)
         meetingExcludeDictation = decode(Bool.self, forKey: .meetingExcludeDictation, default: meetingExcludeDictation)
         func optionalHotkey(_ key: CodingKeys, default fallback: String? = nil) -> String? {
             guard c.contains(key) else { return fallback }

@@ -187,19 +187,112 @@ final class AmbientRoomAwareness: @unchecked Sendable {
 // MARK: - 2. Open Loops / Promises Tracker
 
 struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
+    /// One turn of the conversation around a commitment.
+    struct ContextLine: Codable, Equatable, Sendable {
+        let speaker: String
+        let text: String
+        /// True for the turn the commitment was spoken in.
+        let isMatch: Bool
+    }
+
     let id: String
-    let text: String
-    let withSpeaker: String?
+    /// The commitment as a crisp imperative (`Send this to my manager`).
+    var text: String
+    var withSpeaker: String?
     let sessionId: String
-    let sessionTitle: String
+    var sessionTitle: String
     let timestampSeconds: Double
     let createdAt: String
     var completed: Bool
+    /// Optional short topic for this loop (filled by a later pass; nil today).
+    var contextSummary: String? = nil
+    /// The turns around the commitment: up to two before, the commitment itself, one after.
+    var contextLines: [ContextLine]? = nil
 
     var createdDate: Date? {
         Self.iso.date(from: createdAt)
     }
 
+    /// When it was said on the wall clock: the session start plus the offset into it.
+    var spokenAt: Date? {
+        createdDate.map { $0.addingTimeInterval(max(0, timestampSeconds)) }
+    }
+
+    /// `11:42a`: the wall-clock time it was said (the raw offset only when the date is unknown).
+    var wallClockLabel: String {
+        spokenAt.map { Self.compactTime($0) } ?? MeetingFormatting.clock(timestampSeconds)
+    }
+
+    /// `11:42 AM`, for the context popover.
+    var spokenTimeLabel: String {
+        spokenAt.map { AmbientFormat.time.string(from: $0) } ?? MeetingFormatting.clock(timestampSeconds)
+    }
+
+    /// `11:42a` / `3:05p`.
+    static func compactTime(_ date: Date, calendar: Calendar = .current) -> String {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        let hour = parts.hour ?? 0
+        let display = hour % 12 == 0 ? 12 : hour % 12
+        return String(format: "%d:%02d%@", display, parts.minute ?? 0, hour < 12 ? "a" : "p")
+    }
+
+    /// The session's title when it says something (`Sync with Bishal`), not an auto title
+    /// like `Ambient — Dec 9, 9:46 AM`.
+    var meaningfulSessionTitle: String? {
+        let title = sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.isGenericTitle(title) ? nil : title
+    }
+
+    /// The topic to show next to the action: the summary, else a title that says something.
+    var topicLabel: String? {
+        if let summary = contextSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        return meaningfulSessionTitle
+    }
+
+    /// True when the action leans on something said earlier (`this`, `that`, `it`, `link`, `them`).
+    var hasDanglingReference: Bool {
+        let words = Set(text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        return !words.isDisjoint(with: Self.danglingWords)
+    }
+
+    /// A short cue for what a dangling `this` / `it` / `link` refers to: the summary, then a
+    /// title that says something, then the gist of the turn right before the commitment.
+    /// nil when the action already stands on its own.
+    var displayContextHint: String? {
+        guard hasDanglingReference else { return nil }
+        if let topic = topicLabel { return topic }
+        guard let lines = contextLines, let matchIndex = lines.firstIndex(where: \.isMatch), matchIndex > 0 else {
+            return nil
+        }
+        return Self.gist(of: lines[matchIndex - 1].text)
+    }
+
+    static func isGenericTitle(_ raw: String) -> Bool {
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if title.count < 2 { return true }
+        if ["conversation", "untitled", "untitled meeting", "ambient", "meeting", "new meeting"].contains(title) {
+            return true
+        }
+        return title.range(of: #"^(ambient|meeting|conversation)\s*[—–-]"#, options: .regularExpression) != nil
+    }
+
+    /// The first few words of a turn, enough to recognise what was being talked about.
+    static func gist(of text: String, maxWords: Int = 9, maxLength: Int = 44) -> String? {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return nil }
+        var out = words.prefix(maxWords).joined(separator: " ")
+        var clipped = words.count > maxWords
+        if out.count > maxLength {
+            out = String(out.prefix(maxLength)).trimmingCharacters(in: .whitespaces)
+            clipped = true
+        }
+        out = out.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?"))
+        return out.isEmpty ? nil : (clipped ? out + "…" : out)
+    }
+
+    private static let danglingWords: Set<String> = ["this", "that", "it", "link", "them", "these", "those"]
     private static let iso = ISO8601DateFormatter()
 }
 
@@ -210,8 +303,10 @@ enum AmbientOpenLoopStore {
             .appendingPathComponent("open-loops.json")
     }
 
-    /// High-precision local commitment extractor: pulls explicit actionable promises ("I'll send…",
-    /// "Let me check…", "Remind me to…", "I need to follow up…") spoken by the user.
+    /// High-precision local commitment extractor: pulls concrete promises ("I'll send the DMG…",
+    /// "Let me check the logs…", "Remind me to call…") spoken by the user, phrased as crisp
+    /// imperatives, each with the turns around it for context. Vague fragments with nothing to
+    /// act on ("I will add it", "I'll check") are left out.
     static func extract(
         from doc: MeetingTranscriptDocument,
         youAliases: Set<String> = [],
@@ -228,6 +323,7 @@ enum AmbientOpenLoopStore {
         let isoNow = ISO8601DateFormatter().string(from: now)
         var out: [AmbientOpenLoop] = []
         var seenKeys: Set<String> = []
+        let turns = contextTurns(in: doc)
 
         for seg in doc.segments where !seg.isProvisional {
             let rawName = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -239,21 +335,30 @@ enum AmbientOpenLoopStore {
 
             for clause in candidateClauses(from: seg.text) {
                 guard let cleaned = extractCommitmentClause(clause) else { continue }
-                let dedupeKey = "\(doc.id)::\(cleaned.lowercased())"
-                guard seenKeys.insert(dedupeKey).inserted else { continue }
+                let key = dedupeKey(sessionId: doc.id, text: cleaned)
+                guard seenKeys.insert(key).inserted else { continue }
+                let lines = contextLines(aroundTurnWithId: seg.id, focus: clause, in: turns)
                 out.append(AmbientOpenLoop(
-                    id: "\(doc.id)-\(Int(seg.start.rounded()))-\(abs(cleaned.lowercased().hashValue % 100_000))",
+                    id: "\(doc.id)-\(Int(seg.start.rounded()))-\(stableHash(cleaned.lowercased()) % 100_000)",
                     text: cleaned,
                     withSpeaker: primaryOther,
                     sessionId: doc.id,
                     sessionTitle: doc.title,
                     timestampSeconds: seg.start,
                     createdAt: doc.createdAt.isEmpty ? isoNow : doc.createdAt,
-                    completed: false
+                    completed: false,
+                    contextLines: lines.isEmpty ? nil : lines
                 ))
             }
         }
         return out
+    }
+
+    /// A hash that is the same in every launch (`String.hashValue` is not).
+    static func stableHash(_ text: String) -> Int {
+        var hash: UInt64 = 5381
+        for byte in text.utf8 { hash = (hash &* 33) &+ UInt64(byte) }
+        return Int(hash % UInt64(Int32.max))
     }
 
     static func candidateClauses(from text: String) -> [String] {
@@ -263,26 +368,227 @@ enum AmbientOpenLoopStore {
             .filter { $0.count >= 12 }
     }
 
+    // MARK: Commitment phrasing
+
+    private static let leadPattern =
+        #"(?:i['’]ll|i\s+will|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
+    private static let softenerPattern = #"(?:(?:just|quickly|also|probably|definitely|actually|really|maybe)\s+)*"#
+    private static let verbPattern =
+        #"(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)"#
+
+    private static let commitmentRegex = try? NSRegularExpression(
+        pattern: #"\b"# + leadPattern + #"\s+"# + softenerPattern + "(" + verbPattern + #")\b"#,
+        options: [.caseInsensitive])
+    private static let legacyLeadRegex = try? NSRegularExpression(
+        pattern: "^" + leadPattern + #"\b"#, options: [.caseInsensitive])
+    /// Where a commitment stops and the reasoning or small talk after it starts.
+    private static let tailRegex = try? NSRegularExpression(
+        pattern: #"(?:\s*,\s*|\s+)(?:because|but|although|though|so\s+that)\b.*$|\s*,\s*(?:so|and\s+then|then|okay|ok|right|yeah|you\s+know|i\s+mean|i\s+think|i\s+guess)\b.*$"#,
+        options: [.caseInsensitive])
+
+    /// Words that add nothing to a task.
+    private static let fillerWords: Set<String> = [
+        "um", "uh", "er", "hmm", "like", "just", "actually", "basically", "literally", "okay", "ok", "please",
+        "yeah", "yep", "well", "really", "maybe", "probably", "kinda", "sorta", "anyway", "anyways",
+    ]
+    /// Words that point at something without naming it: pronouns, glue words, and vague time.
+    private static let vagueWords: Set<String> = [
+        "it", "that", "this", "these", "those", "them", "they", "he", "she", "him", "her", "you", "me", "us", "we",
+        "i", "my", "your", "our", "their", "his", "its", "one", "ones", "something", "anything", "everything",
+        "stuff", "thing", "things", "some", "any", "all", "more", "bit", "lot",
+        "a", "an", "the", "to", "for", "on", "in", "at", "of", "with", "by", "from", "up", "out", "off", "over",
+        "into", "about", "back", "and", "or", "but", "if", "when", "then", "as", "so", "than", "around", "through",
+        "now", "later", "soon", "today", "again", "too", "also", "first", "once", "there", "here", "sometime",
+        "eventually", "quick", "quickly", "real", "right", "away", "asap", "minute", "second", "sec", "moment", "time",
+        "is", "are", "was", "be", "been", "am", "do", "did", "done", "does", "can", "will", "would", "should",
+        "could", "get", "got", "see", "know", "think", "guess", "mean", "need", "have", "has", "had", "let", "go",
+    ]
+    /// Words a task should never end on (`Send link after or something` → `Send link`).
+    private static let danglingTailWords: Set<String> = [
+        "after", "before", "to", "for", "with", "on", "at", "by", "in", "of", "and", "or", "the", "a", "an",
+        "something", "so", "then", "too", "also", "i", "guess", "think", "you", "know", "whatever",
+    ]
+
+    private static func words(in text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'" || $0 == "’") })
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'’")) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// True when `text` is a legacy loop that still opens with its "I'll …" lead-in.
+    static func hasCommitmentLead(_ text: String) -> Bool {
+        let range = NSRange(text.startIndex..., in: text)
+        return legacyLeadRegex?.firstMatch(in: text, range: range) != nil
+    }
+
+    /// Turns one spoken clause into a task, or nil when it is not a concrete commitment.
+    /// `I have to send this to my manager` → `Send this to my manager`; `I will add it` → nil.
+    /// A commitment needs something to act on after its verb: a concrete word (a noun, a name,
+    /// a day), or failing that at least five meaningful words.
     static func extractCommitmentClause(_ raw: String) -> String? {
         let clean = raw
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 12, clean.count <= 220 else { return nil }
+        guard clean.count >= 12, clean.count <= 220, let commitmentRegex else { return nil }
+        guard let match = commitmentRegex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+              let verbRange = Range(match.range(at: 1), in: clean)
+        else { return nil }
 
-        let pattern = #"(?i)\b(?:i['’]ll|i\s+will|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)\s+(?:just\s+|quickly\s+|also\s+)?(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)\b"#
-        guard let match = clean.range(of: pattern, options: .regularExpression) else { return nil }
+        // Start at the verb: the lead-in ("I'll", "I have to") is dropped.
+        var task = String(clean[verbRange.lowerBound...])
+        if let tailRegex {
+            task = tailRegex.stringByReplacingMatches(
+                in: task, range: NSRange(task.startIndex..., in: task), withTemplate: "")
+        }
+        task = trimDanglingTail(task)
 
-        // Trim leading filler before the commitment phrase so the task reads crisp.
-        var snippet = String(clean[match.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard snippet.split(separator: " ").count >= 4 else { return nil }
-        if let first = snippet.first {
-            snippet = first.uppercased() + snippet.dropFirst()
+        let verbWordCount = words(in: String(clean[verbRange])).count
+        let after = words(in: task).dropFirst(verbWordCount)
+        let meaningful = after.filter { !fillerWords.contains($0) }
+        let concrete = meaningful.filter { word in
+            !vagueWords.contains(word) && (word.count >= 2 || word.contains(where: \.isNumber))
         }
-        if snippet.count > 120 {
-            snippet = String(snippet.prefix(118)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        guard !concrete.isEmpty || meaningful.count >= 5 else { return nil }
+
+        if let first = task.first {
+            task = first.uppercased() + task.dropFirst()
         }
-        return snippet
+        if task.count > 120 {
+            task = String(task.prefix(118)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return task
     }
+
+    /// Drops trailing punctuation, filler and words a task cannot end on.
+    private static func trimDanglingTail(_ text: String) -> String {
+        var parts = text.split(separator: " ").map(String.init)
+        while let last = parts.last {
+            let bare = last.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            if bare.isEmpty || fillerWords.contains(bare) || danglingTailWords.contains(bare) {
+                parts.removeLast()
+            } else {
+                break
+            }
+        }
+        return parts.joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ,;:—–-"))
+    }
+
+    // MARK: Conversation context
+
+    /// One spoken turn, flattened for context lookups.
+    struct ContextTurn: Equatable, Sendable {
+        let id: String
+        let speaker: String
+        let text: String
+        let start: Double
+    }
+
+    static let contextLineLimit = 140
+
+    /// Every finished, non-empty turn of `doc`, in order, with resolved speaker names.
+    static func contextTurns(in doc: MeetingTranscriptDocument) -> [ContextTurn] {
+        let youIds = Set(doc.speakers.filter(\.isYou).map(\.id))
+        return doc.segments.compactMap { seg in
+            guard !seg.isProvisional else { return nil }
+            let text = seg.text
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let label = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+            let speaker = seg.speakerId == "YOU" || youIds.contains(seg.speakerId) ? "You" : (label.isEmpty ? "Speaker" : label)
+            return ContextTurn(id: seg.id, speaker: speaker, text: text, start: seg.start)
+        }
+    }
+
+    /// Up to two turns before, the matching turn, and one after. A neighbour that only repeats
+    /// what the same speaker says in the turn next to it (a slice-boundary echo) is skipped.
+    static func contextLines(
+        aroundTurnWithId id: String, focus: String, in turns: [ContextTurn]
+    ) -> [AmbientOpenLoop.ContextLine] {
+        guard let index = turns.firstIndex(where: { $0.id == id }) else { return [] }
+        return contextLines(aroundIndex: index, focus: focus, in: turns)
+    }
+
+    /// Context for a loop that was saved without any: the turn closest to its timestamp
+    /// (preferring one that contains the commitment) and its neighbours.
+    static func contextLines(for loop: AmbientOpenLoop, in doc: MeetingTranscriptDocument) -> [AmbientOpenLoop.ContextLine] {
+        let turns = contextTurns(in: doc)
+        guard !turns.isEmpty else { return [] }
+        let needle = loop.text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+        let nearby = turns.indices.filter { abs(turns[$0].start - loop.timestampSeconds) <= 20 }
+        let index = nearby.first(where: { turns[$0].text.lowercased().contains(needle) })
+            ?? nearby.min(by: { abs(turns[$0].start - loop.timestampSeconds) < abs(turns[$1].start - loop.timestampSeconds) })
+            ?? turns.indices.min(by: { abs(turns[$0].start - loop.timestampSeconds) < abs(turns[$1].start - loop.timestampSeconds) })
+        guard let index else { return [] }
+        return contextLines(aroundIndex: index, focus: loop.text, in: turns)
+    }
+
+    private static func contextLines(
+        aroundIndex index: Int, focus: String, in turns: [ContextTurn]
+    ) -> [AmbientOpenLoop.ContextLine] {
+        func echoes(_ a: ContextTurn, _ b: ContextTurn) -> Bool {
+            guard a.speaker == b.speaker else { return false }
+            let x = a.text.lowercased(), y = b.text.lowercased()
+            return x == y || y.contains(x)
+        }
+        let match = turns[index]
+        var before: [ContextTurn] = []
+        var cursor = index - 1
+        var nextKept = match
+        while cursor >= 0, before.count < 2 {
+            let turn = turns[cursor]
+            if !echoes(turn, nextKept) {
+                before.insert(turn, at: 0)
+                nextKept = turn
+            }
+            cursor -= 1
+        }
+        var after: ContextTurn? = nil
+        cursor = index + 1
+        while cursor < turns.count, after == nil {
+            if !echoes(turns[cursor], match) { after = turns[cursor] }
+            cursor += 1
+        }
+        var lines = before.map {
+            AmbientOpenLoop.ContextLine(speaker: $0.speaker, text: excerpt($0.text), isMatch: false)
+        }
+        lines.append(AmbientOpenLoop.ContextLine(
+            speaker: match.speaker, text: excerpt(match.text, around: focus), isMatch: true))
+        if let after {
+            lines.append(AmbientOpenLoop.ContextLine(speaker: after.speaker, text: excerpt(after.text), isMatch: false))
+        }
+        return lines
+    }
+
+    /// `text` cut to about `contextLineLimit` characters, keeping `focus` in view when given.
+    static func excerpt(_ text: String, around focus: String? = nil, limit: Int = contextLineLimit) -> String {
+        guard text.count > limit else { return text }
+        var start = text.startIndex
+        if let focus, !focus.isEmpty,
+           let range = text.range(of: focus, options: [.caseInsensitive, .diacriticInsensitive])
+        {
+            let lead = text.distance(from: text.startIndex, to: range.lowerBound)
+            if lead + min(focus.count, limit) > limit {
+                start = text.index(range.lowerBound, offsetBy: -min(lead, 24))
+                // Never start in the middle of a word.
+                if start > text.startIndex, let space = text[start...].firstIndex(of: " "), space < range.lowerBound {
+                    start = text.index(after: space)
+                }
+            }
+        }
+        let available = text[start...]
+        var body = String(available.prefix(limit))
+        let clippedEnd = available.count > limit
+        if clippedEnd, let space = body.lastIndex(of: " "), body.distance(from: body.startIndex, to: space) > limit / 2 {
+            body = String(body[..<space])
+        }
+        body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (start > text.startIndex ? "…" : "") + body + (clippedEnd ? "…" : "")
+    }
+
+    // MARK: Storage
 
     /// Serializes every read-modify-write of `open-loops.json` + its dismissed-keys sidecar
     /// (slice commits on the audio I/O queue race UI completes / dismisses on main).
@@ -290,6 +596,43 @@ enum AmbientOpenLoopStore {
 
     static func dedupeKey(sessionId: String, text: String) -> String {
         "\(sessionId)::\(text.lowercased())"
+    }
+
+    /// The task behind a loop's text, lowercased: a legacy `I'll send the link` and today's
+    /// `Send the link` are the same loop.
+    static func canonicalText(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasCommitmentLead(trimmed), let task = extractCommitmentClause(trimmed) { return task.lowercased() }
+        return trimmed.lowercased()
+    }
+
+    /// `dedupeKey` over the canonical task, so loops saved before the phrasing changed still
+    /// match (and stay dismissed).
+    static func canonicalKey(sessionId: String, text: String) -> String {
+        "\(sessionId)::\(canonicalText(text))"
+    }
+
+    private static func canonicalKey(fromStoredKey key: String) -> String {
+        guard let split = key.range(of: "::") else { return key }
+        return canonicalKey(sessionId: String(key[..<split.lowerBound]), text: String(key[split.upperBound...]))
+    }
+
+    /// Brings loops saved by an older extractor up to date: `I'll …` lead-ins become crisp
+    /// tasks, fragments with nothing to act on are dropped, and the duplicates that leaves
+    /// behind collapse into the first one.
+    static func sanitized(_ items: [AmbientOpenLoop]) -> [AmbientOpenLoop] {
+        var seen: Set<String> = []
+        var out: [AmbientOpenLoop] = []
+        out.reserveCapacity(items.count)
+        for var item in items {
+            if hasCommitmentLead(item.text) {
+                guard let task = extractCommitmentClause(item.text) else { continue }
+                item.text = task
+            }
+            guard seen.insert(canonicalKey(sessionId: item.sessionId, text: item.text)).inserted else { continue }
+            out.append(item)
+        }
+        return out
     }
 
     /// Sidecar holding keys the user dismissed so later slice commits never re-add them.
@@ -323,7 +666,7 @@ enum AmbientOpenLoopStore {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data)
         else { return [] }
-        return decoded
+        return sanitized(decoded)
     }
 
     static func save(_ items: [AmbientOpenLoop], to url: URL = defaultURL) {
@@ -335,6 +678,9 @@ enum AmbientOpenLoopStore {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// Adds the commitments found in `document`. A loop already stored keeps its state and
+    /// id but picks up the session's current title and the fullest context seen so far (the
+    /// turn after a commitment often lands in a later slice).
     @discardableResult
     static func ingest(
         document: MeetingTranscriptDocument,
@@ -345,15 +691,28 @@ enum AmbientOpenLoopStore {
         lock.lock(); defer { lock.unlock() }
         guard !extracted.isEmpty else { return load(from: url) }
         var existing = load(from: url)
-        let dismissed = loadDismissedKeys(for: url)
-        var seen = Set(existing.map { dedupeKey(sessionId: $0.sessionId, text: $0.text) })
+        let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
+        var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })
         var changed = false
         for item in extracted {
-            let key = dedupeKey(sessionId: item.sessionId, text: item.text)
+            let key = canonicalKey(sessionId: item.sessionId, text: item.text)
             guard !dismissed.contains(key) else { continue }
             if seen.insert(key).inserted {
                 existing.insert(item, at: 0)
                 changed = true
+            } else if let idx = existing.firstIndex(where: {
+                canonicalKey(sessionId: $0.sessionId, text: $0.text) == key
+            }) {
+                var updated = existing[idx]
+                updated.sessionTitle = item.sessionTitle
+                if let lines = item.contextLines, lines.count >= (updated.contextLines?.count ?? 0) {
+                    updated.contextLines = lines
+                }
+                if updated.withSpeaker == nil { updated.withSpeaker = item.withSpeaker }
+                if updated != existing[idx] {
+                    existing[idx] = updated
+                    changed = true
+                }
             }
         }
         if existing.count > 120 {
@@ -499,130 +858,362 @@ enum AmbientAgentContextBridge {
     }
 }
 
-// MARK: - 4. Minimal Open Loops Strip (Home)
+// MARK: - 4. Open Loops Pills (Home)
 
+/// Open loops as compact capsule pills that wrap straight onto Home: no card, no header.
+/// Each pill is a circle to complete, the action, and a quiet context tag (`with Bishal ·
+/// Q3 deck`). Clicking a pill opens the conversation around it; a `×` appears on hover.
 struct HomeOpenLoopsStrip: View {
     @ObservedObject var store: AppStore
-    let onOpenMeeting: (String) -> Void
+    /// Opens the loop's session (the strip queues the jump to the exact moment first).
+    let onOpenSession: (String) -> Void
 
-    @Environment(\.colorScheme) private var scheme
+    /// Pills shown before the rest fold into `+N more`.
+    static let collapsedLimit = 6
+
     @State private var expanded = false
+    /// Loops just ticked off: struck through for a beat before they leave.
+    @State private var completing: Set<String> = []
+
+    init(store: AppStore, expanded: Bool = false, onOpenSession: @escaping (String) -> Void) {
+        _store = ObservedObject(wrappedValue: store)
+        _expanded = State(initialValue: expanded)
+        self.onOpenSession = onOpenSession
+    }
 
     private var openItems: [AmbientOpenLoop] {
-        store.openLoops.filter { !$0.completed }
+        store.openLoops.filter { !$0.completed || completing.contains($0.id) }
     }
 
     var body: some View {
         let items = openItems
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(Palette.accent)
-                            .frame(width: 5, height: 5)
-                        Text("OPEN LOOPS")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .tracking(1.1)
-                            .foregroundStyle(.secondary)
-                        Text("\(items.count)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Palette.accent)
-                        if !expanded, let first = items.first {
-                            Text("·  \(first.text)")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.primary.opacity(0.75))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        Spacer(minLength: 8)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+            let visible = expanded ? items : Array(items.prefix(Self.collapsedLimit))
+            let hidden = items.count - visible.count
+            FlowLayout(spacing: 6) {
+                ForEach(visible) { loop in
+                    OpenLoopPill(
+                        loop: loop,
+                        isCompleting: completing.contains(loop.id),
+                        onComplete: { complete(loop) },
+                        onDismiss: { dismiss(loop) },
+                        onJump: { jump(to: loop) }
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
-                .buttonStyle(.plain)
-
-                if expanded {
-                    Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
-                        .padding(.horizontal, 10)
-                    VStack(spacing: 0) {
-                        ForEach(items.prefix(5)) { loop in
-                            HStack(spacing: 8) {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        store.toggleOpenLoop(id: loop.id)
-                                    }
-                                } label: {
-                                    Image(systemName: "circle")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Mark done")
-
-                                Button {
-                                    onOpenMeeting(loop.sessionId)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Text(loop.text)
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 6)
-                                        if let sp = loop.withSpeaker {
-                                            Text("with \(sp)")
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Text(MeetingFormatting.clock(loop.timestampSeconds))
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Open in \(loop.sessionTitle)")
-
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        store.deleteOpenLoop(id: loop.id)
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .medium))
-                                        .foregroundStyle(.tertiary)
-                                        .frame(width: 18, height: 18)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Dismiss")
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5.5)
-                        }
+                if hidden > 0 || expanded && items.count > Self.collapsedLimit {
+                    OpenLoopOverflowPill(label: hidden > 0 ? "+\(hidden) more" : "Show less") {
+                        withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
                     }
-                    .padding(.vertical, 2)
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Surface.card(scheme).opacity(0.72))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
-                    )
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
             .transition(.opacity)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Open loops, \(items.count) pending")
         }
+    }
+
+    private func complete(_ loop: AmbientOpenLoop) {
+        guard !completing.contains(loop.id) else { return }
+        withAnimation(.easeOut(duration: 0.16)) { _ = completing.insert(loop.id) }
+        store.toggleOpenLoop(id: loop.id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            withAnimation(.easeOut(duration: 0.22)) { _ = completing.remove(loop.id) }
+        }
+    }
+
+    private func dismiss(_ loop: AmbientOpenLoop) {
+        withAnimation(.easeOut(duration: 0.18)) { store.deleteOpenLoop(id: loop.id) }
+    }
+
+    private func jump(to loop: AmbientOpenLoop) {
+        store.prepareMeetingJump(id: loop.sessionId, at: loop.timestampSeconds)
+        onOpenSession(loop.sessionId)
+    }
+}
+
+/// How one loop reads inside its pill.
+enum OpenLoopPillText {
+    static let actionLimit = 44
+    static let topicLimit = 22
+
+    static func clipped(_ text: String, to limit: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        return String(trimmed.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// `with Bishal · Q3 deck`: who it was with, then the topic when the session has one.
+    static func contextTag(for loop: AmbientOpenLoop) -> String? {
+        var parts: [String] = []
+        if let speaker = loop.withSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+            parts.append("with \(speaker)")
+        }
+        if let topic = loop.topicLabel {
+            parts.append(clipped(topic, to: topicLimit))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func tooltip(for loop: AmbientOpenLoop) -> String {
+        var line = "Said at \(loop.wallClockLabel)"
+        if let hint = loop.displayContextHint { line += " · \(hint)" }
+        return line + " — click for the conversation"
+    }
+}
+
+private struct OpenLoopPill: View {
+    let loop: AmbientOpenLoop
+    let isCompleting: Bool
+    let onComplete: () -> Void
+    let onDismiss: () -> Void
+    let onJump: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+    @State private var showingContext = false
+
+    /// An opaque fill, so the hover `×` can fade the tag out underneath it.
+    private var fill: Color {
+        scheme == .dark
+            ? Color(white: hovering ? 0.215 : 0.185)
+            : Color(white: hovering ? 1.0 : 0.985)
+    }
+
+    /// The pill's 1 pt edge, as an opaque tone of the paper it sits on.
+    private var border: Color {
+        scheme == .dark ? Color(white: 0.275) : Color(white: 0.885)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onComplete) {
+                Image(systemName: isCompleting ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isCompleting ? Palette.accent : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Mark done")
+            .accessibilityLabel("Mark done: \(loop.text)")
+
+            Button { showingContext = true } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(OpenLoopPillText.clipped(loop.text, to: OpenLoopPillText.actionLimit))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .strikethrough(isCompleting, color: .secondary)
+                    if let tag = OpenLoopPillText.contextTag(for: loop) {
+                        Text(tag)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary.opacity(0.85))
+                    }
+                }
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.trailing, 11)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(OpenLoopPillText.tooltip(for: loop))
+            .accessibilityLabel(loop.text)
+            .accessibilityHint("Shows the conversation around this")
+        }
+        .opacity(isCompleting ? 0.45 : 1)
+        .background(Capsule().inset(by: 1).fill(fill))
+        .overlay(alignment: .trailing) {
+            if hovering && !isCompleting {
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [fill.opacity(0), fill], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 16)
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background(fill)
+                    .help("Dismiss · said at \(loop.wallClockLabel)")
+                    .accessibilityLabel("Dismiss: \(loop.text)")
+                }
+                .transition(.opacity)
+            }
+        }
+        .clipShape(Capsule().inset(by: 1))
+        // The edge is a filled ring behind the pill, not a stroke: a stroked capsule this round
+        // renders unevenly (crisp where it runs straight, faint on the caps).
+        .background(Capsule().fill(border))
+        .onHover { over in
+            withAnimation(.easeOut(duration: 0.12)) { hovering = over }
+        }
+        .popover(isPresented: $showingContext, arrowEdge: .bottom) {
+            OpenLoopContextPopover(
+                loop: loop,
+                onJump: {
+                    showingContext = false
+                    onJump()
+                },
+                onDone: {
+                    showingContext = false
+                    onComplete()
+                },
+                onDismiss: {
+                    showingContext = false
+                    onDismiss()
+                }
+            )
+        }
+    }
+}
+
+private struct OpenLoopOverflowPill: View {
+    let label: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(hovering ? Palette.accent : Color.secondary)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// The conversation around one open loop: where and when it was said, the turns before and
+/// after with the commitment itself marked, and what to do about it.
+struct OpenLoopContextPopover: View {
+    let loop: AmbientOpenLoop
+    /// Preview/test override: skips the lazy transcript read for loops saved without context.
+    var linesOverride: [AmbientOpenLoop.ContextLine]? = nil
+    let onJump: () -> Void
+    let onDone: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    /// Context read from the transcript for a loop that was saved without any.
+    @State private var loadedLines: [AmbientOpenLoop.ContextLine]? = nil
+    @State private var loadFinished = false
+
+    private var lines: [AmbientOpenLoop.ContextLine]? {
+        if let stored = linesOverride ?? loop.contextLines, !stored.isEmpty { return stored }
+        return loadedLines
+    }
+
+    /// `Sync with Bishal · 11:42 AM · with Bishal`
+    private var headline: String {
+        var parts = [loop.meaningfulSessionTitle ?? "Ambient moment", loop.spokenTimeLabel]
+        if let speaker = loop.withSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty,
+           loop.meaningfulSessionTitle?.localizedCaseInsensitiveContains(speaker) != true
+        {
+            parts.append("with \(speaker)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(headline.uppercased())
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text(loop.text)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+            if let lines, !lines.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        contextRow(line)
+                    }
+                }
+            } else {
+                Text(loadFinished
+                    ? "This moment’s transcript isn’t on this Mac any more."
+                    : "Finding the conversation…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+
+            Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+            HStack(spacing: 14) {
+                Button(action: onJump) {
+                    Label("Jump to moment", systemImage: "play.fill")
+                }
+                .buttonStyle(TimelineActionStyle(emphasized: true))
+                .help("Open this conversation and play from \(loop.spokenTimeLabel)")
+                Spacer(minLength: 4)
+                Button("Done", action: onDone)
+                    .buttonStyle(TimelineActionStyle())
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(TimelineActionStyle(destructive: true))
+                    .help("Remove this loop. It won’t come back.")
+            }
+        }
+        .padding(14)
+        .frame(width: 320, alignment: .leading)
+        .background(VibePalette.popoverSurface(scheme))
+        .task {
+            guard (linesOverride ?? loop.contextLines ?? []).isEmpty else { return }
+            let snapshot = loop
+            loadedLines = await Task.detached(priority: .userInitiated) {
+                let dir = MeetingStore.sessionDirectory(id: snapshot.sessionId)
+                guard let doc = MeetingStore.loadTranscript(in: dir) else { return nil }
+                let found = AmbientOpenLoopStore.contextLines(for: snapshot, in: doc)
+                return found.isEmpty ? nil : found
+            }.value
+            loadFinished = true
+        }
+    }
+
+    /// One turn: the speaker in a fixed column, the words beside it. The commitment's own turn
+    /// carries a caret-orange rule and full-strength ink.
+    private func contextRow(_ line: AmbientOpenLoop.ContextLine) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(line.speaker)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(line.isMatch ? Color.primary.opacity(0.85) : Color.secondary)
+                .lineLimit(1)
+                .frame(width: 58, alignment: .leading)
+            Text(line.text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(line.isMatch ? Color.primary : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, line.isMatch ? 4 : 0)
+        .padding(.leading, 8)
+        .padding(.trailing, line.isMatch ? 6 : 0)
+        .background(alignment: .leading) {
+            if line.isMatch {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Palette.accent.opacity(scheme == .dark ? 0.13 : 0.09))
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Palette.accent.opacity(0.85)).frame(width: 2)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(line.speaker): \(line.text)\(line.isMatch ? ", the commitment" : "")")
     }
 }
