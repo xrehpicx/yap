@@ -28,7 +28,7 @@ const DEFAULTS = {
   model: 'fluid-speech-pro',
   paste: 'auto',
   format: true,
-  localPolish: false,
+  localPolish: true,
   localLLMModel: 'auto',
   enableITN: true,
   restoreClipboard: true,

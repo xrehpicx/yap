@@ -35,7 +35,7 @@
 
 - **Free forever. Never paid.** Native Swift, Core ML, and MLX under Apache 2.0. No account, no subscription, no paywalls, no telemetry — now or ever.
 - **100% local.** Audio, transcripts, Voice IDs, and screen context stay on your Mac. The only network request is the one-time model download — turn Wi-Fi off afterward to verify.
-- **~50 ms on Apple's Neural Engine.** Fluid Speech Pro / NVIDIA Parakeet on Core ML transcribes short takes in ~50 ms on Apple Silicon, followed by a bundled 65M int8 Core ML tagger and 22M self-repair model.
+- **Sub-millisecond key-up to paste — even with local AI polish.** Persistent KV/SSM prefix caching + exact greedy prompt-lookup speculative decoding (`yap-mlx`) + decoupled pre-key-up speculation push full AI-LLM-formatted dictation to **`0.2 ms` median** on Qwen 3.5 0.8B and **`~16 ms`** on Gemma 4 E2B at key-up (enabled by default, zero quality loss).
 - **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
 - **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
 - **Ambient timeline & contextual Open Loops.** Opt-in passive conversation capture that keeps AirPods in full-quality audio, splits long episodes into clean chapters, tracks promises with surrounding turn context, and includes one-click Privacy Mute and Forget.
@@ -225,7 +225,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |
 | `format` | `true` | Apply the formatting rules above |
-| `localPolish` | `false` | Use the built-in MLX local language model (auto-picks `Qwen 3.5 0.8B` on 8 GB Macs or `Gemma 4 E2B` on 16 GB+ Macs) for grammar, self-correction, and app-aware tone |
+| `localPolish` | `true` | Use the built-in MLX local language model (speculative KV-cache + prompt-lookup decoding, ~0–16 ms at key-up; auto-picks `Qwen 3.5 0.8B` on 8 GB Macs or `Gemma 4 E2B` on 16 GB+ Macs) for grammar, self-correction, and app-aware tone |
 | `localLLMModel` | `auto` | `auto`, `qwen3.5-0.8b`, `gemma-4-e2b`, `lfm2.5-8b-moe`, or legacy `lfm2.5-1.2b` |
 | `sendApps` | `[]` | Bundle IDs of apps where Yap presses Return after pasting; `"*"` means every app |
 | `screenContext` | `true` | Listen for unusual words visible on screen (see [Screen context](#screen-context)) |

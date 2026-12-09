@@ -128,6 +128,14 @@ final class AppStore: ObservableObject {
     @Published var showOnboarding: Bool = false
     @Published var onboardingStep = 0
     @Published var updateStatus: UpdateStatus = .idle
+    /// One-time notice shown on Home when an existing install is auto-switched to the new default
+    /// speculative MLX AI Polish dictation flow.
+    @Published var defaultUpgradeNotice: String? = UserDefaults.standard.string(forKey: Config.pendingUpgradeNoticeKey)
+
+    func dismissDefaultUpgradeNotice() {
+        defaultUpgradeNotice = nil
+        UserDefaults.standard.removeObject(forKey: Config.pendingUpgradeNoticeKey)
+    }
     /// The release whose banner was closed. It stays closed for that release only.
     @Published var dismissedUpdateTag: String? = UserDefaults.standard.string(forKey: AppStore.dismissedUpdateKey) {
         didSet {
@@ -2627,6 +2635,7 @@ private struct ShortcutsStage: View {
 private struct HomeView: View {
     @ObservedObject var store: AppStore
     var chrome: WindowChrome = WindowChrome()
+    @Environment(\.colorScheme) private var scheme
     @State private var showModePopover = false
 
     private enum Status {
@@ -2713,12 +2722,49 @@ private struct HomeView: View {
     }
 
     /// True on the main Home library screen (Day Ribbon + flush Meetings & Recent Dictations).
+    private func defaultUpgradeBanner(_ notice: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+            Text(notice)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("Settings") {
+                store.dismissDefaultUpgradeNotice()
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .dictation
+            }
+            .buttonStyle(QuietButtonStyle())
+            Button("Got it") {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.dismissDefaultUpgradeNotice()
+                }
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Palette.accent.opacity(0.28), lineWidth: 0.6))
+    }
+
     private var showsLibraryDashboard: Bool {
         showsNotetaker && !isInMeetingFocusWorkspace && !store.showingSpeakerProfiles && !store.needsPermission
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if showsLibraryDashboard, let notice = store.defaultUpgradeNotice {
+                defaultUpgradeBanner(notice)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .transition(.opacity)
+            }
+
             if showsLibraryDashboard && store.showsHomeStats {
                 HomeStatsHeader(store: store, style: store.homeStatsStyle) { meetingId in
                     store.showingSpeakerProfiles = false
@@ -4909,7 +4955,7 @@ private struct SettingsView: View {
 
     private var localPolishNote: String {
         if DictationRewriter.isAvailable {
-            return "Uses the local language model (Settings → Models) for grammar, formatting, and app-aware tone. Adds ~150–300 ms."
+            return "Uses your on-device MLX model (Settings → Models) for grammar, self-correction, and app-aware tone — runs speculatively while you finish speaking (~0–16 ms at key-up)."
         }
         return "No local language model is available in this build. Falls back cleanly to standard formatting."
     }

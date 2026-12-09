@@ -176,14 +176,40 @@ final class DictationRewriterTests: XCTestCase {
 
     func testConfigDecodesLocalPolishResiliently() throws {
         let defaultConfig = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
-        XCTAssertFalse(defaultConfig.localPolish)
+        XCTAssertTrue(defaultConfig.localPolish)
+
+        let disabledConfig = try JSONDecoder().decode(Config.self, from: Data(#"{"localPolish": false}"#.utf8))
+        XCTAssertFalse(disabledConfig.localPolish)
 
         let enabledConfig = try JSONDecoder().decode(Config.self, from: Data(#"{"localPolish": true}"#.utf8))
         XCTAssertTrue(enabledConfig.localPolish)
 
         let malformed = try JSONDecoder().decode(Config.self, from: Data(#"{"localPolish": "yes", "format": false}"#.utf8))
-        XCTAssertFalse(malformed.localPolish)
+        XCTAssertTrue(malformed.localPolish)
         XCTAssertFalse(malformed.format)
+    }
+
+    func testDefaultLocalPolishMigrationInformsExistingUsersOnce() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yap-polish-migrate-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try #"{"model": "parakeet-v2", "localPolish": false}"#.write(to: tmp, atomically: true, encoding: .utf8)
+
+        let suiteName = "yap.polish.migration.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let notice = Config.migrateDefaultLocalPolishIfNeeded(to: tmp, defaults: ud)
+        XCTAssertNotNil(notice)
+        XCTAssertEqual(ud.string(forKey: Config.pendingUpgradeNoticeKey), notice)
+        let migrated = try JSONDecoder().decode(Config.self, from: Data(contentsOf: tmp))
+        XCTAssertTrue(migrated.localPolish)
+        XCTAssertEqual(migrated.model, ModelID.fluidPro.rawValue)
+
+        // User opting back out must be respected on subsequent launches.
+        Config.persist("localPolish", false, to: tmp)
+        XCTAssertNil(Config.migrateDefaultLocalPolishIfNeeded(to: tmp, defaults: ud))
+        let optedOut = try JSONDecoder().decode(Config.self, from: Data(contentsOf: tmp))
+        XCTAssertFalse(optedOut.localPolish)
     }
 
     // MARK: - Learned hints

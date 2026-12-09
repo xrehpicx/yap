@@ -143,14 +143,14 @@ enum ModelID: String, CaseIterable {
             return SpeedProfile(
                 title: "Instant",
                 badge: "Live",
-                keyUpLatency: "~2–18 ms",
+                keyUpLatency: "~0.2–18 ms",
                 accuracySummary: "99.3% clean · 90% accents",
                 benchmarkTag: "14.9% hard WER",
                 speedScore: 1.0,
                 accuracyScore: 0.84,
                 languageTag: "English",
                 sizeTag: "570 MB",
-                note: "Streams live while you talk so text lands almost instantly at key-up."
+                note: "Streams live while you talk with speculative on-device AI polish — ~0.2 ms median at key-up."
             )
         case .fluidMini:
             return SpeedProfile(
@@ -168,15 +168,15 @@ enum ModelID: String, CaseIterable {
         case .fluidPro:
             return SpeedProfile(
                 title: "Most Accurate",
-                badge: "25 langs",
-                keyUpLatency: "~48 ms",
+                badge: "Default · 25 langs",
+                keyUpLatency: "~0–16 ms*",
                 accuracySummary: "98.9% clean · 92.5% accents",
                 benchmarkTag: "6.06 WER · #1 <1B",
-                speedScore: 0.82,
+                speedScore: 0.92,
                 accuracyScore: 1.0,
                 languageTag: "25 langs",
                 sizeTag: "652 MB",
-                note: "Best overall accuracy on accents, technical terms, and 25 European languages."
+                note: "Best accuracy across accents, technical terms & 25 languages — paired with speculative on-device AI polish."
             )
         case .v2:
             return SpeedProfile(

@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import Combine
 import SwiftUI
+@preconcurrency import UserNotifications
 
 /// Ties the pieces together: hotkey → record → transcribe → insert.
 /// Everything here runs on the main thread, which is what makes the `Sendable` claim hold.
@@ -181,8 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
         signal(SIGPIPE, SIG_IGN)
-        if Config.migrateDefaultEnhancementsIfNeeded() {
+        let migratedEnhancements = Config.migrateDefaultEnhancementsIfNeeded()
+        let polishUpgradeNotice = Config.migrateDefaultLocalPolishIfNeeded()
+        if migratedEnhancements || polishUpgradeNotice != nil {
             config = Config.load()
+        }
+        if let polishUpgradeNotice {
+            postDefaultUpgradeNotification(polishUpgradeNotice)
         }
         SpeechRewriter.setPreferredModel(config.localLLMModel)
 
@@ -394,6 +400,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func handleReopenNotification() {
         DispatchQueue.main.async { [weak self] in
             self?.openSettings()
+        }
+    }
+
+    /// One-time macOS notification informing existing users that Yap auto-switched them to the
+    /// faster speculative MLX AI Polish default flow (paired with the dismissible Home banner).
+    private func postDefaultUpgradeNotification(_ body: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Yap upgraded your dictation"
+            content.body = body
+            let request = UNNotificationRequest(
+                identifier: "yap.default-polish-upgrade-v1",
+                content: content,
+                trigger: nil
+            )
+            center.add(request)
         }
     }
 

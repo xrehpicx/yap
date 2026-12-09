@@ -164,9 +164,10 @@ struct Config: Codable, Equatable {
     var model = ModelID.fluidPro.rawValue
     var paste = Paste.auto
     var format = true
-    /// Use the local language model (see `localLLMModel`) to format and polish dictation
-    /// with app-aware tone. Off by default to preserve ~0–20 ms instant paste.
-    var localPolish = false
+    /// Use the on-device MLX language model (see `localLLMModel`) to format and polish dictation
+    /// with app-aware tone. Enabled by default — speculative KV-cache + prompt-lookup decoding runs
+    /// while you finish speaking (~0–16 ms at key-up).
+    var localPolish = true
     /// On-device language model for polish, Read Aloud rewording, titles, and moments. `.auto` picks
     /// by this Mac's memory (Qwen 3.5 0.8B under 16 GB, Gemma 4 E2B otherwise).
     var localLLMModel = LocalLLMModelChoice.auto
@@ -428,6 +429,53 @@ struct Config: Codable, Equatable {
     }
 
     static let defaultEnhancementsMigrationKey = "yap.migratedDefaultEnhancementsV1"
+    static let defaultLocalPolishMigrationKey = "yap.migratedDefaultLocalPolishV1"
+    static let pendingUpgradeNoticeKey = "yap.pendingDefaultUpgradeNotice"
+
+    /// One-time migration for existing installs: turns on the new speculative MLX AI Polish flow
+    /// and ensures non-experimental installs use the Most Accurate (`fluid-speech-pro`) default,
+    /// returning a concise human-readable notice so the UI can inform the user that Yap switched.
+    @discardableResult
+    static func migrateDefaultLocalPolishIfNeeded(
+        to url: URL = Paths.config,
+        defaults: UserDefaults = .standard
+    ) -> String? {
+        guard !defaults.bool(forKey: defaultLocalPolishMigrationKey) else { return nil }
+        defaults.set(true, forKey: defaultLocalPolishMigrationKey)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+
+        let oldPolish = (object["localPolish"] as? Bool) ?? false
+        let oldModel = object["model"] as? String
+        let isExperimental = oldModel == ModelID.canary.rawValue || oldModel == ModelID.lfm3.rawValue
+
+        var switchedPolish = false
+        var switchedModel = false
+
+        if !oldPolish {
+            object["localPolish"] = true
+            switchedPolish = true
+        }
+        if let oldModel, !oldModel.isEmpty, oldModel != ModelID.fluidPro.rawValue, !isExperimental {
+            object["model"] = ModelID.fluidPro.rawValue
+            switchedModel = true
+        }
+        guard switchedPolish || switchedModel else { return nil }
+        writeJSONDictionary(object, to: url)
+
+        let notice: String
+        if switchedModel && switchedPolish {
+            notice = "Switched to Most Accurate + on-device AI Polish — speculative MLX cleanup now pastes in ~0–16 ms at key-up."
+        } else if switchedModel {
+            notice = "Switched to Most Accurate (Fluid Speech Pro) with speculative on-device AI Polish."
+        } else {
+            notice = "Turned on on-device AI Polish by default — speculative MLX cleanup now runs in ~0–16 ms at key-up."
+        }
+        defaults.set(notice, forKey: pendingUpgradeNoticeKey)
+        return notice
+    }
 
     /// One-time migration for existing installs created when Mood tagging and LocalVQE noise cleanup
     /// defaulted to `false`: turns both on once and persists to `config.json`, while honoring any
