@@ -170,6 +170,47 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
 
+    /// Loads audio decrypted purely in RAM (for Secure Enclave–locked Ambient moments) so
+    /// plaintext audio never touches disk. Calling `reset()` immediately releases the player.
+    func loadDecrypted(
+        sessionId: String,
+        audioData: Data?,
+        waveform: WaveformCache?,
+        fallbackDuration: Double,
+        revision: String = ""
+    ) {
+        stop()
+        loadGeneration &+= 1
+        self.sessionId = sessionId
+        self.loadedRevisionKey = "\(sessionId)|decrypted|\(revision)"
+        self.sessionDirectory = nil
+        self.originalAudioURL = nil
+        self.isolatedVoicesURL = nil
+        self.hasCachedIsolatedVoices = false
+        self.isLoading = false
+        self.audioURL = nil
+        self.currentTime = 0
+        self.waveformBins = waveform?.mixed ?? []
+        self.micWaveformBins = waveform?.mic ?? []
+        self.sysWaveformBins = waveform?.sys ?? []
+        self.resetMixerState()
+
+        if let audioData, !audioData.isEmpty, let p = try? AVAudioPlayer(data: audioData) {
+            p.enableRate = true
+            p.prepareToPlay()
+            p.delegate = self
+            p.rate = playbackRate
+            self.player = p
+            self.duration = p.duration > 0 ? p.duration : max(0, fallbackDuration)
+            self.isAvailable = true
+            self.applyMixerGain(at: 0)
+        } else {
+            self.player = nil
+            self.duration = max(0, fallbackDuration)
+            self.isAvailable = false
+        }
+    }
+
     /// Populates deterministic playback & waveform state for UI preview rendering tests.
     func applyPreviewState(
         sessionId: String,

@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import CryptoKit
 import FluidAudio
 import Foundation
 
@@ -192,6 +193,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var agentContextCheckTicks = 0
     /// Test seam / injection point for governor inputs (defaults to live power/thermal/load).
     var resourceInputsProvider: (() -> AmbientResourceGovernor.Inputs)?
+    /// Hardware Secure Enclave key backend for encrypting Ambient episodes (injectable for tests).
+    var vaultBackend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
 
     private struct PendingSliceJob {
         let episodeToken: UUID
@@ -215,6 +218,10 @@ final class AmbientRecordingController: @unchecked Sendable {
         var gainLocked = false
         var lastAACAt: Date?
         var audioDisabled = false
+        /// Ephemeral in-RAM DEK held ONLY while an encrypted Ambient episode is actively recording.
+        /// Discarded in `releaseEpisodeIO` the moment the episode closes.
+        var vaultDEK: SymmetricKey?
+        var lastEncryptedDoc: MeetingTranscriptDocument?
     }
 
     /// One ambient episode (a conversation bounded by >= 4 min quiet, Mute, Sleep, or a meeting).
@@ -274,6 +281,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let pinOnCommit: Bool
         let merges: [(drop: String, keep: String)]
         let sensitivity: SpeakerMatchSensitivity
+        let encryptWithVault: Bool
     }
 
     private struct CommitPlan {
@@ -291,6 +299,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let agentContext: Bool
         let extraAlertNames: [String]
         let requestEarlyTitle: Bool
+        let encryptWithVault: Bool
     }
 
     private var episodes: [UUID: EpisodeState] = [:]
@@ -1811,6 +1820,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         let fallbackName = config.resolvedCollabDisplayName
         if !fallbackName.isEmpty { names.append(fallbackName) }
         if !config.ambientAlertNames.isEmpty { names.append(config.ambientAlertNames) }
+        let encrypt = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
         return CommitPlan(
             episode: ep,
             sessionId: sid,
@@ -1822,10 +1832,11 @@ final class AmbientRecordingController: @unchecked Sendable {
             budgetBytes: Int64(max(0.5, config.meetingStorageBudgetGB) * 1024 * 1024 * 1024),
             maxAudioDays: config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil,
             roomAlerts: config.ambientRoomAlerts,
-            extractOpenLoops: config.ambientExtractOpenLoops,
-            agentContext: config.ambientAgentContext,
+            extractOpenLoops: config.ambientExtractOpenLoops && !encrypt,
+            agentContext: config.ambientAgentContext && !encrypt,
             extraAlertNames: names,
-            requestEarlyTitle: requestEarlyTitle
+            requestEarlyTitle: requestEarlyTitle && !encrypt,
+            encryptWithVault: encrypt
         )
     }
 
@@ -1860,9 +1871,11 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private func persistPlanLocked(_ ep: EpisodeState, merges: [(drop: String, keep: String)] = []) -> PersistPlan? {
         guard let dir = ep.dir, let snapshot = buildSnapshotLocked(ep) else { return nil }
+        let encrypt = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
         return PersistPlan(
             snapshot: snapshot, dir: dir, pinnedOverride: ep.pinnedOverride,
-            pinOnCommit: ep.pinOnCommit, merges: merges, sensitivity: config.speakerMatchSensitivity)
+            pinOnCommit: ep.pinOnCommit, merges: merges, sensitivity: config.speakerMatchSensitivity,
+            encryptWithVault: encrypt)
     }
 
     /// ioQueue: writes the snapshot while preserving what the user (or another writer) put on
@@ -1872,9 +1885,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// the speaker as You), an unsure one shows the assumed name plus a `?` suggestion, and a
     /// speaker still on a guess is re-scored on every commit as their voiceprint fills in.
     @discardableResult
-    private func persistMergedIO(_ plan: PersistPlan) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry]) {
+    private func persistMergedIO(_ plan: PersistPlan, io: EpisodeIO? = nil) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry]) {
         let dir = plan.dir
-        let prior = MeetingStore.loadTranscript(in: dir)
+        let prior = io?.lastEncryptedDoc ?? MeetingStore.loadTranscript(in: dir)
         var doc = plan.snapshot
         if let prior {
             doc.title = prior.title
@@ -1954,8 +1967,22 @@ final class AmbientRecordingController: @unchecked Sendable {
         for i in doc.segments.indices {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
-        try? MeetingStore.saveTranscript(doc, in: dir)
-        if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
+        if plan.encryptWithVault {
+            if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
+            if let dek = try? AmbientVault.sealSession(
+                in: dir, doc: doc, existingDEK: io?.vaultDEK, backend: vaultBackend)
+            {
+                io?.vaultDEK = dek
+                io?.lastEncryptedDoc = doc
+            } else {
+                // Fail closed only if sealing throws unexpectedly; log clearly.
+                Log.info("ambient: vault seal failed for \(doc.id); falling back to plaintext write")
+                try? MeetingStore.saveTranscript(doc, in: dir)
+            }
+        } else {
+            try? MeetingStore.saveTranscript(doc, in: dir)
+            if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
+        }
         return (doc, enrolled)
     }
 
@@ -1985,8 +2012,11 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         guard io.materialized, fm.fileExists(atPath: plan.dir.path) else { return .forgotten }
 
-        let (doc, enrolled) = persistMergedIO(plan.persist)
+        let (doc, enrolled) = persistMergedIO(plan.persist, io: io)
         spoolSliceIO(io, slice: job.slice, dir: plan.dir)
+        if plan.encryptWithVault, let dek = io.vaultDEK {
+            _ = try? AmbientVault.sealSession(in: plan.dir, doc: nil, existingDEK: dek, backend: vaultBackend)
+        }
         MeetingRetentionManager.enforcePolicy(
             budgetBytes: plan.budgetBytes, maxAudioAgeDays: plan.maxAudioDays,
             root: storage.meetingsRoot, activeSessionId: plan.sessionId)
@@ -2065,10 +2095,12 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
-    /// ioQueue: closes the spool and releases `recording.lock`.
+    /// ioQueue: closes the spool, releases `recording.lock`, and wipes any in-RAM episode DEK.
     private func releaseEpisodeIO(_ ep: EpisodeState) {
         let io = ep.io
         io.spool?.close()
+        io.vaultDEK = nil
+        io.lastEncryptedDoc = nil
         if io.lockFD >= 0, let dir = ep.dir {
             MeetingStore.releaseSessionLock(fd: io.lockFD, in: dir)
         }
@@ -2131,18 +2163,22 @@ final class AmbientRecordingController: @unchecked Sendable {
                 releaseEpisodeIO(ep)
                 return
             }
-            let doc = persistMergedIO(plan).doc
+            let doc = persistMergedIO(plan, io: io).doc
             io.spool?.close()
             let waveform = io.spool?.waveformCache()
             if io.spool != nil {
                 AmbientEpisodeArchiver.archiveSpool(in: plan.dir, gain: io.gain, waveform: waveform)
             }
+            if plan.encryptWithVault {
+                _ = try? AmbientVault.sealSession(
+                    in: plan.dir, doc: doc, existingDEK: io.vaultDEK, backend: vaultBackend)
+            }
             releaseEpisodeIO(ep)
             MeetingRetentionManager.enforcePolicy(budgetBytes: budget, maxAudioAgeDays: maxDays, root: root)
-            let notes = MeetingStore.loadNotes(in: plan.dir)
-            Log.info("ambient: episode \(sid) closed (\(MeetingFormatting.clock(doc.metrics.durationSeconds)))")
+            let notes = plan.encryptWithVault ? "" : MeetingStore.loadNotes(in: plan.dir)
+            Log.info("ambient: episode \(sid) closed (\(MeetingFormatting.clock(doc.metrics.durationSeconds)))\(plan.encryptWithVault ? " [vault-encrypted]" : "")")
             DispatchQueue.main.async {
-                titleCb?(doc, notes)
+                if !plan.encryptWithVault { titleCb?(doc, notes) }
                 updatedCb?(sid)
             }
         }

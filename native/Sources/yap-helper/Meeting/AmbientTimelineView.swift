@@ -34,6 +34,11 @@ struct AmbientTimelineView: View {
     @State private var focus: AmbientConversationFocus?
     /// The `store.pendingAmbientJump` already applied (by `init` for the first frame).
     @State private var consumedJumpId: UUID?
+    /// At most ONE Secure Enclave–encrypted Ambient moment unlocked in memory for a single access.
+    @State private var unlockedSession: UnlockedAmbientSession?
+    @State private var unlockingId: String?
+    @State private var unlockErrorId: String?
+    @State private var unlockErrorMessage: String?
 
     private static let timeWidth: CGFloat = 66
     /// The node column between the time and the content. The hairline and every marker are
@@ -189,14 +194,40 @@ struct AmbientTimelineView: View {
         .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
             if let old, old != new, player.sessionId == old { player.stop() }
+            // Single-access auto-relock: collapsing or switching away from an unlocked moment
+            // immediately wipes its decrypted transcript, audio buffer, and DEK from memory.
+            if let unlocked = unlockedSession, new != unlocked.sessionId, focus?.sessionId != unlocked.sessionId {
+                lockActiveUnlockedSession()
+            }
+        }
+        .onChange(of: focus) { old, new in
+            if let unlocked = unlockedSession, old?.sessionId == unlocked.sessionId, new == nil,
+               expandedId != unlocked.sessionId
+            {
+                lockActiveUnlockedSession()
+            }
         }
         .onAppear { consumeJump() }
         // A voice sample in a speaker popover never plays over the moment.
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            if unlockedSession != nil {
+                expandedId = nil
+                focus = nil
+                lockActiveUnlockedSession()
+            }
+        }
         .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
-        .onDisappear { player.stop() }
+        .onDisappear {
+            player.stop()
+            if unlockedSession != nil {
+                expandedId = nil
+                focus = nil
+                lockActiveUnlockedSession()
+            }
+        }
         .confirmationDialog(
             "Forget this moment?",
             isPresented: Binding(get: { confirmForget != nil }, set: { if !$0 { confirmForget = nil } }),
@@ -224,6 +255,7 @@ struct AmbientTimelineView: View {
             player: player,
             focus: focus,
             previewPlayback: store.ambientPreview?.playback,
+            unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
             onBack: { closeFocus() },
             onForget: { confirmForget = m }
         )
@@ -255,10 +287,14 @@ struct AmbientTimelineView: View {
         searchOpen = false
         filter = .all
         selectedDay = calendar.startOfDay(for: m.start)
-        expandedId = m.id
-        focus = jump.openFocusedView
-            ? AmbientConversationFocus(sessionId: m.id, timestampSeconds: jump.timestampSeconds)
-            : nil
+        if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
+            unlockMoment(m, openFocusedAt: jump.openFocusedView ? jump.timestampSeconds : nil)
+        } else {
+            expandedId = m.id
+            focus = jump.openFocusedView
+                ? AmbientConversationFocus(sessionId: m.id, timestampSeconds: jump.timestampSeconds)
+                : nil
+        }
     }
 
     private var timeline: some View {
@@ -278,7 +314,11 @@ struct AmbientTimelineView: View {
                         isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
                         scheme: scheme,
                         onSelectMoment: { id in
-                            withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                            if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
+                                unlockMoment(m)
+                            } else {
+                                withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                            }
                             withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
                         },
                         onSelectMeeting: { id in
@@ -778,20 +818,105 @@ struct AmbientTimelineView: View {
     // MARK: Moment row
 
     private func toggle(_ m: AmbientTimelineMoment) {
+        if m.record.isEncrypted {
+            if expandedId == m.id {
+                withAnimation(.snappy(duration: 0.22)) { expandedId = nil }
+                lockActiveUnlockedSession()
+            } else if unlockedSession?.sessionId == m.id {
+                withAnimation(.snappy(duration: 0.22)) { expandedId = m.id }
+            } else {
+                unlockMoment(m)
+            }
+            return
+        }
         withAnimation(.snappy(duration: 0.22)) { expandedId = expandedId == m.id ? nil : m.id }
     }
 
+    /// Wipes the single unlocked session's decrypted transcript, audio buffer, and DEK from memory.
+    private func lockActiveUnlockedSession() {
+        guard let unlocked = unlockedSession else { return }
+        if player.sessionId == unlocked.sessionId { player.reset() }
+        docs[unlocked.sessionId] = nil
+        unlockedSession = nil
+        docsGeneration &+= 1
+    }
+
+    /// Prompts Touch ID via the Mac's Secure Enclave to decrypt ONE Ambient moment for this single view.
+    private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil) {
+        guard unlockingId == nil else { return }
+        lockActiveUnlockedSession()
+        unlockingId = m.id
+        unlockErrorId = nil
+        unlockErrorMessage = nil
+        let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+        let reason = "Unlock Ambient moment (\(AmbientFormat.time.string(from: m.start)))"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let session = try AmbientVault.unlockSession(in: dir, reason: reason)
+                await MainActor.run {
+                    unlockingId = nil
+                    unlockedSession = session
+                    docs[m.id] = session.doc
+                    docsGeneration &+= 1
+                    withAnimation(.snappy(duration: 0.22)) {
+                        expandedId = m.id
+                        if let t = openFocusedAt {
+                            focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: t)
+                        }
+                    }
+                }
+            } catch let err as AmbientVaultError where err == .authenticationCanceled {
+                await MainActor.run {
+                    unlockingId = nil
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    unlockingId = nil
+                    unlockErrorId = m.id
+                    unlockErrorMessage = msg
+                }
+            }
+        }
+    }
+
+    /// Encrypts a single plaintext Ambient moment in-place using the Secure Enclave public key (no prompt).
+    private func lockPlaintextMoment(_ m: AmbientTimelineMoment) {
+        let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+        let existingDoc = docs[m.id]
+        if player.sessionId == m.id { player.reset() }
+        if expandedId == m.id { expandedId = nil }
+        if focus?.sessionId == m.id { focus = nil }
+        docs[m.id] = nil
+        Task.detached(priority: .userInitiated) {
+            _ = try? AmbientVault.sealSession(in: dir, doc: existingDoc)
+            await MainActor.run {
+                store.meetingsRevision &+= 1
+                store.reloadMeetings()
+            }
+        }
+    }
+
     private func momentRow(_ m: AmbientTimelineMoment, proxy: ScrollViewProxy) -> some View {
-        let expanded = expandedId == m.id
-        let doc = docs[m.id]
-        let quotes = quotesBySession[m.id] ?? []
+        let isLocked = m.record.isEncrypted && unlockedSession?.sessionId != m.id
+        let expanded = expandedId == m.id && !isLocked
+        let doc = isLocked ? nil : docs[m.id]
+        let quotes = isLocked ? [] : (quotesBySession[m.id] ?? [])
         let mood = doc.flatMap { AmbientTimelineStore.dominantExpressiveMood(in: $0.segments) }
         return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
-            Circle()
-                .fill(Palette.accent)
-                .frame(width: Self.momentDotSize, height: Self.momentDotSize)
-                .padding(.top, 3.25)
-                .frame(maxHeight: .infinity, alignment: .top)
+            if m.record.isEncrypted {
+                Image(systemName: isLocked ? "lock.fill" : "lock.open.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isLocked ? Palette.accent : .secondary)
+                    .padding(.top, 2.5)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                Circle()
+                    .fill(Palette.accent)
+                    .frame(width: Self.momentDotSize, height: Self.momentDotSize)
+                    .padding(.top, 3.25)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
         } content: {
             VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -805,7 +930,7 @@ struct AmbientTimelineView: View {
                                         .help("Mostly \(mood.label.lowercased())")
                                         .accessibilityLabel("Mostly \(mood.label.lowercased())")
                                 }
-                                Text(displayTitle(m.record))
+                                Text(doc.map { $0.title.hasPrefix("Ambient — ") || $0.title.isEmpty ? "Conversation" : $0.title } ?? displayTitle(m.record))
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -821,18 +946,48 @@ struct AmbientTimelineView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityHint(expanded ? "Collapses this moment" : "Expands this moment")
+                        .accessibilityHint(isLocked ? "Unlocks this moment with Touch ID" : (expanded ? "Collapses this moment" : "Expands this moment"))
 
-                        metaLine(m, doc: doc, quotes: quotes)
+                        if isLocked {
+                            HStack(spacing: 6) {
+                                if m.durationSeconds > 0 {
+                                    Text(AmbientFormat.duration(m.durationSeconds))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if unlockingId == m.id {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.7)
+                                } else {
+                                    Image(systemName: "touchid")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Palette.accent)
+                                }
+                            }
+                        } else {
+                            metaLine(m, doc: doc, quotes: quotes)
+                        }
                     }
                     Button { toggle(m) } label: {
-                        Text(previewText(m, doc: doc, quotes: quotes))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(expanded ? 1 : 2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if isLocked {
+                            HStack(spacing: 5) {
+                                Text(unlockingId == m.id
+                                    ? "Waiting for Touch ID…"
+                                    : (unlockErrorId == m.id ? (unlockErrorMessage ?? "Touch ID unlock failed") : "Encrypted with Secure Enclave · Click to unlock with Touch ID"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(unlockErrorId == m.id ? Color.red.opacity(0.85) : .secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
                             .contentShape(Rectangle())
+                        } else {
+                            Text(previewText(m, doc: doc, quotes: quotes))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(expanded ? 1 : 2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
                     }
                     .buttonStyle(.plain)
                     .accessibilityHidden(true)
@@ -882,6 +1037,15 @@ struct AmbientTimelineView: View {
                             player: player,
                             playRequest: $playRequest,
                             previewPlayback: store.ambientPreview?.playback,
+                            unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
+                            onLockNow: {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    expandedId = nil
+                                    focus = nil
+                                }
+                                lockActiveUnlockedSession()
+                            },
+                            onLockWithTouchID: { lockPlaintextMoment(m) },
                             onForget: { confirmForget = m },
                             onFocus: { t in openFocus(m, at: t) },
                             scrollTo: { id in
@@ -1144,6 +1308,7 @@ struct AmbientTimelineView: View {
     // MARK: Actions
 
     private func forget(_ m: AmbientTimelineMoment) {
+        if unlockedSession?.sessionId == m.id { lockActiveUnlockedSession() }
         if player.sessionId == m.id { player.reset() }
         if expandedId == m.id { expandedId = nil }
         if focus?.sessionId == m.id { focus = nil }
@@ -1160,8 +1325,8 @@ struct AmbientTimelineView: View {
             savedItems = preview.savedItems
             return
         }
-        var wanted = visibleMoments.map { ($0.id, $0.record.directoryPath) }
-        if let m = focusedMoment, !wanted.contains(where: { $0.0 == m.id }) {
+        var wanted = visibleMoments.filter { !$0.record.isEncrypted }.map { ($0.id, $0.record.directoryPath) }
+        if let m = focusedMoment, !m.record.isEncrypted, !wanted.contains(where: { $0.0 == m.id }) {
             wanted.append((m.id, m.record.directoryPath))
         }
         let sessions = store.meetingSessions

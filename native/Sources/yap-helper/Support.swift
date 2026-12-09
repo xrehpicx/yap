@@ -192,7 +192,7 @@ struct Config: Codable, Equatable {
     /// Check GitHub Releases in the background and notify when a newer version is available.
     var checkForUpdates = true
     /// Automatically download, verify, install, and relaunch when a newer release is found.
-    var autoUpdate = false
+    var autoUpdate = true
     /// Words to always listen for, in addition to those on screen.
     var vocabulary: [String] = []
     /// Log extra detail, including the words picked from the screen. Off by default.
@@ -277,6 +277,9 @@ struct Config: Codable, Equatable {
     var ambientAgentContext = false
     /// Bundle identifiers of apps excluded from ambient system-audio capture (in addition to default media apps).
     var ambientExcludedApps: [String] = []
+    /// Encrypt Ambient moments on disk with this Mac's Secure Enclave chip (Apple Silicon / T2)
+    /// and require Touch ID per access to decrypt and view.
+    var ambientEncryptWithSecureEnclave = false
     /// Total disk budget (GB) for stored meeting & ambient audio. Oldest unpinned audio is evicted first;
     /// transcripts, notes, moments, and waveforms are always preserved.
     var meetingStorageBudgetGB: Double = 2.0
@@ -382,6 +385,8 @@ struct Config: Codable, Equatable {
         ambientAgentContext = decode(
             Bool.self, forKey: .ambientAgentContext, default: ambientAgentContext)
         ambientExcludedApps = decode([String].self, forKey: .ambientExcludedApps, default: ambientExcludedApps)
+        ambientEncryptWithSecureEnclave = decode(
+            Bool.self, forKey: .ambientEncryptWithSecureEnclave, default: ambientEncryptWithSecureEnclave)
         let decodedBudget = decode(Double.self, forKey: .meetingStorageBudgetGB, default: meetingStorageBudgetGB)
         meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))
         let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)

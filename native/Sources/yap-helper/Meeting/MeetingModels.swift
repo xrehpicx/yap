@@ -313,6 +313,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     /// Saved moments / bookmarked turns in `moments.json`. Any moment protects the session's
     /// audio from LRU eviction.
     var momentCount: Int
+    /// True when this Ambient moment is encrypted at rest with the Mac's Secure Enclave (`vault.json`).
+    var isEncrypted: Bool = false
 
     var createdDate: Date? {
         Self.isoFormatter.date(from: createdAt)
@@ -343,7 +345,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         isAmbient: Bool = false,
         isCollaborative: Bool = false,
         collabParticipantCount: Int = 0,
-        momentCount: Int = 0
+        momentCount: Int = 0,
+        isEncrypted: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -368,13 +371,14 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         self.isAmbient = isAmbient
         self.isCollaborative = isCollaborative
         self.collabParticipantCount = collabParticipantCount
+        self.isEncrypted = isEncrypted
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case durationSeconds, speakerCount, wordCount, asrEngine, diarizerEngine
         case previewText, directoryPath, speakerNames, soundLabels, searchIndexText, searchSchemaVersion
-        case isPinned, isAmbient, isCollaborative, collabParticipantCount, momentCount
+        case isPinned, isAmbient, isCollaborative, collabParticipantCount, momentCount, isEncrypted
     }
 
     init(from decoder: Decoder) throws {
@@ -402,6 +406,7 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         isCollaborative = try c.decodeIfPresent(Bool.self, forKey: .isCollaborative) ?? false
         collabParticipantCount = try c.decodeIfPresent(Int.self, forKey: .collabParticipantCount) ?? 0
         momentCount = try c.decodeIfPresent(Int.self, forKey: .momentCount) ?? 0
+        isEncrypted = try c.decodeIfPresent(Bool.self, forKey: .isEncrypted) ?? false
     }
 
     /// Saved (pinned) or holding at least one saved moment: audio is protected from eviction.
@@ -1375,14 +1380,14 @@ enum MeetingStore {
         return SearchMatch(badge: nil, snippet: nil)
     }
 
-    private static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
+    static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(record)
         try data.write(to: sessionDir.appendingPathComponent("summary.json"), options: .atomic)
     }
 
-    private static func loadSummary(in sessionDir: URL) -> MeetingSessionRecord? {
+    static func loadSummary(in sessionDir: URL) -> MeetingSessionRecord? {
         let url = sessionDir.appendingPathComponent("summary.json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         guard var rec = try? JSONDecoder().decode(MeetingSessionRecord.self, from: data) else { return nil }
@@ -1416,6 +1421,17 @@ enum MeetingStore {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let dirId = dir.lastPathComponent
             let isLive = (daemonActive != nil && dirId == daemonActive) || isSessionLocked(dir)
+
+            // Encrypted Ambient moments keep only a redacted `summary.json` readable without Touch ID.
+            if AmbientVault.isSessionEncrypted(in: dir) {
+                if var cached = loadSummary(in: dir) {
+                    cached.isEncrypted = true
+                    cached.isAmbient = true
+                    cached.directoryPath = dir.path
+                    records.append(cached)
+                }
+                continue
+            }
 
             // An open Always-On Ambient episode holds `recording.lock` while its audio spools,
             // but its committed transcript is already complete: list it from `summary.json`.
@@ -2193,6 +2209,7 @@ enum MeetingStore {
         for dir in children {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                   !isSessionLocked(dir),
+                  !AmbientVault.isSessionEncrypted(in: dir),
                   var doc = loadTranscript(in: dir),
                   doc.status != .recording,
                   doc.status != .finalizing,

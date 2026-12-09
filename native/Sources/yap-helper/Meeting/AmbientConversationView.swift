@@ -32,6 +32,7 @@ struct AmbientConversationView: View {
     @ObservedObject var player: MeetingAudioPlayer
     let focus: AmbientConversationFocus
     let previewPlayback: AmbientTimelinePreview.Playback?
+    let unlockedSession: UnlockedAmbientSession?
     let onBack: () -> Void
     let onForget: () -> Void
 
@@ -749,12 +750,22 @@ struct AmbientConversationView: View {
         }
         triedLoading = true
         pendingAudioTime = audio
-        player.load(
-            sessionId: moment.id,
-            directory: directory,
-            fallbackDuration: moment.durationSeconds,
-            revision: moment.record.endedAt ?? ""
-        )
+        if let unlockedSession {
+            player.loadDecrypted(
+                sessionId: moment.id,
+                audioData: unlockedSession.decryptAudioData(),
+                waveform: unlockedSession.waveform,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? ""
+            )
+        } else {
+            player.load(
+                sessionId: moment.id,
+                directory: directory,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? ""
+            )
+        }
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil
             player.play(from: audio)

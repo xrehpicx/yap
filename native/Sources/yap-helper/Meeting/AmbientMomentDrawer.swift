@@ -23,6 +23,10 @@ struct AmbientMomentDrawer: View {
     @ObservedObject var player: MeetingAudioPlayer
     @Binding var playRequest: AmbientPlayRequest?
     let previewPlayback: AmbientTimelinePreview.Playback?
+    /// Present when this moment was unlocked for a single access via Touch ID / Secure Enclave.
+    let unlockedSession: UnlockedAmbientSession?
+    let onLockNow: (() -> Void)?
+    let onLockWithTouchID: (() -> Void)?
     let onForget: () -> Void
     /// Opens the focused conversation reader, at the playhead when this moment is playing.
     let onFocus: (_ transcriptTime: Double?) -> Void
@@ -182,7 +186,15 @@ struct AmbientMomentDrawer: View {
             .help(noAudio ? "No audio kept for this moment" : (playing ? "Pause" : "Play this moment"))
 
             Button {
-                store.onToggleAmbientSaved?(moment.id, !saved)
+                if let unlockedSession {
+                    var updated = unlockedSession.doc
+                    updated.isPinned = !saved
+                    try? unlockedSession.saveUpdatedTranscript(updated)
+                    store.meetingsRevision &+= 1
+                    store.reloadMeetings()
+                } else {
+                    store.onToggleAmbientSaved?(moment.id, !saved)
+                }
             } label: {
                 Label(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark")
             }
@@ -203,6 +215,24 @@ struct AmbientMomentDrawer: View {
             .buttonStyle(TimelineActionStyle())
             .help("Focus conversation: read it on its own page")
             .accessibilityLabel("Focus conversation")
+
+            if unlockedSession != nil, let onLockNow {
+                Button {
+                    onLockNow()
+                } label: {
+                    Label("Lock", systemImage: "lock.fill")
+                }
+                .buttonStyle(TimelineActionStyle())
+                .help("Lock this moment immediately and clear decrypted data from memory")
+            } else if AmbientVault.isHardwareAvailable, !moment.record.isEncrypted, let onLockWithTouchID {
+                Button {
+                    onLockWithTouchID()
+                } label: {
+                    Label("Lock", systemImage: "lock")
+                }
+                .buttonStyle(TimelineActionStyle())
+                .help("Encrypt this moment with Touch ID (Secure Enclave)")
+            }
 
             Spacer(minLength: 6)
             Button("Forget", action: onForget)
@@ -326,12 +356,22 @@ struct AmbientMomentDrawer: View {
         }
         triedLoading = true
         pendingAudioTime = audio
-        player.load(
-            sessionId: moment.id,
-            directory: directory,
-            fallbackDuration: moment.durationSeconds,
-            revision: moment.record.endedAt ?? ""
-        )
+        if let unlockedSession {
+            player.loadDecrypted(
+                sessionId: moment.id,
+                audioData: unlockedSession.decryptAudioData(),
+                waveform: unlockedSession.waveform,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? ""
+            )
+        } else {
+            player.load(
+                sessionId: moment.id,
+                directory: directory,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? ""
+            )
+        }
         // `load` returns early when this revision is already loaded and available.
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil

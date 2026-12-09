@@ -725,6 +725,7 @@ final class AppStore: ObservableObject {
                 guard s.status != .recording, s.status != .finalizing else { continue }
                 let dir = MeetingStore.sessionDirectory(id: s.id)
                 guard !MeetingStore.isSessionLocked(dir),
+                      !AmbientVault.isSessionEncrypted(in: dir),
                       let doc = MeetingStore.loadTranscript(in: dir),
                       !doc.segments.isEmpty
                 else { continue }
@@ -4571,6 +4572,8 @@ private struct SettingsView: View {
                     Text(store.ambientSnapshot.phase.label)
                 }
 
+                AmbientVaultSettingsRow(store: store)
+
                 Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
                     Text("Defer processing on low battery or high heat")
                     Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
@@ -6236,6 +6239,145 @@ private struct HotkeyToken: View {
             if removable {
                 Divider()
                 Button("Remove", action: onRemove)
+            }
+        }
+    }
+}
+
+/// Settings controls for Secure Enclave + Touch ID encryption of Ambient moments.
+private struct AmbientVaultSettingsRow: View {
+    @ObservedObject var store: AppStore
+    @State private var busy = false
+    @State private var statusMessage: String?
+
+    private var encryptedCount: Int {
+        store.meetingSessions.filter { $0.isAmbient && $0.isEncrypted }.count
+    }
+
+    private var plaintextCount: Int {
+        store.meetingSessions.filter {
+            $0.isAmbient && !$0.isEncrypted && $0.status != .recording && $0.status != .finalizing
+        }.count
+    }
+
+    var body: some View {
+        let available = AmbientVault.isHardwareAvailable
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+                isOn: Binding(
+                    get: { store.config.ambientEncryptWithSecureEnclave },
+                    set: { enabled in
+                        statusMessage = nil
+                        if enabled {
+                            // Provision the Secure Enclave keypair immediately (public key only, no prompt).
+                            do {
+                                _ = try SecureEnclaveVaultBackend.shared.ensurePublicKey()
+                                store.updateConfig { $0.ambientEncryptWithSecureEnclave = true }
+                            } catch {
+                                statusMessage = error.localizedDescription
+                            }
+                        } else {
+                            store.updateConfig { $0.ambientEncryptWithSecureEnclave = false }
+                        }
+                    }
+                )
+            ) {
+                Text("Encrypt Ambient moments with Touch ID")
+                Text(available
+                    ? "Locks Ambient transcripts, notes, and audio using this Mac’s Secure Enclave chip. Each moment requires Touch ID to decrypt for that single view."
+                    : "Requires a Mac with a Secure Enclave (Apple Silicon or T2).")
+            }
+            .disabled(!available || busy)
+
+            if available, store.config.ambientEncryptWithSecureEnclave || encryptedCount > 0 {
+                HStack(spacing: 10) {
+                    Image(systemName: encryptedCount > 0 ? "lock.shield.fill" : "lock.shield")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text("\(encryptedCount) locked · \(plaintextCount) unencrypted")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        if plaintextCount > 0 {
+                            Button("Lock existing (\(plaintextCount))") {
+                                encryptExisting()
+                            }
+                            .controlSize(.small)
+                            .help("Encrypt all existing unencrypted Ambient moments using the Secure Enclave public key")
+                        }
+                        if encryptedCount > 0 {
+                            Button("Decrypt all (\(encryptedCount))") {
+                                decryptExisting()
+                            }
+                            .controlSize(.small)
+                            .help("Requires Touch ID to permanently decrypt locked Ambient moments back to plaintext")
+                        }
+                    }
+                }
+                .padding(.leading, 2)
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 2)
+            }
+        }
+    }
+
+    private func encryptExisting() {
+        busy = true
+        statusMessage = nil
+        Task.detached(priority: .userInitiated) {
+            do {
+                let count = try AmbientVault.encryptAllPlaintextAmbientSessions()
+                await MainActor.run {
+                    busy = false
+                    statusMessage = count == 0
+                        ? "All Ambient moments are already locked."
+                        : "Locked \(count) Ambient moment\(count == 1 ? "" : "s") with Secure Enclave."
+                    store.meetingsRevision &+= 1
+                    store.reloadMeetings()
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    busy = false
+                    statusMessage = msg
+                }
+            }
+        }
+    }
+
+    private func decryptExisting() {
+        busy = true
+        statusMessage = nil
+        Task.detached(priority: .userInitiated) {
+            do {
+                let count = try AmbientVault.decryptAllEncryptedAmbientSessions()
+                await MainActor.run {
+                    busy = false
+                    statusMessage = count == 0
+                        ? nil
+                        : "Decrypted \(count) Ambient moment\(count == 1 ? "" : "s")."
+                    store.meetingsRevision &+= 1
+                    store.reloadMeetings()
+                }
+            } catch let err as AmbientVaultError where err == .authenticationCanceled {
+                await MainActor.run {
+                    busy = false
+                    statusMessage = nil
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    busy = false
+                    statusMessage = msg
+                }
             }
         }
     }

@@ -394,33 +394,33 @@ final class UpdaterTests: XCTestCase {
     func testConfigWithoutUpdateKeysUsesTheDefaults() throws {
         let config = try JSONDecoder().decode(Config.self, from: Data(#"{"hotkey": "right_option", "format": false}"#.utf8))
         XCTAssertTrue(config.checkForUpdates, "checks are on by default")
-        XCTAssertFalse(config.autoUpdate, "installing on its own is opt-in")
+        XCTAssertTrue(config.autoUpdate, "auto-install updates is on by default")
         XCTAssertEqual(config.hotkey, "right_option")
         XCTAssertFalse(config.format)
 
         let empty = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertTrue(empty.checkForUpdates)
-        XCTAssertFalse(empty.autoUpdate)
+        XCTAssertTrue(empty.autoUpdate)
     }
 
     func testConfigUpdateKeysRoundTrip() throws {
-        let decoded = try JSONDecoder().decode(Config.self, from: Data(#"{"checkForUpdates": false, "autoUpdate": true}"#.utf8))
+        let decoded = try JSONDecoder().decode(Config.self, from: Data(#"{"checkForUpdates": false, "autoUpdate": false}"#.utf8))
         XCTAssertFalse(decoded.checkForUpdates)
-        XCTAssertTrue(decoded.autoUpdate)
+        XCTAssertFalse(decoded.autoUpdate)
 
         let file = try temporaryDirectory().appendingPathComponent("config.json")
         var original = Config()
         original.checkForUpdates = false
-        original.autoUpdate = true
+        original.autoUpdate = false
         original.save(to: file)
         let loaded = Config.load(from: file)
         XCTAssertEqual(loaded, original)
         XCTAssertFalse(loaded.checkForUpdates)
-        XCTAssertTrue(loaded.autoUpdate)
+        XCTAssertFalse(loaded.autoUpdate)
 
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         XCTAssertEqual(json["checkForUpdates"] as? Bool, false)
-        XCTAssertEqual(json["autoUpdate"] as? Bool, true)
+        XCTAssertEqual(json["autoUpdate"] as? Bool, false)
     }
 
     func testConfigRecoversFromSingleMalformedKeyWithoutWipingPrivacySettings() throws {
