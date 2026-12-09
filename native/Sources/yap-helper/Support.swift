@@ -500,13 +500,16 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let handsFree: Bool?
     let lowLatencyAudio: Bool?
     let sent: Bool?
+    let emotion: String?
+    let emotionScore: Double?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
         model: String? = nil, path: String? = nil, keyUpMs: Double? = nil, tailMs: Double? = nil,
         asrMs: Double? = nil, formatMs: Double? = nil, insertMs: Double? = nil, speculateMs: Double? = nil,
         silenceAtKeyUpMs: Double? = nil, appBundleID: String? = nil, handsFree: Bool? = nil,
-        lowLatencyAudio: Bool? = nil, sent: Bool? = nil
+        lowLatencyAudio: Bool? = nil, sent: Bool? = nil,
+        emotion: String? = nil, emotionScore: Double? = nil
     ) {
         self.at = at
         self.text = text
@@ -527,6 +530,13 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.handsFree = handsFree
         self.lowLatencyAudio = lowLatencyAudio
         self.sent = sent
+        self.emotion = emotion
+        self.emotionScore = emotionScore
+    }
+
+    /// Typed mood when SenseVoice tagged this dictation clip.
+    var parsedEmotion: MeetingEmotion? {
+        emotion.flatMap(MeetingEmotion.init(rawValue:))
     }
 
     var id: String { "\(at)-\(text.prefix(24))" }
@@ -620,11 +630,44 @@ enum History {
         try? Data(out.utf8).write(to: url, options: .atomic)
     }
 
+    /// Updates `emotion` and `emotionScore` on an existing history line (matching `at` and `text`)
+    /// so async post-paste SenseVoice mood tagging never delays dictation delivery.
+    static func updateEmotion(
+        at timestamp: String,
+        text: String,
+        emotion: String,
+        score: Double,
+        in url: URL = Paths.history
+    ) {
+        guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
+        var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        var updated = false
+        for i in stride(from: lines.count - 1, through: 0, by: -1) {
+            guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
+                  obj["at"] as? String == timestamp,
+                  obj["text"] as? String == text
+            else { continue }
+            obj["emotion"] = emotion
+            obj["emotionScore"] = (score * 1000).rounded() / 1000
+            if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+               let serialized = String(data: data, encoding: .utf8)
+            {
+                lines[i] = serialized
+                updated = true
+            }
+            break
+        }
+        guard updated else { return }
+        let out = lines.joined(separator: "\n") + "\n"
+        try? Data(out.utf8).write(to: url, options: .atomic)
+    }
+
     /// `raw` is the model's output, recorded only when formatting changed it.
+    @discardableResult
     static func append(
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
         telemetry: HistoryTelemetry? = nil, to url: URL = Paths.history
-    ) {
+    ) -> String {
         timestampLock.lock()
         let at = timestampFormatter.string(from: Date())
         timestampLock.unlock()
@@ -652,7 +695,7 @@ enum History {
             if let v = t.lowLatencyAudio { entry["lowLatencyAudio"] = v }
             if let v = t.sent { entry["sent"] = v }
         }
-        guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return }
+        guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return at }
         data.append(0x0A)
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
@@ -663,5 +706,6 @@ enum History {
             try? data.write(to: url)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+        return at
     }
 }

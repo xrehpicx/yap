@@ -1774,7 +1774,7 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            if store.isFinalizingMeeting {
+            if store.finalizingMeetingIds.contains(doc.id) {
                 finalizingInlineBanner(docId: doc.id)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 8)

@@ -168,6 +168,10 @@ enum MeetingStorageTier {
         let fm = FileManager.default
         guard !MeetingStore.isSessionLocked(sessionDir) else { return }
 
+        // Normalize abnormally quiet mic captures (e.g. call-app AGC ducking) before archiving
+        // and mixing playback audio so your voice is balanced against remote system audio.
+        let (micSamples, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(micSamples)
+
         // 1. Precompute & save waveform.json while samples are in memory (~4 KB).
         if !micSamples.isEmpty || !sysSamples.isEmpty {
             let wf = WaveformCache.compute(mic: micSamples, sys: sysSamples)

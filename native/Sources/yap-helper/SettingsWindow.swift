@@ -27,6 +27,7 @@ final class EnhancementModelStateSink: @unchecked Sendable {
 final class AppStore: ObservableObject {
     enum Tab: String, CaseIterable, Identifiable {
         case home = "Home"
+        case vibes = "Vibes"
         case history = "History"
         case settings = "Settings"
 
@@ -154,6 +155,11 @@ final class AppStore: ObservableObject {
     /// Download state of the optional meeting enhancement models (Mood, LocalVQE, CAM++).
     @Published var enhancementModels: [MeetingEnhancementModel: MeetingEnhancementModelState] =
         AppStore.diskEnhancementModelStates()
+    @Published var historyRevision: Int = 0
+    @Published var meetingsRevision: Int = 0
+    @Published var vibeScanInProgress: Bool = false
+    @Published var vibeScanStatus: String? = nil
+    var onTestTTSVoice: (() -> Void)?
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
     @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
@@ -556,6 +562,48 @@ final class AppStore: ObservableObject {
 
     func reloadHistory() {
         setHistory(History.entries(limit: 200))
+        historyRevision &+= 1
+    }
+
+    /// Retroactively tags existing untagged meetings on disk with SenseVoice mood labels
+    /// (no re-transcription required) so the Vibes dashboard & speaker leaderboard populate immediately.
+    func scanUntaggedMeetingsForMood() {
+        guard !vibeScanInProgress, MeetingEmotionAnalyzer.isModelCached else { return }
+        vibeScanInProgress = true
+        vibeScanStatus = "Scanning meetings…"
+        Task.detached(priority: .utility) { [weak self] in
+            let sessions = MeetingStore.listSessions()
+            var targets: [(id: String, dir: URL, doc: MeetingTranscriptDocument)] = []
+            for s in sessions {
+                let dir = MeetingStore.sessionDirectory(id: s.id)
+                guard let doc = MeetingStore.loadTranscript(in: dir),
+                      !doc.segments.isEmpty,
+                      !doc.segments.contains(where: { $0.parsedEmotion != nil })
+                else { continue }
+                targets.append((s.id, dir, doc))
+            }
+            for (idx, item) in targets.enumerated() {
+                await MainActor.run {
+                    self?.vibeScanStatus = "Mood \(idx + 1)/\(targets.count)…"
+                }
+                let rawMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: item.dir)
+                let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
+                let sys = MeetingStorageTier.loadChannelSamples(channel: .system, in: item.dir)
+                let annotated = await MeetingEmotionAnalyzer.shared.annotate(
+                    segments: item.doc.segments, mic: mic, sys: sys)
+                if annotated != item.doc.segments {
+                    var updated = item.doc
+                    updated.segments = annotated
+                    try? MeetingStore.saveTranscript(updated, in: item.dir)
+                }
+            }
+            await MainActor.run {
+                self?.vibeScanInProgress = false
+                self?.vibeScanStatus = nil
+                self?.meetingsRevision &+= 1
+                self?.reloadMeetings()
+            }
+        }
     }
 
     func reloadMeetings() {
@@ -1733,6 +1781,8 @@ struct MainWindowView: View {
                         switch store.selectedTab {
                         case .home:
                             HomeView(store: store, chrome: chrome).transition(.opacity)
+                        case .vibes:
+                            VibeInsightsView(store: store).transition(.opacity)
                         case .history:
                             HistoryView(store: store).transition(.opacity)
                         case .settings:
@@ -3669,6 +3719,7 @@ private struct SettingsView: View {
                                 hotkeySection.id("hotkey")
                             case .models:
                                 modelSection.id("model")
+                                readAloudVoiceSection.id("tts")
                             case .dictation:
                                 textSection.id("text")
                                 voiceCommandsSection.id("voicecommands")
@@ -4224,6 +4275,100 @@ private struct SettingsView: View {
             Text("Speed & Accuracy")
         } footer: {
             footnote("Models run locally on Apple Silicon. Speed shows warm key-up → paste latency; accuracy comes from Yap's multi-accent benchmark & Open ASR. Switching takes effect straight away.")
+        }
+    }
+
+    private var readAloudVoiceSection: some View {
+        let activeEngine = TTSEngineID(rawValue: store.config.ttsEngine) ?? .phonon
+        return Section {
+            Picker(selection: Binding(
+                get: { activeEngine },
+                set: { engine in
+                    store.updateConfig { cfg in
+                        cfg.ttsEngine = engine.rawValue
+                        if !engine.supportsEmotion { cfg.ttsEmotion = nil }
+                        if let spk = cfg.ttsSpeaker, !engine.speakers.isEmpty, !engine.speakers.contains(spk.lowercased()) {
+                            cfg.ttsSpeaker = engine.defaultSpeaker
+                        } else if engine.speakers.isEmpty {
+                            cfg.ttsSpeaker = nil
+                        }
+                        if let lang = cfg.ttsLanguage, !engine.languages.contains(lang.lowercased()) {
+                            cfg.ttsLanguage = engine.languages.first
+                        } else if !engine.supportsLanguageChoice {
+                            cfg.ttsLanguage = nil
+                        }
+                    }
+                }
+            )) {
+                ForEach(TTSEngineID.allCases, id: \.self) { engine in
+                    Text(engine.displayName).tag(engine)
+                }
+            } label: {
+                Text("Voice engine")
+                Text(activeEngine.summary)
+            }
+
+            if activeEngine.supportsEmotion {
+                Picker(selection: Binding(
+                    get: { store.config.ttsEmotion?.lowercased() ?? "neutral" },
+                    set: { emo in
+                        store.updateConfig { $0.ttsEmotion = (emo == "neutral" ? nil : emo) }
+                    }
+                )) {
+                    ForEach(activeEngine.emotions, id: \.self) { emo in
+                        Text(emo.capitalized).tag(emo)
+                    }
+                } label: {
+                    Text("Emotion")
+                    Text("Expressive delivery tone for NeuTTS-2E.")
+                }
+            }
+
+            if !activeEngine.speakers.isEmpty {
+                Picker(selection: Binding(
+                    get: { store.config.ttsSpeaker?.lowercased() ?? activeEngine.defaultSpeaker ?? activeEngine.speakers[0] },
+                    set: { spk in
+                        store.updateConfig { $0.ttsSpeaker = spk }
+                    }
+                )) {
+                    ForEach(activeEngine.speakers, id: \.self) { spk in
+                        Text(spk.capitalized).tag(spk)
+                    }
+                } label: {
+                    Text("Voice")
+                    Text("Built-in speaker preset for \(activeEngine.displayName).")
+                }
+            }
+
+            if activeEngine.supportsLanguageChoice {
+                Picker(selection: Binding(
+                    get: { store.config.ttsLanguage?.lowercased() ?? "en" },
+                    set: { lang in
+                        store.updateConfig { $0.ttsLanguage = lang }
+                    }
+                )) {
+                    ForEach(activeEngine.languages, id: \.self) { lang in
+                        Text(lang.uppercased()).tag(lang)
+                    }
+                } label: {
+                    Text("Language")
+                    Text("Spoken language code for \(activeEngine.displayName).")
+                }
+            }
+
+            LabeledContent {
+                Button("Test voice") {
+                    store.onTestTTSVoice?()
+                }
+                .buttonStyle(MatteButtonStyle())
+            } label: {
+                Text("Preview")
+                Text("Reads a short sample using the selected local voice.")
+            }
+        } header: {
+            Text("Read Aloud Voice")
+        } footer: {
+            footnote("Used by your Read Aloud shortcut and `yap speak`. Dense markdown and code are automatically reworded for natural speech on-device.")
         }
     }
 

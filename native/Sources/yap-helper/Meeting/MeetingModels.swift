@@ -1487,7 +1487,8 @@ enum MeetingStore {
             return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir) ?? existingPlaybackURL
         }
 
-        let mic = micSamples ?? MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+        let rawMic = micSamples ?? MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+        let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
         let sys = sysSamples ?? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
 
         let mixed = mixForPlayback(mic: mic, sys: sys)

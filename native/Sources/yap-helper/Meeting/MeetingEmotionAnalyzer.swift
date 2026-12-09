@@ -37,6 +37,12 @@ enum MeetingEmotion: String, CaseIterable, Codable, Sendable {
     var isExpressive: Bool { self != .neutral }
 }
 
+extension MeetingSegment {
+    var parsedEmotion: MeetingEmotion? {
+        emotion.flatMap(MeetingEmotion.init(rawValue:))
+    }
+}
+
 // MARK: - Pure tag → mood mapping
 
 enum MeetingEmotionTagger {
@@ -114,6 +120,27 @@ actor MeetingEmotionAnalyzer {
     private var manager: SenseVoiceManager?
 
     static var isModelCached: Bool { MeetingEnhancementModel.senseVoice.isCached }
+
+    /// Classifies a single 16 kHz mono audio clip (e.g. a dictation take from ANY ASR model) using
+    /// the cached SenseVoice-Small Core ML model. Returns nil when the clip is too short (< 0.8 s)
+    /// or the model is not yet on disk.
+    func classifyClip(_ samples16k: [Float], sampleRate: Double = 16_000) async -> MeetingEmotionTagger.Tag? {
+        guard Self.isModelCached else { return nil }
+        let minSamples = Int(0.8 * sampleRate)
+        guard samples16k.count >= minSamples else { return nil }
+        let maxSamples = Int(25.0 * sampleRate)
+        let window: [Float]
+        if samples16k.count > maxSamples {
+            let start = (samples16k.count - maxSamples) / 2
+            window = Array(samples16k[start..<(start + maxSamples)])
+        } else {
+            window = samples16k
+        }
+        guard let mgr = try? loadManager(),
+              let result = try? await mgr.transcribeDetailed(audio: window)
+        else { return nil }
+        return MeetingEmotionTagger.tag(from: result.scores.emotion)
+    }
 
     /// Returns `segments` with `emotion` / `emotionScore` filled where the model was confident.
     /// Any failure leaves the transcript exactly as it was.

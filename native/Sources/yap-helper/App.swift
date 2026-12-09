@@ -386,6 +386,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.setPaused(paused)
         }
         store.onApplyConfig = { [weak self] next in self?.applyConfig(next) }
+        store.onTestTTSVoice = { [weak self] in
+            guard let self else { return }
+            let sample = "Hey, Yap is running completely locally on your Mac. Everything sounds clear and natural."
+            let voice = SpeakOptions.fromConfig(self.config)
+            self.speaker.speak(sample, mode: .verbatim, voice: voice)
+        }
         store.learned = learnedStore.visibleEntries
         store.onPromoteLearned = { [weak self] id in self?.promoteLearned(id: id) }
         store.onForgetLearned = { [weak self] id in self?.forgetLearned(id: id) }
@@ -1798,6 +1804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let audioSeconds: Double
                         let started: Date
                         let asrMs: Double
+                        var moodAudioSamples: [Float]? = nil
                         if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
                             let streamTakeID = capturedStreamTakeID
                         {
@@ -1807,11 +1814,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
                             transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
                             asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
+                            if MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8 {
+                                moodAudioSamples = await Task.detached(priority: .utility) {
+                                    Recorder.resample(rawSegments)
+                                }.value
+                            }
                         } else {
                             let samples = await Task.detached(priority: .userInitiated) {
                                 Recorder.resample(rawSegments)
                             }.value
                             audioSeconds = Double(samples.count) / Recorder.targetSampleRate
+                            if MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8 {
+                                moodAudioSamples = samples
+                            }
                             try await loadTask?.value
                             started = Date()
                             transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
@@ -1866,7 +1881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
                             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace,
-                            screen: screen)
+                            screen: screen, audioForMood: moodAudioSamples)
                     } catch is CancellationError {
                         Log.info("transcription cancelled")
                     } catch {
@@ -1934,10 +1949,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             silenceAtKeyUpMs: silenceAtKeyUpMs,
             handsFree: handsFree,
             lowLatencyAudio: lowLatencyAudio)
+        let snapForMood = (MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8) ? recorder.snapshotRaw() : nil
         deliver(
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace,
-            screen: capturedScreen)
+            screen: capturedScreen, rawSegmentsForMood: snapForMood?.segments)
 
         // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
         let feedTask = streamingFeedTask
@@ -2009,7 +2025,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func deliver(
         _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpAt: Date,
         targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none,
-        screen: ScreenVocabulary? = nil
+        screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
+        rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil
     ) {
         let resolved = resolveDeliveryPayload(formatted: formatted, targetFocus: targetFocus, screen: screen ?? screenVocabulary)
         let text = resolved.text
@@ -2087,15 +2104,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 format: "%d chars from %.1f s of audio in %d ms (%.1f ms from key-up, insert %.1f ms, %@) → %@%@",
                 text.count, audioSeconds, transcribeMs, keyUpTotalMs, insertMs,
                 telemetry.path ?? "unknown", delivery.rawValue, sent ? ", sent" : ""))
+        var historyTimestamp: String? = nil
         if config.history {
             var enriched = telemetry
             enriched.keyUpMs = keyUpTotalMs
             enriched.insertMs = insertMs
             enriched.appBundleID = sendBundleID
             enriched.sent = sent
-            History.append(
+            historyTimestamp = History.append(
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
                 delivery: delivery.rawValue, telemetry: enriched)
+        }
+        // Tag dictation mood asynchronously off the hot path (works for EVERY ASR model).
+        if let entryAt = historyTimestamp, MeetingEmotionAnalyzer.isModelCached,
+           audioForMood != nil || rawSegmentsForMood != nil
+        {
+            let preResampled = audioForMood
+            let rawSegs = rawSegmentsForMood
+            let entryText = text
+            Task.detached(priority: .utility) { [weak self] in
+                let samples = preResampled ?? rawSegs.map { Recorder.resample($0) } ?? []
+                guard let tag = await MeetingEmotionAnalyzer.shared.classifyClip(samples) else { return }
+                History.updateEmotion(
+                    at: entryAt, text: entryText, emotion: tag.emotion.rawValue, score: Double(tag.score))
+                await MainActor.run {
+                    if self?.windowController?.isVisible == true {
+                        self?.store?.reloadHistory()
+                    }
+                }
+            }
         }
         // A closed window re-reads the history when it opens, so a take never pays for it.
         if windowController?.isVisible == true {
