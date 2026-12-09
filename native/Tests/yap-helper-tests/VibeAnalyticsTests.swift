@@ -186,4 +186,267 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(report.yourDictations.total, 0)
         XCTAssertEqual(report.totalYourSamples, 0)
     }
+
+    // MARK: - Voice DNA
+
+    private let iso = ISO8601DateFormatter()
+    private var dnaNow: Date { iso.date(from: "2026-12-09T20:00:00Z")! }
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }
+
+    private func take(_ text: String, seconds: Double?, at: String = "2026-12-09T08:00:00Z", mood: String? = "neutral", isYou: Bool? = nil) -> HistoryEntry {
+        HistoryEntry(at: at, text: text, raw: nil, audioSeconds: seconds, transcribeMs: 40, delivery: "pasted",
+                     model: "fluid-speech-pro", emotion: mood, emotionScore: mood == nil ? nil : 0.9, isYou: isYou)
+    }
+
+    private func words(_ n: Int, _ word: String = "word") -> String {
+        Array(repeating: word, count: n).joined(separator: " ")
+    }
+
+    func testVoiceDNAWordsPerMinuteIsDurationWeightedAndClampsOutliers() {
+        // 30 words / 12 s = 150 wpm; 20 words / 10 s = 120 wpm; 50 words / 2 s = 1500 → clamped 280.
+        let history = [
+            take(words(30), seconds: 12),
+            take(words(20), seconds: 10),
+            take(words(50), seconds: 2),
+            take(words(2), seconds: 5),        // < 3 words: ignored for pace
+            take(words(10), seconds: 0.5),     // < 0.8 s: ignored for pace
+            take(words(10), seconds: nil, mood: nil), // untagged and untimed still count as a turn
+        ]
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        // (150*12 + 120*10 + 280*2) / 24 = 148.3
+        XCTAssertEqual(report.voiceDNA.wordsPerMinute, 148)
+        XCTAssertEqual(report.voiceDNA.turnCount, 6)
+        XCTAssertEqual(report.voiceDNA.avgWordsPerTurn, 20) // 122 / 6
+        XCTAssertEqual(report.speakers.first { $0.isYou }?.wordsPerMinute, 148)
+    }
+
+    func testVoiceDNAIgnoresDictationsVoiceIDFlaggedAsSomeoneElse() {
+        let history = [
+            take(words(30), seconds: 12),
+            take(words(30), seconds: 6, isYou: false),
+        ]
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.voiceDNA.wordsPerMinute, 150)
+        XCTAssertEqual(report.voiceDNA.turnCount, 1)
+    }
+
+    func testVoiceDNATurnStyleBuckets() {
+        var dna = VibeAnalytics.VoiceDNA()
+        dna.avgWordsPerTurn = 9
+        XCTAssertEqual(dna.turnStyleLabel, "Snappy bursts")
+        dna.avgWordsPerTurn = 20
+        XCTAssertEqual(dna.turnStyleLabel, "Conversational")
+        dna.avgWordsPerTurn = 31
+        XCTAssertEqual(dna.turnStyleLabel, "Storyteller")
+        dna.meetingTalkSharePercent = 22
+        XCTAssertEqual(dna.talkShareLabel, "Quiet anchor")
+        dna.meetingTalkSharePercent = 40
+        XCTAssertEqual(dna.talkShareLabel, "Balanced")
+        dna.meetingTalkSharePercent = 61
+        XCTAssertEqual(dna.talkShareLabel, "Room driver")
+    }
+
+    private func dnaMeeting(id: String, you: Double, mayank: Double, hitesh: Double = 0, createdAt: String = "2026-12-09T15:00:00Z") -> MeetingTranscriptDocument {
+        var speakers = [
+            MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+            MeetingSpeaker(id: "S0", displayName: "Mayank", isYou: false),
+        ]
+        // You: 24 words in `you` seconds; Mayank: 30 words in `mayank` seconds.
+        var segments = [
+            MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: you, text: words(24), channel: .mic, emotion: "neutral", emotionScore: 0.9),
+            MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: you, end: you + mayank, text: words(30), channel: .system, emotion: "neutral", emotionScore: 0.9),
+        ]
+        if hitesh > 0 {
+            speakers.append(MeetingSpeaker(id: "S1", displayName: "Hitesh", isYou: false))
+            segments.append(MeetingSegment(speakerId: "S1", speakerLabel: "Hitesh", start: you + mayank, end: you + mayank + hitesh, text: words(30), channel: .system, emotion: "neutral", emotionScore: 0.9))
+        }
+        var provisional = MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 100, end: 400, text: words(5), channel: .mic)
+        provisional.isProvisional = true
+        segments.append(provisional)
+        return MeetingTranscriptDocument(
+            id: id, title: "Sync", createdAt: createdAt, status: .completed,
+            captureMode: .dualChannel, languageMode: .auto, speakers: speakers, segments: segments
+        )
+    }
+
+    func testVoiceDNAMeetingTalkShareAndPerSpeakerPace() {
+        // You 10 s of 40 s total = 25%; second meeting you 20 of 30 = 66%. Combined 30 / 70 = 43%.
+        let a = dnaMeeting(id: "a", you: 10, mayank: 12.5, hitesh: 17.5)
+        let b = dnaMeeting(id: "b", you: 20, mayank: 10)
+        // Solo / too-short meetings never count toward talk share.
+        let tiny = dnaMeeting(id: "tiny", you: 3, mayank: 3)
+        let report = VibeAnalytics.buildReport(history: [], meetings: [a, b, tiny], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.voiceDNA.meetingTalkSharePercent, 43)
+
+        let mayank = report.speakers.first { $0.displayName == "Mayank" }
+        let hitesh = report.speakers.first { $0.displayName == "Hitesh" }
+        // Mayank: 30w/12.5s=144 ×12.5, 30w/10s=180 ×10, 30w/3s=280 (clamped from 600) ×3 → 4440 / 25.5 = 174.
+        XCTAssertEqual(mayank?.wordsPerMinute, 174)
+        XCTAssertEqual(hitesh?.wordsPerMinute, 103) // 30 / 17.5 s
+        XCTAssertNotEqual(mayank?.chillScore, nil)
+        XCTAssertEqual(mayank?.chillScore, hitesh?.chillScore) // both 100% calm …
+        XCTAssertNotEqual(mayank?.wordsPerMinute, hitesh?.wordsPerMinute) // … but no longer tied.
+    }
+
+    func testVoiceDNAQuestionRate() {
+        let history = [
+            take("How do we ship this faster", seconds: 3),
+            take("Should we bump the version first?", seconds: 3),
+            take("Can we run the benchmark again", seconds: 3),
+            take("This looks great to me", seconds: 3),
+            take("Let us merge it today", seconds: 3),
+            take("Okay?", seconds: 1), // < 3 words: not eligible
+        ]
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.voiceDNA.questionRatePercent, 60)
+        XCTAssertTrue(VibeAnalytics.VoiceDNABuilder.isQuestion("why does this break"))
+        XCTAssertTrue(VibeAnalytics.VoiceDNABuilder.isQuestion("Is it ready?"))
+        XCTAssertFalse(VibeAnalytics.VoiceDNABuilder.isQuestion("Whatever works for me"))
+    }
+
+    func testVoiceDNAPeakHourAndWindow() {
+        let history = [
+            take(words(5), seconds: 2, at: "2026-12-08T07:20:00Z"),
+            take(words(5), seconds: 2, at: "2026-12-07T07:40:00Z"),
+            take(words(5), seconds: 2, at: "2026-12-06T07:30:00Z"),
+            take(words(5), seconds: 2, at: "2026-12-06T15:30:00Z"),
+        ]
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.voiceDNA.peakHour, 7)
+        XCTAssertEqual(report.voiceDNA.peakTimeLabel, "7:30 AM")
+        XCTAssertEqual(report.voiceDNA.peakWindowLabel, "Early Bird")
+        XCTAssertEqual(VibeAnalytics.peakWindowLabel(hour: 11), "Midday Sprinter")
+        XCTAssertEqual(VibeAnalytics.peakWindowLabel(hour: 16), "Afternoon Closer")
+        XCTAssertEqual(VibeAnalytics.peakWindowLabel(hour: 22), "Night Owl")
+        XCTAssertEqual(VibeAnalytics.peakWindowLabel(hour: 2), "Night Owl")
+        XCTAssertEqual(VibeAnalytics.clockLabel(hour: 0, minute: 0), "12 AM")
+        XCTAssertEqual(VibeAnalytics.clockLabel(hour: 21, minute: 15), "9:15 PM")
+    }
+
+    func testVoiceDNASignaturePhrasesAndSnippets() {
+        let lines = [
+            "Actually that makes sense, let's ship the benchmark tonight.",
+            "Honestly the benchmark looks good, actually better than I expected.",
+            "That makes sense to me, actually let's run the benchmark again.",
+            "We should ship it, makes sense?",
+            "The the the and and that that just just like like yeah yeah.",
+            "Short one.",
+        ]
+        let history = lines.enumerated().map { i, t in take(t, seconds: 4, at: "2026-12-0\(i + 1)T10:00:00Z") }
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        let phrases = report.voiceDNA.signaturePhrases
+        XCTAssertEqual(phrases.first, "makes sense", "\(phrases)")
+        XCTAssertTrue(phrases.contains("actually"), "\(phrases)")
+        XCTAssertTrue(phrases.contains("benchmark"), "\(phrases)")
+        XCTAssertFalse(phrases.contains("sense"), "covered by “makes sense”")
+        for stop in ["the", "and", "that", "just", "like", "yeah", "honestly", "ship"] {
+            XCTAssertFalse(phrases.contains(stop), "\(stop) should not qualify: \(phrases)")
+        }
+
+        let snippets = report.voiceDNA.sampleSnippets
+        XCTAssertFalse(snippets.isEmpty)
+        XCTAssertLessThanOrEqual(snippets.count, 6)
+        XCTAssertTrue(snippets.allSatisfy { (35...110).contains($0.count) }, "\(snippets)")
+        XCTAssertFalse(snippets.contains("Short one."))
+        XCTAssertEqual(snippets, [lines[4], lines[2], lines[1], lines[0]]) // newest first; too-short lines dropped
+    }
+
+    func testVoiceDNASignaturePhrasesNeedThreeOccurrences() {
+        let corpus = [VibeAnalytics.VoiceDNABuilder.tokens("Basically we benchmark it, basically.")]
+        XCTAssertEqual(VibeAnalytics.signaturePhrases(in: corpus), [])
+    }
+
+    func testVoiceDNAStripShowsOnlyAvailableMetrics() {
+        var dna = VibeAnalytics.VoiceDNA()
+        XCTAssertEqual(dna.stripItems(compact: false), [])
+        dna.wordsPerMinute = 158
+        dna.avgWordsPerTurn = 14
+        dna.meetingTalkSharePercent = 38
+        dna.peakHour = 7
+        dna.peakTimeLabel = "7:30 AM"
+        dna.signaturePhrases = ["actually"]
+        XCTAssertEqual(dna.stripItems(compact: false).joined(separator: " · "),
+                       "158 wpm · 14 words/turn · 38% talk share · Peak 7:30 AM · \u{201C}actually\u{201D}")
+        XCTAssertEqual(dna.stripItems(compact: true).joined(separator: " · "),
+                       "158 wpm · 14 w/turn · 38% talk · Peak 7:30a · \u{201C}actually\u{201D}")
+    }
+
+    // MARK: Archetypes
+
+    private func calmMood(_ n: Int = 100) -> VibeAnalytics.MoodDistribution {
+        var d = VibeAnalytics.MoodDistribution()
+        for _ in 0..<n { d.add(.neutral) }
+        return d
+    }
+
+    func testArchetypesCoverTwelvePlusDistinctVoiceDNAProfiles() {
+        typealias DNA = VibeAnalytics.VoiceDNA
+        func dna(_ build: (inout DNA) -> Void) -> DNA { var d = DNA(); build(&d); return d }
+        var heated = VibeAnalytics.MoodDistribution()
+        for i in 0..<10 { heated.add(i < 4 ? .angry : .neutral) }
+        var upbeat = VibeAnalytics.MoodDistribution()
+        for i in 0..<10 { upbeat.add(i < 5 ? .happy : .neutral) }
+        var reflective = VibeAnalytics.MoodDistribution()
+        for i in 0..<10 { reflective.add(i < 3 ? .sad : .neutral) }
+        var mixed = VibeAnalytics.MoodDistribution()
+        for i in 0..<10 { mixed.add(i < 2 ? .angry : (i < 5 ? .surprised : .neutral)) }
+
+        let cases: [(VibeAnalytics.MoodDistribution, DNA, String)] = [
+            (heated, dna { $0.wordsPerMinute = 170 }, "Passionate Driver"),
+            (upbeat, DNA(), "Upbeat Catalyst"),
+            (reflective, DNA(), "Deep Thinker"),
+            (calmMood(), dna { $0.wordsPerMinute = 158; $0.avgWordsPerTurn = 14 }, "Rapid-Fire Builder"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.questionRatePercent = 30 }, "Socratic Explorer"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.meetingTalkSharePercent = 55 }, "Room Anchor"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.meetingTalkSharePercent = 20 }, "Quiet Closer"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 34 }, "Deep Storyteller"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 9 }, "Crisp Minimalist"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 18; $0.peakHour = 23 }, "Night-Owl Architect"),
+            (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 18; $0.peakHour = 7 }, "Dawn Sprinter"),
+            (calmMood(), dna { $0.wordsPerMinute = 104; $0.avgWordsPerTurn = 18 }, "Measured Narrator"),
+            (calmMood(), dna { $0.wordsPerMinute = 132; $0.avgWordsPerTurn = 18; $0.peakHour = 15 }, "Steady Strategist"),
+            (mixed, DNA(), "Dynamic Communicator"),
+        ]
+        var titles: Set<String> = []
+        for (mood, d, expected) in cases {
+            let a = VibeAnalytics.archetype(for: mood, dna: d)
+            XCTAssertEqual(a.title, expected, a.tagline)
+            XCTAssertFalse(a.tagline.isEmpty)
+            titles.insert(a.title)
+        }
+        XCTAssertGreaterThanOrEqual(titles.count, 12)
+        XCTAssertFalse(titles.contains("Zen Operator"))
+
+        let rapid = VibeAnalytics.archetype(for: calmMood(), dna: dna { $0.wordsPerMinute = 158; $0.avgWordsPerTurn = 14 })
+        XCTAssertEqual(rapid.tagline, "158 wpm crisp bursts with zero panic — sharp, concise, and unflappable.")
+    }
+
+    func testTwoNinetyNinePercentCalmUsersGetDifferentArchetypes() {
+        // Fast, terse morning dictator vs. slow, long-winded late-night one — both ~100% calm.
+        let fast = (0..<8).map { i in take(words(10, "ship"), seconds: 3.6, at: "2026-12-0\(i % 7 + 1)T07:30:00Z") }
+        let slow = (0..<8).map { i in take(words(40, "story"), seconds: 24, at: "2026-12-0\(i % 7 + 1)T23:10:00Z") }
+        let a = VibeAnalytics.buildReport(history: fast, meetings: [], now: dnaNow, calendar: utc)
+        let b = VibeAnalytics.buildReport(history: slow, meetings: [], now: dnaNow, calendar: utc)
+        XCTAssertEqual(a.yourChillScore, 100)
+        XCTAssertEqual(b.yourChillScore, 100)
+        XCTAssertEqual(a.voiceDNA.wordsPerMinute, 167)
+        XCTAssertEqual(b.voiceDNA.wordsPerMinute, 100)
+        XCTAssertNotEqual(a.archetype.title, b.archetype.title)
+        XCTAssertTrue(a.archetype.tagline.contains("167"), a.archetype.tagline)
+        XCTAssertTrue(b.archetype.tagline.contains("40"), b.archetype.tagline)
+    }
+
+    func testDisplayArchetypePrefersPersona() {
+        let report = VibeAnalytics.buildReport(history: [take(words(10), seconds: 4)], meetings: [], now: dnaNow, calendar: utc)
+        let persona = VibePersona(title: "Signal Smith", tagline: "Ten words, four seconds, zero wasted motion.", fingerprint: "x", generatedAt: "now")
+        XCTAssertEqual(report.displayArchetype.title, report.archetype.title)
+        let withPersona = report.applying(persona: persona)
+        XCTAssertEqual(withPersona.displayArchetype.title, "Signal Smith")
+        XCTAssertEqual(withPersona.archetype.title, report.archetype.title)
+        XCTAssertTrue(withPersona.shareText.contains("Signal Smith"))
+    }
 }
