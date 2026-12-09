@@ -256,6 +256,9 @@ struct Config: Codable, Equatable {
     var collabAutoAcceptTrusted = false
     /// In a room, also share this Mac's call audio (system audio) with the host.
     var collabShareSystemAudio = true
+    /// After a shared room meeting, share and apply names and voice samples for the people who spoke
+    /// in it (only confident matches, never the rest of the voiceprint library).
+    var collabAutoSyncRoomSpeakers = true
     /// Only let a Mac join after this Mac heard its Yap Chime or spoken words (or you typed the code
     /// shown on it). Off: you may also allow an unverified Mac.
     var collabRequireSameRoom = true
@@ -364,6 +367,7 @@ struct Config: Codable, Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         collabAutoAcceptTrusted = decode(Bool.self, forKey: .collabAutoAcceptTrusted, default: collabAutoAcceptTrusted)
         collabShareSystemAudio = decode(Bool.self, forKey: .collabShareSystemAudio, default: collabShareSystemAudio)
+        collabAutoSyncRoomSpeakers = decode(Bool.self, forKey: .collabAutoSyncRoomSpeakers, default: collabAutoSyncRoomSpeakers)
         collabRequireSameRoom = decode(Bool.self, forKey: .collabRequireSameRoom, default: collabRequireSameRoom)
         ambientEnabled = decode(Bool.self, forKey: .ambientEnabled, default: ambientEnabled)
         ambientDeferOnBatteryThermal = decode(

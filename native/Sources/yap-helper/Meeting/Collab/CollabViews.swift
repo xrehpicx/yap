@@ -814,6 +814,15 @@ struct NearbySettingsSection: View {
             }
             .disabled(!store.config.collabEnabled)
 
+            Toggle(isOn: Binding(
+                get: { store.config.collabAutoSyncRoomSpeakers },
+                set: { on in store.updateConfig { $0.collabAutoSyncRoomSpeakers = on } }
+            )) {
+                Text("Auto-sync speakers in shared rooms")
+                Text("Shares names and voices only for people who spoke in that room.")
+            }
+            .disabled(!store.config.collabEnabled)
+
             if store.trustedPeers.isEmpty {
                 LabeledContent("Trusted Macs") {
                     Text("None yet").foregroundStyle(.secondary)

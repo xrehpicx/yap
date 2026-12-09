@@ -299,7 +299,8 @@ struct MeetingCollabSessionLayout {
     }
 
     /// Room participants with their Voice IDs from `voiceprints.json`: this Mac's own Voice ID for
-    /// the local device (falling back to a same-named local profile), and synced / same-named profiles for peers.
+    /// the local device (falling back to a same-named local profile), and for peers the profile
+    /// bound to their Mac (`linkedDeviceId`) plus synced / same-named profiles not bound elsewhere.
     func participants(voiceprintEntries entries: [SpeakerVoiceprintStore.Entry]) -> [MeetingMultiMicFusion.RoomParticipant] {
         var devices = collab.participants.map(\.deviceId)
         for t in roomTracks { if let o = t.ownerDeviceId, !devices.contains(o) { devices.append(o) } }
@@ -315,8 +316,13 @@ struct MeetingCollabSessionLayout {
                 }
             } else {
                 matches = entries.filter { e in
-                    !e.isSelfProfile && (e.name.caseInsensitiveCompare(name) == .orderedSame
-                        || e.samples.contains { $0.syncedFrom?.caseInsensitiveCompare(name) == .orderedSame })
+                    guard !e.isSelfProfile else { return false }
+                    if let linked = e.linkedDeviceId { return linked == device.lowercased() }
+                    // Room-shared samples name who *shared* them, not whose voice they are.
+                    return e.name.caseInsensitiveCompare(name) == .orderedSame
+                        || e.samples.contains {
+                            $0.source == nil && $0.syncedFrom?.caseInsensitiveCompare(name) == .orderedSame
+                        }
                 }
             }
             for e in matches where e.hasVoiceprint {

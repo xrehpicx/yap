@@ -115,6 +115,8 @@ final class CollabSessionManager: @unchecked Sendable {
         var shareSystemAudio = true
         var voiceCard: VoiceprintSyncCard?
         var serviceToken: String?
+        /// Share and apply who-spoke names and voice samples for finished room meetings.
+        var autoSyncRoomSpeakers = true
         /// Most samples (per channel, per receiver) sent in one tick beyond the live edge.
         var backfillBudgetSamples = 16_000 * 4
         var packageBytesPerTick = 1 << 20
@@ -268,6 +270,8 @@ final class CollabSessionManager: @unchecked Sendable {
     /// The host ended the room (or this Mac left it): stop local recording and await the package.
     var onRoomEnded: ((_ roomId: String) -> Void)?
     var onPackageImported: ((_ sessionId: String, MeetingTranscriptDocument) -> Void)?
+    /// A peer's room speaker cards renamed speakers in a finished room meeting on this Mac.
+    var onRoomSpeakersSynced: ((_ sessionId: String) -> Void)?
     /// Asks the network layer to dial a roster member (the standby, or a new host).
     var onNeedLink: ((CollabRosterEntry) -> Void)?
     /// Thread-safe: true while a local session is recording or finalizing (imports wait).
@@ -332,6 +336,10 @@ final class CollabSessionManager: @unchecked Sendable {
     private var mergeCheckedAt: [String: UInt64] = [:]
 
     private var voiceCards: [String: VoiceprintSyncCard] = [:]
+    /// roomId -> session ids holding that room's final transcript (room speaker auto-sync).
+    private var roomSpeakerSyncSessions: [String: Set<String>] = [:]
+    /// roomId -> the room's other Macs, kept after the catch-up ledger entry is gone.
+    private var roomSpeakerSyncPeers: [String: Set<String>] = [:]
     private var outgoing: [String: (offer: FinalPackageOffer, dir: URL)] = [:]
     private var transfers: [String: [String: [String: Int]]] = [:]
     private var incoming: [String: IncomingPackage] = [:]
@@ -381,8 +389,12 @@ final class CollabSessionManager: @unchecked Sendable {
         return levelsSnapshot
     }
 
-    func update(displayName: String? = nil, voiceCard: VoiceprintSyncCard?? = nil, shareSystemAudio: Bool? = nil, serviceToken: String?? = nil) {
+    func update(
+        displayName: String? = nil, voiceCard: VoiceprintSyncCard?? = nil, shareSystemAudio: Bool? = nil,
+        serviceToken: String?? = nil, autoSyncRoomSpeakers: Bool? = nil
+    ) {
         queue.async { [self] in
+            if let autoSyncRoomSpeakers { config.autoSyncRoomSpeakers = autoSyncRoomSpeakers }
             if let displayName { config.displayName = displayName }
             if let voiceCard { config.voiceCard = voiceCard }
             if let shareSystemAudio { config.shareSystemAudio = shareSystemAudio }
@@ -920,6 +932,8 @@ final class CollabSessionManager: @unchecked Sendable {
         case .finalPackageAck(let ack):
             if ack.imported { ledger.markDelivered(roomId: ack.roomId, to: id) }
             transfers[id]?[ack.packageId] = nil
+        case .roomSpeakerSync(let payload):
+            handleRoomSpeakerSync(payload, from: id)
         }
     }
 
@@ -1689,6 +1703,7 @@ final class CollabSessionManager: @unchecked Sendable {
         let roomId = state.roomId
         let outDir = config.storageDirectory.appendingPathComponent("outgoing", isDirectory: true)
             .appendingPathComponent(roomId, isDirectory: true)
+        prepareRoomSpeakerSyncLocked(sessionId: sessionId, roomId: roomId)
         do {
             let offer = try CollabFinalPackage.prepare(
                 sessionDir: dir, outgoingDir: outDir, roomId: roomId, hostDeviceId: me, hostEpoch: state.hostEpoch)
@@ -1733,6 +1748,7 @@ final class CollabSessionManager: @unchecked Sendable {
         }
         guard let pkg = outgoing[roomId] else { return }
         links[id]?.link.send(.room(.finalPackageOffer(pkg.offer)))
+        sendRoomSpeakerSync(roomId: roomId, to: id)
     }
 
     private func handleOffer(_ offer: FinalPackageOffer, from id: String, link: CollabRoomLink) {
@@ -1800,10 +1816,14 @@ final class CollabSessionManager: @unchecked Sendable {
             }
             let dir = config.meetingsRoot.appendingPathComponent(entry.sessionId, isDirectory: true)
             do {
-                let doc = try CollabFinalPackage.importPackage(offer: pkg.offer, stagingDir: importSource, into: dir, localDeviceId: me)
+                var doc = try CollabFinalPackage.importPackage(offer: pkg.offer, stagingDir: importSource, into: dir, localDeviceId: me)
+                roomSpeakerSyncPeers[pkg.offer.roomId, default: []].formUnion(entry.counterparts.keys)
                 ledger.remove(roomId: pkg.offer.roomId, kind: .awaitingPackage, sessionId: entry.sessionId)
                 importedAny = true
                 Log.info("collab room: upgraded session \(entry.sessionId.prefix(8)) to the room's final package")
+                if prepareRoomSpeakerSyncLocked(sessionId: entry.sessionId, roomId: pkg.offer.roomId) {
+                    doc = MeetingStore.loadTranscript(in: dir) ?? doc
+                }
                 let callback = onPackageImported
                 callbackQueue.async { callback?(entry.sessionId, doc) }
             } catch {
@@ -1831,6 +1851,82 @@ final class CollabSessionManager: @unchecked Sendable {
         }
         incoming[packageId] = nil
         links[pkg.from]?.link.send(.room(.finalPackageAck(ack)))
+        if importedAny { shareRoomSpeakerSync(roomId: pkg.offer.roomId) }
+    }
+
+    // MARK: - Room Speaker Auto-Sync
+
+    /// Session folders on this Mac that recorded `roomId`.
+    private func roomSpeakerSyncSessionIds(roomId: String) -> [String] {
+        var ids = roomSpeakerSyncSessions[roomId] ?? []
+        if let host = ledger.entry(roomId: roomId, kind: .hostPackage) { ids.insert(host.sessionId) }
+        for entry in ledger.entries(roomId: roomId, kind: .awaitingPackage) { ids.insert(entry.sessionId) }
+        return ids.sorted()
+    }
+
+    /// Another Mac from that room (current roster, or the room's catch-up counterparts).
+    private func isRoomCounterpart(_ id: String, roomId: String) -> Bool {
+        if roster?.roomId == roomId, isMember(id) { return true }
+        if roomSpeakerSyncPeers[roomId]?.contains(id) == true { return true }
+        if ledger.entry(roomId: roomId, kind: .hostPackage)?.counterparts[id] != nil { return true }
+        return ledger.entries(roomId: roomId, kind: .awaitingPackage).contains { $0.counterparts[id] != nil }
+    }
+
+    /// The room's final transcript is now on disk here: bind room Macs to profiles, work out this
+    /// Mac's cards, and apply what peers already sent. Returns true when the transcript changed.
+    @discardableResult
+    private func prepareRoomSpeakerSyncLocked(sessionId: String, roomId: String) -> Bool {
+        guard config.autoSyncRoomSpeakers else { return false }
+        roomSpeakerSyncSessions[roomId, default: []].insert(sessionId)
+        let dir = config.meetingsRoot.appendingPathComponent(sessionId, isDirectory: true)
+        let result = CollabRoomSpeakerSync.prepareLocal(
+            sessionDir: dir, roomId: roomId, localDeviceId: me, localDisplayName: config.displayName,
+            voiceprintRoot: config.meetingsRoot, autoSync: true)
+        if let payload = result.payload {
+            Log.info("collab room: sharing \(payload.cards.count) recognized speaker(s) for room \(roomId.prefix(8))")
+        }
+        return result.transcriptChanged
+    }
+
+    /// This Mac's cards (and, on the host, relays of everyone else's) to one room Mac.
+    private func sendRoomSpeakerSync(roomId: String, to id: String) {
+        guard config.autoSyncRoomSpeakers, let link = links[id]?.link else { return }
+        for sessionId in roomSpeakerSyncSessionIds(roomId: roomId) {
+            let dir = config.meetingsRoot.appendingPathComponent(sessionId, isDirectory: true)
+            guard let state = CollabRoomSpeakerSyncState.load(in: dir), state.ready else { continue }
+            for payload in state.payloads(for: id) { link.send(.room(.roomSpeakerSync(payload))) }
+            return
+        }
+    }
+
+    /// After importing the room package: send this Mac's cards to every connected room Mac.
+    private func shareRoomSpeakerSync(roomId: String) {
+        for id in links.keys.sorted() where isRoomCounterpart(id, roomId: roomId) {
+            sendRoomSpeakerSync(roomId: roomId, to: id)
+        }
+    }
+
+    private func handleRoomSpeakerSync(_ payload: CollabRoomSpeakerSyncPayload, from id: String) {
+        guard config.autoSyncRoomSpeakers, let clean = payload.sanitized(), clean.sourceDeviceId != me,
+              isRoomCounterpart(id, roomId: clean.roomId), isRoomCounterpart(clean.sourceDeviceId, roomId: clean.roomId)
+        else { return }
+        var changedSessions: [String] = []
+        // Folders still waiting for the room package only store it; it applies after the import.
+        for sessionId in roomSpeakerSyncSessionIds(roomId: clean.roomId) {
+            let dir = config.meetingsRoot.appendingPathComponent(sessionId, isDirectory: true)
+            let outcome = CollabRoomSpeakerSync.receive(
+                clean, sessionDir: dir, localDeviceId: me, voiceprintRoot: config.meetingsRoot, autoSync: true)
+            if case .applied(let r) = outcome, !r.renamed.isEmpty { changedSessions.append(sessionId) }
+        }
+        // The host relays each Mac's cards to the rest of the room.
+        if clean.sourceDeviceId == id, ledger.entry(roomId: clean.roomId, kind: .hostPackage) != nil {
+            for (other, ls) in links where other != id && isRoomCounterpart(other, roomId: clean.roomId) {
+                ls.link.send(.room(.roomSpeakerSync(clean)))
+            }
+        }
+        guard !changedSessions.isEmpty else { return }
+        let callback = onRoomSpeakersSynced
+        callbackQueue.async { for sessionId in changedSessions { callback?(sessionId) } }
     }
 
     private func pumpTransfers() {
