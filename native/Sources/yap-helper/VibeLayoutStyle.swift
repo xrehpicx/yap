@@ -45,20 +45,32 @@ enum VibePalette {
 
     static func paper(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.075, green: 0.075, blue: 0.082) // #131315
-            : Color(red: 0.969, green: 0.953, blue: 0.918) // #F7F3EA
+            ? Color.clear
+            : Color.clear
     }
 
     static func warmPane(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.086, green: 0.082, blue: 0.078) // #161514
-            : Color(red: 0.949, green: 0.929, blue: 0.886) // #F2EDE2
+            ? Color.white.opacity(0.032)
+            : Color.black.opacity(0.028)
     }
 
     static func panel(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.086, green: 0.086, blue: 0.094) // #161618
-            : Color(red: 0.949, green: 0.929, blue: 0.890) // #F2EDE3
+            ? Color.black.opacity(0.10)
+            : Color.black.opacity(0.025)
+    }
+
+    static func popoverSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(white: 0.125)
+            : Color(red: 0.969, green: 0.953, blue: 0.918)
+    }
+
+    static func miniatureBackdrop(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(white: 0.11)
+            : Color(red: 0.969, green: 0.953, blue: 0.918)
     }
 
     static func ink(_ scheme: ColorScheme, opacity: Double = 1.0) -> Color {
@@ -213,7 +225,7 @@ private struct VibeLayoutMiniature: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         ZStack {
-            shape.fill(VibePalette.paper(scheme))
+            shape.fill(VibePalette.miniatureBackdrop(scheme))
             content
                 .padding(8)
         }
@@ -597,7 +609,7 @@ struct VibeHowItWorksPopover: View {
         }
         .padding(16)
         .frame(width: 368)
-        .background(VibePalette.paper(scheme))
+        .background(VibePalette.popoverSurface(scheme))
         .onAppear {
             guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
