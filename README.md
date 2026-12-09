@@ -6,7 +6,12 @@
 
 <p align="center">
   Hold a key, talk, let go. Your words land where you are typing.<br>
-  Local dictation for macOS, transcribed in about 50 ms on your Mac's Neural Engine.
+  Local ~50 ms dictation and bot-free Zoom, Meet &amp; Teams meeting notes on your Mac's Neural Engine.
+</p>
+
+<p align="center">
+  <a href="https://yap.raj.how"><strong>Website &amp; Demo Video (yap.raj.how)</strong></a> ·
+  <a href="https://github.com/xrehpicx/yap/releases/latest"><strong>Download DMG (v0.1.30)</strong></a>
 </p>
 
 <p align="center">
@@ -19,18 +24,20 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
   <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-lightgrey">
+  <a href="https://yap.raj.how"><img alt="Website" src="https://img.shields.io/badge/website-yap.raj.how-ff5a1f"></a>
 </p>
 
 <p align="center">
   <img src="docs/images/art-hero.png" width="880" alt="Hold fn, talk, let go: the sentence appears in the message you were writing">
 </p>
 
-- **Local.** Audio and screen context are processed on your Mac. The only network request is the one-time speech model download.
-- **Fast.** Fluid Speech Pro / NVIDIA Parakeet on Apple's Neural Engine transcribes short takes in ~50 ms on Apple Silicon, followed by a bundled 65M int8 Core ML formatter.
-- **Goes where you type.** Pastes into the focused text field, or copies to the clipboard when nothing editable has focus.
-- **Knows your screen.** Names, file paths, and ticket IDs visible in your front window (`Supabase`, `RE-727`, `FormatterTests.swift`) come out spelled right, and Yap can learn from quick corrections you make after pasting.
+- **100% local.** Audio and screen context stay on your Mac. The only network request is the one-time speech model download—turn Wi-Fi off afterward to verify.
+- **~50 ms on Apple's Neural Engine.** Fluid Speech Pro / NVIDIA Parakeet on Core ML transcribes short takes in ~50 ms on Apple Silicon, followed by a bundled 65M int8 Core ML tagger and 22M self-repair model.
+- **Bot-free meeting notes.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice sound/mood cues, and structured notes) with no bot joining the call.
+- **Knows your screen.** Names, file paths, and ticket IDs visible in your front window (`Supabase`, `RE-727`, `FormatterTests.swift`) come out spelled right, verified acoustically against your voice.
 - **Tidy output.** Filler words, stutters, and false starts are cleaned up; long takes split into paragraphs; spoken lists, emails, and developer code spans format cleanly.
-- **Free and open source.** App code is licensed under Apache 2.0.
+- **Built for developers & agents.** CLI (`yap`), Auto-Send for Claude Code / Cursor / Slack, local event hooks, dynamic per-meeting agent UI panels, and local Read Aloud (`yap speak`).
+- **Free and open source.** Native Swift + Core ML under Apache 2.0. No account, no subscription, no telemetry.
 
 ## Install
 
@@ -38,7 +45,7 @@ Requires macOS 14+ on Apple Silicon.
 
 ### Download the macOS app (recommended)
 
-Grab the latest signed and Apple-notarized Apple Silicon DMG from [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.14-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
+Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.30-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
 
 The DMG bundles both the 65M Core ML formatting tagger and the 22M uncued sentence self-repair model inside `Yap.app`. On first launch, Yap downloads the default speech model (**Fluid Speech Pro**, ~652 MB, 25 European languages) and asks for two permissions:
 
@@ -100,7 +107,16 @@ Identifiers are matched by their letters and digits: with `RE-727` or `python3` 
 
 Everyday words are only replaced when the audio strongly suggests it: "refactor" stays "refactor" even with React on screen, while "change lock" becomes changelog. Reading the screen happens while you talk, so dictations with nothing to correct are exactly as fast as before; a dictation that does get a correction takes about 150 ms longer. The screen text stays in memory and is never stored or logged.
 
-Words you always want recognised, whatever is on screen: `yap config set vocabulary '["xrehpicx", "Priya"]'`. Turn screen reading off with **Use Screen Context** in the menu bar or `yap config set screenContext false`. The first time it is used, Yap downloads the small model it needs (106 MB).
+Words you always want recognised, whatever is on screen: `yap config set vocabulary '["xrehpicx", "Pooja"]'`. Turn screen reading off with **Use Screen Context** in the menu bar or `yap config set screenContext false`. The first time it is used, Yap downloads the small model it needs (106 MB).
+
+## Meeting notes (no bot)
+
+Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your Mac—capturing your mic and system audio on separate channels without inviting a bot into the meeting.
+
+- **LocalVQE voice isolation & CAM++ speaker stitching** keep multi-speaker timelines clean and searchable.
+- **SenseVoice sound & mood cues** annotate the zoomable timeline alongside your structured notes.
+- **Per-meeting agent panels & local event hooks** let coding agents (Claude Code, Codex, custom scripts) read local transcripts and render structured panels inside Yap.
+- **Also included:** Read Aloud (`yap speak`), Nearby Rooms for local peer-to-peer rooms, and Ambient capture.
 
 ## Formatting
 
