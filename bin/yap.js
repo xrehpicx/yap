@@ -114,6 +114,8 @@ Usage: yap <command>
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
   hook <subcommand>        Run local commands when meetings and dictations happen (approved in Yap)
                            (list | add | remove | enable | disable | on | off | test | logs)
+  loops [list|complete|reopen|dismiss <id>]
+                           List the open loops Yap heard you commit to, or check one off
   skill <subcommand>       Install or inspect the Yap SKILL.md across detected coding agents
                            (status | install [--agent <id>] [--force] | uninstall [--agent <id>])
   download [model]         Download a model ahead of time
@@ -844,6 +846,9 @@ const USAGE_HOOK = `Usage: yap hook <subcommand>
       [--name "…"] [--timeout <sec>] [--cwd <dir>] [--env KEY=VAL …]
       [--min-duration <sec>] [--min-words <n>] [--app <bundle-id> …] [--panel <panel-id> …]
       [--created-by <agent>] [--allow-when-history-off] [--disabled] [--replace]
+      [--action notify|hud|speak|annotate|open …] [--allow-ambient-text] [--cooldown <sec>]
+      [--kind <kind> …] [--speaker <name> …] [--min-confidence <0-1>] [--exclude-unsure]
+      [--source ambient|meeting|collab|dictation …] [--hours <from>-<to>]
   remove <id>
   enable <id> | disable <id>
   on | off                              Turn every hook on or off
@@ -851,7 +856,11 @@ const USAGE_HOOK = `Usage: yap hook <subcommand>
   logs [--limit <n>] [--hook <id>] [--json]
 
 Events: meeting.started, meeting.stopped, meeting.finalized, meeting.moment_added,
-        meeting.notes_updated, ambient.episode_finalized, dictation.completed, meeting.todo_toggled
+        meeting.notes_updated, ambient.episode_finalized, dictation.completed, meeting.todo_toggled,
+        open_loop.changed, ambient.alert, voice.command, dictation.analyzed, privacy.forgotten
+
+Hooks with --action may answer with one stdout line {"yap": 1, "notify": {…}, "hud": {…}, "speak": "…",
+"annotate": {"contextSummary": "…"}, "open": "https://…"}; Yap applies only the approved actions.
 
 New hooks never run until you approve them in Yap → Settings → Agents → Event Hooks.`
 
@@ -911,6 +920,10 @@ async function hook(args) {
       if (result.stdout) console.log(`\n--- stdout\n${result.stdout.trimEnd()}`)
       if (result.stderr) console.log(`\n--- stderr\n${result.stderr.trimEnd()}`)
       if (result.diagnosticHint) console.log(`\n${result.diagnosticHint}`)
+      if (result.response) {
+        const applied = result.response.wouldApply?.length ? result.response.wouldApply.join(', ') : 'nothing (not approved for these actions)'
+        console.log(`\nResponse asked for ${result.response.requested.join(', ')}; a real run would apply ${applied}.`)
+      }
       if (result.approvalStatus !== 'approved') {
         console.log('\nNote: this hook is not approved yet, so Yap will not run it on real events.')
       }
@@ -929,6 +942,37 @@ async function hook(args) {
       break
     }
   }
+}
+
+const USAGE_LOOPS = `Usage: yap loops <subcommand>
+
+  list [--all] [--limit <n>] [--json]   Open loops (commitments Yap heard you make); --all adds done ones
+  complete <id>                         Check one off (an unambiguous id prefix is enough)
+  reopen <id>                           Mark it open again
+  dismiss <id>                          Remove it for good (never re-added)`
+
+/** `yap loops …`: open loops from meetings and ambient. */
+async function loops(args) {
+  const json = args.includes('--json')
+  const pass = args.filter((a) => a !== '--json')
+  const [sub = 'list', ...rest] = pass
+  if (sub === 'help' || sub === '--help' || sub === '-h') return console.log(USAGE_LOOPS)
+  const known = ['list', 'ls', 'complete', 'done', 'reopen', 'dismiss']
+  if (!known.includes(sub)) die(`unknown loops subcommand "${sub}".\n\n${USAGE_LOOPS}`)
+  const result = helperJSON(['loops', sub, ...rest], { quiet: json })
+  if (json) return console.log(JSON.stringify(result, null, 2))
+  if (sub === 'list' || sub === 'ls') {
+    const items = result.loops ?? []
+    if (items.length === 0) return console.log('No open loops.')
+    for (const l of items) {
+      const mark = l.completed ? '✓' : '○'
+      const who = l.withSpeaker ? ` · with ${l.withSpeaker}` : ''
+      console.log(`  ${mark} ${l.text}`)
+      console.log(`      ${l.id} · ${l.sessionTitle}${who}`)
+    }
+    return
+  }
+  console.log(result.message || `${result.change}: ${result.id}`)
 }
 
 function history(args) {
@@ -1089,6 +1133,10 @@ switch (command) {
   case 'hook':
   case 'hooks':
     await hook(args)
+    break
+  case 'loops':
+  case 'loop':
+    await loops(args)
     break
   case 'skill':
   case 'skills': {

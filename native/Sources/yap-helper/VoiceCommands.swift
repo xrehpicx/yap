@@ -13,6 +13,8 @@ struct VoiceCommandRule: Codable, Equatable, Identifiable, Sendable {
         case selectAll = "select_all"
         case clearField = "clear_field"
         case keyCombo = "shortcut"
+        /// Fires the `voice.command` event hook (off the main thread, after the paste). No keys.
+        case hook = "hook"
 
         var label: String {
             switch self {
@@ -23,6 +25,7 @@ struct VoiceCommandRule: Codable, Equatable, Identifiable, Sendable {
             case .selectAll: return "Select All (⌘A)"
             case .clearField: return "Clear Field (⌘A + ⌫)"
             case .keyCombo: return "Custom Shortcut"
+            case .hook: return "Run Event Hook"
             }
         }
 
@@ -35,6 +38,7 @@ struct VoiceCommandRule: Codable, Equatable, Identifiable, Sendable {
             case .selectAll: return "Selected All"
             case .clearField: return "Cleared"
             case .keyCombo: return "Ran Shortcut"
+            case .hook: return "Sent to Hook"
             }
         }
 
@@ -46,6 +50,7 @@ struct VoiceCommandRule: Codable, Equatable, Identifiable, Sendable {
             case .selectAll: return "selection.pin.in.out"
             case .clearField: return "delete.left"
             case .keyCombo: return "command"
+            case .hook: return "bolt.horizontal"
             }
         }
 
@@ -53,7 +58,7 @@ struct VoiceCommandRule: Codable, Equatable, Identifiable, Sendable {
         var suppressesTrailingSpace: Bool {
             switch self {
             case .pressReturn, .pressCmdReturn, .keyCombo: return true
-            case .undo, .copy, .selectAll, .clearField: return false
+            case .undo, .copy, .selectAll, .clearField, .hook: return false
             }
         }
     }
@@ -116,6 +121,9 @@ struct PostPasteAction: Equatable, Sendable {
     }
 
     static let pressReturn = PostPasteAction(action: .pressReturn)
+
+    /// True when dispatching this presses keys (everything except `.hook`).
+    var sendsKeys: Bool { action != .hook }
 }
 
 /// Matches enabled trailing `VoiceCommandRule` phrases at the end of a dictation take, stripping

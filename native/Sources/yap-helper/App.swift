@@ -66,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var panelWatchCancellable: AnyCancellable?
     private var windowIsOpen = false
     private var lastSelectedMeetingIdForHooks: String?
+    /// Open-loop ids already seen, so an ingest can tell which loops are new (`open_loop.changed`).
+    private var knownOpenLoopIds: Set<String>?
     /// How long `meeting.finalized` waits for an auto-title before firing anyway.
     private static let hookTitleWaitSeconds: TimeInterval = 15
 
@@ -2081,8 +2083,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let body = matched?.remainingText ?? formatted
         let replaced = body.isEmpty ? "" : applyReplacements(to: body)
 
-        let voiceAction = matched.map {
-            PostPasteAction(action: $0.rule.action, shortcut: $0.rule.shortcut, phrase: $0.rule.phrase)
+        // A `.hook` rule presses no keys: it fires `voice.command` after delivery instead.
+        let voiceAction = matched.flatMap {
+            $0.rule.action == .hook
+                ? nil : PostPasteAction(action: $0.rule.action, shortcut: $0.rule.shortcut, phrase: $0.rule.phrase)
         }
         let effectiveAction: PostPasteAction? = voiceAction ?? (config.sendsReturn(in: sendBundleID) ? .pressReturn : nil)
         let suppressesTrailing = effectiveAction?.action.suppressesTrailingSpace ?? false
@@ -2130,6 +2134,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let prepared = preparedDelivery
         preparedDelivery = nil
         capturedInsertionContext = nil
+
+        // A hook phrase said on its own: nothing to paste, just hand it to the hook.
+        if text.isEmpty, let matchedRule, matchedRule.action == .hook {
+            Inserter.disarm(prepared)
+            emitVoiceCommand(
+                rule: matchedRule, remainingText: "",
+                appBundleID: targetFocus?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                delivered: false)
+            if config.hud {
+                hud.flash(symbol: matchedRule.action.hudSymbol, matchedRule.action.hudTitle, detail: matchedRule.phrase, for: 1.5)
+            }
+            return
+        }
 
         // Standalone voice command (e.g. user only said "send message" or "undo that"):
         // execute the action directly without pasting empty text.
@@ -2210,31 +2227,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 delivery: delivery.rawValue, telemetry: enriched)
         }
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
-        if let entryAt = historyTimestamp,
+        // `dictation.analyzed` fires from the same detached task, after the tags land.
+        let analyzedHook = hookEngine.wantsEvent(.dictationAnalyzed, historyEnabled: config.history)
+        if historyTimestamp != nil || analyzedHook,
            audioForMood != nil || rawSegmentsForMood != nil
         {
+            let entryAt = historyTimestamp
             let preResampled = audioForMood
             let rawSegs = rawSegmentsForMood
             let entryText = text
             let hasSenseVoice = MeetingEmotionAnalyzer.isModelCached
+            let engine = hookEngine
+            let analyzedApp = sendBundleID
             Task.detached(priority: .utility) { [weak self] in
                 let samples = preResampled ?? rawSegs.map { Recorder.resample($0) } ?? []
                 guard !samples.isEmpty else { return }
                 let moodTag = hasSenseVoice ? await MeetingEmotionAnalyzer.shared.classifyClip(samples) : nil
                 let speakerCheck = await DictationSpeakerVerifier.shared.verify(samples16k: samples)
-                guard moodTag != nil || speakerCheck != nil else { return }
-                History.updateTags(
-                    at: entryAt,
-                    text: entryText,
-                    emotion: moodTag?.emotion.rawValue,
-                    score: moodTag.map { Double($0.score) },
-                    speaker: speakerCheck?.speakerName,
-                    isYou: speakerCheck?.isYou
-                )
-                await MainActor.run { [weak self] in
-                    if self?.windowController?.isVisible == true {
-                        self?.store?.reloadHistory()
+                if let entryAt, moodTag != nil || speakerCheck != nil {
+                    History.updateTags(
+                        at: entryAt,
+                        text: entryText,
+                        emotion: moodTag?.emotion.rawValue,
+                        score: moodTag.map { Double($0.score) },
+                        speaker: speakerCheck?.speakerName,
+                        isYou: speakerCheck?.isYou
+                    )
+                    await MainActor.run { [weak self] in
+                        if self?.windowController?.isVisible == true {
+                            self?.store?.reloadHistory()
+                        }
                     }
+                }
+                if analyzedHook {
+                    engine.emit(
+                        .dictationAnalyzed(
+                            historyAt: entryAt, text: entryText, appBundleID: analyzedApp,
+                            emotion: moodTag?.emotion.rawValue, emotionScore: moodTag.map { Double($0.score) },
+                            isYou: speakerCheck?.isYou,
+                            otherSpeaker: speakerCheck?.isYou == false ? speakerCheck?.speakerName : nil, sent: sent))
                 }
             }
         }
@@ -2264,6 +2295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
         noteLearnedRulesApplied(trace.learned.appliedRuleIDs)
+        if let matchedRule, matchedRule.action == .hook {
+            emitVoiceCommand(
+                rule: matchedRule, remainingText: text, appBundleID: sendBundleID,
+                delivered: delivery == .pasted || delivery == .pastedAndCopied || delivery == .probing)
+        }
         // One cached Bool on the hot path; the payload is built off-main after the paste.
         if hookEngine.hasApprovedDictationHooks {
             let engine = hookEngine
@@ -2274,6 +2310,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         text: text, appBundleID: sendBundleID, delivery: deliveryName, audioSeconds: audioSeconds,
                         sent: sent))
             }
+        }
+    }
+
+    /// `voice.command`: built and emitted off the main thread, after the paste.
+    private func emitVoiceCommand(rule: VoiceCommandRule, remainingText: String, appBundleID: String?, delivered: Bool) {
+        guard hookEngine.wantsEvent(.voiceCommand, historyEnabled: config.history) else {
+            Log.info("voice command \"\(rule.phrase)\" → hook (no approved hook listens)")
+            return
+        }
+        let engine = hookEngine
+        DispatchQueue.global(qos: .utility).async {
+            engine.emit(.voiceCommand(rule: rule, remainingText: remainingText, appBundleID: appBundleID, delivered: delivered))
         }
     }
 
@@ -3169,6 +3217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.onAmbientAlert = { [weak self] event in
             DispatchQueue.main.async {
                 guard let self else { return }
+                if self.hookEngine.hasActiveSubscriber(for: .ambientAlert) {
+                    self.hookEngine.emit(.ambientAlert(event))
+                }
                 if self.config.hud {
                     self.hud.flash(symbol: event.symbol, event.title, detail: event.detail, for: 5.0)
                 }
@@ -3179,8 +3230,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         ambientController.onOpenLoopsUpdated = { [weak self] loops in
             DispatchQueue.main.async {
-                self?.store?.openLoops = loops
+                self?.openLoopsDidUpdate(loops)
             }
+        }
+        ambientController.onForgotten = { [weak self] receipt in
+            guard let self, self.hookEngine.hasActiveSubscriber(for: .privacyForgotten) else { return }
+            self.hookEngine.emit(
+                .privacyForgotten(
+                    sessionIds: receipt.sessionIds, loopIds: receipt.loopIds, window: receipt.window, at: receipt.at))
         }
         ambientController.onCuesUpdated = { [weak self] cues in
             DispatchQueue.main.async {
@@ -3384,6 +3441,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             : "Permanently removed \(count) ambient episode(s) (\(window.label))."
                         reply(MeetingIPCResponse(ok: true, sessionId: nil, message: msg, error: nil))
                     }
+                case "loops-complete", "loops-reopen", "loops-dismiss":
+                    let change: OpenLoopChange = req.command == "loops-complete"
+                        ? .completed : (req.command == "loops-reopen" ? .reopened : .dismissed)
+                    guard let id = req.loopId,
+                          let loop = self.applyOpenLoopChange(id: id, change: change, depth: req.hookDepth ?? 0)
+                    else {
+                        reply(MeetingIPCResponse(
+                            ok: false, sessionId: nil, message: nil, error: "No open loop \"\(req.loopId ?? "")\"."))
+                        return
+                    }
+                    reply(MeetingIPCResponse(
+                        ok: true, sessionId: loop.sessionId, message: "\(change.rawValue): \(loop.text)", error: nil))
                 case "ambient-status":
                     let snap = self.ambientController.snapshot
                     let routePart = snap.routeReason.isEmpty ? "" : " · \(snap.routeReason)"
@@ -3916,6 +3985,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let store = self?.store, store.hooksSnapshot != snapshot else { return }
             store.hooksSnapshot = snapshot
         }
+        setupHookActions()
+        knownOpenLoopIds = Set(store.openLoops.map(\.id))
+        store.onOpenLoopChanged = { [weak self] loop, change in
+            guard let self else { return }
+            self.knownOpenLoopIds = Set(self.store?.openLoops.map(\.id) ?? [])
+            self.emitOpenLoopChanges([(loop, change)])
+        }
         hookEngine.start(hooksEnabled: config.hooksEnabled, historyEnabled: config.history)
         let report: (Error?) -> Void = { [weak self] error in
             self?.store?.hookActionError = error?.localizedDescription
@@ -3971,6 +4047,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    /// What approved, actionable hooks may do (`{"yap": 1, …}` responses), all on the main queue.
+    private func setupHookActions() {
+        hookEngine.onNotify = { notify, origin in
+            HookActionPresenter.postNotification(notify, origin: origin)
+        }
+        hookEngine.onHUD = { [weak self] hud, _ in
+            guard let self, self.config.hud, self.phase.isIdle, !self.speaker.isSpeaking else { return }
+            self.hud.flash(symbol: "bolt.horizontal.fill", hud.title, detail: hud.detail, for: hud.seconds)
+        }
+        hookEngine.onSpeak = { [weak self] text, origin in
+            // The audio check is a CoreAudio query: keep it off the main thread.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let otherAudio = HookActionPresenter.isOtherAudioPlaying
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let blocker: String? =
+                        !self.phase.isIdle ? "dictating"
+                        : self.speaker.isSpeaking ? "already speaking"
+                        : self.meetingController.isRecording ? "recording a meeting"
+                        : otherAudio ? "audio is playing" : nil
+                    if let blocker {
+                        Log.info("hook \(origin.hookId): speak suppressed (\(blocker))")
+                        return
+                    }
+                    self.speaker.speak(text, mode: .verbatim, voice: SpeakOptions.fromConfig(self.config))
+                }
+            }
+        }
+        hookEngine.onAnnotateOpenLoop = { [weak self] loopId, summary, _ in
+            self?.notesIOQueue.async {
+                guard let updated = AmbientOpenLoopStore.setContextSummary(id: loopId, summary: summary) else { return }
+                DispatchQueue.main.async { self?.store?.openLoops = updated }
+            }
+        }
+        hookEngine.onOpenURL = { url, _ in
+            HookActionPresenter.openURL(url)
+        }
+    }
+
+    /// Every ingest lands here: publishes the list, fires `open_loop.changed` (created) for new
+    /// loops, and lets the warm on-device model make vague ones self-contained.
+    private func openLoopsDidUpdate(_ loops: [AmbientOpenLoop]) {
+        let previous = knownOpenLoopIds ?? Set(store?.openLoops.map(\.id) ?? [])
+        store?.openLoops = loops
+        knownOpenLoopIds = Set(loops.map(\.id))
+        let created = OpenLoopHookBridge.createdLoops(previousIds: previous, current: loops)
+        guard !created.isEmpty else { return }
+        emitOpenLoopChanges(created.map { ($0, .created) })
+        OpenLoopContextResolver.shared.enqueue(created) { [weak self] updated in
+            self?.store?.openLoops = updated
+        }
+    }
+
+    private func emitOpenLoopChanges(_ changes: [(AmbientOpenLoop, OpenLoopChange)], depth: Int = 0) {
+        guard !changes.isEmpty, hookEngine.hasActiveSubscriber(for: .openLoopChanged) else { return }
+        let engine = hookEngine
+        let items = changes.map { (loop: $0.0, change: $0.1) }
+        notesIOQueue.async {
+            for event in OpenLoopHookBridge.events(for: items, depth: depth) { engine.emit(event) }
+        }
+    }
+
+    /// Completes, reopens, or dismisses a loop for `yap loops …`. Returns the loop, or nil when
+    /// there is no loop with that id.
+    private func applyOpenLoopChange(id: String, change: OpenLoopChange, depth: Int) -> AmbientOpenLoop? {
+        guard let loop = AmbientOpenLoopStore.load().first(where: { $0.id == id }) else { return nil }
+        let updated: [AmbientOpenLoop]
+        var subject = loop
+        switch change {
+        case .completed, .reopened:
+            updated = AmbientOpenLoopStore.setCompleted(id: id, completed: change == .completed)
+            subject = updated.first(where: { $0.id == id }) ?? loop
+        case .dismissed:
+            updated = AmbientOpenLoopStore.delete(id: id)
+        case .created:
+            return nil
+        }
+        store?.openLoops = updated
+        knownOpenLoopIds = Set(updated.map(\.id))
+        emitOpenLoopChanges([(subject, change)], depth: depth)
+        return subject
+    }
+
     private func selectedMeetingChangedForHooks() {
         let current = store?.selectedMeetingId
         if let previous = lastSelectedMeetingIdForHooks, previous != current {
@@ -4024,7 +4183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 )
                 let updated = AmbientOpenLoopStore.ingest(document: docCopy, youAliases: selfAliases)
                 DispatchQueue.main.async {
-                    self?.store?.openLoops = updated
+                    self?.openLoopsDidUpdate(updated)
                 }
             }
         }

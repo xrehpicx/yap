@@ -11,6 +11,8 @@ struct HookProcessRequest: Sendable {
     var killGraceSeconds: Double = 2
     /// Max bytes kept from stdout / stderr.
     var snippetBytes: Int = 2048
+    /// Max bytes kept from the end of stdout for the response line.
+    var tailBytes: Int = 8192
 }
 
 struct HookProcessResult: Equatable, Sendable {
@@ -22,6 +24,8 @@ struct HookProcessResult: Equatable, Sendable {
     var stderr: String
     var stdoutTruncated: Bool
     var launchError: String?
+    /// The last `HookProcessRequest.tailBytes` of stdout, where a `{"yap": 1, …}` response lives.
+    var stdoutTail: String = ""
 }
 
 protocol HookProcessRunning: Sendable {
@@ -175,9 +179,10 @@ struct PosixHookProcessRunner: HookProcessRunning {
         }
         let (out, outTruncated) = Self.readSnippet(outPath, limit: request.snippetBytes, fromEnd: false)
         let (err, _) = Self.readSnippet(errPath, limit: request.snippetBytes, fromEnd: true)
+        let tail = outTruncated ? Self.readSnippet(outPath, limit: request.tailBytes, fromEnd: true).0 : out
         return HookProcessResult(
             exitCode: exitCode, terminatingSignal: termSignal, timedOut: timedOut, durationMs: elapsedMs(),
-            stdout: out, stderr: err, stdoutTruncated: outTruncated, launchError: nil)
+            stdout: out, stderr: err, stdoutTruncated: outTruncated, launchError: nil, stdoutTail: tail)
     }
 
     /// Reads at most `limit` bytes (head or tail) and trims to a whole UTF-8 boundary.

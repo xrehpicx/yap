@@ -212,6 +212,9 @@ enum Inserter {
             }
             postKey(stroke.keyCode, flags: stroke.flags)
             return true
+        case .hook:
+            // Event hooks are dispatched by the app after delivery; nothing to type.
+            return false
         }
     }
 

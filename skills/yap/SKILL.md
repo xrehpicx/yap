@@ -169,6 +169,11 @@ Yap can run a local command when a meeting starts, stops, or is ready, when a mo
 | `ambient.episode_finalized` | An Always-On Ambient episode closes. Separate from `meeting.finalized`. |
 | `dictation.completed` | A dictation was delivered. Includes the text; skipped when history is off unless the hook opts in. |
 | `meeting.todo_toggled` | The user ticked or unticked a checklist item in an agent panel. |
+| `open_loop.changed` | An open loop (a commitment the user made) was `created`, `completed`, `reopened`, or `dismissed`. Context lines from ambient sessions only with `--allow-ambient-text`. |
+| `ambient.alert` | A room sound (`room_sound`: door knock, phone ring, …) or someone calling the user's name (`name_call`). The snippet only with `--allow-ambient-text`. |
+| `voice.command` | The user ended a dictation with a voice-command phrase whose action is **Run Event Hook** (`ruleId`, `phrase`, `remainingText`). |
+| `dictation.analyzed` | Mood and Voice ID tags for a dictation are ready (after the paste, never slowing it down). |
+| `privacy.forgotten` | The user used Ambient Forget. Carries only the erased `sessionIds` / `loopIds`: delete anything you derived from them. |
 
 Register a hook (always use an absolute path or a command on your `PATH`; the caller's `PATH` is captured automatically):
 
@@ -182,9 +187,15 @@ yap hook list
 yap hook logs --limit 10
 ```
 
-Other flags: `--event` (repeatable), `--timeout <sec>` (default 600, max 1800; dictation 10/60), `--cwd <dir>`, `--env KEY=VAL`, `--min-words <n>`, `--app <bundle-id>` (dictation), `--panel <panel-id>` (to-dos), `--allow-when-history-off`, `--disabled`, `--replace`. Also `yap hook remove|enable|disable <id>` and `yap hook on|off`.
+Other flags: `--event` (repeatable), `--timeout <sec>` (default 600, max 1800; dictation 10/60), `--cwd <dir>`, `--env KEY=VAL`, `--min-words <n>`, `--app <bundle-id>` (dictation), `--panel <panel-id>` (to-dos), `--allow-when-history-off`, `--disabled`, `--replace`, `--cooldown <sec>` (per hook and alert/loop), and filters `--kind <kind>` (alert kind or sound label, voice-command rule id, loop change), `--speaker <name>`, `--min-confidence <0-1>`, `--exclude-unsure`, `--source ambient|meeting|collab|dictation`, `--hours 23-6` (local hours, wraps midnight). Also `yap hook remove|enable|disable <id>` and `yap hook on|off`.
 
-**Approval:** a new hook (or one whose command, events, env, working directory, or filters changed) is *pending* and never runs until the user clicks **Approve** in Yap → Settings → Agents → Event Hooks. Tell the user to do that after adding one. Hooks live in `~/.config/yap/hooks.json`; manage them with `yap hook`, not by editing the file.
+**Responses (actions):** a hook added with `--action notify|hud|speak|annotate|open` (repeatable) may print one line on stdout, last, after exiting 0:
+`{"yap": 1, "notify": {"title": "…", "body": "…", "actions": [{"label": "Copy", "copy": "…"}, {"label": "Open", "open": "https://…"}]}, "hud": {"title": "…", "detail": "…", "seconds": 4}, "speak": "…", "annotate": {"contextSummary": "…"}, "open": "obsidian://…"}`
+Yap applies only the parts the user approved: text is capped at 280 characters, links must be `https:`, `obsidian:`, `things:`, `raycast:`, `shortcuts:`, or `x-yap:`, `speak` is skipped while the user dictates, listens, records, or plays audio (and at most once per 2 minutes), and `annotate` only writes the summary onto the open loop the event was about. `yap hook test <id>` shows what a response would do without doing it.
+
+**Open loops:** `yap loops list [--all] [--json]`, `yap loops complete|reopen|dismiss <id>` (each fires `open_loop.changed`).
+
+**Approval:** a new hook (or one whose command, events, env, working directory, filters, actions, cooldown, or ambient-text permission changed) is *pending* and never runs until the user clicks **Approve** in Yap → Settings → Agents → Event Hooks. Tell the user to do that after adding one. Hooks live in `~/.config/yap/hooks.json`; manage them with `yap hook`, not by editing the file.
 
 **What a hook receives:**
 - stdin: one JSON object, under 8 KB, with paths and ids rather than whole transcripts:

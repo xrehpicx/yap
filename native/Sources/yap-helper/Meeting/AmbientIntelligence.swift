@@ -17,6 +17,14 @@ struct AmbientAlertEvent: Equatable, Sendable {
     let at: Date
     /// Classifier confidence (0…1) for room sounds; nil for name calls.
     var confidence: Double? = nil
+    /// Sound label (`Door knock`) for room sounds.
+    var label: String? = nil
+    /// Who called the user's name, for name calls.
+    var caller: String? = nil
+    /// The clipped turn that called the name (ambient text: hooks see it only when opted in).
+    var snippet: String? = nil
+    /// The ambient episode it was heard in, when one was open.
+    var sessionId: String? = nil
 }
 
 /// Watches live ambient mic audio for high-signal room alerts (door knocks, phone rings, alarms,
@@ -106,7 +114,8 @@ final class AmbientRoomAwareness: @unchecked Sendable {
             title: meta.title,
             detail: "Heard in room · \(Int((best.confidence * 100).rounded()))%",
             at: now,
-            confidence: Double(best.confidence)
+            confidence: Double(best.confidence),
+            label: best.label
         )
     }
 
@@ -152,7 +161,9 @@ final class AmbientRoomAwareness: @unchecked Sendable {
                 symbol: "person.wave.2.fill",
                 title: "\(caller) called your name",
                 detail: "“\(clipped)”",
-                at: now
+                at: now,
+                caller: caller,
+                snippet: clipped
             )
         }
         return nil
@@ -208,6 +219,12 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
     var contextSummary: String? = nil
     /// The turns around the commitment: up to two before, the commitment itself, one after.
     var contextLines: [ContextLine]? = nil
+    /// The extractor's wording, kept when the on-device model rewrote `text` into a
+    /// self-contained action, so re-extraction still recognises (and dismissals still cover) it.
+    var originalText: String? = nil
+
+    /// The wording re-extraction produces for this loop.
+    var extractedText: String { originalText ?? text }
 
     var createdDate: Date? {
         Self.iso.date(from: createdAt)
@@ -693,6 +710,9 @@ enum AmbientOpenLoopStore {
         var existing = load(from: url)
         let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
         var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })
+        seen.formUnion(existing.compactMap { loop in
+            loop.originalText.map { canonicalKey(sessionId: loop.sessionId, text: $0) }
+        })
         var changed = false
         for item in extracted {
             let key = canonicalKey(sessionId: item.sessionId, text: item.text)
@@ -702,6 +722,7 @@ enum AmbientOpenLoopStore {
                 changed = true
             } else if let idx = existing.firstIndex(where: {
                 canonicalKey(sessionId: $0.sessionId, text: $0.text) == key
+                    || canonicalKey(sessionId: $0.sessionId, text: $0.extractedText) == key
             }) {
                 var updated = existing[idx]
                 updated.sessionTitle = item.sessionTitle
@@ -744,9 +765,46 @@ enum AmbientOpenLoopStore {
         save(existing, to: url)
         if !removed.isEmpty {
             var dismissed = loadDismissedKeys(for: url)
-            for item in removed { dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text)) }
+            for item in removed {
+                dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text))
+                if let original = item.originalText {
+                    dismissed.insert(dedupeKey(sessionId: item.sessionId, text: original))
+                }
+            }
             saveDismissedKeys(dismissed, for: url)
         }
+        return existing
+    }
+
+    /// Replaces a vague loop's text with the on-device model's self-contained rewrite. A no-op when
+    /// the loop is gone or its text changed since `expectedText` was read.
+    @discardableResult
+    static func applyResolvedText(
+        id: String, expectedText: String, resolved: String, in url: URL = defaultURL
+    ) -> [AmbientOpenLoop]? {
+        lock.lock(); defer { lock.unlock() }
+        var existing = load(from: url)
+        guard let idx = existing.firstIndex(where: { $0.id == id }), existing[idx].text == expectedText else {
+            return nil
+        }
+        let clean = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.caseInsensitiveCompare(expectedText) != .orderedSame else { return nil }
+        if existing[idx].originalText == nil { existing[idx].originalText = expectedText }
+        existing[idx].text = clean
+        save(existing, to: url)
+        return existing
+    }
+
+    /// Sets a loop's `contextSummary` (an approved hook's `annotate` response).
+    @discardableResult
+    static func setContextSummary(id: String, summary: String, in url: URL = defaultURL) -> [AmbientOpenLoop]? {
+        lock.lock(); defer { lock.unlock() }
+        var existing = load(from: url)
+        guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
+        let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard existing[idx].contextSummary != clean else { return existing }
+        existing[idx].contextSummary = clean.isEmpty ? nil : clean
+        save(existing, to: url)
         return existing
     }
 

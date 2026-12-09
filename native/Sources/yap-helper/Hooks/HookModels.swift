@@ -12,20 +12,60 @@ enum HookEventType: String, Codable, CaseIterable, Sendable, Identifiable {
     case ambientEpisodeFinalized = "ambient.episode_finalized"
     case dictationCompleted = "dictation.completed"
     case meetingTodoToggled = "meeting.todo_toggled"
+    case openLoopChanged = "open_loop.changed"
+    case ambientAlert = "ambient.alert"
+    case voiceCommand = "voice.command"
+    case dictationAnalyzed = "dictation.analyzed"
+    case privacyForgotten = "privacy.forgotten"
 
     var id: String { rawValue }
 
     var defaultTimeoutSeconds: Int {
         switch self {
         case .dictationCompleted: return 10
+        case .ambientAlert, .voiceCommand, .dictationAnalyzed: return 15
+        case .privacyForgotten: return 30
+        case .openLoopChanged: return 60
         default: return 600  // 10 min: enough for LLM/coding-agent summarization
         }
     }
 
     var maxTimeoutSeconds: Int {
         switch self {
-        case .dictationCompleted: return 60
+        case .dictationCompleted, .ambientAlert, .voiceCommand, .dictationAnalyzed: return 60
+        case .privacyForgotten: return 120
+        case .openLoopChanged: return 600
         default: return 1800  // 30 min hard cap
+        }
+    }
+
+    /// Payloads that can carry what someone said (or which of it was erased). Their real-run stdout
+    /// is never written to `hooks-history.jsonl`.
+    var isSensitive: Bool {
+        switch self {
+        case .dictationCompleted, .dictationAnalyzed, .voiceCommand, .ambientAlert, .openLoopChanged,
+            .privacyForgotten:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Dictation-derived events follow the History switch unless a hook sets `allowWhenHistoryOff`.
+    var followsHistorySetting: Bool {
+        self == .dictationCompleted || self == .dictationAnalyzed || self == .voiceCommand
+    }
+
+    /// Response actions this event supports. A hook gets the intersection with its sealed `actions`.
+    var supportedActions: Set<HookActionKind> {
+        switch self {
+        case .openLoopChanged: return [.notify, .hud, .speak, .annotate, .open]
+        case .ambientAlert, .voiceCommand: return [.notify, .hud, .speak, .open]
+        case .dictationAnalyzed: return [.notify, .hud]
+        case .meetingFinalized, .ambientEpisodeFinalized, .meetingMomentAdded, .meetingTodoToggled:
+            return [.notify, .hud, .open]
+        case .meetingStarted, .meetingStopped, .meetingNotesUpdated, .dictationCompleted, .privacyForgotten:
+            return []
         }
     }
 
@@ -40,11 +80,24 @@ enum HookEventType: String, Codable, CaseIterable, Sendable, Identifiable {
         case .ambientEpisodeFinalized: return "Ambient episode"
         case .dictationCompleted: return "Dictation"
         case .meetingTodoToggled: return "To-do toggled"
+        case .openLoopChanged: return "Open loop changed"
+        case .ambientAlert: return "Ambient alert"
+        case .voiceCommand: return "Voice command"
+        case .dictationAnalyzed: return "Dictation analyzed"
+        case .privacyForgotten: return "Ambient forgotten"
         }
     }
 
-    /// Events whose payload carries a meeting folder (and therefore the `YAP_MEETING_*` env vars).
-    var isMeetingScoped: Bool { self != .dictationCompleted }
+    /// Events built from a meeting transcript (the test fixture loads the latest meeting for them).
+    var isMeetingScoped: Bool {
+        switch self {
+        case .meetingStarted, .meetingStopped, .meetingFinalized, .meetingMomentAdded, .meetingNotesUpdated,
+            .ambientEpisodeFinalized, .meetingTodoToggled:
+            return true
+        default:
+            return false
+        }
+    }
 
     /// Effective timeout for a hook, clamped to `1...maxTimeoutSeconds`.
     func clampedTimeout(_ requested: Int?) -> Int {
@@ -67,9 +120,47 @@ struct HookFilter: Codable, Equatable, Sendable {
     var minWordCount: Int?
     var appBundleIDs: [String]?
     var panelIds: [String]?
+    /// Event kinds: alert kind or sound label, voice-command rule id, open-loop change.
+    var kinds: [String]?
+    /// Speaker names (case-insensitive).
+    var speakers: [String]?
+    /// Classifier confidence 0…1 (ambient alerts).
+    var minConfidence: Double?
+    /// `false` skips events whose speaker is an unconfirmed guess (`Mayank ?`).
+    var includeUnsure: Bool?
+    /// `ambient`, `meeting`, `collab`, `dictation`.
+    var sources: [String]?
+    /// Local hours the hook may run in; wraps past midnight.
+    var hours: HookHourRange?
+
+    init(
+        minDurationSeconds: Double? = nil,
+        minWordCount: Int? = nil,
+        appBundleIDs: [String]? = nil,
+        panelIds: [String]? = nil,
+        kinds: [String]? = nil,
+        speakers: [String]? = nil,
+        minConfidence: Double? = nil,
+        includeUnsure: Bool? = nil,
+        sources: [String]? = nil,
+        hours: HookHourRange? = nil
+    ) {
+        self.minDurationSeconds = minDurationSeconds
+        self.minWordCount = minWordCount
+        self.appBundleIDs = appBundleIDs
+        self.panelIds = panelIds
+        self.kinds = kinds
+        self.speakers = speakers
+        self.minConfidence = minConfidence
+        self.includeUnsure = includeUnsure
+        self.sources = sources
+        self.hours = hours
+    }
 
     var isEmpty: Bool {
         minDurationSeconds == nil && minWordCount == nil && (appBundleIDs ?? []).isEmpty && (panelIds ?? []).isEmpty
+            && (kinds ?? []).isEmpty && (speakers ?? []).isEmpty && minConfidence == nil && includeUnsure == nil
+            && (sources ?? []).isEmpty && hours == nil
     }
 }
 
@@ -87,8 +178,15 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
     /// Overrides the per-event default, clamped to `1...event.maxTimeoutSeconds`.
     var timeoutSeconds: Int?
     var filter: HookFilter?
-    /// Only meaningful for `dictation.completed`.
+    /// Only meaningful for dictation-derived events (`dictation.*`, `voice.command`).
     var allowWhenHistoryOff: Bool = false
+    /// Response actions Yap may take for this hook (`{"yap": 1, …}` on stdout). Sealed.
+    var actions: [HookActionKind]?
+    /// Lets ambient-derived text (open-loop context lines, name-call snippets) into the payload. Sealed.
+    var allowAmbientText: Bool = false
+    /// Minimum seconds between runs per hook and coalesce key; events inside it are dropped
+    /// quietly so a noisy source never trips the circuit breaker. Sealed.
+    var cooldownSeconds: Double?
     var createdBy: String?
     var createdAt: String?
     /// HMAC-SHA256 hex digest (Keychain key) over the security-relevant fields. Nil or invalid
@@ -108,6 +206,9 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         timeoutSeconds: Int? = nil,
         filter: HookFilter? = nil,
         allowWhenHistoryOff: Bool = false,
+        actions: [HookActionKind]? = nil,
+        allowAmbientText: Bool = false,
+        cooldownSeconds: Double? = nil,
         createdBy: String? = nil,
         createdAt: String? = nil,
         approvalSeal: String? = nil,
@@ -123,6 +224,9 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.filter = filter
         self.allowWhenHistoryOff = allowWhenHistoryOff
+        self.actions = actions
+        self.allowAmbientText = allowAmbientText
+        self.cooldownSeconds = cooldownSeconds
         self.createdBy = createdBy
         self.createdAt = createdAt
         self.approvalSeal = approvalSeal
@@ -131,7 +235,8 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, enabled, events, command, workingDirectory, env, timeoutSeconds, filter
-        case allowWhenHistoryOff, createdBy, createdAt, approvalSeal, autoDisabledReason
+        case allowWhenHistoryOff, actions, allowAmbientText, cooldownSeconds
+        case createdBy, createdAt, approvalSeal, autoDisabledReason
     }
 
     init(from decoder: Decoder) throws {
@@ -159,6 +264,14 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         timeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds)
         filter = try c.decodeIfPresent(HookFilter.self, forKey: .filter)
         allowWhenHistoryOff = try c.decodeIfPresent(Bool.self, forKey: .allowWhenHistoryOff) ?? false
+        // Unknown action names are a hard error too: dropping one would change what was approved.
+        actions = try c.decodeIfPresent([HookActionKind].self, forKey: .actions)
+        allowAmbientText = try c.decodeIfPresent(Bool.self, forKey: .allowAmbientText) ?? false
+        cooldownSeconds = try c.decodeIfPresent(Double.self, forKey: .cooldownSeconds)
+        if let cd = cooldownSeconds, !cd.isFinite || cd < 0 {
+            throw DecodingError.dataCorruptedError(
+                forKey: .cooldownSeconds, in: c, debugDescription: "cooldownSeconds must be ≥ 0")
+        }
         createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         approvalSeal = try c.decodeIfPresent(String.self, forKey: .approvalSeal)
@@ -177,6 +290,9 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(timeoutSeconds, forKey: .timeoutSeconds)
         try c.encodeIfPresent(filter, forKey: .filter)
         if allowWhenHistoryOff { try c.encode(allowWhenHistoryOff, forKey: .allowWhenHistoryOff) }
+        try c.encodeIfPresent(actions, forKey: .actions)
+        if allowAmbientText { try c.encode(allowAmbientText, forKey: .allowAmbientText) }
+        try c.encodeIfPresent(cooldownSeconds, forKey: .cooldownSeconds)
         try c.encodeIfPresent(createdBy, forKey: .createdBy)
         try c.encodeIfPresent(createdAt, forKey: .createdAt)
         try c.encodeIfPresent(approvalSeal, forKey: .approvalSeal)
@@ -196,7 +312,13 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// The fields an approval covers. Changing any of them returns the hook to pending.
+    /// Actions this hook may take for `event`: its sealed `actions` that the event supports.
+    func effectiveActions(for event: HookEventType) -> Set<HookActionKind> {
+        Set(actions ?? []).intersection(event.supportedActions)
+    }
+
+    /// The fields an approval covers. Changing any of them returns the hook to pending. Fields added
+    /// later are optional and omitted when unset, so seals made before they existed stay valid.
     struct SecurityFields: Codable, Equatable {
         var id: String
         var events: [String]
@@ -205,12 +327,17 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         var env: [String: String]?
         var filter: HookFilter?
         var allowWhenHistoryOff: Bool
+        var actions: [String]?
+        var allowAmbientText: Bool?
+        var cooldownSeconds: Double?
     }
 
     var securityFields: SecurityFields {
         SecurityFields(
             id: id, events: events.map(\.rawValue), command: command, workingDirectory: workingDirectory,
-            env: env, filter: filter, allowWhenHistoryOff: allowWhenHistoryOff)
+            env: env, filter: filter, allowWhenHistoryOff: allowWhenHistoryOff,
+            actions: actions.map { $0.map(\.rawValue) }, allowAmbientText: allowAmbientText ? true : nil,
+            cooldownSeconds: cooldownSeconds)
     }
 }
 
@@ -284,6 +411,9 @@ struct HookRunRecord: Codable, Equatable, Identifiable, Sendable {
     var stderrSnippet: String?
     var diagnosticHint: String?
     var isTestRun: Bool
+    /// Response actions the run asked for (`{"yap": 1, …}`): applied ones for real runs, parsed
+    /// ones for test runs (which never act).
+    var responseActions: [String]? = nil
 
     var startedDate: Date? { HookClock.parse(startedAt) }
 }
@@ -345,6 +475,42 @@ struct HookFilterContext: Equatable, Sendable {
     /// True for events that are about an app (dictation): an app filter then requires a match even
     /// when the frontmost app is unknown.
     var hasAppDimension = false
+    /// Identifiers `HookFilter.kinds` matches against; nil when the event has no kind.
+    var kinds: [String]?
+    /// Speaker names `HookFilter.speakers` matches against; nil when the event has no speaker.
+    var speakers: [String]?
+    var confidence: Double?
+    /// True when the speaker is an unconfirmed guess.
+    var isUnsure: Bool?
+    var source: HookEventSource?
+    /// Local hour (0…23) the event happened in; nil means "now".
+    var localHour: Int?
+
+    init(
+        durationSeconds: Double? = nil,
+        wordCount: Int? = nil,
+        appBundleID: String? = nil,
+        panelId: String? = nil,
+        hasAppDimension: Bool = false,
+        kinds: [String]? = nil,
+        speakers: [String]? = nil,
+        confidence: Double? = nil,
+        isUnsure: Bool? = nil,
+        source: HookEventSource? = nil,
+        localHour: Int? = nil
+    ) {
+        self.durationSeconds = durationSeconds
+        self.wordCount = wordCount
+        self.appBundleID = appBundleID
+        self.panelId = panelId
+        self.hasAppDimension = hasAppDimension
+        self.kinds = kinds
+        self.speakers = speakers
+        self.confidence = confidence
+        self.isUnsure = isUnsure
+        self.source = source
+        self.localHour = localHour
+    }
 }
 
 /// One occurrence of a lifecycle event, before it is fanned out to subscribed hooks.
@@ -358,6 +524,11 @@ struct HookEvent: Equatable, Sendable {
     var context: HookFilterContext
     var meetingId: String?
     var meetingDirectory: String?
+    /// A newer queued run with the same key replaces an older one still waiting, and the hook's
+    /// `cooldownSeconds` is tracked per key.
+    var coalesceKey: String?
+    /// `data` keys holding ambient-derived text, removed unless the hook sets `allowAmbientText`.
+    var ambientTextKeys: Set<String> = []
 
     init(
         type: HookEventType,
@@ -367,7 +538,9 @@ struct HookEvent: Equatable, Sendable {
         data: [String: HookJSONValue],
         context: HookFilterContext = HookFilterContext(),
         meetingId: String? = nil,
-        meetingDirectory: String? = nil
+        meetingDirectory: String? = nil,
+        coalesceKey: String? = nil,
+        ambientTextKeys: Set<String> = []
     ) {
         self.type = type
         self.id = id
@@ -377,6 +550,14 @@ struct HookEvent: Equatable, Sendable {
         self.context = context
         self.meetingId = meetingId
         self.meetingDirectory = meetingDirectory
+        self.coalesceKey = coalesceKey
+        self.ambientTextKeys = ambientTextKeys
+    }
+
+    /// The payload a given hook receives: ambient-derived text only when it opted in.
+    func data(for hook: EventHook) -> [String: HookJSONValue] {
+        guard !hook.allowAmbientText, !ambientTextKeys.isEmpty else { return data }
+        return data.filter { !ambientTextKeys.contains($0.key) }
     }
 
     static func makeID() -> String {
@@ -414,7 +595,7 @@ struct HookEnvelope: Codable, Equatable, Sendable {
         self.timestamp = event.timestamp
         self.yapVersion = yapVersion
         self.hook = HookRef(id: hook.id, name: hook.displayName, isTest: isTest)
-        self.data = event.data
+        self.data = event.data(for: hook)
     }
 
     static var currentYapVersion: String {
