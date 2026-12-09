@@ -29,6 +29,7 @@ const DEFAULTS = {
   paste: 'auto',
   format: true,
   localPolish: false,
+  localLLMModel: 'auto',
   enableITN: true,
   restoreClipboard: true,
   trailingSpace: true,

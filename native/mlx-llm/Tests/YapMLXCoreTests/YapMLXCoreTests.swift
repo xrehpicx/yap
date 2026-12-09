@@ -1,0 +1,308 @@
+import Foundation
+import XCTest
+
+@testable import YapMLXCore
+
+final class CLIOptionsTests: XCTestCase {
+    func testParsesAllFlags() throws {
+        let o = try CLIOptions.parse([
+            "--model", "mlx-community/Qwen3.5-0.8B-4bit", "--port=18500", "--cache-dir", "/tmp/yap-mlx-cache",
+            "--idle-timeout", "30", "--parent-pid", "42",
+        ])
+        XCTAssertEqual(o.model, "mlx-community/Qwen3.5-0.8B-4bit")
+        XCTAssertEqual(o.port, 18500)
+        XCTAssertEqual(o.cacheDir.path, "/tmp/yap-mlx-cache")
+        XCTAssertEqual(o.idleTimeout, 30)
+        XCTAssertEqual(o.parentPID, 42)
+        XCTAssertFalse(o.downloadOnly)
+    }
+
+    func testDefaults() throws {
+        let o = try CLIOptions.parse(["--model", "a/b", "--download-only"])
+        XCTAssertEqual(o.port, 0)
+        XCTAssertEqual(o.idleTimeout, 600)
+        XCTAssertTrue(o.downloadOnly)
+        XCTAssertTrue(o.cacheDir.path.hasSuffix("Library/Application Support/yap/models/mlx"))
+    }
+
+    func testHelpDoesNotNeedModel() throws {
+        XCTAssertTrue(try CLIOptions.parse(["--help"]).showHelp)
+        XCTAssertTrue(try CLIOptions.parse(["--version"]).showVersion)
+    }
+
+    func testRejectsBadInput() {
+        XCTAssertThrowsError(try CLIOptions.parse([])) { XCTAssertEqual($0 as? CLIOptions.ParseError, .missingModel) }
+        XCTAssertThrowsError(try CLIOptions.parse(["--model"]))
+        XCTAssertThrowsError(try CLIOptions.parse(["--model", "../../etc"]))
+        XCTAssertThrowsError(try CLIOptions.parse(["--model", "a/b", "--port", "99999"]))
+        XCTAssertThrowsError(try CLIOptions.parse(["--model", "a/b", "--idle-timeout", "-1"]))
+        XCTAssertThrowsError(try CLIOptions.parse(["--model", "a/b", "--bogus"]))
+    }
+
+    func testRepoIDValidation() {
+        XCTAssertTrue(CLIOptions.isValidRepoID("mlx-community/gemma-4-e2b-it-4bit"))
+        XCTAssertTrue(CLIOptions.isValidRepoID("mlx-community/LFM2.5-8B-A1B-MLX-4bit"))
+        XCTAssertFalse(CLIOptions.isValidRepoID("noslash"))
+        XCTAssertFalse(CLIOptions.isValidRepoID("a/.."))
+        XCTAssertFalse(CLIOptions.isValidRepoID("a/b/c"))
+        XCTAssertFalse(CLIOptions.isValidRepoID("a/b c"))
+    }
+
+    func testCacheLayout() {
+        let dir = ModelCacheLayout.directory(for: "mlx-community/Qwen3.5-0.8B-4bit", in: URL(fileURLWithPath: "/c"))
+        XCTAssertEqual(dir.path, "/c/mlx-community/Qwen3.5-0.8B-4bit")
+    }
+}
+
+final class ChatAPITests: XCTestCase {
+    func testDecodesOpenAIRequest() throws {
+        let body = """
+            {"model":"local","stream":true,"temperature":0.3,"max_tokens":28,
+             "assistant_prefill":"<think>\\n</think>\\n","enable_thinking":false,
+             "messages":[{"role":"system","content":"S"},
+                         {"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url"}]}]}
+            """
+        let r = try ChatCompletionRequest.decode(Data(body.utf8))
+        XCTAssertTrue(r.stream)
+        XCTAssertEqual(r.temperature, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(r.maxTokens, 28)
+        XCTAssertEqual(r.assistantPrefill, "<think>\n</think>\n")
+        XCTAssertEqual(r.enableThinking, false)
+        XCTAssertEqual(r.messages, [ChatMessage(role: "system", content: "S"), ChatMessage(role: "user", content: "hello")])
+    }
+
+    func testClampsAndDefaults() throws {
+        let r = try ChatCompletionRequest.decode(
+            Data(#"{"messages":[{"role":"user","content":"x"}],"max_tokens":999999,"temperature":9}"#.utf8))
+        XCTAssertFalse(r.stream)
+        XCTAssertEqual(r.maxTokens, ChatCompletionRequest.maxTokensCeiling)
+        XCTAssertEqual(r.temperature, 2)
+        XCTAssertNil(r.assistantPrefill)
+        XCTAssertNil(r.enableThinking)
+        let kw = try ChatCompletionRequest.decode(
+            Data(#"{"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"enable_thinking":false}}"#.utf8))
+        XCTAssertEqual(kw.enableThinking, false)
+    }
+
+    func testRejectsInvalidRequests() {
+        XCTAssertThrowsError(try ChatCompletionRequest.decode(Data("[]".utf8)))
+        XCTAssertThrowsError(try ChatCompletionRequest.decode(Data(#"{"messages":[]}"#.utf8)))
+        XCTAssertThrowsError(try ChatCompletionRequest.decode(Data(#"{"messages":[{"role":"user"}]}"#.utf8)))
+    }
+
+    func testSSEFraming() throws {
+        let chunk = String(decoding: ChatAPI.streamChunk(model: "m", content: "Hi \"there\"", created: 1), as: UTF8.self)
+        XCTAssertTrue(chunk.hasPrefix("data: {"))
+        XCTAssertTrue(chunk.hasSuffix("}\n\n"))
+        let json = try JSONSerialization.jsonObject(with: Data(chunk.dropFirst(6).utf8)) as? [String: Any]
+        let delta = ((json?["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any])
+        XCTAssertEqual(delta?["content"] as? String, "Hi \"there\"")
+        let end = String(decoding: ChatAPI.streamEnd(model: "m", created: 1), as: UTF8.self)
+        XCTAssertTrue(end.hasSuffix("data: [DONE]\n\n"))
+        XCTAssertTrue(end.contains(#""finish_reason":"stop""#))
+    }
+
+    func testHealthJSON() throws {
+        let json = try JSONSerialization.jsonObject(with: ChatAPI.health(model: "a/b", loaded: true)) as? [String: Any]
+        XCTAssertEqual(json?["status"] as? String, "ok")
+        XCTAssertEqual(json?["model"] as? String, "a/b")
+        XCTAssertEqual(json?["loaded"] as? Bool, true)
+    }
+
+    func testDownloadEventLines() throws {
+        let line = DownloadEvent.progress(model: "a/b", completedBytes: 50, totalBytes: 200).jsonLine
+        let json = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        XCTAssertEqual(json?["event"] as? String, "progress")
+        XCTAssertEqual(json?["fraction"] as? Double, 0.25)
+        XCTAssertFalse(line.contains("\n"))
+        XCTAssertTrue(DownloadEvent.done(model: "a/b", path: "/x").jsonLine.contains(#""event":"done""#))
+        XCTAssertTrue(DownloadEvent.failed(model: "a/b", message: "nope").jsonLine.contains(#""event":"error""#))
+    }
+
+    func testSnapshotPatterns() {
+        let p = ["*.safetensors", "*.json", "*.jinja"]
+        XCTAssertTrue(SnapshotPatterns.matches("model.safetensors", patterns: p))
+        XCTAssertTrue(SnapshotPatterns.matches("chat_template.jinja", patterns: p))
+        XCTAssertTrue(SnapshotPatterns.matches("sub/config.json", patterns: p))
+        XCTAssertFalse(SnapshotPatterns.matches("README.md", patterns: p))
+        XCTAssertFalse(SnapshotPatterns.matches(".gitattributes", patterns: p))
+    }
+}
+
+final class ThinkFilterTests: XCTestCase {
+    private func run(_ pieces: [String]) -> String {
+        var f = ThinkFilter()
+        var out = pieces.map { f.feed($0) }.joined()
+        out += f.finish()
+        return out
+    }
+
+    func testPassesPlainText() {
+        XCTAssertEqual(run(["Send the ", "deck to ", "manager"]), "Send the deck to manager")
+    }
+
+    func testStripsReasoningSplitAcrossChunks() {
+        XCTAssertEqual(run(["<th", "ink>\nplan", " stuff</thi", "nk>\n\n", "Answer", " here"]), "Answer here")
+    }
+
+    func testEmptyPrefilledThinkBlock() {
+        XCTAssertEqual(run(["<think>\n</think>\n", "Hi"]), "Hi")
+    }
+
+    func testDropsUnterminatedReasoning() {
+        XCTAssertEqual(run(["ok ", "<think>never closes"]), "ok ")
+    }
+
+    func testKeepsLessThanSigns() {
+        XCTAssertEqual(run(["a < b and x <", "y"]), "a < b and x <y")
+    }
+}
+
+final class HTTPRequestTests: XCTestCase {
+    func testParsesCompleteRequest() {
+        let raw = "POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"
+        guard case .complete(let r) = HTTPRequest.parse(Data(raw.utf8)) else { return XCTFail() }
+        XCTAssertEqual(r.method, "POST")
+        XCTAssertEqual(r.path, "/v1/chat/completions")
+        XCTAssertEqual(r.headers["host"], "127.0.0.1")
+        XCTAssertEqual(r.body, Data("{}".utf8))
+    }
+
+    func testIncompleteUntilBodyArrives() {
+        XCTAssertEqual(HTTPRequest.parse(Data("GET /health HTTP/1.1\r\n".utf8)), .incomplete)
+        XCTAssertEqual(
+            HTTPRequest.parse(Data("POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nab".utf8)), .incomplete)
+    }
+
+    func testRejectsBadRequests() {
+        if case .invalid(let s, _) = HTTPRequest.parse(Data("NONSENSE\r\n\r\n".utf8)) { XCTAssertEqual(s, 400) } else { XCTFail() }
+        let big = "POST /x HTTP/1.1\r\nContent-Length: \(HTTPRequest.maxBodyBytes + 1)\r\n\r\n"
+        if case .invalid(let s, _) = HTTPRequest.parse(Data(big.utf8)) { XCTAssertEqual(s, 413) } else { XCTFail() }
+    }
+
+    func testActivityTracker() {
+        let t = ActivityTracker()
+        let later = Date().addingTimeInterval(100)
+        XCTAssertTrue(t.isIdle(for: 10, now: later))
+        t.begin()
+        XCTAssertFalse(t.isIdle(for: 10, now: later))
+        t.end()
+        XCTAssertFalse(t.isIdle(for: 10))
+        XCTAssertTrue(t.isIdle(for: 10, now: Date().addingTimeInterval(11)))
+    }
+}
+
+/// Echo engine: replies with `prefill-marker + last user message` split into word pieces.
+actor FakeEngine: ChatEngine {
+    nonisolated let modelID = "test/fake"
+    private var loaded = false
+    private(set) var lastRequest: ChatCompletionRequest?
+
+    func isLoaded() -> Bool { loaded }
+    func load() async throws { loaded = true }
+    func unload() async { loaded = false }
+
+    func generate(_ request: ChatCompletionRequest) async throws -> AsyncThrowingStream<String, Error> {
+        loaded = true
+        lastRequest = request
+        let text = (request.assistantPrefill != nil ? "[prefilled] " : "") + (request.messages.last?.content ?? "")
+        let words = text.split(separator: " ").map(String.init)
+        return AsyncThrowingStream { continuation in
+            for (i, w) in words.enumerated() { continuation.yield(i == 0 ? w : " " + w) }
+            continuation.finish()
+        }
+    }
+}
+
+final class LoopbackServerTests: XCTestCase {
+    private func post(_ port: UInt16, _ path: String, _ body: String) async throws -> (Int, Data) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    func testEndToEnd() async throws {
+        let engine = FakeEngine()
+        let server = LoopbackServer(engine: engine)
+        let port = try await server.start(port: 0)
+        defer { server.stop() }
+        XCTAssertNotEqual(port, 0)
+
+        // Health before load.
+        let (hData, hResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/health")!)
+        XCTAssertEqual((hResp as? HTTPURLResponse)?.statusCode, 200)
+        var health = try JSONSerialization.jsonObject(with: hData) as? [String: Any]
+        XCTAssertEqual(health?["status"] as? String, "ok")
+        XCTAssertEqual(health?["model"] as? String, "test/fake")
+        XCTAssertEqual(health?["loaded"] as? Bool, false)
+
+        // Non-streaming completion.
+        let (status, data) = try await post(
+            port, "/v1/chat/completions",
+            #"{"messages":[{"role":"user","content":"send the deck"}],"max_tokens":28,"assistant_prefill":"<think>\n</think>\n"}"#)
+        XCTAssertEqual(status, 200)
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let message = (json?["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
+        XCTAssertEqual(message?["content"] as? String, "[prefilled] send the deck")
+        let seen = await engine.lastRequest
+        XCTAssertEqual(seen?.maxTokens, 28)
+        XCTAssertEqual(seen?.assistantPrefill, "<think>\n</think>\n")
+
+        // Streaming completion over SSE.
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(#"{"stream":true,"messages":[{"role":"user","content":"one two three"}]}"#.utf8)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type"), "text/event-stream")
+        var pieces: [String] = []
+        var sawDone = false
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data: ") else { continue }
+            let payload = String(line.dropFirst(6))
+            if payload == "[DONE]" {
+                sawDone = true
+                break
+            }
+            let obj = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any]
+            let delta = (obj?["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any]
+            if let c = delta?["content"] as? String { pieces.append(c) }
+        }
+        XCTAssertTrue(sawDone)
+        XCTAssertEqual(pieces.joined(), "one two three")
+
+        // Unload, then 400 / 404 paths.
+        let (uStatus, uData) = try await post(port, "/v1/unload", "")
+        XCTAssertEqual(uStatus, 200)
+        health = try JSONSerialization.jsonObject(with: uData) as? [String: Any]
+        XCTAssertEqual(health?["loaded"] as? Bool, false)
+        let (badStatus, _) = try await post(port, "/v1/chat/completions", "{nope")
+        XCTAssertEqual(badStatus, 400)
+        let (missing, _) = try await post(port, "/nope", "")
+        XCTAssertEqual(missing, 404)
+    }
+
+    func testSemaphoreSerializes() async {
+        let sem = AsyncSemaphore(permits: 1)
+        await sem.wait()
+        let order = OrderLog()
+        let waiter = Task {
+            await sem.wait()
+            await order.add("second")
+            await sem.signal()
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        await order.add("first")
+        await sem.signal()
+        await waiter.value
+        let entries = await order.entries
+        XCTAssertEqual(entries, ["first", "second"])
+    }
+}
+
+actor OrderLog {
+    var entries: [String] = []
+    func add(_ s: String) { entries.append(s) }
+}

@@ -509,7 +509,7 @@ enum MeetingMomentSummarizer {
     ) async -> String? {
         let clean = MeetingStore.oneLine(quote)
         guard clean.split(whereSeparator: \.isWhitespace).count >= 4 else { return nil }
-        guard SpeechRewriter.isLlamaServerInstalled else { return nil }
+        guard SpeechRewriter.isEngineAvailable else { return nil }
         if startServerIfNeeded {
             guard await SpeechRewriter.shared.ensureReady() else { return nil }
         } else {

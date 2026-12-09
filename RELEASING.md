@@ -33,6 +33,13 @@ Production builds (`YAP_REQUIRE_SIGNING=1` or `--notarize`) set `YAP_REQUIRE_MOD
 
 Confirm both directories exist before packaging; otherwise `build-native.mjs` will exit with an error.
 
+### Bundled MLX language model helper (`yap-mlx`)
+`build-native.mjs` also builds the standalone `native/mlx-llm` package with `xcodebuild` and ships it as `Yap.app/Contents/MacOS/yap-mlx`, with its Metal library in `Contents/Resources/mlx-swift_Cmlx.bundle` (MLX finds it through the app bundle; a bare `mlx.metallib` inside `Contents/MacOS` fails `codesign --verify --strict`). `yap-mlx` is signed first, with Hardened Runtime and a timestamp, before the app.
+
+- The build is cached in `~/Library/Caches/yap/mlx-build/`, keyed by a SHA-256 of `native/mlx-llm/Package.swift`, `Package.resolved`, and `Sources/**`, so it only rebuilds when `native/mlx-llm` changes (the first build takes a few minutes).
+- It needs Xcode's Metal Toolchain once per machine: `xcodebuild -downloadComponent MetalToolchain`.
+- `YAP_REQUIRE_MODELS=1` (production) also requires `yap-mlx`; set `YAP_REQUIRE_MLX=0` to override. Dev builds warn and fall back to `llama-server` if it fails, and `YAP_SKIP_MLX=1` skips it entirely.
+
 ### One-time Apple notarization Keychain profile (`yap-notary`)
 `scripts/build-dmg.mjs --notarize` defaults to the `yap-notary` Keychain profile (override with `YAP_NOTARY_PROFILE`). Create it once per release machine using **either** an App-Specific Password or an App Store Connect API Key:
 

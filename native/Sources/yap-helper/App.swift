@@ -164,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
         signal(SIGPIPE, SIG_IGN)
+        SpeechRewriter.setPreferredModel(config.localLLMModel)
 
         // A key set as the main one can still be listed in extraHotkeys; show it once.
         config.hotkeys = config.hotkeys
@@ -926,6 +927,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if !previous.usesVocabulary && wantsVocabulary {
             loadVocabularySupport()
         }
+        if previous.localLLMModel != normalized.localLLMModel {
+            SpeechRewriter.setPreferredModel(normalized.localLLMModel)
+        }
         if !previous.localPolish && normalized.localPolish {
             warmLocalPolish()
         }
@@ -1030,7 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// so the very first dictation does not wait on server startup or model download.
     private func warmLocalPolish() {
         guard config.localPolish else { return }
-        // Not .utility: macOS throttles llama-server's Metal shader compiler at .utility priority.
+        // Not .utility: macOS throttles the engine's Metal shader compiler at .utility priority.
         Task.detached(priority: .userInitiated) {
             _ = await DictationRewriter.warmUp()
         }
