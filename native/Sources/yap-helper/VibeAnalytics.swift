@@ -273,9 +273,16 @@ enum VibeAnalytics {
                     if let dayKey, dailyMap[dayKey] != nil {
                         dailyMap[dayKey]?.add(mood)
                     }
+                } else if isUnlabeledSpeakerName(resolved) {
+                    continue
                 }
 
                 var entry = accum[key] ?? SpeakerAccum(displayName: cleanName, isYou: isYou)
+                if !isYou, let first = cleanName.first, first.isUppercase,
+                   let existingFirst = entry.displayName.first, !existingFirst.isUppercase
+                {
+                    entry.displayName = cleanName
+                }
                 entry.meetingIDs.insert(doc.id)
                 entry.turnCount += 1
                 entry.dist.add(mood)
@@ -299,9 +306,6 @@ enum VibeAnalytics {
 
             var rows: [SpeakerVibe] = [youRow]
             for (k, v) in accum where v.dist.total > 0 {
-                // Skip anonymous generic labels if there are named speakers, unless total >= 3
-                let isGeneric = v.displayName.lowercased().hasPrefix("speaker ")
-                if isGeneric && v.dist.total < 3 { continue }
                 rows.append(
                     SpeakerVibe(
                         id: k,
@@ -443,5 +447,18 @@ enum VibeAnalytics {
         }
 
         return out
+    }
+
+    /// Returns true for generic diarization placeholders ("Speaker 1", "SPEAKER_00", "S2", "Unknown", etc.)
+    /// so only explicitly labeled/named people appear in Vibes comparisons, superlatives, and leaderboards.
+    static func isUnlabeledSpeakerName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return true }
+        let genericExact: Set<String> = [
+            "speaker", "unknown", "unidentified", "remote", "system", "other", "guest", "participant",
+        ]
+        if genericExact.contains(trimmed) { return true }
+        let pattern = #"^(?:(?:speaker|spk|participant|guest|remote|unknown)[\s_\-#]*[a-z0-9]+|s\d+)$"#
+        return trimmed.range(of: pattern, options: .regularExpression) != nil
     }
 }

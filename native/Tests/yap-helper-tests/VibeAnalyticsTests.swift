@@ -78,4 +78,47 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(report.awards.first(where: { $0.id == "serious" })?.winnerName, "Mayank")
         XCTAssertTrue(report.shareText.contains("My Yap Vibe Check"))
     }
+
+    func testBuildReportExcludesUnlabeledSpeakers() {
+        let iso = ISO8601DateFormatter()
+        let now = iso.date(from: "2026-12-09T08:00:00Z")!
+        let todayStr = iso.string(from: now)
+
+        let meeting = MeetingTranscriptDocument(
+            id: "m2",
+            title: "Mixed Call",
+            createdAt: todayStr,
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", isYou: false),
+                MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 7", isYou: false),
+                MeetingSpeaker(id: "SPEAKER_02", displayName: "mkbhd", isYou: false),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 3, text: "Hey", channel: .mic, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 4, end: 7, text: "Nice", channel: .mic, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 8, end: 11, text: "Yo", channel: .system, emotion: "happy", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 12, end: 15, text: "Cool", channel: .system, emotion: "happy", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 16, end: 19, text: "Yeah", channel: .system, emotion: "happy", emotionScore: 0.9),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Speaker 7", start: 20, end: 23, text: "Calm", channel: .system, emotion: "neutral", emotionScore: 0.95),
+                MeetingSegment(speakerId: "SPEAKER_01", speakerLabel: "Speaker 7", start: 24, end: 27, text: "Calm", channel: .system, emotion: "neutral", emotionScore: 0.95),
+                MeetingSegment(speakerId: "SPEAKER_02", speakerLabel: "mkbhd", start: 28, end: 31, text: "Interesting", channel: .system, emotion: "sad", emotionScore: 0.8),
+                MeetingSegment(speakerId: "SPEAKER_02", speakerLabel: "mkbhd", start: 32, end: 35, text: "Deep point", channel: .system, emotion: "sad", emotionScore: 0.8),
+            ]
+        )
+
+        let report = VibeAnalytics.buildReport(history: [], meetings: [meeting], now: now)
+        let names = report.speakers.map(\.displayName)
+        XCTAssertEqual(Set(names), Set(["You", "mkbhd"]))
+        XCTAssertFalse(report.awards.contains(where: { $0.winnerName.hasPrefix("Speaker") }))
+        XCTAssertTrue(VibeAnalytics.isUnlabeledSpeakerName("Speaker 7"))
+        XCTAssertTrue(VibeAnalytics.isUnlabeledSpeakerName("SPEAKER_00"))
+        XCTAssertTrue(VibeAnalytics.isUnlabeledSpeakerName("S2"))
+        XCTAssertFalse(VibeAnalytics.isUnlabeledSpeakerName("Mayank"))
+        XCTAssertFalse(VibeAnalytics.isUnlabeledSpeakerName("mkbhd"))
+        XCTAssertFalse(VibeAnalytics.isUnlabeledSpeakerName("Sam"))
+    }
 }

@@ -77,7 +77,7 @@ final class AppStore: ObservableObject {
             case "ai", "skills", "agents": return .ai
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
-            case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
+            case "updates", "general", "feedback", "app", "home", "homeHeader", "vibes", "vibesLayout": return .general
             default: return nil
             }
         }
@@ -89,6 +89,8 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.string(forKey: HomeStatsStyle.storageKey).flatMap(HomeStatsStyle.init(rawValue:)) ?? .timeline
     @Published var showsHomeStats: Bool =
         UserDefaults.standard.object(forKey: HomeStatsStyle.visibilityKey) as? Bool ?? true
+    @Published var vibeLayoutStyle: VibeLayoutStyle =
+        UserDefaults.standard.string(forKey: VibeLayoutStyle.storageKey).flatMap(VibeLayoutStyle.init(rawValue:)) ?? .almanac
     let undoManager = UndoManager()
     @Published var config: Config
     @Published var state: DaemonState
@@ -565,12 +567,13 @@ final class AppStore: ObservableObject {
         historyRevision &+= 1
     }
 
-    /// Retroactively tags existing untagged meetings on disk with SenseVoice mood labels
+    /// Retroactively tags meetings on disk with SenseVoice mood labels
     /// (no re-transcription required) so the Vibes dashboard & speaker leaderboard populate immediately.
-    func scanUntaggedMeetingsForMood() {
+    /// Pass `forceRescan: true` to re-run SenseVoice across all meetings with audio on disk.
+    func scanUntaggedMeetingsForMood(forceRescan: Bool = false) {
         guard !vibeScanInProgress, MeetingEmotionAnalyzer.isModelCached else { return }
         vibeScanInProgress = true
-        vibeScanStatus = "Scanning meetings…"
+        vibeScanStatus = forceRescan ? "Rescanning meetings…" : "Scanning meetings…"
         Task.detached(priority: .utility) { [weak self] in
             let sessions = MeetingStore.listSessions()
             var targets: [(id: String, dir: URL, doc: MeetingTranscriptDocument)] = []
@@ -578,13 +581,15 @@ final class AppStore: ObservableObject {
                 let dir = MeetingStore.sessionDirectory(id: s.id)
                 guard let doc = MeetingStore.loadTranscript(in: dir),
                       !doc.segments.isEmpty,
-                      !doc.segments.contains(where: { $0.parsedEmotion != nil })
+                      forceRescan || !doc.segments.contains(where: { $0.parsedEmotion != nil })
                 else { continue }
                 targets.append((s.id, dir, doc))
             }
+            let totalCount = targets.count
             for (idx, item) in targets.enumerated() {
-                await MainActor.run {
-                    self?.vibeScanStatus = "Mood \(idx + 1)/\(targets.count)…"
+                let status = "Mood \(idx + 1)/\(totalCount)…"
+                await MainActor.run { [weak self] in
+                    self?.vibeScanStatus = status
                 }
                 let rawMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: item.dir)
                 let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
@@ -597,7 +602,7 @@ final class AppStore: ObservableObject {
                     try? MeetingStore.saveTranscript(updated, in: item.dir)
                 }
             }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 self?.vibeScanInProgress = false
                 self?.vibeScanStatus = nil
                 self?.meetingsRevision &+= 1
@@ -1010,6 +1015,17 @@ final class AppStore: ObservableObject {
         undoManager.setActionName(shown ? "Show Today’s Summary" : "Hide Today’s Summary")
         showsHomeStats = shown
         UserDefaults.standard.set(shown, forKey: HomeStatsStyle.visibilityKey)
+    }
+
+    func setVibeLayoutStyle(_ style: VibeLayoutStyle) {
+        let previous = vibeLayoutStyle
+        guard previous != style else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.setVibeLayoutStyle(previous)
+        }
+        undoManager.setActionName("Vibes Layout Style")
+        vibeLayoutStyle = style
+        UserDefaults.standard.set(style.rawValue, forKey: VibeLayoutStyle.storageKey)
     }
 
     /// The banner under the top bar: shown while a release is on offer or on its way in, unless
@@ -3647,6 +3663,7 @@ private struct SettingsView: View {
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
+        SearchEntry(id: "general-vibes", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .general),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
         SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
@@ -3709,6 +3726,7 @@ private struct SettingsView: View {
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
                                 if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
+                                if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
                                 if ids.contains("app") { appSection.id("app") }
@@ -3735,6 +3753,7 @@ private struct SettingsView: View {
                                 AISettingsSection(store: store).id("ai")
                             case .general:
                                 homeSection.id("homeHeader")
+                                vibesLayoutSection.id("vibesLayout")
                                 feedbackSection.id("feedback")
                                 updatesSection.id(Self.updatesAnchor)
                                 appSection.id("app")
@@ -4456,6 +4475,21 @@ private struct SettingsView: View {
             .opacity(store.showsHomeStats ? 1 : 0.45)
         } header: {
             Text("Home")
+        }
+    }
+
+    private var vibesLayoutSection: some View {
+        Section {
+            VibeLayoutStylePicker(
+                selection: Binding(
+                    get: { store.vibeLayoutStyle },
+                    set: { store.setVibeLayoutStyle($0) }
+                )
+            )
+        } header: {
+            Text("Voice Vibes")
+        } footer: {
+            Text("Choose how your mood & chill insights are presented in the Vibes tab.")
         }
     }
 

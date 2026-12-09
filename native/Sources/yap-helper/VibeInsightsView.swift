@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Vibes & Mood Insights View
+// MARK: - Vibes & Mood Insights View (7 Distinct Minimal Layouts)
 
 struct VibeInsightsView: View {
     @ObservedObject var store: AppStore
@@ -10,51 +10,47 @@ struct VibeInsightsView: View {
     @State private var report: VibeAnalytics.Report?
     @State private var loading = false
     @State private var copiedCard = false
+    @State private var showInfo = false
 
-    private static let moodOrder: [MeetingEmotion] = [.neutral, .happy, .surprised, .sad, .angry]
-
-    private func moodColor(_ mood: MeetingEmotion) -> Color {
-        switch mood {
-        case .neutral: return Color(red: 0.38, green: 0.68, blue: 0.86)
-        case .happy: return Color(red: 0.24, green: 0.74, blue: 0.50)
-        case .surprised: return Color(red: 0.95, green: 0.64, blue: 0.22)
-        case .sad: return Color(red: 0.58, green: 0.52, blue: 0.90)
-        case .angry: return Color(red: 0.92, green: 0.34, blue: 0.28)
-        }
+    private var actions: VibeActions {
+        VibeActions(
+            isScanning: store.vibeScanInProgress,
+            scanStatus: store.vibeScanStatus,
+            copiedCard: copiedCard,
+            canScanModel: MeetingEmotionAnalyzer.isModelCached,
+            showInfo: $showInfo,
+            onScanUntagged: { store.scanUntaggedMeetingsForMood(forceRescan: false) },
+            onRescanAll: { store.scanUntaggedMeetingsForMood(forceRescan: true) },
+            onShare: {
+                if let report { copyShareCard(report: report) }
+            }
+        )
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerRow
-
-                if let report {
-                    if report.totalYourSamples == 0 && report.speakers.isEmpty {
-                        emptyState(report: report)
-                    } else {
-                        heroVibeCard(report: report)
-                        moodTimelineCard(report: report)
-                        if !report.awards.isEmpty {
-                            awardsSection(awards: report.awards)
-                        }
-                        if !report.speakers.isEmpty {
-                            leaderboardCard(report: report)
-                        }
-                    }
-                } else if loading {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Crunching your voice vibes…")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 220)
+        Group {
+            if let report {
+                if report.totalYourSamples == 0 && report.speakers.isEmpty {
+                    emptyState(report: report)
+                } else {
+                    layoutBody(report: report)
+                        .id(store.vibeLayoutStyle)
+                        .transition(.opacity)
                 }
+            } else if loading {
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Reading your voice vibes…")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 26)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(VibePalette.paper(scheme))
         .onAppear { reloadReport() }
         .onChange(of: store.historyRevision) { _, _ in reloadReport() }
         .onChange(of: store.meetingsRevision) { _, _ in reloadReport() }
@@ -63,382 +59,82 @@ struct VibeInsightsView: View {
         }
     }
 
-    private var headerRow: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Voice Vibes")
-                    .font(.system(size: 18, weight: .semibold))
-                Text("Mood & chill insights across your dictations and meetings — 100% local on your Mac.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if store.vibeScanInProgress {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(store.vibeScanStatus ?? "Scanning…")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Surface.control(scheme)))
-            } else if let report, report.untaggedMeetingCount > 0 {
-                Button {
-                    store.scanUntaggedMeetingsForMood()
-                } label: {
-                    Label(
-                        "Scan \(report.untaggedMeetingCount) meeting\(report.untaggedMeetingCount == 1 ? "" : "s")",
-                        systemImage: "waveform.badge.magnifyingglass"
-                    )
-                    .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(MatteButtonStyle())
-            }
-            if let report, report.totalYourSamples > 0 {
-                Button {
-                    copyShareCard(report: report)
-                } label: {
-                    Label(copiedCard ? "Copied Card" : "Share Card", systemImage: copiedCard ? "checkmark" : "square.and.arrow.up")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(MatteButtonStyle())
-            }
+    @ViewBuilder
+    private func layoutBody(report: VibeAnalytics.Report) -> some View {
+        switch store.vibeLayoutStyle {
+        case .almanac:
+            AlmanacVibeLayout(report: report, actions: actions)
+        case .portrait:
+            PortraitFieldVibeLayout(report: report, actions: actions)
+        case .instrument:
+            InstrumentVibeLayout(report: report, actions: actions)
+        case .journal:
+            JournalVibeLayout(report: report, actions: actions)
+        case .poster:
+            PosterVibeLayout(report: report, actions: actions)
+        case .orbit:
+            OrbitVibeLayout(report: report, actions: actions)
+        case .spotlight:
+            SpotlightVibeLayout(report: report, actions: actions)
         }
     }
 
     private func emptyState(report: VibeAnalytics.Report) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "waveform.path.ecg")
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(Palette.accent)
-            Text("Start building your Voice Vibe")
-                .font(.system(size: 15, weight: .semibold))
-            Text(
-                MeetingEmotionAnalyzer.isModelCached
-                    ? "Every new dictation (on any model) and meeting turn is now tagged with SenseVoice locally. You can also scan your past meetings right now."
-                    : "SenseVoice is downloading in the background. Once ready, every dictation and meeting turn will populate your chill score and meeting leaderboard."
-            )
-            .font(.system(size: 12.5))
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 440)
-
-            if report.untaggedMeetingCount > 0 && MeetingEmotionAnalyzer.isModelCached && !store.vibeScanInProgress {
-                Button {
-                    store.scanUntaggedMeetingsForMood()
-                } label: {
-                    Label("Scan \(report.untaggedMeetingCount) past meetings now", systemImage: "sparkles")
-                        .font(.system(size: 12.5, weight: .medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Palette.accent)
-                .padding(.top, 4)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 20)
-        .background(cardBackground)
-    }
-
-    private func heroVibeCard(report: VibeAnalytics.Report) -> some View {
-        let arch = report.archetype
-        return HStack(spacing: 18) {
-            // Chill score gauge
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(scheme == .dark ? 0.1 : 0.08), lineWidth: 8)
-                Circle()
-                    .trim(from: 0, to: CGFloat(report.yourChillScore) / 100.0)
-                    .stroke(
-                        AngularGradient(
-                            colors: [moodColor(.neutral), moodColor(.happy), Palette.accent],
-                            center: .center
-                        ),
-                        style: StrokeStyle(lineWidth: 8, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                VStack(spacing: 1) {
-                    Text("\(report.yourChillScore)%")
-                        .font(.system(size: 22, weight: .bold).monospacedDigit())
-                    Text("CHILL")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .tracking(1.1)
-                }
-            }
-            .frame(width: 88, height: 88)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(arch.title)
-                        .font(.system(size: 16, weight: .semibold))
-                    Text("\(report.totalYourSamples) moments")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                }
-
-                if let comp = report.chillComparison {
-                    Text(comp.headline)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Palette.accent)
-                    Text(comp.detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(arch.tagline)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                }
-
-                // Solo dictations vs. meetings comparison pills
-                HStack(spacing: 12) {
-                    statChip(
-                        label: "Dictations",
-                        value: report.yourDictations.total > 0 ? "\(report.yourDictations.chillScore)% chill · \(report.yourDictations.total)" : "Waiting for takes",
-                        symbol: "mic.fill"
-                    )
-                    statChip(
-                        label: "Meetings",
-                        value: report.yourMeetings.total > 0 ? "\(report.yourMeetings.chillScore)% chill · \(report.yourMeetings.total) turns" : "No tagged turns yet",
-                        symbol: "person.2.wave.2.fill"
-                    )
-                }
-                .padding(.top, 2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(16)
-        .background(cardBackground)
-    }
-
-    private func statChip(label: String, value: String, symbol: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(label)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                Text(value)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.primary)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.04))
-        )
-    }
-
-    private func moodTimelineCard(report: VibeAnalytics.Report) -> some View {
-        let maxDayTotal = max(1, report.timeline.map(\.total).max() ?? 1)
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(spacing: 14) {
             HStack {
-                Text("14-Day Mood Graph")
-                    .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
-                HStack(spacing: 10) {
-                    ForEach(Self.moodOrder, id: \.self) { mood in
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(moodColor(mood))
-                                .frame(width: 6, height: 6)
-                            Text("\(mood.label) \(Int((report.yourOverall.fraction(for: mood) * 100).rounded()))%")
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                VibeInfoTrigger(report: report, actions: actions)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+
+            Spacer()
+
+            VStack(spacing: 12) {
+                HStack(spacing: 3) {
+                    Text("—")
+                        .font(.system(size: 56, weight: .ultraLight))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.35))
+                    BlinkingCaret(height: 36)
+                }
+                Text("Start building your Voice Vibe")
+                    .font(.system(size: 20, design: .serif))
+                    .italic()
+                    .foregroundStyle(VibePalette.ink(scheme))
+                Text(
+                    MeetingEmotionAnalyzer.isModelCached
+                        ? "Every dictation (on any model) and meeting turn is tagged locally on your Mac with SenseVoice. Scan your past meetings to populate your circle right away."
+                        : "SenseVoice is downloading locally in the background. Once ready, every dictation and meeting turn will populate your chill index and named circle."
+                )
+                .font(.system(size: 12.5))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+
+                if report.untaggedMeetingCount > 0 && MeetingEmotionAnalyzer.isModelCached && !store.vibeScanInProgress {
+                    Button {
+                        store.scanUntaggedMeetingsForMood(forceRescan: false)
+                    } label: {
+                        Label("Scan \(report.untaggedMeetingCount) past meeting\(report.untaggedMeetingCount == 1 ? "" : "s")", systemImage: "waveform.badge.magnifyingglass")
+                            .font(.system(size: 12, weight: .medium))
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.accent)
+                    .padding(.top, 4)
+                } else if store.vibeScanInProgress {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(store.vibeScanStatus ?? "Scanning…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 4)
                 }
             }
 
-            // Proportional overall mood bar
-            GeometryReader { geo in
-                HStack(spacing: 2) {
-                    ForEach(Self.moodOrder, id: \.self) { mood in
-                        let frac = report.yourOverall.fraction(for: mood)
-                        if frac > 0.005 {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(moodColor(mood))
-                                .frame(width: max(4, geo.size.width * CGFloat(frac) - 2))
-                                .help("\(mood.label): \(report.yourOverall.count(for: mood)) moments (\(Int((frac * 100).rounded()))%)")
-                        }
-                    }
-                }
-            }
-            .frame(height: 10)
-
-            // 14-day stacked mood column chart
-            HStack(alignment: .bottom, spacing: 6) {
-                ForEach(report.timeline) { day in
-                    VStack(spacing: 5) {
-                        ZStack(alignment: .bottom) {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.04))
-                                .frame(height: 86)
-
-                            if day.total > 0 {
-                                let barHeight = max(8, CGFloat(day.total) / CGFloat(maxDayTotal) * 86.0)
-                                VStack(spacing: 1) {
-                                    ForEach(Self.moodOrder.reversed(), id: \.self) { mood in
-                                        let c = day.distribution.count(for: mood)
-                                        if c > 0 {
-                                            Rectangle()
-                                                .fill(moodColor(mood))
-                                                .frame(height: max(2, barHeight * CGFloat(c) / CGFloat(day.total)))
-                                        }
-                                    }
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .help("\(day.shortLabel): \(day.chillScore)% chill (\(day.total) moments)")
-                            }
-                        }
-                        Text(day.shortLabel.split(separator: " ").last.map(String.init) ?? "")
-                            .font(.system(size: 9.5).monospacedDigit())
-                            .foregroundStyle(day.total > 0 ? .secondary : .tertiary)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
+            Spacer()
         }
-        .padding(16)
-        .background(cardBackground)
-    }
-
-    private func awardsSection(awards: [VibeAnalytics.Award]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Meeting Superlatives")
-                .font(.system(size: 13.5, weight: .semibold))
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                ForEach(awards) { award in
-                    HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(moodColor(award.mood).opacity(scheme == .dark ? 0.22 : 0.14))
-                                .frame(width: 34, height: 34)
-                            Image(systemName: award.symbol)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(moodColor(award.mood))
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(award.title)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 2)
-                                Text(award.metricLabel)
-                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(moodColor(award.mood))
-                            }
-                            Text(award.winnerName)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                            Text(award.subtitle)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(11)
-                    .background(cardBackground)
-                }
-            }
-        }
-    }
-
-    private func leaderboardCard(report: VibeAnalytics.Report) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Meeting Vibe Leaderboard")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Spacer()
-                Text("Ranked by Chill Score · \(report.taggedMeetingCount) meeting\(report.taggedMeetingCount == 1 ? "" : "s")")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
-
-            VStack(spacing: 6) {
-                ForEach(Array(report.speakers.enumerated()), id: \.element.id) { idx, sp in
-                    HStack(spacing: 10) {
-                        Text("#\(idx + 1)")
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(idx == 0 ? Palette.accent : .secondary)
-                            .frame(width: 24, alignment: .leading)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(sp.displayName)
-                                    .font(.system(size: 12.5, weight: sp.isYou ? .semibold : .medium))
-                                if sp.isYou {
-                                    Text("YOU")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Palette.accent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Palette.accent.opacity(0.16)))
-                                }
-                                Text(sp.dominantMood.label)
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(moodColor(sp.dominantMood))
-                            }
-                            Text(
-                                sp.isYou && sp.dictationCount > 0
-                                    ? "\(sp.dictationCount) dictations · \(sp.turnCount) meeting turns"
-                                    : "\(sp.turnCount) turns across \(sp.meetingCount) meeting\(sp.meetingCount == 1 ? "" : "s")"
-                            )
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                        }
-                        .frame(width: 190, alignment: .leading)
-
-                        // Mini mood bar
-                        GeometryReader { geo in
-                            HStack(spacing: 1.5) {
-                                ForEach(Self.moodOrder, id: \.self) { mood in
-                                    let f = sp.distribution.fraction(for: mood)
-                                    if f > 0.01 {
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .fill(moodColor(mood))
-                                            .frame(width: max(3, geo.size.width * CGFloat(f) - 1.5))
-                                    }
-                                }
-                            }
-                        }
-                        .frame(height: 8)
-
-                        Text("\(sp.chillScore)%")
-                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                            .frame(width: 40, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                sp.isYou
-                                    ? Palette.accent.opacity(scheme == .dark ? 0.12 : 0.08)
-                                    : Color.primary.opacity(scheme == .dark ? 0.035 : 0.025)
-                            )
-                    )
-                }
-            }
-        }
-        .padding(16)
-        .background(cardBackground)
-    }
-
-    private var cardBackground: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return shape
-            .fill(Surface.card(scheme))
-            .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func reloadReport() {
@@ -479,68 +175,2221 @@ struct VibeInsightsView: View {
     }
 }
 
+// MARK: - Shared Actions & Micro-Primitives
+
+private struct VibeActions {
+    let isScanning: Bool
+    let scanStatus: String?
+    let copiedCard: Bool
+    let canScanModel: Bool
+    let showInfo: Binding<Bool>
+    let onScanUntagged: () -> Void
+    let onRescanAll: () -> Void
+    let onShare: () -> Void
+}
+
+private struct VibeInfoTrigger: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            actions.showInfo.wrappedValue.toggle()
+        } label: {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: hovering ? 0.92 : 0.48))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("How Voice Vibes works (100% local)")
+        .popover(isPresented: actions.showInfo, arrowEdge: .bottom) {
+            VibeHowItWorksPopover(
+                report: report,
+                isScanning: actions.isScanning,
+                scanStatus: actions.scanStatus,
+                onScanUntagged: {
+                    actions.showInfo.wrappedValue = false
+                    actions.onScanUntagged()
+                },
+                onRescanAll: {
+                    actions.showInfo.wrappedValue = false
+                    actions.onRescanAll()
+                }
+            )
+        }
+    }
+}
+
+private struct VibeActionLinkStrip: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    var compact: Bool = false
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: compact ? 8 : 11) {
+            if actions.isScanning {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text(actions.scanStatus ?? "Scanning…")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                }
+            } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                Button(action: actions.onScanUntagged) {
+                    Text("Scan \(report.untaggedMeetingCount) →")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                }
+                .buttonStyle(.plain)
+                .help("Scan \(report.untaggedMeetingCount) untagged meeting\(report.untaggedMeetingCount == 1 ? "" : "s") with SenseVoice locally")
+            } else if actions.canScanModel && report.taggedMeetingCount > 0 {
+                Button(action: actions.onRescanAll) {
+                    Text("Rescan")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
+                }
+                .buttonStyle(.plain)
+                .help("Re-run local SenseVoice mood tagging across all meetings")
+            }
+
+            if report.totalYourSamples > 0 {
+                Button(action: actions.onShare) {
+                    Text(actions.copiedCard ? "Copied" : "Share")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(actions.copiedCard ? VibePalette.mood(.happy, scheme) : VibePalette.ink(scheme, opacity: 0.68))
+                }
+                .buttonStyle(.plain)
+                .help("Copy Vibe Card image & summary to clipboard")
+            }
+
+            VibeInfoTrigger(report: report, actions: actions)
+        }
+    }
+}
+
+private struct BlinkingCaret: View {
+    let height: CGFloat
+    var width: CGFloat = 2
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dim = false
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 0.5)
+            .fill(Palette.accent)
+            .frame(width: width, height: height)
+            .opacity(reduceMotion ? 1.0 : (dim ? 0.12 : 1.0))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
+                    dim = true
+                }
+            }
+    }
+}
+
+private struct MoodStrand: View {
+    let distribution: VibeAnalytics.MoodDistribution
+    var height: CGFloat = 2.5
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 1.5) {
+                ForEach(VibePalette.moodOrder, id: \.self) { mood in
+                    let f = distribution.fraction(for: mood)
+                    if f > 0.005 {
+                        RoundedRectangle(cornerRadius: height / 2, style: .continuous)
+                            .fill(VibePalette.mood(mood, scheme))
+                            .frame(width: max(3, geo.size.width * CGFloat(f) - 1.5))
+                    }
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+private struct DottedLeader: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geo in
+            Path { path in
+                let y = geo.size.height - 3
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: geo.size.width, y: y))
+            }
+            .stroke(VibePalette.ink(scheme, opacity: 0.18), style: StrokeStyle(lineWidth: 1, dash: [1, 3.5]))
+        }
+        .frame(height: 12)
+    }
+}
+
+private func speakerMetaString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool = false) -> String {
+    if sp.isYou {
+        if short { return "\(sp.totalSamples) moments" }
+        if sp.dictationCount > 0 && sp.turnCount > 0 {
+            return "\(sp.dictationCount) takes · \(sp.turnCount) turns"
+        }
+        if sp.dictationCount > 0 { return "\(sp.dictationCount) takes" }
+        return "\(sp.turnCount) turns"
+    }
+    if short { return "\(sp.turnCount) turns" }
+    return "\(sp.turnCount) turns · \(sp.meetingCount) call\(sp.meetingCount == 1 ? "" : "s")"
+}
+
+private func dayNumeral(_ shortLabel: String) -> String {
+    shortLabel.split(separator: " ").last.map(String.init) ?? shortLabel
+}
+
+private func primaryAward(for speaker: VibeAnalytics.SpeakerVibe, in awards: [VibeAnalytics.Award]) -> VibeAnalytics.Award? {
+    awards.first { award in
+        if speaker.isYou { return award.isYou }
+        return !award.isYou && award.winnerName.caseInsensitiveCompare(speaker.displayName) == .orderedSame
+    }
+}
+
+// MARK: - 01 Almanac (Default)
+
+private struct AlmanacVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    private let gutterWidth: CGFloat = 76
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                // 01 SCORE
+                almanacSection("01\nSCORE", showTopRule: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 12) {
+                            HStack(alignment: .center, spacing: 4) {
+                                Text("\(report.yourChillScore)")
+                                    .font(.system(size: 70, weight: .ultraLight).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                    .tracking(-2.5)
+                                BlinkingCaret(height: 46)
+                                    .padding(.leading, 1)
+                                Text("% chill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                    .padding(.top, 26)
+                                    .padding(.leading, 3)
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(report.archetype.title)
+                                    .font(.system(size: 21, design: .serif))
+                                    .italic()
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text("\(report.archetype.tagline)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                                    .lineLimit(2)
+                            }
+                            .padding(.top, 6)
+                            .padding(.leading, 6)
+
+                            Spacer(minLength: 8)
+                            VibeActionLinkStrip(report: report, actions: actions)
+                                .padding(.top, 6)
+                        }
+
+                        if let comp = report.chillComparison {
+                            HStack(spacing: 4) {
+                                Text(comp.headline)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text("— \(comp.detail)")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                            }
+                        }
+
+                        HStack(spacing: 22) {
+                            ledgerSplitRow(
+                                label: "Dictations",
+                                detail: report.yourDictations.total > 0
+                                    ? "\(report.yourDictations.total) takes · \(report.yourDictations.chillScore)%"
+                                    : "Waiting for takes"
+                            )
+                            ledgerSplitRow(
+                                label: "Meetings",
+                                detail: report.yourMeetings.total > 0
+                                    ? "\(report.yourMeetings.total) turns · \(report.yourMeetings.chillScore)%"
+                                    : "No tagged turns yet"
+                            )
+                        }
+                    }
+                }
+
+                // 02 FORTNIGHT
+                almanacSection("02\nFORTNIGHT") {
+                    let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
+                    HStack(alignment: .bottom, spacing: 4) {
+                        ForEach(Array(report.timeline.enumerated()), id: \.element.id) { idx, day in
+                            let isToday = idx == report.timeline.count - 1
+                            VStack(spacing: 6) {
+                                ZStack(alignment: .bottom) {
+                                    Color.clear.frame(height: 54)
+                                    if day.total > 0 {
+                                        let h = max(12, CGFloat(day.total) / CGFloat(maxDay) * 52)
+                                        VStack(spacing: 1) {
+                                            ForEach(VibePalette.moodOrder.reversed(), id: \.self) { mood in
+                                                let c = day.distribution.count(for: mood)
+                                                if c > 0 {
+                                                    Rectangle()
+                                                        .fill(VibePalette.mood(mood, scheme))
+                                                        .frame(width: 2, height: max(2, h * CGFloat(c) / CGFloat(day.total)))
+                                                }
+                                            }
+                                        }
+                                        .clipShape(Capsule())
+                                        .help("\(day.shortLabel): \(day.chillScore)% chill · \(day.total) moments")
+                                    } else {
+                                        Circle()
+                                            .fill(VibePalette.ink(scheme, opacity: 0.18))
+                                            .frame(width: 2.5, height: 2.5)
+                                            .padding(.bottom, 1)
+                                    }
+                                }
+                                Text(dayNumeral(day.shortLabel))
+                                    .font(.system(size: 9, weight: isToday ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(isToday ? Palette.accent : VibePalette.ink(scheme, opacity: day.total > 0 ? 0.55 : 0.32))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+
+                // 03 HONORS
+                if !report.awards.isEmpty {
+                    almanacSection("03\nHONORS") {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 24), GridItem(.flexible(), spacing: 24)],
+                            spacing: 7
+                        ) {
+                            ForEach(report.awards) { award in
+                                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                                    Text(award.title)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                                    DottedLeader()
+                                    Text(award.winnerName)
+                                        .font(.system(size: 13, design: .serif))
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                    Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 04 CIRCLE
+                if !report.speakers.isEmpty {
+                    almanacSection(report.awards.isEmpty ? "03\nCIRCLE" : "04\nCIRCLE") {
+                        VStack(spacing: 7) {
+                            ForEach(report.speakers) { sp in
+                                HStack(spacing: 12) {
+                                    HStack(spacing: 7) {
+                                        Circle()
+                                            .fill(sp.isYou ? Palette.accent : Color.clear)
+                                            .frame(width: 4.5, height: 4.5)
+                                        Text(sp.displayName)
+                                            .font(.system(size: 12.5, weight: sp.isYou ? .semibold : .regular))
+                                            .foregroundStyle(VibePalette.ink(scheme))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(width: 126, alignment: .leading)
+
+                                    MoodStrand(distribution: sp.distribution, height: 2)
+                                        .frame(width: 78)
+
+                                    Text(speakerMetaString(sp))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                        .lineLimit(1)
+
+                                    Spacer(minLength: 8)
+
+                                    Text("\(sp.chillScore)%")
+                                        .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 20)
+        }
+    }
+
+    private func almanacSection<Content: View>(
+        _ indexLabel: String,
+        showTopRule: Bool = true,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(spacing: 0) {
+            if showTopRule {
+                Rectangle()
+                    .fill(VibePalette.hairline(scheme))
+                    .frame(height: 0.5)
+            }
+            HStack(alignment: .top, spacing: 14) {
+                Text(indexLabel)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .tracking(1.0)
+                    .lineSpacing(2)
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                    .frame(width: gutterWidth, alignment: .leading)
+                    .padding(.top, 3)
+
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func ledgerSplitRow(label: String, detail: String) -> some View {
+        HStack(alignment: .lastTextBaseline, spacing: 6) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+            DottedLeader()
+            Text(detail)
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(VibePalette.ink(scheme))
+        }
+    }
+}
+
+// MARK: - 02 Portrait / Field
+
+private struct PortraitFieldVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geo in
+            let leftW = min(268, max(224, geo.size.width * 0.35))
+            HStack(spacing: 0) {
+                // Fixed warm portrait pane
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("YOUR VIBE")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .tracking(1.4)
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+
+                    Text(report.archetype.title)
+                        .font(.system(size: 25, design: .serif))
+                        .foregroundStyle(VibePalette.ink(scheme))
+                        .padding(.top, 8)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text("\(report.yourChillScore)")
+                            .font(.system(size: 56, weight: .ultraLight).monospacedDigit())
+                            .tracking(-2)
+                            .foregroundStyle(VibePalette.ink(scheme))
+                        Text("%")
+                            .font(.system(size: 16, weight: .light))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                    }
+                    .padding(.top, 6)
+
+                    Text(report.archetype.tagline)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                        .lineSpacing(2)
+                        .padding(.top, 6)
+
+                    // Proportional dictation vs meetings split rule
+                    VStack(alignment: .leading, spacing: 8) {
+                        let dCount = max(1, report.yourDictations.total)
+                        let mCount = max(1, report.yourMeetings.total)
+                        let sum = CGFloat(dCount + mCount)
+                        GeometryReader { barGeo in
+                            HStack(spacing: 4) {
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(VibePalette.mood(.neutral, scheme))
+                                    .frame(width: max(10, (barGeo.size.width - 4) * CGFloat(dCount) / sum))
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(VibePalette.mood(.happy, scheme).opacity(0.85))
+                            }
+                        }
+                        .frame(height: 3)
+
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Dictations")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                Text(report.yourDictations.total > 0 ? "\(report.yourDictations.chillScore)% · \(report.yourDictations.total)" : "Waiting")
+                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                            }
+                            Spacer()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Meetings")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                Text(report.yourMeetings.total > 0 ? "\(report.yourMeetings.chillScore)% · \(report.yourMeetings.total)" : "None yet")
+                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                            }
+                        }
+                    }
+                    .padding(.top, 20)
+
+                    Spacer(minLength: 14)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                        if let comp = report.chillComparison {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(comp.headline)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text(comp.detail)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Button(action: actions.onShare) {
+                                Text(actions.copiedCard ? "Copied" : "Share card")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(MatteButtonStyle())
+
+                            Spacer()
+
+                            if actions.isScanning {
+                                ProgressView().controlSize(.mini)
+                            } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                                Button(action: actions.onScanUntagged) {
+                                    Text("Scan \(report.untaggedMeetingCount) →")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Palette.accent)
+                                }
+                                .buttonStyle(.plain)
+                            } else if actions.canScanModel {
+                                Button(action: actions.onRescanAll) {
+                                    Text("Rescan")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            VibeInfoTrigger(report: report, actions: actions)
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(width: leftW, alignment: .leading)
+                .frame(maxHeight: .infinity)
+                .background(VibePalette.warmPane(scheme))
+                .overlay(alignment: .top) {
+                    Rectangle().fill(VibePalette.specular(scheme)).frame(height: 1)
+                }
+                .overlay(alignment: .trailing) {
+                    LinearGradient(
+                        colors: [.clear, VibePalette.hairline(scheme), VibePalette.hairline(scheme), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(width: 0.8)
+                    .padding(.vertical, 16)
+                }
+
+                // Scrolling right field
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        // Smooth Bézier Calm Curve
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("14-DAY CALM CURVE")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .tracking(1.0)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                Spacer()
+                                Text("DASHED = QUIET DAYS")
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .tracking(0.8)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
+                            }
+                            CalmBezierCurveChart(timeline: report.timeline)
+                                .frame(height: 146)
+                        }
+
+                        if !report.awards.isEmpty {
+                            VStack(spacing: 0) {
+                                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                                LazyVGrid(
+                                    columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)],
+                                    spacing: 12
+                                ) {
+                                    ForEach(report.awards) { award in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Circle()
+                                                .fill(VibePalette.mood(award.mood, scheme))
+                                                .frame(width: 6, height: 6)
+                                                .padding(.top, 4)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack {
+                                                    Text(award.title)
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
+                                                    Spacer()
+                                                    Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
+                                                        .font(.system(size: 10, design: .monospaced))
+                                                        .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                                }
+                                                Text(award.winnerName)
+                                                    .font(.system(size: 14, design: .serif))
+                                                    .foregroundStyle(VibePalette.ink(scheme))
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 12)
+                                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                            }
+                        }
+
+                        if !report.speakers.isEmpty {
+                            VStack(alignment: .leading, spacing: 9) {
+                                HStack {
+                                    Text("NAMED CIRCLE")
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .tracking(1.0)
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                    Spacer()
+                                    Text("CHILL SCORE")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .tracking(0.8)
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
+                                }
+                                ForEach(report.speakers) { sp in
+                                    HStack(spacing: 12) {
+                                        HStack(spacing: 6) {
+                                            Text(sp.displayName)
+                                                .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular))
+                                                .foregroundStyle(VibePalette.ink(scheme))
+                                            if sp.isYou {
+                                                Text("YOU")
+                                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(Palette.accent)
+                                            }
+                                            Text(speakerMetaString(sp, short: true))
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                                        }
+                                        Spacer()
+                                        MoodStrand(distribution: sp.distribution, height: 3)
+                                            .frame(width: 84)
+                                        Text("\(sp.chillScore)%")
+                                            .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
+                                            .frame(width: 38, alignment: .trailing)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(22)
+                }
+            }
+        }
+    }
+}
+
+private struct CalmBezierCurveChart: View {
+    let timeline: [VibeAnalytics.DailyPoint]
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Canvas { ctx, size in
+            let leftPad: CGFloat = 10
+            let rightPad: CGFloat = 28
+            let topPad: CGFloat = 12
+            let bottomPad: CGFloat = 22
+            let plotW = max(20, size.width - leftPad - rightPad)
+            let plotH = max(20, size.height - topPad - bottomPad)
+
+            func point(index: Int, chill: Int) -> CGPoint {
+                let x = leftPad + (timeline.count > 1 ? CGFloat(index) / CGFloat(timeline.count - 1) * plotW : plotW / 2)
+                let clamped = max(50, min(100, chill))
+                let norm = CGFloat(clamped - 50) / 50.0
+                let y = topPad + (1.0 - norm) * plotH
+                return CGPoint(x: x, y: y)
+            }
+
+            // Ghost gridlines (100, 80, 60)
+            for v in [100, 80, 60] {
+                let y = point(index: 0, chill: v).y
+                var grid = Path()
+                grid.move(to: CGPoint(x: leftPad, y: y))
+                grid.addLine(to: CGPoint(x: leftPad + plotW, y: y))
+                ctx.stroke(grid, with: .color(VibePalette.hairline(scheme)), lineWidth: 0.6)
+                let txt = Text("\(v)")
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
+                ctx.draw(txt, at: CGPoint(x: size.width - 10, y: y), anchor: .trailing)
+            }
+
+            let active: [(Int, VibeAnalytics.DailyPoint)] = timeline.enumerated().compactMap { idx, day in
+                day.total > 0 ? (idx, day) : nil
+            }
+            guard !active.isEmpty else { return }
+
+            let coords = active.map { point(index: $0.0, chill: $0.1.chillScore) }
+            let calmColor = VibePalette.mood(.neutral, scheme)
+
+            // Soft area fill under active points
+            if coords.count >= 2 {
+                var area = Path()
+                area.move(to: CGPoint(x: coords[0].x, y: topPad + plotH))
+                area.addLine(to: coords[0])
+                for i in 1..<coords.count {
+                    let prev = coords[i - 1]
+                    let curr = coords[i]
+                    let midX = (prev.x + curr.x) / 2
+                    area.addCurve(to: curr, control1: CGPoint(x: midX, y: prev.y), control2: CGPoint(x: midX, y: curr.y))
+                }
+                area.addLine(to: CGPoint(x: coords.last!.x, y: topPad + plotH))
+                area.closeSubpath()
+                ctx.fill(
+                    area,
+                    with: .linearGradient(
+                        Gradient(colors: [calmColor.opacity(0.18), calmColor.opacity(0.0)]),
+                        startPoint: CGPoint(x: 0, y: topPad),
+                        endPoint: CGPoint(x: 0, y: topPad + plotH)
+                    )
+                )
+
+                // Connect segments: solid if consecutive days, dashed if quiet gap
+                for i in 0..<(active.count - 1) {
+                    let gap = active[i + 1].0 - active[i].0
+                    let p1 = coords[i]
+                    let p2 = coords[i + 1]
+                    let midX = (p1.x + p2.x) / 2
+                    var seg = Path()
+                    seg.move(to: p1)
+                    seg.addCurve(to: p2, control1: CGPoint(x: midX, y: p1.y), control2: CGPoint(x: midX, y: p2.y))
+                    if gap > 1 {
+                        ctx.stroke(
+                            seg,
+                            with: .color(VibePalette.ink(scheme, opacity: 0.34)),
+                            style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                        )
+                    } else {
+                        ctx.stroke(seg, with: .color(calmColor), lineWidth: 1.8)
+                    }
+                }
+            }
+
+            // Points & date labels
+            for (idx, day) in active {
+                let pt = point(index: idx, chill: day.chillScore)
+                let isToday = idx == timeline.count - 1
+                let col = isToday ? Palette.accent : VibePalette.mood(day.distribution.dominantMood, scheme)
+                let r: CGFloat = isToday ? 4.0 : 3.2
+                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(col))
+                let lbl = Text(dayNumeral(day.shortLabel))
+                    .font(.system(size: 8.5, weight: isToday ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(isToday ? Palette.accent : VibePalette.ink(scheme, opacity: 0.42))
+                ctx.draw(lbl, at: CGPoint(x: pt.x, y: size.height - 7), anchor: .center)
+            }
+        }
+    }
+}
+
+// MARK: - 04 Instrument (Teenage Engineering Front Panel)
+
+private struct InstrumentVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ScrollView {
+            HStack(alignment: .top, spacing: 0) {
+                // LEFT COLUMN: Analog needle meter + A/B LED meters
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("CHILL METER")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .tracking(1.3)
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                        Spacer()
+                        Text("CALM BAND")
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundStyle(VibePalette.mood(.neutral, scheme))
+                    }
+
+                    AnalogNeedleMeter(score: report.yourChillScore)
+                        .frame(height: 118)
+
+                    VStack(spacing: 3) {
+                        Text(report.archetype.title.uppercased())
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .tracking(1.4)
+                            .foregroundStyle(VibePalette.ink(scheme))
+                        Text(report.chillComparison?.headline ?? report.archetype.tagline)
+                            .font(.system(size: 11.5, design: .serif))
+                            .italic()
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.6))
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    Spacer(minLength: 20)
+                    EtchedRule()
+
+                    VStack(spacing: 12) {
+                        ledMeterRow(
+                            code: "A · DICTATION",
+                            score: report.yourDictations.chillScore,
+                            count: report.yourDictations.total,
+                            color: VibePalette.mood(.neutral, scheme)
+                        )
+                        ledMeterRow(
+                            code: "B · MEETINGS",
+                            score: report.yourMeetings.chillScore,
+                            count: report.yourMeetings.total,
+                            color: VibePalette.mood(.happy, scheme)
+                        )
+                    }
+                }
+                .padding(.trailing, 16)
+                .frame(width: 214)
+
+                EtchedVerticalRule()
+
+                // CENTER COLUMN: 14-Channel LED Equalizer + Hardware Keys
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("14-CH MOOD EQUALIZER")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .tracking(1.3)
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                        Spacer()
+                        Text("\(report.totalYourSamples) MOMENTS")
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
+                    }
+
+                    let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
+                    HStack(alignment: .bottom, spacing: 5) {
+                        ForEach(Array(report.timeline.enumerated()), id: \.element.id) { idx, day in
+                            let isToday = idx == report.timeline.count - 1
+                            let lit = day.total > 0 ? max(2, min(10, Int((Double(day.total) / Double(maxDay) * 10.0).rounded()))) : 0
+                            VStack(spacing: 3) {
+                                ForEach((0..<10).reversed(), id: \.self) { segIdx in
+                                    let isOn = segIdx < lit
+                                    let isStandby = day.total == 0 && segIdx == 0
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(
+                                            isOn
+                                                ? ledMoodColor(day: day, segIndex: segIdx, totalLit: lit)
+                                                : (isStandby ? VibePalette.ink(scheme, opacity: 0.14) : VibePalette.ink(scheme, opacity: 0.045))
+                                        )
+                                        .frame(height: 11)
+                                }
+                                if isToday {
+                                    Circle()
+                                        .fill(Palette.accent)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .padding(.top, 2)
+                                } else {
+                                    Text(dayNumeral(day.shortLabel))
+                                        .font(.system(size: 7.5, design: .monospaced))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
+                                        .padding(.top, 1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .help(day.total > 0 ? "\(day.shortLabel): \(day.chillScore)% chill · \(day.total) moments" : "\(day.shortLabel): standby")
+                        }
+                    }
+                    .padding(.vertical, 6)
+
+                    Spacer(minLength: 18)
+                    EtchedRule()
+
+                    // Non-zero mood share strip
+                    HStack(spacing: 12) {
+                        ForEach(VibePalette.moodOrder, id: \.self) { mood in
+                            let pct = Int((report.yourOverall.fraction(for: mood) * 100).rounded())
+                            if pct > 0 {
+                                Text("\(mood.label.prefix(3).uppercased()) \(pct)%")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(VibePalette.mood(mood, scheme))
+                            }
+                        }
+                        Spacer()
+                    }
+
+                    // Hardware status LED + tactile keys
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(actions.isScanning || report.untaggedMeetingCount > 0 ? Palette.accent : VibePalette.mood(.happy, scheme))
+                                .frame(width: 6, height: 6)
+                            Text(
+                                actions.isScanning
+                                    ? (actions.scanStatus ?? "SCANNING").uppercased()
+                                    : (report.untaggedMeetingCount > 0 ? "\(report.untaggedMeetingCount) UNSCANNED" : "SYNCED")
+                            )
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
+                        }
+
+                        Spacer()
+
+                        if !actions.isScanning && actions.canScanModel {
+                            if report.untaggedMeetingCount > 0 {
+                                hardwareKey("SCAN \(report.untaggedMeetingCount)", action: actions.onScanUntagged)
+                            } else {
+                                hardwareKey("RESCAN", action: actions.onRescanAll)
+                            }
+                        }
+                        hardwareKey(actions.copiedCard ? "COPIED" : "SHARE", action: actions.onShare)
+                        VibeInfoTrigger(report: report, actions: actions)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity)
+
+                EtchedVerticalRule()
+
+                // RIGHT COLUMN: Fader Mixer + Mono Readouts
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("CIRCLE MIXER")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .tracking(1.3)
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+
+                    VStack(spacing: 11) {
+                        ForEach(report.speakers.prefix(6)) { sp in
+                            VStack(spacing: 4) {
+                                HStack {
+                                    Text(sp.displayName.uppercased())
+                                        .font(.system(size: 9.5, weight: sp.isYou ? .semibold : .regular, design: .monospaced))
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(sp.chillScore)")
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.6))
+                                }
+                                GeometryReader { fGeo in
+                                    let pos = CGFloat(max(8, min(96, sp.chillScore))) / 100.0
+                                    ZStack(alignment: .leading) {
+                                        Rectangle()
+                                            .fill(VibePalette.ink(scheme, opacity: 0.18))
+                                            .frame(height: 1)
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
+                                            .frame(width: 9, height: 11)
+                                            .shadow(color: .black.opacity(0.35), radius: 1.5, y: 1)
+                                            .offset(x: max(0, fGeo.size.width * pos - 4.5))
+                                    }
+                                }
+                                .frame(height: 12)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 14)
+                    if !report.awards.isEmpty {
+                        EtchedRule()
+                        Text("READOUTS")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .tracking(1.3)
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                        VStack(spacing: 5) {
+                            ForEach(report.awards) { award in
+                                HStack {
+                                    Text(VibePalette.awardCode(award.id))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(award.winnerName.uppercased())
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 16)
+                .frame(width: 210)
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, minHeight: 460, alignment: .top)
+        }
+        .background(VibePalette.panel(scheme))
+    }
+
+    private func ledMoodColor(day: VibeAnalytics.DailyPoint, segIndex: Int, totalLit: Int) -> Color {
+        var stack: [MeetingEmotion] = []
+        for mood in VibePalette.moodOrder {
+            let frac = day.distribution.fraction(for: mood)
+            if frac > 0 {
+                let n = max(1, Int((frac * Double(totalLit)).rounded()))
+                stack.append(contentsOf: repeatElement(mood, count: n))
+            }
+        }
+        let chosen = segIndex < stack.count ? stack[segIndex] : day.distribution.dominantMood
+        return VibePalette.mood(chosen, scheme).opacity(0.92)
+    }
+
+    private func ledMeterRow(code: String, score: Int, count: Int, color: Color) -> some View {
+        let lit = count > 0 ? max(1, min(10, Int((Double(score) / 10.0).rounded()))) : 0
+        return VStack(spacing: 4) {
+            HStack {
+                Text(code)
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                Spacer()
+                Text(count > 0 ? "\(score) · \(count)" : "—")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme))
+            }
+            HStack(spacing: 2.5) {
+                ForEach(0..<10, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(i < lit ? color : VibePalette.ink(scheme, opacity: 0.12))
+                        .frame(height: 6)
+                }
+            }
+        }
+    }
+
+    private func hardwareKey(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .tracking(0.9)
+                .foregroundStyle(VibePalette.ink(scheme))
+                .padding(.horizontal, 10)
+                .frame(height: 25)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: scheme == .dark
+                                    ? [Color.white.opacity(0.08), Color.white.opacity(0.025)]
+                                    : [Color.white, Color(red: 0.92, green: 0.90, blue: 0.85)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(VibePalette.ink(scheme, opacity: 0.16), lineWidth: 0.6)
+                        )
+                        .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 1.5, y: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct AnalogNeedleMeter: View {
+    let score: Int
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Canvas { ctx, size in
+            drawMeter(in: &ctx, size: size)
+        }
+    }
+
+    private func drawMeter(in ctx: inout GraphicsContext, size: CGSize) {
+        let cx = size.width / 2
+        let cy = size.height * 0.72
+        let r = min(size.width * 0.42, size.height * 0.62)
+
+        for i in stride(from: 0, through: 100, by: 5) {
+            let deg = -160.0 + (Double(i) / 100.0) * 140.0
+            let rad = deg * .pi / 180.0
+            let cosR = CGFloat(cos(rad))
+            let sinR = CGFloat(sin(rad))
+            let rIn: CGFloat = i % 20 == 0 ? (r - 11) : (i % 10 == 0 ? (r - 7) : (r - 4))
+            var p = Path()
+            p.move(to: CGPoint(x: cx + rIn * cosR, y: cy + rIn * sinR))
+            p.addLine(to: CGPoint(x: cx + r * cosR, y: cy + r * sinR))
+            let op: Double = i % 20 == 0 ? 0.62 : 0.18
+            let lw: CGFloat = i % 20 == 0 ? 1.1 : 0.6
+            ctx.stroke(p, with: .color(VibePalette.ink(scheme, opacity: op)), lineWidth: lw)
+
+            if i == 0 || i == 50 || i == 100 {
+                let lr = r - 21
+                let t = Text("\(i)")
+                    .font(.system(size: 7.5, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                ctx.draw(t, at: CGPoint(x: cx + lr * cosR, y: cy + lr * sinR), anchor: .center)
+            }
+        }
+
+        var band = Path()
+        band.addArc(
+            center: CGPoint(x: cx, y: cy),
+            radius: r + 3.5,
+            startAngle: .degrees(-160 + 0.8 * 140),
+            endAngle: .degrees(-20),
+            clockwise: false
+        )
+        ctx.stroke(
+            band,
+            with: .color(VibePalette.mood(.neutral, scheme)),
+            style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+        )
+
+        let clamped = max(0, min(100, score))
+        let nRad = (-160.0 + (Double(clamped) / 100.0) * 140.0) * .pi / 180.0
+        let nLen = r - 7
+        var needle = Path()
+        needle.move(to: CGPoint(x: cx, y: cy))
+        needle.addLine(to: CGPoint(x: cx + nLen * CGFloat(cos(nRad)), y: cy + nLen * CGFloat(sin(nRad))))
+        ctx.stroke(needle, with: .color(Palette.accent), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+
+        ctx.fill(Path(ellipseIn: CGRect(x: cx - 3, y: cy - 3, width: 6, height: 6)), with: .color(VibePalette.ink(scheme)))
+
+        let valText = Text("\(score)%")
+            .font(.system(size: 18, weight: .semibold).monospacedDigit())
+            .foregroundStyle(VibePalette.ink(scheme))
+        ctx.draw(valText, at: CGPoint(x: cx, y: size.height - 10), anchor: .center)
+    }
+}
+
+private struct EtchedRule: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(scheme == .dark ? Color.black.opacity(0.55) : Color.black.opacity(0.12)).frame(height: 1)
+            Rectangle().fill(scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.75)).frame(height: 1)
+        }
+    }
+}
+
+private struct EtchedVerticalRule: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle().fill(scheme == .dark ? Color.black.opacity(0.55) : Color.black.opacity(0.12)).frame(width: 1)
+            Rectangle().fill(scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.75)).frame(width: 1)
+        }
+    }
+}
+
+// MARK: - 06 Journal (Editorial Voice Diary)
+
+private struct JournalVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    private enum JournalItem: Identifiable {
+        case day(VibeAnalytics.DailyPoint, isToday: Bool)
+        case quiet(count: Int, id: String)
+
+        var id: String {
+            switch self {
+            case .day(let d, _): return d.id
+            case .quiet(_, let id): return id
+            }
+        }
+    }
+
+    private var collapsedEntries: [JournalItem] {
+        // Most recent first, collapsing consecutive empty days into a single quiet line.
+        let reversed = Array(report.timeline.enumerated().reversed())
+        var out: [JournalItem] = []
+        var quietStreak = 0
+        var quietAnchor = ""
+        for (idx, day) in reversed {
+            let isToday = idx == report.timeline.count - 1
+            if day.total > 0 {
+                if quietStreak > 0 {
+                    out.append(.quiet(count: quietStreak, id: "q-\(quietAnchor)"))
+                    quietStreak = 0
+                }
+                out.append(.day(day, isToday: isToday))
+            } else {
+                if quietStreak == 0 { quietAnchor = day.id }
+                quietStreak += 1
+            }
+        }
+        if quietStreak > 0 && !out.isEmpty {
+            out.append(.quiet(count: quietStreak, id: "q-\(quietAnchor)"))
+        }
+        return out
+    }
+
+    private func proseForDay(_ day: VibeAnalytics.DailyPoint) -> String {
+        let dom = day.distribution.dominantMood.label.lowercased()
+        let second = VibePalette.moodOrder
+            .filter { $0 != day.distribution.dominantMood && day.distribution.count(for: $0) > 0 }
+            .max { day.distribution.count(for: $0) < day.distribution.count(for: $1) }
+        if let second {
+            return "\(day.total) moment\(day.total == 1 ? "" : "s") · mostly \(dom), a touch \(second.label.lowercased())"
+        }
+        return "\(day.total) moment\(day.total == 1 ? "" : "s") · \(dom) throughout"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let marginW = min(232, max(195, geo.size.width * 0.31))
+            HStack(spacing: 0) {
+                // Main diary column
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            (
+                                Text("Lately you’ve been a ")
+                                    .font(.system(size: 20, design: .serif))
+                                + Text(report.archetype.title)
+                                    .font(.system(size: 20, design: .serif))
+                                    .italic()
+                                + Text(" — ")
+                                    .font(.system(size: 20, design: .serif))
+                                + Text("\(report.yourChillScore)%")
+                                    .font(.system(size: 19, weight: .medium).monospacedDigit())
+                                + Text(" chill across ")
+                                    .font(.system(size: 20, design: .serif))
+                                + Text("\(report.totalYourSamples)")
+                                    .font(.system(size: 19, weight: .medium).monospacedDigit())
+                                + Text(" moments.")
+                                    .font(.system(size: 20, design: .serif))
+                            )
+                            .foregroundStyle(VibePalette.ink(scheme))
+                            .lineSpacing(3)
+
+                            Text(journalSubtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                                .lineSpacing(2)
+                        }
+
+                        // Vertical timeline rail with collapsed quiet stretches
+                        ZStack(alignment: .leading) {
+                            Rectangle()
+                                .fill(VibePalette.hairline(scheme))
+                                .frame(width: 1)
+                                .padding(.leading, 64)
+                                .padding(.vertical, 6)
+
+                            VStack(alignment: .leading, spacing: 14) {
+                                ForEach(collapsedEntries) { item in
+                                    switch item {
+                                    case .quiet(let count, _):
+                                        HStack(spacing: 8) {
+                                            Color.clear.frame(width: 52, height: 10)
+                                            Circle()
+                                                .fill(VibePalette.ink(scheme, opacity: 0.2))
+                                                .frame(width: 3, height: 3)
+                                                .frame(width: 16)
+                                            Text("· · ·  \(count) quiet day\(count == 1 ? "" : "s")")
+                                                .font(.system(size: 11))
+                                                .italic()
+                                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
+                                        }
+                                    case .day(let day, let isToday):
+                                        HStack(alignment: .center, spacing: 8) {
+                                            Text(isToday ? "Today" : day.shortLabel)
+                                                .font(.system(size: 10, weight: isToday ? .semibold : .regular, design: .monospaced))
+                                                .foregroundStyle(isToday ? Palette.accent : VibePalette.ink(scheme, opacity: 0.42))
+                                                .frame(width: 52, alignment: .trailing)
+
+                                            ZStack {
+                                                if isToday {
+                                                    RoundedRectangle(cornerRadius: 1)
+                                                        .fill(Palette.accent)
+                                                        .frame(width: 2.5, height: 14)
+                                                } else {
+                                                    Circle()
+                                                        .fill(VibePalette.mood(day.distribution.dominantMood, scheme))
+                                                        .frame(width: 7, height: 7)
+                                                }
+                                            }
+                                            .frame(width: 16)
+
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(proseForDay(day))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(VibePalette.ink(scheme, opacity: isToday ? 0.94 : 0.68))
+                                                MoodStrand(distribution: day.distribution, height: isToday ? 3 : 2.5)
+                                                    .frame(width: 136)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        // Inline scan / rescan prompt at foot of journal
+                        VStack(alignment: .leading, spacing: 8) {
+                            Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                            HStack(spacing: 6) {
+                                if actions.isScanning {
+                                    ProgressView().controlSize(.mini)
+                                    Text(actions.scanStatus ?? "Reading meetings…")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                                } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                                    Text("\(report.untaggedMeetingCount) meeting\(report.untaggedMeetingCount == 1 ? " hasn’t" : "s haven’t") been read yet —")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
+                                    Button(action: actions.onScanUntagged) {
+                                        Text("Scan now")
+                                            .font(.system(size: 12, design: .serif))
+                                            .italic()
+                                            .foregroundStyle(Palette.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else if actions.canScanModel {
+                                    Text("All \(report.taggedMeetingCount) meeting\(report.taggedMeetingCount == 1 ? "" : "s") read locally —")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
+                                    Button(action: actions.onRescanAll) {
+                                        Text("Rescan all")
+                                            .font(.system(size: 12, design: .serif))
+                                            .italic()
+                                            .foregroundStyle(Palette.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .padding(24)
+                }
+
+                // Margin column
+                VStack(alignment: .leading, spacing: 18) {
+                    if !report.awards.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("HONORS")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .tracking(1.1)
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            ForEach(report.awards) { award in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(award.title)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
+                                    Spacer()
+                                    Text(award.winnerName)
+                                        .font(.system(size: 13, design: .serif))
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                    Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? "")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                }
+                            }
+                        }
+                    }
+
+                    if !report.speakers.isEmpty {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                                .padding(.bottom, 6)
+                            Text("CIRCLE NOTES")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .tracking(1.1)
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            ForEach(report.speakers) { sp in
+                                (
+                                    Text(sp.displayName)
+                                        .font(.system(size: 11.5, weight: sp.isYou ? .semibold : .medium))
+                                        .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
+                                    + Text(" — ")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.35))
+                                    + Text("\(sp.chillScore)")
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(VibePalette.ink(scheme))
+                                    + Text(", \(sp.dominantMood.label.lowercased())")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    VStack(spacing: 10) {
+                        Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                        HStack {
+                            VibeInfoTrigger(report: report, actions: actions)
+                            Text("100% local")
+                                .font(.system(size: 10))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            Spacer()
+                            Button(action: actions.onShare) {
+                                Text(actions.copiedCard ? "Copied" : "Share card")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(MatteButtonStyle())
+                        }
+                    }
+                }
+                .padding(18)
+                .frame(width: marginW, alignment: .leading)
+                .frame(maxHeight: .infinity)
+                .background(VibePalette.ink(scheme, opacity: 0.018))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(VibePalette.hairline(scheme)).frame(width: 0.5)
+                }
+            }
+        }
+    }
+
+    private var journalSubtitle: String {
+        var parts: [String] = []
+        if let comp = report.chillComparison { parts.append(comp.headline + ".") }
+        if report.yourDictations.total > 0 && report.yourMeetings.total > 0 {
+            parts.append("Dictations sit at \(report.yourDictations.chillScore)% chill and meetings at \(report.yourMeetings.chillScore)%.")
+        } else if report.yourMeetings.total > 0 {
+            parts.append("\(report.yourMeetings.total) tagged meeting turns across \(report.taggedMeetingCount) call\(report.taggedMeetingCount == 1 ? "" : "s").")
+        }
+        return parts.isEmpty ? report.archetype.tagline : parts.joined(separator: " ")
+    }
+}
+
+// MARK: - 07 Poster (Swiss Typographic Poster)
+
+private struct PosterVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                // Top 6-column split (4 cols cropped numeral | 2pt orange rule | 2 cols editorial stack)
+                HStack(spacing: 0) {
+                    ZStack(alignment: .topLeading) {
+                        Text("\(report.yourChillScore)")
+                            .font(.system(size: min(210, max(150, geo.size.height * 0.42)), weight: .ultraLight).monospacedDigit())
+                            .tracking(-10)
+                            .foregroundStyle(VibePalette.ink(scheme))
+                            .offset(x: -12, y: -26)
+                            .allowsHitTesting(false)
+
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Text("CHILL INDEX · \(report.totalYourSamples) MOMENTS · LOCAL")
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .tracking(1.4)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                Spacer()
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 12)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+
+                    Rectangle()
+                        .fill(Palette.accent)
+                        .frame(width: 2)
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text(report.archetype.title.uppercased())
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .tracking(2.0)
+                                .foregroundStyle(VibePalette.ink(scheme))
+                            Spacer()
+                            VibeInfoTrigger(report: report, actions: actions)
+                        }
+
+                        Text(report.chillComparison.map { "\($0.headline) — \($0.detail)" } ?? report.archetype.tagline)
+                            .font(.system(size: 14, design: .serif))
+                            .italic()
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.65))
+                            .lineSpacing(2)
+                            .padding(.top, 8)
+
+                        Spacer(minLength: 10)
+
+                        Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                            .padding(.bottom, 12)
+
+                        HStack(alignment: .top, spacing: 18) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(report.yourDictations.total)")
+                                    .font(.system(size: 26, weight: .light).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text(report.yourDictations.total > 0 ? "takes · \(report.yourDictations.chillScore)%" : "takes")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(report.yourMeetings.total)")
+                                    .font(.system(size: 26, weight: .light).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text(report.yourMeetings.total > 0 ? "turns · \(report.yourMeetings.chillScore)%" : "turns")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            }
+                        }
+
+                        Spacer(minLength: 10)
+
+                        if actions.isScanning {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text((actions.scanStatus ?? "SCANNING").uppercased())
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                            }
+                        } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                            Button(action: actions.onScanUntagged) {
+                                Text("SCAN \(report.untaggedMeetingCount) UNREAD MEETINGS →")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .tracking(0.8)
+                                    .foregroundStyle(Palette.accent)
+                            }
+                            .buttonStyle(.plain)
+                        } else if actions.canScanModel {
+                            Button(action: actions.onRescanAll) {
+                                Text("RESCAN ALL MEETINGS →")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .tracking(0.8)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(20)
+                    .frame(width: min(260, geo.size.width * 0.35), alignment: .leading)
+                }
+
+                // Full-width tactile 14-day ruler band
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                TactileRulerChart(timeline: report.timeline)
+                    .frame(height: 66)
+                    .padding(.horizontal, 22)
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+
+                // Bottom 4-col Honors + Circle band
+                HStack(spacing: 0) {
+                    ForEach(Array(report.awards.prefix(4).enumerated()), id: \.element.id) { idx, award in
+                        VStack(alignment: .leading) {
+                            Text("0\(idx + 1) / \(award.title.uppercased())")
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .tracking(0.8)
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(award.winnerName)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(VibePalette.ink(scheme))
+                                .lineLimit(1)
+                            Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                .padding(.top, 1)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .trailing) {
+                            Rectangle().fill(VibePalette.hairline(scheme)).frame(width: 0.5)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(report.speakers.prefix(4)) { sp in
+                            HStack {
+                                Text(sp.displayName)
+                                    .font(.system(size: 11, weight: sp.isYou ? .semibold : .regular))
+                                    .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(sp.chillScore)")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                            }
+                        }
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button(action: actions.onShare) {
+                                Text(actions.copiedCard ? "COPIED" : "SHARE")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .tracking(1.2)
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .overlay(Rectangle().stroke(VibePalette.ink(scheme, opacity: 0.4), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 176)
+                }
+                .frame(height: 142)
+            }
+        }
+    }
+}
+
+private struct TactileRulerChart: View {
+    let timeline: [VibeAnalytics.DailyPoint]
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Canvas { ctx, size in
+            let baselineY = size.height - 22
+            let maxDay = max(1, timeline.map(\.total).max() ?? 1)
+            let count = max(2, timeline.count)
+            let step = (size.width - 8) / CGFloat(count - 1)
+
+            var rule = Path()
+            rule.move(to: CGPoint(x: 4, y: baselineY))
+            rule.addLine(to: CGPoint(x: size.width - 4, y: baselineY))
+            ctx.stroke(rule, with: .color(VibePalette.ink(scheme, opacity: 0.35)), lineWidth: 0.7)
+
+            for (i, day) in timeline.enumerated() {
+                let x = 4 + CGFloat(i) * step
+                let isToday = i == timeline.count - 1
+
+                var maj = Path()
+                maj.move(to: CGPoint(x: x, y: baselineY))
+                maj.addLine(to: CGPoint(x: x, y: baselineY + 8))
+                ctx.stroke(maj, with: .color(VibePalette.ink(scheme, opacity: 0.36)), lineWidth: 0.8)
+
+                if i < timeline.count - 1 {
+                    let mx = x + step / 2
+                    var minor = Path()
+                    minor.move(to: CGPoint(x: mx, y: baselineY))
+                    minor.addLine(to: CGPoint(x: mx, y: baselineY + 4))
+                    ctx.stroke(minor, with: .color(VibePalette.ink(scheme, opacity: 0.16)), lineWidth: 0.6)
+                }
+
+                if day.total > 0 {
+                    let h = max(7, CGFloat(day.total) / CGFloat(maxDay) * (baselineY - 8))
+                    let col = isToday ? Palette.accent : VibePalette.mood(day.distribution.dominantMood, scheme)
+                    ctx.fill(Path(CGRect(x: x - 1.5, y: baselineY - h - 1, width: 3, height: h)), with: .color(col))
+                }
+
+                if i == 0 || i == timeline.count / 2 || isToday {
+                    let label = isToday ? "TODAY" : day.shortLabel.uppercased()
+                    let anc: UnitPoint = isToday ? .trailing : (i == 0 ? .leading : .center)
+                    let t = Text(label)
+                        .font(.system(size: 8, weight: isToday ? .semibold : .regular, design: .monospaced))
+                        .foregroundStyle(isToday ? Palette.accent : VibePalette.ink(scheme, opacity: 0.42))
+                    ctx.draw(t, at: CGPoint(x: x, y: size.height - 6), anchor: anc)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 09 Orbit (Celestial Circle Map)
+
+private struct OrbitVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveredSpeakerID: String?
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                // Left orbital field
+                ZStack {
+                    RadialGradient(
+                        colors: [Palette.accent.opacity(0.055), .clear],
+                        center: .center,
+                        startRadius: 2,
+                        endRadius: 220
+                    )
+
+                    if reduceMotion {
+                        orbitCanvas(phaseDegrees: 0)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { tl in
+                            let secs = tl.date.timeIntervalSinceReferenceDate
+                            let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
+                            orbitCanvas(phaseDegrees: deg)
+                        }
+                    }
+
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Text("RADIUS = CHILL DELTA · RIM = 14 DAYS")
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .tracking(0.8)
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 12)
+                    }
+                }
+                .frame(width: geo.size.width * 0.56)
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(VibePalette.hairline(scheme)).frame(width: 0.5)
+                }
+
+                // Right editorial column
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text("ORBITAL VIBE")
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .tracking(1.3)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                Spacer()
+                                VibeInfoTrigger(report: report, actions: actions)
+                            }
+                            Text(report.archetype.title)
+                                .font(.system(size: 24, design: .serif))
+                                .foregroundStyle(VibePalette.ink(scheme))
+                                .padding(.top, 2)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("\(report.yourChillScore)%")
+                                    .font(.system(size: 40, weight: .ultraLight).monospacedDigit())
+                                    .tracking(-1.5)
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                Text("chill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                            }
+                            Text(report.chillComparison.map { "\($0.headline). Closer orbits share your composure." } ?? report.archetype.tagline)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.6))
+                                .lineSpacing(2)
+                                .padding(.top, 2)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 7) {
+                                Circle().fill(VibePalette.mood(.neutral, scheme)).frame(width: 6, height: 6)
+                                Text(report.yourDictations.total > 0 ? "Dictations · \(report.yourDictations.chillScore)% (\(report.yourDictations.total) takes)" : "Dictations · waiting for takes")
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.85))
+                            }
+                            HStack(spacing: 7) {
+                                Circle().fill(VibePalette.mood(.happy, scheme)).frame(width: 6, height: 6)
+                                Text(report.yourMeetings.total > 0 ? "Meetings · \(report.yourMeetings.chillScore)% (\(report.yourMeetings.total) turns)" : "Meetings · no tagged turns")
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.85))
+                            }
+                        }
+
+                        if !report.awards.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text("HONORS")
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .tracking(1.2)
+                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                                    .padding(.bottom, 6)
+                                ForEach(report.awards) { award in
+                                    HStack {
+                                        Text(award.title)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
+                                        Spacer()
+                                        Text(award.winnerName)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(VibePalette.mood(award.mood, scheme))
+                                        Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? "")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                                    }
+                                    .padding(.vertical, 6)
+                                    .overlay(alignment: .bottom) {
+                                        Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack {
+                            Button(action: actions.onShare) {
+                                Text(actions.copiedCard ? "Copied" : "Share card")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(MatteButtonStyle())
+
+                            Spacer()
+
+                            if actions.isScanning {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(actions.scanStatus ?? "Scanning…")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                                Button(action: actions.onScanUntagged) {
+                                    Text("Scan \(report.untaggedMeetingCount) →")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Palette.accent)
+                                }
+                                .buttonStyle(.plain)
+                            } else if actions.canScanModel {
+                                Button(action: actions.onRescanAll) {
+                                    Text("Rescan →")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .padding(22)
+                }
+            }
+        }
+    }
+
+    private func sectorBaseAngle(_ mood: MeetingEmotion) -> Double {
+        switch mood {
+        case .neutral:   return -90
+        case .happy:     return -18
+        case .surprised: return 54
+        case .angry:     return 126
+        case .sad:       return 198
+        }
+    }
+
+    private func orbitCanvas(phaseDegrees: Double) -> some View {
+        Canvas { ctx, size in
+            drawOrbit(in: &ctx, size: size, phaseDegrees: phaseDegrees)
+        }
+    }
+
+    private func drawOrbit(in ctx: inout GraphicsContext, size: CGSize, phaseDegrees: Double) {
+        let cx = size.width / 2
+        let cy = size.height / 2 - 4
+        let maxR = min(size.width, size.height) * 0.37
+
+        let sectors: [(String, Double)] = [
+            ("CALM", -90), ("UPBEAT", -18), ("EXCITED", 54), ("HEATED", 126), ("REFLECTIVE", 198),
+        ]
+        for (lbl, deg) in sectors {
+            let rad = deg * .pi / 180.0
+            let cosR = CGFloat(cos(rad))
+            let sinR = CGFloat(sin(rad))
+            var spoke = Path()
+            spoke.move(to: CGPoint(x: cx, y: cy))
+            spoke.addLine(to: CGPoint(x: cx + (maxR + 4) * cosR, y: cy + (maxR + 4) * sinR))
+            ctx.stroke(spoke, with: .color(VibePalette.hairline(scheme)), lineWidth: 0.6)
+
+            let lr = maxR + 22
+            let txt = Text(lbl)
+                .font(.system(size: 7.5, design: .monospaced))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+            ctx.draw(txt, at: CGPoint(x: cx + lr * cosR, y: cy + lr * sinR), anchor: .center)
+        }
+
+        let ringFracs: [(CGFloat, Double)] = [(0.30, 0.45), (0.54, 0.34), (0.78, 0.25), (1.0, 0.24)]
+        for (f, op) in ringFracs {
+            let r = maxR * f
+            var ring = Path()
+            ring.addArc(
+                center: CGPoint(x: cx, y: cy),
+                radius: r,
+                startAngle: .degrees(phaseDegrees),
+                endAngle: .degrees(phaseDegrees + 360),
+                clockwise: false
+            )
+            ctx.stroke(
+                ring,
+                with: .color(VibePalette.ink(scheme, opacity: op)),
+                style: StrokeStyle(lineWidth: 0.7, dash: [2.5, 4.5])
+            )
+        }
+
+        let count = max(1, report.timeline.count)
+        for (i, day) in report.timeline.enumerated() {
+            let isToday = i == count - 1
+            let deg = -90.0 - Double(count - 1 - i) * (360.0 / Double(count))
+            let rad = deg * .pi / 180.0
+            let cosR = CGFloat(cos(rad))
+            let sinR = CGFloat(sin(rad))
+            if isToday {
+                var tick = Path()
+                tick.move(to: CGPoint(x: cx + (maxR - 5) * cosR, y: cy + (maxR - 5) * sinR))
+                tick.addLine(to: CGPoint(x: cx + (maxR + 6) * cosR, y: cy + (maxR + 6) * sinR))
+                ctx.stroke(tick, with: .color(Palette.accent), lineWidth: 1.8)
+            } else if day.total > 0 {
+                let bx = cx + maxR * cosR
+                let by = cy + maxR * sinR
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: bx - 3.2, y: by - 3.2, width: 6.4, height: 6.4)),
+                    with: .color(VibePalette.mood(day.distribution.dominantMood, scheme))
+                )
+            } else {
+                var tick = Path()
+                tick.move(to: CGPoint(x: cx + (maxR - 2) * cosR, y: cy + (maxR - 2) * sinR))
+                tick.addLine(to: CGPoint(x: cx + (maxR + 2) * cosR, y: cy + (maxR + 2) * sinR))
+                ctx.stroke(tick, with: .color(VibePalette.ink(scheme, opacity: 0.18)), lineWidth: 0.8)
+            }
+        }
+
+        let others = Array(report.speakers.filter { !$0.isYou }.prefix(8))
+        let maxTurns = max(1, others.map(\.totalSamples).max() ?? 1)
+        var moodBuckets: [MeetingEmotion: Int] = [:]
+        for (idx, sp) in others.enumerated() {
+            let b = moodBuckets[sp.dominantMood, default: 0]
+            moodBuckets[sp.dominantMood] = b + 1
+            let baseDeg = sectorBaseAngle(sp.dominantMood)
+            let spread: Double = b == 0 ? 14.0 : Double((b % 2 == 1 ? -1 : 1) * (14 + b * 12))
+            let rad = (baseDeg + spread) * .pi / 180.0
+            let cosR = CGFloat(cos(rad))
+            let sinR = CGFloat(sin(rad))
+            let delta = abs(report.yourChillScore - sp.chillScore)
+            let scaled = maxR * 0.22 + CGFloat(delta) / 30.0 * maxR * 0.62
+            let dist = min(maxR * 0.84, max(maxR * 0.24, scaled))
+            let px = cx + dist * cosR
+            let py = cy + dist * sinR
+            let dotR = 4.5 + CGFloat(sp.totalSamples) / CGFloat(maxTurns) * 3.5
+            let col = VibePalette.mood(sp.dominantMood, scheme)
+
+            if idx == 0 {
+                var link = Path()
+                link.move(to: CGPoint(x: cx, y: cy))
+                link.addLine(to: CGPoint(x: px, y: py))
+                ctx.stroke(link, with: .color(VibePalette.ink(scheme, opacity: 0.25)), style: StrokeStyle(lineWidth: 0.7, dash: [2, 2]))
+            }
+
+            let haloR = dotR + 4
+            ctx.fill(Path(ellipseIn: CGRect(x: px - haloR, y: py - haloR, width: haloR * 2, height: haloR * 2)), with: .color(col.opacity(0.15)))
+            ctx.fill(Path(ellipseIn: CGRect(x: px - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2)), with: .color(col))
+
+            let nameText = Text("\(sp.displayName) ")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(VibePalette.ink(scheme))
+            let scoreText = Text("\(sp.chillScore)")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
+            ctx.draw(nameText + scoreText, at: CGPoint(x: px + dotR + 6, y: py), anchor: .leading)
+        }
+
+        ctx.fill(Path(ellipseIn: CGRect(x: cx - 12, y: cy - 12, width: 24, height: 24)), with: .color(Palette.accent.opacity(0.18)))
+        ctx.fill(Path(ellipseIn: CGRect(x: cx - 5.5, y: cy - 5.5, width: 11, height: 11)), with: .color(Palette.accent))
+        let youLbl = Text("YOU · \(report.yourChillScore)")
+            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+            .foregroundStyle(Palette.accent)
+        ctx.draw(youLbl, at: CGPoint(x: cx, y: cy + 19), anchor: .center)
+    }
+}
+
+// MARK: - 10 Spotlight (Social-First Ranked Circle + Inline Honor Ribbons)
+
+private struct SpotlightVibeLayout: View {
+    let report: VibeAnalytics.Report
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Editorial headline header
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(report.chillComparison?.headline ?? report.archetype.title)
+                        .font(.system(size: 27, design: .serif))
+                        .foregroundStyle(VibePalette.ink(scheme))
+                    Text(spotlightSummaryLine)
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                }
+                Spacer(minLength: 10)
+                HStack(spacing: 8) {
+                    Button(action: actions.onShare) {
+                        Text(actions.copiedCard ? "Copied" : "Share card")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(MatteButtonStyle())
+
+                    if actions.isScanning {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text(actions.scanStatus ?? "Scanning…")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                        Button(action: actions.onScanUntagged) {
+                            Text("Scan \(report.untaggedMeetingCount)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Palette.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .stroke(Palette.accent.opacity(0.45), lineWidth: 0.7)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    } else if actions.canScanModel {
+                        Button(action: actions.onRescanAll) {
+                            Text("Rescan")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(MatteButtonStyle())
+                    }
+
+                    VibeInfoTrigger(report: report, actions: actions)
+                }
+                .padding(.top, 4)
+            }
+            .padding(.horizontal, 26)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+            }
+
+            // Ranked circle list with inline honor ribbons
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(report.speakers.enumerated()), id: \.element.id) { idx, sp in
+                        let award = primaryAward(for: sp, in: report.awards)
+                        HStack(spacing: 12) {
+                            Text(String(format: "%02d", idx + 1))
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.38))
+                                .frame(width: 26, alignment: .leading)
+
+                            HStack(spacing: 7) {
+                                if sp.isYou {
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(Palette.accent)
+                                        .frame(width: 2, height: 14)
+                                }
+                                Text(sp.displayName)
+                                    .font(.system(size: 14, weight: sp.isYou ? .semibold : .regular))
+                                    .foregroundStyle(VibePalette.ink(scheme))
+                                    .lineLimit(1)
+
+                                if let award {
+                                    let col = VibePalette.mood(award.mood, scheme)
+                                    Text(VibePalette.ribbonLabel(award.id))
+                                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                        .tracking(0.8)
+                                        .foregroundStyle(col)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .overlay(Capsule().stroke(col.opacity(0.65), lineWidth: 0.6))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            MoodStrand(distribution: sp.distribution, height: 2.5)
+                                .frame(width: 148)
+
+                            Text(speakerMetaString(sp, short: true))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.4))
+                                .frame(width: 78, alignment: .trailing)
+
+                            Text("\(sp.chillScore)%")
+                                .font(.system(size: 15.5, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(VibePalette.ink(scheme))
+                                .frame(width: 46, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(sp.isYou ? Palette.accent.opacity(scheme == .dark ? 0.065 : 0.055) : Color.clear)
+                        )
+                        .overlay(alignment: .bottom) {
+                            if !sp.isYou && idx < report.speakers.count - 1 {
+                                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+                                    .padding(.horizontal, 8)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+            }
+
+            // 14-day ambient wash calendar strip footer
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("LAST 14 DAYS")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .tracking(1.1)
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.4))
+                    Spacer()
+                    Text("AMBIENT WASH = VOLUME & MOOD")
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
+                }
+                let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
+                HStack(spacing: 4) {
+                    ForEach(Array(report.timeline.enumerated()), id: \.element.id) { idx, day in
+                        let isToday = idx == report.timeline.count - 1
+                        let col = VibePalette.mood(day.distribution.dominantMood, scheme)
+                        let washAlpha = day.total > 0 ? (0.08 + Double(day.total) / Double(maxDay) * 0.14) : 0.0
+                        ZStack(alignment: .bottom) {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(day.total > 0 ? col.opacity(washAlpha) : Color.clear)
+                            Text(dayNumeral(day.shortLabel))
+                                .font(.system(size: 11, weight: isToday ? .semibold : (day.total > 0 ? .medium : .regular)).monospacedDigit())
+                                .foregroundStyle(
+                                    isToday
+                                        ? Palette.accent
+                                        : (day.total > 0 ? VibePalette.ink(scheme) : VibePalette.ink(scheme, opacity: 0.24))
+                                )
+                                .frame(maxHeight: .infinity)
+                            if day.total > 0 {
+                                Rectangle()
+                                    .fill(col)
+                                    .frame(height: 2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .help(day.total > 0 ? "\(day.shortLabel): \(day.chillScore)% chill · \(day.total) moments" : "\(day.shortLabel): quiet")
+                    }
+                }
+            }
+            .padding(.horizontal, 26)
+            .padding(.vertical, 14)
+            .overlay(alignment: .top) {
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+            }
+        }
+    }
+
+    private var spotlightSummaryLine: String {
+        var bits = ["\(report.yourChillScore)%", report.archetype.title, "\(report.totalYourSamples) moments"]
+        if report.yourDictations.total > 0 && report.yourMeetings.total > 0 {
+            bits.append("(\(report.yourDictations.total) takes · \(report.yourDictations.chillScore)%, \(report.yourMeetings.total) turns · \(report.yourMeetings.chillScore)%)")
+        }
+        return bits.joined(separator: " · ")
+    }
+}
+
+// MARK: - Editorial Share Card PNG Snapshot
+
 private struct VibeShareCardSnapshot: View {
     let report: VibeAnalytics.Report
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Yap · Voice Vibe Check")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
-                Spacer()
-                Text("100% Local · Mac")
-                    .font(.system(size: 11, weight: .medium))
+                Text("YAP · VOICE VIBES")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .tracking(1.4)
                     .foregroundStyle(.white.opacity(0.55))
+                Spacer()
+                Text("100% LOCAL · MAC")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(.white.opacity(0.4))
             }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text("\(report.yourChillScore)%")
-                    .font(.system(size: 46, weight: .bold).monospacedDigit())
-                    .foregroundStyle(.white)
-                VStack(alignment: .leading, spacing: 2) {
+
+            Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 14) {
+                HStack(alignment: .center, spacing: 4) {
+                    Text("\(report.yourChillScore)")
+                        .font(.system(size: 56, weight: .ultraLight).monospacedDigit())
+                        .tracking(-2)
+                        .foregroundStyle(.white)
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Palette.accent)
+                        .frame(width: 2, height: 38)
+                }
+                VStack(alignment: .leading, spacing: 3) {
                     Text(report.archetype.title)
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.25))
+                        .font(.system(size: 20, design: .serif))
+                        .italic()
+                        .foregroundStyle(.white)
                     if let comp = report.chillComparison {
                         Text(comp.headline)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.85))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.7))
+                    } else {
+                        Text(report.archetype.tagline)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.65))
                     }
                 }
             }
+
             if !report.awards.isEmpty {
-                HStack(spacing: 10) {
+                Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+                HStack(spacing: 14) {
                     ForEach(report.awards.prefix(3)) { award in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(award.title.uppercased())
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                .tracking(0.8)
+                                .foregroundStyle(.white.opacity(0.45))
                             Text(award.winnerName)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 14, design: .serif))
                                 .foregroundStyle(.white)
-                            Text(award.metricLabel)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.75))
+                            Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(VibePalette.mood(award.mood, .dark))
                         }
-                        .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.08)))
                     }
                 }
             }
-            Text("yap.raj.how")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.45))
+
+            HStack {
+                Text("\(report.totalYourSamples) moments · \(report.taggedMeetingCount) meetings")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.38))
+                Spacer()
+                Text("yap.raj.how")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
         }
-        .padding(22)
+        .padding(24)
         .frame(width: 480)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.07, green: 0.08, blue: 0.10)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+        .background(Color(red: 0.075, green: 0.075, blue: 0.082))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.white.opacity(0.1), lineWidth: 0.75)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

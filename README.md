@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://yap.raj.how"><strong>Website &amp; Demo Video (yap.raj.how)</strong></a> ·
-  <a href="https://github.com/xrehpicx/yap/releases/latest"><strong>Download DMG (v0.1.30)</strong></a>
+  <a href="https://github.com/xrehpicx/yap/releases/latest"><strong>Download DMG (v0.1.31)</strong></a>
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@ Requires macOS 14+ on Apple Silicon.
 
 ### Download the macOS app (recommended)
 
-Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.30-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
+Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.31-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
 
 The DMG bundles both the 65M Core ML formatting tagger and the 22M uncued sentence self-repair model inside `Yap.app`. On first launch, Yap downloads the default speech model (**Fluid Speech Pro**, ~652 MB, 25 European languages) and asks for two permissions:
 
