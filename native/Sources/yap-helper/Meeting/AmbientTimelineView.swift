@@ -191,6 +191,10 @@ struct AmbientTimelineView: View {
             if let old, old != new, player.sessionId == old { player.stop() }
         }
         .onAppear { consumeJump() }
+        // A voice sample in a speaker popover never plays over the moment.
+        .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
+            if player.isPlaying { player.togglePlayPause() }
+        }
         .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
         .onDisappear { player.stop() }
         .confirmationDialog(

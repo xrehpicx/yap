@@ -176,3 +176,51 @@ final class AmbientConversationChapterTests: XCTestCase {
         XCTAssertNotEqual(store.selectedTab, .ambient)
     }
 }
+
+/// "Hear this voice": which clips of a speaker the naming popover offers.
+final class AmbientVoiceSampleTests: XCTestCase {
+    private func doc(ambient: Bool, audioOffset: Double? = nil) -> MeetingTranscriptDocument {
+        func seg(_ id: String, _ spk: String, _ s: Double, _ e: Double, provisional: Bool = false, overlap: Bool = false) -> MeetingSegment {
+            MeetingSegment(id: id, speakerId: spk, start: s, end: e, text: "Line \(id)", isOverlap: overlap, isProvisional: provisional)
+        }
+        var d = MeetingTranscriptDocument(
+            id: "x", title: "x", createdAt: "", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Speaker 1"), MeetingSpeaker(id: "S2", displayName: "Bishal")],
+            segments: [
+                seg("a", "S1", 2, 3),            // 1.0 s: too short
+                seg("b", "S1", 5, 9),            // 4 s
+                seg("c", "S2", 10, 30),          // someone else
+                seg("d", "S1", 31, 51),          // 20 s: capped clip
+                seg("e", "S1", 60, 62),          // 2 s
+                seg("f", "S1", 70, 76),          // 6 s
+                seg("g", "S1", 80, 99, provisional: true),
+                seg("h", "S1", 100, 120, overlap: true),
+            ],
+            soundEvents: [], isAmbient: ambient)
+        if ambient { d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion }
+        d.audioStartOffsetSeconds = audioOffset
+        return d
+    }
+
+    func testPicksTheLongestCleanTurnsInSpokenOrder() {
+        let samples = AmbientVoiceSamples.pick(speakerId: "S1", in: doc(ambient: true))
+        XCTAssertEqual(samples.map(\.id), ["b", "d", "f"])
+        XCTAssertEqual(samples.map(\.timeLabel), ["0:05", "0:31", "1:10"])
+        // A clip stops just after its turn, never past 8 s, so no one else bleeds in.
+        XCTAssertEqual(samples[0].audioStart, 5)
+        XCTAssertEqual(samples[0].audioEnd, 9.15, accuracy: 0.001)
+        XCTAssertEqual(samples[1].audioEnd - samples[1].audioStart, 8, accuracy: 0.001)
+    }
+
+    func testSkipsTurnsWhoseAudioWasNotKept() {
+        let samples = AmbientVoiceSamples.pick(speakerId: "S1", in: doc(ambient: true, audioOffset: 40))
+        XCTAssertEqual(samples.map(\.id), ["e", "f"])
+        XCTAssertEqual(samples.first?.audioStart, 20)
+    }
+
+    func testMeetingClockMapsOneToOneAndUnknownSpeakerHasNone() {
+        let samples = AmbientVoiceSamples.pick(speakerId: "S1", in: doc(ambient: false))
+        XCTAssertEqual(samples.map(\.audioStart), [5, 31, 70])
+        XCTAssertTrue(AmbientVoiceSamples.pick(speakerId: "nobody", in: doc(ambient: false)).isEmpty)
+    }
+}

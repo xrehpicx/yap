@@ -399,8 +399,13 @@ struct AmbientSpeakerRenamePopover: View {
     /// "Mark as Unknown" for an unsure guess; nil hides the action.
     var onMarkUnknown: (() -> Void)? = nil
     let onCancel: () -> Void
+    /// Preview/test override for the "Hear this voice" clips (skips reading the transcript).
+    var voiceSamplesOverride: [AmbientVoiceSample]? = nil
 
     @Environment(\.colorScheme) private var scheme
+    @State private var samples: [AmbientVoiceSample] = []
+    @State private var samplesAudioURL: URL?
+    @StateObject private var clips = AmbientClipPlayer()
     @State private var name = ""
     @State private var isMe = false
     @State private var saveVoiceID = false
@@ -512,6 +517,13 @@ struct AmbientSpeakerRenamePopover: View {
                     .foregroundStyle(.secondary)
             }
 
+            if showsSamples {
+                voiceSamples
+                if guess != nil {
+                    Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                }
+            }
+
             StablePlaceholderTextField(
                 placeholder: guess == nil ? "Who is this?" : "Someone else?",
                 text: $name, font: .system(size: 13, weight: .medium))
@@ -583,6 +595,8 @@ struct AmbientSpeakerRenamePopover: View {
             isMe = speaker.isYou
             if guess == nil { DispatchQueue.main.async { nameFocused = true } }
         }
+        .onDisappear { clips.stop() }
+        .task { await loadSamples() }
         .task {
             if let voiceprintOverride {
                 hasCentroid = voiceprintOverride
@@ -601,6 +615,91 @@ struct AmbientSpeakerRenamePopover: View {
     private func commit() {
         guard !trimmed.isEmpty else { return }
         onCommit(trimmed, isMe, savesVoiceID(for: trimmed))
+    }
+
+    // MARK: Hear this voice
+
+    private var showsSamples: Bool {
+        !samples.isEmpty && (samplesAudioURL != nil || voiceSamplesOverride != nil)
+    }
+
+    /// Up to three clean clips of just this speaker, each stopping before anyone else talks.
+    private var voiceSamples: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text("Hear this voice")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 2)
+            ForEach(samples) { sample in
+                VoiceSampleRow(sample: sample, isPlaying: clips.playingId == sample.id) {
+                    if let url = samplesAudioURL { clips.toggle(sample, url: url) }
+                }
+            }
+        }
+        .padding(.horizontal, -6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Voice samples")
+    }
+
+    /// Reads the transcript and finds the playback audio off the main thread. With no audio on
+    /// this Mac the section stays hidden.
+    private func loadSamples() async {
+        if let voiceSamplesOverride {
+            samples = voiceSamplesOverride
+            return
+        }
+        let dir = directory
+        let id = speaker.id
+        let loaded = await Task.detached(priority: .userInitiated) { () -> ([AmbientVoiceSample], URL?) in
+            guard let doc = MeetingStore.loadTranscript(in: dir) else { return ([], nil) }
+            let picked = AmbientVoiceSamples.pick(speakerId: id, in: doc)
+            guard !picked.isEmpty else { return ([], nil) }
+            return (picked, MeetingStore.ensurePlaybackAudio(in: dir))
+        }.value
+        guard !Task.isCancelled else { return }
+        samples = loaded.0
+        samplesAudioURL = loaded.1
+    }
+
+    /// `▶ 0:09  “The most funniest story I came across…”`: the whole row plays (or stops) the clip.
+    private struct VoiceSampleRow: View {
+        let sample: AmbientVoiceSample
+        let isPlaying: Bool
+        let action: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: action) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(isPlaying || hovering ? Palette.accent : Color.primary.opacity(0.45))
+                        .frame(width: 10)
+                    Text(sample.timeLabel)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize()
+                    Text("“\(sample.text)”")
+                        .font(.system(size: 11))
+                        .foregroundStyle(isPlaying ? Color.primary : Color.primary.opacity(hovering ? 0.9 : 0.72))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 21)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isPlaying ? Palette.accent.opacity(0.1) : (hovering ? Color.primary.opacity(0.05) : Color.clear)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(isPlaying ? "Stop" : "Hear this voice at \(sample.timeLabel)")
+            .accessibilityLabel("\(isPlaying ? "Stop" : "Play") sample at \(sample.timeLabel): \(sample.text)")
+        }
     }
 
     /// 1-click answer for an unsure guess: `person` is the assumed name or the runner-up.

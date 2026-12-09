@@ -646,7 +646,8 @@ struct AmbientConversationView: View {
                     directory: directory,
                     store: store,
                     scheme: scheme,
-                    onPlay: { play(fromTranscript: seg.start, clock: clock) }
+                    onPlay: { play(fromTranscript: seg.start, clock: clock) },
+                    onPause: { if isThis, player.isPlaying { player.togglePlayPause() } }
                 )
                 .equatable()
                 .padding(.vertical, 4)

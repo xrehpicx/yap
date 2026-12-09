@@ -524,14 +524,25 @@ final class WindowPreviewTests: XCTestCase {
                     suggestion: SpeakerMatchSuggestion(assumedName: "Mayank", confidencePercent: 76, originalLabel: "Speaker 3"),
                     placeholderLabel: "Speaker 3"), true, 310),
             ]
-            for (state, speaker, hasVoice, height) in states {
+            // "Hear this voice": three clean clips of just this speaker, in the order they were said.
+            let samples = [
+                AmbientVoiceSample(id: "v1", start: 9, timeLabel: "0:09", text: "The most funniest story I came across this week was about the eval box.", audioStart: 9, audioEnd: 14),
+                AmbientVoiceSample(id: "v2", start: 64, timeLabel: "1:04", text: "Wait, twelve? I thought we capped out at eight last week.", audioStart: 64, audioEnd: 72),
+                AmbientVoiceSample(id: "v3", start: 152, timeLabel: "2:32", text: "I can rerun the baseline tonight so both sets come from the same build.", audioStart: 152, audioEnd: 160),
+            ]
+            let sampled: [(String, AmbientSpeakerInfo, Bool, CGFloat)] = [
+                ("unsure-samples", states[2].1, true, 412),
+                ("voice-samples", states[0].1, true, 330),
+            ]
+            for (state, speaker, hasVoice, height) in states + sampled {
                 let size = CGSize(width: 252, height: height)
                 let view = AmbientSpeakerRenamePopover(
                     speaker: speaker, directory: URL(fileURLWithPath: "/nonexistent"), profiles: profiles + [
                         SpeakerVoiceprintStore.Entry(name: "Bishal", centroid: [0.1, 0.6]),
                     ],
                     voiceprintOverride: hasVoice, onCommit: { _, _, _ in }, onConfirm: { _, _ in },
-                    onMarkUnknown: {}, onCancel: {})
+                    onMarkUnknown: {}, onCancel: {},
+                    voiceSamplesOverride: state.hasSuffix("samples") ? samples : nil)
                     .frame(maxHeight: .infinity, alignment: .top)
                 let image = try renderView(view, size: size, appearance: appearance)
                 XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
