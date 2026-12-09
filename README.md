@@ -6,12 +6,13 @@
 
 <p align="center">
   Hold a key, talk, let go. Your words land where you are typing.<br>
-  Local ~50 ms dictation and bot-free Zoom, Meet &amp; Teams meeting notes on your Mac's Neural Engine.
+  Local ~50 ms dictation, bot-free meeting notes, Ambient timeline, and Voice DNA on Apple Silicon.<br>
+  <strong>Free forever. Never paid. 100% local.</strong>
 </p>
 
 <p align="center">
-  <a href="https://yap.raj.how"><strong>Website &amp; Demo Video (yap.raj.how)</strong></a> ·
-  <a href="https://github.com/xrehpicx/yap/releases/latest"><strong>Download DMG (v0.1.32)</strong></a>
+  <a href="https://yap.raj.how"><strong>Website &amp; Demo (yap.raj.how)</strong></a> ·
+  <a href="https://github.com/xrehpicx/yap/releases/latest"><strong>Download Latest DMG</strong></a>
 </p>
 
 <p align="center">
@@ -23,21 +24,23 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
+  <img alt="Free forever" src="https://img.shields.io/badge/price-free%20forever-22c55e">
   <img alt="macOS 14+ on Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-lightgrey">
   <a href="https://yap.raj.how"><img alt="Website" src="https://img.shields.io/badge/website-yap.raj.how-ff5a1f"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/art-hero.png" width="880" alt="Hold fn, talk, let go: the sentence appears in the message you were writing">
+  <img src="docs/images/showcase-hero.png" width="900" alt="Yap multitrack meeting notes, live coding agent panel, and local dictation side by side on macOS">
 </p>
 
-- **100% local.** Audio and screen context stay on your Mac. The only network request is the one-time speech model download—turn Wi-Fi off afterward to verify.
+- **Free forever. Never paid.** Native Swift, Core ML, and MLX under Apache 2.0. No account, no subscription, no paywalls, no telemetry — now or ever.
+- **100% local.** Audio, transcripts, Voice IDs, and screen context stay on your Mac. The only network request is the one-time model download — turn Wi-Fi off afterward to verify.
 - **~50 ms on Apple's Neural Engine.** Fluid Speech Pro / NVIDIA Parakeet on Core ML transcribes short takes in ~50 ms on Apple Silicon, followed by a bundled 65M int8 Core ML tagger and 22M self-repair model.
-- **Bot-free meeting notes.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice sound/mood cues, and structured notes) with no bot joining the call.
-- **Knows your screen.** Names, file paths, and ticket IDs visible in your front window (`Supabase`, `RE-727`, `FormatterTests.swift`) come out spelled right, verified acoustically against your voice.
-- **Tidy output.** Filler words, stutters, and false starts are cleaned up; long takes split into paragraphs; spoken lists, emails, and developer code spans format cleanly.
-- **Built for developers & agents.** CLI (`yap`), Auto-Send for Claude Code / Cursor / Slack, local event hooks, dynamic per-meeting agent UI panels, and local Read Aloud (`yap speak`).
-- **Free and open source.** Native Swift + Core ML under Apache 2.0. No account, no subscription, no telemetry.
+- **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
+- **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
+- **Ambient timeline & contextual Open Loops.** Opt-in passive conversation capture that keeps AirPods in full-quality audio, splits long episodes into clean chapters, tracks promises with surrounding turn context, and includes one-click Privacy Mute and Forget.
+- **Voice Vibes & Voice DNA.** Speaking pace (WPM), turn length, talk share, peak hours, signature phrases, an on-device LLM persona, and a print-grade share card.
+- **Built for developers & agents.** CLI (`yap`, `yap loops`), Auto-Send for Claude Code / Cursor / Slack, 13 local lifecycle hooks with Keychain HMAC approval & sealed response actions, dynamic per-meeting agent UI panels, and local Read Aloud (`yap speak`).
 
 ## Install
 
@@ -45,9 +48,9 @@ Requires macOS 14+ on Apple Silicon.
 
 ### Download the macOS app (recommended)
 
-Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.32-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
+Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or the **[GitHub Releases page](https://github.com/xrehpicx/yap/releases/latest)**, drag **Yap.app** to **Applications**, and open it.
 
-The DMG bundles both the 65M Core ML formatting tagger and the 22M uncued sentence self-repair model inside `Yap.app`. On first launch, Yap downloads the default speech model (**Fluid Speech Pro**, ~652 MB, 25 European languages) and asks for two permissions:
+The DMG bundles the 65M Core ML formatting tagger, the 22M self-repair model, the CED-Tiny sound tagger, and the `yap-mlx` Metal engine inside `Yap.app`. During onboarding, Yap asks for two permissions and lets you start background downloads for your local speech, mood, noise-cleanup, and MLX models:
 
 - **Microphone**, to hear you.
 - **Accessibility**, to notice the hotkey, read screen context when enabled, and paste into the app you are using.
@@ -109,14 +112,29 @@ Everyday words are only replaced when the audio strongly suggests it: "refactor"
 
 Words you always want recognised, whatever is on screen: `yap config set vocabulary '["xrehpicx", "Pooja"]'`. Turn screen reading off with **Use Screen Context** in the menu bar or `yap config set screenContext false`. The first time it is used, Yap downloads the small model it needs (106 MB).
 
-## Meeting notes (no bot)
+## Meeting notes, Ambient & Voice Vibes
 
-Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your Mac—capturing your mic and system audio on separate channels without inviting a bot into the meeting.
+Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your Mac — capturing your mic and system audio on separate channels without inviting a bot into the meeting.
 
-- **LocalVQE voice isolation & CAM++ speaker stitching** keep multi-speaker timelines clean and searchable.
-- **SenseVoice sound & mood cues** annotate the zoomable timeline alongside your structured notes.
-- **Per-meeting agent panels & local event hooks** let coding agents (Claude Code, Codex, custom scripts) read local transcripts and render structured panels inside Yap.
-- **Also included:** Read Aloud (`yap speak`), Nearby Rooms for local peer-to-peer rooms, and Ambient capture.
+<p align="center">
+  <img src="docs/images/meeting-multitrack.png" width="880" alt="Yap multitrack meeting timeline with per-speaker lanes and transcript">
+</p>
+
+- **LocalVQE voice isolation, CAM++ stitching & tiered Voice ID** (`Mayank ?`) with 1-click Confirm / Switch / Unknown and playable voice samples right inside the speaker dialog.
+- **Nearby rooms with Yap Chime:** pair nearby Macs over local Wi-Fi using a 0.8 s audible room check (with 2-word spoken fallback), fuse multi-mic audio, and automatically sync only the speakers in that room.
+- **Ambient timeline & contextual Open Loops:** opt-in passive capture with a dedicated conversation reader, 90 s chapter scoping, compact promise pills with turn-context popovers, Privacy Mute, and one-click Forget.
+
+<p align="center">
+  <img src="docs/images/ambient-conversation.png" width="880" alt="Yap Ambient focused conversation view with chapter pills, speaker voice samples, and highlighted Open Loop">
+</p>
+
+- **Voice Vibes & Voice DNA:** combines SenseVoice tone tagging with speaking pace (WPM), turn length, talk share, peak hours, signature phrases, and a locally generated MLX persona you can export as a crisp editorial print card.
+
+<p align="center">
+  <img src="docs/images/voice-vibes-card.png" width="760" alt="Yap Editorial Print Voice Vibes share card with Voice DNA metrics and circle WPM">
+</p>
+
+- **Agent panels & Hooks v2:** coding agents (Claude Code, Codex, custom scripts) read local transcripts, render interactive panels inside Yap, and subscribe to 13 HMAC-approved lifecycle events (`open_loop.changed`, `ambient.alert`, `voice.command`, `dictation.analyzed`, `privacy.forgotten`, and more) with sealed response actions (`notify`, `hud`, `speak`, `annotate`, `open`).
 
 ## Formatting
 
@@ -177,6 +195,8 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 | `yap transcribe <file>` | Transcribe an audio file (`--model`, `--runs`, `--raw` to skip formatting, `--json`) |
 | `yap download [model]` | Fetch a model ahead of time |
 | `yap history [n]` | Show recent dictations, with what the model heard when formatting changed it |
+| `yap loops [list\|complete\|dismiss]` | List or manage extracted Open Loops from the terminal |
+| `yap hook <subcommand>` | Manage local event hooks (`list`, `test --dry-run`, `logs`) |
 | `yap logs [-f]` | Show the log |
 
 ## Hotkey
@@ -205,7 +225,8 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |
 | `format` | `true` | Apply the formatting rules above |
-| `localPolish` | `false` | Use the local `LFM2.5-1.2B` language model (`llama-server`) for grammar, formatting, and app-aware tone |
+| `localPolish` | `false` | Use the built-in MLX local language model (auto-picks `Qwen 3.5 0.8B` on 8 GB Macs or `Gemma 4 E2B` on 16 GB+ Macs) for grammar, self-correction, and app-aware tone |
+| `localLLMModel` | `auto` | `auto`, `qwen3.5-0.8b`, `gemma-4-e2b`, `lfm2.5-8b-moe`, or legacy `lfm2.5-1.2b` |
 | `sendApps` | `[]` | Bundle IDs of apps where Yap presses Return after pasting; `"*"` means every app |
 | `screenContext` | `true` | Listen for unusual words visible on screen (see [Screen context](#screen-context)) |
 | `vocabulary` | `[]` | Words to always listen for, such as names |
