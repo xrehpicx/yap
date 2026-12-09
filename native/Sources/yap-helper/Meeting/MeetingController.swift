@@ -594,6 +594,7 @@ final class MeetingController: @unchecked Sendable {
         }
         recorder.onLiveAudio = { [weak self] channel, samples, sessionSec in
             self?.ingestLivePreviewAudio(channel: channel, samples: samples, sessionSeconds: sessionSec)
+            self?.pairingAudioTap?(channel, samples, sessionSec)
         }
     }
 
@@ -1010,6 +1011,18 @@ final class MeetingController: @unchecked Sendable {
         recorder.recordExcludedSpan(startUptime: startUptime, endUptime: endUptime)
     }
 
+    /// Nearby room check: the recorder's 16 kHz batches `(channel, samples, sessionSeconds)` on the
+    /// writer queue. Must return at once.
+    var pairingAudioTap: ((MeetingChannel, [Float], Double) -> Void)?
+    /// Nearby room check: returns true when a live mic caption was a pairing phrase (the joining
+    /// Mac's two words); it is then kept out of the live transcript. Any thread.
+    var pairingSpeechFilter: ((MeetingSegment) -> Bool)?
+
+    /// Any thread. Pairing audio (Yap Chime, spoken words) never reaches the transcript or Voice ID.
+    func recordExcludedSessionSpan(startSessionSeconds: Double, endSessionSeconds: Double) {
+        recorder.recordExcludedSessionSpan(startSessionSeconds: startSessionSeconds, endSessionSeconds: endSessionSeconds)
+    }
+
     func renameActiveTitle(_ newTitle: String) {
         let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isRecording, !clean.isEmpty, let dir = recorder.activeSessionDirectory else { return }
@@ -1249,6 +1262,7 @@ final class MeetingController: @unchecked Sendable {
                 self.isDictationActive() ? nil : worker.transcribe(samples16k: samples)
             }
             guard let segment, !Task.isCancelled else { return }
+            if segment.channel != .system, self.pairingSpeechFilter?(segment) == true { return }
             await MainActor.run {
                 guard self.isRecording, self.activeSessionID == sessionId else { return }
                 self.liveSegments.append(segment)
@@ -1337,8 +1351,10 @@ final class MeetingController: @unchecked Sendable {
                             speakerLabel: dual ? "You (live)" : "Room (live)",
                             start: micStart, end: micStart + dur, text: clean,
                             channel: .mic, isProvisional: true)
-                        newSegments.append(seg)
-                        try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
+                        if self.pairingSpeechFilter?(seg) != true {
+                            newSegments.append(seg)
+                            try? MeetingStore.appendLiveSegment(seg, in: sessionDir)
+                        }
                     }
                 }
             }

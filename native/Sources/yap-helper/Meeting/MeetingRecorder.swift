@@ -1673,6 +1673,21 @@ final class MeetingRecorder: @unchecked Sendable {
         }
     }
 
+    /// Same as `recordExcludedSpan`, already in session seconds (Nearby pairing audio). Any thread.
+    func recordExcludedSessionSpan(startSessionSeconds: Double, endSessionSeconds: Double) {
+        lock.lock()
+        guard _isRecording, let dir = _sessionDir else { lock.unlock(); return }
+        lock.unlock()
+        let s0 = max(0, startSessionSeconds)
+        let s1 = max(s0, endSessionSeconds)
+        guard s1 - s0 > 0.05 else { return }
+        writerQueue.async {
+            try? MeetingStore.appendManifestEvent(
+                .dictationSpan(MeetingDictationSpan(startSessionSeconds: s0, endSessionSeconds: s1)),
+                in: dir)
+        }
+    }
+
     /// Stops recording, flushes all buffered audio to disk cleanly, writes `.sessionEnd`, and
     /// releases `recording.lock`. Pass `pendingExcludedSpanStart` if a dictation/TTS span is still
     /// open at the moment the meeting stops so it is not lost.

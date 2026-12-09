@@ -244,8 +244,8 @@ final class AppStore: ObservableObject {
     // Nearby (Voice ID sync now, multi-mic rooms later)
     @Published var nearbySnapshot = NearbySnapshot.empty
     @Published var trustedPeers: [TrustedPeer] = []
-    /// A nearby Mac asking to connect to this one (drives the floating approval panel).
-    @Published var pairingRequest: CollabPairingRequest? = nil
+    /// Nearby Macs asking to connect to this one, oldest first (drives the floating approval panel).
+    @Published var pendingPairingRequests: [CollabPairingRequest] = []
     @Published var voiceprintSyncPhase: VoiceprintSyncPhase = .idle
     /// One-line note after another Mac sent Voice IDs here.
     @Published var voiceprintSyncNotice: String? = nil
@@ -365,7 +365,6 @@ final class AppStore: ObservableObject {
     /// Pulled by the participant bar's `TimelineView` (never published per frame).
     var collabLevelsProvider: (() -> [String: AudioLevelTelemetry])?
     var onJoinNearbyRoom: ((_ peerId: String) -> Void)?
-    var onSubmitRoomJoinCode: ((_ code: String) -> Void)?
     var onCancelRoomJoin: (() -> Void)?
     var onToggleCollabMute: (() -> Void)?
     var onRespondToRoomMerge: ((_ accept: Bool) -> Void)?
@@ -403,7 +402,10 @@ final class AppStore: ObservableObject {
     var onFinishSelfVoiceID: (() -> Void)?
     var onCancelSelfVoiceID: (() -> Void)?
     var onSyncVoiceprintsWithPeer: ((_ peerId: String) -> Void)?
-    var onSubmitPairingCode: ((_ code: String) -> Void)?
+    /// Host: the code shown on the joining Mac, typed into the approval panel.
+    var onSubmitHostPairingCode: ((_ requestId: String, _ code: String) -> Void)?
+    /// Joining Mac: play the Yap Chime again.
+    var onReplayRoomChime: (() -> Void)?
     var onApplyVoiceprintSync: ((_ pullIds: Set<String>, _ pushIds: Set<String>) -> Void)?
     var onCancelVoiceprintSync: (() -> Void)?
     var onRemoveTrustedPeer: ((_ deviceId: String) -> Void)?

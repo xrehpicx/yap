@@ -68,80 +68,231 @@ private struct CollabCodeDigits: View {
 
 // MARK: - Host Approval Panel
 
-/// Content of the floating "<Mac> wants to connect" panel on the host.
+/// The room-check badge on a pairing request: heard / code matched / trusted / not verified.
+struct CollabRoomBadge: View {
+    let verification: CollabRoomVerification
+    var listening = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            switch verification {
+            case .unverified where listening:
+                ProgressView().controlSize(.mini)
+                Text("Listening for their Yap chime…").foregroundStyle(.secondary)
+            case .unverified:
+                Text(verification.badge).foregroundStyle(.orange)
+            case .trustedMac:
+                Image(systemName: "checkmark.seal.fill").foregroundStyle(Palette.accent)
+                Text(verification.badge).foregroundStyle(.secondary)
+            default:
+                Text(verification.badge).foregroundStyle(.green)
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Content of the floating "<Mac> wants to connect" panel on the host. Several Macs can wait at
+/// once; a chip row switches between them and every room check binds to its own request.
 struct CollabPairingPromptView: View {
     @ObservedObject var store: AppStore
     @State private var trust = true
+    @State private var selectedId: String?
+    @State private var code = ""
     @Environment(\.colorScheme) private var scheme
+
+    static let size = CGSize(width: 340, height: 244)
+
+    private var requests: [CollabPairingRequest] { store.pendingPairingRequests }
+
+    private var selected: CollabPairingRequest? {
+        requests.first { $0.id == selectedId } ?? requests.first
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        VStack(alignment: .leading, spacing: 10) {
-            if let request = store.pairingRequest {
-                HStack(spacing: 8) {
-                    Image(systemName: "laptopcomputer.and.arrow.down")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Palette.accent)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("\(request.peerName) wants to \(request.intent == .joinRoom ? "join your room" : "sync Voice IDs")")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .lineLimit(1)
-                        Text(request.isTrusted ? "Trusted Mac · \(request.fingerprint)" : "Mac \(request.fingerprint)")
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
+        VStack(alignment: .leading, spacing: 9) {
+            if requests.count > 1 { switcher }
+            if let request = selected { card(request) }
+        }
+        .padding(14)
+        .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
+        .background(shape.fill(Palette.paper(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .clipShape(shape)
+        .onChange(of: selected?.id) { _, _ in code = "" }
+    }
 
-                switch request.stage {
-                case .showCode(let code):
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Type this code on \(request.peerName):")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                        CollabCodeDigits(code: code)
-                    }
-                    Spacer(minLength: 0)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") {
-                            store.onRespondToPairingRequest?(request.id, false, false)
+    private var switcher: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("\(requests.count) MACS ASKING TO JOIN")
+                .font(.system(size: 9.5, weight: .semibold)).tracking(0.4).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(requests) { request in
+                        Button {
+                            selectedId = request.id
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(request.verification.isVerified ? Color.green : Color.secondary.opacity(0.45))
+                                    .frame(width: 5, height: 5)
+                                Text(request.peerName).lineLimit(1)
+                            }
                         }
-                        .buttonStyle(MatteButtonStyle())
-                    }
-                case .approve:
-                    Text(request.isTrusted
-                        ? "You trusted this Mac before. Nothing leaves this Mac until you allow it."
-                        : "The code matched. Allow to let it see and send speaker profiles. Notes stay private.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    HStack(spacing: 8) {
-                        if !request.isTrusted {
-                            Toggle("Trust this Mac", isOn: $trust)
-                                .toggleStyle(.checkbox)
-                                .font(.system(size: 11.5))
-                                .help("Next time it connects without a code")
-                        }
-                        Spacer()
-                        Button("Deny") {
-                            store.onRespondToPairingRequest?(request.id, false, false)
-                        }
-                        .buttonStyle(MatteButtonStyle())
-                        Button("Allow") {
-                            store.onRespondToPairingRequest?(request.id, true, request.isTrusted || trust)
-                        }
-                        .buttonStyle(MatteButtonStyle(prominent: true))
+                        .buttonStyle(ChipButtonStyle(selected: request.id == selected?.id))
+                        .accessibilityLabel("\(request.peerName), \(request.verification.badge)")
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(width: 332, height: 176, alignment: .topLeading)
-        .background(shape.fill(Palette.paper(scheme)))
-        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
-        .clipShape(shape)
+    }
+
+    @ViewBuilder
+    private func card(_ request: CollabPairingRequest) -> some View {
+        let requireSameRoom = store.config.collabRequireSameRoom
+        HStack(spacing: 8) {
+            Image(systemName: "laptopcomputer.and.arrow.down")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Palette.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(request.peerName) wants to \(request.intent == .joinRoom ? "join your room" : "sync Voice IDs")")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(request.isTrusted ? "Trusted Mac · \(request.fingerprint)" : "Mac \(request.fingerprint)")
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+
+        VStack(alignment: .leading, spacing: 3) {
+            CollabRoomBadge(verification: request.verification, listening: request.hostListening && !request.lockedOut)
+            if let hint = request.voiceHint {
+                Text("🎙 Sounds like \(hint)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .help("A guess from Voice ID. It never lets anyone in by itself.")
+            }
+        }
+
+        if request.lockedOut {
+            CollabNote(symbol: "lock", text: "Too many wrong codes. Try again in a few minutes.", tint: .orange)
+        } else if !request.isTrusted && !request.verification.isVerified {
+            codeEntry(request)
+        } else {
+            Text(request.isTrusted
+                ? "You trusted this Mac before. Nothing leaves this Mac until you allow it."
+                : "Allow to let it \(request.intent == .joinRoom ? "add its mic to this meeting" : "see and send speaker profiles"). Notes stay private.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Spacer(minLength: 0)
+        HStack(spacing: 8) {
+            if !request.isTrusted {
+                Toggle("Trust this Mac", isOn: $trust)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .help("Next time it connects without a room check")
+            }
+            Spacer()
+            Button("Deny") {
+                store.onRespondToPairingRequest?(request.id, false, false)
+            }
+            .buttonStyle(MatteButtonStyle())
+            if !request.lockedOut && !request.isTrusted && !request.verification.isVerified && !requireSameRoom {
+                Button("Allow Without Room Check") {
+                    store.onRespondToPairingRequest?(request.id, true, trust)
+                }
+                .buttonStyle(MatteButtonStyle())
+                .help("⚠️ Not verified in this room")
+            } else {
+                Button("Allow") {
+                    store.onRespondToPairingRequest?(request.id, true, request.isTrusted || trust)
+                }
+                .buttonStyle(MatteButtonStyle(prominent: true))
+                .disabled(!request.canAllow(requireSameRoom: requireSameRoom))
+                .help(request.canAllow(requireSameRoom: requireSameRoom) ? "" : "Waiting to confirm this Mac is in your room")
+            }
+        }
+    }
+
+    private func codeEntry(_ request: CollabPairingRequest) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(request.hostListening ? "Or type the code on their screen" : "Type the code on their screen")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                TextField("0000", text: Binding(get: { code }, set: { code = CollabPairingCode.normalize($0) }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .frame(width: 58)
+                    .onSubmit { submit(request) }
+                    .accessibilityLabel("Code shown on \(request.peerName)")
+                Button("Check") { submit(request) }
+                    .buttonStyle(MatteButtonStyle())
+                    .disabled(code.count != CollabPairingCode.digits)
+            }
+            if let notice = request.pinNotice {
+                Text(notice).font(.system(size: 10.5)).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func submit(_ request: CollabPairingRequest) {
+        guard code.count == CollabPairingCode.digits else { return }
+        store.onSubmitHostPairingCode?(request.id, code)
+        code = ""
+    }
+}
+
+// MARK: - Joining Mac room check
+
+/// The two words (and the fallback code) on the joining Mac.
+struct CollabGuestRoomCheckView: View {
+    let check: CollabGuestRoomCheck
+    var onReplay: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if check.verification.isVerified {
+                CollabNote(symbol: "checkmark.circle.fill", text: "\(check.verification.badge) Waiting for \(check.peerName) to allow…", tint: .green)
+            } else {
+                switch check.stage {
+                case .chiming:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Playing the Yap chime so \(check.peerName)’s Mac can hear you’re in the room…")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .sayWords:
+                    Text("Say these two words out loud:")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(check.words)
+                        .font(.system(size: 24, weight: .semibold))
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Say: \(check.evenWord), \(check.oddWord)")
+                    if let onReplay {
+                        Button("Play the Chime Again", action: onReplay).buttonStyle(QuietButtonStyle())
+                    }
+                case .readCode:
+                    Text("Read this code to \(check.peerName):")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    CollabCodeDigits(code: check.pin)
+                }
+                if check.stage != .readCode {
+                    CollabNote(symbol: "number", text: "Can’t be heard? \(check.peerName) can type \(check.pin) instead.")
+                }
+            }
+            CollabNote(symbol: "lock", text: "These are made for this encrypted connection only, so a Mac outside the room can’t reuse them.")
+        }
     }
 }
 
@@ -260,7 +411,6 @@ struct YourVoiceIDCard: View {
 struct VoiceprintSyncSheet: View {
     @ObservedObject var store: AppStore
     var onClose: () -> Void
-    @State private var code = ""
     @State private var pullIds: Set<String> = []
     @State private var pushIds: Set<String> = []
     @State private var reviewSeeded = false
@@ -303,7 +453,6 @@ struct VoiceprintSyncSheet: View {
             if store.voiceprintSyncPhase != .idle { store.onCancelVoiceprintSync?() }
         }
         .onChange(of: store.voiceprintSyncPhase) { _, phase in
-            if case .enterCode = phase { code = "" }
             if case .review = phase {} else { reviewSeeded = false }
         }
     }
@@ -320,8 +469,15 @@ struct VoiceprintSyncSheet: View {
             pickPeer
         case .connecting:
             busy("Connecting securely…")
-        case .enterCode(let prompt):
-            enterCode(prompt)
+        case .roomCheck(let check):
+            VStack(alignment: .leading, spacing: 12) {
+                CollabGuestRoomCheckView(check: check, onReplay: { store.onReplayRoomChime?() })
+                Spacer()
+                HStack {
+                    Spacer()
+                    Button("Cancel") { store.onCancelVoiceprintSync?() }.buttonStyle(MatteButtonStyle())
+                }
+            }
         case .waitingForApproval(let name):
             busy("Waiting for \(name) to allow…", detail: "Click Allow on the other Mac.")
         case .review(let review):
@@ -405,47 +561,11 @@ struct VoiceprintSyncSheet: View {
                             store.onSyncVoiceprintsWithPeer?(peer.id)
                         }
                     }
-                    CollabNote(symbol: "lock", text: "The connection is end-to-end encrypted. You’ll type a 4-digit code shown on the other Mac, unless you trusted it before.")
+                    CollabNote(symbol: "lock", text: "The connection is end-to-end encrypted. The other Mac checks you’re in the same room with a short chime, unless you trusted it before.")
                 }
             }
             Spacer(minLength: 0)
         }
-    }
-
-    private func enterCode(_ prompt: CollabCodePrompt) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Enter the code shown on \(prompt.peerName)")
-                .font(.system(size: 13, weight: .semibold))
-            TextField("0000", text: Binding(
-                get: { code },
-                set: { code = CollabPairingCode.normalize($0) }
-            ))
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 24, weight: .semibold, design: .monospaced))
-            .frame(width: 120)
-            .onSubmit(submitCode)
-            if prompt.lastAttemptWrong {
-                CollabNote(
-                    symbol: "exclamationmark.circle",
-                    text: "That code doesn’t match. \(prompt.attemptsRemaining) \(prompt.attemptsRemaining == 1 ? "try" : "tries") left.",
-                    tint: .orange)
-            }
-            CollabNote(symbol: "lock", text: "The code proves both Macs share the same encrypted connection. It’s never sent as a password.")
-            Spacer()
-            HStack {
-                Spacer()
-                Button("Cancel") { store.onCancelVoiceprintSync?() }.buttonStyle(MatteButtonStyle())
-                Button("Connect", action: submitCode)
-                    .buttonStyle(MatteButtonStyle(prominent: true))
-                    .disabled(code.count != CollabPairingCode.digits)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-    }
-
-    private func submitCode() {
-        guard code.count == CollabPairingCode.digits else { return }
-        store.onSubmitPairingCode?(code)
     }
 
     private func reviewList(_ review: VoiceprintSyncReview) -> some View {
@@ -673,6 +793,15 @@ struct NearbySettingsSection: View {
             } label: {
                 Text("Your name to other Yappers")
                 Text("Shown to nearby Yappers and in shared rooms.")
+            }
+            .disabled(!store.config.collabEnabled)
+
+            Toggle(isOn: Binding(
+                get: { store.config.collabRequireSameRoom },
+                set: { on in store.updateConfig { $0.collabRequireSameRoom = on } }
+            )) {
+                Text("Require same room to join")
+                Text("Your Mac must hear the other Mac’s chime or spoken words, or you type the code on its screen.")
             }
             .disabled(!store.config.collabEnabled)
 

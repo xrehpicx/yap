@@ -9,7 +9,8 @@ import Network
 /// multi-mic rooms in later phases.
 enum CollabProtocolConstants {
     /// Bumped whenever a control message changes incompatibly. Peers refuse other versions.
-    static let version = 1
+    /// v2: reversed room check (Yap Chime → spoken words → code shown on the joiner, typed on the host).
+    static let version = 2
     /// Bonjour service type (also listed under `NSBonjourServices` in Info.plist).
     static let serviceType = "_yap-meeting._tcp"
     /// Bound into every Noise handshake so a Yap handshake can never be replayed into another protocol.
@@ -36,6 +37,7 @@ enum CollabError: Error, Equatable, LocalizedError {
     case commitmentMismatch
     case pinMismatch
     case pinLockedOut(retryAfter: TimeInterval)
+    case notVerifiedInRoom
     case cancelled
     case denied(String?)
     case signatureInvalid
@@ -51,10 +53,15 @@ enum CollabError: Error, Equatable, LocalizedError {
         case .closed: return "The other Mac closed the connection."
         case .timeout: return "The other Mac did not respond in time."
         case .unexpectedMessage(let what): return "Unexpected message from the other Mac (\(what))."
-        case .unsupportedVersion(let v): return "The other Mac runs an incompatible Yap (protocol \(v)). Update both Macs."
+        case .unsupportedVersion(let v):
+            if v < CollabProtocolConstants.version {
+                return "The other Mac runs an older Yap (pairing v\(v)). Update Yap on that Mac to connect."
+            }
+            return "The other Mac runs a newer Yap (pairing v\(v)). Update Yap on this Mac to connect."
         case .invalidHello(let why): return "The other Mac sent an invalid identity (\(why))."
         case .commitmentMismatch: return "The pairing code check failed. Someone may be interfering; try again."
         case .pinMismatch: return "That code doesn’t match the one shown on the other Mac."
+        case .notVerifiedInRoom: return "The other Mac couldn’t confirm you’re in the same room."
         case .pinLockedOut(let after):
             return "Too many wrong codes. Try again in \(Int(after.rounded(.up))) seconds."
         case .cancelled: return "Pairing was cancelled."
@@ -557,11 +564,11 @@ final class NoiseXXSession {
 
 // MARK: - Pairing Code & Attempt Limiter
 
-/// The 4-digit pairing code. It is never used as a key: it is derived from the finished Noise
-/// handshake plus a commit-then-reveal nonce exchange, so the code shown on the host can only match
-/// the code computed by the joiner when both ends share the same encrypted channel. A machine in
-/// the middle would have to guess the code before seeing it (1 in 10,000), and the joiner never
-/// sends anything derived from the code unless it matches locally.
+/// The 4-digit last-resort pairing code. It is never used as a key: it is derived from the finished
+/// Noise handshake plus a commit-then-reveal nonce exchange, so the code shown on the joiner can only
+/// match the code computed by the host when both ends share the same encrypted channel. A machine in
+/// the middle would have to guess it before seeing it (1 in 10,000), and the host checks what its
+/// user types locally under `PinAttemptLimiter`, so nothing derived from it crosses the network.
 enum CollabPairingCode {
     static let digits = 4
     static let nonceLength = 16
@@ -581,11 +588,6 @@ enum CollabPairingCode {
         let digest = Data(SHA256.hash(data: Data("yap-pair-code-v1".utf8) + handshakeHash + hostNonce + joinerNonce))
         let value = digest.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         return String(format: "%04u", value % 10_000)
-    }
-
-    /// What the joiner sends once the user typed a matching code: proves the code without revealing it.
-    static func proof(code: String, handshakeHash: Data) -> Data {
-        NoiseSymmetricState.hmac(key: Data(code.utf8), data: Data("yap-pair-proof-v1".utf8) + handshakeHash)
     }
 
     static func normalize(_ raw: String) -> String {
@@ -813,10 +815,11 @@ struct CollabHello: Codable, Equatable, Sendable {
     }
 }
 
-enum CollabPinResult: Codable, Equatable, Sendable {
-    case wrong(attemptsRemaining: Int, retryAfter: Double)
-    case tooSoon(retryAfter: Double)
-    case lockedOut(retryAfter: Double)
+/// Host → joiner during the room check: whether the host's mic is live (so the Yap Chime and spoken
+/// words can be heard) and what it has verified so far.
+struct CollabRoomCheckSignal: Codable, Equatable, Sendable {
+    var hostListening: Bool
+    var verification: CollabRoomVerification
 }
 
 struct CollabHostDecision: Codable, Equatable, Sendable {
@@ -880,8 +883,8 @@ enum CollabMessage: Codable, Equatable, Sendable {
     case pairingCommit(commitment: Data)
     case pairingNonce(nonce: Data)
     case pairingReveal(nonce: Data)
-    case pinVerify(proof: Data)
-    case pinResult(CollabPinResult)
+    /// v2 room check status (replaces v1's joiner-side `pinVerify` / `pinResult`).
+    case roomCheck(CollabRoomCheckSignal)
     case awaitingApproval
     case hostDecision(CollabHostDecision)
     case roster(SignedCollabRoster)
@@ -903,8 +906,7 @@ enum CollabMessage: Codable, Equatable, Sendable {
         case .pairingCommit: return "pairingCommit"
         case .pairingNonce: return "pairingNonce"
         case .pairingReveal: return "pairingReveal"
-        case .pinVerify: return "pinVerify"
-        case .pinResult: return "pinResult"
+        case .roomCheck: return "roomCheck"
         case .awaitingApproval: return "awaitingApproval"
         case .hostDecision: return "hostDecision"
         case .roster: return "roster"

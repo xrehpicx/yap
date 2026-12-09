@@ -21,21 +21,64 @@ enum SelfVoiceEnrollmentState: Equatable {
     }
 }
 
-/// A nearby Mac asking this Mac to connect, shown in the non-activating approval panel.
+/// A nearby Mac asking this Mac to connect, shown in the non-activating approval panel. Several
+/// can wait at once; each carries its own room-check state.
 struct CollabPairingRequest: Identifiable, Equatable {
-    enum Stage: Equatable {
-        /// Show this code; the other Mac's user types it.
-        case showCode(String)
-        /// Code matched (or the Mac is trusted): Allow or Deny.
-        case approve
-    }
-
     var id: String
     var peerName: String
     var fingerprint: String
     var intent: CollabIntent
     var isTrusted: Bool
+    var verification: CollabRoomVerification
+    /// This Mac's mic is live, so it can hear the joining Mac's chime or words.
+    var hostListening: Bool
+    /// "Sounds like Mayank" (informational only).
+    var voiceHint: String?
+    var pinAttemptsRemaining: Int
+    var lastPinWrong: Bool
+    var lockedOut: Bool
+    var pinNotice: String?
+
+    init(_ pending: CollabPendingPairing, pinNotice: String? = nil) {
+        id = pending.id
+        peerName = pending.peerName
+        fingerprint = pending.fingerprint
+        intent = pending.intent
+        isTrusted = pending.isTrusted
+        verification = pending.verification
+        hostListening = pending.hostListening
+        voiceHint = pending.voiceHint
+        pinAttemptsRemaining = pending.pinAttemptsRemaining
+        lastPinWrong = pending.lastPinWrong
+        lockedOut = pending.lockedOut
+        self.pinNotice = pinNotice
+    }
+
+    /// True when the host may click Allow under the "Require same room to join" setting.
+    func canAllow(requireSameRoom: Bool) -> Bool {
+        !lockedOut && (isTrusted || verification.isVerified || !requireSameRoom)
+    }
+}
+
+/// What the joining Mac shows while the host checks it is in the same room.
+struct CollabGuestRoomCheck: Equatable {
+    enum Stage: Equatable {
+        /// Playing the Yap Chime.
+        case chiming
+        /// The chime wasn't heard: say the two words out loud.
+        case sayWords
+        /// The host's mic is off: read the code to them.
+        case readCode
+    }
+
+    var peerName: String
+    var evenWord: String
+    var oddWord: String
+    var pin: String
     var stage: Stage
+    var verification: CollabRoomVerification
+
+    var words: String { "\(evenWord) · \(oddWord)" }
 }
 
 struct VoiceprintSyncReview: Equatable {
@@ -48,17 +91,17 @@ struct VoiceprintSyncReview: Equatable {
     var selfProfileId: String?
 }
 
-/// Joining a nearby Yapper's room from the Meetings banner (PIN entry happens inline).
+/// Joining a nearby Yapper's room from the Meetings banner (the room check happens inline).
 enum RoomJoinPhase: Equatable {
     case idle
     case connecting(peerId: String)
-    case enterCode(peerId: String, CollabCodePrompt)
+    case roomCheck(peerId: String, CollabGuestRoomCheck)
     case waitingForApproval(peerId: String, peerName: String)
     case failed(String)
 
     var peerId: String? {
         switch self {
-        case .connecting(let p), .enterCode(let p, _), .waitingForApproval(let p, _): return p
+        case .connecting(let p), .roomCheck(let p, _), .waitingForApproval(let p, _): return p
         default: return nil
         }
     }
@@ -78,7 +121,7 @@ struct NearbyRoomAnnouncement: Identifiable, Equatable, Sendable {
 enum VoiceprintSyncPhase: Equatable {
     case idle
     case connecting
-    case enterCode(CollabCodePrompt)
+    case roomCheck(CollabGuestRoomCheck)
     case waitingForApproval(peerName: String)
     case review(VoiceprintSyncReview)
     case applying
@@ -93,12 +136,25 @@ enum VoiceprintSyncPhase: Equatable {
 /// runs in tasks and on the discovery queue, so nothing here sits on the dictation path.
 final class CollabService: @unchecked Sendable {
     static let maxConcurrentInbound = 4
-    static let approvalTimeout: TimeInterval = 60
+    static let approvalTimeout: TimeInterval = 120
+    /// The joining Mac falls back to spoken words when the chime wasn't heard by then.
+    static let chimeFallbackDelay: TimeInterval = 2.2
+    static let chimeScanInterval: TimeInterval = 0.45
 
     private weak var store: AppStore?
     private let directory: URL
     private let discovery = CollabDiscovery()
     private let limiter = PinAttemptLimiter()
+    private lazy var pairings = CollabPendingPairings(limiter: limiter) { [weak self] _ in
+        // Changes arrive from any thread; the main thread always republishes the latest list.
+        DispatchQueue.main.async { self?.pairingsChanged() }
+    }
+    private let listener = CollabRoomAudioListener()
+    private let scanQueue = DispatchQueue(label: "yap.collab.room-check", qos: .utility)
+    private var scanTimer: DispatchSourceTimer?
+    private var pinNotices: [String: String] = [:]
+    private let chimePlayer = CollabChimePlayer()
+    private let voiceHintEmbedder = MeetingWeSpeakerEmbeddingProvider()
     private let approvalPanel = CollabApprovalPanel()
     private let stateLock = NSLock()
     private var identity: CollabIdentity?
@@ -114,7 +170,12 @@ final class CollabService: @unchecked Sendable {
     // Host side (main thread)
     private var inboundCount = 0
     private var hostChannels: [String: CollabSecureChannel] = [:]
-    private var pendingApproval: (id: String, continuation: CheckedContinuation<CollabApproval, Never>)?
+    private var pendingApprovals: [String: CheckedContinuation<CollabApproval, Never>] = [:]
+    /// Excludes pairing audio (chime, spoken words) from the meeting transcript and Voice ID, in
+    /// session seconds of the local recording. Called from any thread.
+    var onExcludeSessionSpan: (@Sendable (_ start: Double, _ end: Double) -> Void)?
+    /// Same, in `ProcessInfo.systemUptime` (the joining Mac's own recording, if any).
+    var onExcludeUptimeSpan: ((_ start: TimeInterval, _ end: TimeInterval) -> Void)?
 
     // Live rooms (main thread)
     private(set) var roomManager: CollabSessionManager?
@@ -127,7 +188,7 @@ final class CollabService: @unchecked Sendable {
     var ensureRecordingForRoom: (() -> Bool)?
     private var roomSnapshot = CollabRoomSnapshot.idle
     private var roomJoinTask: Task<Void, Never>?
-    private var roomCodeContinuation: CheckedContinuation<String?, Never>?
+    private var roomJoinChannelClose: (() -> Void)?
     private var backgroundDialedAt: [String: Date] = [:]
     private var memberDialing: Set<String> = []
     static let catchUpRedialInterval: TimeInterval = 10 * 60
@@ -136,11 +197,18 @@ final class CollabService: @unchecked Sendable {
     // Joiner side (main thread)
     private var syncTask: Task<Void, Never>?
     private var syncChannel: CollabSecureChannel?
-    private var codeContinuation: CheckedContinuation<String?, Never>?
+    private enum GuestContext: Equatable {
+        case room(peerId: String)
+        case sync
+    }
+    private var guestCheck: (context: GuestContext, sas: CollabPairingSAS, check: CollabGuestRoomCheck)?
+    private var guestFallbackWork: DispatchWorkItem?
+    private var guestSpeakingSince: TimeInterval?
     private var applyContinuation: CheckedContinuation<(pull: [VoiceprintSyncCard], push: [VoiceprintSyncCard])?, Never>?
 
     init(directory: URL = CollabStorage.defaultDirectory) {
         self.directory = directory
+        _ = pairings
         discovery.onSnapshot = { [weak self] snapshot in
             guard let self else { return }
             self.rawNearbySnapshot = snapshot
@@ -225,7 +293,7 @@ final class CollabService: @unchecked Sendable {
             cancelVoiceprintSync()
             for channel in hostChannels.values { Task { await channel.close() } }
             hostChannels.removeAll()
-            resolveApproval(id: pendingApproval?.id, with: .deny)
+            for id in Array(pendingApprovals.keys) { resolveApproval(id: id, with: .deny) }
             rawNearbySnapshot = .empty
             store?.nearbySnapshot = .empty
             Log.info("collab: nearby discovery off")
@@ -362,7 +430,7 @@ final class CollabService: @unchecked Sendable {
                 }
                 _ = try await CollabPairing.join(
                     channel: channel, peer: peer, trustedPeers: trustedPeers,
-                    enterCode: { _ in nil }, awaitingApproval: {})
+                    roomCheck: { _ in false }, awaitingApproval: {})
                 manager.attach(CollabChannelRoomLink(channel: channel, remote: peer), canJoin: false)
             } catch {
                 transport.close()
@@ -393,7 +461,7 @@ final class CollabService: @unchecked Sendable {
                 }
                 _ = try await CollabPairing.join(
                     channel: channel, peer: peer, trustedPeers: trustedPeers,
-                    enterCode: { _ in nil }, awaitingApproval: {})
+                    roomCheck: { _ in false }, awaitingApproval: {})
                 manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
             } catch {
                 transport.close()
@@ -417,6 +485,7 @@ final class CollabService: @unchecked Sendable {
         store.roomJoinPhase = .connecting(peerId: peerId)
         let displayName = config.resolvedCollabDisplayName
         let appVersion = appVersion
+        roomJoinChannelClose = { transport.close() }
         roomJoinTask = Task { [self] in
             do {
                 try await transport.start()
@@ -424,10 +493,17 @@ final class CollabService: @unchecked Sendable {
                 let peer = try await channel.exchangeHello(identity: identity, displayName: displayName, intent: .joinRoom, appVersion: appVersion)
                 _ = try await CollabPairing.join(
                     channel: channel, peer: peer, trustedPeers: trustedPeers,
-                    enterCode: { prompt in await self.askForRoomCode(peerId: peerId, prompt) },
+                    roomCheck: { prompt in
+                        await MainActor.run { self.updateGuestRoomCheck(prompt, context: .room(peerId: peerId)) }
+                        return true
+                    },
                     awaitingApproval: {
-                        await MainActor.run { self.setRoomJoinPhase(.waitingForApproval(peerId: peerId, peerName: peer.displayName)) }
+                        await MainActor.run {
+                            guard self.guestCheck == nil else { return }
+                            self.setRoomJoinPhase(.waitingForApproval(peerId: peerId, peerName: peer.displayName))
+                        }
                     })
+                await MainActor.run { self.endGuestRoomCheck() }
                 let recording = await MainActor.run { () -> Bool in
                     self.publishTrustedPeers()
                     return self.ensureRecordingForRoom?() ?? false
@@ -447,9 +523,15 @@ final class CollabService: @unchecked Sendable {
                     if case CollabError.cancelled = error { return nil }
                     return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 }()
-                await MainActor.run { self.setRoomJoinPhase(message.map { .failed($0) } ?? .idle) }
+                await MainActor.run {
+                    self.endGuestRoomCheck()
+                    self.setRoomJoinPhase(message.map { .failed($0) } ?? .idle)
+                }
             }
-            await MainActor.run { self.roomJoinTask = nil }
+            await MainActor.run {
+                self.roomJoinTask = nil
+                self.roomJoinChannelClose = nil
+            }
         }
     }
 
@@ -457,30 +539,14 @@ final class CollabService: @unchecked Sendable {
         if store?.roomJoinPhase != phase { store?.roomJoinPhase = phase }
     }
 
-    private func askForRoomCode(peerId: String, _ prompt: CollabCodePrompt) async -> String? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.roomJoinTask != nil else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.roomCodeContinuation?.resume(returning: nil)
-                self.roomCodeContinuation = continuation
-                self.setRoomJoinPhase(.enterCode(peerId: peerId, prompt))
-            }
-        }
-    }
-
-    func submitRoomCode(_ code: String) {
-        guard let continuation = roomCodeContinuation else { return }
-        roomCodeContinuation = nil
-        if let peerId = store?.roomJoinPhase.peerId { setRoomJoinPhase(.connecting(peerId: peerId)) }
-        continuation.resume(returning: code)
-    }
-
     func cancelRoomJoin() {
-        roomCodeContinuation?.resume(returning: nil)
-        roomCodeContinuation = nil
+        if case .room? = guestCheck?.context { endGuestRoomCheck() }
+        if let task = roomJoinTask {
+            // Closing the transport fails the pending receive, which ends the join task.
+            task.cancel()
+            roomJoinChannelClose?()
+        }
+        roomJoinChannelClose = nil
         roomJoinTask?.cancel()
         roomJoinTask = nil
         if store?.roomJoinPhase != .idle { store?.roomJoinPhase = .idle }
@@ -507,27 +573,21 @@ final class CollabService: @unchecked Sendable {
             manager.attach(CollabChannelRoomLink(channel: channel, remote: peer), canJoin: known)
             return
         }
-        let snapshot = await MainActor.run { self.roomSnapshot }
+        let (snapshot, requireSameRoom, tapAttached) = await MainActor.run {
+            (self.roomSnapshot, self.config.collabRequireSameRoom, self.pairingAudioTapAttached)
+        }
         guard peer.intent == .joinRoom, snapshot.isRecording, snapshot.phase == .idle || snapshot.phase == .hosting else {
             try? await channel.send(.bye(reason: "This Mac isn’t recording a meeting right now."))
             await channel.close()
             return
         }
-        _ = try await CollabPairing.host(
-            channel: channel, peer: peer, trustedPeers: trustedPeers, limiter: limiter,
-            autoAcceptTrusted: autoAcceptTrusted,
-            showCode: { code in
-                await MainActor.run {
-                    self.presentRequest(CollabPairingRequest(
-                        id: requestId, peerName: peer.displayName, fingerprint: peer.fingerprint,
-                        intent: peer.intent, isTrusted: false, stage: .showCode(code)))
-                }
-            },
-            approve: { isTrusted in await self.requestApproval(id: requestId, peer: peer, isTrusted: isTrusted) })
-        await MainActor.run {
-            self.dismissRequest(id: requestId)
-            self.publishTrustedPeers()
-        }
+        let outcome = try await CollabPairing.host(
+            channel: channel, peer: peer, requestId: requestId, trustedPeers: trustedPeers, pairings: pairings,
+            autoAcceptTrusted: autoAcceptTrusted, requireSameRoom: requireSameRoom,
+            hostListening: snapshot.isRecording && tapAttached,
+            approve: { _ in await self.requestApproval(id: requestId) })
+        await MainActor.run { self.publishTrustedPeers() }
+        Log.info("collab: room join allowed (\(outcome.verification.rawValue))")
         manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
     }
 
@@ -581,7 +641,7 @@ final class CollabService: @unchecked Sendable {
         let transport = NWCollabConnection(connection: connection)
         let displayName = config.resolvedCollabDisplayName
         let autoAccept = config.collabAutoAcceptTrusted
-        let limiter = limiter
+        let requireSameRoom = config.collabRequireSameRoom
         let appVersion = appVersion
         Task { [self] in
             defer { DispatchQueue.main.async { self.inboundFinished(requestId) } }
@@ -598,24 +658,13 @@ final class CollabService: @unchecked Sendable {
                         autoAcceptTrusted: autoAccept)
                     return
                 }
+                let listening = await MainActor.run { self.roomSnapshot.isRecording && self.pairingAudioTapAttached }
                 let outcome = try await CollabPairing.host(
-                    channel: channel, peer: peer, trustedPeers: trustedPeers, limiter: limiter,
-                    autoAcceptTrusted: autoAccept,
-                    showCode: { code in
-                        await MainActor.run {
-                            self.presentRequest(CollabPairingRequest(
-                                id: requestId, peerName: peer.displayName, fingerprint: peer.fingerprint,
-                                intent: peer.intent, isTrusted: false, stage: .showCode(code)))
-                        }
-                    },
-                    approve: { isTrusted in
-                        await self.requestApproval(id: requestId, peer: peer, isTrusted: isTrusted)
-                    })
-                await MainActor.run {
-                    self.dismissRequest(id: requestId)
-                    self.publishTrustedPeers()
-                }
-                Log.info("collab: \(outcome.trusted ? "trusted" : "approved") Mac connected for Voice ID sync")
+                    channel: channel, peer: peer, requestId: requestId, trustedPeers: trustedPeers, pairings: self.pairings,
+                    autoAcceptTrusted: autoAccept, requireSameRoom: requireSameRoom, hostListening: listening,
+                    approve: { _ in await self.requestApproval(id: requestId) })
+                await MainActor.run { self.publishTrustedPeers() }
+                Log.info("collab: \(outcome.trusted ? "trusted" : "approved") Mac connected for Voice ID sync (\(outcome.verification.rawValue))")
                 try await VoiceprintSyncEngine.serve(channel: channel, peerName: peer.displayName) { result in
                     await MainActor.run {
                         self.store?.reloadMeetings()
@@ -638,39 +687,110 @@ final class CollabService: @unchecked Sendable {
     private func inboundFinished(_ id: String) {
         inboundCount = max(0, inboundCount - 1)
         hostChannels[id] = nil
-        dismissRequest(id: id)
-        if pendingApproval?.id == id { resolveApproval(id: id, with: .deny) }
+        pairings.remove(id: id)
+        resolveApproval(id: id, with: .deny)
     }
 
-    private func presentRequest(_ request: CollabPairingRequest) {
+    // MARK: Pending requests & room check (host)
+
+    /// Set once the meeting recorder's audio reaches `ingestPairingAudio`.
+    var pairingAudioTapAttached = false
+
+    private func pairingsChanged() {
         guard let store else { return }
-        // One prompt at a time; a second Mac waits its turn (and times out if the first lingers).
-        if let current = store.pairingRequest, current.id != request.id { return }
-        store.pairingRequest = request
-        approvalPanel.show(store: store)
+        let snapshot = pairings.all
+        pinNotices = pinNotices.filter { id, _ in snapshot.contains { $0.id == id } }
+        let requests = snapshot.map { CollabPairingRequest($0, pinNotice: pinNotices[$0.id]) }
+        if store.pendingPairingRequests != requests { store.pendingPairingRequests = requests }
+        if requests.isEmpty {
+            approvalPanel.hide()
+        } else {
+            approvalPanel.show(store: store)
+        }
+        updateListening()
     }
 
-    private func dismissRequest(id: String) {
-        guard store?.pairingRequest?.id == id else { return }
-        store?.pairingRequest = nil
-        approvalPanel.hide()
+    /// Scans the mic only while some request waits for its chime.
+    private func updateListening() {
+        let wanted = pairings.needsListening
+        listener.setActive(wanted)
+        if wanted, scanTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: scanQueue)
+            timer.schedule(deadline: .now() + Self.chimeScanInterval, repeating: Self.chimeScanInterval, leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.scanForChimes() }
+            timer.resume()
+            scanTimer = timer
+        } else if !wanted, let timer = scanTimer {
+            timer.cancel()
+            scanTimer = nil
+        }
     }
 
-    private func requestApproval(id: String, peer: CollabPeerInfo, isTrusted: Bool) async -> CollabApproval {
+    /// Scan queue.
+    private func scanForChimes() {
+        let candidates = pairings.chimeCandidates
+        guard !candidates.isEmpty else { return }
+        let result = listener.scan(candidates: candidates)
+        if result.rejectedLoopback > 0 {
+            Log.info("collab: ignored a Yap Chime that also played through system audio (call or speaker bridge)")
+        }
+        for detection in result.detections where pairings.markVerified(id: detection.requestId, as: .heardChime) {
+            onExcludeSessionSpan?(detection.startSessionSeconds - 0.15, detection.endSessionSeconds + 0.15)
+            Log.info("collab: heard the joining Mac's Yap Chime in this room")
+        }
+    }
+
+    /// The recorder's 16 kHz batches (writer queue). Returns at once unless a request is waiting.
+    func ingestPairingAudio(channel: MeetingChannel, samples: [Float], sessionSeconds: Double) {
+        listener.ingest(channel: channel, samples: samples, sessionSeconds: sessionSeconds)
+    }
+
+    /// Spoken fallback over the host mic's live transcript (any thread). Returns true when the text
+    /// was a pairing phrase, so the caller drops it from the live transcript.
+    func consumePairingSpeech(text: String, startSessionSeconds: Double, endSessionSeconds: Double) -> Bool {
+        guard !pairings.chimeCandidates.isEmpty else { return false }
+        switch pairings.matchSpoken(text: text) {
+        case .matched(let id):
+            onExcludeSessionSpan?(startSessionSeconds, endSessionSeconds)
+            Log.info("collab: heard the joining Mac's two words in this room")
+            estimateVoiceHint(requestId: id, start: startSessionSeconds, end: endSessionSeconds)
+            return true
+        case .wrongWords:
+            Log.info("collab: heard pairing words that match no waiting Mac")
+            return false
+        case .rejected(let why):
+            Log.info("collab: ignored spoken pairing words (\(why))")
+            return false
+        case .none:
+            return false
+        }
+    }
+
+    /// "Sounds like …" from the spoken words, off the main thread. Informational only.
+    private func estimateVoiceHint(requestId: String, start: Double, end: Double) {
+        let audio = listener.micAudio(from: start, to: end)
+        guard audio.count >= Int(CollabChimeModem.decodeSampleRate) else { return }
+        let embedder = voiceHintEmbedder
+        let pairings = pairings
+        Task.detached(priority: .utility) {
+            let entries = SpeakerVoiceprintStore.load()
+            guard entries.contains(where: { !$0.isSelfProfile && !$0.centroid.isEmpty }),
+                  let embedding = try? await embedder.embedding(for: MeetingEmbeddingRequest(
+                      trackId: "pairing", audio: audio, startSeconds: start, endSeconds: end)),
+                  let name = CollabVoiceHint.bestMatch(embedding: embedding, entries: entries)
+            else { return }
+            pairings.setVoiceHint(id: requestId, name: name)
+        }
+    }
+
+    private func requestApproval(id: String) async -> CollabApproval {
         await withCheckedContinuation { (continuation: CheckedContinuation<CollabApproval, Never>) in
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.pendingApproval == nil else {
+                guard let self, self.pendingApprovals[id] == nil else {
                     continuation.resume(returning: .deny)
                     return
                 }
-                if let current = self.store?.pairingRequest, current.id != id {
-                    continuation.resume(returning: .deny)
-                    return
-                }
-                self.pendingApproval = (id, continuation)
-                self.presentRequest(CollabPairingRequest(
-                    id: id, peerName: peer.displayName, fingerprint: peer.fingerprint,
-                    intent: peer.intent, isTrusted: isTrusted, stage: .approve))
+                self.pendingApprovals[id] = continuation
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.approvalTimeout) { [weak self] in
                     self?.resolveApproval(id: id, with: .deny)
                 }
@@ -678,22 +798,43 @@ final class CollabService: @unchecked Sendable {
         }
     }
 
-    private func resolveApproval(id: String?, with approval: CollabApproval) {
-        guard let id, let pending = pendingApproval, pending.id == id else { return }
-        pendingApproval = nil
-        dismissRequest(id: id)
-        pending.continuation.resume(returning: approval)
+    private func resolveApproval(id: String, with approval: CollabApproval) {
+        guard let continuation = pendingApprovals.removeValue(forKey: id) else { return }
+        continuation.resume(returning: approval)
     }
 
-    /// From the approval panel: Allow / Deny (with the "Trust this Mac" checkbox), or Cancel while
-    /// the code is still showing.
+    /// From the approval panel: Allow / Deny (with "Trust this Mac"). Allow is ignored for an
+    /// unverified request while "Require same room to join" is on (the pairing task enforces it too).
     func respondToPairingRequest(id: String, allow: Bool, trust: Bool) {
-        if pendingApproval?.id == id {
-            resolveApproval(id: id, with: allow ? .allow(trust: trust) : .deny)
-        } else if !allow, let channel = hostChannels[id] {
-            dismissRequest(id: id)
+        if allow {
+            guard let request = store?.pendingPairingRequests.first(where: { $0.id == id }),
+                  request.canAllow(requireSameRoom: config.collabRequireSameRoom)
+            else { return }
+            resolveApproval(id: id, with: .allow(trust: trust))
+        } else if pendingApprovals[id] != nil {
+            resolveApproval(id: id, with: .deny)
+        } else if let channel = hostChannels[id] {
+            pairings.remove(id: id)
             Task { await channel.close() }
         }
+    }
+
+    /// Last resort: the host types the code shown on the joining Mac.
+    func submitHostPairingCode(id: String, code: String) {
+        let result = pairings.verifyTypedPin(id: id, pin: code)
+        switch result {
+        case .verified, .notFound:
+            pinNotices[id] = nil
+        case .wrong(let remaining, _):
+            pinNotices[id] = "That code doesn’t match. \(remaining) \(remaining == 1 ? "try" : "tries") left."
+        case .tooSoon(let after):
+            pinNotices[id] = "Wait \(max(1, Int(after.rounded(.up)))) s before trying again."
+        case .lockedOut:
+            pinNotices[id] = nil
+            Log.info("collab: pairing locked out after repeated wrong codes")
+            resolveApproval(id: id, with: .deny)
+        }
+        pairingsChanged()
     }
 
     // MARK: Joiner side
@@ -724,11 +865,20 @@ final class CollabService: @unchecked Sendable {
                     identity: identity, displayName: displayName, intent: .voiceprintSync, appVersion: appVersion)
                 let outcome = try await CollabPairing.join(
                     channel: channel, peer: peer, trustedPeers: trustedPeers,
-                    enterCode: { prompt in await self.askForCode(prompt) },
+                    roomCheck: { prompt in
+                        await MainActor.run { self.updateGuestRoomCheck(prompt, context: .sync) }
+                        return true
+                    },
                     awaitingApproval: {
-                        await MainActor.run { self.setSyncPhase(.waitingForApproval(peerName: peer.displayName)) }
+                        await MainActor.run {
+                            guard self.guestCheck == nil else { return }
+                            self.setSyncPhase(.waitingForApproval(peerName: peer.displayName))
+                        }
                     })
-                await MainActor.run { self.publishTrustedPeers() }
+                await MainActor.run {
+                    self.endGuestRoomCheck()
+                    self.publishTrustedPeers()
+                }
 
                 let remote = try await VoiceprintSyncEngine.fetchRemoteCards(channel: channel)
                 let local = SpeakerVoiceprintStore.load()
@@ -762,6 +912,7 @@ final class CollabService: @unchecked Sendable {
                     message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 }
                 await MainActor.run {
+                    if case .sync? = self.guestCheck?.context { self.endGuestRoomCheck() }
                     if let message { self.setSyncPhase(.failed(message)) }
                 }
             }
@@ -785,25 +936,78 @@ final class CollabService: @unchecked Sendable {
         if store?.voiceprintSyncPhase != phase { store?.voiceprintSyncPhase = phase }
     }
 
-    private func askForCode(_ prompt: CollabCodePrompt) async -> String? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.syncTask != nil else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.codeContinuation?.resume(returning: nil)
-                self.codeContinuation = continuation
-                self.setSyncPhase(.enterCode(prompt))
+    // MARK: Room check (joining Mac)
+
+    /// Plays the Yap Chime on the first signal, falls back to the two words after
+    /// `chimeFallbackDelay`, and shows the code throughout as the last resort. Main thread.
+    private func updateGuestRoomCheck(_ prompt: CollabRoomCheckPrompt, context: GuestContext) {
+        var check: CollabGuestRoomCheck
+        if let current = guestCheck, current.context == context, current.sas == prompt.sas {
+            check = current.check
+        } else {
+            endGuestRoomCheck()
+            check = CollabGuestRoomCheck(
+                peerName: prompt.peerName, evenWord: prompt.sas.evenWord, oddWord: prompt.sas.oddWord, pin: prompt.sas.pin,
+                stage: prompt.hostListening ? .chiming : .readCode, verification: prompt.verification)
+            if prompt.hostListening {
+                playGuestChime(token: prompt.sas.chimeToken)
+                let work = DispatchWorkItem { [weak self] in self?.guestChimeNotHeard() }
+                guestFallbackWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.chimeFallbackDelay, execute: work)
             }
+        }
+        check.verification = prompt.verification
+        if prompt.verification.isVerified {
+            guestFallbackWork?.cancel()
+            guestFallbackWork = nil
+            closeGuestSpeakingSpan()
+        }
+        guestCheck = (context, prompt.sas, check)
+        publishGuestCheck()
+    }
+
+    private func guestChimeNotHeard() {
+        guestFallbackWork = nil
+        guard var current = guestCheck, !current.check.verification.isVerified, current.check.stage == .chiming else { return }
+        current.check.stage = .sayWords
+        guestCheck = current
+        guestSpeakingSince = ProcessInfo.processInfo.systemUptime
+        publishGuestCheck()
+    }
+
+    /// "Play again" on the joining Mac.
+    func replayRoomChime() {
+        guard let current = guestCheck, !current.check.verification.isVerified, current.check.stage != .readCode else { return }
+        playGuestChime(token: current.sas.chimeToken)
+    }
+
+    private func playGuestChime(token: UInt32) {
+        let start = ProcessInfo.processInfo.systemUptime
+        chimePlayer.play(token: token)
+        // Keep the chime out of this Mac's own recording too, if one is running.
+        onExcludeUptimeSpan?(start, start + CollabChimeModem.durationSeconds + 0.6)
+    }
+
+    private func closeGuestSpeakingSpan() {
+        guard let since = guestSpeakingSince else { return }
+        guestSpeakingSince = nil
+        onExcludeUptimeSpan?(since, ProcessInfo.processInfo.systemUptime + 0.3)
+    }
+
+    private func publishGuestCheck() {
+        guard let current = guestCheck else { return }
+        switch current.context {
+        case .room(let peerId): setRoomJoinPhase(.roomCheck(peerId: peerId, current.check))
+        case .sync: setSyncPhase(.roomCheck(current.check))
         }
     }
 
-    func submitCode(_ code: String) {
-        guard let continuation = codeContinuation else { return }
-        codeContinuation = nil
-        setSyncPhase(.connecting)
-        continuation.resume(returning: code)
+    private func endGuestRoomCheck() {
+        guestFallbackWork?.cancel()
+        guestFallbackWork = nil
+        closeGuestSpeakingSpan()
+        if guestCheck != nil { chimePlayer.stop() }
+        guestCheck = nil
     }
 
     private func awaitSelection(_ review: VoiceprintSyncReview) async -> (pull: [VoiceprintSyncCard], push: [VoiceprintSyncCard])? {
@@ -832,8 +1036,7 @@ final class CollabService: @unchecked Sendable {
     }
 
     func cancelVoiceprintSync() {
-        codeContinuation?.resume(returning: nil)
-        codeContinuation = nil
+        if case .sync? = guestCheck?.context { endGuestRoomCheck() }
         applyContinuation?.resume(returning: nil)
         applyContinuation = nil
         if let channel = syncChannel {
@@ -884,7 +1087,7 @@ final class CollabApprovalPanel {
 
     private func makePanel(store: AppStore) -> NSPanel {
         let panel = CollabPromptPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 332, height: 176),
+            contentRect: NSRect(origin: .zero, size: CollabPairingPromptView.size),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear

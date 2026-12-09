@@ -208,7 +208,6 @@ final class CollabPhase1Tests: XCTestCase {
             distinct.insert(CollabPairingCode.derive(handshakeHash: other, hostNonce: nh, joinerNonce: nj))
         }
         XCTAssertGreaterThan(distinct.count, 50, "a different channel gives a different code")
-        XCTAssertNotEqual(CollabPairingCode.proof(code: code, handshakeHash: h), CollabPairingCode.proof(code: code, handshakeHash: Data(repeating: 9, count: 32)))
         XCTAssertEqual(CollabPairingCode.normalize(" 4-8 2 1 9"), "4821")
         XCTAssertEqual(CollabPairingCode.randomNonce().count, 16)
         XCTAssertNotEqual(CollabPairingCode.randomNonce(), CollabPairingCode.randomNonce())
@@ -216,24 +215,27 @@ final class CollabPhase1Tests: XCTestCase {
 
     // MARK: - Pairing over the in-memory transport
 
+    /// What the joining Mac showed, and how often the host's user was asked.
     private actor CodeBoard {
-        private var code: String?
-        private var waiters: [CheckedContinuation<String, Never>] = []
-        private(set) var prompts: [CollabCodePrompt] = []
+        private var sas: CollabPairingSAS?
+        private var waiters: [CheckedContinuation<CollabPairingSAS, Never>] = []
+        private(set) var prompts: [CollabRoomCheckPrompt] = []
         private(set) var approvals = 0
 
-        func post(_ value: String) {
-            code = value
-            waiters.forEach { $0.resume(returning: value) }
-            waiters.removeAll()
+        func record(_ prompt: CollabRoomCheckPrompt) {
+            prompts.append(prompt)
+            if sas == nil {
+                sas = prompt.sas
+                waiters.forEach { $0.resume(returning: prompt.sas) }
+                waiters.removeAll()
+            }
         }
 
-        func read() async -> String {
-            if let code { return code }
+        func shownSAS() async -> CollabPairingSAS {
+            if let sas { return sas }
             return await withCheckedContinuation { waiters.append($0) }
         }
 
-        func recordPrompt(_ prompt: CollabCodePrompt) { prompts.append(prompt) }
         func recordApproval() { approvals += 1 }
     }
 
@@ -261,7 +263,7 @@ final class CollabPhase1Tests: XCTestCase {
         return (try await seenByHost, seenByJoiner)
     }
 
-    func testCodePairingWithWrongThenRightCodeAndAllowTrustsBothMacs() async throws {
+    func testReversedCodePairingWithWrongThenRightCodeAndAllowTrustsBothMacs() async throws {
         let host = makeSide()
         let joiner = makeSide()
         let channels = try await connect(host, joiner)
@@ -273,40 +275,47 @@ final class CollabPhase1Tests: XCTestCase {
         XCTAssertEqual(peers.peerSeenByJoiner.signingPublicKey, host.identity.signingPublicKey)
 
         let board = CodeBoard()
-        let limiter = PinAttemptLimiter()
+        let clock = TestClock()
+        let limiter = PinAttemptLimiter(now: { clock.now })
+        let pairings = CollabPendingPairings(limiter: limiter)
+        let limiterKey = peers.peerSeenByHost.limiterKey
         async let hostOutcome = CollabPairing.host(
-            channel: channels.host, peer: peers.peerSeenByHost, trustedPeers: host.trusted, limiter: limiter,
-            autoAcceptTrusted: false,
-            showCode: { code in await board.post(code) },
+            channel: channels.host, peer: peers.peerSeenByHost, requestId: "r1", trustedPeers: host.trusted,
+            pairings: pairings, autoAcceptTrusted: false, requireSameRoom: true, hostListening: false,
             approve: { isTrusted in
                 XCTAssertFalse(isTrusted)
                 await board.recordApproval()
+                // The host's user reads the code off the joining Mac's screen: a typo first.
+                let shown = await board.shownSAS()
+                XCTAssertEqual(pairings.verifyTypedPin(id: "r1", pin: shown.pin == "1234" ? "4321" : "1234"),
+                               .wrong(attemptsRemaining: 4, retryAfter: 1))
+                XCTAssertEqual(pairings.request(id: "r1")?.lastPinWrong, true)
+                clock.advance(by: 2)
+                XCTAssertEqual(pairings.verifyTypedPin(id: "r1", pin: shown.pin), .verified)
                 return .allow(trust: true)
             })
         let joinOutcome = try await CollabPairing.join(
             channel: channels.joiner, peer: peers.peerSeenByJoiner, trustedPeers: joiner.trusted,
-            enterCode: { prompt in
-                await board.recordPrompt(prompt)
-                let real = await board.read()
-                if !prompt.lastAttemptWrong {
-                    // First try: a typo. It is caught on the joiner and nothing is sent.
-                    return real == "1234" ? "4321" : "1234"
-                }
-                return real
+            roomCheck: { prompt in
+                await board.record(prompt)
+                return true
             },
             awaitingApproval: {})
         let hosted = try await hostOutcome
 
         XCTAssertTrue(joinOutcome.usedCode)
         XCTAssertTrue(joinOutcome.trusted)
+        XCTAssertEqual(joinOutcome.verification, .typedCode)
         XCTAssertTrue(hosted.usedCode)
         XCTAssertTrue(hosted.trusted)
+        XCTAssertEqual(hosted.verification, .typedCode)
         let prompts = await board.prompts
-        XCTAssertEqual(prompts.map(\.lastAttemptWrong), [false, true])
-        XCTAssertEqual(prompts.last?.attemptsRemaining, 4)
+        XCTAssertEqual(prompts.map(\.verification), [.unverified, .typedCode], "the joining Mac learns it was verified")
+        XCTAssertEqual(prompts.first?.hostListening, false)
         let approvals = await board.approvals
         XCTAssertEqual(approvals, 1)
-        XCTAssertEqual(limiter.attemptsRemaining(peer: peers.peerSeenByHost.limiterKey), 5, "local typos never reach the host")
+        XCTAssertEqual(limiter.attemptsRemaining(peer: limiterKey), 5, "a right code clears the counter")
+        XCTAssertTrue(pairings.all.isEmpty, "the request leaves the host's list once decided")
 
         XCTAssertTrue(host.trusted.isTrusted(
             deviceId: joiner.identity.deviceId, staticPublicKey: joiner.identity.staticPublicKey,
@@ -333,26 +342,29 @@ final class CollabPhase1Tests: XCTestCase {
             let channels = try await connect(host, joiner)
             let peers = try await hello(host, joiner, (channels.host, channels.joiner))
             let board = CodeBoard()
+            let pairings = CollabPendingPairings(limiter: PinAttemptLimiter())
             async let hostOutcome = CollabPairing.host(
-                channel: channels.host, peer: peers.peerSeenByHost, trustedPeers: host.trusted, limiter: PinAttemptLimiter(),
-                autoAcceptTrusted: autoAccept,
-                showCode: { _ in XCTFail("a Trusted Mac never sees a code") },
+                channel: channels.host, peer: peers.peerSeenByHost, requestId: "t", trustedPeers: host.trusted,
+                pairings: pairings, autoAcceptTrusted: autoAccept, requireSameRoom: true, hostListening: true,
                 approve: { isTrusted in
                     XCTAssertTrue(isTrusted)
+                    XCTAssertEqual(pairings.request(id: "t")?.verification, .trustedMac)
+                    XCTAssertNil(pairings.request(id: "t")?.sas, "a Trusted Mac has no room check")
                     await board.recordApproval()
                     return .allow(trust: false)
                 })
             let joined = try await CollabPairing.join(
                 channel: channels.joiner, peer: peers.peerSeenByJoiner, trustedPeers: joiner.trusted,
-                enterCode: { _ in
-                    XCTFail("no code prompt for a Trusted Mac")
-                    return nil
+                roomCheck: { _ in
+                    XCTFail("no room check for a Trusted Mac")
+                    return false
                 },
                 awaitingApproval: {})
             let hosted = try await hostOutcome
             XCTAssertFalse(joined.usedCode)
             XCTAssertFalse(hosted.usedCode)
             XCTAssertTrue(hosted.trusted)
+            XCTAssertEqual(hosted.verification, .trustedMac)
             let approvals = await board.approvals
             XCTAssertEqual(approvals, autoAccept ? 0 : 1)
         }
@@ -373,16 +385,15 @@ final class CollabPhase1Tests: XCTestCase {
         let joiner = makeSide()
         let channels = try await connect(host, joiner)
         let peers = try await hello(host, joiner, (channels.host, channels.joiner))
-        let board = CodeBoard()
+        let pairings = CollabPendingPairings(limiter: PinAttemptLimiter())
         async let hostOutcome: CollabPairingOutcome? = try? CollabPairing.host(
-            channel: channels.host, peer: peers.peerSeenByHost, trustedPeers: host.trusted, limiter: PinAttemptLimiter(),
-            autoAcceptTrusted: false,
-            showCode: { await board.post($0) },
+            channel: channels.host, peer: peers.peerSeenByHost, requestId: "d", trustedPeers: host.trusted,
+            pairings: pairings, autoAcceptTrusted: false, requireSameRoom: true, hostListening: true,
             approve: { _ in .deny })
         do {
             _ = try await CollabPairing.join(
                 channel: channels.joiner, peer: peers.peerSeenByJoiner, trustedPeers: joiner.trusted,
-                enterCode: { _ in await board.read() }, awaitingApproval: {})
+                roomCheck: { _ in true }, awaitingApproval: {})
             XCTFail("expected denial")
         } catch {
             guard case .denied = error as? CollabError else { return XCTFail("\(error)") }
@@ -390,52 +401,7 @@ final class CollabPhase1Tests: XCTestCase {
         let hosted = await hostOutcome
         XCTAssertNil(hosted)
         XCTAssertNil(host.trusted.peer(deviceId: joiner.identity.deviceId))
-    }
-
-    /// A joiner that skips the local check and guesses proofs runs into the host's limiter.
-    func testHostLimitsWrongCodeProofsThenLocksOut() async throws {
-        let host = makeSide()
-        let joiner = makeSide()
-        let channels = try await connect(host, joiner)
-        let peers = try await hello(host, joiner, (channels.host, channels.joiner))
-        let clock = TestClock()
-        let limiter = PinAttemptLimiter(now: { clock.now })
-
-        async let hostResult: Error? = {
-            do {
-                _ = try await CollabPairing.host(
-                    channel: channels.host, peer: peers.peerSeenByHost, trustedPeers: host.trusted, limiter: limiter,
-                    autoAcceptTrusted: false, showCode: { _ in }, approve: { _ in .allow(trust: false) })
-                return nil
-            } catch {
-                return error
-            }
-        }()
-
-        let joinerChannel = channels.joiner
-        guard case .pairingCommit = try await joinerChannel.receiveMessage(timeout: 5) else { return XCTFail("commit") }
-        try await joinerChannel.send(.pairingNonce(nonce: CollabPairingCode.randomNonce()))
-        guard case .pairingReveal = try await joinerChannel.receiveMessage(timeout: 5) else { return XCTFail("reveal") }
-
-        var results: [CollabPinResult] = []
-        for attempt in 0..<5 {
-            try await joinerChannel.send(.pinVerify(proof: Data(repeating: UInt8(attempt), count: 32)))
-            guard case .pinResult(let result) = try await joinerChannel.receiveMessage(timeout: 5) else { return XCTFail("result") }
-            results.append(result)
-            if attempt == 0 {
-                // Retrying immediately is refused without costing an attempt.
-                try await joinerChannel.send(.pinVerify(proof: Data(count: 32)))
-                guard case .pinResult(.tooSoon) = try await joinerChannel.receiveMessage(timeout: 5) else { return XCTFail("tooSoon") }
-            }
-            clock.advance(by: 20)
-        }
-        XCTAssertEqual(results[0], .wrong(attemptsRemaining: 4, retryAfter: 1))
-        XCTAssertEqual(results[1], .wrong(attemptsRemaining: 3, retryAfter: 2))
-        XCTAssertEqual(results[3], .wrong(attemptsRemaining: 1, retryAfter: 15))
-        XCTAssertEqual(results[4], .lockedOut(retryAfter: 300))
-        let error = await hostResult
-        guard case .pinLockedOut = error as? CollabError else { return XCTFail("host should lock out, got \(String(describing: error))") }
-        XCTAssertEqual(limiter.codeGeneration, 1)
+        XCTAssertTrue(pairings.all.isEmpty)
     }
 
     func testTamperedBytesOnTheWireDropTheChannel() async throws {
@@ -714,15 +680,18 @@ final class CollabPhase1Tests: XCTestCase {
         let own = ["yap-aaaa", "yap-bbbb"]
         XCTAssertNil(CollabDiscovery.peer(serviceName: "yap-aaaa", txt: ["id": "yap-aaaa", "v": "1"], ownTokens: own))
         XCTAssertNil(CollabDiscovery.peer(serviceName: "x", txt: ["id": "yap-bbbb"], ownTokens: own), "a previous token is still us")
-        let peer = CollabDiscovery.peer(serviceName: "yap-cccc", txt: ["id": "yap-cccc", "v": "1", "st": "room", "n": "Bishal"], ownTokens: own)
-        XCTAssertEqual(peer, NearbyPeer(id: "yap-cccc", status: .room, protocolVersion: 1, displayName: "Bishal"))
+        let v = String(CollabProtocolConstants.version)
+        let peer = CollabDiscovery.peer(serviceName: "yap-cccc", txt: ["id": "yap-cccc", "v": v, "st": "room", "n": "Bishal"], ownTokens: own)
+        XCTAssertEqual(peer, NearbyPeer(id: "yap-cccc", status: .room, protocolVersion: CollabProtocolConstants.version, displayName: "Bishal"))
         XCTAssertTrue(peer?.isCompatible == true)
+        let v1 = CollabDiscovery.peer(serviceName: "yap-eeee", txt: ["id": "yap-eeee", "v": "1", "st": "room"], ownTokens: own)
+        XCTAssertEqual(v1?.isCompatible, false, "a pairing-v1 Yap is listed as needing an update")
         XCTAssertEqual(CollabDiscovery.peer(serviceName: "yap-dddd", txt: [:], ownTokens: own)?.isCompatible, false)
 
         let txt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle).dictionary
-        XCTAssertEqual(txt, ["v": "1", "id": "yap-1234", "st": "idle"])
+        XCTAssertEqual(txt, ["v": v, "id": "yap-1234", "st": "idle"])
         let namedTxt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle, displayName: "  Bishal\n").dictionary
-        XCTAssertEqual(namedTxt, ["v": "1", "id": "yap-1234", "st": "idle", "n": "Bishal"])
+        XCTAssertEqual(namedTxt, ["v": v, "id": "yap-1234", "st": "idle", "n": "Bishal"])
         XCTAssertTrue(CollabDiscovery.makeToken().hasPrefix("yap-"))
         XCTAssertNotEqual(CollabDiscovery.makeToken(), CollabDiscovery.makeToken())
 
