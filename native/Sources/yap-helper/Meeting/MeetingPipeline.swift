@@ -1921,6 +1921,11 @@ enum MeetingFinalizer {
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
+        let (samples, singleMicGain) = MeetingBleedGate.normalizeQuietMicIfNeeded(samples)
+        if singleMicGain > 1.0 {
+            let db = 20.0 * log10(Double(singleMicGain))
+            Log.info(String(format: "meeting: boosted quiet single-mic track by +%.1f dB (x%.1f)", db, singleMicGain))
+        }
         let duration = Double(samples.count) / 16_000.0
 
         let diarization = try await MeetingDiarizerRunner.run(
@@ -2058,6 +2063,11 @@ enum MeetingFinalizer {
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
+        let (micSamples, micGain) = MeetingBleedGate.normalizeQuietMicIfNeeded(micSamples)
+        if micGain > 1.0 {
+            let db = 20.0 * log10(Double(micGain))
+            Log.info(String(format: "meeting: boosted quiet mic track by +%.1f dB (x%.1f)", db, micGain))
+        }
         let duration = Double(max(micSamples.count, sysSamples.count)) / 16_000.0
 
         let micMapper = MeetingTimelineMapper(anchors: micAnchors)

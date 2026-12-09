@@ -1152,35 +1152,55 @@ enum Dictation {
     static func finalize(
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
         screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
-        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false,
+        voiceCommands: [VoiceCommandRule] = []
     ) async -> String {
         await finalizeDetailed(
             from: transcript, format: format, localPolish: localPolish, useFDT: useFDT, screen: screen,
             bundleIdentifier: bundleIdentifier, inlineCode: inlineCode, learned: learned, acoustic: acoustic,
-            itn: itn
+            itn: itn, voiceCommands: voiceCommands
         ).text
     }
 
     static func finalizeDetailed(
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
         screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
-        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false
+        learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false,
+        voiceCommands: [VoiceCommandRule] = []
     ) async -> Output {
+        // Peel any trailing enabled voice command BEFORE deterministic formatting, neural disfluency
+        // cleanup, and local LLM polishing so neither Formatter ("text message, send message") nor
+        // LFM2.5 ("Send message." -> "Send a message.") can corrupt or swallow the trigger phrase.
+        let peeledCommand = voiceCommands.isEmpty
+            ? nil
+            : VoiceCommandMatcher.match(in: transcript, rules: voiceCommands)
+        let workingTranscript = peeledCommand?.remainingText ?? transcript
+        if let peeledCommand, workingTranscript.isEmpty {
+            return Output(text: peeledCommand.rule.phrase, trace: .none)
+        }
+
         let wantsInlineCode = inlineCode ?? screen?.supportsInlineCode ?? false
         let processed = Self.process(
-            from: transcript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode,
+            from: workingTranscript, format: format, useFDT: useFDT, screen: screen, inlineCode: wantsInlineCode,
             learned: learned, bundleIdentifier: bundleIdentifier, acoustic: acoustic, itn: itn)
         var text = processed.text
         var trace = DictationTrace(rawBeforePolish: nil, learned: processed.learned)
-        guard localPolish else { return Output(text: text, trace: trace) }
-        trace.rawBeforePolish = text
-        let style = DictationStyle.forApp(bundleIdentifier: bundleIdentifier)
-        let hints = processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) }
-        let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format, hints: hints)
-        if polished != text {
-            text = wantsInlineCode
-                ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])
-                : polished
+        if localPolish {
+            trace.rawBeforePolish = text
+            let style = DictationStyle.forApp(bundleIdentifier: bundleIdentifier)
+            let hints = processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) }
+            let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format, hints: hints)
+            if polished != text {
+                text = wantsInlineCode
+                    ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])
+                    : polished
+            }
+        }
+        if let peeledCommand {
+            let trimmedBody = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            text = trimmedBody.isEmpty
+                ? peeledCommand.rule.phrase
+                : "\(trimmedBody) \(peeledCommand.rule.phrase)"
         }
         return Output(text: text, trace: trace)
     }

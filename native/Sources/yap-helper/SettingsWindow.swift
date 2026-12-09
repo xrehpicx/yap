@@ -864,6 +864,38 @@ final class AppStore: ObservableObject {
         enhancementModels[model] ?? .notDownloaded
     }
 
+    /// Sequentially downloads any uncached meeting enhancement models (SenseVoice, LocalVQE, CAM++)
+    /// during setup/startup so they are already ready when the user opens Settings → Meetings.
+    func downloadAllEnhancementModelsIfNeeded() {
+        let missing = MeetingEnhancementModel.allCases.filter {
+            let state = enhancementModelState($0)
+            return !state.isReady && !state.isDownloading && !$0.isCached
+        }
+        guard !missing.isEmpty else { return }
+        for model in missing {
+            enhancementModels[model] = .downloading(0)
+        }
+        let sink = EnhancementModelStateSink(store: self)
+        Task.detached(priority: .utility) {
+            for model in missing {
+                if model.isCached {
+                    sink.post(model, .ready)
+                    continue
+                }
+                do {
+                    try await model.download { fraction in
+                        sink.post(model, .downloading(fraction), onlyWhileDownloading: true)
+                    }
+                    sink.post(model, model.isCached ? .ready : .failed("Download incomplete"))
+                    Log.info("setup: downloaded \(model.displayName) meeting model")
+                } catch {
+                    Log.info("setup: \(model.displayName) download failed: \(error.localizedDescription)")
+                    sink.post(model, .failed(error.localizedDescription))
+                }
+            }
+        }
+    }
+
     /// One-click download for an optional meeting model; progress and errors show inline.
     func downloadEnhancementModel(_ model: MeetingEnhancementModel) {
         let current = enhancementModelState(model)
@@ -4138,36 +4170,54 @@ private struct SettingsView: View {
                 }
             }
 
-            DisclosureGroup(
-                isExpanded: Binding(
-                    get: { showMoreModels || selectedOther },
-                    set: { showMoreModels = $0 }
-                )
-            ) {
-                ForEach(ModelID.otherModels, id: \.self) { model in
-                    ModelRow(
-                        model: model,
-                        showUnderlyingModelName: false,
-                        selected: store.config.model == model.rawValue,
-                        ready: store.state.modelReady,
-                        failed: store.state.error != nil && !store.state.modelReady,
-                        phase: store.state.phase,
-                        measured: store.modelMeasuredStats[model.rawValue]
-                    ) {
-                        store.selectModel(model)
+            VStack(alignment: .leading, spacing: 0) {
+                let isExpanded = showMoreModels || selectedOther
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showMoreModels.toggle()
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 12, alignment: .center)
+                        Text("More models")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("\(ModelID.otherModels.count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("More models")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("\(ModelID.otherModels.count)")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(ModelID.otherModels, id: \.self) { model in
+                            ModelRow(
+                                model: model,
+                                showUnderlyingModelName: false,
+                                selected: store.config.model == model.rawValue,
+                                ready: store.state.modelReady,
+                                failed: store.state.error != nil && !store.state.modelReady,
+                                phase: store.state.phase,
+                                measured: store.modelMeasuredStats[model.rawValue]
+                            ) {
+                                store.selectModel(model)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
         } header: {

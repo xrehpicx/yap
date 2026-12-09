@@ -968,6 +968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 if self.config.localPolish {
                     self.warmLocalPolish()
                 }
+                self.prefetchMeetingEnhancementModels()
             } catch is CancellationError {
                 return
             } catch {
@@ -985,8 +986,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// so the very first dictation does not wait on server startup or model download.
     private func warmLocalPolish() {
         guard config.localPolish else { return }
-        Task.detached(priority: .utility) {
+        // Not .utility: macOS throttles llama-server's Metal shader compiler at .utility priority.
+        Task.detached(priority: .userInitiated) {
             _ = await DictationRewriter.warmUp()
+        }
+    }
+
+    /// Pre-downloads meeting enhancement models (SenseVoice mood, LocalVQE denoise, CAM++ speaker
+    /// stitching) sequentially in the background as part of setup so they are ready on disk without
+    /// waiting for the user to manually click Download in Settings → Meetings.
+    private func prefetchMeetingEnhancementModels() {
+        let missing = MeetingEnhancementModel.allCases.filter { !$0.isCached }
+        guard !missing.isEmpty else { return }
+        if let store = self.store {
+            store.downloadAllEnhancementModelsIfNeeded()
+        } else {
+            Task.detached(priority: .utility) {
+                for model in missing {
+                    guard !model.isCached else { continue }
+                    do {
+                        try await model.download()
+                        Log.info("setup: downloaded \(model.displayName) meeting model")
+                    } catch {
+                        Log.info("setup: \(model.displayName) prefetch failed: \(error.localizedDescription)")
+                    }
+                }
+            }
         }
     }
 
@@ -1557,11 +1582,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     actualCoveredEnd = snap.endSeconds
                 }
                 let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                let learned = await MainActor.run { self.learnedRules }
+                let (learned, activeVoiceCommands) = await MainActor.run {
+                    (self.learnedRules, self.config.voiceCommandsEnabled ? self.config.voiceCommands : [])
+                }
                 let output = await Dictation.finalizeDetailed(
                     from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
                     bundleIdentifier: frontBundleID, inlineCode: inline, learned: learned, acoustic: acoustic,
-                    itn: shouldITN)
+                    itn: shouldITN, voiceCommands: activeVoiceCommands)
                 let text = output.text
                 self.speculation.store(
                     take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: actualCoveredEnd,
@@ -1806,11 +1833,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         // Run formatting, neural inference, and optional local AI polish off the main actor.
                         let formatStart = Date()
                         let acoustic = transcript.acoustic
+                        let activeVoiceCommands = self.config.voiceCommandsEnabled ? self.config.voiceCommands : []
                         let output = await Task.detached(priority: .userInitiated) {
                             await Dictation.finalizeDetailed(
                                 from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
                                 bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode, learned: learned,
-                                acoustic: acoustic, itn: shouldITN)
+                                acoustic: acoustic, itn: shouldITN, voiceCommands: activeVoiceCommands)
                         }.value
                         let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)

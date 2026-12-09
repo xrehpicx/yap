@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// Runs `LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf` locally via a managed loopback `llama-server`
 /// process so dense Markdown, code, URLs, and multi-paragraph text stream into spoken prose
@@ -29,12 +30,35 @@ actor SpeechRewriter {
     private var serverPort: UInt16 = 0
     private var serverReady = false
     private var startupTask: Task<Bool, Never>?
+    private var nextRetryAfter: Date?
+    private let trackedPID = OSAllocatedUnfairLock<pid_t>(initialState: 0)
+
+    /// Cooldown after a failed `llama-server` start so broken environments never spin-spawn.
+    private static let failureCooldownSeconds: TimeInterval = 60
 
     static var isLlamaServerInstalled: Bool { locateLlamaServer() != nil }
 
     var isBinaryAvailable: Bool { Self.locateLlamaServer() != nil }
 
     var isRunning: Bool { serverReady && (serverProcess?.isRunning == true) }
+
+    /// Kicks off background server warm-up without blocking the caller (respects failure cooldown).
+    func warmUpInBackground(statusUpdate: (@Sendable (String) -> Void)? = nil) {
+        if isRunning || startupTask != nil { return }
+        if let retryAfter = nextRetryAfter, Date() < retryAfter { return }
+        let task = Task<Bool, Never>(priority: .userInitiated) { [weak self] in
+            guard let self else { return false }
+            let ok = await self.startServer(statusUpdate: statusUpdate)
+            await self.finishStartup(ok: ok)
+            return ok
+        }
+        startupTask = task
+    }
+
+    private func finishStartup(ok: Bool) {
+        startupTask = nil
+        nextRetryAfter = ok ? nil : Date().addingTimeInterval(Self.failureCooldownSeconds)
+    }
 
     /// Non-streaming chat completion against the shared loopback `llama-server`.
     /// Returns `nil` if the server is not ready, errors, or times out.
@@ -78,22 +102,41 @@ actor SpeechRewriter {
     }
 
     /// Ensures the GGUF model is present and the local loopback `llama-server` is running and warmed.
-    /// Returns `false` if `llama-server` is unavailable or fails to start (caller falls back to rules).
-    func ensureReady(statusUpdate: (@Sendable (String) -> Void)? = nil) async -> Bool {
+    /// When `maxWaitSeconds` is set, bounds how long this caller waits without cancelling the shared
+    /// background startup (so a cold Metal shader compile can finish and populate the cache).
+    func ensureReady(
+        maxWaitSeconds: Double? = nil,
+        statusUpdate: (@Sendable (String) -> Void)? = nil
+    ) async -> Bool {
         if serverReady, let proc = serverProcess, proc.isRunning {
             return true
         }
-        if let existing = startupTask {
-            return await existing.value
+        if startupTask == nil {
+            if let retryAfter = nextRetryAfter, Date() < retryAfter {
+                return false
+            }
+            let task = Task<Bool, Never>(priority: .userInitiated) { [weak self] in
+                guard let self else { return false }
+                let ok = await self.startServer(statusUpdate: statusUpdate)
+                await self.finishStartup(ok: ok)
+                return ok
+            }
+            startupTask = task
         }
-        let task = Task<Bool, Never> { [weak self] in
-            guard let self else { return false }
-            return await self.startServer(statusUpdate: statusUpdate)
+        guard let task = startupTask else { return isRunning }
+        guard let maxWaitSeconds else {
+            return await task.value
         }
-        startupTask = task
-        let ok = await task.value
-        startupTask = nil
-        return ok
+        if maxWaitSeconds <= 0 {
+            return isRunning
+        }
+        let deadline = Date().addingTimeInterval(maxWaitSeconds)
+        while Date() < deadline {
+            if isRunning { return true }
+            if startupTask == nil { return isRunning }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return isRunning
     }
 
     /// Splits longer clipboard text into natural paragraph/section chunks (~550 chars target, ~900 chars max)
@@ -284,17 +327,31 @@ actor SpeechRewriter {
     func shutdown() {
         startupTask?.cancel()
         startupTask = nil
+        let pid = trackedPID.withLock { current -> pid_t in
+            let p = current
+            current = 0
+            return p
+        }
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
+        } else if pid > 0 {
+            _ = kill(pid, SIGTERM)
         }
         serverProcess = nil
         serverReady = false
         serverPort = 0
     }
 
-    /// Synchronous best-effort cleanup for process exit / signal handlers.
+    /// Synchronous best-effort cleanup for process exit / signal handlers (avoids orphaned `llama-server`).
     nonisolated func terminateProcessImmediately() {
-        Task { await self.shutdown() }
+        let pid = trackedPID.withLock { current -> pid_t in
+            let p = current
+            current = 0
+            return p
+        }
+        if pid > 0 {
+            _ = kill(pid, SIGTERM)
+        }
     }
 
     // MARK: - Server lifecycle
@@ -325,27 +382,55 @@ actor SpeechRewriter {
             "--cache-reuse", "16",
             "--parallel", "1",
         ]
+        let stderrPipe = Pipe()
+        let stderrBuffer = OSAllocatedUnfairLock<Data>(initialState: Data())
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            stderrBuffer.withLock { buf in
+                buf.append(chunk)
+                if buf.count > 4096 {
+                    buf.removeFirst(buf.count - 4096)
+                }
+            }
+        }
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = stderrPipe
 
         do {
             try process.run()
         } catch {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             Log.info("speech rewriter: failed to launch llama-server: \(error.localizedDescription)")
             return false
         }
 
         serverProcess = process
         serverPort = port
+        let launchedPID = process.processIdentifier
+        trackedPID.withLock { $0 = launchedPID }
 
         guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health") else {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             shutdown()
             return false
         }
 
+        // Allow up to 60 s on cold start so first-run macOS Metal shader compilation (~15-25 s)
+        // always finishes and populates the Metal shader archive instead of getting killed mid-compile.
         let started = Date()
-        for _ in 0..<80 {
+        for _ in 0..<600 {
             if Task.isCancelled || !process.isRunning {
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                let tail = stderrBuffer.withLock { String(data: $0, encoding: .utf8) ?? "" }
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    let lastLine = tail.components(separatedBy: .newlines).last ?? tail
+                    Log.info("speech rewriter: llama-server exited early: \(lastLine)")
+                }
                 shutdown()
                 return false
             }
@@ -353,6 +438,7 @@ actor SpeechRewriter {
                 let http = resp as? HTTPURLResponse, http.statusCode == 200,
                 String(data: data, encoding: .utf8)?.contains("ok") == true
             {
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
                 serverReady = true
                 await warmPrefixCache()
                 let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
@@ -362,7 +448,15 @@ actor SpeechRewriter {
             try? await Task.sleep(for: .milliseconds(100))
         }
 
-        Log.info("speech rewriter: timed out waiting for llama-server health check")
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        let tail = stderrBuffer.withLock { String(data: $0, encoding: .utf8) ?? "" }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            let lastLine = tail.components(separatedBy: .newlines).last ?? tail
+            Log.info("speech rewriter: timed out waiting for llama-server health check (last stderr: \(lastLine))")
+        } else {
+            Log.info("speech rewriter: timed out waiting for llama-server health check")
+        }
         shutdown()
         return false
     }

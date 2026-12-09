@@ -307,41 +307,59 @@ struct AISettingsSection: View {
 
     private var advancedSectionContent: some View {
         Section {
-            DisclosureGroup(isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 14) {
-                    installOptionsBlock
-                    Divider().opacity(0.45)
-                    detectionSourcesBlock
-                    Divider().opacity(0.45)
-                    allAgentsBlock
-                    Divider().opacity(0.45)
-                    customAgentsBlock
-                    Divider().opacity(0.45)
-                    eventHooksBlock
-                    Divider().opacity(0.45)
-                    advancedUtilityFooter
-                }
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-            } label: {
-                HStack(spacing: 8) {
-                    Text("Advanced")
-                        .font(.system(size: 12.5, weight: .medium))
-                    Text("Detection rules, install mode, paths & custom agents")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if hasCustomConfiguration {
-                        Text("Customized")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Palette.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule().fill(Palette.accent.opacity(scheme == .dark ? 0.18 : 0.12))
-                            )
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showAdvanced.toggle()
                     }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(showAdvanced ? 90 : 0))
+                            .frame(width: 12, alignment: .center)
+                        Text("Advanced")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Detection rules, install mode, paths & custom agents")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if hasCustomConfiguration {
+                            Text("Customized")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Palette.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    Capsule().fill(Palette.accent.opacity(scheme == .dark ? 0.18 : 0.12))
+                                )
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showAdvanced {
+                    VStack(alignment: .leading, spacing: 14) {
+                        installOptionsBlock
+                        Divider().opacity(0.45)
+                        detectionSourcesBlock
+                        Divider().opacity(0.45)
+                        allAgentsBlock
+                        Divider().opacity(0.45)
+                        customAgentsBlock
+                        Divider().opacity(0.45)
+                        eventHooksBlock
+                        Divider().opacity(0.45)
+                        advancedUtilityFooter
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
         }

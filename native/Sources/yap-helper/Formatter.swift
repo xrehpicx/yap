@@ -324,9 +324,24 @@ enum Formatter {
     private static let verbRestart = regex(
         #"\b(i|you|we|they|he|she|it|this|that|there)\s+(?:is|was|are|were|am)\s+(\1\s+(?:is|was|are|were|am))\b"#)
 
+    /// 2-word spoken clause openers that frequently restart an abandoned mid-sentence fragment
+    /// ending on a dangling determiner/preposition (e.g. "I think we can use the I think it's...").
+    private static let danglingClauseOpeners: Set<String> = [
+        "i think", "i want", "i need", "i guess", "i feel", "i hope",
+        "we can", "we should", "we need", "we could", "we will",
+        "i'm going", "you can", "they can", "it's just",
+    ]
+    /// Strict subset of trailing function words that cannot grammatically end a clause before
+    /// a repeated opener (so parallel clauses like "I think X because I think Y" are never dropped).
+    private static let danglingPreOpenerWords: Set<String> = [
+        "the", "a", "an", "to", "for", "of", "with", "into", "from", "about",
+        "my", "our", "your", "their", "this", "that",
+    ]
+
     /// Keeps the second attempt when the speaker starts a phrase twice:
     /// "you should you should still store it" → "you should still store it",
-    /// "enable it for the enable it for the workspace" → "enable it for the workspace".
+    /// "enable it for the enable it for the workspace" → "enable it for the workspace",
+    /// "I think we can use the I think it's open source" → "I think it's open source".
     /// A run of two or more words said twice in a row is a restart; a 1–2 word gap is allowed
     /// ONLY when every gap word is a short function/disfluency stub (never content words or
     /// clause-separating commas/parentheses, which indicate parallel clauses or lists).
@@ -339,7 +354,7 @@ enum Formatter {
             changed = false
             passes += 1
             let tokens = word.matches(in: text, range: text.fullRange).compactMap { Range($0.range, in: text) }
-            let words = tokens.map { text[$0].lowercased() }
+            let words = tokens.map { text[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
             var removals: [Range<String.Index>] = []
             var index = 0
             search: while index < tokens.count {
@@ -366,6 +381,29 @@ enum Formatter {
                         index = second
                         changed = true
                         continue search
+                    }
+                }
+                // Targeted dangling-clause opener restart:
+                // "I think we can use the I think it's probably open source" -> "I think it's probably open source"
+                if index + 4 < tokens.count {
+                    let opener = "\(words[index]) \(words[index + 1])"
+                    if danglingClauseOpeners.contains(opener) {
+                        for gap in 2...5 {
+                            let second = index + 2 + gap
+                            guard second + 2 <= tokens.count,
+                                words[second] == words[index],
+                                words[second + 1] == words[index + 1],
+                                danglingPreOpenerWords.contains(words[second - 1]),
+                                !words[(index + 2)..<second].contains(where: { alternatives.contains($0) }),
+                                !text[tokens[index].upperBound..<tokens[second + 1].lowerBound].contains(where: {
+                                    ".!?;:,\n()[]\"“”".contains($0)
+                                })
+                            else { continue }
+                            removals.append(tokens[index].lowerBound..<tokens[second].lowerBound)
+                            index = second
+                            changed = true
+                            continue search
+                        }
                     }
                 }
                 index += 1

@@ -763,6 +763,18 @@ final class InverseTextNormalizationTests: XCTestCase {
         XCTAssertFalse(bad.history, "a malformed ITN key must not wipe unrelated settings")
     }
 
+    func testDanglingClauseOpenerRestartCollapsesWithoutFalsePositives() {
+        let raw = "Yeah, you can do this. And also the UI SDK dependency thing. I think we can use the I think it's probably open source."
+        let formatted = Formatter.format(raw)
+        XCTAssertEqual(
+            formatted,
+            "Yeah, you can do this. And also the UI SDK dependency thing. I think it's probably open source."
+        )
+        // Parallel clause after a real conjunction ("because") must NOT be collapsed.
+        let parallel = "I think we can use the tool because I think it's faster."
+        XCTAssertEqual(Formatter.format(parallel), parallel)
+    }
+
     func testAddsEssentiallyNoLatency() {
         InverseTextNormalization.warmUp()
         let texts = [

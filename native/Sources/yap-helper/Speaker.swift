@@ -185,7 +185,7 @@ final class Speaker: @unchecked Sendable {
 
         activeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runExpressivePipeline(text: text, voice: voice, generation: myGen)
+            await self.runExpressivePipeline(text: text, mode: mode, voice: voice, generation: myGen)
         }
     }
 
@@ -323,7 +323,9 @@ final class Speaker: @unchecked Sendable {
             if useFastPath {
                 rewriterReady = false
             } else {
-                rewriterReady = await rewriter.ensureReady { [weak self] status in
+                // Wait up to 2.5 s for llama-server if warming up; if it's still compiling Metal shaders,
+                // fall back to deterministic SpeechFormatter without killing background warm-up.
+                rewriterReady = await rewriter.ensureReady(maxWaitSeconds: 2.5) { [weak self] status in
                     guard let self, self.isCurrent(myGen) else { return }
                     DispatchQueue.main.async {
                         self.onStatusMessage?("arrow.down.circle", status, nil)
@@ -431,7 +433,7 @@ final class Speaker: @unchecked Sendable {
 
     /// Non-default engines synthesize sentence-sized pieces and schedule each one as soon as it is
     /// ready, at the engine's own sample rate (24 kHz NeuTTS / Chatterbox, 44.1 kHz Supertonic-3).
-    private func runExpressivePipeline(text: String, voice: SpeakOptions, generation myGen: UInt64) async {
+    private func runExpressivePipeline(text: String, mode: Mode, voice: SpeakOptions, generation myGen: UInt64) async {
         let started = Date()
         let tts = ExpressiveTTS.shared
         do {
@@ -443,18 +445,42 @@ final class Speaker: @unchecked Sendable {
             try await tts.prepare(voice)
             guard isCurrent(myGen) else { return }
 
+            // Reword dense English markdown/code for speech in `.smart` mode, matching Phonon Read Aloud.
+            let isEnglish = voice.language == nil || voice.language?.lowercased().hasPrefix("en") == true
+            var spokenText = text
+            if mode == .smart && isEnglish && !SpeechFormatter.shouldFastPath(text),
+                await rewriter.ensureReady(maxWaitSeconds: 2.5)
+            {
+                guard isCurrent(myGen) else { return }
+                var rewritten = ""
+                do {
+                    for try await piece in await rewriter.streamRewrite(text) {
+                        guard isCurrent(myGen) else { return }
+                        rewritten += piece
+                    }
+                    let trimmedRewritten = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedRewritten.isEmpty {
+                        spokenText = trimmedRewritten
+                    }
+                } catch {
+                    Log.info("speak (\(voice.engine.rawValue)): LFM2.5 rewrite failed (\(error.localizedDescription)); using raw text")
+                }
+            }
+            guard isCurrent(myGen) else { return }
+
             try prepareAudioEngine(sampleRate: Double(voice.engine.sampleRate))
             DispatchQueue.main.async {
                 if self.isCurrent(myGen) { self.onStateChange?(true) }
             }
 
             let firstAudio = OnceFlag()
-            try await tts.synthesize(text, options: voice) { [weak self] chunk in
+            let spokenCharCount = spokenText.count
+            try await tts.synthesize(spokenText, options: voice) { [weak self] chunk in
                 guard let self, self.isCurrent(myGen) else { return false }
                 self.schedulePCM(chunk.samples, generation: myGen)
                 if firstAudio.claim() {
                     let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
-                    Log.info("speak: \(voice.engine.rawValue) first audio in \(ms) ms (\(text.count) chars)")
+                    Log.info("speak: \(voice.engine.rawValue) first audio in \(ms) ms (\(spokenCharCount) chars)")
                 }
                 return true
             }

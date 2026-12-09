@@ -1270,8 +1270,9 @@ final class MeetingController: @unchecked Sendable {
         previewLock.unlock()
 
         let dual = activeCaptureMode == .dualChannel
+        let (normMicBuf, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(micBuf)
         let hasSys = dual && sysBuf.count >= 16_000 && MeetingASRRunner.hasSpeechEnergy(sysBuf, thresholdRMS: 0.008)
-        let hasMic = micBuf.count >= 16_000 && MeetingASRRunner.hasSpeechEnergy(micBuf, thresholdRMS: 0.012)
+        let hasMic = normMicBuf.count >= 16_000 && MeetingASRRunner.hasSpeechEnergy(normMicBuf, thresholdRMS: 0.012)
         guard hasSys || hasMic else { return }
 
         let worker = self.previewWorker
@@ -1297,14 +1298,14 @@ final class MeetingController: @unchecked Sendable {
             if hasMic, !Task.isCancelled, !self.isDictationActive() {
                 let shouldTranscribeMic: Bool
                 if dual && !sysBuf.isEmpty {
-                    let gate = MeetingBleedGate.analyze(mic: micBuf, system: sysBuf)
+                    let gate = MeetingBleedGate.analyze(mic: normMicBuf, system: sysBuf)
                     shouldTranscribeMic = !gate.localSpeechRegions.isEmpty
                 } else {
                     shouldTranscribeMic = true
                 }
                 if shouldTranscribeMic, !Task.isCancelled, !self.isDictationActive() {
-                    if let clean = worker.transcribe(samples16k: micBuf), !clean.isEmpty {
-                        let dur = Double(micBuf.count) / 16_000.0
+                    if let clean = worker.transcribe(samples16k: normMicBuf), !clean.isEmpty {
+                        let dur = Double(normMicBuf.count) / 16_000.0
                         let seg = MeetingSegment(
                             speakerId: dual ? "YOU" : "ROOM",
                             speakerLabel: dual ? "You (live)" : "Room (live)",

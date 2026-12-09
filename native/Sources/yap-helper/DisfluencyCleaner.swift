@@ -162,6 +162,11 @@ final class DisfluencyCleaner: @unchecked Sendable {
             start += advance
         }
 
+        // Snapshot raw predicted deletions BEFORE thresholding so safety vetoes can detect when
+        // confidence thresholding split an adjacent subject+verb deletion (e.g. keeping "I" while
+        // deleting "think" -> "the I it's").
+        let rawDeleted = preds.map { $0.action == 1 }
+
         // Pass 1: Apply confidence threshold to every predicted deletion BEFORE pair resolution,
         // so forced pair deletions aren't undone on the next loop iteration!
         if isJointModel {
@@ -202,7 +207,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         // or revert partial non-filler deletions so we never emit a half-deleted garbled fragment.
         if isJointModel {
             applySentenceAtomicRepairGate(words: words, preds: &preds)
-            applyDeletionSafetyVetoes(words: words, preds: &preds)
+            applyDeletionSafetyVetoes(words: words, preds: &preds, rawDeleted: rawDeleted)
         }
 
         // 1) Filter kept words and apply action head (KEEP / DELETE / STRIP_COMMA / CAPITALIZE).
@@ -443,10 +448,23 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return false
     }
 
+    private static let subjectPronouns: Set<String> = ["i", "we", "you", "they", "he", "she"]
+    private static let clauseStartersAfterVerb: Set<String> = [
+        "i", "i'm", "i've", "i'll", "i'd", "we", "we're", "we've", "we'll", "you", "you're",
+        "they", "they're", "he", "he's", "she", "she's", "it", "it's", "that", "that's", "there", "there's", "this",
+    ]
+    private static let subjectBoundVerbs: Set<String> = [
+        "think", "thought", "know", "knew", "want", "wanted", "need", "needed", "feel", "felt",
+        "guess", "believe", "mean", "meant", "hope", "suppose", "assume", "say", "said", "can", "could",
+        "should", "would", "will", "have", "had", "am", "are", "was", "were",
+    ]
+
     /// Post-condition safety vetoes on single-word neural deletions:
     /// 1) Never drop a negation or numeric token outside an atomic whole-sentence drop.
     /// 2) Never drop a word if doing so creates a brand-new adjacent duplicate ("going on and on" -> "going on on").
-    private func applyDeletionSafetyVetoes(words: [String], preds: inout [WordPrediction]) {
+    /// 3) Never drop a verb right after a kept subject pronoun when doing so orphans the pronoun next to another
+    ///    subject/contraction (or when thresholding split a raw `(subject, verb)` deletion like `"I [think] it's"`).
+    private func applyDeletionSafetyVetoes(words: [String], preds: inout [WordPrediction], rawDeleted: [Bool]) {
         for i in 0..<words.count where preds[i].action == 1 {
             // Leave multi-word contiguous deletions (e.g. whole-sentence atomic drops) alone.
             let prevDeleted = i > 0 && preds[i - 1].action == 1
@@ -461,12 +479,25 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 continue
             }
             if i > 0 && i + 1 < words.count {
-                let prevBare = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
-                let nextBare = words[i + 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                let prevBare = words[i - 1].lowercased()
+                    .replacingOccurrences(of: "’", with: "'")
+                    .trimmingCharacters(in: .punctuationCharacters)
+                let nextBare = words[i + 1].lowercased()
+                    .replacingOccurrences(of: "’", with: "'")
+                    .trimmingCharacters(in: .punctuationCharacters)
                 // Allow dropping pure speech fillers ("that, like, that" -> "that that" for stutter cleanup),
                 // but never drop a real conjunction/word ("going on and on" -> "going on on").
                 if !prevBare.isEmpty && prevBare == nextBare && bare != prevBare && !Self.atomicSkipFillers.contains(bare) {
                     preds[i].action = 0
+                    continue
+                }
+                // Never split a subject+verb pair leaving an orphaned pronoun before another clause starter
+                // (e.g. "the I [think] it's" -> "the I it's").
+                if Self.subjectPronouns.contains(prevBare) && Self.subjectBoundVerbs.contains(bare),
+                    rawDeleted[i - 1] || Self.clauseStartersAfterVerb.contains(nextBare)
+                {
+                    preds[i].action = 0
+                    continue
                 }
             }
         }

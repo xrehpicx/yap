@@ -173,7 +173,12 @@ enum DictationRewriter {
             return text
         }
 
-        guard await SpeechRewriter.shared.ensureReady() else { return text }
+        // Never block the dictation hot path waiting on a cold llama-server startup or Metal compile.
+        // If not already warm, kick off background warm-up and return baseline formatted text immediately.
+        guard await SpeechRewriter.shared.isRunning else {
+            await SpeechRewriter.shared.warmUpInBackground()
+            return text
+        }
 
         let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
         // Inconclusive learned sound-alikes whose heard word is actually in this text.

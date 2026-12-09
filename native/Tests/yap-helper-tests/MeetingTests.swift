@@ -1254,4 +1254,62 @@ final class MeetingTests: XCTestCase {
         // Unrelated query does not match
         XCTAssertNil(MeetingStore.searchMatch(query: "kubernetes deployment", in: rec))
     }
+
+    func testQuietMicAutoGainNormalizationRecoversLocalSpeechWithoutAmplifyingFlatNoise() {
+        let sr = 16_000
+        let total = sr * 6 // 6 seconds
+
+        // 1) Quiet call-AGC mic (~-55 dB speech, -70 dB room noise) with loud remote speaker bleed on sys.
+        var quietMic = [Float](repeating: 0, count: total)
+        var loudSys = [Float](repeating: 0, count: total)
+        for i in 0..<total {
+            let t = Double(i) / Double(sr)
+            // Tiny ambient room floor (~0.00035 RMS)
+            let floor = Float(sin(2.0 * .pi * 120.0 * t)) * 0.00045
+            if t >= 0.5 && t < 2.5 {
+                // Remote speaker active on sys (0.12 RMS) + 1.5% bleed into quiet mic (~0.0018 RMS)
+                let remote = Float(sin(2.0 * .pi * 320.0 * t)) * 0.16
+                loudSys[i] = remote
+                quietMic[i] = floor + remote * 0.015
+            } else if t >= 3.2 && t < 5.0 {
+                // Local speaker ("You") speaking quietly (~0.0018 RMS, peak ~0.004) while sys is silent
+                let local = Float(sin(2.0 * .pi * 440.0 * t)) * 0.0035
+                quietMic[i] = floor + local
+            } else {
+                quietMic[i] = floor
+            }
+        }
+
+        // Before normalization, hardcoded 0.008 RMS floor misses all local speech.
+        let rawGate = MeetingBleedGate.analyze(mic: quietMic, system: loudSys)
+        XCTAssertTrue(rawGate.localSpeechRegions.isEmpty)
+
+        // After SNR-gated normalization, mic is boosted cleanly and MeetingBleedGate recovers "You"
+        // around 3.2–5.0s while still suppressing remote speaker bleed at 0.5–2.5s!
+        let (normMic, gain) = MeetingBleedGate.normalizeQuietMicIfNeeded(quietMic)
+        XCTAssertGreaterThan(gain, 5.0)
+        XCTAssertLessThanOrEqual(gain, 25.0)
+
+        let gate = MeetingBleedGate.analyze(mic: normMic, system: loudSys)
+        XCTAssertFalse(gate.localSpeechRegions.isEmpty, "Normalized quiet mic must recover local speech turns")
+        XCTAssertTrue(
+            gate.localSpeechRegions.contains { $0.startSeconds <= 3.6 && $0.endSeconds >= 4.6 },
+            "Expected local speech region covering 3.2–5.0s, got \(gate.localSpeechRegions)"
+        )
+
+        // 2) Flat steady noise (no speech dynamic range) must NOT be boosted.
+        let flatNoise: [Float] = (0..<total).map { i in
+            Float(sin(2.0 * .pi * 180.0 * Double(i) / Double(sr))) * 0.004
+        }
+        let (_, flatGain) = MeetingBleedGate.normalizeQuietMicIfNeeded(flatNoise)
+        XCTAssertEqual(flatGain, 1.0, accuracy: 0.001)
+
+        // 3) Normal loud mic (>= 0.04 p95 RMS) must remain untouched.
+        let loudMic: [Float] = (0..<total).map { i in
+            let t = Double(i) / Double(sr)
+            return t >= 1.0 && t < 3.0 ? Float(sin(2.0 * .pi * 440.0 * t)) * 0.15 : 0.001
+        }
+        let (_, loudGain) = MeetingBleedGate.normalizeQuietMicIfNeeded(loudMic)
+        XCTAssertEqual(loudGain, 1.0, accuracy: 0.001)
+    }
 }

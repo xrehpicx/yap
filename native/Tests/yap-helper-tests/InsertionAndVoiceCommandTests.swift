@@ -180,6 +180,34 @@ final class InsertionAndVoiceCommandTests: XCTestCase {
         XCTAssertNil(ShortcutKeyParser.parse("notakey"))
     }
 
+    func testFinalizeDetailedPreservesTrailingVoiceCommandAndPrecedingWords() async {
+        // Previously, "Hello, this is just a text message, send message." lost "message," during formatting,
+        // and localPolish rewrote "Send message." into "Send a message." before VoiceCommandMatcher ran.
+        let out = await Dictation.finalizeDetailed(
+            from: "Hello, this is just a text message, send message.",
+            format: true,
+            localPolish: false,
+            useFDT: false,
+            screen: nil,
+            voiceCommands: VoiceCommandRule.defaults
+        )
+        let matched = VoiceCommandMatcher.match(in: out.text, rules: VoiceCommandRule.defaults)
+        XCTAssertEqual(matched?.remainingText, "Hello, this is just a text message")
+        XCTAssertEqual(matched?.rule.action, .pressReturn)
+
+        let standalone = await Dictation.finalizeDetailed(
+            from: "Send message.",
+            format: true,
+            localPolish: false,
+            useFDT: false,
+            screen: nil,
+            voiceCommands: VoiceCommandRule.defaults
+        )
+        let standaloneMatch = VoiceCommandMatcher.match(in: standalone.text, rules: VoiceCommandRule.defaults)
+        XCTAssertEqual(standaloneMatch?.remainingText, "")
+        XCTAssertEqual(standaloneMatch?.rule.action, .pressReturn)
+    }
+
     func testConfigDecodesVoiceCommandsWithSafeDefaults() throws {
         let legacy = Data(#"{"hotkey": "fn"}"#.utf8)
         let cfg = try JSONDecoder().decode(Config.self, from: legacy)

@@ -56,6 +56,63 @@ enum MeetingBleedGate {
         let localSpeechMask: [Bool]
     }
 
+    /// Applies SNR-gated linear auto-gain to abnormally quiet mic captures (e.g. when macOS or a call
+    /// app's AGC ducks system input volume to ~30–40%, landing speech around -55 dB while room noise is
+    /// -68 dB). Never amplifies digital silence, muted mics, or steady flat fan/AC noise (requires real
+    /// dynamic range `p95 / p15 >= 2.2` and `peak >= 0.002`).
+    static func normalizeQuietMicIfNeeded(
+        _ samples: [Float],
+        sampleRate: Int = 16_000,
+        targetP95RMS: Float = 0.06,
+        maxGain: Float = 25.0,
+        maxPeak: Float = 0.75
+    ) -> (samples: [Float], gain: Float) {
+        let frameSamples = max(1, sampleRate / 50) // 20 ms
+        let numFrames = samples.count / frameSamples
+        guard numFrames >= 25 else { return (samples, 1.0) }
+
+        var absMax: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            vDSP_maxmgv(buf.baseAddress!, 1, &absMax, vDSP_Length(samples.count))
+        }
+        guard absMax >= 0.002 else { return (samples, 1.0) }
+
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity(numFrames)
+        samples.withUnsafeBufferPointer { buf in
+            let base = buf.baseAddress!
+            for f in 0..<numFrames {
+                var r: Float = 0
+                vDSP_rmsqv(base + f * frameSamples, 1, &r, vDSP_Length(frameSamples))
+                if r > 1e-6 { frameRMS.append(r) }
+            }
+        }
+        guard frameRMS.count >= 20 else { return (samples, 1.0) }
+        frameRMS.sort()
+
+        let p15 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.15))]
+        let p95 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.95))]
+
+        // Already healthy speech level (>= -28 dB), or near-zero noise, or flat steady noise without speech peaks.
+        guard p95 >= 0.0008, p95 < 0.04, p95 / max(1e-6, p15) >= 2.2 else {
+            return (samples, 1.0)
+        }
+
+        let desiredGain = targetP95RMS / p95
+        let peakLimitedGain = maxPeak / absMax
+        let gain = min(desiredGain, peakLimitedGain, maxGain)
+        guard gain >= 1.5 else { return (samples, 1.0) }
+
+        var out = [Float](repeating: 0, count: samples.count)
+        var g = gain
+        samples.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                vDSP_vsmul(src.baseAddress!, 1, &g, dst.baseAddress!, 1, vDSP_Length(samples.count))
+            }
+        }
+        return (out, gain)
+    }
+
     /// Re-indexes `system` onto `mic`'s nominal sample timeline using their respective per-epoch
     /// clock mappers whenever clock drift or gap offsets exceed 15 ms, preventing `+50 ppm` crystal
     /// drift from walking past `maxDelaySeconds` (200 ms) during multi-hour calls.
@@ -234,9 +291,9 @@ enum MeetingBleedGate {
             : 0
         let effectiveRemoteSilentFloor = max(config.micNoiseFloorRMS, adaptiveMicFloor * 2.1)
 
-        var gainFull: Float = max(0.08, min(1.35, percentile(initFullRatios, 0.40, fallback: 0.25)))
-        var gainLow: Float = max(0.08, min(1.35, percentile(initLowRatios, 0.40, fallback: 0.25)))
-        var gainHigh: Float = max(0.08, min(1.35, percentile(initHighRatios, 0.40, fallback: 0.25)))
+        var gainFull: Float = max(0.02, min(1.35, percentile(initFullRatios, 0.40, fallback: 0.25)))
+        var gainLow: Float = max(0.02, min(1.35, percentile(initLowRatios, 0.40, fallback: 0.25)))
+        var gainHigh: Float = max(0.02, min(1.35, percentile(initHighRatios, 0.40, fallback: 0.25)))
         let marginLinear = powf(10.0, config.bleedMarginDB / 20.0)
 
         var localMask = [Bool](repeating: false, count: numFrames)
