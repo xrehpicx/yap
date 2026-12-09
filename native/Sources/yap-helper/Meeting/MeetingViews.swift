@@ -749,9 +749,11 @@ struct HomeNotetakerView: View {
             if case .finalizing = snap.phase { return true }
             return false
         }()
-        let dotColor: Color = {
+        let isCapturing = snap.isEnabled && !isMuted && snap.isCapturing
+        let recordingRed = Color(red: 0.92, green: 0.27, blue: 0.23)
+        let statusDotColor: Color = {
             if !snap.isEnabled || isMuted { return Color.secondary.opacity(0.45) }
-            return snap.isCapturing ? Palette.accent : Color.green
+            return isCapturing ? recordingRed : Color.green
         }()
         let headline: String = {
             if isFinalizingOff { return "Ambient · \(snap.phase.label)" }
@@ -774,11 +776,6 @@ struct HomeNotetakerView: View {
                 store.selectedTab = .ambient
             } label: {
                 HStack(spacing: 8) {
-                    if isFinalizingOff {
-                        ProgressView().controlSize(.mini).frame(width: 10, height: 10)
-                    } else {
-                        Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
-                    }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(headline)
                             .font(.system(size: 11, weight: .semibold))
@@ -792,6 +789,21 @@ struct HomeNotetakerView: View {
                         }
                     }
                     Spacer(minLength: 4)
+                    if isFinalizingOff {
+                        ProgressView().controlSize(.mini).frame(width: 10, height: 10)
+                    } else if isCapturing {
+                        HStack(spacing: 4) {
+                            Circle().fill(recordingRed).frame(width: 5.5, height: 5.5)
+                            Text("Rec")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(recordingRed)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(recordingRed.opacity(0.14)))
+                    } else if snap.isEnabled && !isMuted {
+                        Circle().fill(statusDotColor).frame(width: 5.5, height: 5.5)
+                    }
                     Text("Timeline")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Palette.accent)
