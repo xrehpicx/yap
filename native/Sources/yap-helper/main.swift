@@ -507,32 +507,142 @@ case "meeting-replay":
     }
 
 case "meeting-preview":
-    // Isolated off-ANE (.cpuAndGPU / .cpuOnly) live preview worker spawned by MeetingController.
-    // Reads newline-delimited JSON `{"wavPath":"..."}` on stdin and writes `{"text":"..."}` on stdout.
+    // Isolated off-ANE (.cpuAndGPU / .cpuOnly) live preview + real-time diarization & Voice ID worker
+    // spawned by MeetingController. Supports both:
+    // - Legacy single-shot ASR: `{"wavPath":"..."}` -> `{"text":"..."}` (used by collaborative rooms)
+    // - Streaming diarized live transcription:
+    //   `{"op":"init","captureMode":"dual-channel"|"single-mic","localDisplayName":"You"}`
+    //   `{"op":"audio","channel":"mic"|"system","wavPath":"...","startSeconds":1.5,"bleedWavPath":"..."}`
+    //   `{"op":"reset"}`
     runAsync {
-        struct PreviewReq: Decodable { let wavPath: String }
-        struct PreviewResp: Encodable { let text: String }
-        let manager = try await MeetingASRRunner.loadPreviewManager()
+        struct PreviewReq: Decodable {
+            let op: String?
+            let wavPath: String?
+            let bleedWavPath: String?
+            let channel: String?
+            let startSeconds: Double?
+            let captureMode: String?
+            let localDisplayName: String?
+            let sensitivity: String?
+        }
+        struct LegacyResp: Encodable { let text: String }
+        struct StreamResp: Encodable {
+            let ok: Bool
+            let upserted: [MeetingSegment]
+            let removedIds: [String]
+            let diarizerActive: Bool
+        }
+
+        let asrManager = try await LiveMeetingPreviewEngine.loadLiveASRManager(computeUnits: .cpuAndGPU)
+        var liveEngine: LiveMeetingPreviewEngine? = nil
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
+
         while let line = readLine(strippingNewline: true) {
             guard !line.isEmpty,
                   let req = try? decoder.decode(PreviewReq.self, from: Data(line.utf8))
             else { continue }
+
+            if let op = req.op {
+                switch op {
+                case "init":
+                    var cfg = LiveMeetingPreviewEngine.Configuration()
+                    if let m = req.captureMode, let parsed = MeetingCaptureMode(rawValue: m) {
+                        cfg.captureMode = parsed
+                    }
+                    if let name = req.localDisplayName, !name.isEmpty {
+                        cfg.localDisplayName = name
+                    }
+                    if let sens = req.sensitivity, let parsed = SpeakerMatchSensitivity(rawValue: sens) {
+                        cfg.sensitivity = parsed
+                    }
+                    // Load Nemotron3 `.fast` (.cpuOnly) + WeSpeaker (.cpuOnly) lazily on first init.
+                    var nemotronModels: Nemotron3Models? = nil
+                    nemotronModels = try? await Nemotron3Models.loadFromHuggingFace(
+                        config: .fast, computeUnits: .cpuOnly)
+                    var embedder: OfflineDiarizerManager? = nil
+                    let mgr = OfflineDiarizerManager(config: .default)
+                    let cpuCfg = MLModelConfiguration()
+                    cpuCfg.computeUnits = .cpuOnly
+                    if (try? await mgr.prepareModels(configuration: cpuCfg)) != nil {
+                        embedder = mgr
+                    }
+                    liveEngine = LiveMeetingPreviewEngine(
+                        config: cfg,
+                        asrManager: asrManager,
+                        nemotronModels: nemotronModels,
+                        embedManager: embedder
+                    )
+                    if let data = try? encoder.encode(StreamResp(
+                        ok: true, upserted: [], removedIds: [], diarizerActive: nemotronModels != nil))
+                    {
+                        print(String(decoding: data, as: UTF8.self))
+                        fflush(stdout)
+                    }
+
+                case "reset":
+                    liveEngine?.reset()
+                    if let data = try? encoder.encode(StreamResp(
+                        ok: true, upserted: [], removedIds: [], diarizerActive: liveEngine != nil))
+                    {
+                        print(String(decoding: data, as: UTF8.self))
+                        fflush(stdout)
+                    }
+
+                case "audio":
+                    var resp = StreamResp(ok: false, upserted: [], removedIds: [], diarizerActive: false)
+                    if let engine = liveEngine,
+                       let wavPath = req.wavPath,
+                       let samples = try? PCM16WAVFile.readFloats(from: URL(fileURLWithPath: wavPath)),
+                       !samples.isEmpty
+                    {
+                        let ch: MeetingChannel = (req.channel == "system") ? .system : .mic
+                        let bleedSamples: [Float]? = req.bleedWavPath.flatMap {
+                            try? PCM16WAVFile.readFloats(from: URL(fileURLWithPath: $0))
+                        }
+                        let reply = await engine.ingest(
+                            channel: ch,
+                            samples16k: samples,
+                            chunkStartSeconds: req.startSeconds ?? 0,
+                            systemAudioForBleed: bleedSamples
+                        )
+                        resp = StreamResp(
+                            ok: true,
+                            upserted: reply.upserted,
+                            removedIds: reply.removedIds,
+                            diarizerActive: reply.diarizerActive
+                        )
+                    }
+                    if let data = try? encoder.encode(resp) {
+                        print(String(decoding: data, as: UTF8.self))
+                        fflush(stdout)
+                    }
+
+                default:
+                    if let data = try? encoder.encode(StreamResp(ok: false, upserted: [], removedIds: [], diarizerActive: false)) {
+                        print(String(decoding: data, as: UTF8.self))
+                        fflush(stdout)
+                    }
+                }
+                continue
+            }
+
+            // Legacy single-shot ASR path (`{"wavPath":"..."}`).
             var outText = ""
-            if let samples = try? PCM16WAVFile.readFloats(from: URL(fileURLWithPath: req.wavPath)),
+            if let wavPath = req.wavPath,
+               let samples = try? PCM16WAVFile.readFloats(from: URL(fileURLWithPath: wavPath)),
                !samples.isEmpty
             {
                 var padded = samples
                 if padded.count < 16_000 {
                     padded.append(contentsOf: [Float](repeating: 0, count: 16_000 - padded.count))
                 }
-                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-                if let res = try? await manager.transcribe(padded, decoderState: &state) {
+                var state = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+                if let res = try? await asrManager.transcribe(padded, decoderState: &state) {
                     outText = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
-            if let data = try? encoder.encode(PreviewResp(text: outText)) {
+            if let data = try? encoder.encode(LegacyResp(text: outText)) {
                 print(String(decoding: data, as: UTF8.self))
                 fflush(stdout)
             }

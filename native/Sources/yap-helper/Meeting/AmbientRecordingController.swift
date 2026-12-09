@@ -149,9 +149,13 @@ final class AmbientRecordingController: @unchecked Sendable {
     private let sysResampler = StreamingResampler(targetSampleRate: 16_000)
 
     private var micCapture: MeetingMicCapture?
+    private var halCapture: AmbientHALCapture?
     private var tapCaptureStorage: AnyObject?
     private var drainTimer: DispatchSourceTimer?
+    private var housekeepingTimer: DispatchSourceTimer?
     private var snoozeTimer: DispatchSourceTimer?
+    private var lastHALCallbackCount: UInt64 = 0
+    private var halStallTicks: Int = 0
 
     private let gateMic = TwoStageSpeechGate()
     private let gateSys = TwoStageSpeechGate()
@@ -370,6 +374,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         dictationOrTTSActive = active
         dictationLock.unlock()
         guard changed else { return }
+        halCapture?.setDictationYield(active)
         if active {
             suspendWorkerForDictation()
         } else {
@@ -427,6 +432,10 @@ final class AmbientRecordingController: @unchecked Sendable {
             snoozeTimer?.cancel()
             drainTimer?.cancel()
             drainTimer = nil
+            housekeepingTimer?.cancel()
+            housekeepingTimer = nil
+            halCapture?.stop()
+            halCapture = nil
             micCapture?.stop()
             micCapture = nil
             stopSystemTapLocked()
@@ -1075,7 +1084,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             return
         }
         router.startMonitoring()
-        loadSileroIfNeededLocked()
+        // Note: Silero Core ML is NOT eagerly loaded at startup (~15–20 MB idle RAM saved;
+        // Stage-1 raw-rate SIMD pre-gate + Stage-2 DSP gate handle live speech onset at ~0.002% CPU).
         evaluateResourceTierLocked(force: true)
         if !privacyMuted && !pausedForManualMeeting && !isSleeping {
             currentRoute = router.currentDecision()
@@ -1147,18 +1157,46 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func applyCurrentRouteLocked() {
         switch currentRoute {
         case .capture(let devID, _):
-            if let existing = micCapture {
+            if let existing = halCapture {
+                existing.setPreferredInputDevice(devID)
+            } else if let existing = micCapture {
                 existing.setPreferredInputDevice(devID)
             } else {
                 startMicCaptureLocked(deviceID: devID)
             }
-            startDrainTimerLocked()
+            startHousekeepingTimerLocked()
+            // Only keep the 256 ms drain timer running when using the fallback AVAudioEngine path
+            // or while a speech/impulse wake is active; in HAL deep-quiet mode, zero-timer sleep runs!
+            if halCapture == nil || stateMachine.state == .active {
+                startDrainTimerLocked()
+            }
         case .pauseToProtectBluetooth, .unavailable:
             teardownCaptureLocked(flushOpenSlice: true)
         }
     }
 
     private func startMicCaptureLocked(deviceID: AudioDeviceID?) {
+        // Prefer lightweight direct AUHAL capture (4096-frame IO buffer + zero-alloc SIMD raw pre-gate
+        // -> ~11.7 hw wakeups/s and zero worker wakeups in a quiet room!).
+        let hal = AmbientHALCapture(preferredInputDeviceID: deviceID, desiredBufferFrames: 4096)
+        hal.onGateAwake = { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self, self.isEnabled, !self.privacyMuted, !self.pausedForManualMeeting, !self.isSleeping else { return }
+                self.startDrainTimerLocked()
+                self.drainTickLocked()
+            }
+        }
+        do {
+            try hal.start()
+            halCapture = hal
+            lastHALCallbackCount = hal.currentCallbackCount
+            halStallTicks = 0
+            Log.info("ambient: direct AUHAL capture active (buffer=\(hal.currentActualBufferFrames) frames, zero-timer quiet gate enabled)")
+            return
+        } catch {
+            Log.info("ambient: direct AUHAL unavailable (\(error.localizedDescription)); falling back to AVAudioEngine capture")
+        }
+
         let cap = MeetingMicCapture(ringBuffer: micRing, preferredInputDeviceID: deviceID, tapBufferSize: 4096)
         do {
             try cap.start()
@@ -1173,9 +1211,14 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         drainTimer?.cancel()
         drainTimer = nil
+        housekeepingTimer?.cancel()
+        housekeepingTimer = nil
+        halCapture?.stop()
+        halCapture = nil
         micCapture?.stop()
         micCapture = nil
         stopSystemTapLocked(reason: "capture stopped")
+        roomAwareness.unloadModelIfIdle(now: Date().addingTimeInterval(AmbientRoomAwareness.modelIdleUnloadSeconds + 1))
         // Mute / Sleep / a meeting are not tap churn: reopen freely afterwards.
         tapBackoffSeconds = 0
         tapReopenNotBefore = nil
@@ -1192,10 +1235,61 @@ final class AmbientRecordingController: @unchecked Sendable {
         scratchSys16.removeAll()
     }
 
+    /// Single low-frequency (10 s, 3 s leeway) coalesced housekeeping timer for deep-quiet mode:
+    /// checks demand-gated system audio tap, resource tier, episode idle close, CED idle unload,
+    /// recent.md expiry, and HAL callback health with minimal energy impact (~0.1 wakeups/s).
+    private func startHousekeepingTimerLocked() {
+        guard housekeepingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: workQueue)
+        timer.schedule(deadline: .now() + .seconds(10), repeating: .seconds(10), leeway: .seconds(3))
+        timer.setEventHandler { [weak self] in
+            self?.housekeepingTickLocked()
+        }
+        housekeepingTimer = timer
+        timer.resume()
+    }
+
+    private func housekeepingTickLocked() {
+        guard isEnabled, !privacyMuted, !pausedForManualMeeting, !isSleeping else { return }
+        updateDemandGatedSystemTapLocked()
+        evaluateResourceTierLocked()
+        roomAwareness.unloadModelIfIdle()
+
+        if stateMachine.state == .idle, activeEpisode != nil,
+           let quiet = stateMachine.secondsSinceLastSeal, quiet >= stateMachine.config.episodeGapSeconds
+        {
+            closeActiveEpisodeLocked()
+            publishSnapshotLocked()
+        }
+        if config.ambientAgentContext {
+            ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
+        }
+        // Check direct AUHAL health (every 10 s; recover only if 3 consecutive ticks = 30 s with 0 callbacks).
+        if let hal = halCapture {
+            let count = hal.currentCallbackCount
+            if count == lastHALCallbackCount {
+                halStallTicks += 1
+                if halStallTicks >= 3 {
+                    halStallTicks = 0
+                    Log.info("ambient-hal: no callbacks for 30 s; restarting capture")
+                    let devID: AudioDeviceID?
+                    if case .capture(let id, _) = currentRoute { devID = id } else { devID = nil }
+                    hal.stop()
+                    halCapture = nil
+                    startMicCaptureLocked(deviceID: devID)
+                }
+            } else {
+                lastHALCallbackCount = count
+                halStallTicks = 0
+            }
+        }
+    }
+
     private func startDrainTimerLocked() {
         guard drainTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        // 256 ms coalesced drain with 50 ms leeway -> minimal E-core wakeups while idle.
+        // 256 ms coalesced drain with 50 ms leeway — active ONLY while speech/impulse gate is open
+        // (or on fallback AVAudioEngine capture); cancelled automatically on return to deep quiet!
         timer.schedule(deadline: .now() + .milliseconds(256), repeating: .milliseconds(256), leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
             self?.drainTickLocked()
@@ -1204,19 +1298,34 @@ final class AmbientRecordingController: @unchecked Sendable {
         timer.resume()
     }
 
+    private func stopDrainTimerLocked() {
+        drainTimer?.cancel()
+        drainTimer = nil
+    }
+
     private func drainTickLocked() {
         guard isEnabled, !privacyMuted, !pausedForManualMeeting, !isSleeping else { return }
 
-        // Demand-gated system audio tap check + resource tier every ~2 s (8 ticks).
+        // Demand-gated system audio tap check + resource tier every ~2 s when actively draining.
         tapCheckTicks += 1
         if tapCheckTicks % 8 == 0 {
             updateDemandGatedSystemTapLocked()
         }
 
-        let (_, micSR, _) = micRing.drain(into: &scratchDrain)
-        if !scratchDrain.isEmpty {
-            let s16 = micResampler.process(scratchDrain, sampleRate: micSR)
-            scratchMic16.append(contentsOf: s16)
+        var halGateOpen = false
+        if let hal = halCapture {
+            let (n, micSR, open) = hal.drainUnread(into: &scratchDrain)
+            halGateOpen = open
+            if n > 0 {
+                let s16 = micResampler.process(scratchDrain, sampleRate: micSR)
+                scratchMic16.append(contentsOf: s16)
+            }
+        } else {
+            let (_, micSR, _) = micRing.drain(into: &scratchDrain)
+            if !scratchDrain.isEmpty {
+                let s16 = micResampler.process(scratchDrain, sampleRate: micSR)
+                scratchMic16.append(contentsOf: s16)
+            }
         }
         if tapCaptureStorage != nil {
             let (_, sysSR, _) = sysRing.drain(into: &scratchDrain)
@@ -1247,6 +1356,14 @@ final class AmbientRecordingController: @unchecked Sendable {
                 micChunk: micChunk, sysChunk: sysChunk,
                 micAwake: dMic.stage1Awake, micSpeech: dMic.isSpeech,
                 sysSpeech: dSys?.isSpeech, suppressOnset: suppressOnset)
+        }
+
+        // Return to zero-timer deep quiet sleep once HAL raw gate closes, state machine is idle,
+        // and no system audio tap is open!
+        if halCapture != nil && !halGateOpen && stateMachine.state == .idle && tapCaptureStorage == nil && scratchMic16.count < chunkN {
+            scratchMic16.removeAll(keepingCapacity: true)
+            stopDrainTimerLocked()
+            return
         }
 
         // Close the episode once the room has been quiet for the episode gap (4 min).

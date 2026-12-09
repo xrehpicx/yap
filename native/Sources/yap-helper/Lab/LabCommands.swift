@@ -424,7 +424,9 @@ func labMain(_ args: [String]) -> Never {
         case "livetype": try LabLiveType.run(rest)
         case "rnnt": try Lab.rnntCheck(rest)
         case "audio": LabAudio.run(rest)
-        default: fail("lab: e2e | paste | format | livetype | rnnt | audio")
+        case "live-diarize": try LabLiveDiarize.run(rest)
+        case "ambient-power": try LabAmbientPower.run(rest)
+        default: fail("lab: e2e | paste | format | livetype | rnnt | audio | live-diarize | ambient-power")
         }
     } catch {
         fail("lab: \(error)")

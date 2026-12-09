@@ -28,8 +28,15 @@ struct AmbientAlertEvent: Equatable, Sendable {
 }
 
 /// Watches live ambient mic audio for high-signal room alerts (door knocks, phone rings, alarms,
-/// doorbells, dog barking, crying) via CED-Tiny and inspects finalized ambient slices for name calls
-/// while the user is wearing headphones / ANC AirPods.
+/// doorbells, dog barking, crying) via off-ANE `.cpuOnly` CED-Tiny and inspects finalized ambient
+/// slices for name calls while the user is wearing headphones / ANC AirPods.
+///
+/// Ultra-low-power invariants:
+/// - Zero-shift fixed circular ring buffer (eliminates 160 KB `removeFirst` memmoves 4x/sec).
+/// - Adaptive transient / energy-jump pre-gate + steady-noise spectral profile suppression
+///   (learns steady fan/AC/traffic/hum after 1 CED run and suppresses repeats for 30 min while
+///   NEVER suppressing sharp impulses or pulsing rings/alarms).
+/// - Strict `.cpuOnly` execution (0% ANE, 0% GPU) + automatic 60 s idle model unload to reclaim RAM.
 final class AmbientRoomAwareness: @unchecked Sendable {
     static let actionableSoundLabels: [String: (symbol: String, title: String)] = [
         "Door knock": ("door.left.hand.closed", "Door knock"),
@@ -40,58 +47,206 @@ final class AmbientRoomAwareness: @unchecked Sendable {
         "Crying": ("waveform.badge.exclamationmark", "Crying detected"),
     ]
 
+    static let steadyNoiseRawLabels: Set<String> = [
+        "Fan", "Air conditioning", "Mechanical fan", "Hum", "Mains hum", "Buzz",
+        "Engine", "Idling", "Traffic noise, roadway noise", "Rain", "Rain on surface",
+        "White noise", "Pink noise", "Static", "Hiss", "Noise", "Environmental noise",
+        "Wind", "Wind noise (microphone)", "Vacuum cleaner", "Hair dryer",
+    ]
+
+    private struct LearnedNoiseProfile {
+        let bands: [Float] // L2-normalized 16-band energy profile
+        let levelDB: Float
+        let expiresAt: Date
+    }
+
     private let lock = NSLock()
-    private var ringBuffer: [Float] = []
+    private var ringBuffer: [Float]
+    private var ringWritePos: Int = 0
+    private var ringFilled: Int = 0
     private var samplesSinceLastCheck = 0
     private var lastAlertByKey: [String: Date] = [:]
     private var seenNameCallSegmentIDs: Set<String> = []
+
+    // Adaptive noise/impulse gating & steady-noise suppression.
+    private var adaptiveRMSFloor: Float = 0.004
+    private var learnedSteadyProfiles: [LearnedNoiseProfile] = []
+    private var tokenBucket: Double = 5.0
+    private var lastTokenRefill: Date = Date()
+    private var lastCEDInferenceAt: Date?
+    private(set) var cedInferenceCount: Int = 0
 
     private let windowSamples = MeetingSoundEventDetector.windowSamples // 2.55 s @ 16 kHz
     private let checkHopSamples = 20_400 // 1.275 s
     private let soundCooldown: TimeInterval = 60
     private let nameCallCooldown: TimeInterval = 25
+    static let modelIdleUnloadSeconds: TimeInterval = 60
+
+    init() {
+        self.ringBuffer = [Float](repeating: 0, count: MeetingSoundEventDetector.windowSamples)
+    }
 
     func reset() {
         lock.lock()
         defer { lock.unlock() }
-        ringBuffer.removeAll(keepingCapacity: false)
+        ringWritePos = 0
+        ringFilled = 0
         samplesSinceLastCheck = 0
         seenNameCallSegmentIDs.removeAll()
+        adaptiveRMSFloor = 0.004
+        learnedSteadyProfiles.removeAll()
+        tokenBucket = 5.0
+        lastCEDInferenceAt = nil
+        cedInferenceCount = 0
     }
 
-    /// Feeds a 16 kHz mono mic chunk from Ambient capture. Only invokes Core ML CED-Tiny (~1.5 ms)
-    /// when a 1.28 s hop has accumulated AND peak energy exceeds a transient floor, keeping idle CPU ~0%.
+    /// Unloads the `.cpuOnly` CED-Tiny Core ML model if no alert check ran for >= 60 s.
+    func unloadModelIfIdle(now: Date = Date()) {
+        lock.lock()
+        let shouldUnload: Bool
+        if let last = lastCEDInferenceAt, now.timeIntervalSince(last) >= Self.modelIdleUnloadSeconds {
+            lastCEDInferenceAt = nil
+            shouldUnload = true
+        } else {
+            shouldUnload = false
+        }
+        lock.unlock()
+        if shouldUnload {
+            MeetingSoundEventDetector.cpuOnly.unload()
+        }
+    }
+
+    /// Feeds a 16 kHz mono mic chunk from Ambient capture. Only invokes `.cpuOnly` CED-Tiny
+    /// when a 1.28 s hop has accumulated AND either an impulse/crest jump occurs OR RMS rises
+    /// above the adaptive floor AND does not match a learned steady-noise profile (fan/AC/hum).
     func ingestLiveMicChunk(
         _ chunk16k: [Float],
         now: Date = Date()
     ) -> AmbientAlertEvent? {
-        guard !chunk16k.isEmpty, MeetingSoundEventDetector.shared.isAvailable else { return nil }
+        let detector = MeetingSoundEventDetector.cpuOnly
+        guard !chunk16k.isEmpty, detector.isAvailable else { return nil }
 
-        let windowToInspect: [Float]? = {
+        // Fast zero-copy energy check on the incoming 256 ms chunk so dead-quiet rooms skip ring writes too.
+        var chunkRMS: Float = 0
+        var chunkPeak: Float = 0
+        chunk16k.withUnsafeBufferPointer { buf in
+            vDSP_rmsqv(buf.baseAddress!, 1, &chunkRMS, vDSP_Length(chunk16k.count))
+            vDSP_maxmgv(buf.baseAddress!, 1, &chunkPeak, vDSP_Length(chunk16k.count))
+        }
+
+        let windowToInspect: (samples: [Float], isImpulsive: Bool)? = {
             lock.lock()
             defer { lock.unlock() }
-            ringBuffer.append(contentsOf: chunk16k)
-            if ringBuffer.count > windowSamples {
-                ringBuffer.removeFirst(ringBuffer.count - windowSamples)
+
+            // Write chunk into zero-shift circular ring buffer.
+            let cap = windowSamples
+            var srcOff = 0
+            while srcOff < chunk16k.count {
+                let n = min(chunk16k.count - srcOff, cap - ringWritePos)
+                chunk16k.withUnsafeBufferPointer { src in
+                    ringBuffer.withUnsafeMutableBufferPointer { dst in
+                        dst.baseAddress!.advanced(by: ringWritePos).update(from: src.baseAddress!.advanced(by: srcOff), count: n)
+                    }
+                }
+                ringWritePos = (ringWritePos + n) % cap
+                srcOff += n
             }
+            ringFilled = min(cap, ringFilled + chunk16k.count)
             samplesSinceLastCheck += chunk16k.count
-            guard ringBuffer.count >= windowSamples, samplesSinceLastCheck >= checkHopSamples else {
+
+            // Asymmetric adaptive RMS floor update.
+            if chunkRMS < adaptiveRMSFloor * 1.4 {
+                adaptiveRMSFloor = adaptiveRMSFloor * 0.92 + chunkRMS * 0.08
+            } else {
+                adaptiveRMSFloor = min(0.08, adaptiveRMSFloor * 1.008)
+            }
+            adaptiveRMSFloor = max(0.002, adaptiveRMSFloor)
+
+            guard ringFilled >= cap, samplesSinceLastCheck >= checkHopSamples else {
                 return nil
             }
             samplesSinceLastCheck = 0
-            return ringBuffer
+
+            // Linearize circular ring once every 1.275 s only if energy is non-trivial.
+            var ordered = [Float](repeating: 0, count: cap)
+            let tail = cap - ringWritePos
+            ringBuffer.withUnsafeBufferPointer { src in
+                ordered.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress!.update(from: src.baseAddress!.advanced(by: ringWritePos), count: tail)
+                    if ringWritePos > 0 {
+                        dst.baseAddress!.advanced(by: tail).update(from: src.baseAddress!, count: ringWritePos)
+                    }
+                }
+            }
+
+            var winRMS: Float = 0
+            var winPeak: Float = 0
+            ordered.withUnsafeBufferPointer { buf in
+                vDSP_rmsqv(buf.baseAddress!, 1, &winRMS, vDSP_Length(cap))
+                vDSP_maxmgv(buf.baseAddress!, 1, &winPeak, vDSP_Length(cap))
+            }
+            guard winPeak >= 0.045 else { return nil }
+
+            // Compute subframe modulation & crest factor to distinguish sharp impulses / pulsing
+            // alerts from steady fan / AC hum.
+            let crest = winPeak / max(winRMS, 1e-5)
+            let isImpulsive = (crest >= 6.5 && winPeak >= max(0.06, adaptiveRMSFloor * 3.5))
+                || Self.hasEnvelopeModulation(ordered, rmsFloor: adaptiveRMSFloor)
+
+            // Reject steady stationary hum (low crest, low modulation) when RMS isn't spiking.
+            if !isImpulsive && winRMS < max(0.015, adaptiveRMSFloor * 1.65) {
+                return nil
+            }
+
+            // Steady-noise learned-profile suppression (non-impulsive triggers only).
+            if !isImpulsive {
+                let (bands, levelDB) = Self.coarseSpectralProfile(ordered)
+                learnedSteadyProfiles.removeAll { $0.expiresAt <= now }
+                for prof in learnedSteadyProfiles {
+                    if abs(levelDB - prof.levelDB) <= 3.5 && Self.cosine(bands, prof.bands) >= 0.96 {
+                        return nil
+                    }
+                }
+                // Token bucket rate limiter for non-impulsive triggers (burst 5, 1 token / 3 s).
+                let elapsed = max(0, now.timeIntervalSince(lastTokenRefill))
+                tokenBucket = min(5.0, tokenBucket + elapsed / 3.0)
+                lastTokenRefill = now
+                guard tokenBucket >= 1.0 else { return nil }
+                tokenBucket -= 1.0
+            }
+
+            return (ordered, isImpulsive)
         }()
 
-        guard let samples = windowToInspect else { return nil }
-
-        // Skip quiet windows before touching Core ML.
-        var peak: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            vDSP_maxmgv(buf.baseAddress!, 1, &peak, vDSP_Length(samples.count))
+        guard let inspected = windowToInspect else {
+            unloadModelIfIdle(now: now)
+            return nil
         }
-        guard peak >= 0.05 else { return nil }
 
-        let hits = MeetingSoundEventDetector.shared.detect(samples16k: samples, channel: .mic)
+        let (hits, topRaw) = detector.classifySingleWindow(samples16k: inspected.samples, channel: .mic)
+
+        lock.lock()
+        lastCEDInferenceAt = now
+        cedInferenceCount += 1
+        // Learn steady-noise spectral profile when top raw class is fan/AC/hum/traffic AND no alert scored >= 0.05.
+        if !inspected.isImpulsive,
+           let top = topRaw.first,
+           Self.steadyNoiseRawLabels.contains(top.label)
+        {
+            let maxAlertScore = hits
+                .filter { Self.actionableSoundLabels[$0.label] != nil }
+                .map(\.confidence)
+                .max() ?? 0
+            if maxAlertScore < 0.05 {
+                let (bands, levelDB) = Self.coarseSpectralProfile(inspected.samples)
+                learnedSteadyProfiles.removeAll { $0.expiresAt <= now }
+                if learnedSteadyProfiles.count >= 4 { learnedSteadyProfiles.removeFirst() }
+                learnedSteadyProfiles.append(LearnedNoiseProfile(
+                    bands: bands, levelDB: levelDB, expiresAt: now.addingTimeInterval(30 * 60)))
+            }
+        }
+        lock.unlock()
+
         guard let best = hits
             .filter({ Self.actionableSoundLabels[$0.label] != nil && $0.confidence >= 0.72 })
             .max(by: { $0.confidence < $1.confidence }),
@@ -117,6 +272,85 @@ final class AmbientRoomAwareness: @unchecked Sendable {
             confidence: Double(best.confidence),
             label: best.label
         )
+    }
+
+    /// True if 40 ms subframe RMS shows pulsing / impulsive modulation (knocks, rings, alarms, barking)
+    /// rather than flat stationary fan/AC noise.
+    static func hasEnvelopeModulation(_ samples: [Float], rmsFloor: Float) -> Bool {
+        let subN = 640 // 40 ms @ 16 kHz
+        let nSub = samples.count / subN
+        guard nSub >= 8 else { return false }
+        var sum: Float = 0
+        var sumSq: Float = 0
+        var maxRms: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<nSub {
+                var r: Float = 0
+                vDSP_rmsqv(base.advanced(by: i * subN), 1, &r, vDSP_Length(subN))
+                sum += r
+                sumSq += r * r
+                if r > maxRms { maxRms = r }
+            }
+        }
+        let mean = sum / Float(nSub)
+        guard mean > 1e-5 else { return false }
+        let variance = max(0, (sumSq / Float(nSub)) - mean * mean)
+        let cv = sqrtf(variance) / mean
+        return cv >= 0.35 && maxRms >= max(0.025, rmsFloor * 2.2)
+    }
+
+    /// Fast 16-band energy profile (normalized) + overall level in dBFS for steady-noise fingerprinting.
+    static func coarseSpectralProfile(_ samples: [Float]) -> (bands: [Float], levelDB: Float) {
+        let n = 1024
+        guard samples.count >= n else { return ([Float](repeating: 0, count: 16), -80) }
+        let off = (samples.count - n) / 2
+        var rms: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            vDSP_rmsqv(buf.baseAddress!.advanced(by: off), 1, &rms, vDSP_Length(n))
+        }
+        let levelDB = 20.0 * log10f(max(rms, 1e-6))
+
+        guard let setup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
+            return ([Float](repeating: 0, count: 16), levelDB)
+        }
+        defer { vDSP_destroy_fftsetup(setup) }
+        var win = [Float](repeating: 0, count: n)
+        vDSP_hann_window(&win, vDSP_Length(n), Int32(vDSP_HANN_NORM))
+        var real = [Float](repeating: 0, count: n / 2)
+        var imag = [Float](repeating: 0, count: n / 2)
+        var magSq = [Float](repeating: 0, count: n / 2)
+        for i in 0..<(n / 2) {
+            real[i] = samples[off + 2 * i] * win[2 * i]
+            imag[i] = samples[off + 2 * i + 1] * win[2 * i + 1]
+        }
+        real.withUnsafeMutableBufferPointer { rBuf in
+            imag.withUnsafeMutableBufferPointer { iBuf in
+                var split = DSPSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                vDSP_fft_zrip(setup, &split, 1, 10, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magSq, 1, vDSP_Length(n / 2))
+            }
+        }
+        let edges = [1, 3, 5, 8, 12, 17, 24, 33, 45, 61, 83, 113, 153, 207, 279, 379, 511]
+        var bands = [Float](repeating: 0, count: 16)
+        var normSq: Float = 0
+        for b in 0..<16 {
+            var s: Float = 0
+            for bin in edges[b]..<edges[b + 1] { s += magSq[bin] }
+            let v = log10f(1.0 + s)
+            bands[b] = v
+            normSq += v * v
+        }
+        let norm = max(sqrtf(normSq), 1e-6)
+        for b in 0..<16 { bands[b] /= norm }
+        return (bands, levelDB)
+    }
+
+    private static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count else { return 0 }
+        var dot: Float = 0
+        for i in 0..<a.count { dot += a[i] * b[i] }
+        return dot
     }
 
     /// Scans newly finalized ambient segments for someone calling the user's name.

@@ -2373,7 +2373,7 @@ struct MeetingLiveTranscriptRail: View {
                                 }
                                 Text(seg.text)
                                     .font(.system(size: 11.5))
-                                    .foregroundStyle(.primary.opacity(0.86))
+                                    .foregroundStyle(seg.isProvisional ? Color.secondary : Color.primary.opacity(0.86))
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }

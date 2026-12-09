@@ -111,14 +111,6 @@ final class AmbientAudioRouter: @unchecked Sendable {
             guard let self else { return }
             self.installListenersLocked()
             self.evaluateLocked(forceEmit: true)
-            self.pollTimer?.cancel()
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(500))
-            timer.setEventHandler { [weak self] in
-                self?.evaluateLocked(forceEmit: false)
-            }
-            self.pollTimer = timer
-            timer.resume()
         }
     }
 
@@ -134,6 +126,23 @@ final class AmbientAudioRouter: @unchecked Sendable {
     private func evaluateLocked(forceEmit: Bool) {
         let snap = Self.readHardwareSnapshot()
         updateBTWatcherLocked(defaultInput: snap.defaultInput)
+        // Zero background polling when default input is NOT Bluetooth: CoreAudio property
+        // listeners already cover device/default changes with 0 wakeups/sec. Only run a slow
+        // coalesced 10 s clamshell poll when Bluetooth IS the default input.
+        if snap.defaultInput?.isBluetooth == true {
+            if pollTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + .seconds(10), repeating: .seconds(10), leeway: .seconds(2))
+                timer.setEventHandler { [weak self] in
+                    self?.evaluateLocked(forceEmit: false)
+                }
+                pollTimer = timer
+                timer.resume()
+            }
+        } else {
+            pollTimer?.cancel()
+            pollTimer = nil
+        }
         let decision = Self.resolveRoute(snapshot: snap)
         if forceEmit || decision != lastDecision {
             lastDecision = decision

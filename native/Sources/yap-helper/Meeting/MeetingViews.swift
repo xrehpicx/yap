@@ -1584,7 +1584,7 @@ struct HomeNotetakerView: View {
                                     }
                                     Text(seg.text)
                                         .font(.system(size: 12.5))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(seg.isProvisional ? .secondary : .primary)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
