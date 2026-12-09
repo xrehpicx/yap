@@ -96,6 +96,8 @@ struct MeetingCollabSessionLayout {
                 if excludeDictationSpans { privateSpans.append((span.startSessionSeconds, span.endSessionSeconds)) }
             case .speakerRenamed(let spk, let name):
                 renames[spk] = name
+            case .speakerMarkedUnknown(let spk):
+                renames.removeValue(forKey: spk)
             case .sessionEnd(let end, _):
                 endedAt = end
             case .collabStarted(let info):

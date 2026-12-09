@@ -190,6 +190,8 @@ struct HomeNotetakerView: View {
         let isUnnamed: Bool
         let color: Color
         let profile: SpeakerVoiceprintStore.Entry?
+        /// Set while this speaker's name is an unconfirmed voiceprint guess (`Mayank ?`).
+        var unsure: AmbientSpeakerInfo? = nil
     }
 
     private struct TranscriptLayoutCache {
@@ -323,8 +325,26 @@ struct HomeNotetakerView: View {
             .sheet(isPresented: $showVoiceprintSync) {
                 VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
-            .onChange(of: store.selectedMeetingDocument?.id) { _, _ in
+            .onChange(of: store.selectedMeetingDocument?.id) { _, id in
                 syncAudioPlayerToSelectedMeeting()
+                // A jump requested before this meeting was open (Home → Open Loops).
+                if let pending = store.pendingMeetingJump {
+                    if pending.meetingId == id {
+                        store.meetingMomentJump = pending
+                    } else if id != nil {
+                        store.pendingMeetingJump = nil
+                    }
+                }
+            }
+            .onChange(of: audioPlayer.isAvailable) { _, ready in
+                guard ready, let pending = store.pendingMeetingJump,
+                      pending.meetingId == store.selectedMeetingDocument?.id
+                else { return }
+                // Audio finished loading after the transcript: now it can actually play.
+                store.pendingMeetingJump = nil
+                store.meetingMomentJump = MeetingMomentJump(
+                    meetingId: pending.meetingId, timestampSeconds: pending.timestampSeconds,
+                    segmentId: pending.segmentId)
             }
             .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
                 syncAudioPlayerToSelectedMeeting()
@@ -1611,7 +1631,7 @@ struct HomeNotetakerView: View {
 
     private func meetingDetailCanvas(_ doc: MeetingTranscriptDocument) -> some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")"
+        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(doc.speakerSuggestions?.count ?? 0)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")"
         let layout = transcriptCache.key == layoutKey
             ? transcriptCache
             : buildTranscriptLayout(doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: layoutKey)
@@ -3663,9 +3683,16 @@ struct HomeNotetakerView: View {
             let profile = store.speakerProfiles.first {
                 $0.name.caseInsensitiveCompare(label) == .orderedSame
             }
+            let unsure: AmbientSpeakerInfo? = spk.isYou ? nil : doc.activeSuggestion(for: spk.id).map { guess in
+                AmbientSpeakerInfo(
+                    id: spk.id, name: label, isUnnamed: false, isYou: false,
+                    seconds: spk.totalSpeakingSeconds, index: idx,
+                    hasEmbedding: !(spk.embedding ?? []).isEmpty,
+                    suggestion: guess, placeholderLabel: doc.placeholderLabel(for: spk.id))
+            }
             metaById[spk.id] = TranscriptSpeakerMeta(
                 index: idx, isYou: spk.isYou, label: label,
-                isUnnamed: isUnnamed, color: color, profile: profile
+                isUnnamed: isUnnamed, color: color, profile: profile, unsure: unsure
             )
         }
 
@@ -3815,8 +3842,20 @@ struct HomeNotetakerView: View {
             insideOverlapGroup: insideOverlapGroup,
             collabDisplayName: store.config.resolvedCollabDisplayName,
             segProfile: segProfile,
+            unsure: meta?.unsure,
+            directory: MeetingStore.sessionDirectory(id: doc.id),
+            profiles: store.speakerProfiles,
             scheme: scheme,
             turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
+            onGuessConfirm: { name, addSample in
+                store.onConfirmAmbientSpeaker?(doc.id, seg.speakerId, name, addSample)
+            },
+            onGuessUnknown: {
+                store.onMarkAmbientSpeakerUnknown?(doc.id, seg.speakerId)
+            },
+            onGuessRename: { name, isMe, saveVoiceID in
+                store.onRenameAmbientSpeaker?(doc.id, seg.speakerId, name, isMe, saveVoiceID)
+            },
             onTagAsMe: {
                 editingSpeakerId = nil
                 highlightedSuggestionIndex = -1
@@ -4288,8 +4327,15 @@ private struct TranscriptTurnRowContainer: View {
     let insideOverlapGroup: Bool
     let collabDisplayName: String
     let segProfile: SpeakerVoiceprintStore.Entry?
+    /// Non-nil while the speaker's name is an unconfirmed voiceprint guess (`Mayank ?`).
+    let unsure: AmbientSpeakerInfo?
+    let directory: URL
+    let profiles: [SpeakerVoiceprintStore.Entry]
     let scheme: ColorScheme
     let turnText: Text
+    let onGuessConfirm: (_ name: String, _ addSampleToVoiceID: Bool) -> Void
+    let onGuessUnknown: () -> Void
+    let onGuessRename: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
     let onTagAsMe: () -> Void
     let onRename: () -> Void
     let onOpenProfile: (SpeakerVoiceprintStore.Entry) -> Void
@@ -4299,6 +4345,80 @@ private struct TranscriptTurnRowContainer: View {
     let onCopy: () -> Void
 
     @State private var isHovered = false
+    @State private var showingGuess = false
+
+    /// Rename / filter / play / copy actions for this turn's speaker.
+    @ViewBuilder
+    private var speakerMenuItems: some View {
+        if !isYou {
+            Button("That’s me (\(collabDisplayName))") {
+                onTagAsMe()
+            }
+            Divider()
+        }
+        Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
+            onRename()
+        }
+        if let segProfile {
+            Button("Open \(segProfile.name)’s Profile…") {
+                onOpenProfile(segProfile)
+            }
+        }
+        Button(isFilteredToSpeaker ? "Show All Speakers" : "Filter to \(spkLabel)") {
+            onToggleFilter()
+        }
+        if isAudioAvailable {
+            Divider()
+            Button("Play from \(MeetingFormatting.clock(seg.start))") {
+                onPlayFrom()
+            }
+        }
+        Divider()
+        Button("Copy Turn") {
+            onCopy()
+        }
+    }
+
+    /// `Mayank ?`: click for the 1-click confirm / switch / mark-unknown popover; the usual
+    /// speaker actions stay on right-click.
+    private func unsureSpeakerLabel(_ unsure: AmbientSpeakerInfo) -> some View {
+        Button { showingGuess = true } label: {
+            UnsureSpeakerName(
+                name: spkLabel, isUnsure: true,
+                font: .system(size: 11.5, weight: .semibold), color: color)
+                .overlay(alignment: .bottom) { DottedUnderline(color: color).offset(y: 2) }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        // Lines up with the menu-button names of the other speakers.
+        .padding(.horizontal, 3)
+        .help(AmbientSpeakerToken.tooltip(for: unsure))
+        .accessibilityLabel(AmbientSpeakerToken.accessibilityLabel(for: unsure))
+        .accessibilityHint("Opens confirm or change")
+        .popover(isPresented: $showingGuess, arrowEdge: .bottom) {
+            AmbientSpeakerRenamePopover(
+                speaker: unsure,
+                directory: directory,
+                profiles: profiles,
+                savesVoiceIDForNewNames: true,
+                onCommit: { name, isMe, saveVoiceID in
+                    showingGuess = false
+                    onGuessRename(name, isMe, saveVoiceID)
+                },
+                onConfirm: { name, addSample in
+                    showingGuess = false
+                    onGuessConfirm(name, addSample)
+                },
+                onMarkUnknown: {
+                    showingGuess = false
+                    onGuessUnknown()
+                },
+                onCancel: { showingGuess = false }
+            )
+        }
+        .contextMenu { speakerMenuItems }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -4313,34 +4433,11 @@ private struct TranscriptTurnRowContainer: View {
                     if !isUnnamed {
                         Circle().fill(color).frame(width: 6, height: 6)
                     }
+                    if let unsure {
+                        unsureSpeakerLabel(unsure)
+                    } else {
                     Menu {
-                        if !isYou {
-                            Button("That’s me (\(collabDisplayName))") {
-                                onTagAsMe()
-                            }
-                            Divider()
-                        }
-                        Button(isUnnamed ? "Name \(spkLabel)…" : "Rename \(spkLabel)…") {
-                            onRename()
-                        }
-                        if let segProfile {
-                            Button("Open \(segProfile.name)’s Profile…") {
-                                onOpenProfile(segProfile)
-                            }
-                        }
-                        Button(isFilteredToSpeaker ? "Show All Speakers" : "Filter to \(spkLabel)") {
-                            onToggleFilter()
-                        }
-                        if isAudioAvailable {
-                            Divider()
-                            Button("Play from \(MeetingFormatting.clock(seg.start))") {
-                                onPlayFrom()
-                            }
-                        }
-                        Divider()
-                        Button("Copy Turn") {
-                            onCopy()
-                        }
+                        speakerMenuItems
                     } label: {
                         if isUnnamed {
                             HStack(spacing: 4.5) {
@@ -4375,6 +4472,7 @@ private struct TranscriptTurnRowContainer: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help(isUnnamed ? "Unnamed speaker — click to assign a name" : "Click to rename, filter, or open speaker profile")
+                    }
 
                     Button {
                         if isAudioAvailable {

@@ -31,8 +31,20 @@ struct AmbientTimelineView: View {
     @State private var playRequest: AmbientPlayRequest?
     @State private var confirmForget: AmbientTimelineMoment?
 
-    private static let railX: CGFloat = 86
     private static let timeWidth: CGFloat = 66
+    /// The node column between the time and the content. The hairline and every marker are
+    /// centred inside this one column, so they share an exact centre (`railCenterX`).
+    private static let railColumnWidth: CGFloat = 20.5
+    private static let railHairlineWidth: CGFloat = 0.5
+    /// Markers are `n + 0.5` pt wide: with the half-point hairline that keeps an equal number
+    /// of pixels on both sides of the rail (a 7 pt dot would sit 1 px left of it at 2x).
+    private static let momentDotSize: CGFloat = 7.5
+    private static let meetingBarWidth: CGFloat = 3.5
+    private static let cueGlyphSize: CGFloat = 13.5
+    /// Exact x of the rail's centre line, from the row's leading edge.
+    static let railCenterX: CGFloat = timeWidth + railColumnWidth / 2
+    /// Leading edge of the content column.
+    private static let railX: CGFloat = timeWidth + railColumnWidth
     /// Width kept clear in the middle of the header for the centered date stack.
     private static let centerReserve: CGFloat = 236
 
@@ -652,18 +664,20 @@ struct AmbientTimelineView: View {
                 .frame(width: Self.timeWidth, alignment: .trailing)
                 .padding(.top, 1)
             marker()
-                .frame(width: Self.railX - Self.timeWidth, height: 14)
+                .frame(width: Self.railColumnWidth, height: 14)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.top, topPadding)
         .padding(.bottom, 6)
         .background(alignment: .topLeading) {
+            // Centred in the same column as the marker, never offset by hand.
             Rectangle()
                 .fill(Surface.hairline(scheme))
-                .frame(width: 0.5)
+                .frame(width: Self.railHairlineWidth)
+                .frame(width: Self.railColumnWidth)
                 .frame(maxHeight: .infinity)
-                .offset(x: Self.timeWidth + (Self.railX - Self.timeWidth) / 2)
+                .offset(x: Self.timeWidth)
         }
     }
 
@@ -681,8 +695,8 @@ struct AmbientTimelineView: View {
         return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
             Circle()
                 .fill(Palette.accent)
-                .frame(width: 7, height: 7)
-                .padding(.top, 3.5)
+                .frame(width: Self.momentDotSize, height: Self.momentDotSize)
+                .padding(.top, 3.25)
                 .frame(maxHeight: .infinity, alignment: .top)
         } content: {
             VStack(alignment: .leading, spacing: 4) {
@@ -785,8 +799,8 @@ struct AmbientTimelineView: View {
     }
 
     /// `4m · 3 speakers · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
-    /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers are dotted-underlined and
-    /// open the rename popover.
+    /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers and unsure `Mayank ?`
+    /// guesses are dotted-underlined and open the naming popover.
     private func metaLine(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment]) -> some View {
         let font = Font.system(size: 10, design: .monospaced)
         let speakers = doc.map(AmbientSpeakerInfo.list(for:)) ?? []
@@ -810,7 +824,7 @@ struct AmbientTimelineView: View {
                         store: store,
                         font: font,
                         color: Color.secondary.opacity(0.75),
-                        interactive: speaker.isUnnamed
+                        interactive: speaker.isUnnamed || speaker.isUnsure
                     )
                 }
                 if summary.overflow > 0 { Text(" +\(summary.overflow)") }
@@ -867,7 +881,7 @@ struct AmbientTimelineView: View {
             Image(systemName: c.symbol)
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(VibePalette.mood(.neutral, scheme))
-                .frame(width: 13, height: 13)
+                .frame(width: Self.cueGlyphSize, height: Self.cueGlyphSize)
                 .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.001)))
         } content: {
             HStack(spacing: 6) {
@@ -911,9 +925,9 @@ struct AmbientTimelineView: View {
         }
         let title = rec.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return railRow(time: AmbientFormat.time.string(from: span.lowerBound), timeColor: .secondary.opacity(0.7), topPadding: 4) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 1.75, style: .continuous)
                 .fill(Palette.ink(scheme).opacity(scheme == .dark ? 0.50 : 0.42))
-                .frame(width: 3, height: 12)
+                .frame(width: Self.meetingBarWidth, height: 12)
                 .padding(.top, 1)
                 .frame(maxHeight: .infinity, alignment: .top)
         } content: {

@@ -46,6 +46,7 @@ final class AppStore: ObservableObject {
         case vocabulary
         case meetings
         case ambient
+        case vibes
         case ai
         case general
 
@@ -59,6 +60,7 @@ final class AppStore: ObservableObject {
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
             case .ambient: return "Ambient"
+            case .vibes: return "Vibes"
             case .ai: return "Agents"
             case .general: return "General"
             }
@@ -72,6 +74,7 @@ final class AppStore: ObservableObject {
             case .vocabulary: return "character.book.closed"
             case .meetings: return "person.2.wave.2"
             case .ambient: return "waveform.badge.mic"
+            case .vibes: return "waveform.path.ecg"
             case .ai: return "sparkles"
             case .general: return "gearshape"
             }
@@ -83,10 +86,11 @@ final class AppStore: ObservableObject {
             case "model": return .models
             case "meetings", "nearby": return .meetings
             case "ambient": return .ambient
+            case "vibes", "vibesLayout", "vibesMood": return .vibes
             case "ai", "skills", "agents": return .ai
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
-            case "updates", "general", "feedback", "app", "home", "homeHeader", "vibes", "vibesLayout": return .general
+            case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
             default: return nil
             }
         }
@@ -188,6 +192,14 @@ final class AppStore: ObservableObject {
     var onRenameAmbientSpeaker: ((
         _ sessionId: String, _ speakerId: String, _ name: String, _ markAsSelf: Bool, _ enrollVoiceprint: Bool
     ) -> Void)?
+    /// 1-click confirm (or switch) of an unsure `Mayank ?` speaker: applies `name`, clears the
+    /// `?`, and adds this sample to that person's Voice ID when `addSampleToVoiceID` is on.
+    /// Works for Ambient moments and saved meetings. Bumps `meetingsRevision`.
+    var onConfirmAmbientSpeaker: ((
+        _ sessionId: String, _ speakerId: String, _ name: String, _ addSampleToVoiceID: Bool
+    ) -> Void)?
+    /// "Mark as Unknown": back to `Speaker N`, and Yap stops guessing that speaker.
+    var onMarkAmbientSpeakerUnknown: ((_ sessionId: String, _ speakerId: String) -> Void)?
     /// Bookmark / un-bookmark one transcript turn (a saved quote). Any saved quote protects the
     /// parent moment's whole audio. Bumps `meetingsRevision`.
     var onToggleAmbientTurnBookmark: ((
@@ -225,6 +237,22 @@ final class AppStore: ObservableObject {
         viewingLiveMeeting = false
         selectedTab = .home
         selectMeeting(id: id)
+    }
+
+    /// A jump waiting for its meeting's transcript and audio to load (see `jumpToMeetingAudio`).
+    var pendingMeetingJump: MeetingMomentJump?
+
+    /// Queues a jump to `seconds` in a saved session: it fires as soon as that session's
+    /// transcript is open, and again to start playback once its audio has loaded. Select the
+    /// session after calling this.
+    func prepareMeetingJump(id: String, at seconds: Double) {
+        let jump = MeetingMomentJump(meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil)
+        if selectedMeetingDocument?.id == id {
+            pendingMeetingJump = nil
+            meetingMomentJump = jump
+        } else {
+            pendingMeetingJump = jump
+        }
     }
 
     func toggleOpenLoop(id: String) {
@@ -3979,7 +4007,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
-        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder", category: .meetings),
+        SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder auto-identification sensitivity strict balanced relaxed voice id confidence unsure", category: .meetings),
         SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
         SearchEntry(id: "ambient-privacy", sectionID: "ambient", title: "Ambient privacy controls", keywords: "privacy mute snooze forget erase delete pause last 15 minutes hour episode", category: .ambient),
         SearchEntry(id: "ambient-defer", sectionID: "ambient", title: "Defer processing on low battery or high heat", keywords: "battery thermal heat low power defer postpone transcription energy", category: .ambient),
@@ -3990,7 +4018,8 @@ private struct SettingsView: View {
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
-        SearchEntry(id: "general-vibes", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .general),
+        SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
+        SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
         SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
@@ -4055,6 +4084,7 @@ private struct SettingsView: View {
                                 if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
                                 if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
+                                if ids.contains("vibesMood") { vibesMoodSection.id("vibesMood") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
                                 if ids.contains("app") { appSection.id("app") }
@@ -4079,11 +4109,13 @@ private struct SettingsView: View {
                                 NearbySettingsSection(store: store).id("nearby")
                             case .ambient:
                                 ambientSection.id("ambient")
+                            case .vibes:
+                                vibesLayoutSection.id("vibesLayout")
+                                vibesMoodSection.id("vibesMood")
                             case .ai:
                                 AISettingsSection(store: store).id("ai")
                             case .general:
                                 homeSection.id("homeHeader")
-                                vibesLayoutSection.id("vibesLayout")
                                 feedbackSection.id("feedback")
                                 updatesSection.id(Self.updatesAnchor)
                                 appSection.id("app")
@@ -4281,6 +4313,18 @@ private struct SettingsView: View {
             } label: {
                 Text("Speaker diarization models")
                 Text("NVIDIA Nemotron 3 + WeSpeaker voiceprints run locally on this Mac.")
+            }
+
+            Picker(selection: Binding(
+                get: { store.config.speakerMatchSensitivity },
+                set: { choice in store.updateConfig { $0.speakerMatchSensitivity = choice } }
+            )) {
+                ForEach(SpeakerMatchSensitivity.allCases, id: \.self) { level in
+                    Text(level.label).tag(level)
+                }
+            } label: {
+                Text("Speaker auto-identification sensitivity")
+                Text(speakerMatchSensitivityNote)
             }
 
             Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
@@ -4849,6 +4893,17 @@ private struct SettingsView: View {
         }
     }
 
+    private var speakerMatchSensitivityNote: String {
+        switch store.config.speakerMatchSensitivity {
+        case .strict:
+            return "Names a saved voice only on a very close match. Likely matches show the name with a ? to confirm."
+        case .balanced:
+            return "Names a saved voice on a close match. Likely matches show the name with a ? to confirm."
+        case .relaxed:
+            return "Names saved voices readily, also in far-field rooms. Faint matches show the name with a ? to confirm."
+        }
+    }
+
     private var vibesLayoutSection: some View {
         Section {
             VibeLayoutStylePicker(
@@ -4861,6 +4916,30 @@ private struct SettingsView: View {
             Text("Voice Vibes")
         } footer: {
             Text("Choose how your mood & chill insights are presented in the Vibes tab.")
+        }
+    }
+
+    /// The SenseVoice mood model behind Voice Vibes: its download while missing, and a rescan of
+    /// every saved meeting once it is on this Mac.
+    private var vibesMoodSection: some View {
+        Section {
+            enhancementModelRow(.senseVoice, title: "Mood model")
+            if store.enhancementModelState(.senseVoice).isReady {
+                LabeledContent {
+                    Button(store.vibeScanInProgress ? "Rescanning…" : "Rescan meetings for mood") {
+                        store.scanUntaggedMeetingsForMood(forceRescan: true)
+                    }
+                    .buttonStyle(MatteButtonStyle())
+                    .disabled(store.vibeScanInProgress)
+                } label: {
+                    Text("Mood model")
+                    Text(store.vibeScanStatus ?? "SenseVoice is ready on this Mac.")
+                }
+            }
+        } header: {
+            Text("Mood Analysis")
+        } footer: {
+            Text("Mood is read on this Mac from the sound of each turn. A rescan re-reads every saved meeting.")
         }
     }
 

@@ -501,6 +501,16 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var audioStartOffsetSeconds: Double?
     /// Where `title` came from (`default | early | final | user`); nil on legacy transcripts.
     var titleSource: MeetingTitleSource?
+    /// Unsure voiceprint guesses, by speaker id: the speaker shows the assumed name with a `?`
+    /// until the user confirms, switches, or marks them unknown. nil when there are none.
+    var speakerSuggestions: [String: SpeakerMatchSuggestion]? {
+        didSet { if speakerSuggestions?.isEmpty == true { speakerSuggestions = nil } }
+    }
+    /// Explicit user decisions about auto-identification, by speaker id (`unknown` = never
+    /// guess this speaker again). nil when there are none.
+    var speakerMatchDecisions: [String: SpeakerMatchDecision]? {
+        didSet { if speakerMatchDecisions?.isEmpty == true { speakerMatchDecisions = nil } }
+    }
 
     static let currentAmbientClockVersion = 2
 
@@ -544,6 +554,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
+        case speakerSuggestions, speakerMatchDecisions
     }
 
     init(from decoder: Decoder) throws {
@@ -568,6 +579,44 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         ambientClockVersion = try c.decodeIfPresent(Int.self, forKey: .ambientClockVersion)
         audioStartOffsetSeconds = try c.decodeIfPresent(Double.self, forKey: .audioStartOffsetSeconds)
         titleSource = try? c.decodeIfPresent(MeetingTitleSource.self, forKey: .titleSource)
+        // Damaged or future-format guesses are dropped, never fatal.
+        let suggestions = (try? c.decodeIfPresent([String: SpeakerMatchSuggestion].self, forKey: .speakerSuggestions)) ?? nil
+        speakerSuggestions = suggestions?.isEmpty == false ? suggestions : nil
+        let decisions = (try? c.decodeIfPresent([String: SpeakerMatchDecision].self, forKey: .speakerMatchDecisions)) ?? nil
+        speakerMatchDecisions = decisions?.isEmpty == false ? decisions : nil
+    }
+
+    /// The unsure guess currently shown for `speakerId`: present only while the speaker still
+    /// carries the assumed name (a later rename or confirmation retires it).
+    func activeSuggestion(for speakerId: String) -> SpeakerMatchSuggestion? {
+        guard let suggestion = speakerSuggestions?[speakerId],
+              let renamed = speakerRenames[speakerId],
+              renamed.caseInsensitiveCompare(suggestion.assumedName) == .orderedSame
+        else { return nil }
+        return suggestion
+    }
+
+    /// True when the user said "don't guess this speaker".
+    func isMarkedUnknown(_ speakerId: String) -> Bool {
+        speakerMatchDecisions?[speakerId] == .unknown
+    }
+
+    /// The placeholder (`Speaker 3`) a speaker falls back to with no name: the label recorded
+    /// when it was guessed, else its own placeholder name, else the first free `Speaker N`.
+    func placeholderLabel(for speakerId: String) -> String {
+        if let original = speakerSuggestions?[speakerId]?.originalLabel, MeetingSpeaker.isUnnamedLabel(original) {
+            return original
+        }
+        if let own = speakers.first(where: { $0.id == speakerId })?.displayName, MeetingSpeaker.isUnnamedLabel(own),
+           !own.trimmingCharacters(in: .whitespaces).isEmpty
+        {
+            return own
+        }
+        let taken = Set(speakers.filter { $0.id != speakerId }.map { resolvedLabel(for: $0.id).lowercased() })
+        let others = speakers.filter { !$0.isYou }
+        var n = (others.firstIndex(where: { $0.id == speakerId }) ?? others.count) + 1
+        while taken.contains("speaker \(n)") { n += 1 }
+        return "Speaker \(n)"
     }
 
     /// Speakers with `isYou` re-derived for the Mac that is viewing this transcript.
@@ -946,6 +995,8 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case gap(channel: MeetingChannel, sessionSeconds: Double, gapSeconds: Double, paddedFrames: Int64)
     case dictationSpan(MeetingDictationSpan)
     case speakerRenamed(speakerId: String, displayName: String)
+    /// The user said "this is nobody I know": clears the name and stops voiceprint guessing.
+    case speakerMarkedUnknown(speakerId: String)
     case sessionEnd(endedAt: String, durationSeconds: Double)
     // Collaborative rooms (additive: older Yap skips lines it cannot decode and keeps the rest).
     case collabStarted(MeetingCollabInfo)
@@ -1780,6 +1831,7 @@ enum MeetingStore {
             doc.speakers.remove(at: sourceIdx)
             doc.speakerRenames[targetId] = clean
             doc.speakerRenames.removeValue(forKey: speakerId)
+            doc.clearMatchState(for: targetId)
 
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
                 doc.segments[i].speakerId = targetId
@@ -1801,12 +1853,28 @@ enum MeetingStore {
                 doc.segments[i].speakerLabel = clean
             }
         }
+        // A name the user gave (or confirmed) is final: no `?`, no "unknown" left behind.
+        doc.clearMatchState(for: speakerId)
         try saveTranscript(doc, in: dir)
         if enrollVoiceprint {
             enrollRenamedSpeakerVoiceprint(
                 name: clean, embedding: emb, markAsSelf: markAsSelf,
                 sourceLabel: doc.title, meetingId: doc.id, speakerId: speakerId, root: root)
         }
+        return doc
+    }
+
+    /// "This is nobody I know": drops the speaker's name and any `?` guess, restores the
+    /// `Speaker N` placeholder, and records the decision (manifest + transcript) so later slice
+    /// commits and re-transcriptions never guess this speaker again. Voice IDs are untouched.
+    @discardableResult
+    static func markSpeakerUnknown(speakerId: String, in dir: URL) -> MeetingTranscriptDocument? {
+        guard var doc = loadTranscript(in: dir), doc.speakers.contains(where: { $0.id == speakerId }) else {
+            return loadTranscript(in: dir)
+        }
+        try? appendManifestEvent(.speakerMarkedUnknown(speakerId: speakerId), in: dir)
+        doc.applyUnknownDecision(for: speakerId)
+        try? saveTranscript(doc, in: dir)
         return doc
     }
 
@@ -2415,6 +2483,152 @@ enum MeetingModelsSetup {
     }
 }
 
+// MARK: - Tiered Speaker Auto-Identification
+
+/// How readily an enrolled voice is auto-labeled (`config.speakerMatchSensitivity`).
+enum SpeakerMatchSensitivity: String, Codable, CaseIterable, Sendable {
+    case strict
+    case balanced
+    case relaxed
+
+    init(configValue: String) {
+        self = SpeakerMatchSensitivity(
+            rawValue: configValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .balanced
+    }
+
+    /// Cosine at or above which a clear match is labeled with no `?`.
+    var confidentCosine: Float {
+        switch self {
+        case .strict: return 0.74
+        case .balanced: return 0.68
+        case .relaxed: return 0.62
+        }
+    }
+
+    /// Bottom of the assumed band: below this the speaker stays `Speaker N`.
+    var unsureFloorCosine: Float {
+        switch self {
+        case .strict: return 0.60
+        case .balanced: return 0.50
+        case .relaxed: return 0.44
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .strict: return "Strict"
+        case .balanced: return "Balanced"
+        case .relaxed: return "Relaxed"
+        }
+    }
+}
+
+/// An unsure voiceprint guess for one speaker: who Yap assumed, how sure, and the next-best name.
+struct SpeakerMatchSuggestion: Codable, Equatable, Sendable {
+    var assumedName: String
+    /// Human-calibrated 0–99 confidence (see `percent(forCosine:)`).
+    var confidencePercent: Int
+    var runnerUpName: String?
+    var runnerUpPercent: Int?
+    /// The placeholder (`Speaker 3`) this speaker had before the guess, to revert to.
+    var originalLabel: String?
+
+    init(
+        assumedName: String,
+        confidencePercent: Int,
+        runnerUpName: String? = nil,
+        runnerUpPercent: Int? = nil,
+        originalLabel: String? = nil
+    ) {
+        self.assumedName = assumedName
+        self.confidencePercent = min(99, max(0, confidencePercent))
+        self.runnerUpName = runnerUpName
+        self.runnerUpPercent = runnerUpName == nil ? nil : runnerUpPercent.map { min(99, max(0, $0)) }
+        self.originalLabel = originalLabel
+    }
+
+    /// Maps a voiceprint cosine onto the percent people expect to read: far-field matches score
+    /// low in raw cosine but are usually right, so `0.50 → 72%`, `0.62 → 84%`, `0.68 → 90%`,
+    /// `0.78 → 98%` (and 99% only for near-identical voices).
+    static func percent(forCosine cosine: Float) -> Int {
+        let x = Double(cosine)
+        guard x.isFinite else { return 0 }
+        if x >= 0.90 { return 99 }
+        let raw = x >= 0.68
+            ? 90 + (x - 0.68) * 80
+            : 72 + (x - 0.50) * 100
+        return Int(min(98, max(0, raw.rounded())))
+    }
+
+    /// Same guess with the placeholder it replaced filled in (kept if already recorded).
+    func recordingOriginalLabel(_ label: String?) -> SpeakerMatchSuggestion {
+        var copy = self
+        if copy.originalLabel == nil, let label, MeetingSpeaker.isUnnamedLabel(label) { copy.originalLabel = label }
+        return copy
+    }
+}
+
+/// An explicit user decision about auto-identifying one speaker.
+enum SpeakerMatchDecision: String, Codable, Sendable {
+    /// "Mark as Unknown": keep `Speaker N` and never guess this speaker again.
+    case unknown
+}
+
+extension MeetingTranscriptDocument {
+    /// Retires any `?` guess and "unknown" decision for a speaker (they were named or confirmed).
+    mutating func clearMatchState(for speakerId: String) {
+        speakerSuggestions?[speakerId] = nil
+        speakerMatchDecisions?[speakerId] = nil
+    }
+
+    /// Reverts a speaker to their `Speaker N` placeholder and records "don't guess again".
+    mutating func applyUnknownDecision(for speakerId: String) {
+        let placeholder = placeholderLabel(for: speakerId)
+        speakerRenames.removeValue(forKey: speakerId)
+        speakerSuggestions?[speakerId] = nil
+        var decisions = speakerMatchDecisions ?? [:]
+        decisions[speakerId] = .unknown
+        speakerMatchDecisions = decisions
+        for i in speakers.indices where speakers[i].id == speakerId {
+            speakers[i].displayName = placeholder
+        }
+        for i in segments.indices where segments[i].speakerId == speakerId {
+            segments[i].speakerLabel = placeholder
+        }
+    }
+
+    /// Applies tiered voiceprint matches to `renames` / suggestions for the speakers that were
+    /// offered for matching (`guessed`): confident names land clean, unsure ones land with a
+    /// suggestion, and a speaker whose earlier guess no longer holds goes back to a placeholder.
+    /// Returns the ids that matched confidently.
+    @discardableResult
+    static func applyMatches(
+        _ match: SpeakerVoiceprintStore.DetailedMatch,
+        guessed: Set<String>,
+        originalLabels: [String: String],
+        renames: inout [String: String],
+        suggestions: inout [String: SpeakerMatchSuggestion]
+    ) -> Set<String> {
+        var confidentIds: Set<String> = []
+        for id in guessed.sorted() {
+            if let name = match.confident[id] {
+                renames[id] = name
+                suggestions[id] = nil
+                confidentIds.insert(id)
+            } else if let suggestion = match.unsure[id] {
+                let original = suggestions[id]?.originalLabel ?? originalLabels[id]
+                renames[id] = suggestion.assumedName
+                suggestions[id] = suggestion.recordingOriginalLabel(original)
+            } else if suggestions[id] != nil {
+                // An earlier guess that no longer clears the bar.
+                renames[id] = nil
+                suggestions[id] = nil
+            }
+        }
+        return confidentIds
+    }
+}
+
 // MARK: - Cross-Meeting Speaker Voiceprint Memory
 
 /// Persists speaker profiles and L2-normalized WeSpeaker voice centroids (`voiceprints.json`)
@@ -3008,6 +3222,107 @@ enum SpeakerVoiceprintStore {
         }
         let ordered = prefixMatches + containsMatches
         return Array(ordered.prefix(limit))
+    }
+
+    /// Every enrolled profile scored against one unit-length embedding, best first. A profile's
+    /// score is the best of its centroid and each of its samples, so several mics / rooms /
+    /// clips of one person all count.
+    static func rankedScores(for unit: [Float], against entries: [Entry]) -> [(name: String, score: Float)] {
+        var scored: [(name: String, score: Float)] = []
+        for entry in entries where entry.hasVoiceprint {
+            var best: Float = -1
+            if entry.centroid.count == unit.count {
+                best = max(best, cosine(unit, entry.centroid))
+            }
+            for sample in entry.samples where sample.embedding.count == unit.count {
+                best = max(best, cosine(unit, sample.embedding))
+            }
+            if best > -1 { scored.append((entry.name, best)) }
+        }
+        return scored.sorted {
+            $0.score != $1.score
+                ? $0.score > $1.score
+                : $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// Voiceprint matches in two tiers.
+    struct DetailedMatch: Equatable, Sendable {
+        /// Clear matches: label the speaker with no caveat.
+        var confident: [String: String] = [:]
+        /// Plausible matches: show the assumed name with a `?` until the user decides.
+        var unsure: [String: SpeakerMatchSuggestion] = [:]
+
+        var isEmpty: Bool { confident.isEmpty && unsure.isEmpty }
+    }
+
+    /// Lead over the runner-up a match needs before it counts as confident.
+    static let confidentMargin: Float = 0.06
+
+    /// Tiered 1-to-1 matching from `speakerId -> embedding` to enrolled names.
+    /// - Confident: cosine at or above the sensitivity's threshold AND at least `minMargin`
+    ///   clear of the runner-up.
+    /// - Unsure: inside the sensitivity's assumed band, or above it but too close to the
+    ///   runner-up to call. The runner-up is reported when it is itself plausible.
+    /// - Below the band: no entry (the speaker stays `Speaker N`).
+    /// A name goes to one speaker only: confident matches claim names first, then unsure ones by
+    /// score; an unsure speaker whose best name is taken falls back to a plausible runner-up.
+    static func matchDetailed(
+        embeddings: [String: [Float]],
+        against entries: [Entry],
+        sensitivity: SpeakerMatchSensitivity = .balanced,
+        minMargin: Float = confidentMargin
+    ) -> DetailedMatch {
+        guard !embeddings.isEmpty, !entries.isEmpty else { return DetailedMatch() }
+        let confidentCosine = sensitivity.confidentCosine
+        let floor = sensitivity.unsureFloorCosine
+
+        struct Candidate {
+            let speakerId: String
+            let best: (name: String, score: Float)
+            let second: (name: String, score: Float)?
+        }
+        var confident: [Candidate] = []
+        var unsure: [Candidate] = []
+        for spkId in embeddings.keys.sorted() {
+            let unit = normalize(embeddings[spkId] ?? [])
+            guard !unit.isEmpty else { continue }
+            let scored = rankedScores(for: unit, against: entries)
+            guard let best = scored.first, best.score >= floor else { continue }
+            let second = scored.count > 1 ? scored[1] : nil
+            let candidate = Candidate(speakerId: spkId, best: best, second: second)
+            if best.score >= confidentCosine, best.score - (second?.score ?? -1) >= minMargin {
+                confident.append(candidate)
+            } else {
+                unsure.append(candidate)
+            }
+        }
+        let byScore: (Candidate, Candidate) -> Bool = {
+            $0.best.score != $1.best.score ? $0.best.score > $1.best.score : $0.speakerId < $1.speakerId
+        }
+
+        var result = DetailedMatch()
+        var usedNames: Set<String> = []
+        for c in confident.sorted(by: byScore) where usedNames.insert(c.best.name.lowercased()).inserted {
+            result.confident[c.speakerId] = c.best.name
+        }
+        let confidentNames = usedNames
+        for c in unsure.sorted(by: byScore) {
+            let plausibleSecond = c.second.flatMap { $0.score >= floor ? $0 : nil }
+            if usedNames.insert(c.best.name.lowercased()).inserted {
+                let runnerUp = plausibleSecond.flatMap { confidentNames.contains($0.name.lowercased()) ? nil : $0 }
+                result.unsure[c.speakerId] = SpeakerMatchSuggestion(
+                    assumedName: c.best.name,
+                    confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score),
+                    runnerUpName: runnerUp?.name,
+                    runnerUpPercent: runnerUp.map { SpeakerMatchSuggestion.percent(forCosine: $0.score) })
+            } else if let second = plausibleSecond, usedNames.insert(second.name.lowercased()).inserted {
+                result.unsure[c.speakerId] = SpeakerMatchSuggestion(
+                    assumedName: second.name,
+                    confidencePercent: SpeakerMatchSuggestion.percent(forCosine: second.score))
+            }
+        }
+        return result
     }
 
     /// High-confidence 1-to-1 matching from meeting `speakerId -> embedding` to enrolled speaker names.

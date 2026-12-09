@@ -1969,12 +1969,15 @@ enum MeetingFinalizer {
         var emotionTagging: Bool = false
         /// Embedder used to stitch speakers across bounded slices.
         var speakerEmbedder: MeetingSpeakerEmbedderChoice = .wespeaker
+        /// How readily enrolled voices are auto-labeled (unsure matches get a `?` to confirm).
+        var speakerMatchSensitivity: SpeakerMatchSensitivity = .balanced
 
         /// Copies the opt-in Core ML enhancements from the user's config.
         mutating func applyEnhancements(from config: Config) {
             denoiseBeforeTranscribe = config.meetingDenoiseBeforeTranscribe
             emotionTagging = config.meetingEmotionHeatmap
             speakerEmbedder = MeetingSpeakerEmbedderChoice(configValue: config.meetingSpeakerEmbedder)
+            speakerMatchSensitivity = config.speakerMatchSensitivity
         }
     }
 
@@ -2381,6 +2384,7 @@ enum MeetingFinalizer {
         var dictationSpans: [(start: Double, end: Double)] = []
         var rawPauseEvents: [MeetingPauseEvent] = []
         var speakerRenames: [String: String] = [:]
+        var unknownSpeakerIds: Set<String> = []
 
         for ev in events {
             switch ev {
@@ -2399,6 +2403,10 @@ enum MeetingFinalizer {
                 }
             case .speakerRenamed(let spk, let name):
                 speakerRenames[spk] = name
+                unknownSpeakerIds.remove(spk)
+            case .speakerMarkedUnknown(let spk):
+                speakerRenames.removeValue(forKey: spk)
+                unknownSpeakerIds.insert(spk)
             case .sessionEnd(let end, _):
                 endedAt = end
             case .pauseEvent(let ev):
@@ -2526,24 +2534,40 @@ enum MeetingFinalizer {
         }
 
         // Auto-match speakers against voiceprints enrolled from earlier meetings (never overriding
-        // "You" or explicit per-meeting renames from manifest.jsonl).
+        // "You", explicit per-meeting renames, or "mark as unknown" decisions from manifest.jsonl).
+        // Clear matches are labeled; unsure ones carry the assumed name plus a `?` suggestion.
         var embBySpeaker: [String: [Float]] = [:]
         for spk in doc.speakers where !spk.isYou {
             if let emb = spk.embedding, !emb.isEmpty {
                 embBySpeaker[spk.id] = emb
             }
         }
+        var suggestions: [String: SpeakerMatchSuggestion] = [:]
         if !embBySpeaker.isEmpty {
             MeetingStore.saveSpeakerEmbeddings(embBySpeaker, in: sessionDir)
             let enrolled = SpeakerVoiceprintStore.load(root: sessionDir.deletingLastPathComponent())
-            let autoMatches = SpeakerVoiceprintStore.match(embeddings: embBySpeaker, against: enrolled)
-            for (spkId, name) in autoMatches where speakerRenames[spkId] == nil {
-                speakerRenames[spkId] = name
+            let guessable = embBySpeaker.filter { speakerRenames[$0.key] == nil && !unknownSpeakerIds.contains($0.key) }
+            let matches = SpeakerVoiceprintStore.matchDetailed(
+                embeddings: guessable, against: enrolled, sensitivity: resolvedOpts.speakerMatchSensitivity)
+            MeetingTranscriptDocument.applyMatches(
+                matches,
+                guessed: Set(guessable.keys),
+                originalLabels: Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a }),
+                renames: &speakerRenames,
+                suggestions: &suggestions)
+            for (spkId, name) in matches.confident {
                 Log.info("meeting voiceprint matched \(spkId) -> \(name)")
+            }
+            for (spkId, guess) in matches.unsure {
+                Log.info("meeting voiceprint assumed \(spkId) -> \(guess.assumedName)? (\(guess.confidencePercent)%)")
             }
         }
 
+        let presentSpeakerIds = Set(doc.speakers.map(\.id))
         doc.speakerRenames = speakerRenames
+        doc.speakerSuggestions = suggestions
+        doc.speakerMatchDecisions = Dictionary(
+            uniqueKeysWithValues: unknownSpeakerIds.filter(presentSpeakerIds.contains).map { ($0, SpeakerMatchDecision.unknown) })
         for i in doc.speakers.indices {
             if let r = speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
         }

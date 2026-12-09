@@ -547,6 +547,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.ambientUserEditApplied(sessionId: id)
             }
         }
+        store.onConfirmAmbientSpeaker = { [weak self] id, speakerId, name, addSample in
+            guard let self else { return }
+            // Confirming your own Voice ID is the same as "That's me".
+            let isSelf = SpeakerVoiceprintStore.load().contains {
+                $0.isSelfProfile && $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }
+            self.ambientController.applySpeakerEdit(
+                sessionId: id, speakerId: speakerId, name: name, markAsSelf: isSelf,
+                enrollVoiceprint: addSample
+            ) { [weak self] _ in
+                if isSelf { self?.collab.refreshSelfVoiceCard() }
+                self?.ambientUserEditApplied(sessionId: id)
+            }
+        }
+        store.onMarkAmbientSpeakerUnknown = { [weak self] id, speakerId in
+            self?.ambientController.markSpeakerUnknown(sessionId: id, speakerId: speakerId) { [weak self] _ in
+                self?.ambientUserEditApplied(sessionId: id)
+            }
+        }
         store.onToggleAmbientTurnBookmark = { [weak self] id, segmentId, start, end, quote, speakers in
             self?.ambientController.toggleTurnBookmark(
                 sessionId: id, segmentId: segmentId, start: start, end: end, quote: quote, speakerNames: speakers
@@ -901,6 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.ambientExtractOpenLoops != normalized.ambientExtractOpenLoops
             || previous.ambientAgentContext != normalized.ambientAgentContext
             || previous.ambientExcludedApps != normalized.ambientExcludedApps
+            || previous.speakerMatchSensitivity != normalized.speakerMatchSensitivity
             || previous.meetingStorageBudgetGB != normalized.meetingStorageBudgetGB
             || previous.meetingAudioRetentionDays != normalized.meetingAudioRetentionDays
             || previous.paused != normalized.paused
