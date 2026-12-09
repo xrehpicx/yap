@@ -918,15 +918,92 @@ enum AmbientAgentContextBridge {
 
 // MARK: - 4. Open Loops Pills (Home)
 
-/// Open loops as compact capsule pills that wrap straight onto Home: no card, no header.
-/// Each pill is a circle to complete, the action, and a quiet context tag (`with Bishal ·
-/// Q3 deck`). Clicking a pill opens the conversation around it; a `×` appears on hover.
+/// Open loops grouped by the conversation or meeting they were extracted from.
+struct AmbientOpenLoopGroup: Identifiable, Equatable, Sendable {
+    var id: String { sessionId }
+    let sessionId: String
+    let title: String
+    let isAmbient: Bool
+    let timeLabel: String
+    let latestDate: Date
+    let loops: [AmbientOpenLoop]
+}
+
+extension AmbientOpenLoopStore {
+    /// Groups open loops by their source conversation/meeting (`sessionId`), ordering groups
+    /// newest-first by latest spoken timestamp and items within each group chronologically.
+    /// Resolves live titles from `sessions` when available so later AI titles or user renames
+    /// appear automatically.
+    static func grouped(
+        loops: [AmbientOpenLoop],
+        sessions: [MeetingSessionRecord] = []
+    ) -> [AmbientOpenLoopGroup] {
+        guard !loops.isEmpty else { return [] }
+        let sessionById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var buckets: [String: [AmbientOpenLoop]] = [:]
+        var order: [String] = []
+        for loop in loops {
+            if buckets[loop.sessionId] == nil { order.append(loop.sessionId) }
+            buckets[loop.sessionId, default: []].append(loop)
+        }
+
+        var groups: [AmbientOpenLoopGroup] = []
+        groups.reserveCapacity(order.count)
+        for sid in order {
+            let items = (buckets[sid] ?? []).sorted { a, b in
+                if a.timestampSeconds != b.timestampSeconds {
+                    return a.timestampSeconds < b.timestampSeconds
+                }
+                return a.id < b.id
+            }
+            guard let first = items.first else { continue }
+            let rec = sessionById[sid]
+            let isAmbient: Bool
+            if let rec {
+                isAmbient = rec.isAmbient
+            } else {
+                isAmbient = first.sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased().hasPrefix("ambient")
+            }
+
+            let liveTitle = rec?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle: String
+            if let liveTitle, !liveTitle.isEmpty, !AmbientOpenLoop.isGenericTitle(liveTitle) {
+                resolvedTitle = liveTitle
+            } else if let meaningful = items.compactMap(\.meaningfulSessionTitle).first {
+                resolvedTitle = meaningful
+            } else {
+                resolvedTitle = isAmbient ? "Ambient conversation" : "Meeting"
+            }
+
+            let latestDate = items.compactMap { $0.spokenAt ?? $0.createdDate }.max() ?? .distantPast
+            let timeLabel = first.spokenTimeLabel
+            groups.append(AmbientOpenLoopGroup(
+                sessionId: sid,
+                title: resolvedTitle,
+                isAmbient: isAmbient,
+                timeLabel: timeLabel,
+                latestDate: latestDate,
+                loops: items
+            ))
+        }
+
+        return groups.sorted { a, b in
+            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
+            return a.sessionId < b.sessionId
+        }
+    }
+}
+
+/// Open loops grouped by the conversation or meeting they came from: each group shows a quiet,
+/// clickable source header above its compact capsule pills. Clicking a pill opens the conversation
+/// context popover; clicking the group header jumps straight to that conversation or meeting.
 struct HomeOpenLoopsStrip: View {
     @ObservedObject var store: AppStore
     /// Opens the loop's session at the moment the loop was said.
     let onOpenSession: (_ sessionId: String, _ timestampSeconds: Double) -> Void
 
-    /// Pills shown before the rest fold into `+N more`.
+    /// Pills shown across groups before the rest fold into `+N more`.
     static let collapsedLimit = 6
 
     @State private var expanded = false
@@ -947,23 +1024,68 @@ struct HomeOpenLoopsStrip: View {
         store.openLoops.filter { !$0.completed || completing.contains($0.id) }
     }
 
+    private var groups: [AmbientOpenLoopGroup] {
+        AmbientOpenLoopStore.grouped(loops: openItems, sessions: store.meetingSessions)
+    }
+
+    /// Slices grouped loops to `collapsedLimit` total pills when collapsed, keeping group headers intact.
+    private func visibleGroups(from allGroups: [AmbientOpenLoopGroup]) -> (groups: [AmbientOpenLoopGroup], hiddenCount: Int) {
+        guard !expanded else { return (allGroups, 0) }
+        var remaining = Self.collapsedLimit
+        var out: [AmbientOpenLoopGroup] = []
+        var total = 0
+        var shown = 0
+        for group in allGroups {
+            total += group.loops.count
+            guard remaining > 0 else { continue }
+            let slice = Array(group.loops.prefix(remaining))
+            if !slice.isEmpty {
+                out.append(AmbientOpenLoopGroup(
+                    sessionId: group.sessionId,
+                    title: group.title,
+                    isAmbient: group.isAmbient,
+                    timeLabel: group.timeLabel,
+                    latestDate: group.latestDate,
+                    loops: slice
+                ))
+                shown += slice.count
+                remaining -= slice.count
+            }
+        }
+        return (out, max(0, total - shown))
+    }
+
     var body: some View {
         let items = openItems
         if !items.isEmpty {
-            let visible = expanded ? items : Array(items.prefix(Self.collapsedLimit))
-            let hidden = items.count - visible.count
-            FlowLayout(spacing: 6) {
-                ForEach(visible) { loop in
-                    OpenLoopPill(
-                        loop: loop,
-                        isCompleting: completing.contains(loop.id),
-                        onComplete: { complete(loop) },
-                        onDismiss: { dismiss(loop) },
-                        onJump: { jump(to: loop) }
-                    )
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            let allGroups = groups
+            let sliced = visibleGroups(from: allGroups)
+            let hidden = sliced.hiddenCount
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(sliced.groups) { group in
+                    VStack(alignment: .leading, spacing: 5) {
+                        OpenLoopGroupHeader(group: group) {
+                            if let first = group.loops.first {
+                                jump(to: first)
+                            }
+                        }
+                        FlowLayout(spacing: 6) {
+                            ForEach(group.loops) { loop in
+                                OpenLoopPill(
+                                    loop: loop,
+                                    includeSessionTitle: false,
+                                    isCompleting: completing.contains(loop.id),
+                                    onComplete: { complete(loop) },
+                                    onDismiss: { dismiss(loop) },
+                                    onJump: { jump(to: loop) }
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                if hidden > 0 || expanded && items.count > Self.collapsedLimit {
+                if hidden > 0 || (expanded && items.count > Self.collapsedLimit) {
                     OpenLoopOverflowPill(label: hidden > 0 ? "+\(hidden) more" : "Show less") {
                         withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
                     }
@@ -974,7 +1096,7 @@ struct HomeOpenLoopsStrip: View {
             .padding(.bottom, 10)
             .transition(.opacity)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Open loops, \(items.count) pending")
+            .accessibilityLabel("Open loops, \(items.count) pending across \(allGroups.count) conversations")
         }
     }
 
@@ -996,6 +1118,39 @@ struct HomeOpenLoopsStrip: View {
     }
 }
 
+private struct OpenLoopGroupHeader: View {
+    let group: AmbientOpenLoopGroup
+    let onOpen: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 5) {
+                Image(systemName: group.isAmbient ? "waveform" : "person.2")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(hovering ? Palette.accent : .secondary)
+                Text(group.title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(hovering ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                Text("· \(group.timeLabel)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                if group.loops.count > 1 {
+                    Text("(\(group.loops.count))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Open \(group.isAmbient ? "conversation" : "meeting"): \(group.title)")
+    }
+}
+
 /// How one loop reads inside its pill.
 enum OpenLoopPillText {
     static let actionLimit = 44
@@ -1007,14 +1162,19 @@ enum OpenLoopPillText {
         return String(trimmed.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    /// `with Bishal · Q3 deck`: who it was with, then the topic when the session has one.
-    static func contextTag(for loop: AmbientOpenLoop) -> String? {
+    /// `with Bishal · Q3 deck`: who it was with, then the topic when shown standalone.
+    /// Pass `includeSessionTitle: false` when pills are already grouped under their conversation header.
+    static func contextTag(for loop: AmbientOpenLoop, includeSessionTitle: Bool = true) -> String? {
         var parts: [String] = []
         if let speaker = loop.withSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
             parts.append("with \(speaker)")
         }
-        if let topic = loop.topicLabel {
-            parts.append(clipped(topic, to: topicLimit))
+        if includeSessionTitle {
+            if let topic = loop.topicLabel {
+                parts.append(clipped(topic, to: topicLimit))
+            }
+        } else if let summary = loop.contextSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            parts.append(clipped(summary, to: topicLimit))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -1028,6 +1188,7 @@ enum OpenLoopPillText {
 
 private struct OpenLoopPill: View {
     let loop: AmbientOpenLoop
+    var includeSessionTitle: Bool = true
     let isCompleting: Bool
     let onComplete: () -> Void
     let onDismiss: () -> Void
@@ -1068,7 +1229,7 @@ private struct OpenLoopPill: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.88))
                         .strikethrough(isCompleting, color: .secondary)
-                    if let tag = OpenLoopPillText.contextTag(for: loop) {
+                    if let tag = OpenLoopPillText.contextTag(for: loop, includeSessionTitle: includeSessionTitle) {
                         Text(tag)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary.opacity(0.85))

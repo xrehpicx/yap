@@ -303,4 +303,52 @@ final class AmbientIntelligenceTests: XCTestCase {
         AmbientAgentContextBridge.clear(at: url)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
+
+    func testOpenLoopsGroupByConversationOrMeetingWithLiveTitlesAndChronologicalOrder() {
+        let loops = [
+            AmbientOpenLoop(
+                id: "l1", text: "Check the sounds", withSpeaker: "Hitesh",
+                sessionId: "amb-1", sessionTitle: "Ambient — Dec 9, 9:00 AM",
+                timestampSeconds: 120, createdAt: "2026-12-09T09:00:00Z", completed: false),
+            AmbientOpenLoop(
+                id: "l2", text: "Send the PR link", withSpeaker: "Mayank",
+                sessionId: "mtg-2", sessionTitle: "Sprint Review",
+                timestampSeconds: 45, createdAt: "2026-12-09T11:00:00Z", completed: false),
+            AmbientOpenLoop(
+                id: "l3", text: "Send you an account", withSpeaker: "Hitesh",
+                sessionId: "amb-1", sessionTitle: "Ambient — Dec 9, 9:00 AM",
+                timestampSeconds: 30, createdAt: "2026-12-09T09:00:00Z", completed: false),
+        ]
+        // Live session record has an updated AI title for amb-1.
+        let sessions = [
+            MeetingSessionRecord(
+                id: "amb-1", title: "Coating Application Feedback",
+                createdAt: "2026-12-09T09:00:00Z", status: .completed,
+                captureMode: .singleMic, languageMode: .auto,
+                durationSeconds: 300, speakerCount: 2, wordCount: 200,
+                asrEngine: "", diarizerEngine: "", previewText: "", directoryPath: "/tmp/amb-1",
+                isAmbient: true),
+            MeetingSessionRecord(
+                id: "mtg-2", title: "Sprint Review",
+                createdAt: "2026-12-09T11:00:00Z", status: .completed,
+                captureMode: .dualChannel, languageMode: .auto,
+                durationSeconds: 600, speakerCount: 3, wordCount: 500,
+                asrEngine: "", diarizerEngine: "", previewText: "", directoryPath: "/tmp/mtg-2",
+                isAmbient: false),
+        ]
+
+        let groups = AmbientOpenLoopStore.grouped(loops: loops, sessions: sessions)
+        XCTAssertEqual(groups.map(\.sessionId), ["mtg-2", "amb-1"], "newest conversation/meeting first")
+        XCTAssertEqual(groups[0].title, "Sprint Review")
+        XCTAssertFalse(groups[0].isAmbient)
+        XCTAssertEqual(groups[0].loops.map(\.id), ["l2"])
+
+        XCTAssertEqual(groups[1].title, "Coating Application Feedback", "prefers updated live session title")
+        XCTAssertTrue(groups[1].isAmbient)
+        XCTAssertEqual(groups[1].loops.map(\.id), ["l3", "l1"], "chronological order within a conversation")
+
+        // When grouped under a header, pills omit the repeated session title but keep speaker context.
+        XCTAssertEqual(OpenLoopPillText.contextTag(for: loops[1], includeSessionTitle: false), "with Mayank")
+        XCTAssertEqual(OpenLoopPillText.contextTag(for: loops[1], includeSessionTitle: true), "with Mayank · Sprint Review")
+    }
 }
