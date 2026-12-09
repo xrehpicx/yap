@@ -99,6 +99,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var lastSealedSessionId: String? = nil
         var lastSealedAt: Date? = nil
         var lastFinalizeError: String? = nil
+        /// Current progressive-finalization tier (`AmbientResourceGovernor`).
+        var resourceTier: AmbientResourceTier = .balanced
 
         var isCapturing: Bool {
             if case .capturingEpisode = phase { return true }
@@ -112,7 +114,25 @@ final class AmbientRecordingController: @unchecked Sendable {
         var isRunningOrFinalizing: Bool { isEnabled || isFinalizing }
     }
 
+    /// Where an ambient controller keeps its files (injectable so tests never touch real data).
+    struct Storage: Sendable {
+        var meetingsRoot: URL
+        var cuesURL: URL
+        var loopsURL: URL
+
+        init(
+            meetingsRoot: URL = MeetingStore.rootDirectory,
+            cuesURL: URL = AmbientTimelineStore.cuesURL,
+            loopsURL: URL = AmbientOpenLoopStore.defaultURL
+        ) {
+            self.meetingsRoot = meetingsRoot
+            self.cuesURL = cuesURL
+            self.loopsURL = loopsURL
+        }
+    }
+
     private let workQueue = DispatchQueue(label: "yap.ambient.controller", qos: .utility)
+    private static let workQueueKey = DispatchSpecificKey<UInt8>()
     private let router = AmbientAudioRouter()
     private let micRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)
     private let sysRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)
@@ -139,32 +159,157 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var currentRoute: AmbientAudioRouter.RouteDecision = .unavailable(reason: "")
     private var sysSilentSeconds: Double = 0
 
+    // Demand-gated system tap lifecycle (decoupled from slice cadence).
+    /// System-tap silence that closes the tap (independent of the slice silence seal).
+    static let systemTapIdleSeconds: Double = 35
+    /// Consecutive ~2 s checks with no other app outputting audio before the tap closes.
+    static let systemTapOutputStoppedChecks = 3
+    private var tapOutputStoppedChecks = 0
+    private var tapOpenedAt: Date?
+    private var tapReopenNotBefore: Date?
+    private var tapBackoffSeconds: Double = 0
+    /// Another app was outputting audio at the last ~2 s check (even if the tap couldn't open).
+    private var otherAppOutputtingAudio = false
+
+    // Resource-aware progressive finalization.
+    private var tierHysteresis: AmbientTierHysteresis?
+    private var currentTier: AmbientResourceTier = .balanced
+    private var currentOnACPower = true
+    private var recentRTF: Double?
+    private var lastJobProcessingSeconds: Double = 0
+    /// After leaving Deferred: drain the backlog with a 1× duty-cycle gap between jobs.
+    private var drainingAfterDefer = false
+    private var drainGapPending = false
+    private var agentContextCheckTicks = 0
+    /// Test seam / injection point for governor inputs (defaults to live power/thermal/load).
+    var resourceInputsProvider: (() -> AmbientResourceGovernor.Inputs)?
+
     private struct PendingSliceJob {
         let episodeToken: UUID
-        let episodeCreatedAt: Date
         let captureMode: MeetingCaptureMode
         let slice: SealedAudioSlice
         let isEpisodeStart: Bool
         /// Set by "Pin last 2m": the committed session is protected from LRU audio eviction.
         var pinOnCommit: Bool = false
+        /// Slice-local hold-to-talk dictation / TTS spans to drop from the transcript.
+        var excludedSpans: [[Double]] = []
+        var emotionTagging: Bool = false
+        var detectSounds: Bool = true
     }
 
-    // Open episode tracking (lazily materialized on disk only after a slice produces >= 2 words)
-    private var activeEpisodeIndex: Int?
-    private var activeEpisodeToken: UUID?
-    private var activeEpisodeSessionId: String?
-    private var activeEpisodeDir: URL?
-    private var activeEpisodeCreatedAt: Date?
-    private var activeEpisodeStitcher: CrossSliceSpeakerStitcher?
-    private var activeEpisodeMicSamplesCount: Int = 0
-    private var episodeMaterializedSessions: [UUID: (id: String, dir: URL, createdAt: Date, stitcher: CrossSliceSpeakerStitcher)] = [:]
-    private var forgottenEpisodeTokens: Set<UUID> = []
-    private var recentAmbientEpisodeIds: [(id: String, createdAt: Date)] = []
+    /// Audio-side state of one episode. Touched only on `ioQueue`.
+    private final class EpisodeIO: @unchecked Sendable {
+        var lockFD: Int32 = -1
+        var materialized = false
+        var spool: AmbientEpisodeSpool?
+        var gain: Float = 1
+        var gainLocked = false
+        var lastAACAt: Date?
+        var audioDisabled = false
+    }
 
-    // Out-of-process warm-TTL off-ANE worker
+    /// One ambient episode (a conversation bounded by >= 4 min quiet, Mute, Sleep, or a meeting).
+    /// Everything except `io` is touched only on `workQueue`.
+    private final class EpisodeState: @unchecked Sendable {
+        let token: UUID
+        let createdAt: Date
+        let stitcher = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+        let io = EpisodeIO()
+        /// Pre-generated so snapshots can be built before the folder exists on disk.
+        var sessionId: String?
+        var dir: URL?
+        var closed = false
+        /// Queued + in-flight slice jobs.
+        var pendingJobs = 0
+        /// Episode-relative end of the last committed slice.
+        var durationSeconds: Double = 0
+        /// Episode-relative end of the last enqueued slice.
+        var queuedEndSeconds: Double = 0
+        var captureMode: MeetingCaptureMode = .singleMic
+        var asrEngine = ""
+        var diarizerEngine = ""
+        var processingSeconds: Double = 0
+        /// User renames applied while the episode is open (authoritative over voiceprint matches).
+        var speakerRenames: [String: String] = [:]
+        var selfSpeakerIds: Set<String> = []
+        /// Explicit Save / Unsave from the UI; nil = keep what's on disk.
+        var pinnedOverride: Bool?
+        var pinOnCommit = false
+        /// Episode-relative spans when dictation / TTS was active during capture.
+        var excludedSpans: [(start: Double, end: Double)] = []
+        /// An early (first-minute) LLM title has been requested for this episode.
+        var earlyTitleRequested = false
+        var closedAt: Date?
+
+        init(token: UUID, createdAt: Date) {
+            self.token = token
+            self.createdAt = createdAt
+        }
+
+        var defaultTitle: String {
+            let f = DateFormatter()
+            f.dateFormat = "MMM d, h:mm a"
+            return "Ambient — \(f.string(from: createdAt))"
+        }
+
+        var endDate: Date { createdAt.addingTimeInterval(max(durationSeconds, queuedEndSeconds)) }
+    }
+
+    /// What one transcript write must preserve from the user (captured on `workQueue`).
+    private struct PersistPlan {
+        let snapshot: MeetingTranscriptDocument
+        let dir: URL
+        let pinnedOverride: Bool?
+        let pinOnCommit: Bool
+        let merges: [(drop: String, keep: String)]
+    }
+
+    private struct CommitPlan {
+        let episode: EpisodeState
+        let sessionId: String
+        let dir: URL
+        let title: String
+        let captureMode: MeetingCaptureMode
+        let languageMode: MeetingLanguageMode
+        let persist: PersistPlan
+        let budgetBytes: Int64
+        let maxAudioDays: Int?
+        let roomAlerts: Bool
+        let extractOpenLoops: Bool
+        let agentContext: Bool
+        let extraAlertNames: [String]
+        let requestEarlyTitle: Bool
+    }
+
+    private var episodes: [UUID: EpisodeState] = [:]
+    private var activeEpisode: EpisodeState?
+    private var activeEpisodeIndex: Int?
+    /// Forgotten episodes. Lock-backed so the audio I/O queue can check it without hopping to
+    /// `workQueue` (which could deadlock against `AmbientAgentContextBridge`'s write lock).
+    private let forgottenLock = NSLock()
+    private var forgottenTokensStorage: Set<UUID> = []
+    private func markForgotten(_ token: UUID) {
+        forgottenLock.lock(); forgottenTokensStorage.insert(token); forgottenLock.unlock()
+    }
+    private func isForgotten(_ token: UUID) -> Bool {
+        forgottenLock.lock(); defer { forgottenLock.unlock() }
+        return forgottenTokensStorage.contains(token)
+    }
+    private var didRunLaunchMaintenance = false
+
+    // Out-of-process warm-TTL off-ANE worker (guarded by `workerLock`; requests by `requestLock`).
     private var workerProcess: Process?
     private var workerStdin: FileHandle?
     private var workerStdout: FileHandle?
+    /// Bumped on every termination so an in-flight request can tell "killed on purpose"
+    /// (Forget / quit) from "worker crashed" (relaunch + retry once).
+    private var workerGeneration = 0
+    private var workerSuspended = false
+    private var suspendWatchdog: DispatchSourceTimer?
+    private var workerIdleTTLSeconds: Double = AmbientFinalizeWorker.defaultIdleTTLSeconds
+    private var workerQoS: QualityOfService = .background
+    /// Longest a dictation/TTS `SIGSTOP` may hold the worker before it is resumed anyway.
+    static let workerSuspendWatchdogSeconds: Double = 90
     private var pendingFinalizeSlices: [PendingSliceJob] = []
     private var isDrainingFinalizeQueue = false
     private var scratchDrain: [Float] = []
@@ -179,19 +324,53 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastFinalizeError: String?
     /// False in unit tests: never touches the router, mic, or system tap.
     private let hardwareEnabled: Bool
-    /// Where heavy slice finalization runs (`.background` in the app so it never competes with dictation).
-    private let finalizeQueue: DispatchQueue
+    /// Fixed queue for heavy slice finalization (tests); nil = a global queue at the tier's QoS.
+    private let finalizeQueueOverride: DispatchQueue?
+    /// Serial audio + transcript disk I/O (spool, AAC, waveform, retention, transcript writes).
+    /// `workQueue` never waits on it, so it may hop back to `workQueue` synchronously.
+    private let ioQueue: DispatchQueue
+    let storage: Storage
 
     /// Test seam: replaces the out-of-process finalizer (called on a background queue).
+    /// Bypasses committing entirely.
     var sliceFinalizerOverride: ((SealedAudioSlice) -> SliceOutcome)?
+    /// Test seam: replaces only the worker's transcription; the real stitch / commit / audio
+    /// spool path still runs. Return nil to simulate a worker failure.
+    var sliceTranscriberOverride: ((AmbientFinalizeWorker.Request, SealedAudioSlice) -> MeetingTranscriptDocument?)?
     /// Test seam: observes worker terminations with a reason (`drained`, `quit`, `forget`, …).
     var onWorkerTerminated: ((String) -> Void)?
 
-    /// Checked before VAD onset so hold-to-talk dictation / TTS never wakes Ambient.
-    var isDictationOrTTSActive: () -> Bool = { false }
+    /// Hold-to-talk dictation / TTS state, pushed from the main thread (`setDictationOrTTSActive`)
+    /// and read lock-free-ish from `workQueue` and the finalizer threads.
+    private let dictationLock = NSLock()
+    private var dictationOrTTSActive = false
+
+    var isDictationOrTTSActive: Bool {
+        dictationLock.lock(); defer { dictationLock.unlock() }
+        return dictationOrTTSActive
+    }
+
+    /// Called on dictation / TTS transitions. Suspends (`SIGSTOP`) the finalizer worker while
+    /// dictation or speech is active and resumes it afterwards (90 s safety watchdog).
+    func setDictationOrTTSActive(_ active: Bool) {
+        dictationLock.lock()
+        let changed = dictationOrTTSActive != active
+        dictationOrTTSActive = active
+        dictationLock.unlock()
+        guard changed else { return }
+        if active {
+            suspendWorkerForDictation()
+        } else {
+            resumeWorker(reason: "dictation ended")
+        }
+    }
+
     var onSnapshotChange: ((Snapshot) -> Void)?
     var onEpisodeUpdated: ((String) -> Void)?
     var onEpisodeClosedForTitle: ((MeetingTranscriptDocument, String) -> Void)?
+    /// Fired once per episode after a commit reaches `AmbientTitlePolicy.earlyTitleMinWords`
+    /// (Fast / Balanced tier, not dictating) so long conversations get a real title early.
+    var onEpisodeEarlyTitle: ((MeetingTranscriptDocument) -> Void)?
     var onAmbientAlert: ((AmbientAlertEvent) -> Void)?
     var onOpenLoopsUpdated: (([AmbientOpenLoop]) -> Void)?
     var onCuesUpdated: (([AmbientTimelineCue]) -> Void)?
@@ -209,9 +388,16 @@ final class AmbientRecordingController: @unchecked Sendable {
         snapshot.phase.isEffectivelyIdleForUpdate && snapshot.pendingSlicesCount == 0
     }
 
-    init(hardwareEnabled: Bool = true, finalizeQueue: DispatchQueue = .global(qos: .background)) {
+    init(
+        hardwareEnabled: Bool = true,
+        finalizeQueue: DispatchQueue? = nil,
+        storage: Storage = Storage()
+    ) {
         self.hardwareEnabled = hardwareEnabled
-        self.finalizeQueue = finalizeQueue
+        self.finalizeQueueOverride = finalizeQueue
+        self.storage = storage
+        self.ioQueue = DispatchQueue(label: "yap.ambient.audio-io", qos: .utility)
+        workQueue.setSpecific(key: Self.workQueueKey, value: 1)
         router.onRouteChange = { [weak self] decision in
             self?.workQueue.async {
                 self?.handleRouteChangeLocked(decision)
@@ -220,7 +406,30 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        // Never schedule work that captures `self` here: stop hardware + worker synchronously and
+        // release open episodes' locks. Leftover spools are rebuilt by the next launch's sweep.
+        let teardown = { [unowned(unsafe) self] in
+            isEnabled = false
+            snoozeTimer?.cancel()
+            drainTimer?.cancel()
+            drainTimer = nil
+            micCapture?.stop()
+            micCapture = nil
+            stopSystemTapLocked()
+            if hardwareEnabled { router.stopMonitoring() }
+            terminateWorkerLocked(reason: "quit")
+        }
+        // The last reference may be dropped by a block running on `workQueue` itself.
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {
+            teardown()
+        } else {
+            workQueue.sync(execute: teardown)
+        }
+        for ep in episodes.values {
+            ep.io.spool?.close()
+            if ep.io.lockFD >= 0, let dir = ep.dir { MeetingStore.releaseSessionLock(fd: ep.io.lockFD, in: dir) }
+            ep.io.lockFD = -1
+        }
     }
 
     func applyConfig(_ newConfig: Config) {
@@ -234,6 +443,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             if !newConfig.ambientRoomAlerts || !isEnabled {
                 roomAwareness.reset()
             }
+            evaluateResourceTierLocked()
             if isEnabled && !wasEnabled {
                 startLocked()
             } else if !isEnabled && wasEnabled {
@@ -253,6 +463,53 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    /// One-time launch maintenance (background): repairs legacy ambient transcript clocks and
+    /// rebuilds audio for episodes whose spool was left behind by a crash or quit.
+    func runLaunchMaintenance() {
+        workQueue.async { [self] in
+            guard !didRunLaunchMaintenance else { return }
+            didRunLaunchMaintenance = true
+            let root = storage.meetingsRoot
+            let sweepWorkers = hardwareEnabled
+            ioQueue.async {
+                if sweepWorkers { Self.sweepOrphanedFinalizeWorkers() }
+                AmbientLegacyClockRepair.repairAll(root: root)
+                AmbientEpisodeArchiver.sweepOrphanedSpools(root: root)
+            }
+        }
+    }
+
+    /// Kills `ambient-finalize` workers orphaned by a crashed daemon (re-parented to launchd),
+    /// including ones left `SIGSTOP`ped mid-dictation: `SIGCONT` first so `SIGTERM` is delivered.
+    static func sweepOrphanedFinalizeWorkers() {
+        let ownName = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0]).lastPathComponent
+        guard let out = runCapturing("/usr/bin/pgrep", ["-P", "1", "-f", "ambient-finalize --idle-ttl"]) else { return }
+        let me = getpid()
+        for pid in out.split(whereSeparator: \.isNewline).compactMap({ Int32($0.trimmingCharacters(in: .whitespaces)) })
+        where pid != me {
+            guard let comm = runCapturing("/bin/ps", ["-o", "comm=", "-p", "\(pid)"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                URL(fileURLWithPath: comm).lastPathComponent == ownName
+            else { continue }
+            kill(pid, SIGCONT)
+            kill(pid, SIGTERM)
+            Log.info("ambient: terminated orphaned finalizer worker \(pid)")
+        }
+    }
+
+    private static func runCapturing(_ tool: String, _ args: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: tool)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return String(data: data, encoding: .utf8)
+    }
+
     /// "Pin last 2m": seals the slice being captured right now so it lands on the timeline
     /// without waiting for silence, and protects the resulting moment from audio eviction.
     /// When nothing is being captured, pins the moment sealed in the last 2 minutes instead.
@@ -267,7 +524,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 capturingStartedAt = nil
                 handleSealedSliceLocked(tail, pinOnCommit: true)
                 publishSnapshotLocked()
-                let id = activeEpisodeSessionId
+                let id = activeEpisode?.sessionId
                 DispatchQueue.main.async { completion?(id) }
                 return
             }
@@ -276,54 +533,259 @@ final class AmbientRecordingController: @unchecked Sendable {
                       Date().timeIntervalSince(at) <= 120 else { return nil }
                 return id
             }()
-            if let recentId {
-                MeetingRetentionManager.setPinned(true, id: recentId)
-                let cb = onEpisodeUpdated
-                DispatchQueue.main.async { cb?(recentId) }
+            guard let recentId else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
             }
-            DispatchQueue.main.async { completion?(recentId) }
+            setPinnedLocked(sessionId: recentId, pinned: true) { _ in completion?(recentId) }
         }
     }
+
+    // MARK: - User edits (serialized with slice commits so open episodes never lose them)
+
+    /// Saves (pins) or un-saves an ambient session. For an open episode the choice is kept in
+    /// memory and re-applied on every later slice commit; closed sessions are updated on disk.
+    /// Saved sessions keep their whole audio (protected from LRU eviction).
+    func setPinned(sessionId: String, pinned: Bool, completion: ((MeetingTranscriptDocument?) -> Void)? = nil) {
+        workQueue.async { [self] in
+            setPinnedLocked(sessionId: sessionId, pinned: pinned, completion: completion)
+        }
+    }
+
+    private func setPinnedLocked(
+        sessionId: String, pinned: Bool, completion: ((MeetingTranscriptDocument?) -> Void)?
+    ) {
+        let root = storage.meetingsRoot
+        if let ep = episodes.values.first(where: { $0.sessionId == sessionId }) {
+            ep.pinnedOverride = pinned
+            guard let plan = persistPlanLocked(ep) else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
+            }
+            let io = ep.io
+            let cb = onEpisodeUpdated
+            ioQueue.async { [self] in
+                var doc: MeetingTranscriptDocument? = nil
+                if io.materialized, FileManager.default.fileExists(atPath: plan.dir.path) {
+                    doc = persistMergedIO(plan).doc
+                }
+                DispatchQueue.main.async {
+                    cb?(sessionId)
+                    completion?(doc)
+                }
+            }
+            return
+        }
+        let cb = onEpisodeUpdated
+        ioQueue.async {
+            let doc = MeetingRetentionManager.setPinned(pinned, id: sessionId, root: root)
+            DispatchQueue.main.async {
+                cb?(sessionId)
+                completion?(doc)
+            }
+        }
+    }
+
+    /// Renames (and optionally tags as yourself / enrolls the Voice ID of) a speaker. For an open
+    /// episode the rename lives in memory and survives every later slice commit; renaming to a
+    /// name another speaker already has merges the two in the stitcher. Closed sessions go
+    /// through `MeetingStore.renameSpeaker`.
+    func applySpeakerEdit(
+        sessionId: String,
+        speakerId: String,
+        name: String,
+        markAsSelf: Bool = false,
+        enrollVoiceprint: Bool = true,
+        completion: ((MeetingTranscriptDocument?) -> Void)? = nil
+    ) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        workQueue.async { [self] in
+            let root = storage.meetingsRoot
+            guard !clean.isEmpty else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
+            }
+            guard let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
+                let cb = onEpisodeUpdated
+                ioQueue.async {
+                    let doc = try? MeetingStore.renameSpeaker(
+                        id: sessionId, speakerId: speakerId, displayName: clean, markAsSelf: markAsSelf,
+                        enrollVoiceprint: enrollVoiceprint, root: root)
+                    DispatchQueue.main.async {
+                        cb?(sessionId)
+                        completion?(doc)
+                    }
+                }
+                return
+            }
+
+            // Resolve current labels (user renames, then voiceprint names already on disk).
+            let prior = MeetingStore.loadTranscript(in: dir)
+            let current = buildSnapshotLocked(ep)
+            func resolved(_ id: String) -> String {
+                ep.speakerRenames[id] ?? prior?.speakerRenames[id]
+                    ?? current?.speakers.first(where: { $0.id == id })?.displayName ?? id
+            }
+            let embedding = ep.stitcher.canonical[speakerId]?.centroid
+                ?? MeetingStore.loadSpeakerEmbeddings(in: dir)[speakerId]
+            var target = speakerId
+            if let other = ep.stitcher.canonical.keys.sorted().first(where: {
+                $0 != speakerId && resolved($0).caseInsensitiveCompare(clean) == .orderedSame
+            }), ep.stitcher.mergeSpeaker(drop: speakerId, into: other) {
+                target = other
+                ep.speakerRenames.removeValue(forKey: speakerId)
+                if ep.selfSpeakerIds.remove(speakerId) != nil { ep.selfSpeakerIds.insert(other) }
+            }
+            ep.speakerRenames[target] = clean
+            if markAsSelf { ep.selfSpeakerIds.insert(target) }
+
+            guard let plan = persistPlanLocked(ep) else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
+            }
+            let io = ep.io
+            let cb = onEpisodeUpdated
+            let title = ep.defaultTitle
+            ioQueue.async { [self] in
+                var doc: MeetingTranscriptDocument? = nil
+                if io.materialized, FileManager.default.fileExists(atPath: dir.path) {
+                    try? MeetingStore.appendManifestEvent(
+                        .speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
+                    doc = persistMergedIO(plan).doc
+                }
+                if enrollVoiceprint {
+                    MeetingStore.enrollRenamedSpeakerVoiceprint(
+                        name: clean, embedding: embedding, markAsSelf: markAsSelf,
+                        sourceLabel: doc?.title ?? title, meetingId: sessionId, speakerId: speakerId, root: root)
+                }
+                DispatchQueue.main.async {
+                    cb?(sessionId)
+                    completion?(doc)
+                }
+            }
+        }
+    }
+
+    /// Bookmarks / un-bookmarks one transcript turn as a saved moment (serialized with the
+    /// episode's transcript writes). Any saved moment protects the session's whole audio.
+    func toggleTurnBookmark(
+        sessionId: String,
+        segmentId: String?,
+        start: Double,
+        end: Double,
+        quote: String,
+        speakerNames: [String],
+        completion: ((_ moments: [MeetingMoment], _ isBookmarked: Bool) -> Void)? = nil
+    ) {
+        let dir = MeetingStore.sessionDirectory(id: sessionId, root: storage.meetingsRoot)
+        let cb = onEpisodeUpdated
+        workQueue.async { [self] in
+            ioQueue.async {
+                guard FileManager.default.fileExists(atPath: dir.path) else {
+                    DispatchQueue.main.async { completion?([], false) }
+                    return
+                }
+                let result = MeetingStore.toggleTurnBookmark(
+                    segmentId: segmentId, start: start, end: end, quote: quote,
+                    speakerNames: speakerNames, in: dir)
+                DispatchQueue.main.async {
+                    cb?(sessionId)
+                    completion?(result.moments, result.isBookmarked)
+                }
+            }
+        }
+    }
+
+    /// Records an LLM-generated title (`early` or `final`) in the `title.generated` sidecar,
+    /// serialized with the episode's transcript writes. A user title (`title.txt`) always wins.
+    func applyGeneratedTitle(
+        sessionId: String,
+        title: String,
+        source: MeetingTitleSource,
+        wordCount: Int,
+        completion: ((MeetingTranscriptDocument?) -> Void)? = nil
+    ) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        workQueue.async { [self] in
+            guard !clean.isEmpty else {
+                DispatchQueue.main.async { completion?(nil) }
+                return
+            }
+            let root = storage.meetingsRoot
+            let cb = onEpisodeUpdated
+            let generated = MeetingGeneratedTitle(title: clean, source: source, wordCount: wordCount)
+            if let ep = episodes.values.first(where: { $0.sessionId == sessionId }), !isForgotten(ep.token) {
+                let plan = persistPlanLocked(ep)
+                let io = ep.io
+                ioQueue.async { [self] in
+                    var doc: MeetingTranscriptDocument? = nil
+                    if let plan, io.materialized, FileManager.default.fileExists(atPath: plan.dir.path) {
+                        MeetingStore.saveGeneratedTitle(generated, in: plan.dir)
+                        doc = persistMergedIO(plan).doc
+                    }
+                    DispatchQueue.main.async {
+                        cb?(sessionId)
+                        completion?(doc)
+                    }
+                }
+                return
+            }
+            ioQueue.async {
+                let doc = MeetingStore.applyGeneratedTitle(generated, id: sessionId, root: root)
+                DispatchQueue.main.async {
+                    cb?(sessionId)
+                    completion?(doc)
+                }
+            }
+        }
+    }
+
+    // MARK: - Forget
 
     /// Permanently forgets one ambient moment: its folder, open loops, and room cues heard during it.
     func forgetSession(id: String, completion: ((Bool) -> Void)? = nil) {
         workQueue.async { [self] in
+            let storage = self.storage
             var span: ClosedRange<Date>? = nil
-            if let rec = MeetingStore.listSessions().first(where: { $0.id == id }) {
+            if let rec = MeetingStore.listSessions(root: storage.meetingsRoot, activeSessionId: "")
+                .first(where: { $0.id == id })
+            {
                 span = AmbientTimelineStore.span(of: rec)
             }
-            if activeEpisodeSessionId == id, let token = activeEpisodeToken {
-                forgottenEpisodeTokens.insert(token)
+            if let ep = activeEpisode, ep.sessionId == id {
                 stateMachine.scrubInMemoryBuffers()
+                stateMachine.breakEpisode()
                 capturingStartedAt = nil
-                activeEpisodeToken = nil
-                activeEpisodeSessionId = nil
-                activeEpisodeDir = nil
+                activeEpisode = nil
                 activeEpisodeIndex = nil
-                activeEpisodeCreatedAt = nil
-                activeEpisodeStitcher = nil
-                activeEpisodeMicSamplesCount = 0
             }
-            for (tok, mat) in episodeMaterializedSessions where mat.id == id {
-                forgottenEpisodeTokens.insert(tok)
-                episodeMaterializedSessions.removeValue(forKey: tok)
+            let doomed = episodes.values.filter { $0.sessionId == id }
+            for ep in doomed {
+                markForgotten(ep.token)
+                episodes.removeValue(forKey: ep.token)
             }
-            pendingFinalizeSlices.removeAll { forgottenEpisodeTokens.contains($0.episodeToken) }
-            recentAmbientEpisodeIds.removeAll { $0.id == id }
+            pendingFinalizeSlices.removeAll { isForgotten($0.episodeToken) }
             if lastSealedSessionId == id {
                 lastSealedSessionId = nil
                 lastSealedAt = nil
             }
-            let result = AmbientTimelineStore.forgetMoment(id: id, span: span)
             AmbientAgentContextBridge.clear()
             publishSnapshotLocked()
-            Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
-            DispatchQueue.main.async {
-                loopsCb?(result.loops)
-                cuesCb?(result.cues)
-                completion?(true)
+            ioQueue.async { [self] in
+                for ep in doomed { releaseEpisodeIO(ep) }
+                let result = AmbientTimelineStore.forgetMoment(
+                    id: id, span: span, root: storage.meetingsRoot,
+                    loopsURL: storage.loopsURL, cuesURL: storage.cuesURL)
+                // A commit that was already on this queue may have rewritten recent.md.
+                AmbientAgentContextBridge.clear()
+                Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
+                DispatchQueue.main.async {
+                    loopsCb?(result.loops)
+                    cuesCb?(result.cues)
+                    completion?(true)
+                }
             }
         }
     }
@@ -364,7 +826,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Pauses Ambient cleanly while a manual meeting or Nearby Room is active.
     func setPausedForManualMeeting(_ paused: Bool) {
-        workQueue.async { [self] in
+        let apply = { [self] in
             guard pausedForManualMeeting != paused else { return }
             pausedForManualMeeting = paused
             if paused {
@@ -375,6 +837,12 @@ final class AmbientRecordingController: @unchecked Sendable {
                 applyCurrentRouteLocked()
             }
             publishSnapshotLocked()
+        }
+        // Release Ambient's mic synchronously before a manual meeting opens the microphone.
+        if paused {
+            workQueue.sync(execute: apply)
+        } else {
+            workQueue.async(execute: apply)
         }
     }
 
@@ -405,10 +873,13 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Instant atomic privacy scrub: clears Tier 0 RAM pre-roll, cancels in-flight finalization,
     /// permanently unlinks affected ambient episodes (never `trashItem`), and cleans FTS5 index.
+    /// Time windows match any episode whose span **overlaps** the window (`end >= cutoff`).
     func forget(_ window: ForgetWindow, completion: ((Int) -> Void)? = nil) {
         workQueue.async { [self] in
+            let storage = self.storage
             // 1. Scrub RAM pre-roll & active buffers immediately.
             stateMachine.scrubInMemoryBuffers()
+            stateMachine.breakEpisode()
             roomAwareness.reset()
             AmbientAgentContextBridge.clear()
             scratchMic16.removeAll()
@@ -418,85 +889,122 @@ final class AmbientRecordingController: @unchecked Sendable {
 
             // 2. Kill any in-flight ambient finalizer worker so nothing writes back to scrubbed folders.
             terminateWorkerLocked(reason: "forget")
-            let episodeStart = activeEpisodeCreatedAt
+            var episodeStart = activeEpisode?.createdAt
             capturingStartedAt = nil
 
-            var idsToScrub: Set<String> = []
-            if let token = activeEpisodeToken {
-                forgottenEpisodeTokens.insert(token)
-                if let mat = episodeMaterializedSessions.removeValue(forKey: token) {
-                    idsToScrub.insert(mat.id)
-                }
-            }
-            if let activeId = activeEpisodeSessionId {
-                idsToScrub.insert(activeId)
-            }
-            activeEpisodeToken = nil
-            activeEpisodeSessionId = nil
-            activeEpisodeDir = nil
+            var doomed: [EpisodeState] = []
+            if let ep = activeEpisode { doomed.append(ep) }
+            activeEpisode = nil
             activeEpisodeIndex = nil
-            activeEpisodeCreatedAt = nil
-            activeEpisodeStitcher = nil
-            activeEpisodeMicSamplesCount = 0
 
-            if let windowSec = window.seconds {
-                let cutoff = Date().addingTimeInterval(-windowSec)
-                // Mark any queued in-flight draft episodes within the window as forgotten too.
-                for job in pendingFinalizeSlices where job.episodeCreatedAt >= cutoff {
-                    forgottenEpisodeTokens.insert(job.episodeToken)
+            var idsToScrub: Set<String> = []
+            let cutoff: Date? = window.seconds.map { Date().addingTimeInterval(-$0) }
+            if let cutoff {
+                for ep in episodes.values where ep.endDate >= cutoff && !doomed.contains(where: { $0 === ep }) {
+                    doomed.append(ep)
                 }
-                for (tok, mat) in episodeMaterializedSessions where mat.createdAt >= cutoff {
-                    forgottenEpisodeTokens.insert(tok)
-                    idsToScrub.insert(mat.id)
-                    episodeMaterializedSessions.removeValue(forKey: tok)
-                }
-                // Scrub in-memory tracked ambient episodes + scan disk for any recent ambient episodes.
-                for item in recentAmbientEpisodeIds where item.createdAt >= cutoff {
-                    idsToScrub.insert(item.id)
-                }
-                let iso = ISO8601DateFormatter()
-                for rec in MeetingStore.listSessions() where rec.isAmbient {
-                    if let dt = iso.date(from: rec.createdAt), dt >= cutoff {
+                // Committed ambient sessions on disk whose span reaches into the window.
+                for rec in MeetingStore.listSessions(root: storage.meetingsRoot, activeSessionId: "") where rec.isAmbient {
+                    if AmbientTimelineStore.span(of: rec).upperBound >= cutoff {
                         idsToScrub.insert(rec.id)
                     }
                 }
+            } else if doomed.isEmpty {
+                // Mute (or Sleep) already closed the episode: "current" means the one that just
+                // ended — still finalizing, or sealed within the last few minutes.
+                let target = Self.recentEpisodeTarget(
+                    pending: episodes.values.map { (token: $0.token, createdAt: $0.createdAt, closedAt: $0.closedAt, sessionId: $0.sessionId) },
+                    lastSealedSessionId: lastSealedSessionId,
+                    lastSealedAt: lastSealedAt)
+                if let token = target.token, let ep = episodes[token] {
+                    doomed.append(ep)
+                    episodeStart = ep.createdAt
+                }
+                if let sid = target.sessionId {
+                    idsToScrub.insert(sid)
+                    if episodeStart == nil,
+                       let rec = MeetingStore.listSessions(root: storage.meetingsRoot, activeSessionId: "")
+                        .first(where: { $0.id == sid })
+                    {
+                        episodeStart = AmbientTimelineStore.span(of: rec).lowerBound
+                    }
+                }
             }
-
-            pendingFinalizeSlices.removeAll { forgottenEpisodeTokens.contains($0.episodeToken) }
-            recentAmbientEpisodeIds.removeAll { idsToScrub.contains($0.id) }
-
-            for id in idsToScrub {
-                MeetingRetentionManager.permanentlyDeleteSession(id: id)
+            for ep in doomed {
+                markForgotten(ep.token)
+                episodes.removeValue(forKey: ep.token)
+                if let sid = ep.sessionId { idsToScrub.insert(sid) }
             }
-            let cutoffDate: Date? = window.seconds.map { Date().addingTimeInterval(-$0) }
-            let updatedLoops = AmbientOpenLoopStore.prune(sessionIds: idsToScrub, since: cutoffDate)
-            let updatedCues = AmbientTimelineStore.pruneCues(sessionIds: idsToScrub, since: cutoffDate ?? episodeStart)
+            pendingFinalizeSlices.removeAll { isForgotten($0.episodeToken) }
             if let last = lastSealedSessionId, idsToScrub.contains(last) {
                 lastSealedSessionId = nil
                 lastSealedAt = nil
             }
+            publishSnapshotLocked()
+
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
-            publishSnapshotLocked()
             let scrubbedCount = idsToScrub.count
-            Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
-            DispatchQueue.main.async {
-                loopsCb?(updatedLoops)
-                cuesCb?(updatedCues)
-                completion?(scrubbedCount)
+            let cueSince = cutoff ?? episodeStart
+            ioQueue.async { [self] in
+                for ep in doomed { releaseEpisodeIO(ep) }
+                for id in idsToScrub {
+                    MeetingRetentionManager.permanentlyDeleteSession(id: id, root: storage.meetingsRoot)
+                }
+                let updatedLoops = AmbientOpenLoopStore.prune(sessionIds: idsToScrub, since: cutoff, in: storage.loopsURL)
+                let updatedCues = AmbientTimelineStore.pruneCues(
+                    sessionIds: idsToScrub, since: cueSince, in: storage.cuesURL)
+                // A commit that was already queued here may have rewritten recent.md.
+                AmbientAgentContextBridge.clear()
+                Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
+                DispatchQueue.main.async {
+                    loopsCb?(updatedLoops)
+                    cuesCb?(updatedCues)
+                    completion?(scrubbedCount)
+                }
             }
         }
+    }
+
+    /// How recently an episode must have ended for "Forget current episode" to reach it once
+    /// Mute / Sleep has already closed it.
+    static let recentEpisodeForgetSeconds: TimeInterval = 5 * 60
+
+    /// Pure choice for "Forget current episode" with no open episode: the newest episode still
+    /// finalizing (or closed within the window), else the session sealed within the window.
+    static func recentEpisodeTarget(
+        pending: [(token: UUID, createdAt: Date, closedAt: Date?, sessionId: String?)],
+        lastSealedSessionId: String?,
+        lastSealedAt: Date?,
+        now: Date = Date()
+    ) -> (token: UUID?, sessionId: String?) {
+        let window = recentEpisodeForgetSeconds
+        let candidates = pending.filter { item in
+            guard let closed = item.closedAt else { return true }
+            return now.timeIntervalSince(closed) <= window
+        }
+        if let newest = candidates.max(by: { $0.createdAt < $1.createdAt }) {
+            return (newest.token, newest.sessionId)
+        }
+        if let sid = lastSealedSessionId, let at = lastSealedAt, now.timeIntervalSince(at) <= window {
+            return (nil, sid)
+        }
+        return (nil, nil)
     }
 
     // MARK: - Lifecycle Internals
 
     private func startLocked() {
+        // Crash sweep: rebuild audio for any unlocked ambient episode with a leftover spool.
+        let root = storage.meetingsRoot
+        ioQueue.async { AmbientEpisodeArchiver.sweepOrphanedSpools(root: root) }
         guard hardwareEnabled else {
             publishSnapshotLocked()
             return
         }
         router.startMonitoring()
         loadSileroIfNeededLocked()
+        evaluateResourceTierLocked(force: true)
         if !privacyMuted && !pausedForManualMeeting && !isSleeping {
             currentRoute = router.currentDecision()
             applyCurrentRouteLocked()
@@ -530,14 +1038,11 @@ final class AmbientRecordingController: @unchecked Sendable {
         pendingFinalizeSlices.count + (isDrainingFinalizeQueue ? 1 : 0)
     }
 
-    /// After a toggle-off, once every slice has committed: close the episode (title + hooks)
-    /// and release the warm worker instead of waiting for its idle TTL.
+    /// After a toggle-off, once every slice has committed: release the warm worker instead of
+    /// waiting for its idle TTL. (Episodes close themselves via `finalizeEpisodeIfDrained`.)
     private func finishDrainIfStoppedLocked() {
         guard !isEnabled, inFlightSlicesCount == 0 else { return }
-        if activeEpisodeToken != nil {
-            closeCurrentEpisodeLocked()
-        }
-        if workerProcess != nil || sliceFinalizerOverride != nil {
+        if workerProcess != nil || sliceFinalizerOverride != nil || sliceTranscriberOverride != nil {
             terminateWorkerLocked(reason: "drained")
         }
     }
@@ -591,18 +1096,26 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    /// Stops capture. With `flushOpenSlice`, the slice being captured is sealed; the episode is
+    /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         drainTimer?.cancel()
         drainTimer = nil
         micCapture?.stop()
         micCapture = nil
-        stopSystemTapLocked()
+        stopSystemTapLocked(reason: "capture stopped")
+        // Mute / Sleep / a meeting are not tap churn: reopen freely afterwards.
+        tapBackoffSeconds = 0
+        tapReopenNotBefore = nil
+        otherAppOutputtingAudio = false
         if flushOpenSlice, let tail = stateMachine.finish(trigger: .manualFlush) {
             Log.info("ambient: sealed open slice \(tail.index) on capture stop")
             handleSealedSliceLocked(tail)
         }
         capturingStartedAt = nil
         stateMachine.scrubInMemoryBuffers()
+        stateMachine.breakEpisode()
+        closeActiveEpisodeLocked()
         scratchMic16.removeAll()
         scratchSys16.removeAll()
     }
@@ -622,7 +1135,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func drainTickLocked() {
         guard isEnabled, !privacyMuted, !pausedForManualMeeting, !isSleeping else { return }
 
-        // Demand-gated system audio tap check every ~2 s (8 ticks).
+        // Demand-gated system audio tap check + resource tier every ~2 s (8 ticks).
         tapCheckTicks += 1
         if tapCheckTicks % 8 == 0 {
             updateDemandGatedSystemTapLocked()
@@ -642,17 +1155,11 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
 
         let chunkN = TwoStageSpeechGate.chunkSamples
-        let suppressOnset = isDictationOrTTSActive()
+        let suppressOnset = isDictationOrTTSActive
 
         while scratchMic16.count >= chunkN {
             let micChunk = Array(scratchMic16.prefix(chunkN))
             scratchMic16.removeFirst(chunkN)
-
-            if config.ambientRoomAlerts && !suppressOnset,
-               let alert = roomAwareness.ingestLiveMicChunk(micChunk)
-            {
-                emitAlertLocked(alert)
-            }
 
             let sysChunk: [Float]?
             if tapCaptureStorage != nil, scratchSys16.count >= chunkN {
@@ -664,85 +1171,195 @@ final class AmbientRecordingController: @unchecked Sendable {
 
             let dMic = gateMic.analyzeDSP(micChunk)
             let dSys = sysChunk.map { gateSys.analyzeDSP($0) }
-            if let dSys {
-                if dSys.isSpeech {
-                    sysSilentSeconds = 0
-                } else {
-                    sysSilentSeconds += Double(chunkN) / 16_000.0
-                    if sysSilentSeconds >= AmbientSliceConfig.default.silenceSliceSeconds {
-                        stopSystemTapLocked()
-                    }
+            processChunkLocked(
+                micChunk: micChunk, sysChunk: sysChunk,
+                micAwake: dMic.stage1Awake, micSpeech: dMic.isSpeech,
+                sysSpeech: dSys?.isSpeech, suppressOnset: suppressOnset)
+        }
+
+        // Close the episode once the room has been quiet for the episode gap (4 min).
+        if stateMachine.state == .idle, activeEpisode != nil,
+           let quiet = stateMachine.secondsSinceLastSeal, quiet >= stateMachine.config.episodeGapSeconds
+        {
+            closeActiveEpisodeLocked()
+            publishSnapshotLocked()
+        }
+
+        if tapCheckTicks % 8 == 0 {
+            evaluateResourceTierLocked()
+        }
+        // recent.md expires after 15 min of quiet (checked every ~30 s off the drain path).
+        agentContextCheckTicks += 1
+        if agentContextCheckTicks >= 120 {
+            agentContextCheckTicks = 0
+            if config.ambientAgentContext {
+                ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
+            }
+        }
+    }
+
+    /// One 256 ms chunk through room alerts, the system-tap idle clock, and the slice state
+    /// machine. Only **mic** speech wakes or holds a slice open: system audio (a YouTube video,
+    /// a call's far end) never starts or extends an ambient conversation on its own.
+    private func processChunkLocked(
+        micChunk: [Float],
+        sysChunk: [Float]?,
+        micAwake: Bool,
+        micSpeech: Bool,
+        sysSpeech: Bool?,
+        suppressOnset: Bool
+    ) {
+        let chunkSeconds = Double(micChunk.count) / 16_000.0
+        // Live room alerts are noise while the Mac itself is playing audio (speakers bleed
+        // into the mic), so they're suppressed while the system tap is open.
+        let systemAudioPlaying = tapCaptureStorage != nil || otherAppOutputtingAudio
+        if config.ambientRoomAlerts && !suppressOnset && !systemAudioPlaying,
+           let alert = roomAwareness.ingestLiveMicChunk(micChunk)
+        {
+            emitAlertLocked(alert, sessionId: activeEpisode?.sessionId)
+        }
+
+        if let sysSpeech {
+            if sysSpeech {
+                sysSilentSeconds = 0
+            } else {
+                sysSilentSeconds += chunkSeconds
+                if sysSilentSeconds >= Self.systemTapIdleSeconds {
+                    stopSystemTapLocked(reason: "idle")
                 }
             }
+        }
 
-            let awake = dMic.stage1Awake || (dSys?.stage1Awake ?? false)
-            var speech = dMic.isSpeech || (dSys?.isSpeech ?? false)
-            if suppressOnset && stateMachine.state == .idle {
-                speech = false
-            }
+        var speech = micSpeech
+        if suppressOnset && stateMachine.state == .idle {
+            speech = false
+        }
+        // Hold-to-talk dictation / TTS inside an open slice: remember the span so it never
+        // leaks into the ambient transcript (or double-counts in Vibes).
+        if suppressOnset && stateMachine.state == .active, let ep = activeEpisode {
+            recordExcludedSpan(
+                ep, start: stateMachine.episodeElapsedSeconds,
+                end: stateMachine.episodeElapsedSeconds + chunkSeconds)
+        }
 
-            let wasIdle = stateMachine.state == .idle
-            let sealed = stateMachine.ingest(
-                primary: micChunk,
-                secondaryMic: sysChunk,
-                stage1Awake: awake,
-                isSpeech: speech
-            )
-            if wasIdle && stateMachine.state == .active {
-                ensureActiveEpisodeLocked()
-                capturingStartedAt = Date()
-                publishSnapshotLocked()
+        let wasIdle = stateMachine.state == .idle
+        let sealed = stateMachine.ingest(
+            primary: micChunk,
+            secondaryMic: sysChunk,
+            stage1Awake: micAwake,
+            isSpeech: speech
+        )
+        // Dictated words must never become the next episode's pre-roll.
+        if suppressOnset && stateMachine.state == .idle {
+            stateMachine.clearPreRoll()
+        }
+        if wasIdle && stateMachine.state == .active {
+            if let idx = activeEpisodeIndex, idx != stateMachine.episodeIndex {
+                closeActiveEpisodeLocked()
             }
-            if let sealed {
-                if stateMachine.state == .idle { capturingStartedAt = nil }
-                Log.info("ambient: sealed slice \(sealed.index) (\(sealed.trigger.rawValue), \(String(format: "%.1f", sealed.endSeconds - sealed.startSeconds)) s)")
-                handleSealedSliceLocked(sealed)
-                publishSnapshotLocked()
+            ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
+            capturingStartedAt = Date()
+            publishSnapshotLocked()
+        }
+        if let sealed {
+            if stateMachine.state == .idle { capturingStartedAt = nil }
+            Log.info("ambient: sealed slice \(sealed.index) (\(sealed.trigger.rawValue), \(String(format: "%.1f", sealed.endSeconds - sealed.startSeconds)) s)")
+            handleSealedSliceLocked(sealed)
+            publishSnapshotLocked()
+        }
+    }
+
+    /// Test seam: runs synthetic chunks through the live per-chunk path (VAD flags supplied).
+    func ingestLiveChunksForTesting(
+        _ chunks: [(samples: [Float], speech: Bool)],
+        dictationActive: Bool = false
+    ) {
+        workQueue.async { [self] in
+            for c in chunks {
+                processChunkLocked(
+                    micChunk: c.samples, sysChunk: nil, micAwake: c.speech, micSpeech: c.speech,
+                    sysSpeech: nil, suppressOnset: dictationActive)
             }
+        }
+    }
+
+    /// Test seam: applies a resource cadence to the live state machine.
+    func applyCadenceForTesting(_ tier: AmbientResourceTier) {
+        workQueue.sync { stateMachine.applyCadence(AmbientCadence.forTier(tier)) }
+    }
+
+    private func recordExcludedSpan(_ ep: EpisodeState, start: Double, end: Double) {
+        if let last = ep.excludedSpans.last, start - last.end <= 0.3 {
+            ep.excludedSpans[ep.excludedSpans.count - 1].end = max(last.end, end)
+        } else {
+            ep.excludedSpans.append((start, end))
         }
     }
 
     private func updateDemandGatedSystemTapLocked() {
         guard #available(macOS 14.2, *) else { return }
-        var excluded = CoreAudioProcessTapCapture.excludedMediaBundleIDs
-        for appId in config.ambientExcludedApps where !appId.isEmpty {
-            excluded.insert(appId)
-        }
+        let userExcluded = Set(config.ambientExcludedApps.filter { !$0.isEmpty })
+        let excluded = CoreAudioProcessTapCapture.excludedMediaBundleIDs.union(userExcluded)
         let otherAudioActive = CoreAudioProcessTapCapture.isAnyOtherProcessOutputtingAudio(excludingBundleIDs: excluded)
-        if otherAudioActive && tapCaptureStorage == nil {
-            let tap = CoreAudioProcessTapCapture(ringBuffer: sysRing, excludeMediaApps: true)
-            if (try? tap.start()) != nil {
-                tapCaptureStorage = tap
-                sysSilentSeconds = 0
-                Log.info("ambient: opened demand-gated system audio tap")
+        otherAppOutputtingAudio = otherAudioActive
+        if tapCaptureStorage != nil {
+            // Output stopped for ~6 s: close now instead of waiting out the silence timer.
+            tapOutputStoppedChecks = otherAudioActive ? 0 : tapOutputStoppedChecks + 1
+            if tapOutputStoppedChecks >= Self.systemTapOutputStoppedChecks {
+                stopSystemTapLocked(reason: "output stopped")
             }
+            return
+        }
+        guard otherAudioActive else { return }
+        if let notBefore = tapReopenNotBefore, Date() < notBefore { return }
+        let tap = CoreAudioProcessTapCapture(
+            ringBuffer: sysRing, excludeMediaApps: true, additionalExcludedBundleIDs: userExcluded)
+        if (try? tap.start()) != nil {
+            tapCaptureStorage = tap
+            sysSilentSeconds = 0
+            tapOutputStoppedChecks = 0
+            tapOpenedAt = Date()
+            Log.info("ambient: opened demand-gated system audio tap")
         }
     }
 
-    private func stopSystemTapLocked() {
+    /// Next reopen delay after a tap closes: a tap that stayed open < 90 s backs off
+    /// exponentially (10 s → 160 s) so silent / excluded output can't cycle it every minute.
+    static func nextTapBackoff(previous: Double, openSeconds: Double) -> Double {
+        guard openSeconds < 90 else { return 0 }
+        return previous <= 0 ? 10 : min(160, previous * 2)
+    }
+
+    private func stopSystemTapLocked(reason: String = "stopped") {
         if #available(macOS 14.2, *), let tap = tapCaptureStorage as? CoreAudioProcessTapCapture {
             tap.stop()
             tapCaptureStorage = nil
             scratchSys16.removeAll()
             sysSilentSeconds = 0
-            Log.info("ambient: closed idle system audio tap")
+            tapOutputStoppedChecks = 0
+            let openFor = tapOpenedAt.map { Date().timeIntervalSince($0) } ?? 0
+            tapOpenedAt = nil
+            tapBackoffSeconds = Self.nextTapBackoff(previous: tapBackoffSeconds, openSeconds: openFor)
+            tapReopenNotBefore = tapBackoffSeconds > 0 ? Date().addingTimeInterval(tapBackoffSeconds) : nil
+            Log.info("ambient: closed system audio tap (\(reason); reopen backoff \(Int(tapBackoffSeconds)) s)")
         }
     }
 
     /// Starts an in-memory draft episode without creating any folder in `Meetings/`.
-    /// A real session folder is materialized lazily in `processSliceJob` only after a slice
-    /// produces at least 2 real transcribed words — preventing empty `[Recover]` rows.
-    private func ensureActiveEpisodeLocked() {
-        if activeEpisodeToken != nil { return }
-        activeEpisodeToken = UUID()
-        activeEpisodeCreatedAt = Date()
-        activeEpisodeStitcher = CrossSliceSpeakerStitcher()
-        activeEpisodeMicSamplesCount = 0
+    /// A real session folder is materialized lazily only after a slice produces at least
+    /// 2 real transcribed words — preventing empty `[Recover]` rows.
+    @discardableResult
+    private func ensureActiveEpisodeLocked(createdAt: Date) -> EpisodeState {
+        if let ep = activeEpisode { return ep }
+        let ep = EpisodeState(token: UUID(), createdAt: createdAt)
+        episodes[ep.token] = ep
+        activeEpisode = ep
+        return ep
     }
 
     /// Fires the live HUD alert and persists a lightweight cue on the Ambient Timeline.
-    private func emitAlertLocked(_ alert: AmbientAlertEvent) {
-        let cues = AmbientTimelineStore.recordCue(alert, sessionId: activeEpisodeSessionId)
+    private func emitAlertLocked(_ alert: AmbientAlertEvent, sessionId: String?) {
+        let cues = AmbientTimelineStore.recordCue(alert, sessionId: sessionId, in: storage.cuesURL)
         let alertCb = onAmbientAlert
         let cuesCb = onCuesUpdated
         DispatchQueue.main.async {
@@ -752,36 +1369,81 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     /// Test seam: feeds a sealed slice as if the VAD had just closed it.
-    func ingestSealedSliceForTesting(_ slice: SealedAudioSlice) {
+    func ingestSealedSliceForTesting(_ slice: SealedAudioSlice, pinOnCommit: Bool = false) {
         workQueue.async { [self] in
-            handleSealedSliceLocked(slice)
+            handleSealedSliceLocked(slice, pinOnCommit: pinOnCommit)
             publishSnapshotLocked()
         }
     }
 
-    private func handleSealedSliceLocked(_ slice: SealedAudioSlice, pinOnCommit: Bool = false) {
-        let isNewEpisode = (activeEpisodeIndex != nil && activeEpisodeIndex != slice.episodeIndex)
-        if isNewEpisode {
-            closeCurrentEpisodeLocked()
+    /// Test seam: closes the open episode as if Mute / Sleep / a 4-minute gap had happened.
+    func closeEpisodeForTesting() {
+        workQueue.async { [self] in
+            stateMachine.breakEpisode()
+            closeActiveEpisodeLocked()
+            publishSnapshotLocked()
         }
-        ensureActiveEpisodeLocked()
+    }
+
+    /// Test seam: blocks until no slice job is queued or in flight and the audio I/O queue is idle.
+    @discardableResult
+    func waitUntilQuiescentForTesting(timeout: TimeInterval = 10) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let busy = workQueue.sync { inFlightSlicesCount > 0 }
+            if !busy {
+                ioQueue.sync {}
+                let stillBusy = workQueue.sync { inFlightSlicesCount > 0 }
+                if !stillBusy {
+                    ioQueue.sync {}
+                    return true
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
+    }
+
+    private func handleSealedSliceLocked(_ slice: SealedAudioSlice, pinOnCommit: Bool = false) {
+        if let idx = activeEpisodeIndex, idx != slice.episodeIndex {
+            closeActiveEpisodeLocked()
+        }
+        let ep = ensureActiveEpisodeLocked(
+            createdAt: Date().addingTimeInterval(-slice.episodeRelativeEndSeconds))
         activeEpisodeIndex = slice.episodeIndex
 
-        guard let token = activeEpisodeToken else { return }
+        let relStart = slice.episodeRelativeStartSeconds
+        let relEnd = slice.episodeRelativeEndSeconds
+        let localSpans: [[Double]] = ep.excludedSpans.compactMap { span in
+            let lo = max(0, span.start - relStart)
+            let hi = min(relEnd - relStart, span.end - relStart)
+            return hi > lo ? [lo, hi] : nil
+        }
         let job = PendingSliceJob(
-            episodeToken: token,
-            episodeCreatedAt: activeEpisodeCreatedAt ?? Date(),
+            episodeToken: ep.token,
             captureMode: tapCaptureStorage != nil ? .dualChannel : .singleMic,
             slice: slice,
-            isEpisodeStart: activeEpisodeMicSamplesCount == 0,
-            pinOnCommit: pinOnCommit
+            isEpisodeStart: ep.queuedEndSeconds == 0,
+            pinOnCommit: pinOnCommit,
+            excludedSpans: localSpans,
+            emotionTagging: config.meetingEmotionHeatmap,
+            detectSounds: true
         )
         pendingFinalizeSlices.append(job)
-        activeEpisodeMicSamplesCount += slice.primarySamples.count
+        ep.pendingJobs += 1
+        ep.queuedEndSeconds = max(ep.queuedEndSeconds, relEnd)
 
-        // Respect battery/thermal governor before dispatching heavy off-ANE work.
+        // Disk safety: cap one episode's spool at ~3 h, then start a fresh episode.
+        if relEnd >= AmbientEpisodeSpool.maxSpoolSeconds {
+            Log.info("ambient: episode reached the 3 h spool cap; starting a new episode")
+            stateMachine.breakEpisode()
+            closeActiveEpisodeLocked()
+        }
+
+        // Respect the resource governor before dispatching heavy off-ANE work.
+        evaluateResourceTierLocked()
         if shouldDeferFinalization() {
-            Log.info("ambient: deferring slice \(slice.index) finalization due to thermal/low-power state")
+            Log.info("ambient: deferring slice \(slice.index) finalization (resource tier: Deferred)")
             publishSnapshotLocked()
             return
         }
@@ -789,30 +1451,131 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     private func shouldDeferFinalization() -> Bool {
-        guard config.ambientDeferOnBatteryThermal else { return false }
-        let thermal = ProcessInfo.processInfo.thermalState
-        return thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled
+        currentTier == .deferred
+    }
+
+    // MARK: - Resource governor
+
+    private func liveResourceInputs() -> AmbientResourceGovernor.Inputs {
+        if let provider = resourceInputsProvider { return provider() }
+        guard hardwareEnabled else { return .nominal }
+        let monitor = AmbientPowerMonitor.shared
+        return AmbientResourceGovernor.Inputs(
+            onACPower: monitor.onACPower,
+            batteryPercent: monitor.batteryPercent,
+            thermal: ProcessInfo.processInfo.thermalState,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            normalizedLoad: AmbientResourceGovernor.currentNormalizedLoad())
+    }
+
+    /// Re-decides the tier (instant downgrade, 60 s upgrade) and applies its cadence.
+    private func evaluateResourceTierLocked(force: Bool = false, now: Date = Date()) {
+        var inputs = liveResourceInputs()
+        inputs.backlog = pendingFinalizeSlices.count
+        inputs.jobRTF = recentRTF
+        inputs.allowDeferral = config.ambientDeferOnBatteryThermal
+        let decided = AmbientResourceGovernor.decide(inputs)
+        let previous = currentTier
+        let next: AmbientResourceTier
+        if tierHysteresis == nil {
+            tierHysteresis = AmbientTierHysteresis(initial: decided)
+            next = decided
+        } else {
+            next = tierHysteresis!.update(decided: decided, now: now)
+        }
+        currentTier = next
+        let powerChanged = currentOnACPower != inputs.onACPower
+        currentOnACPower = inputs.onACPower
+        guard force || next != previous || powerChanged else { return }
+        let cadence = AmbientCadence.forTier(next, onACPower: inputs.onACPower)
+        stateMachine.applyCadence(cadence)
+        workerLock.lock()
+        workerIdleTTLSeconds = cadence.workerIdleTTLSeconds
+        workerQoS = cadence.qos == .utility ? .utility : .background
+        workerLock.unlock()
+        if next != previous {
+            Log.info("ambient: resource tier \(previous.label) → \(next.label)")
+            if previous == .deferred, !pendingFinalizeSlices.isEmpty {
+                drainingAfterDefer = true
+                drainFinalizeQueueLocked()
+            }
+            publishSnapshotLocked()
+        }
+    }
+
+    /// Test seam: re-runs the governor now (with `resourceInputsProvider`).
+    func evaluateResourceTierForTesting(now: Date = Date()) -> AmbientResourceTier {
+        workQueue.sync {
+            evaluateResourceTierLocked(now: now)
+            return currentTier
+        }
     }
 
     private func drainFinalizeQueueLocked() {
-        guard !isDrainingFinalizeQueue, !pendingFinalizeSlices.isEmpty else { return }
+        guard !isDrainingFinalizeQueue, !drainGapPending, !pendingFinalizeSlices.isEmpty else { return }
         guard !shouldDeferFinalization() else { return }
         isDrainingFinalizeQueue = true
         let job = pendingFinalizeSlices.removeFirst()
         publishSnapshotLocked()
 
-        finalizeQueue.async { [weak self] in
+        let queue = finalizeQueueOverride
+            ?? DispatchQueue.global(qos: AmbientCadence.forTier(currentTier).qos)
+        queue.async { [weak self] in
             guard let self else { return }
+            let started = Date()
             let outcome = self.processSliceJob(job)
+            let elapsed = Date().timeIntervalSince(started)
             self.workQueue.async {
                 self.isDrainingFinalizeQueue = false
                 // A Forget that killed the worker mid-slice is not a transcription failure.
-                let resolved = self.forgottenEpisodeTokens.contains(job.episodeToken) ? .forgotten : outcome
+                let resolved = self.isForgotten(job.episodeToken) ? .forgotten : outcome
                 self.recordOutcomeLocked(resolved, slice: job.slice)
-                self.drainFinalizeQueueLocked()
+                self.recordJobTimingLocked(outcome: resolved, slice: job.slice, elapsed: elapsed)
+                if let ep = self.episodes[job.episodeToken] {
+                    ep.pendingJobs = max(0, ep.pendingJobs - 1)
+                    self.finalizeEpisodeIfDrained(job.episodeToken)
+                }
+                self.scheduleNextDrainLocked()
                 self.finishDrainIfStoppedLocked()
                 self.publishSnapshotLocked()
             }
+        }
+    }
+
+    private func recordJobTimingLocked(outcome: SliceOutcome, slice: SealedAudioSlice, elapsed: Double) {
+        switch outcome {
+        case .committed, .discarded:
+            lastJobProcessingSeconds = elapsed
+            let audio = max(1, slice.endSeconds - slice.startSeconds)
+            let rtf = elapsed / audio
+            recentRTF = recentRTF.map { 0.5 * $0 + 0.5 * rtf } ?? rtf
+        case .failed, .forgotten:
+            break
+        }
+    }
+
+    /// Draining a post-Deferred backlog leaves a 1× duty-cycle gap (idle as long as the last
+    /// job ran) between jobs so the Mac cools down instead of pinning a core for minutes.
+    private func scheduleNextDrainLocked() {
+        guard drainingAfterDefer else {
+            drainFinalizeQueueLocked()
+            return
+        }
+        guard !pendingFinalizeSlices.isEmpty else {
+            drainingAfterDefer = false
+            return
+        }
+        let gap = min(120, max(0, lastJobProcessingSeconds))
+        guard gap > 0.05 else {
+            drainFinalizeQueueLocked()
+            return
+        }
+        drainGapPending = true
+        workQueue.asyncAfter(deadline: .now() + gap) { [weak self] in
+            guard let self else { return }
+            self.drainGapPending = false
+            self.drainFinalizeQueueLocked()
+            self.publishSnapshotLocked()
         }
     }
 
@@ -833,9 +1596,55 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
+    // MARK: - Slice commit (finalizeQueue → workQueue stitch → ioQueue disk)
+
     private func processSliceJob(_ job: PendingSliceJob) -> SliceOutcome {
         if let override = sliceFinalizerOverride {
             return override(job.slice)
+        }
+        let sliceDoc: MeetingTranscriptDocument
+        switch transcribeSlice(job) {
+        case .success(let doc): sliceDoc = doc
+        case .failure(let reason): return .failed(reason.message)
+        }
+
+        // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
+        let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+        guard sliceWords >= 2 else { return .discarded(words: sliceWords) }
+
+        // Only stitch + snapshot on workQueue; every disk write happens on ioQueue.
+        guard let plan = workQueue.sync(execute: { commitSliceLocked(job, sliceDoc: sliceDoc) }) else {
+            return .forgotten
+        }
+        return ioQueue.sync { performCommitIO(plan, job: job) }
+    }
+
+    private struct SliceFailure: Error {
+        let message: String
+    }
+
+    private func transcribeSlice(_ job: PendingSliceJob) -> Result<MeetingTranscriptDocument, SliceFailure> {
+        func request(dir: String, mic: String, sys: String?) -> AmbientFinalizeWorker.Request {
+            AmbientFinalizeWorker.Request(
+                sessionDir: dir,
+                sliceIndex: job.slice.index,
+                startSeconds: job.slice.startSeconds,
+                endSeconds: job.slice.endSeconds,
+                overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
+                micPath: mic,
+                sysPath: sys,
+                isDualChannel: sys != nil,
+                emotionTagging: job.emotionTagging,
+                detectSounds: job.detectSounds,
+                excludedSpans: job.excludedSpans
+            )
+        }
+        if let override = sliceTranscriberOverride {
+            let hasSys = !(job.slice.secondaryMicSamples ?? []).isEmpty
+            guard let doc = override(request(dir: "", mic: "", sys: hasSys ? "" : nil), job.slice) else {
+                return .failure(SliceFailure(message: "finalizer returned no transcript"))
+            }
+            return .success(doc)
         }
         // Stage temporary slice WAVs in /tmp so noise / <2-word slices never create a
         // phantom `Meetings/<id>/` directory that shows up as `[Recover] 00:00 · 0 speakers`.
@@ -846,7 +1655,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         let micURL = tmpDir.appendingPathComponent("mic.wav")
         guard let micWav = try? PCM16WAVFile(creating: micURL, sampleRate: 16_000) else {
-            return .failed("could not stage slice audio")
+            return .failure(SliceFailure(message: "could not stage slice audio"))
         }
         try? micWav.append(floats: job.slice.primarySamples)
         micWav.close(sync: true)
@@ -861,226 +1670,452 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
 
-        let req = AmbientFinalizeWorker.Request(
-            sessionDir: tmpDir.path,
-            sliceIndex: job.slice.index,
-            startSeconds: job.slice.startSeconds,
-            endSeconds: job.slice.endSeconds,
-            overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
-            micPath: micURL.path,
-            sysPath: sysPath,
-            isDualChannel: sysPath != nil
-        )
-        guard let resp = sendToAmbientWorker(req) else {
-            return .failed("finalizer worker unavailable")
+        guard let resp = sendToAmbientWorker(request(dir: tmpDir.path, mic: micURL.path, sys: sysPath)) else {
+            return .failure(SliceFailure(message: "finalizer worker unavailable"))
         }
         guard resp.ok, let sliceDoc = resp.document else {
-            return .failed(resp.error ?? "finalizer returned no transcript")
+            return .failure(SliceFailure(message: resp.error ?? "finalizer returned no transcript"))
         }
+        return .success(sliceDoc)
+    }
 
-        // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
-        let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
-        guard sliceWords >= 2 else { return .discarded(words: sliceWords) }
+    /// workQueue: stitch the slice onto its episode and snapshot the document. No disk I/O.
+    private func commitSliceLocked(_ job: PendingSliceJob, sliceDoc: MeetingTranscriptDocument) -> CommitPlan? {
+        guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken] else {
+            return nil
+        }
+        if ep.sessionId == nil {
+            let id = UUID().uuidString.lowercased()
+            ep.sessionId = id
+            ep.dir = MeetingStore.sessionDirectory(id: id, root: storage.meetingsRoot)
+        }
+        guard let sid = ep.sessionId, let dir = ep.dir else { return nil }
 
-        return workQueue.sync { () -> SliceOutcome in
-            // Respect privacy Forget if scrubbed while the slice was finalizing.
-            guard !forgottenEpisodeTokens.contains(job.episodeToken) else { return .forgotten }
+        // Zero-anchored episode clock: the stitcher, transcript and audio spool all agree.
+        let mergesBefore = ep.stitcher.mergeLog.count
+        ep.stitcher.ingestSlice(
+            sliceIndex: job.slice.index,
+            sliceStartSeconds: job.slice.episodeRelativeStartSeconds,
+            sliceEndSeconds: job.slice.episodeRelativeEndSeconds,
+            overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
+            doc: sliceDoc
+        )
+        // Light post-commit consolidation heals early over-splits while the episode is open;
+        // two speakers the user named differently are never folded together.
+        ep.stitcher.lightConsolidate { a, b in
+            guard let ra = ep.speakerRenames[a], let rb = ep.speakerRenames[b] else { return true }
+            return ra.caseInsensitiveCompare(rb) == .orderedSame
+        }
+        let merges = Array(ep.stitcher.mergeLog[mergesBefore...])
+        for (drop, keep) in merges {
+            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
+                ep.speakerRenames[keep] = r
+            }
+            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+        }
+        ep.durationSeconds = max(ep.durationSeconds, job.slice.episodeRelativeEndSeconds)
+        if !(job.slice.secondaryMicSamples ?? []).isEmpty { ep.captureMode = .dualChannel }
+        if !sliceDoc.metrics.asrEngine.isEmpty { ep.asrEngine = sliceDoc.metrics.asrEngine }
+        if !sliceDoc.metrics.diarizerEngine.isEmpty { ep.diarizerEngine = sliceDoc.metrics.diarizerEngine }
+        ep.processingSeconds += sliceDoc.metrics.processingSeconds
+        if job.pinOnCommit { ep.pinOnCommit = true }
 
-            let sessionId: String
-            let sDir: URL
-            let createdAt: Date
-            let stitcher: CrossSliceSpeakerStitcher
+        let words = ep.stitcher.committedSegments.reduce(0) {
+            $0 + $1.text.split(whereSeparator: \.isWhitespace).count
+        }
+        let requestEarlyTitle = onEpisodeEarlyTitle != nil && AmbientTitlePolicy.shouldRequestEarlyTitle(
+            alreadyRequested: ep.earlyTitleRequested, wordCount: words,
+            tier: currentTier, dictating: isDictationOrTTSActive)
+        if requestEarlyTitle { ep.earlyTitleRequested = true }
 
-            if let existing = episodeMaterializedSessions[job.episodeToken] {
-                guard FileManager.default.fileExists(atPath: existing.dir.path) else { return .forgotten }
-                sessionId = existing.id
-                sDir = existing.dir
-                createdAt = existing.createdAt
-                stitcher = existing.stitcher
-            } else {
-                let f = DateFormatter()
-                f.dateFormat = "MMM d, h:mm a"
-                let title = "Ambient — \(f.string(from: job.episodeCreatedAt))"
-                guard let created = try? MeetingStore.createSession(
-                    title: title,
-                    captureMode: sysPath != nil ? .dualChannel : job.captureMode,
-                    languageMode: config.meetingLanguage
-                ) else { return .failed("could not create session folder") }
-                let st = (activeEpisodeToken == job.episodeToken ? activeEpisodeStitcher : nil) ?? CrossSliceSpeakerStitcher()
-                sessionId = created.id
-                sDir = created.directory
-                createdAt = job.episodeCreatedAt
-                stitcher = st
-                episodeMaterializedSessions[job.episodeToken] = (id: sessionId, dir: sDir, createdAt: createdAt, stitcher: stitcher)
-                recentAmbientEpisodeIds.append((sessionId, createdAt))
-                if activeEpisodeToken == job.episodeToken {
-                    activeEpisodeSessionId = sessionId
-                    activeEpisodeDir = sDir
-                    activeEpisodeStitcher = stitcher
+        guard let persist = persistPlanLocked(ep, merges: merges) else { return nil }
+        var names: [String] = []
+        let fallbackName = config.resolvedCollabDisplayName
+        if !fallbackName.isEmpty { names.append(fallbackName) }
+        if !config.ambientAlertNames.isEmpty { names.append(config.ambientAlertNames) }
+        return CommitPlan(
+            episode: ep,
+            sessionId: sid,
+            dir: dir,
+            title: ep.defaultTitle,
+            captureMode: ep.captureMode,
+            languageMode: config.meetingLanguage,
+            persist: persist,
+            budgetBytes: Int64(max(0.5, config.meetingStorageBudgetGB) * 1024 * 1024 * 1024),
+            maxAudioDays: config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil,
+            roomAlerts: config.ambientRoomAlerts,
+            extractOpenLoops: config.ambientExtractOpenLoops,
+            agentContext: config.ambientAgentContext,
+            extraAlertNames: names,
+            requestEarlyTitle: requestEarlyTitle
+        )
+    }
+
+    /// workQueue: the in-memory episode document (stitcher + user edits), episode-relative times.
+    private func buildSnapshotLocked(_ ep: EpisodeState) -> MeetingTranscriptDocument? {
+        guard let sid = ep.sessionId else { return nil }
+        let iso = ISO8601DateFormatter()
+        var doc = ep.stitcher.buildDocument(
+            id: sid,
+            title: ep.defaultTitle,
+            createdAt: iso.string(from: ep.createdAt),
+            endedAt: nil,
+            captureMode: ep.captureMode,
+            languageMode: config.meetingLanguage,
+            durationSeconds: ep.durationSeconds,
+            asrEngine: ep.asrEngine,
+            diarizerEngine: ep.diarizerEngine,
+            processingSeconds: ep.processingSeconds,
+            isAmbient: true
+        )
+        doc.endedAt = iso.string(from: ep.createdAt.addingTimeInterval(doc.metrics.durationSeconds))
+        doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        let present = Set(doc.speakers.map(\.id))
+        doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
+        for i in doc.speakers.indices where ep.selfSpeakerIds.contains(doc.speakers[i].id) {
+            doc.speakers[i].isYou = true
+        }
+        return doc
+    }
+
+    private func persistPlanLocked(_ ep: EpisodeState, merges: [(drop: String, keep: String)] = []) -> PersistPlan? {
+        guard let dir = ep.dir, let snapshot = buildSnapshotLocked(ep) else { return nil }
+        return PersistPlan(
+            snapshot: snapshot, dir: dir, pinnedOverride: ep.pinnedOverride,
+            pinOnCommit: ep.pinOnCommit, merges: merges)
+    }
+
+    /// ioQueue: writes the snapshot while preserving what the user (or another writer) put on
+    /// disk: title, promote-to-meeting, Saved, renames. Voiceprint matches fill only speakers
+    /// with no rename; a match to your own (`isSelf`) Voice ID marks the speaker as You.
+    @discardableResult
+    private func persistMergedIO(_ plan: PersistPlan) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry]) {
+        let dir = plan.dir
+        let prior = MeetingStore.loadTranscript(in: dir)
+        var doc = plan.snapshot
+        if let prior {
+            doc.title = prior.title
+            doc.isAmbient = prior.isAmbient
+            doc.titleSource = prior.titleSource
+        }
+        // Title precedence: user (`title.txt`) > generated (`title.generated`) > default.
+        let resolved = AmbientTitlePolicy.resolve(
+            user: MeetingStore.loadTitleOverride(in: dir),
+            generated: MeetingStore.loadGeneratedTitle(in: dir),
+            current: doc.title)
+        doc.title = resolved.title
+        doc.titleSource = resolved.source
+        doc.isPinned = plan.pinnedOverride ?? ((prior?.isPinned ?? false) || plan.pinOnCommit)
+
+        var renames = prior?.speakerRenames ?? [:]
+        for (drop, keep) in plan.merges {
+            if let r = renames.removeValue(forKey: drop), renames[keep] == nil { renames[keep] = r }
+        }
+        for (k, v) in plan.snapshot.speakerRenames { renames[k] = v }
+        var selfIds = Set(prior?.speakers.filter(\.isYou).map(\.id) ?? [])
+        selfIds.formUnion(plan.snapshot.speakers.filter(\.isYou).map(\.id))
+
+        let enrolled = SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
+        var embs: [String: [Float]] = [:]
+        for spk in doc.speakers where !spk.isYou {
+            if let e = spk.embedding, !e.isEmpty { embs[spk.id] = e }
+        }
+        let unnamed = embs.filter { renames[$0.key] == nil }
+        if !unnamed.isEmpty, !enrolled.isEmpty {
+            for (spkId, name) in SpeakerVoiceprintStore.match(embeddings: unnamed, against: enrolled) {
+                renames[spkId] = name
+                if enrolled.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.isSelf == true }) {
+                    selfIds.insert(spkId)
                 }
             }
+        }
+        let present = Set(doc.speakers.map(\.id))
+        doc.speakerRenames = renames.filter { present.contains($0.key) }
+        for i in doc.speakers.indices {
+            if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
+            if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
+        }
+        for i in doc.segments.indices {
+            if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
+        }
+        try? MeetingStore.saveTranscript(doc, in: dir)
+        if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
+        return (doc, enrolled)
+    }
 
-            stitcher.ingestSlice(
-                sliceIndex: job.slice.index,
-                sliceStartSeconds: job.slice.startSeconds,
-                sliceEndSeconds: job.slice.endSeconds,
-                overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
-                doc: sliceDoc
-            )
-            let createdISO = ISO8601DateFormatter().string(from: createdAt)
-            let nowISO = ISO8601DateFormatter().string(from: Date())
-            // Carry user decisions across slices: a promoted moment stays a meeting, a pinned one stays pinned.
-            let prior = MeetingStore.loadTranscript(in: sDir)
-            var doc = stitcher.buildDocument(
-                id: sessionId,
-                title: prior?.title ?? "Ambient — \(MeetingFormatting.shortDateTime(createdISO))",
-                createdAt: createdISO,
-                endedAt: nowISO,
-                captureMode: sysPath != nil ? .dualChannel : .singleMic,
-                languageMode: config.meetingLanguage,
-                durationSeconds: job.slice.endSeconds,
-                asrEngine: sliceDoc.metrics.asrEngine,
-                diarizerEngine: sliceDoc.metrics.diarizerEngine,
-                processingSeconds: sliceDoc.metrics.processingSeconds,
-                isAmbient: prior?.isAmbient ?? true
-            )
-            doc.isPinned = (prior?.isPinned ?? false) || job.pinOnCommit
-            // Match known enrolled voiceprints automatically.
-            let enrolled = SpeakerVoiceprintStore.load()
-            var embs: [String: [Float]] = [:]
-            for spk in doc.speakers where !spk.isYou {
-                if let e = spk.embedding, !e.isEmpty { embs[spk.id] = e }
-            }
-            if !embs.isEmpty {
-                let matches = SpeakerVoiceprintStore.match(embeddings: embs, against: enrolled)
-                for (spkId, name) in matches {
-                    doc.speakerRenames[spkId] = name
-                }
-                for i in doc.speakers.indices {
-                    if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
-                }
-                for i in doc.segments.indices {
-                    if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
-                }
-                MeetingStore.saveSpeakerEmbeddings(embs, in: sDir)
-            }
-            try? MeetingStore.saveTranscript(doc, in: sDir)
-            let selfAliases = Set(
-                enrolled.filter { $0.isSelf == true }
-                    .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                    .filter { !$0.isEmpty }
-            )
-            if config.ambientRoomAlerts {
-                var targetNames = Array(selfAliases)
-                let fallbackName = config.resolvedCollabDisplayName
-                if !fallbackName.isEmpty { targetNames.append(fallbackName) }
-                if !config.ambientAlertNames.isEmpty { targetNames.append(config.ambientAlertNames) }
-                if let nameAlert = roomAwareness.checkNameCalls(in: doc, targetNames: targetNames) {
-                    let cues = AmbientTimelineStore.recordCue(nameAlert, sessionId: sessionId)
-                    let alertCb = onAmbientAlert
-                    let cuesCb = onCuesUpdated
-                    DispatchQueue.main.async {
-                        alertCb?(nameAlert)
-                        cuesCb?(cues)
-                    }
-                }
-            }
-            if config.ambientExtractOpenLoops {
-                let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases)
-                let loopsCb = onOpenLoopsUpdated
-                DispatchQueue.main.async { loopsCb?(updatedLoops) }
-            }
-            if config.ambientAgentContext {
-                AmbientAgentContextBridge.updateRecentContext(from: doc)
-            }
-            MeetingStorageTier.archiveToCompactTier(
-                in: sDir,
-                micSamples: job.slice.primarySamples,
-                sysSamples: job.slice.secondaryMicSamples ?? [],
-                deleteRawWAVs: true
-            )
-            // Enforce configured disk budget cap after each slice commit.
-            let budgetBytes = Int64(max(0.5, config.meetingStorageBudgetGB) * 1024 * 1024 * 1024)
-            let maxDays: Int? = config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil
-            MeetingRetentionManager.enforcePolicy(
-                budgetBytes: budgetBytes,
-                maxAudioAgeDays: maxDays,
-                activeSessionId: sessionId
-            )
+    private func isForgottenFromIO(_ token: UUID) -> Bool {
+        isForgotten(token)
+    }
 
-            let cb = onEpisodeUpdated
-            DispatchQueue.main.async { cb?(sessionId) }
-            return .committed(sessionId: sessionId)
+    /// ioQueue: materialize the folder (+ `recording.lock`), write the transcript, spool audio,
+    /// refresh waveform / `audio.m4a`, enforce retention, and run room intelligence.
+    private func performCommitIO(_ plan: CommitPlan, job: PendingSliceJob) -> SliceOutcome {
+        let fm = FileManager.default
+        let ep = plan.episode
+        let io = ep.io
+        guard !isForgottenFromIO(ep.token) else { return .forgotten }
+        if !io.materialized {
+            do {
+                _ = try MeetingStore.createSession(
+                    id: plan.sessionId, title: plan.title, captureMode: plan.captureMode,
+                    languageMode: plan.languageMode, root: storage.meetingsRoot)
+            } catch {
+                return .failed("could not create session folder")
+            }
+            // Held until the episode closes so retention / recovery never touch the live spool.
+            io.lockFD = MeetingStore.acquireSessionLock(in: plan.dir)
+            io.materialized = true
+            io.spool = AmbientEpisodeSpool(sessionDir: plan.dir)
+        }
+        guard io.materialized, fm.fileExists(atPath: plan.dir.path) else { return .forgotten }
+
+        let (doc, enrolled) = persistMergedIO(plan.persist)
+        spoolSliceIO(io, slice: job.slice, dir: plan.dir)
+        MeetingRetentionManager.enforcePolicy(
+            budgetBytes: plan.budgetBytes, maxAudioAgeDays: plan.maxAudioDays,
+            root: storage.meetingsRoot, activeSessionId: plan.sessionId)
+
+        let selfAliases = Set(
+            enrolled.filter { $0.isSelf == true }
+                .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let token = ep.token
+        if plan.roomAlerts, !isForgotten(token) {
+            let targetNames = Array(selfAliases) + plan.extraAlertNames
+            if let nameAlert = roomAwareness.checkNameCalls(in: doc, targetNames: targetNames) {
+                let sid = plan.sessionId
+                workQueue.async { [self] in
+                    // Re-checked on workQueue: a Forget may have landed since the commit began.
+                    guard !isForgotten(token) else { return }
+                    emitAlertLocked(nameAlert, sessionId: sid)
+                }
+            }
+        }
+        if plan.extractOpenLoops {
+            let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases, in: storage.loopsURL)
+            let loopsCb = onOpenLoopsUpdated
+            DispatchQueue.main.async { loopsCb?(updatedLoops) }
+        }
+        if plan.agentContext {
+            AmbientAgentContextBridge.updateRecentContext(from: doc, shouldWrite: { [self] in !isForgotten(token) })
+        }
+        let cb = onEpisodeUpdated
+        let sid = plan.sessionId
+        let titleCb = plan.requestEarlyTitle && !isForgotten(token) ? onEpisodeEarlyTitle : nil
+        DispatchQueue.main.async {
+            cb?(sid)
+            titleCb?(doc)
+        }
+        return .committed(sessionId: plan.sessionId)
+    }
+
+    /// ioQueue: append one slice to the cumulative spool (padding silence, skipping the overlap),
+    /// refresh `waveform.json`, and rebuild `audio.m4a` (every commit up to 15 min of audio, then
+    /// at most every 5 min; always at close).
+    private func spoolSliceIO(_ io: EpisodeIO, slice: SealedAudioSlice, dir: URL) {
+        guard let spool = io.spool, !io.audioDisabled else { return }
+        if let free = AmbientEpisodeSpool.availableCapacity(at: dir), free < AmbientEpisodeSpool.minimumFreeBytes {
+            io.audioDisabled = true
+            Log.info("ambient: < 1 GB free; keeping transcript only for \(dir.lastPathComponent)")
+            return
+        }
+        if !io.gainLocked {
+            io.gain = MeetingBleedGate.normalizeQuietMicIfNeeded(slice.primarySamples).gain
+            // One gain per episode, fixed by the first slice with enough speech to judge it.
+            if slice.confirmedSpeechSeconds >= 10 { io.gainLocked = true }
+        }
+        do {
+            try spool.append(
+                primary: slice.primarySamples,
+                secondary: slice.secondaryMicSamples,
+                startSample: slice.episodeRelativeStartSample,
+                overlapPrefixSamples: slice.resolvedOverlapPrefixSamples)
+        } catch {
+            io.audioDisabled = true
+            Log.info("ambient: audio spool failed (\(error.localizedDescription)); keeping transcript only")
+            return
+        }
+        if let wf = spool.waveformCache() { WaveformCache.save(wf, in: dir) }
+        let now = Date()
+        let due = spool.durationSeconds <= 15 * 60 || io.lastAACAt.map { now.timeIntervalSince($0) >= 300 } ?? true
+        if due, MeetingStorageTier.writeCompactAAC(
+            streamingFromWAVChunksIn: spool.micDirectory,
+            mixingWith: spool.hasSystemChannel ? spool.sysDirectory : nil,
+            to: dir.appendingPathComponent("audio.m4a"),
+            gain: io.gain)
+        {
+            io.lastAACAt = now
         }
     }
 
-    private func closeCurrentEpisodeLocked() {
-        let token = activeEpisodeToken
-        let dir = activeEpisodeDir
-        let stitcher = activeEpisodeStitcher
-        if let stitcher {
-            _ = stitcher.retroactiveConsolidate()
+    /// ioQueue: closes the spool and releases `recording.lock`.
+    private func releaseEpisodeIO(_ ep: EpisodeState) {
+        let io = ep.io
+        io.spool?.close()
+        if io.lockFD >= 0, let dir = ep.dir {
+            MeetingStore.releaseSessionLock(fd: io.lockFD, in: dir)
         }
-        if let dir, let doc = MeetingStore.loadTranscript(in: dir) {
-            let notes = MeetingStore.loadNotes(in: dir)
-            let cb = onEpisodeClosedForTitle
-            DispatchQueue.main.async { cb?(doc, notes) }
+        io.lockFD = -1
+    }
+
+    // MARK: - Episode close
+
+    /// Marks the open episode closed; it finalizes once its last slice has committed.
+    private func closeActiveEpisodeLocked() {
+        guard let ep = activeEpisode else {
+            activeEpisodeIndex = nil
+            return
         }
-        if let token, !pendingFinalizeSlices.contains(where: { $0.episodeToken == token }), !isDrainingFinalizeQueue {
-            episodeMaterializedSessions.removeValue(forKey: token)
-        }
-        activeEpisodeToken = nil
-        activeEpisodeSessionId = nil
-        activeEpisodeDir = nil
+        ep.closed = true
+        ep.closedAt = Date()
+        activeEpisode = nil
         activeEpisodeIndex = nil
-        activeEpisodeCreatedAt = nil
-        activeEpisodeStitcher = nil
-        activeEpisodeMicSamplesCount = 0
+        finalizeEpisodeIfDrained(ep.token)
+    }
+
+    /// Fires only when the episode is closed AND has no queued / in-flight slices: retroactively
+    /// consolidates speakers, rebuilds the transcript (preserving renames / Saved / promote),
+    /// re-saves embeddings, builds the final `audio.m4a`, deletes the spool, releases the lock,
+    /// and fires the title / `ambient.episode_finalized` callback.
+    private func finalizeEpisodeIfDrained(_ token: UUID) {
+        guard let ep = episodes[token], ep.closed, ep.pendingJobs == 0 else { return }
+        episodes.removeValue(forKey: token)
+        guard ep.sessionId != nil, ep.dir != nil, !isForgotten(token) else {
+            ioQueue.async { [self] in releaseEpisodeIO(ep) }
+            return
+        }
+        let before = ep.stitcher.mergeLog.count
+        ep.stitcher.retroactiveConsolidate()
+        let merges = Array(ep.stitcher.mergeLog[before...])
+        for (drop, keep) in merges {
+            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
+                ep.speakerRenames[keep] = r
+            }
+            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+        }
+        guard let plan = persistPlanLocked(ep, merges: merges), let sid = ep.sessionId else {
+            ioQueue.async { [self] in releaseEpisodeIO(ep) }
+            return
+        }
+        let budget = Int64(max(0.5, config.meetingStorageBudgetGB) * 1024 * 1024 * 1024)
+        let maxDays: Int? = config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil
+        let titleCb = onEpisodeClosedForTitle
+        let updatedCb = onEpisodeUpdated
+        let root = storage.meetingsRoot
+        ioQueue.async { [self] in
+            let io = ep.io
+            guard io.materialized, FileManager.default.fileExists(atPath: plan.dir.path),
+                  !isForgottenFromIO(token)
+            else {
+                releaseEpisodeIO(ep)
+                return
+            }
+            let doc = persistMergedIO(plan).doc
+            io.spool?.close()
+            let waveform = io.spool?.waveformCache()
+            if io.spool != nil {
+                AmbientEpisodeArchiver.archiveSpool(in: plan.dir, gain: io.gain, waveform: waveform)
+            }
+            releaseEpisodeIO(ep)
+            MeetingRetentionManager.enforcePolicy(budgetBytes: budget, maxAudioAgeDays: maxDays, root: root)
+            let notes = MeetingStore.loadNotes(in: plan.dir)
+            Log.info("ambient: episode \(sid) closed (\(MeetingFormatting.clock(doc.metrics.durationSeconds)))")
+            DispatchQueue.main.async {
+                titleCb?(doc, notes)
+                updatedCb?(sid)
+            }
+        }
     }
 
     // MARK: - Warm-TTL Out-of-Process Worker Client
 
+    /// Guards worker process state (short holds only — never across pipe I/O).
     private let workerLock = NSLock()
+    /// Serializes requests: the worker answers one line per request, in order.
+    private let requestLock = NSLock()
 
+    private enum WorkerExchange {
+        case response(AmbientFinalizeWorker.Response)
+        case undecodable
+        case broken(String)
+    }
+
+    /// Sends one slice; if the worker dies mid-request (crash / OOM / idle exit race), relaunches
+    /// it and retries the slice once. A deliberate kill (Forget, quit) is never retried.
     private func sendToAmbientWorker(_ request: AmbientFinalizeWorker.Request) -> AmbientFinalizeWorker.Response? {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        guard var data = try? JSONEncoder().encode(request) else { return nil }
+        data.append(0x0A)
+        for attempt in 0..<2 {
+            guard let channel = acquireWorkerChannel() else { return nil }
+            switch exchange(data, stdin: channel.stdin, stdout: channel.stdout) {
+            case .response(let resp):
+                return resp
+            case .undecodable:
+                return nil
+            case .broken(let reason):
+                workerLock.lock()
+                let killedOnPurpose = workerGeneration != channel.generation
+                workerLock.unlock()
+                if killedOnPurpose { return nil }
+                terminateWorker(reason: reason, expectedGeneration: channel.generation)
+                if attempt == 0 {
+                    Log.info("ambient: finalizer worker \(reason) mid-slice; relaunching and retrying slice \(request.sliceIndex) once")
+                }
+            }
+        }
+        return nil
+    }
+
+    private func acquireWorkerChannel() -> (generation: Int, stdin: FileHandle, stdout: FileHandle)? {
         workerLock.lock()
         defer { workerLock.unlock() }
         if workerProcess == nil || workerProcess?.isRunning == false {
+            if workerProcess != nil { clearWorkerStateLocked() }
             guard launchWorkerLocked() else { return nil }
         }
         guard let stdin = workerStdin, let stdout = workerStdout else { return nil }
-        guard var data = try? JSONEncoder().encode(request) else { return nil }
-        data.append(0x0A)
+        return (workerGeneration, stdin, stdout)
+    }
+
+    private func exchange(_ data: Data, stdin: FileHandle, stdout: FileHandle) -> WorkerExchange {
         do {
             try stdin.write(contentsOf: data)
         } catch {
-            terminateWorkerLocked(reason: "write-failed")
-            return nil
+            return .broken("write-failed")
         }
-
+        let fd = stdout.fileDescriptor
         var lineData = Data()
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
-            let chunk = (try? stdout.read(upToCount: 1)) ?? Data()
-            if chunk.isEmpty {
-                terminateWorkerLocked(reason: "eof")
-                return nil
+            let n = read(fd, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .broken("eof")
             }
-            if chunk[0] == 0x0A { break }
-            lineData.append(chunk)
-            if lineData.count > 16 * 1024 * 1024 {
-                terminateWorkerLocked(reason: "oversize")
-                return nil
+            if n == 0 { return .broken("eof") }
+            if let nl = buf[0..<n].firstIndex(of: 0x0A) {
+                lineData.append(contentsOf: buf[0..<nl])
+                break
             }
+            lineData.append(contentsOf: buf[0..<n])
+            if lineData.count > 16 * 1024 * 1024 { return .broken("oversize") }
         }
-        return try? JSONDecoder().decode(AmbientFinalizeWorker.Response.self, from: lineData)
+        guard let resp = try? JSONDecoder().decode(AmbientFinalizeWorker.Response.self, from: lineData) else {
+            return .undecodable
+        }
+        return .response(resp)
     }
 
+    /// Caller holds `workerLock`.
     private func launchWorkerLocked() -> Bool {
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = ["ambient-finalize", "--idle-ttl", "120"]
-        proc.qualityOfService = .background
+        proc.arguments = ["ambient-finalize", "--idle-ttl", "\(Int(workerIdleTTLSeconds))"]
+        proc.qualityOfService = workerQoS
         let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -1093,6 +2128,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             workerProcess = proc
             workerStdin = inPipe.fileHandleForWriting
             workerStdout = outPipe.fileHandleForReading
+            workerSuspended = false
+            if isDictationOrTTSActive { suspendWorkerLocked() }
             return true
         } catch {
             errPipe.fileHandleForReading.readabilityHandler = nil
@@ -1100,18 +2137,84 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
     }
 
-    private func terminateWorkerLocked(reason: String) {
-        onWorkerTerminated?(reason)
-        if workerProcess != nil {
-            Log.info("ambient: finalizer worker stopped (\(reason))")
-        }
+    /// Caller holds `workerLock`. Forgets the process without signalling it.
+    private func clearWorkerStateLocked() {
+        suspendWatchdog?.cancel()
+        suspendWatchdog = nil
+        workerSuspended = false
         try? workerStdin?.close()
         workerStdin = nil
         workerStdout = nil
-        if let proc = workerProcess {
-            if proc.isRunning { proc.terminate() }
-            workerProcess = nil
+        workerProcess = nil
+        workerGeneration += 1
+    }
+
+    /// `workQueue` callers (Forget, drained, quit). Thread-safe.
+    private func terminateWorkerLocked(reason: String) {
+        terminateWorker(reason: reason, expectedGeneration: nil)
+    }
+
+    private func terminateWorker(reason: String, expectedGeneration: Int?) {
+        workerLock.lock()
+        if let expectedGeneration, expectedGeneration != workerGeneration {
+            workerLock.unlock()
+            return
         }
+        let proc = workerProcess
+        let wasSuspended = workerSuspended
+        clearWorkerStateLocked()
+        workerLock.unlock()
+        onWorkerTerminated?(reason)
+        if let proc {
+            Log.info("ambient: finalizer worker stopped (\(reason))")
+            if proc.isRunning {
+                // A stopped process can't act on SIGTERM until it is continued.
+                if wasSuspended { kill(proc.processIdentifier, SIGCONT) }
+                proc.terminate()
+            }
+        }
+    }
+
+    private func suspendWorkerForDictation() {
+        workerLock.lock()
+        suspendWorkerLocked()
+        workerLock.unlock()
+    }
+
+    /// Caller holds `workerLock`.
+    private func suspendWorkerLocked() {
+        guard let proc = workerProcess, proc.isRunning, !workerSuspended else { return }
+        guard kill(proc.processIdentifier, SIGSTOP) == 0 else { return }
+        workerSuspended = true
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + Self.workerSuspendWatchdogSeconds)
+        timer.setEventHandler { [weak self] in
+            self?.resumeWorker(reason: "watchdog")
+        }
+        suspendWatchdog?.cancel()
+        suspendWatchdog = timer
+        timer.resume()
+    }
+
+    private func resumeWorker(reason: String) {
+        workerLock.lock()
+        defer { workerLock.unlock() }
+        suspendWatchdog?.cancel()
+        suspendWatchdog = nil
+        guard workerSuspended else { return }
+        workerSuspended = false
+        if let proc = workerProcess, proc.isRunning {
+            kill(proc.processIdentifier, SIGCONT)
+            if reason == "watchdog" {
+                Log.info("ambient: resumed finalizer worker after \(Int(Self.workerSuspendWatchdogSeconds)) s suspend watchdog")
+            }
+        }
+    }
+
+    /// Test seam: whether the worker is currently `SIGSTOP`ped for dictation.
+    var isWorkerSuspendedForTesting: Bool {
+        workerLock.lock(); defer { workerLock.unlock() }
+        return workerSuspended
     }
 
     private func publishSnapshotLocked() {
@@ -1138,7 +2241,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         } else if case .pauseToProtectBluetooth(let r) = currentRoute {
             phase = .pausedClamshell
             reason = r
-        } else if stateMachine.state == .active, let sid = activeEpisodeSessionId ?? activeEpisodeToken?.uuidString {
+        } else if stateMachine.state == .active, let sid = activeEpisode?.sessionId ?? activeEpisode?.token.uuidString {
             phase = .capturingEpisode(sessionId: sid)
             if case .capture(_, let r) = currentRoute { reason = r } else { reason = "Capturing" }
         } else {
@@ -1150,7 +2253,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             isEnabled: isEnabled,
             phase: phase,
             routeReason: reason,
-            activeEpisodeId: activeEpisodeSessionId,
+            activeEpisodeId: activeEpisode?.sessionId,
             isDeferredByThermalOrBattery: shouldDeferFinalization(),
             pendingSlicesCount: remaining,
             privacyMuteUntil: privacyMuteUntil,
@@ -1158,7 +2261,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             capturingStartedAt: stateMachine.state == .active ? capturingStartedAt : nil,
             lastSealedSessionId: lastSealedSessionId,
             lastSealedAt: lastSealedAt,
-            lastFinalizeError: lastFinalizeError
+            lastFinalizeError: lastFinalizeError,
+            resourceTier: currentTier
         )
         guard snap != lastPublished else { return }
         lastPublished = snap

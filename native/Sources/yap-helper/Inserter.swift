@@ -89,9 +89,10 @@ enum Inserter {
     /// Captures AX focus + clipboard snapshot at `keyDown` (off the key-up latency path).
     /// Must be called on the main thread.
     static func prepare(config: Config) -> PreparedDelivery {
-        // Settle any prior pending promised-paste transaction before snapshotting the clipboard.
-        PromisedPasteCoordinator.flushPending()
         let pasteboard = NSPasteboard.general
+        // If a prior dictation's clipboard restore is still in flight, inherit its original
+        // snapshot instead of prematurely restoring the old clipboard while an app may still paste.
+        let inheritedSnapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: pasteboard)
         let trusted = AXIsProcessTrusted()
         let snapshot = captureFocusSnapshot()
 
@@ -104,7 +105,7 @@ enum Inserter {
 
         let initialChangeCount = pasteboard.changeCount
         let needsSnapshot = trusted && ((resolvedFocus == .text && config.restoreClipboard) || resolvedFocus == .unknown)
-        let pbSnapshot: PasteboardSnapshot? = needsSnapshot ? PasteboardSnapshot(pasteboard) : nil
+        let pbSnapshot: PasteboardSnapshot? = needsSnapshot ? (inheritedSnapshot ?? PasteboardSnapshot(pasteboard)) : nil
 
         // Warm the cached 'v' keycode off the key-up path as well.
         _ = keyCodeForV()
@@ -259,9 +260,11 @@ enum Inserter {
         // Probe with a promised pasteboard + Cmd+V so we know for certain whether the frontmost
         // app actually consumed the paste instead of silently dropping it.
         if focus == .unknown {
-            PromisedPasteCoordinator.flushPending()
+            let inheritedSnapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: pasteboard)
             let snapshot: PasteboardSnapshot?
-            if let prepared,
+            if let inheritedSnapshot {
+                snapshot = inheritedSnapshot
+            } else if let prepared,
                 (pasteboard.changeCount == prepared.initialChangeCount
                     || (prepared.armedChangeCount != nil && pasteboard.changeCount == prepared.armedChangeCount))
             {
@@ -311,10 +314,13 @@ enum Inserter {
             prepared.armedChangeCount = nil
             prepared.armedOwner = nil
         } else {
-            // Settle any prior pending clipboard restore before taking a fresh snapshot.
-            PromisedPasteCoordinator.flushPending()
+            // Inherit any in-flight restore snapshot without prematurely putting old media back
+            // onto the pasteboard between back-to-back dictations.
+            let inheritedSnapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: pasteboard)
             // Fast path 2: Reuse keyDown clipboard snapshot if clipboard wasn't modified mid-take.
-            if let prepared, restore,
+            if restore, let inheritedSnapshot {
+                snapshot = inheritedSnapshot
+            } else if let prepared, restore,
                 (pasteboard.changeCount == prepared.initialChangeCount
                     || (prepared.armedChangeCount != nil && pasteboard.changeCount == prepared.armedChangeCount))
             {
@@ -509,15 +515,46 @@ enum Inserter {
 
         /// Minimum time (seconds) dictated text stays on the pasteboard after `Cmd+V` before
         /// restoring the user's previous clipboard. Prevents busy Electron/Chromium renderers
-        /// (or early reads by Universal Clipboard / clipboard managers) from pasting the restored
-        /// previous clipboard instead of the dictation.
-        static let minRestoreHoldSeconds: TimeInterval = 0.45
+        /// (especially under heavy background load like Ambient finalization) from pasting the
+        /// restored previous clipboard instead of the dictation.
+        static let minRestoreHoldSeconds: TimeInterval = 1.2
+        /// Extra safety hold when restoring an image/file clipboard so a slow renderer under load
+        /// never pastes a previous screenshot instead of the dictated text.
+        static let imageRestoreHoldSeconds: TimeInterval = 2.0
 
         private static var current: Pending?
 
         static func flushPending() {
             guard let pending = current else { return }
             settle(pending)
+        }
+
+        /// Cancels any active restore transaction without prematurely restoring the old clipboard
+        /// (preventing back-to-back dictations from putting an old image back while the first paste
+        /// is still being read by a busy Electron app). Returns the original user clipboard snapshot
+        /// if the pasteboard is still untouched since Yap wrote it.
+        static func claimPendingSnapshot(for pasteboard: NSPasteboard) -> PasteboardSnapshot? {
+            guard let pending = current, !pending.settled else { return nil }
+            pending.settled = true
+            pending.settleWork?.cancel()
+            pending.deadlineWork?.cancel()
+            pending.returnWork?.cancel()
+            pending.owner?.onTextReceipt = nil
+            current = nil
+
+            let stillOurs = !(pending.owner?.ownershipLost ?? false)
+                && pending.pasteboard === pasteboard
+                && pasteboard.changeCount == pending.changeCount
+            guard stillOurs else { return nil }
+            switch pending.mode {
+            case .restoreAfterPaste(let snapshot):
+                return snapshot
+            case .unknownProbe(let snapshot, _, _, _, let onOutcome):
+                if pending.owner?.receiptAfterInjection == true {
+                    onOutcome?(.pasted)
+                }
+                return snapshot
+            }
         }
 
         /// Tracks an eagerly materialized `.text` paste, restoring the user's previous clipboard
@@ -552,7 +589,8 @@ enum Inserter {
                 settle(pending)
             }
             pending.deadlineWork = dw
-            DispatchQueue.main.asyncAfter(deadline: .now() + minRestoreHoldSeconds, execute: dw)
+            let holdSeconds = snapshot.containsMedia ? imageRestoreHoldSeconds : minRestoreHoldSeconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + holdSeconds, execute: dw)
         }
 
         static func track(
@@ -674,17 +712,19 @@ enum Inserter {
                 // Enforce minimum hold floor so early reads by clipboard managers / Universal
                 // Clipboard never restore the previous clipboard before the target app pastes.
                 let elapsed = ProcessInfo.processInfo.systemUptime - pending.injectedAt
-                let delay = max(0.15, minRestoreHoldSeconds - elapsed)
+                let holdFloor = (snapshot?.containsMedia == true) ? imageRestoreHoldSeconds : minRestoreHoldSeconds
+                let delay = max(0.15, holdFloor - elapsed)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: sw)
             }
 
-            // If no app reads the promised pasteboard within 220 ms, no text input accepted Cmd+V.
+            // Hold long enough for busy Electron/Chromium windows (especially when restoring media).
             let dw = DispatchWorkItem { [weak pending] in
                 guard let pending else { return }
                 settle(pending)
             }
             pending.deadlineWork = dw
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: dw)
+            let probeDeadline = (snapshot?.containsMedia == true) ? imageRestoreHoldSeconds : minRestoreHoldSeconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + probeDeadline, execute: dw)
         }
 
         private static func settle(_ pending: Pending) {
@@ -733,14 +773,16 @@ enum Inserter {
     }
 
     private static func write(_ text: String, to pasteboard: NSPasteboard, transient: Bool) {
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
         if transient {
             // nspasteboard.org marker: clipboard managers skip entries that are about to be replaced.
             for type in concealmentTypes {
-                pasteboard.setData(Data(), forType: type)
+                item.setData(Data(), forType: type)
             }
         }
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
     }
 
     fileprivate struct PasteboardSnapshot {
@@ -756,6 +798,12 @@ enum Inserter {
         ]
 
         let items: [[NSPasteboard.PasteboardType: Data]]
+
+        var containsMedia: Bool {
+            items.contains { contents in
+                contents.keys.contains(.png) || contents.keys.contains(.tiff) || contents.keys.contains(.fileURL)
+            }
+        }
 
         /// Returns nil when the clipboard contains promised/oversized payloads that would stall
         /// synchronous materialization; callers then skip restoration and leave dictation on clipboard.

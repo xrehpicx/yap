@@ -138,6 +138,7 @@ extension MeetingStore {
         let url = momentsURL(for: sessionDir)
         guard !moments.isEmpty else {
             try? fm.removeItem(at: url)
+            refreshSummary(in: sessionDir)
             return
         }
         if !fm.fileExists(atPath: sessionDir.path) {
@@ -152,6 +153,7 @@ extension MeetingStore {
         if rename(temp.path, url.path) != 0 {
             try? fm.removeItem(at: temp)
         }
+        refreshSummary(in: sessionDir)
     }
 
     /// Adds a moment at `timestamp`. A pure bookmark tapped again within `momentMergeWindow` of the
@@ -181,6 +183,44 @@ extension MeetingStore {
         moments.append(moment)
         moments.sort { $0.timestampSeconds < $1.timestampSeconds }
         return (moment, false)
+    }
+
+    /// Bookmarks (or un-bookmarks) one transcript turn as a saved moment. Dedupes by `segmentId`
+    /// (else by start time within 0.5 s) without `mergeOrAppendMoment`'s 15 s collapse window, so
+    /// two adjacent quotes stay two moments. Updates `moments.json`, `summary.json`
+    /// (`momentCount`) and the search index. Any moment protects the session's audio.
+    @discardableResult
+    static func toggleTurnBookmark(
+        segmentId: String?,
+        start: Double,
+        end: Double,
+        quote: String,
+        speakerNames: [String],
+        in sessionDir: URL
+    ) -> (moments: [MeetingMoment], isBookmarked: Bool) {
+        var moments = loadMoments(in: sessionDir)
+        let existing = moments.firstIndex { m in
+            if let segmentId, let mid = m.segmentId { return mid == segmentId }
+            return abs(m.timestampSeconds - max(0, start)) < 0.5
+        }
+        let bookmarked: Bool
+        if let existing {
+            moments.remove(at: existing)
+            bookmarked = false
+        } else {
+            let t = max(0, start)
+            let clean = oneLine(quote)
+            moments.append(MeetingMoment(
+                timestampSeconds: t,
+                windowStart: t,
+                windowEnd: max(t, end),
+                sourceQuote: clean.isEmpty ? nil : clean,
+                speakerNames: speakerNames,
+                segmentId: segmentId))
+            bookmarked = true
+        }
+        saveMoments(moments, in: sessionDir)
+        return (loadMoments(in: sessionDir), bookmarked)
     }
 
     typealias MomentContextSegment = (id: String?, start: Double, end: Double, speaker: String, text: String)

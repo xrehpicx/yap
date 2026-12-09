@@ -153,7 +153,102 @@ enum MeetingStorageTier {
         {
             return decoded
         }
+        // Single-mic Ambient episodes keep only `audio.m4a` (no duplicate `mic.m4a`).
+        if channel != .system, let doc = MeetingStore.loadTranscript(in: sessionDir),
+           doc.isAmbient, doc.captureMode == .singleMic
+        {
+            let playback = sessionDir.appendingPathComponent("audio.m4a")
+            if FileManager.default.fileExists(atPath: playback.path),
+               let decoded = try? AudioConverter().resampleAudioFile(path: playback.path),
+               !decoded.isEmpty
+            {
+                return decoded
+            }
+        }
         return []
+    }
+
+    /// Streams sorted 16 kHz PCM16 WAV chunks in `directory` (optionally mixed with a second
+    /// aligned chunk directory, e.g. `sys/`) into compact AAC-LC `destinationURL` with 64k-frame
+    /// buffers, so a 3 h Ambient episode never loads into RAM. `gain` scales the first directory
+    /// only (quiet far-field mic). Written to a temp file and moved atomically.
+    @discardableResult
+    static func writeCompactAAC(
+        streamingFromWAVChunksIn directory: URL,
+        mixingWith secondDirectory: URL? = nil,
+        to destinationURL: URL,
+        gain: Float = 1.0,
+        bitRate: Int = compactBitRate
+    ) -> Bool {
+        let primary = PCM16ChunkStreamReader(directory: directory)
+        let secondary = secondDirectory.map { PCM16ChunkStreamReader(directory: $0) }
+        guard primary.totalFrames > 0 || (secondary?.totalFrames ?? 0) > 0 else { return false }
+        guard let pcmFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        else { return false }
+
+        let fm = FileManager.default
+        let tmpURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp.m4a")
+        try? fm.removeItem(at: tmpURL)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: bitRate,
+        ]
+        let chunkFrames = 65_536
+        do {
+            do {
+                let outFile = try AVAudioFile(
+                    forWriting: tmpURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+                      let dst = buffer.floatChannelData?[0]
+                else {
+                    try? fm.removeItem(at: tmpURL)
+                    return false
+                }
+                var a = [Float](repeating: 0, count: chunkFrames)
+                var b = [Float](repeating: 0, count: chunkFrames)
+                while true {
+                    let na = primary.read(into: &a, maxFrames: chunkFrames)
+                    let nb = secondary?.read(into: &b, maxFrames: chunkFrames) ?? 0
+                    let n = max(na, nb)
+                    guard n > 0 else { break }
+                    for i in 0..<n {
+                        let m = i < na ? a[i] * gain : 0
+                        let v: Float
+                        if secondary != nil {
+                            let sv = i < nb ? b[i] : 0
+                            v = (m + sv) * 0.85
+                        } else {
+                            v = m
+                        }
+                        dst[i] = abs(v) > 0.9 ? tanhf(v) : v
+                    }
+                    buffer.frameLength = AVAudioFrameCount(n)
+                    try outFile.write(from: buffer)
+                }
+            }
+            guard let attrs = try? fm.attributesOfItem(atPath: tmpURL.path),
+                  let size = attrs[.size] as? NSNumber, size.intValue > 256
+            else {
+                try? fm.removeItem(at: tmpURL)
+                return false
+            }
+            try? fm.removeItem(at: destinationURL)
+            try fm.moveItem(at: tmpURL, to: destinationURL)
+            return true
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            return false
+        }
+    }
+
+    /// Duration in seconds of a playable audio file, or nil.
+    static func audioDurationSeconds(of url: URL) -> Double? {
+        guard let file = try? AVAudioFile(forReading: url), file.fileFormat.sampleRate > 0 else { return nil }
+        return Double(file.length) / file.fileFormat.sampleRate
     }
 
     /// Writes `waveform.json`, compact separate `mic.m4a` / `sys.m4a` archives (for lossless
@@ -237,7 +332,7 @@ enum MeetingStorageTier {
         }
     }
 
-    private static func removeWAVFiles(in dir: URL) {
+    static func removeWAVFiles(in dir: URL) {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for item in items where item.pathExtension.lowercased() == "wav" {
@@ -330,7 +425,7 @@ enum MeetingRetentionManager {
             let id: String
             let dir: URL
             let createdDate: Date
-            let isPinned: Bool
+            let isProtected: Bool
             let audioBytes: Int64
             let textBytes: Int64
         }
@@ -351,8 +446,11 @@ enum MeetingRetentionManager {
             guard audio > 0 else { continue }
 
             let created = iso.date(from: doc.createdAt) ?? Date.distantPast
+            // Saved (pinned) sessions and any session holding a saved moment / bookmarked turn
+            // keep their whole audio.
+            let isProtected = doc.isPinned || !MeetingStore.loadMoments(in: dir).isEmpty
             candidates.append(Candidate(
-                id: id, dir: dir, createdDate: created, isPinned: doc.isPinned,
+                id: id, dir: dir, createdDate: created, isProtected: isProtected,
                 audioBytes: audio, textBytes: text))
         }
 
@@ -364,7 +462,7 @@ enum MeetingRetentionManager {
         }
 
         var evicted = 0
-        for c in candidates where !c.isPinned {
+        for c in candidates where !c.isProtected {
             let overBudget = budgetBytes > 0 && totalBytes > budgetBytes
             let expired = ageCutoff.map { c.createdDate < $0 } ?? false
             guard overBudget || expired else { continue }
@@ -438,5 +536,73 @@ enum MeetingRetentionManager {
         if mb >= 1.0 { return String(format: "%.1f MB", mb) }
         let kb = Double(bytes) / 1024.0
         return String(format: "%.0f KB", max(0, kb))
+    }
+}
+
+
+// MARK: - Streaming PCM16 WAV chunk reader
+
+/// Reads sorted `*.wav` 16 kHz mono PCM16 chunks in a directory sequentially, a bounded buffer at
+/// a time. Frame counts come from file sizes, so a chunk still being written (header not yet
+/// finalized) reads correctly.
+final class PCM16ChunkStreamReader {
+    private var files: [(url: URL, frames: Int)] = []
+    private var fileIndex = 0
+    private var handle: FileHandle?
+    private var remainingInFile = 0
+    private var scratch = Data()
+    let totalFrames: Int
+
+    init(directory: URL) {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        var list: [(URL, Int)] = []
+        for url in entries.filter({ $0.pathExtension.lowercased() == "wav" })
+            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        {
+            let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+            let frames = max(0, size - PCM16WAVFile.headerSize) / PCM16WAVFile.bytesPerSample
+            if frames > 0 { list.append((url, frames)) }
+        }
+        files = list
+        totalFrames = list.reduce(0) { $0 + $1.1 }
+    }
+
+    deinit { try? handle?.close() }
+
+    /// Fills up to `maxFrames` samples into `out` (which must hold `maxFrames`); returns the count.
+    func read(into out: inout [Float], maxFrames: Int) -> Int {
+        var written = 0
+        while written < maxFrames {
+            if handle == nil || remainingInFile == 0 {
+                try? handle?.close()
+                handle = nil
+                guard fileIndex < files.count else { break }
+                let f = files[fileIndex]
+                fileIndex += 1
+                guard let h = try? FileHandle(forReadingFrom: f.url) else { continue }
+                try? h.seek(toOffset: UInt64(PCM16WAVFile.headerSize))
+                handle = h
+                remainingInFile = f.frames
+            }
+            let want = min(maxFrames - written, remainingInFile)
+            guard let h = handle, let data = try? h.read(upToCount: want * PCM16WAVFile.bytesPerSample),
+                  !data.isEmpty
+            else {
+                remainingInFile = 0
+                continue
+            }
+            let n = data.count / PCM16WAVFile.bytesPerSample
+            data.withUnsafeBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for i in 0..<n {
+                    out[written + i] = Float(Int16(littleEndian: samples[i])) / 32768.0
+                }
+            }
+            written += n
+            remainingInFile -= n
+            if n < want { remainingInFile = 0 }
+        }
+        return written
     }
 }

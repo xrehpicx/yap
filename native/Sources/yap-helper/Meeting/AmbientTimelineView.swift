@@ -3,36 +3,62 @@ import SwiftUI
 
 // MARK: - Ambient Timeline (single unified day stream)
 
-/// One calm, chronological page for everything Ambient heard: spoken moments, room cues, and
-/// collapsed quiet stretches on a single rail, with a day scrubber and a live status line.
+/// One calm, chronological page for everything Ambient heard: spoken moments, room cues, formal
+/// meeting markers and collapsed quiet stretches on a single rail. The centered header carries
+/// the day, the live status and the day scrubber; `Saved` swaps the day for a cross-day shelf.
 struct AmbientTimelineView: View {
+    enum Filter: Equatable {
+        case all
+        case saved
+    }
+
     @ObservedObject var store: AppStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @StateObject private var player = MeetingAudioPlayer()
+    @StateObject private var playback = AmbientPlayback()
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
     @State private var expandedId: String?
-    @State private var query = ""
-    @State private var docs: [String: MeetingTranscriptDocument] = [:]
-    @State private var pendingPlayId: String?
-    @State private var copiedId: String?
+    @State private var filter: Filter
+    @State private var query: String
+    @State private var searchOpen: Bool
+    @FocusState private var searchFocused: Bool
+    @State private var docs: [String: MeetingTranscriptDocument]
+    @State private var missingDocs: Set<String> = []
+    /// Bumped on every transcript reload, so an open drawer recomputes what it derives from them.
+    @State private var docsGeneration = 0
+    @State private var savedItems: [AmbientSavedItem]
+    @State private var playRequest: AmbientPlayRequest?
     @State private var confirmForget: AmbientTimelineMoment?
-    @State private var finalizingPeak = 0
 
     private static let railX: CGFloat = 86
     private static let timeWidth: CGFloat = 66
+    /// Width kept clear in the middle of the header for the centered date stack.
+    private static let centerReserve: CGFloat = 236
+
+    init(store: AppStore) {
+        _store = ObservedObject(wrappedValue: store)
+        let preview = store.ambientPreview
+        _expandedId = State(initialValue: preview?.expandedId)
+        _filter = State(initialValue: preview?.showsSaved == true ? .saved : .all)
+        _docs = State(initialValue: preview?.docs ?? [:])
+        _savedItems = State(initialValue: preview?.savedItems ?? [])
+        _query = State(initialValue: preview?.searchQuery ?? "")
+        _searchOpen = State(initialValue: preview?.searchQuery != nil)
+    }
 
     // MARK: Derived data
 
     private var calendar: Calendar { .current }
     private var snap: AmbientRecordingController.Snapshot { store.ambientSnapshot }
+    private var player: MeetingAudioPlayer { playback.player }
 
     private var allMoments: [AmbientTimelineMoment] {
         AmbientTimelineStore.moments(from: store.meetingSessions, loops: store.openLoops)
     }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isSearching: Bool { searchOpen && !trimmedQuery.isEmpty }
 
     private var days: [Date] {
         var set = Set(AmbientTimelineStore.activeDays(moments: allMoments, cues: store.ambientCues))
@@ -42,10 +68,23 @@ struct AmbientTimelineView: View {
     }
 
     private var dayItems: [AmbientTimelineItem] {
-        AmbientTimelineStore.dayItems(for: selectedDay, moments: allMoments, cues: store.ambientCues)
+        AmbientTimelineStore.dayItems(
+            for: selectedDay, moments: allMoments, cues: store.ambientCues, meetings: store.meetingSessions)
     }
 
-    /// Search runs across every day, grouped by day, without quiet notes.
+    /// Saved entries across all days: each Saved moment and each saved quote counts once.
+    private var savedCount: Int {
+        store.meetingSessions.reduce(0) { total, rec in
+            guard rec.isAmbient, rec.status != .recording else { return total }
+            return total + (rec.isPinned ? 1 : 0) + rec.momentCount
+        }
+    }
+
+    private var quotesBySession: [String: [MeetingMoment]] {
+        Dictionary(savedItems.map { ($0.id, $0.moments) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// Search runs across every day, grouped by day, without quiet notes or meeting markers.
     private var searchGroups: [(day: Date, items: [AmbientTimelineItem])] {
         let q = trimmedQuery
         guard !q.isEmpty else { return [] }
@@ -65,58 +104,78 @@ struct AmbientTimelineView: View {
         }
     }
 
+    private var savedGroups: [(day: Date, items: [AmbientSavedItem])] {
+        let grouped = Dictionary(grouping: savedItems) { calendar.startOfDay(for: $0.start) }
+        return grouped.keys.sorted(by: >).map { day in
+            (day, grouped[day]!.sorted { $0.start > $1.start })
+        }
+    }
+
+    /// Moments whose transcripts the current page needs.
+    private var visibleMoments: [AmbientTimelineMoment] {
+        if isSearching {
+            let q = trimmedQuery
+            return Array(allMoments.filter { MeetingStore.searchMatch(query: q, in: $0.record) != nil }.prefix(40))
+        }
+        if filter == .saved { return allMoments.filter(\.record.isAudioProtected) }
+        return allMoments.filter { calendar.isDate($0.start, inSameDayAs: selectedDay) }
+    }
+
+    /// Reloads transcripts and saved quotes whenever the page, a moment, or any rename / save /
+    /// turn bookmark (`meetingsRevision`) changes.
     private var docsLoadKey: String {
-        dayItems.compactMap { item -> String? in
-            if case .moment(let m) = item { return "\(m.id)@\(m.record.endedAt ?? "")" }
-            return nil
-        }.joined(separator: "|") + "|" + (expandedId ?? "")
+        visibleMoments.map { "\($0.id)@\($0.record.endedAt ?? "")#\($0.record.momentCount)" }.joined(separator: "|")
+            + "|\(expandedId ?? "")|\(store.meetingsRevision)|\(filter == .saved ? "saved" : "day")"
+    }
+
+    private var expandedMoment: AmbientTimelineMoment? {
+        expandedId.flatMap { id in allMoments.first { $0.id == id } }
     }
 
     // MARK: Body
 
     var body: some View {
-        ScrollViewReader { proxy in
+        let items = dayItems
+        let showsScrubber = filter == .all && !isSearching
+        return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                header
+                header(items: items)
                     .padding(.horizontal, 22)
-                    .padding(.top, 14)
-                    .padding(.bottom, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, showsScrubber ? 8 : 12)
 
-                statusLine
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 12)
-
-                if trimmedQuery.isEmpty {
-                    DayScrubber(
+                if showsScrubber {
+                    AmbientDayScrubber(
                         day: selectedDay,
-                        items: dayItems,
+                        items: items,
                         isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
-                        scheme: scheme
-                    ) { id in
-                        withAnimation(.snappy(duration: 0.22)) { expandedId = id }
-                        withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
-                    }
-                    .frame(height: 38)
+                        scheme: scheme,
+                        onSelectMoment: { id in
+                            withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                            withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
+                        },
+                        onSelectMeeting: { id in
+                            withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("mtg-\(id)", anchor: .center) }
+                        }
+                    )
+                    .frame(height: 40)
                     .padding(.horizontal, 22)
                     .padding(.bottom, 8)
                 }
 
-                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                AmbientHeaderHairline(
+                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
 
-                stream
+                stream(items: items, proxy: proxy)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
+        .background { shortcuts }
         .task(id: docsLoadKey) { await loadDocs() }
-        .onChange(of: player.isAvailable) { _, available in
-            if available, let pending = pendingPlayId, pending == player.sessionId {
-                pendingPlayId = nil
-                player.play(from: 0)
-            }
-        }
-        .onChange(of: snap.pendingSlicesCount) { _, n in
-            finalizingPeak = n == 0 ? 0 : max(finalizingPeak, n)
+        .onChange(of: expandedId) { old, new in
+            // A closed drawer has no pause button, so its audio never keeps playing unseen.
+            if let old, old != new, player.sessionId == old { player.stop() }
         }
         .onDisappear { player.stop() }
         .confirmationDialog(
@@ -131,66 +190,68 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// ⌘F opens search, ⌘D saves the open moment. No visible buttons.
+    private var shortcuts: some View {
+        ZStack {
+            Button("Search moments") { openSearch() }
+                .keyboardShortcut("f", modifiers: .command)
+            Button("Save moment") {
+                if let m = expandedMoment { store.onToggleAmbientSaved?(m.id, !m.record.isPinned) }
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(expandedMoment == nil)
+        }
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
     // MARK: Header
 
-    private var header: some View {
-        let stats = AmbientTimelineStore.stats(for: dayItems)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                HStack(spacing: 2) {
+    /// Centered date stack, with the live status + filter on the left and actions on the right.
+    /// The side slots share the remaining width equally, so the date sits dead-center under the
+    /// top rail whatever they hold.
+    private func header(items: [AmbientTimelineItem]) -> some View {
+        ZStack(alignment: .top) {
+            centerStack(items: items)
+            HStack(alignment: .top, spacing: 0) {
+                leftSlot
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(width: Self.centerReserve, height: 1)
+                rightSlot
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(.top, 15)
+        }
+    }
+
+    private func centerStack(items: [AmbientTimelineItem]) -> some View {
+        let showsSaved = filter == .saved
+        return VStack(spacing: 2) {
+            Text(showsSaved ? "SAVED" : dayKicker(selectedDay))
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.0)
+                .foregroundStyle(showsSaved || calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
+            HStack(spacing: 4) {
+                if !showsSaved {
                     dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
-                    Text(dayTitle(selectedDay))
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 112)
+                }
+                Text(showsSaved ? "\(savedCount) saved" : AmbientFormat.monthDay.string(from: selectedDay))
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize()
+                if !showsSaved {
                     dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
                 }
-                Spacer(minLength: 8)
-
-                if snap.isEnabled && !snap.isPrivacyMuted {
-                    Button {
-                        store.onPinAmbientNow?()
-                    } label: {
-                        Label("Pin last 2m", systemImage: "pin")
-                    }
-                    .buttonStyle(TimelineActionStyle())
-                    .help(snap.isCapturing
-                        ? "Seal what’s being captured now so it lands on the timeline, and keep its audio"
-                        : "Keep the clip sealed in the last 2 minutes")
-                }
-                if snap.isEnabled {
-                    Button {
-                        store.onSetAmbientPrivacyMute?(!snap.isPrivacyMuted, nil)
-                    } label: {
-                        Label(snap.isPrivacyMuted ? "Resume" : "Privacy Mute",
-                              systemImage: snap.isPrivacyMuted ? "mic" : "mic.slash")
-                    }
-                    .buttonStyle(TimelineActionStyle(emphasized: snap.isPrivacyMuted))
-                }
-                Menu {
-                    Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
-                    Button("Last hour") { store.onForgetAmbient?(.lastHour) }
-                    Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
-                } label: {
-                    Text("Forget")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .tint(.secondary)
-                .fixedSize()
-                .help("Permanently delete recent ambient audio, transcripts, cues and open loops")
             }
-
-            HStack(spacing: 10) {
-                Text(statsLine(stats))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                searchField
-            }
+            .frame(height: 24)
+            Text(showsSaved ? savedStatsLine : statsLine(AmbientTimelineStore.stats(for: items)))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: Self.centerReserve - 8)
         }
+        .accessibilityElement(children: .contain)
     }
 
     private func dayStepButton(symbol: String, target: Date?, help: String) -> some View {
@@ -203,176 +264,308 @@ struct AmbientTimelineView: View {
             }
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .frame(width: 20, height: 20)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(target == nil ? Color.secondary.opacity(0.35) : Color.secondary)
+        .foregroundStyle(target == nil ? Color.secondary.opacity(0.3) : Color.secondary)
         .disabled(target == nil)
         .help(help)
+        .accessibilityLabel(help)
     }
 
     private var previousDay: Date? { days.first { $0 < selectedDay } }
     private var nextDay: Date? { days.last { $0 > selectedDay } }
 
-    private var searchField: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-            TextField("Search moments", text: $query)
-                .textFieldStyle(.plain)
-                .font(.system(size: 11))
-                .onExitCommand { query = "" }
-            if !query.isEmpty {
-                Button { query = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
+    // MARK: Header · left (live status + filter)
+
+    private var leftSlot: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            liveStatus
+                .lineLimit(1)
+                .frame(height: 20)
+            HStack(spacing: 14) {
+                AmbientFilterToggle(title: "All", count: nil, selected: filter == .all) { setFilter(.all) }
+                AmbientFilterToggle(title: "Saved", count: savedCount, selected: filter == .saved) { setFilter(.saved) }
             }
-        }
-        .frame(width: 168)
-        .padding(.vertical, 3)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
         }
     }
 
-    // MARK: Status line
-
     @ViewBuilder
-    private var statusLine: some View {
+    private var liveStatus: some View {
+        let pending = snap.pendingSlicesCount
         switch snap.phase {
         case .capturingEpisode:
-            liveRow {
-                BlinkingCaret(animate: !reduceMotion)
+            HStack(spacing: 7) {
+                AmbientCaret(animate: !reduceMotion)
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text("Capturing speech · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
                 }
-                routeText
-                if snap.pendingSlicesCount > 0 {
-                    Text("· transcribing \(snap.pendingSlicesCount)")
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                Spacer(minLength: 6)
-                Button("Pin now") { store.onPinAmbientNow?() }
-                    .buttonStyle(TimelineActionStyle(emphasized: true))
+                if pending > 0 { statusDetail("transcribing \(pending)") }
             }
-        case .idleListening:
-            liveRow {
-                Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
-                Text(snap.pendingSlicesCount > 0
-                     ? "Listening quietly · transcribing \(snap.pendingSlicesCount) clip\(snap.pendingSlicesCount == 1 ? "" : "s")"
-                     : "Listening quietly · 0 bytes written to disk")
-                    .font(.system(size: 11.5, weight: .medium))
-                routeText
-                Spacer(minLength: 6)
-                errorText
+        case .pausedForManualMeeting:
+            Button {
+                store.selectedTab = .home
+                store.selectMeeting(id: nil)
+                store.viewingLiveMeeting = true
+            } label: {
+                HStack(spacing: 7) {
+                    statusDot(store.isMeetingPaused ? Color.secondary.opacity(0.6) : Palette.accent.opacity(0.75))
+                    statusTitle(pausedMeetingTitle)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Ambient is paused while you record \(store.meetingActiveTitle.isEmpty ? "a meeting" : "“\(store.meetingActiveTitle)”"). Click to open it.")
+        case .privacyMuted(let until):
+            HStack(spacing: 7) {
+                statusRing
+                statusTitle(until.map { "Muted until \(AmbientFormat.pillTime.string(from: $0))" } ?? "Mic closed")
+                if until == nil { statusDetail("privacy mute") }
+            }
+        case .pausedClamshell:
+            HStack(spacing: 7) {
+                statusRing
+                statusTitle("Paused")
+                statusDetail("lid closed")
+            }
+            .help(snap.routeReason)
+        case .sleeping:
+            HStack(spacing: 7) {
+                statusRing
+                statusTitle("Sleeping")
+                statusDetail("mic closed")
             }
         case .finalizing(let remaining):
-            VStack(alignment: .leading, spacing: 5) {
-                liveRow {
-                    ProgressView().controlSize(.mini)
-                    Text("Finalizing last clip… \(remaining) slice\(remaining == 1 ? "" : "s") remaining")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    Text("mic off")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 6)
-                }
-                GeometryReader { geo in
-                    let peak = max(finalizingPeak, remaining, 1)
-                    let done = Double(peak - remaining) / Double(peak)
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Surface.hairline(scheme))
-                        Rectangle().fill(Palette.accent.opacity(0.8))
-                            .frame(width: max(2, geo.size.width * done))
+            HStack(spacing: 7) {
+                statusDot(Palette.accent.opacity(0.75))
+                statusTitle(finalizingTitle(max(remaining, pending)), monospacedDigits: true)
+                statusDetail("mic closed")
+            }
+        case .idleListening:
+            let route = AmbientFormat.compactRoute(snap.routeReason)
+            let title = pending > 0 ? finalizingTitle(pending) : "Listening quietly"
+            // The mic name is dropped whole, never truncated to a stub, when the slot is narrow.
+            ViewThatFits(in: .horizontal) {
+                if !route.isEmpty, route != "Listening quietly" {
+                    HStack(spacing: 7) {
+                        statusDot(Color.green.opacity(0.85))
+                        statusTitle(title, monospacedDigits: true)
+                        statusDetail(route)
+                        finalizeErrorMark
                     }
+                    .fixedSize()
                 }
-                .frame(height: 1)
-                .animation(.easeOut(duration: 0.3), value: remaining)
+                HStack(spacing: 7) {
+                    statusDot(Color.green.opacity(0.85))
+                    statusTitle(title, monospacedDigits: true)
+                    finalizeErrorMark
+                }
             }
-        case .privacyMuted(let until):
-            closedStrip(
-                title: until.map { "Privacy muted until \($0.formatted(date: .omitted, time: .shortened))" } ?? "Privacy muted",
-                detail: "Mic closed. Earlier moments stay browsable and searchable.",
-                action: ("Resume", { store.onSetAmbientPrivacyMute?(false, nil) })
-            )
-        case .pausedClamshell, .pausedForManualMeeting, .sleeping:
-            closedStrip(title: snap.phase.label, detail: snap.routeReason, action: nil)
+            .help(snap.routeReason)
         case .off:
-            closedStrip(
-                title: "Ambient is off",
-                detail: "Mic closed. Earlier moments stay browsable and searchable.",
-                action: ("Turn on", { store.updateConfig { $0.ambientEnabled = true } })
-            )
+            HStack(spacing: 7) {
+                statusRing
+                if pending > 0 {
+                    statusTitle(finalizingTitle(pending), monospacedDigits: true)
+                } else {
+                    statusTitle("Mic closed")
+                }
+                statusDetail("Ambient is off")
+            }
         }
     }
 
-    private func liveRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 7) { content() }
-            .lineLimit(1)
-            .frame(height: 20)
+    private func statusDot(_ color: Color) -> some View {
+        Circle().fill(color).frame(width: 6, height: 6)
+    }
+
+    /// A hollow dot: the mic is closed.
+    private var statusRing: some View {
+        Circle().strokeBorder(Color.secondary.opacity(0.7), lineWidth: 1).frame(width: 6, height: 6)
+    }
+
+    private func statusTitle(_ text: String, monospacedDigits: Bool = false) -> some View {
+        Text(text)
+            .font(monospacedDigits ? .system(size: 11.5, weight: .medium).monospacedDigit() : .system(size: 11.5, weight: .medium))
+            .foregroundStyle(.primary)
+            .layoutPriority(1)
+    }
+
+    private func statusDetail(_ text: String) -> some View {
+        Text("· \(text)")
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+            .truncationMode(.tail)
     }
 
     @ViewBuilder
-    private var routeText: some View {
-        if !snap.routeReason.isEmpty {
-            Text(snap.routeReason)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .truncationMode(.tail)
-        }
-    }
-
-    @ViewBuilder
-    private var errorText: some View {
+    private var finalizeErrorMark: some View {
         if let err = snap.lastFinalizeError {
-            Text("Last clip not transcribed: \(err)")
+            Image(systemName: "exclamationmark.circle")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
-                .help(err)
+                .help("Last clip not transcribed: \(err)")
+                .accessibilityLabel("Last clip not transcribed: \(err)")
         }
     }
 
-    private func closedStrip(title: String, detail: String, action: (String, () -> Void)?) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "mic.slash")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-            if !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 6)
-            if let action {
-                Button(action.0, action: action.1)
-                    .buttonStyle(TimelineActionStyle(emphasized: true))
+    private func finalizingTitle(_ n: Int) -> String {
+        "Finalizing \(n) clip\(n == 1 ? "" : "s")…"
+    }
+
+    private var pausedMeetingTitle: String {
+        let title = store.meetingActiveTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "Paused · Recording a meeting" : "Paused · Recording “\(title)”"
+    }
+
+    private func setFilter(_ next: Filter) {
+        guard filter != next else { return }
+        withAnimation(.easeOut(duration: 0.16)) {
+            filter = next
+            expandedId = nil
+        }
+    }
+
+    // MARK: Header · right (actions, or search once opened)
+
+    @ViewBuilder
+    private var rightSlot: some View {
+        Group {
+            if searchOpen {
+                searchField
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    actions(compact: false)
+                    actions(compact: true)
+                }
             }
         }
-        .lineLimit(1)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(Surface.hairline(scheme), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
-        )
+        .frame(height: 20)
+    }
+
+    private func actions(compact: Bool) -> some View {
+        HStack(spacing: compact ? 11 : 13) {
+            if snap.isEnabled && !snap.isPrivacyMuted {
+                Button {
+                    store.onPinAmbientNow?()
+                } label: {
+                    actionLabel("Save 2m", symbol: "bookmark", compact: compact)
+                }
+                .buttonStyle(TimelineActionStyle())
+                .help(snap.isCapturing
+                    ? "Save what’s being captured now: it lands on the timeline and its audio is kept"
+                    : "Save the clip from the last 2 minutes and keep its audio")
+                .accessibilityLabel("Save last 2 minutes")
+            }
+            if snap.isEnabled {
+                Button {
+                    store.onSetAmbientPrivacyMute?(!snap.isPrivacyMuted, nil)
+                } label: {
+                    actionLabel(
+                        snap.isPrivacyMuted ? "Resume" : "Mute",
+                        symbol: snap.isPrivacyMuted ? "mic" : "mic.slash",
+                        compact: compact && !snap.isPrivacyMuted)
+                }
+                .buttonStyle(TimelineActionStyle(emphasized: snap.isPrivacyMuted))
+                .help(snap.isPrivacyMuted ? "Open the mic again" : "Close the mic until you resume")
+                .accessibilityLabel(snap.isPrivacyMuted ? "Resume listening" : "Mute")
+            }
+            Menu {
+                Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
+                Button("Last hour") { store.onForgetAmbient?(.lastHour) }
+                Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
+            } label: {
+                Text("Forget")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .tint(.secondary)
+            .fixedSize()
+            .help("Permanently delete recent ambient audio, transcripts, cues and open loops")
+
+            Button {
+                openSearch()
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TimelineActionStyle())
+            .help("Search moments (⌘F)")
+            .accessibilityLabel("Search moments")
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func actionLabel(_ title: String, symbol: String, compact: Bool) -> some View {
+        if compact {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        } else {
+            Label(title, systemImage: symbol)
+        }
+    }
+
+    /// Only in the view tree while search is open, so opening the tab never focuses a text field.
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            StablePlaceholderTextField(placeholder: "Search moments", text: $query, font: .system(size: 11.5))
+                .focused($searchFocused)
+                .onExitCommand { closeSearch() }
+            Button {
+                closeSearch()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close search")
+            .accessibilityLabel("Close search")
+        }
+        .frame(maxWidth: 230)
+        .padding(.bottom, 3)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(searchFocused ? Palette.accent.opacity(0.8) : Surface.hairline(scheme))
+                .frame(height: searchFocused ? 1 : 0.5)
+        }
+        .onAppear {
+            DispatchQueue.main.async { searchFocused = true }
+        }
+    }
+
+    private func openSearch() {
+        if searchOpen {
+            searchFocused = true
+        } else {
+            searchOpen = true
+        }
+    }
+
+    private func closeSearch() {
+        query = ""
+        searchFocused = false
+        searchOpen = false
     }
 
     // MARK: Stream
 
     @ViewBuilder
-    private var stream: some View {
-        if !trimmedQuery.isEmpty {
+    private func stream(items: [AmbientTimelineItem], proxy: ScrollViewProxy) -> some View {
+        if isSearching {
             let groups = searchGroups
             if groups.isEmpty {
                 emptyNote("No moments match “\(trimmedQuery)”.")
@@ -380,28 +573,28 @@ struct AmbientTimelineView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(groups, id: \.day) { group in
-                            Text(dayTitle(group.day).uppercased())
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .tracking(1.0)
-                                .foregroundStyle(.tertiary)
-                                .padding(.leading, Self.railX + 18)
-                                .padding(.top, 14)
-                                .padding(.bottom, 2)
-                            ForEach(group.items) { row($0) }
+                            dayHeading(group.day)
+                            ForEach(group.items) { row($0, foldedCues: [], proxy: proxy) }
                         }
                     }
                     .padding(.vertical, 8)
                     .padding(.trailing, 22)
                 }
             }
-        } else if dayItems.isEmpty {
+        } else if filter == .saved {
+            savedShelf(proxy: proxy)
+        } else if items.isEmpty {
             emptyNote(calendar.isDateInToday(selectedDay)
                 ? (snap.isEnabled ? "Nothing heard yet today. Moments appear here once someone speaks." : "Nothing heard today. Turn Ambient on to keep a private timeline.")
                 : "Nothing heard this day.")
         } else {
+            // Cues heard inside the open moment are shown in its drawer, not twice.
+            let folded = Set(expandedMoment.map {
+                AmbientTimelineStore.cues(inside: $0, from: store.ambientCues).map(\.id)
+            } ?? [])
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(dayItems) { row($0) }
+                    ForEach(items) { row($0, foldedCues: folded, proxy: proxy) }
                 }
                 .padding(.vertical, 10)
                 .padding(.trailing, 22)
@@ -409,23 +602,38 @@ struct AmbientTimelineView: View {
         }
     }
 
+    private func dayHeading(_ day: Date) -> some View {
+        Text(dayHeadingText(day).uppercased())
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .tracking(1.0)
+            .foregroundStyle(.tertiary)
+            .padding(.leading, Self.railX + 18)
+            .padding(.top, 14)
+            .padding(.bottom, 2)
+    }
+
     private func emptyNote(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
     }
 
     @ViewBuilder
-    private func row(_ item: AmbientTimelineItem) -> some View {
+    private func row(_ item: AmbientTimelineItem, foldedCues: Set<String>, proxy: ScrollViewProxy) -> some View {
         switch item {
         case .moment(let m):
-            momentRow(m).id(item.id)
+            momentRow(m, proxy: proxy).id(item.id)
         case .cue(let c):
-            cueRow(c).id(item.id)
+            if !foldedCues.contains(c.id) {
+                cueRow(c).id(item.id)
+            }
         case .quiet(let q):
             quietRow(q).id(item.id)
+        case .meeting(let rec):
+            meetingRow(rec).id(item.id)
         }
     }
 
@@ -459,11 +667,18 @@ struct AmbientTimelineView: View {
         }
     }
 
-    private func momentRow(_ m: AmbientTimelineMoment) -> some View {
+    // MARK: Moment row
+
+    private func toggle(_ m: AmbientTimelineMoment) {
+        withAnimation(.snappy(duration: 0.22)) { expandedId = expandedId == m.id ? nil : m.id }
+    }
+
+    private func momentRow(_ m: AmbientTimelineMoment, proxy: ScrollViewProxy) -> some View {
         let expanded = expandedId == m.id
         let doc = docs[m.id]
-        let mood = doc.flatMap(dominantMood)
-        return railRow(time: Self.timeFormatter.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
+        let quotes = quotesBySession[m.id] ?? []
+        let mood = doc.flatMap { AmbientTimelineStore.dominantExpressiveMood(in: $0.segments) }
+        return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
             Circle()
                 .fill(Palette.accent)
                 .frame(width: 7, height: 7)
@@ -471,45 +686,58 @@ struct AmbientTimelineView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
         } content: {
             VStack(alignment: .leading, spacing: 4) {
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) { expandedId = expanded ? nil : m.id }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            if let mood {
-                                Circle()
-                                    .fill(VibePalette.mood(mood, scheme))
-                                    .frame(width: 5.5, height: 5.5)
-                                    .help(mood.label)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Button { toggle(m) } label: {
+                            HStack(spacing: 6) {
+                                if let mood {
+                                    Circle()
+                                        .fill(VibePalette.mood(mood, scheme))
+                                        .frame(width: 5.5, height: 5.5)
+                                        .help("Mostly \(mood.label.lowercased())")
+                                        .accessibilityLabel("Mostly \(mood.label.lowercased())")
+                                }
+                                Text(displayTitle(m.record))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if m.record.isPinned {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 8.5))
+                                        .foregroundStyle(.secondary)
+                                        .help("Saved")
+                                        .accessibilityLabel("Saved")
+                                }
+                                Spacer(minLength: 8)
                             }
-                            Text(displayTitle(m.record))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if m.record.isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 8.5))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            Spacer(minLength: 8)
-                            Text(metaLine(m))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
+                            .contentShape(Rectangle())
                         }
-                        Text(previewText(m, doc: doc))
+                        .buttonStyle(.plain)
+                        .accessibilityHint(expanded ? "Collapses this moment" : "Expands this moment")
+
+                        metaLine(m, doc: doc, quotes: quotes)
+                    }
+                    Button { toggle(m) } label: {
+                        Text(previewText(m, doc: doc, quotes: quotes))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(expanded ? 1 : 2)
                             .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+                .onTapGesture { toggle(m) }
 
                 if let loop = m.openLoops.first {
                     HStack(spacing: 5) {
-                        Circle().fill(VibePalette.mood(.surprised, scheme)).frame(width: 4.5, height: 4.5)
+                        // An open ring: a loop that is still open.
+                        Circle()
+                            .strokeBorder(VibePalette.mood(.surprised, scheme), lineWidth: 1.2)
+                            .frame(width: 6, height: 6)
                         Text(loop.text)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.primary.opacity(0.75))
@@ -524,16 +752,118 @@ struct AmbientTimelineView: View {
                 }
 
                 if expanded {
-                    drawer(m, doc: doc)
+                    if doc == nil && missingDocs.contains(m.id) {
+                        Text("This moment’s transcript isn’t on this Mac any more.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .padding(.vertical, 6)
+                    } else {
+                        AmbientMomentDrawer(
+                            moment: m,
+                            doc: doc,
+                            revision: docsGeneration,
+                            quotes: quotes,
+                            cues: AmbientTimelineStore.cues(inside: m, from: store.ambientCues),
+                            allCues: store.ambientCues,
+                            profiles: store.speakerProfiles,
+                            store: store,
+                            player: player,
+                            playRequest: $playRequest,
+                            previewPlayback: store.ambientPreview?.playback,
+                            onForget: { confirmForget = m },
+                            scrollTo: { id in
+                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
+                            }
+                        )
+                        .id("drawer-\(m.id)")
                         .transition(.opacity)
+                    }
                 }
             }
             .padding(.bottom, 6)
         }
     }
 
+    /// `4m · 3 speakers · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
+    /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers are dotted-underlined and
+    /// open the rename popover.
+    private func metaLine(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment]) -> some View {
+        let font = Font.system(size: 10, design: .monospaced)
+        let speakers = doc.map(AmbientSpeakerInfo.list(for:)) ?? []
+        let summary = AmbientSpeakerSummary.plan(speakers)
+        let shown = summary.shown
+        let fallbackNames = doc == nil ? m.record.speakerNames.filter { !VibeAnalytics.isUnlabeledSpeakerName($0) } : []
+        let quoteCount = max(quotes.count, m.record.momentCount)
+        let glyphs = doc.map { soundGlyphs(for: $0, moment: m) } ?? []
+        let directory = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+        return HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(AmbientFormat.duration(m.durationSeconds))
+            if !shown.isEmpty {
+                Text(" · ")
+                if let countLabel = summary.countLabel { Text(countLabel + " · ") }
+                ForEach(Array(shown.enumerated()), id: \.element.id) { idx, speaker in
+                    if idx > 0 { Text(", ") }
+                    AmbientSpeakerToken(
+                        speaker: speaker,
+                        sessionId: m.id,
+                        directory: directory,
+                        store: store,
+                        font: font,
+                        color: Color.secondary.opacity(0.75),
+                        interactive: speaker.isUnnamed
+                    )
+                }
+                if summary.overflow > 0 { Text(" +\(summary.overflow)") }
+            } else if !fallbackNames.isEmpty {
+                Text(" · " + fallbackNames.prefix(2).joined(separator: ", ")
+                    + (fallbackNames.count > 2 ? " +\(fallbackNames.count - 2)" : ""))
+            } else if doc == nil, m.record.speakerCount > 1 {
+                Text(" · \(m.record.speakerCount) voices")
+            }
+            if quoteCount > 0 {
+                Text(" · \(quoteCount) quote\(quoteCount == 1 ? "" : "s")")
+            } else {
+                Text(" · \(m.record.wordCount) words")
+            }
+            if !glyphs.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(glyphs, id: \.symbol) { glyph in
+                        Image(systemName: glyph.symbol)
+                            .font(.system(size: 9.5))
+                            .help(glyph.label)
+                            .accessibilityLabel(glyph.label)
+                    }
+                }
+                .padding(.leading, 8)
+            }
+        }
+        .font(font)
+        .foregroundStyle(.tertiary)
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    /// Up to three distinct sounds heard in the moment, longest-running first.
+    private func soundGlyphs(for doc: MeetingTranscriptDocument, moment: AmbientTimelineMoment) -> [(symbol: String, label: String)] {
+        guard !doc.soundEvents.isEmpty else { return [] }
+        let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: store.ambientCues)
+        var weight: [String: Double] = [:]
+        var label: [String: String] = [:]
+        for run in runs {
+            let symbol = AmbientFormat.soundSymbol(run.symbolName)
+            weight[symbol, default: 0] += max(1, run.end - run.start)
+            if label[symbol] == nil { label[symbol] = run.label }
+        }
+        return weight
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(3)
+            .map { ($0.key, label[$0.key] ?? "") }
+    }
+
+    // MARK: Cue, quiet and meeting rows
+
     private func cueRow(_ c: AmbientTimelineCue) -> some View {
-        railRow(time: Self.timeFormatter.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3) {
+        railRow(time: AmbientFormat.time.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3) {
             Image(systemName: c.symbol)
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(VibePalette.mood(.neutral, scheme))
@@ -563,213 +893,215 @@ struct AmbientTimelineView: View {
         railRow(time: "", topPadding: 2) {
             EmptyView()
         } content: {
-            Text("· · ·   \(Self.duration(q.durationSeconds)) quiet · nothing saved")
+            Text("· · ·   \(AmbientFormat.duration(q.durationSeconds)) quiet · nothing saved")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
                 .padding(.vertical, 1)
         }
     }
 
-    // MARK: Drawer
-
-    private func drawer(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?) -> some View {
-        let isThis = player.sessionId == m.id
-        let playing = isThis && player.isPlaying
-        let loading = isThis && player.isLoading
-        let noAudio = isThis && !player.isLoading && !player.isAvailable && pendingPlayId == nil
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Button {
-                    togglePlay(m)
-                } label: {
-                    HStack(spacing: 5) {
-                        if loading {
-                            ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10)
-                        } else {
-                            Image(systemName: playing ? "pause.fill" : "play.fill")
-                                .font(.system(size: 9))
-                        }
-                        Text(playing ? "Pause" : "Play")
-                        if isThis && player.isAvailable {
-                            Text("\(MeetingFormatting.clock(player.currentTime)) / \(MeetingFormatting.clock(player.duration))")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                }
-                .buttonStyle(TimelineActionStyle(emphasized: true))
-                .disabled(noAudio)
-                .help(noAudio ? "No audio kept for this moment" : "Play this moment")
-
-                Button("Promote to Meeting") { store.promoteAmbientToMeeting(id: m.id) }
+    /// A formal meeting recorded that day: one restrained line that points at MEETINGS. The ink
+    /// bar on the rail matches its span on the day scrubber.
+    private func meetingRow(_ rec: MeetingSessionRecord) -> some View {
+        let span = AmbientTimelineStore.meetingSpan(of: rec)
+        let named = rec.speakerNames.filter { !VibeAnalytics.isUnlabeledSpeakerName($0) }
+        var meta = [AmbientFormat.duration(span.upperBound.timeIntervalSince(span.lowerBound))]
+        if !named.isEmpty {
+            meta.append(named.prefix(2).joined(separator: ", ") + (named.count > 2 ? " +\(named.count - 2)" : ""))
+        }
+        let title = rec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return railRow(time: AmbientFormat.time.string(from: span.lowerBound), timeColor: .secondary.opacity(0.7), topPadding: 4) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(Palette.ink(scheme).opacity(scheme == .dark ? 0.50 : 0.42))
+                .frame(width: 3, height: 12)
+                .padding(.top, 1)
+                .frame(maxHeight: .infinity, alignment: .top)
+        } content: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Recorded in meeting")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Text("·")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                Text("“\(title.isEmpty ? "Untitled meeting" : title)”")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.8))
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text(meta.joined(separator: " · "))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+                Button("Open →") { store.openMeetingDetail(id: rec.id) }
                     .buttonStyle(TimelineActionStyle())
-                    .help("Move into MEETINGS so it’s kept alongside your formal meetings")
-                Button(copiedId == m.id ? "Copied" : "Copy text") { copy(m, doc: doc) }
-                    .buttonStyle(TimelineActionStyle())
-                Button("Open detail") { store.openMeetingDetail(id: m.id) }
-                    .buttonStyle(TimelineActionStyle())
-                    .help("Open the full view to rename speakers, add notes, and scrub audio")
-                Spacer(minLength: 6)
-                Button("Forget") { confirmForget = m }
-                    .buttonStyle(TimelineActionStyle(destructive: true))
-                    .help("Permanently delete this moment")
+                    .padding(.leading, 4)
+                    .help("Open this meeting")
+                    .accessibilityLabel("Open meeting \(title)")
             }
             .lineLimit(1)
+        }
+    }
 
-            if let doc {
-                let segs = doc.segments.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
-                let origin = segs.first?.start ?? 0
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(segs.prefix(60)) { seg in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(MeetingFormatting.clock(seg.start - origin))
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 34, alignment: .trailing)
-                            Text(doc.resolvedLabel(for: seg.speakerId))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(seg.moodEmotion.map { VibePalette.mood($0, scheme) } ?? Color.primary.opacity(0.8))
-                                .frame(width: 74, alignment: .leading)
-                                .lineLimit(1)
-                            Text(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.primary.opacity(0.85))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
+    // MARK: Saved shelf
+
+    @ViewBuilder
+    private func savedShelf(proxy: ScrollViewProxy) -> some View {
+        let groups = savedGroups
+        if groups.isEmpty {
+            emptyNote(savedCount > 0
+                ? "Loading saved moments…"
+                : "Nothing saved yet.\nSave a moment, or bookmark a line inside one, and it stays here with its audio.")
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(groups, id: \.day) { group in
+                        dayHeading(group.day)
+                        ForEach(group.items) { item in
+                            let m = moment(for: item)
+                            momentRow(m, proxy: proxy).id("m-\(item.id)")
+                            if expandedId != item.id {
+                                ForEach(item.moments) { quote in
+                                    quoteRow(quote, in: m)
+                                }
+                            }
                         }
                     }
-                    if segs.count > 60 {
-                        Text("\(segs.count - 60) more turns in the full detail view")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                    }
                 }
-            } else {
-                ProgressView().controlSize(.small)
+                .padding(.vertical, 8)
+                .padding(.trailing, 22)
             }
         }
-        .padding(.top, 6)
-        .padding(.bottom, 4)
-        .padding(.leading, 10)
-        .overlay(alignment: .leading) {
-            Rectangle().fill(Palette.accent.opacity(0.45)).frame(width: 1)
+    }
+
+    private func moment(for item: AmbientSavedItem) -> AmbientTimelineMoment {
+        if let existing = allMoments.first(where: { $0.id == item.id }) { return existing }
+        let span = AmbientTimelineStore.span(of: item.record)
+        return AmbientTimelineMoment(record: item.record, start: span.lowerBound, end: span.upperBound, openLoops: [])
+    }
+
+    /// One saved quote under its moment: where it sits in the moment (`0:33`), the line behind a
+    /// serif opening quote, who said it, and a single click to open the moment and play from there.
+    private func quoteRow(_ quote: MeetingMoment, in m: AmbientTimelineMoment) -> some View {
+        let speaker = quote.speakerNames.first ?? ""
+        let clock = docs[m.id].map { AmbientMomentClock(doc: $0, fallbackDuration: m.durationSeconds) }
+        let offset = clock?.display(quote.timestampSeconds) ?? quote.timestampSeconds
+        return railRow(time: AmbientFormat.clock(offset), timeColor: .secondary.opacity(0.6), topPadding: 1) {
+            Color.clear
+        } content: {
+            Button {
+                playRequest = AmbientPlayRequest(
+                    sessionId: m.id, transcriptTime: quote.timestampSeconds, segmentId: quote.segmentId)
+                withAnimation(.snappy(duration: 0.22)) { expandedId = m.id }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("“")
+                        .font(.system(size: 17, weight: .semibold, design: .serif))
+                        .foregroundStyle(Palette.accent)
+                        .frame(width: 9, alignment: .leading)
+                        .baselineOffset(-4)
+                    Text(quote.displayNote)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 8)
+                    if !speaker.isEmpty {
+                        Text(speaker)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open this moment and play from here")
+            .accessibilityLabel("Saved quote\(speaker.isEmpty ? "" : " from \(speaker)"): \(quote.displayNote)")
+            .accessibilityHint("Opens the moment and plays from this line")
         }
     }
 
     // MARK: Actions
 
-    private func togglePlay(_ m: AmbientTimelineMoment) {
-        if player.sessionId == m.id && player.isAvailable {
-            player.togglePlayPause()
-            return
-        }
-        pendingPlayId = m.id
-        player.load(
-            sessionId: m.id,
-            directory: URL(fileURLWithPath: m.record.directoryPath, isDirectory: true),
-            fallbackDuration: m.durationSeconds,
-            revision: m.record.endedAt ?? ""
-        )
-        // `load` returns early when this revision is already loaded and available.
-        if player.isAvailable && !player.isLoading {
-            pendingPlayId = nil
-            player.play(from: 0)
-        }
-    }
-
-    private func copy(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?) {
-        let text: String
-        if let doc {
-            text = doc.segments.map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }.joined(separator: "\n")
-        } else {
-            text = m.record.previewText
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        copiedId = m.id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            if copiedId == m.id { copiedId = nil }
-        }
-    }
-
     private func forget(_ m: AmbientTimelineMoment) {
         if player.sessionId == m.id { player.reset() }
         if expandedId == m.id { expandedId = nil }
         docs[m.id] = nil
+        savedItems.removeAll { $0.id == m.id }
         store.onForgetAmbientMoment?(m.id)
     }
 
+    /// Loads transcripts for the visible moments and the cross-day saved items (the same listing
+    /// `AppStore.ambientSavedItems()` returns), off the main thread.
     private func loadDocs() async {
-        let wanted: [(String, String)] = dayItems.compactMap {
-            if case .moment(let m) = $0 { return (m.id, m.record.directoryPath) }
-            return nil
+        if let preview = store.ambientPreview {
+            docs = preview.docs
+            savedItems = preview.savedItems
+            return
         }
-        guard !wanted.isEmpty else { return }
-        let loaded = await Task.detached(priority: .utility) { () -> [String: MeetingTranscriptDocument] in
+        let wanted = visibleMoments.map { ($0.id, $0.record.directoryPath) }
+        let sessions = store.meetingSessions
+        let loaded = await Task.detached(priority: .utility) {
+            () -> (docs: [String: MeetingTranscriptDocument], missing: Set<String>, saved: [AmbientSavedItem]) in
             var out: [String: MeetingTranscriptDocument] = [:]
+            var missing: Set<String> = []
             for (id, path) in wanted {
                 if let doc = MeetingStore.loadTranscript(in: URL(fileURLWithPath: path, isDirectory: true)) {
                     out[id] = doc
+                } else {
+                    missing.insert(id)
                 }
             }
-            return out
+            return (out, missing, AmbientTimelineStore.savedItems(from: sessions))
         }.value
         guard !Task.isCancelled else { return }
-        docs.merge(loaded) { _, new in new }
+        docs.merge(loaded.docs) { _, new in new }
+        missingDocs = loaded.missing
+        savedItems = loaded.saved
+        docsGeneration &+= 1
     }
 
     // MARK: Formatting
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "h:mm a"
-        return f
-    }()
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MMM d"
-        return f
-    }()
-
-    private func dayTitle(_ day: Date) -> String {
-        let base = Self.dayFormatter.string(from: day)
-        if calendar.isDateInToday(day) { return "Today, \(base)" }
-        if calendar.isDateInYesterday(day) { return "Yesterday, \(base)" }
-        let weekday = DateFormatter()
-        weekday.dateFormat = "EEE"
-        return "\(weekday.string(from: day)), \(base)"
+    /// `TODAY`, `YESTERDAY`, or the weekday (with the year once it is not this year).
+    private func dayKicker(_ day: Date) -> String {
+        if calendar.isDateInToday(day) { return "TODAY" }
+        if calendar.isDateInYesterday(day) { return "YESTERDAY" }
+        let weekday = AmbientFormat.weekday.string(from: day).uppercased()
+        if calendar.component(.year, from: day) != calendar.component(.year, from: Date()) {
+            return "\(weekday) · \(AmbientFormat.year.string(from: day))"
+        }
+        return weekday
     }
 
-    static func duration(_ seconds: Double) -> String {
-        let s = max(0, Int(seconds.rounded()))
-        if s < 60 { return "\(s)s" }
-        let m = s / 60
-        if m < 60 { return "\(m)m" }
-        let h = m / 60
-        let rem = m % 60
-        return rem == 0 ? "\(h)h" : "\(h)h \(rem)m"
+    private func dayHeadingText(_ day: Date) -> String {
+        let base = AmbientFormat.monthDay.string(from: day)
+        if calendar.isDateInToday(day) { return "Today, \(base)" }
+        if calendar.isDateInYesterday(day) { return "Yesterday, \(base)" }
+        return "\(AmbientFormat.weekday.string(from: day)), \(base)"
     }
 
     private func statsLine(_ s: AmbientDayStats) -> String {
         var parts = ["\(s.moments) moment\(s.moments == 1 ? "" : "s")"]
-        if s.speechSeconds > 0 { parts.append("\(Self.duration(s.speechSeconds)) speech") }
-        if s.quietSeconds > 0 { parts.append("\(Self.duration(s.quietSeconds)) quiet") }
+        if s.speechSeconds > 0 { parts.append("\(AmbientFormat.duration(s.speechSeconds)) speech") }
         if s.cues > 0 { parts.append("\(s.cues) cue\(s.cues == 1 ? "" : "s")") }
-        if s.openLoops > 0 { parts.append("\(s.openLoops) open loop\(s.openLoops == 1 ? "" : "s")") }
         return parts.joined(separator: " · ")
     }
 
-    private func metaLine(_ m: AmbientTimelineMoment) -> String {
-        var parts = [Self.duration(m.durationSeconds)]
-        let named = m.record.speakerNames.filter { !VibeAnalytics.isUnlabeledSpeakerName($0) }
-        if !named.isEmpty {
-            parts.append(named.prefix(2).joined(separator: ", ") + (named.count > 2 ? " +\(named.count - 2)" : ""))
-        } else if m.record.speakerCount > 1 {
-            parts.append("\(m.record.speakerCount) voices")
-        }
-        parts.append("\(m.record.wordCount) words")
-        return parts.joined(separator: " · ")
+    private var savedStatsLine: String {
+        let moments = store.meetingSessions.filter { $0.isAmbient && $0.status != .recording && $0.isPinned }.count
+        let quotes = savedCount - moments
+        var parts: [String] = []
+        if moments > 0 { parts.append("\(moments) moment\(moments == 1 ? "" : "s")") }
+        if quotes > 0 { parts.append("\(quotes) quote\(quotes == 1 ? "" : "s")") }
+        return parts.isEmpty ? "audio kept on this Mac" : parts.joined(separator: " · ")
     }
 
     private func displayTitle(_ rec: MeetingSessionRecord) -> String {
@@ -779,7 +1111,12 @@ struct AmbientTimelineView: View {
         return t
     }
 
-    private func previewText(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?) -> String {
+    /// A quote-only save leads with its first saved line. Everything else leads with the opening turns.
+    private func previewText(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment]) -> String {
+        if !m.record.isPinned, let quote = quotes.first {
+            let line = MeetingStore.oneLine(quote.sourceQuote ?? "")
+            if !line.isEmpty { return "“\(line)”" }
+        }
         if let doc {
             let joined = doc.segments.prefix(4).map(\.text).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -788,211 +1125,8 @@ struct AmbientTimelineView: View {
         return m.record.previewText
     }
 
-    private func dominantMood(_ doc: MeetingTranscriptDocument) -> MeetingEmotion? {
-        var weight: [MeetingEmotion: Double] = [:]
-        for seg in doc.segments {
-            guard let mood = seg.moodEmotion else { continue }
-            weight[mood, default: 0] += max(0.5, seg.end - seg.start)
-        }
-        return weight.max { $0.value < $1.value }?.key
-    }
-
     private func elapsed(since start: Date?, now: Date) -> String {
         guard let start else { return "0:00" }
-        let s = max(0, Int(now.timeIntervalSince(start)))
-        return s >= 3600
-            ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
-            : String(format: "%d:%02d", s / 60, s % 60)
-    }
-}
-
-// MARK: - Day scrubber
-
-/// Hairline ruler across the day's active hours: terracotta speech spans, mist-blue room cues,
-/// ochre open-loop dots, and a live needle at "now".
-private struct DayScrubber: View {
-    let day: Date
-    let items: [AmbientTimelineItem]
-    let isLive: Bool
-    let scheme: ColorScheme
-    let onSelect: (String) -> Void
-
-    private var range: ClosedRange<Date> {
-        let cal = Calendar.current
-        let dayStart = cal.startOfDay(for: day)
-        let dayEnd = dayStart.addingTimeInterval(86_400)
-        let real = items.filter {
-            if case .quiet = $0 { return false }
-            return true
-        }
-        let earliest = real.map(\.start).min()
-        let latest = real.map(\.end).max()
-        var lower = min(earliest ?? dayStart.addingTimeInterval(8 * 3600), dayStart.addingTimeInterval(8 * 3600))
-        lower = cal.dateInterval(of: .hour, for: lower)?.start ?? lower
-        var upperBase = latest ?? dayStart.addingTimeInterval(18 * 3600)
-        if cal.isDateInToday(day) {
-            upperBase = max(upperBase, Date())
-        } else {
-            upperBase = max(upperBase, dayStart.addingTimeInterval(18 * 3600))
-        }
-        var upper = (cal.dateInterval(of: .hour, for: upperBase)?.end ?? upperBase)
-        upper = min(upper, dayEnd)
-        if upper.timeIntervalSince(lower) < 3 * 3600 {
-            upper = min(dayEnd, lower.addingTimeInterval(3 * 3600))
-        }
-        return lower...upper
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let r = range
-            let span = max(1, r.upperBound.timeIntervalSince(r.lowerBound))
-            let width = geo.size.width
-            let x: (Date) -> CGFloat = { d in
-                CGFloat(min(max(0, d.timeIntervalSince(r.lowerBound) / span), 1)) * width
-            }
-            let hours = hourMarks(in: r)
-            let step = hours.count > 12 ? 3 : (hours.count > 6 ? 2 : 1)
-            ZStack(alignment: .topLeading) {
-                Rectangle()
-                    .fill(Surface.hairline(scheme))
-                    .frame(width: width, height: 0.5)
-                    .offset(y: 14)
-
-                ForEach(Array(hours.enumerated()), id: \.offset) { idx, h in
-                    let major = idx % step == 0
-                    Rectangle()
-                        .fill(Surface.hairline(scheme))
-                        .frame(width: 0.5, height: major ? 5 : 3)
-                        .offset(x: x(h), y: 14)
-                    if major {
-                        Text(Self.hourLabel(h))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .fixedSize()
-                            .offset(x: x(h) - 6, y: 22)
-                    }
-                }
-
-                ForEach(items) { item in
-                    switch item {
-                    case .moment(let m):
-                        let x0 = x(m.start)
-                        let w = max(3, x(m.end) - x0)
-                        Button { onSelect(m.id) } label: {
-                            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                                .fill(Palette.accent.opacity(0.85))
-                                .frame(width: w, height: 9)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 2)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("\(AmbientTimelineView.duration(m.durationSeconds)) · \(m.record.previewText)")
-                        .offset(x: x0 - 2, y: 6)
-                        if !m.openLoops.isEmpty {
-                            Circle()
-                                .fill(VibePalette.mood(.surprised, scheme))
-                                .frame(width: 4, height: 4)
-                                .offset(x: x0 + w / 2 - 2, y: 2)
-                                .allowsHitTesting(false)
-                        }
-                    case .cue(let c):
-                        Circle()
-                            .fill(VibePalette.mood(.neutral, scheme))
-                            .frame(width: 5, height: 5)
-                            .offset(x: x(c.at) - 2.5, y: 12)
-                            .help(c.title)
-                    case .quiet:
-                        EmptyView()
-                    }
-                }
-
-                if isLive {
-                    let nx = x(Date())
-                    Rectangle()
-                        .fill(Palette.accent)
-                        .frame(width: 1, height: 20)
-                        .offset(x: nx, y: 4)
-                    Circle()
-                        .fill(Palette.accent)
-                        .frame(width: 4, height: 4)
-                        .offset(x: nx - 1.5, y: 2)
-                }
-            }
-        }
-    }
-
-    private func hourMarks(in r: ClosedRange<Date>) -> [Date] {
-        var out: [Date] = []
-        var t = r.lowerBound
-        while t <= r.upperBound {
-            out.append(t)
-            t = t.addingTimeInterval(3600)
-        }
-        return out
-    }
-
-    private static let hourFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "ha"
-        f.amSymbol = "a"
-        f.pmSymbol = "p"
-        return f
-    }()
-
-    static func hourLabel(_ d: Date) -> String { hourFormatter.string(from: d) }
-}
-
-// MARK: - Small pieces
-
-/// The orange text caret from Yap's identity, blinking while speech is being captured.
-private struct BlinkingCaret: View {
-    let animate: Bool
-    @State private var on = true
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
-            .fill(Palette.accent)
-            .frame(width: 2, height: 12)
-            .opacity(on ? 1 : 0.15)
-            .onAppear {
-                guard animate else { return }
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { on = false }
-            }
-    }
-}
-
-/// Plain text actions: no pills or boxes, accent on hover / emphasis.
-private struct TimelineActionStyle: ButtonStyle {
-    var emphasized = false
-    var destructive = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        TimelineActionLabel(configuration: configuration, emphasized: emphasized, destructive: destructive)
-    }
-}
-
-private struct TimelineActionLabel: View {
-    let configuration: ButtonStyleConfiguration
-    let emphasized: Bool
-    let destructive: Bool
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovering = false
-
-    var body: some View {
-        configuration.label
-            .font(.system(size: 11, weight: .medium))
-            .labelStyle(.titleAndIcon)
-            .foregroundStyle(isEnabled ? color : Color.secondary.opacity(0.4))
-            .opacity(configuration.isPressed ? 0.6 : 1)
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-    }
-
-    private var color: Color {
-        if destructive { return hovering ? Color.red : Color.secondary }
-        if emphasized || hovering { return Palette.accent }
-        return Color.secondary
+        return AmbientFormat.clock(now.timeIntervalSince(start))
     }
 }

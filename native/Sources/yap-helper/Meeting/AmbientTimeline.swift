@@ -42,12 +42,16 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
     case moment(AmbientTimelineMoment)
     case cue(AmbientTimelineCue)
     case quiet(AmbientQuietGap)
+    /// A formal (non-ambient) meeting recorded that day. A one-line marker only: its transcript
+    /// stays in MEETINGS, and its span never counts as "quiet".
+    case meeting(MeetingSessionRecord)
 
     var id: String {
         switch self {
         case .moment(let m): return "m-\(m.id)"
         case .cue(let c): return "c-\(c.id)"
         case .quiet(let q): return q.id
+        case .meeting(let r): return "mtg-\(r.id)"
         }
     }
 
@@ -66,6 +70,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .moment(let m): return m.start
         case .cue(let c): return c.at
         case .quiet(let q): return q.start
+        case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).lowerBound
         }
     }
 
@@ -74,6 +79,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .moment(let m): return m.end
         case .cue(let c): return c.at
         case .quiet(let q): return q.end
+        case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).upperBound
         }
     }
 }
@@ -84,6 +90,8 @@ struct AmbientDayStats: Equatable, Sendable {
     var quietSeconds: Double = 0
     var cues: Int = 0
     var openLoops: Int = 0
+    /// Formal meetings recorded that day (shown as markers, not counted as speech).
+    var meetings: Int = 0
 }
 
 enum AmbientTimelineStore {
@@ -99,7 +107,11 @@ enum AmbientTimelineStore {
 
     // MARK: Cue persistence
 
+    /// Serializes every read-modify-write of `cues.json` (live alerts vs. Forget pruning).
+    private static let cueLock = NSRecursiveLock()
+
     static func loadCues(from url: URL = cuesURL) -> [AmbientTimelineCue] {
+        cueLock.lock(); defer { cueLock.unlock() }
         guard let data = try? Data(contentsOf: url) else { return [] }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
@@ -107,6 +119,7 @@ enum AmbientTimelineStore {
     }
 
     static func saveCues(_ cues: [AmbientTimelineCue], to url: URL = cuesURL) {
+        cueLock.lock(); defer { cueLock.unlock() }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -123,6 +136,7 @@ enum AmbientTimelineStore {
         now: Date = Date(),
         in url: URL = cuesURL
     ) -> [AmbientTimelineCue] {
+        cueLock.lock(); defer { cueLock.unlock() }
         var cues = loadCues(from: url)
         // Whole seconds so the ISO-8601 file round-trips exactly.
         let at = Date(timeIntervalSince1970: event.at.timeIntervalSince1970.rounded(.down))
@@ -152,6 +166,7 @@ enum AmbientTimelineStore {
         within span: ClosedRange<Date>? = nil,
         in url: URL = cuesURL
     ) -> [AmbientTimelineCue] {
+        cueLock.lock(); defer { cueLock.unlock() }
         var cues = loadCues(from: url)
         let before = cues.count
         cues.removeAll { cue in
@@ -209,7 +224,32 @@ enum AmbientTimelineStore {
         return days.sorted(by: >)
     }
 
-    /// Quiet gaps (>= threshold) between adjacent items, computed on an ascending sweep.
+    /// Formal meetings (never ambient, never the one still recording) that started on `day`.
+    static func formalMeetings(
+        on day: Date,
+        from sessions: [MeetingSessionRecord],
+        calendar: Calendar = .current
+    ) -> [MeetingSessionRecord] {
+        let dayStart = calendar.startOfDay(for: day)
+        return sessions.filter { rec in
+            guard !rec.isAmbient, rec.status != .recording else { return false }
+            return calendar.isDate(meetingSpan(of: rec).lowerBound, inSameDayAs: dayStart)
+        }
+    }
+
+    /// Wall-clock span of a formal meeting. Unlike an ambient moment it is not capped at 30 min.
+    static func meetingSpan(of record: MeetingSessionRecord) -> ClosedRange<Date> {
+        let iso = ISO8601DateFormatter()
+        let start = iso.date(from: record.createdAt) ?? Date.distantPast
+        var end = record.endedAt.flatMap { iso.date(from: $0) } ?? start
+        if end <= start, record.durationSeconds > 0 {
+            end = start.addingTimeInterval(record.durationSeconds)
+        }
+        return start...max(start, end)
+    }
+
+    /// Quiet gaps (>= threshold) between adjacent items, computed on an ascending sweep. A
+    /// `.meeting` item covers its whole span, so time recorded in a formal meeting is never quiet.
     static func quietGaps(
         between items: [AmbientTimelineItem],
         threshold: TimeInterval = quietGapThreshold
@@ -235,6 +275,7 @@ enum AmbientTimelineStore {
         for day: Date,
         moments: [AmbientTimelineMoment],
         cues: [AmbientTimelineCue],
+        meetings: [MeetingSessionRecord] = [],
         calendar: Calendar = .current,
         quietThreshold: TimeInterval = quietGapThreshold
     ) -> [AmbientTimelineItem] {
@@ -242,6 +283,9 @@ enum AmbientTimelineStore {
         var base: [AmbientTimelineItem] = []
         for m in moments where calendar.isDate(m.start, inSameDayAs: dayStart) {
             base.append(.moment(m))
+        }
+        for rec in formalMeetings(on: dayStart, from: meetings, calendar: calendar) {
+            base.append(.meeting(rec))
         }
         for c in cues where calendar.isDate(c.at, inSameDayAs: dayStart) {
             base.append(.cue(c))
@@ -265,6 +309,8 @@ enum AmbientTimelineStore {
                 s.cues += 1
             case .quiet(let q):
                 s.quietSeconds += q.durationSeconds
+            case .meeting:
+                s.meetings += 1
             }
         }
         return s
@@ -305,6 +351,282 @@ enum AmbientTimelineStore {
         let loops = AmbientOpenLoopStore.prune(sessionIds: [id], in: loopsURL)
         let cues = pruneCues(sessionIds: [id], within: span, in: cuesURL)
         return (loops, cues)
+    }
+}
+
+/// Forget with no daemon running (`yap ambient forget` offline): deletes every ambient episode
+/// whose span overlaps the window (`end >= cutoff`) and prunes cues, open loops, and `recent.md`.
+enum AmbientOfflineForget {
+    /// "Current episode" with no live daemon = the most recent episode that ended this recently.
+    static let recentEpisodeSeconds: TimeInterval = 5 * 60
+
+    /// Session ids a forget window covers.
+    static func targetIds(
+        window: AmbientRecordingController.ForgetWindow,
+        records: [MeetingSessionRecord],
+        now: Date = Date()
+    ) -> (ids: Set<String>, cutoff: Date?, episodeStart: Date?) {
+        let ambient = records.filter(\.isAmbient)
+        if let secs = window.seconds {
+            let cutoff = now.addingTimeInterval(-secs)
+            let ids = Set(ambient.filter { AmbientTimelineStore.span(of: $0).upperBound >= cutoff }.map(\.id))
+            return (ids, cutoff, nil)
+        }
+        let recentCutoff = now.addingTimeInterval(-recentEpisodeSeconds)
+        guard let latest = ambient
+            .map({ ($0, AmbientTimelineStore.span(of: $0)) })
+            .filter({ $0.1.upperBound >= recentCutoff })
+            .max(by: { $0.1.upperBound < $1.1.upperBound })
+        else { return ([], nil, nil) }
+        return ([latest.0.id], nil, latest.1.lowerBound)
+    }
+
+    @discardableResult
+    static func run(
+        window: AmbientRecordingController.ForgetWindow,
+        now: Date = Date(),
+        root: URL = MeetingStore.rootDirectory,
+        loopsURL: URL = AmbientOpenLoopStore.defaultURL,
+        cuesURL: URL = AmbientTimelineStore.cuesURL,
+        agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL
+    ) -> Int {
+        AmbientAgentContextBridge.clear(at: agentContextURL)
+        let records = MeetingStore.listSessions(root: root, activeSessionId: "")
+        let target = targetIds(window: window, records: records, now: now)
+        for id in target.ids {
+            MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
+        }
+        AmbientOpenLoopStore.prune(sessionIds: target.ids, since: target.cutoff, in: loopsURL)
+        AmbientTimelineStore.pruneCues(
+            sessionIds: target.ids, since: target.cutoff ?? target.episodeStart, in: cuesURL)
+        return target.ids.count
+    }
+}
+
+/// One entry in the cross-day "Saved" reel: a Saved (pinned) moment and/or a moment holding
+/// bookmarked quotes.
+struct AmbientSavedItem: Identifiable, Equatable, Sendable {
+    let record: MeetingSessionRecord
+    /// Bookmarked turns / notes in `moments.json`, oldest first (empty for a Saved-only moment).
+    let moments: [MeetingMoment]
+
+    var id: String { record.id }
+    /// The whole moment was saved (pinned), not just quotes inside it.
+    var isSaved: Bool { record.isPinned }
+    var start: Date { AmbientTimelineStore.span(of: record).lowerBound }
+}
+
+extension AmbientTimelineStore {
+    static let soundCueDedupeWindow: TimeInterval = 3
+
+    /// Drops transcript sound events that duplicate a live room cue of the same kind heard within
+    /// ±`window` seconds (e.g. a "Door knock" cue and the CED-Tiny "Door knock" event).
+    /// `sessionStart` maps episode-relative event times onto wall clock.
+    static func dedupeSoundEvents(
+        _ events: [MeetingSoundEvent],
+        sessionStart: Date,
+        against cues: [AmbientTimelineCue],
+        window: TimeInterval = soundCueDedupeWindow
+    ) -> [MeetingSoundEvent] {
+        let roomCues = cues.filter { !$0.isNameCall }
+        guard !events.isEmpty, !roomCues.isEmpty else { return events }
+        func norm(_ s: String) -> String { s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
+        return events.filter { ev in
+            let label = norm(ev.label)
+            let evStart = sessionStart.addingTimeInterval(ev.start - window)
+            let evEnd = sessionStart.addingTimeInterval(ev.end + window)
+            return !roomCues.contains { cue in
+                let title = norm(cue.title)
+                let sameKind = !label.isEmpty && !title.isEmpty && (title.contains(label) || label.contains(title))
+                return sameKind && cue.at >= evStart && cue.at <= evEnd
+            }
+        }
+    }
+
+    /// Every Saved ambient item across all days, newest first: Saved (pinned) moments plus moments
+    /// that contain bookmarked quotes. Reads `moments.json` only for records with `momentCount > 0`.
+    static func savedItems(
+        from sessions: [MeetingSessionRecord],
+        root: URL = MeetingStore.rootDirectory
+    ) -> [AmbientSavedItem] {
+        sessions
+            .filter { $0.isAmbient && $0.status != .recording && $0.isAudioProtected }
+            .map { rec in
+                let dir = rec.directoryPath.isEmpty
+                    ? MeetingStore.sessionDirectory(id: rec.id, root: root)
+                    : URL(fileURLWithPath: rec.directoryPath, isDirectory: true)
+                let moments = rec.momentCount > 0 ? MeetingStore.loadMoments(in: dir) : []
+                return AmbientSavedItem(record: rec, moments: moments)
+            }
+            .filter { $0.isSaved || !$0.moments.isEmpty }
+            .sorted { $0.start > $1.start }
+    }
+}
+
+// MARK: - Inline richness (mood, sounds) for timeline rows
+
+extension AmbientTimelineStore {
+    /// An expressive mood must cover at least this share of a moment's tagged turns to earn a dot.
+    static let dominantMoodMinShare = 0.25
+
+    /// The expressive mood that dominates a moment, or nil when none reaches `minShare` of the
+    /// tagged turns. Plain Calm never earns a dot.
+    static func dominantExpressiveMood(
+        in segments: [MeetingSegment],
+        minShare: Double = dominantMoodMinShare
+    ) -> MeetingEmotion? {
+        var counts: [MeetingEmotion: Int] = [:]
+        var tagged = 0
+        for seg in segments {
+            guard let mood = seg.moodEmotion else { continue }
+            tagged += 1
+            if mood.isExpressive { counts[mood, default: 0] += 1 }
+        }
+        guard tagged > 0 else { return nil }
+        // Ties break on the fixed mood order so the dot never flickers between reloads.
+        let best = MeetingEmotion.allCases
+            .compactMap { mood in counts[mood].map { (mood, $0) } }
+            .max { $0.1 < $1.1 }
+        guard let best, Double(best.1) / Double(tagged) >= minShare else { return nil }
+        return best.0
+    }
+
+    /// Keyboard clatter is constant at a desk and says nothing about the moment.
+    static func isWorkspaceTypingNoise(_ event: MeetingSoundEvent) -> Bool {
+        event.category == "workspace" && event.label == "Keyboard typing"
+    }
+
+    /// Sound runs worth showing for one moment: typing noise dropped, events that duplicate a room
+    /// cue (same kind within ±3 s) dropped, then consecutive same-label hits merged.
+    static func soundRuns(
+        for doc: MeetingTranscriptDocument,
+        sessionStart: Date,
+        cues: [AmbientTimelineCue]
+    ) -> [MeetingSoundRun] {
+        let kept = doc.soundEvents.filter { !isWorkspaceTypingNoise($0) }
+        return MeetingSoundTimeline.runs(dedupeSoundEvents(kept, sessionStart: sessionStart, against: cues))
+    }
+
+    /// Room cues that belong inside a moment: tied to its session, or heard during its span.
+    static func cues(
+        inside moment: AmbientTimelineMoment,
+        from cues: [AmbientTimelineCue]
+    ) -> [AmbientTimelineCue] {
+        cues.filter { $0.sessionId == moment.id || (moment.start...moment.end).contains($0.at) }
+            .sorted { $0.at < $1.at }
+    }
+}
+
+// MARK: - Moment clock (transcript time ↔ audio time) and transcript flow
+
+/// Maps a moment's transcript clock onto what is shown and what can be played.
+///
+/// Zero-anchored (v2) moments play 1:1. Repaired legacy moments only kept the tail of their
+/// audio, so transcript time `t` plays at `t - audioStartOffsetSeconds`, and anything earlier has
+/// no audio. Unrepaired legacy transcripts still sit on the absolute daemon clock, so they are
+/// shown relative to their first word.
+struct AmbientMomentClock: Equatable, Sendable {
+    /// Subtracted from transcript times for display (non-zero only for unrepaired legacy clocks).
+    let base: Double
+    /// Seconds of transcript at the start that have no audio.
+    let audioOffset: Double
+    /// Displayed length of the moment in seconds.
+    let total: Double
+
+    init(base: Double = 0, audioOffset: Double = 0, total: Double) {
+        self.base = base
+        self.audioOffset = max(0, audioOffset)
+        self.total = max(1, total)
+    }
+
+    init(doc: MeetingTranscriptDocument, fallbackDuration: Double) {
+        let starts = doc.segments.map(\.start) + doc.soundEvents.map(\.start)
+        let ends = doc.segments.map(\.end) + doc.soundEvents.map(\.end)
+        let legacy = doc.ambientClockVersion == nil
+        let base = legacy ? max(0, (starts.min() ?? 0) - 0.5) : 0
+        let lastEnd = (ends.max() ?? 0) - base
+        let stored = legacy ? 0 : doc.metrics.durationSeconds
+        self.init(
+            base: base,
+            audioOffset: doc.audioStartOffsetSeconds ?? 0,
+            total: max(lastEnd, stored, lastEnd <= 0 && stored <= 0 ? fallbackDuration : 0))
+    }
+
+    /// Seconds from the start of the moment, for labels like `0:42`.
+    func display(_ transcriptTime: Double) -> Double { max(0, transcriptTime - base) }
+
+    /// Where `transcriptTime` sits in the kept audio, or nil when that audio was not kept.
+    func audioTime(for transcriptTime: Double) -> Double? {
+        let t = transcriptTime - base - audioOffset
+        return t < -0.05 ? nil : max(0, t)
+    }
+
+    func hasAudio(at transcriptTime: Double) -> Bool { audioTime(for: transcriptTime) != nil }
+
+    func transcriptTime(forAudio audioTime: Double) -> Double { audioTime + audioOffset + base }
+
+    /// 0…1 position of `transcriptTime` along the moment.
+    func fraction(_ transcriptTime: Double) -> Double {
+        min(1, max(0, display(transcriptTime) / total))
+    }
+
+    /// Transcript time at a 0…1 position along the moment.
+    func transcriptTime(atFraction fraction: Double) -> Double {
+        base + min(1, max(0, fraction)) * total
+    }
+}
+
+/// One line of an expanded moment: a spoken turn, or a quiet margin note for a sound or room cue.
+enum AmbientTranscriptLine: Identifiable, Equatable {
+    case turn(MeetingSegment)
+    case sound(MeetingSoundRun)
+    case cue(AmbientTimelineCue, time: Double)
+
+    var id: String {
+        switch self {
+        case .turn(let seg): return "t-\(seg.id)"
+        case .sound(let run): return "s-\(run.id)"
+        case .cue(let cue, _): return "c-\(cue.id)"
+        }
+    }
+
+    /// Transcript-clock time the line starts at.
+    var time: Double {
+        switch self {
+        case .turn(let seg): return seg.start
+        case .sound(let run): return run.start
+        case .cue(_, let time): return time
+        }
+    }
+
+    var isTurn: Bool {
+        if case .turn = self { return true }
+        return false
+    }
+}
+
+extension AmbientTimelineStore {
+    /// Turns, sound runs and in-span room cues of one moment merged into reading order.
+    static func transcriptLines(
+        doc: MeetingTranscriptDocument,
+        runs: [MeetingSoundRun],
+        cues: [AmbientTimelineCue],
+        sessionStart: Date,
+        clock: AmbientMomentClock
+    ) -> [AmbientTranscriptLine] {
+        var lines: [AmbientTranscriptLine] = doc.segments
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map(AmbientTranscriptLine.turn)
+        lines += runs.map(AmbientTranscriptLine.sound)
+        lines += cues.map { cue in
+            .cue(cue, time: clock.base + max(0, cue.at.timeIntervalSince(sessionStart)))
+        }
+        // Stable: at equal times a note reads before the turn it was heard under.
+        return lines.enumerated().sorted { a, b in
+            if a.element.time != b.element.time { return a.element.time < b.element.time }
+            if a.element.isTurn != b.element.isTurn { return !a.element.isTurn }
+            return a.offset < b.offset
+        }.map(\.element)
     }
 }
 

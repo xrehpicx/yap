@@ -285,7 +285,8 @@ struct MeetingSoundEvent: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
-    static let currentSearchSchemaVersion = 3
+    /// v4: saved moments (`momentCount`, moment notes and quotes) are part of the search corpus.
+    static let currentSearchSchemaVersion = 4
 
     var id: String
     var title: String
@@ -309,6 +310,9 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     var isAmbient: Bool
     var isCollaborative: Bool
     var collabParticipantCount: Int
+    /// Saved moments / bookmarked turns in `moments.json`. Any moment protects the session's
+    /// audio from LRU eviction.
+    var momentCount: Int
 
     var createdDate: Date? {
         Self.isoFormatter.date(from: createdAt)
@@ -338,7 +342,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         isPinned: Bool = false,
         isAmbient: Bool = false,
         isCollaborative: Bool = false,
-        collabParticipantCount: Int = 0
+        collabParticipantCount: Int = 0,
+        momentCount: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -348,6 +353,7 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         self.captureMode = captureMode
         self.languageMode = languageMode
         self.durationSeconds = durationSeconds
+        self.momentCount = momentCount
         self.speakerCount = speakerCount
         self.wordCount = wordCount
         self.asrEngine = asrEngine
@@ -368,7 +374,7 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case durationSeconds, speakerCount, wordCount, asrEngine, diarizerEngine
         case previewText, directoryPath, speakerNames, soundLabels, searchIndexText, searchSchemaVersion
-        case isPinned, isAmbient, isCollaborative, collabParticipantCount
+        case isPinned, isAmbient, isCollaborative, collabParticipantCount, momentCount
     }
 
     init(from decoder: Decoder) throws {
@@ -395,7 +401,11 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
         isAmbient = try c.decodeIfPresent(Bool.self, forKey: .isAmbient) ?? false
         isCollaborative = try c.decodeIfPresent(Bool.self, forKey: .isCollaborative) ?? false
         collabParticipantCount = try c.decodeIfPresent(Int.self, forKey: .collabParticipantCount) ?? 0
+        momentCount = try c.decodeIfPresent(Int.self, forKey: .momentCount) ?? 0
     }
+
+    /// Saved (pinned) or holding at least one saved moment: audio is protected from eviction.
+    var isAudioProtected: Bool { isPinned || momentCount > 0 }
 }
 
 struct MeetingPauseEvent: Codable, Equatable, Identifiable, Sendable {
@@ -484,6 +494,15 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var isPinned: Bool
     /// True when captured automatically by Always-On Ambient mode.
     var isAmbient: Bool
+    /// Ambient clock layout: nil = legacy (absolute daemon clock), 2 = zero-anchored episode clock.
+    var ambientClockVersion: Int?
+    /// Legacy ambient repair: transcript time `t` plays at `t - audioStartOffsetSeconds` in
+    /// `audio.m4a` (old ambient archives only kept the last slice's audio). nil = aligned.
+    var audioStartOffsetSeconds: Double?
+    /// Where `title` came from (`default | early | final | user`); nil on legacy transcripts.
+    var titleSource: MeetingTitleSource?
+
+    static let currentAmbientClockVersion = 2
 
     init(
         id: String,
@@ -524,7 +543,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
-        case isPinned, isAmbient
+        case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
     }
 
     init(from decoder: Decoder) throws {
@@ -546,6 +565,9 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         collab = try? c.decodeIfPresent(MeetingCollabInfo.self, forKey: .collab)
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isAmbient = try c.decodeIfPresent(Bool.self, forKey: .isAmbient) ?? false
+        ambientClockVersion = try c.decodeIfPresent(Int.self, forKey: .ambientClockVersion)
+        audioStartOffsetSeconds = try c.decodeIfPresent(Double.self, forKey: .audioStartOffsetSeconds)
+        titleSource = try? c.decodeIfPresent(MeetingTitleSource.self, forKey: .titleSource)
     }
 
     /// Speakers with `isYou` re-derived for the Mac that is viewing this transcript.
@@ -1183,8 +1205,16 @@ enum MeetingStore {
 
         let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
         let notesText = loadNotes(in: dirURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        let moments = loadMoments(in: dirURL)
         var corpusParts: [String] = []
         if !notesText.isEmpty { corpusParts.append(notesText) }
+        for moment in moments {
+            // Saved notes and quotes are searchable even when notes.md was never written.
+            for text in [moment.userNote, moment.finalSummary, moment.sourceQuote] {
+                let t = oneLine(text ?? "")
+                if !t.isEmpty && !notesText.contains(t) { corpusParts.append(t) }
+            }
+        }
         for seg in doc.segments {
             let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty { corpusParts.append(t) }
@@ -1214,8 +1244,20 @@ enum MeetingStore {
             isPinned: doc.isPinned,
             isAmbient: doc.isAmbient,
             isCollaborative: doc.collab != nil,
-            collabParticipantCount: doc.collab?.participants.count ?? 0
+            collabParticipantCount: doc.collab?.participants.count ?? 0,
+            momentCount: moments.count
         )
+    }
+
+    /// Rewrites `summary.json` (and the FTS5 row for sessions under the live root) from the saved
+    /// transcript, e.g. after `moments.json` or `notes.md` changed. No-op without a transcript.
+    static func refreshSummary(in sessionDir: URL) {
+        guard let doc = loadTranscript(in: sessionDir) else { return }
+        let summary = summaryRecord(for: doc, directoryPath: sessionDir.path)
+        try? saveSummary(summary, in: sessionDir)
+        if sessionDir.deletingLastPathComponent().standardizedFileURL == rootDirectory.standardizedFileURL {
+            MeetingSearchIndex.shared.upsert(summary)
+        }
     }
 
     struct SearchMatch: Equatable, Sendable {
@@ -1317,6 +1359,15 @@ enum MeetingStore {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let dirId = dir.lastPathComponent
             let isLive = (daemonActive != nil && dirId == daemonActive) || isSessionLocked(dir)
+
+            // An open Always-On Ambient episode holds `recording.lock` while its audio spools,
+            // but its committed transcript is already complete: list it from `summary.json`.
+            if isLive, dirId != daemonActive, let cached = loadSummary(in: dir), cached.isAmbient,
+               cached.searchSchemaVersion >= MeetingSessionRecord.currentSearchSchemaVersion
+            {
+                records.append(cached)
+                continue
+            }
 
             if !isLive, var cached = loadSummary(in: dir),
                cached.searchSchemaVersion >= MeetingSessionRecord.currentSearchSchemaVersion
@@ -1697,8 +1748,11 @@ enum MeetingStore {
     /// Renames a speaker in both the append-only manifest and saved transcript files,
     /// merges duplicate speakers if another speaker in the same meeting already has that name,
     /// and enrolls their saved WeSpeaker voiceprint so future meetings recognize them automatically.
+    /// - Parameter enrollVoiceprint: false keeps the rename local to this session (e.g. far-field
+    ///   Ambient audio the user doesn't trust as a Voice ID sample); true (default) enrolls it.
     static func renameSpeaker(
-        id: String, speakerId: String, displayName: String, markAsSelf: Bool = false, root: URL = rootDirectory
+        id: String, speakerId: String, displayName: String, markAsSelf: Bool = false,
+        enrollVoiceprint: Bool = true, root: URL = rootDirectory
     ) throws -> MeetingTranscriptDocument? {
         let dir = sessionDirectory(id: id, root: root)
         let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1748,32 +1802,46 @@ enum MeetingStore {
             }
         }
         try saveTranscript(doc, in: dir)
-
-        // Enroll voiceprint across meetings when we have a WeSpeaker embedding for this speaker
-        // and the user gave a real person name (not generic "Speaker 1" or "You").
-        let lower = clean.lowercased()
-        let isGeneric = lower == "you" || MeetingSpeaker.isUnnamedLabel(clean)
-        if !isGeneric {
-            if markAsSelf {
-                if let emb, !emb.isEmpty {
-                    SpeakerVoiceprintStore.upsertSelfSample(
-                        name: clean, embedding: emb, label: doc.title, root: root)
-                } else {
-                    SpeakerVoiceprintStore.markSelfProfile(name: clean, root: root)
-                }
-            } else if let emb, !emb.isEmpty {
-                SpeakerVoiceprintStore.enroll(
-                    name: clean,
-                    embedding: emb,
-                    sourceLabel: doc.title,
-                    meetingId: doc.id,
-                    speakerId: speakerId,
-                    root: root)
-            } else {
-                SpeakerVoiceprintStore.ensureProfile(name: clean, root: root)
-            }
+        if enrollVoiceprint {
+            enrollRenamedSpeakerVoiceprint(
+                name: clean, embedding: emb, markAsSelf: markAsSelf,
+                sourceLabel: doc.title, meetingId: doc.id, speakerId: speakerId, root: root)
         }
         return doc
+    }
+
+    /// Enrolls a renamed speaker's voiceprint across meetings when the user gave a real person
+    /// name (not a generic "Speaker 1" or "You").
+    static func enrollRenamedSpeakerVoiceprint(
+        name clean: String,
+        embedding emb: [Float]?,
+        markAsSelf: Bool,
+        sourceLabel: String,
+        meetingId: String,
+        speakerId: String,
+        root: URL = rootDirectory
+    ) {
+        let lower = clean.lowercased()
+        let isGeneric = lower == "you" || MeetingSpeaker.isUnnamedLabel(clean)
+        guard !isGeneric else { return }
+        if markAsSelf {
+            if let emb, !emb.isEmpty {
+                SpeakerVoiceprintStore.upsertSelfSample(
+                    name: clean, embedding: emb, label: sourceLabel, root: root)
+            } else {
+                SpeakerVoiceprintStore.markSelfProfile(name: clean, root: root)
+            }
+        } else if let emb, !emb.isEmpty {
+            SpeakerVoiceprintStore.enroll(
+                name: clean,
+                embedding: emb,
+                sourceLabel: sourceLabel,
+                meetingId: meetingId,
+                speakerId: speakerId,
+                root: root)
+        } else {
+            SpeakerVoiceprintStore.ensureProfile(name: clean, root: root)
+        }
     }
 
     struct MeetingSpeakerEmbeddingCandidate: Identifiable, Equatable, Sendable {
@@ -1925,6 +1993,7 @@ enum MeetingStore {
         saveTitleOverride(clean, in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
         doc.title = clean
+        doc.titleSource = .user
         try saveTranscript(doc, in: dir)
         return doc
     }
@@ -1959,6 +2028,42 @@ enum MeetingStore {
         guard !clean.isEmpty else { return }
         let url = sessionDir.appendingPathComponent("title.txt")
         try? clean.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Saves an LLM-generated title to the `title.generated` sidecar (never `title.txt`, which is
+    /// reserved for user renames so precedence stays `user > generated > default`).
+    static func saveGeneratedTitle(_ generated: MeetingGeneratedTitle, in sessionDir: URL) {
+        let url = sessionDir.appendingPathComponent(MeetingGeneratedTitle.fileName)
+        guard let data = try? JSONEncoder().encode(generated) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func loadGeneratedTitle(in sessionDir: URL) -> MeetingGeneratedTitle? {
+        let url = sessionDir.appendingPathComponent(MeetingGeneratedTitle.fileName)
+        guard let data = try? Data(contentsOf: url),
+              let g = try? JSONDecoder().decode(MeetingGeneratedTitle.self, from: data),
+              !g.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return g
+    }
+
+    /// Records a generated title for a session that no live writer owns (closed episode or
+    /// meeting) and applies it to the transcript unless the user has set their own title.
+    @discardableResult
+    static func applyGeneratedTitle(
+        _ generated: MeetingGeneratedTitle, id: String, root: URL = rootDirectory
+    ) -> MeetingTranscriptDocument? {
+        let dir = sessionDirectory(id: id, root: root)
+        guard FileManager.default.fileExists(atPath: dir.path) else { return nil }
+        saveGeneratedTitle(generated, in: dir)
+        guard var doc = loadTranscript(in: dir) else { return nil }
+        let resolved = AmbientTitlePolicy.resolve(
+            user: loadTitleOverride(in: dir), generated: generated, current: doc.title)
+        guard resolved.title != doc.title || resolved.source != doc.titleSource else { return doc }
+        doc.title = resolved.title
+        doc.titleSource = resolved.source
+        try? saveTranscript(doc, in: dir)
+        return doc
     }
 
     static func loadTitleOverride(in sessionDir: URL) -> String? {

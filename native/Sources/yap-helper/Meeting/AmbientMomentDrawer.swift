@@ -1,0 +1,546 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Expanded moment drawer
+
+/// Everything inside an opened ambient moment: one action row, the unified mood + sound + seek
+/// strip, and the transcript with sounds and room cues interleaved as quiet margin notes.
+/// The only view on the timeline that observes the audio player's clock, so everything derived
+/// from the transcript is computed once per load (`Derived`) rather than on every 30 Hz tick.
+struct AmbientMomentDrawer: View {
+    let moment: AmbientTimelineMoment
+    let doc: MeetingTranscriptDocument?
+    /// Bumped by the timeline every time transcripts and saved quotes are reloaded.
+    let revision: Int
+    /// Bookmarked turns (saved quotes) of this moment.
+    let quotes: [MeetingMoment]
+    /// Room cues heard inside this moment (folded in here instead of the outer stream).
+    let cues: [AmbientTimelineCue]
+    /// Every cue, for de-duplicating sound events against live room cues.
+    let allCues: [AmbientTimelineCue]
+    let profiles: [SpeakerVoiceprintStore.Entry]
+    let store: AppStore
+    @ObservedObject var player: MeetingAudioPlayer
+    @Binding var playRequest: AmbientPlayRequest?
+    let previewPlayback: AmbientTimelinePreview.Playback?
+    let onForget: () -> Void
+    let scrollTo: (String) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var showAllTurns = false
+    @State private var copied = false
+    /// Audio time to start from once the player has finished loading.
+    @State private var pendingAudioTime: Double?
+    @State private var triedLoading = false
+
+    @State private var cache: Derived?
+
+    private static let turnLimit = 60
+
+    /// Transcript-derived data for one load of the moment.
+    private struct Derived {
+        let key: String
+        let clock: AmbientMomentClock
+        let runs: [MeetingSoundRun]
+        let lines: [AmbientTranscriptLine]
+        let turnCount: Int
+        let speakers: [String: AmbientSpeakerInfo]
+        let colors: [String: Color]
+        let bookmarkedIds: Set<String>
+        let bookmarkedStarts: [Double]
+        let stripKey: String
+    }
+
+    private var isThis: Bool { player.sessionId == moment.id }
+    private var directory: URL { URL(fileURLWithPath: moment.record.directoryPath, isDirectory: true) }
+
+    private var derivedKey: String {
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")"
+    }
+
+    /// The cached derivation when it is current, else a fresh one (the cache catches up in `onChange`).
+    private var derived: Derived {
+        if let cache, cache.key == derivedKey { return cache }
+        return makeDerived()
+    }
+
+    private var clock: AmbientMomentClock { derived.clock }
+
+    private func makeDerived() -> Derived {
+        guard let doc else {
+            return Derived(
+                key: derivedKey, clock: AmbientMomentClock(total: moment.durationSeconds), runs: [], lines: [],
+                turnCount: 0, speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [], stripKey: moment.id)
+        }
+        let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
+        let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
+        let lines = AmbientTimelineStore.transcriptLines(
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
+        let speakerList = AmbientSpeakerInfo.list(for: doc)
+        var colors: [String: Color] = [:]
+        for speaker in speakerList {
+            colors[speaker.id] = MeetingSpeakerPalette.textColor(
+                MeetingSpeakerPalette.color(
+                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
+                isYou: speaker.isYou, scheme: scheme)
+        }
+        let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
+        return Derived(
+            key: derivedKey,
+            clock: clock,
+            runs: runs,
+            lines: lines,
+            turnCount: lines.reduce(0) { $0 + ($1.isTurn ? 1 : 0) },
+            speakers: Dictionary(speakerList.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
+            colors: colors,
+            bookmarkedIds: Set(quotes.compactMap(\.segmentId)),
+            bookmarkedStarts: quotes.filter { $0.segmentId == nil }.map(\.timestampSeconds),
+            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)|\(MeetingMoodTimeline.expressiveCount(doc.segments))")
+    }
+
+    var body: some View {
+        let derived = self.derived
+        let clock = derived.clock
+        let playing = isThis && player.isPlaying
+        let loading = isThis && player.isLoading
+        let noAudio = isThis && triedLoading && !player.isLoading && !player.isAvailable && pendingAudioTime == nil
+        let playhead: Double? = isThis && player.isAvailable && (player.isPlaying || player.currentTime > 0)
+            ? clock.transcriptTime(forAudio: player.currentTime) : nil
+
+        return VStack(alignment: .leading, spacing: 6) {
+            actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
+
+            if let doc {
+                AmbientSeekStrip(
+                    contentKey: derived.stripKey,
+                    segments: doc.segments,
+                    runs: derived.runs,
+                    clock: clock,
+                    playhead: playhead,
+                    scheme: scheme,
+                    onScrub: { t in
+                        if isThis, player.isAvailable, let audio = clock.audioTime(for: t) { player.seek(to: audio) }
+                    },
+                    onSeek: { t in play(fromTranscript: max(t, clock.base + clock.audioOffset)) }
+                )
+                transcript(doc: doc, derived: derived, playhead: playhead)
+            } else {
+                ProgressView().controlSize(.small).padding(.vertical, 6)
+            }
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+        .onAppear {
+            if let previewPlayback, previewPlayback.sessionId == moment.id {
+                player.applyPreviewState(
+                    sessionId: moment.id, duration: previewPlayback.duration,
+                    currentTime: previewPlayback.currentTime, micBins: [], sysBins: [])
+            }
+            consumePlayRequest()
+        }
+        .onChange(of: derivedKey, initial: true) { _, _ in cache = makeDerived() }
+        .onChange(of: playRequest) { _, _ in consumePlayRequest() }
+        .onChange(of: doc != nil) { _, _ in consumePlayRequest() }
+        .onChange(of: player.isAvailable) { _, available in
+            if available, isThis, let start = pendingAudioTime {
+                pendingAudioTime = nil
+                player.play(from: start)
+            }
+        }
+        .onChange(of: player.isLoading) { _, isLoading in
+            // Loading ended without audio: nothing to wait for any more.
+            if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
+        }
+    }
+
+    // MARK: Action row
+
+    private func actionRow(clock: AmbientMomentClock, playing: Bool, loading: Bool, noAudio: Bool) -> some View {
+        let saved = moment.record.isPinned
+        return HStack(spacing: 14) {
+            Button {
+                togglePlay(clock: clock)
+            } label: {
+                HStack(spacing: 5) {
+                    if loading {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10)
+                    } else {
+                        Image(systemName: playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 9))
+                            .frame(width: 10)
+                    }
+                    Text(playing ? "Pause" : "Play")
+                    Text(positionLabel(clock: clock))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Color.secondary.opacity(0.8))
+                }
+            }
+            .buttonStyle(TimelineActionStyle(emphasized: true))
+            .disabled(noAudio)
+            .help(noAudio ? "No audio kept for this moment" : (playing ? "Pause" : "Play this moment"))
+
+            Button {
+                store.onToggleAmbientSaved?(moment.id, !saved)
+            } label: {
+                Label(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark")
+            }
+            .buttonStyle(TimelineActionStyle())
+            .help(saved ? "Saved: its audio is kept. Click to unsave (⌘D)" : "Keep this moment and its audio (⌘D)")
+
+            Button(copied ? "Copied" : "Copy") { copy() }
+                .buttonStyle(TimelineActionStyle())
+                .help("Copy the transcript")
+
+            Menu {
+                Button("Open full view") { store.openMeetingDetail(id: moment.id) }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .tint(.secondary)
+            .fixedSize()
+            .help("More")
+            .accessibilityLabel("More actions")
+
+            Spacer(minLength: 6)
+            Button("Forget", action: onForget)
+                .buttonStyle(TimelineActionStyle(destructive: true))
+                .help("Permanently delete this moment")
+        }
+        .lineLimit(1)
+    }
+
+    private func positionLabel(clock: AmbientMomentClock) -> String {
+        let total = AmbientFormat.clock(clock.total)
+        guard isThis, player.isAvailable else { return total }
+        return "\(AmbientFormat.clock(clock.display(clock.transcriptTime(forAudio: player.currentTime)))) / \(total)"
+    }
+
+    // MARK: Transcript
+
+    @ViewBuilder
+    private func transcript(doc: MeetingTranscriptDocument, derived: Derived, playhead: Double?) -> some View {
+        let clock = derived.clock
+        let visible = showAllTurns ? derived.lines : Self.prefix(derived.lines, turns: Self.turnLimit)
+        let activeId: String? = playhead.flatMap { t in
+            player.isPlaying ? MeetingAudioPlayer.activeSegmentID(in: doc.segments, at: t) : nil
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(visible) { line in
+                switch line {
+                case .turn(let seg):
+                    let speaker = derived.speakers[seg.speakerId] ?? AmbientSpeakerInfo(
+                        id: seg.speakerId, name: doc.resolvedLabel(for: seg.speakerId),
+                        isUnnamed: true, isYou: seg.speakerId == "YOU", seconds: 0, index: 0, hasEmbedding: false)
+                    AmbientTurnRow(
+                        segment: seg,
+                        speaker: speaker,
+                        speakerColor: derived.colors[seg.speakerId] ?? Color.primary.opacity(0.8),
+                        timeLabel: AmbientFormat.clock(clock.display(seg.start)),
+                        hasAudio: clock.hasAudio(at: seg.start),
+                        isActive: activeId == seg.id,
+                        isBookmarked: derived.bookmarkedIds.contains(seg.id)
+                            || derived.bookmarkedStarts.contains { abs($0 - max(0, seg.start)) < 0.5 },
+                        sessionId: moment.id,
+                        directory: directory,
+                        store: store,
+                        scheme: scheme,
+                        onPlay: { play(fromTranscript: seg.start) }
+                    )
+                    .equatable()
+                    .id("turn-\(moment.id)-\(seg.id)")
+                case .sound(let run):
+                    AmbientMarginNote(
+                        timeLabel: AmbientFormat.clock(clock.display(run.start)),
+                        symbol: AmbientFormat.soundSymbol(run.symbolName),
+                        text: Self.soundText(run),
+                        hasAudio: clock.hasAudio(at: run.start),
+                        onPlay: { play(fromTranscript: run.start) }
+                    )
+                case .cue(let cue, let time):
+                    AmbientMarginNote(
+                        timeLabel: AmbientFormat.clock(clock.display(time)),
+                        symbol: cue.symbol,
+                        text: Self.cueText(cue),
+                        hasAudio: clock.hasAudio(at: time),
+                        onPlay: { play(fromTranscript: time) }
+                    )
+                }
+            }
+            if !showAllTurns, derived.turnCount > Self.turnLimit {
+                Button("Show \(derived.turnCount - Self.turnLimit) more") {
+                    withAnimation(.easeOut(duration: 0.18)) { showAllTurns = true }
+                }
+                .buttonStyle(TimelineActionStyle())
+                .padding(.leading, AmbientTurnRow.textInset)
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    /// Lines up to and including the `turns`-th spoken turn.
+    private static func prefix(_ lines: [AmbientTranscriptLine], turns: Int) -> [AmbientTranscriptLine] {
+        var seen = 0
+        var out: [AmbientTranscriptLine] = []
+        for line in lines {
+            if line.isTurn {
+                if seen == turns { break }
+                seen += 1
+            }
+            out.append(line)
+        }
+        return out
+    }
+
+    private static func soundText(_ run: MeetingSoundRun) -> String {
+        let length = run.end - run.start
+        if length >= 20 { return "\(run.label) · \(AmbientFormat.duration(length))" }
+        return run.count > 1 ? "\(run.label) · ×\(run.count)" : run.label
+    }
+
+    private static func cueText(_ cue: AmbientTimelineCue) -> String {
+        if cue.isNameCall { return cue.detail.isEmpty ? cue.title : "\(cue.title) · \(cue.detail)" }
+        if let conf = cue.confidence { return "\(cue.title) · \(Int((conf * 100).rounded()))%" }
+        return cue.title
+    }
+
+    // MARK: Playback
+
+    private func togglePlay(clock: AmbientMomentClock) {
+        if isThis && player.isAvailable {
+            player.togglePlayPause()
+        } else {
+            play(fromTranscript: clock.base + clock.audioOffset)
+        }
+    }
+
+    /// Plays from a transcript time, loading the moment's audio first when needed.
+    private func play(fromTranscript t: Double) {
+        guard let audio = clock.audioTime(for: t) else { return }
+        if isThis && player.isAvailable {
+            player.play(from: audio)
+            return
+        }
+        triedLoading = true
+        pendingAudioTime = audio
+        player.load(
+            sessionId: moment.id,
+            directory: directory,
+            fallbackDuration: moment.durationSeconds,
+            revision: moment.record.endedAt ?? ""
+        )
+        // `load` returns early when this revision is already loaded and available.
+        if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
+            pendingAudioTime = nil
+            player.play(from: audio)
+        }
+    }
+
+    private func consumePlayRequest() {
+        guard let request = playRequest, request.sessionId == moment.id, doc != nil else { return }
+        playRequest = nil
+        if let segmentId = request.segmentId {
+            showAllTurns = true
+            let target = "turn-\(moment.id)-\(segmentId)"
+            DispatchQueue.main.async { scrollTo(target) }
+        }
+        play(fromTranscript: max(request.transcriptTime, clock.base + clock.audioOffset))
+    }
+
+    private func copy() {
+        let text: String
+        if let doc {
+            text = doc.segments.map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }.joined(separator: "\n")
+        } else {
+            text = moment.record.previewText
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+    }
+}
+
+// MARK: - Turn row
+
+/// One spoken turn: click-to-play time, a mood dot on expressive turns only, the speaker in their
+/// own colour (click to rename), the text, and copy / bookmark on hover.
+struct AmbientTurnRow: View, Equatable {
+    /// Rows redraw only when what they show changes, not on every playback tick. The actions
+    /// reach live state through the store and the drawer's own state, so skipping is safe.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.segment == rhs.segment && lhs.speaker == rhs.speaker && lhs.speakerColor == rhs.speakerColor
+            && lhs.timeLabel == rhs.timeLabel && lhs.hasAudio == rhs.hasAudio && lhs.isActive == rhs.isActive
+            && lhs.isBookmarked == rhs.isBookmarked && lhs.sessionId == rhs.sessionId && lhs.scheme == rhs.scheme
+    }
+
+    let segment: MeetingSegment
+    let speaker: AmbientSpeakerInfo
+    let speakerColor: Color
+    let timeLabel: String
+    let hasAudio: Bool
+    let isActive: Bool
+    let isBookmarked: Bool
+    let sessionId: String
+    let directory: URL
+    let store: AppStore
+    let scheme: ColorScheme
+    let onPlay: () -> Void
+
+    static let timeWidth: CGFloat = 34
+    static let gutterWidth: CGFloat = 6
+    static let speakerWidth: CGFloat = 72
+    /// Leading inset of the turn text, so notes and "Show more" can line up with it.
+    static let textInset: CGFloat = timeWidth + gutterWidth + speakerWidth + 20
+
+    @State private var hovering = false
+    @State private var copied = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            AmbientPlayTimeButton(label: timeLabel, hasAudio: hasAudio, isActive: isActive, action: onPlay)
+                .frame(width: Self.timeWidth, alignment: .trailing)
+
+            moodDot
+                .frame(width: Self.gutterWidth + 12, alignment: .center)
+
+            AmbientSpeakerToken(
+                speaker: speaker,
+                sessionId: sessionId,
+                directory: directory,
+                store: store,
+                font: .system(size: 11, weight: .semibold),
+                color: speakerColor
+            )
+            .frame(width: Self.speakerWidth, alignment: .leading)
+            .padding(.trailing, 8)
+
+            Text(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary.opacity(isActive ? 1 : 0.85))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 7) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(segment.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9.5))
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tertiary)
+                .opacity(hovering ? 1 : 0)
+                .help("Copy this line")
+                .accessibilityLabel("Copy line")
+
+                Button {
+                    store.toggleAmbientTurnBookmark(sessionId: sessionId, segment: segment, speakerName: speaker.name)
+                } label: {
+                    Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.system(size: 9.5))
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(isBookmarked ? Color.primary.opacity(0.7) : Color.secondary.opacity(0.6))
+                .opacity(hovering || isBookmarked ? 1 : 0)
+                .help(isBookmarked ? "Saved quote. Click to remove" : "Save this line")
+                .accessibilityLabel(isBookmarked ? "Remove saved quote" : "Save quote")
+            }
+            .padding(.leading, 8)
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+
+    @ViewBuilder
+    private var moodDot: some View {
+        if let mood = segment.moodEmotion, mood.isExpressive {
+            Circle()
+                .fill(VibePalette.mood(mood, scheme))
+                .frame(width: 4, height: 4)
+                .offset(y: -3)
+                .help(segment.emotionScore.map { "\(mood.label) · \(Int(($0 * 100).rounded()))%" } ?? mood.label)
+                .accessibilityLabel(mood.label)
+        } else {
+            Color.clear.frame(width: 4, height: 4)
+        }
+    }
+}
+
+/// The left timestamp of a turn or note: click to play from there. Greyed out where the audio
+/// was not kept.
+struct AmbientPlayTimeButton: View {
+    let label: String
+    let hasAudio: Bool
+    var isActive = false
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(color)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasAudio)
+        .onHover { hovering = $0 }
+        .help(hasAudio ? "Play from \(label)" : "Audio not kept")
+        .accessibilityLabel(hasAudio ? "Play from \(label)" : "\(label), audio not kept")
+    }
+
+    private var color: Color {
+        if !hasAudio { return Color.secondary.opacity(0.35) }
+        if isActive || hovering { return Palette.accent }
+        return Color.secondary.opacity(0.7)
+    }
+}
+
+/// A sound or room cue set into the transcript flow as a quiet, clickable margin note.
+struct AmbientMarginNote: View {
+    let timeLabel: String
+    let symbol: String
+    let text: String
+    let hasAudio: Bool
+    let onPlay: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: onPlay) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(timeLabel)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
+                    .opacity(hasAudio ? 1 : 0.6)
+                Image(systemName: symbol)
+                    .font(.system(size: 9))
+                    .frame(width: AmbientTurnRow.gutterWidth + 12, alignment: .center)
+                Text(text)
+                    .font(.system(size: 10.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(hovering && hasAudio ? Color.secondary : Color.secondary.opacity(0.62))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasAudio)
+        .onHover { hovering = $0 }
+        .help(hasAudio ? "Play from \(timeLabel)" : "Audio not kept")
+    }
+}

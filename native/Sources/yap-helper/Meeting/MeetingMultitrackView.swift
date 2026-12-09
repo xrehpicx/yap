@@ -1954,57 +1954,6 @@ enum MeetingMoodPalette {
 
 // MARK: - Equatable Canvas layers
 
-/// One-Canvas Mood ribbon: ~3 pt columns over a faint track, each tinted by its dominant mood.
-private struct MoodRibbonCanvas: View, Equatable {
-    let contentKey: String
-    let segments: [MeetingSegment]
-    let viewStart: Double
-    let viewSpan: Double
-    let scheme: ColorScheme
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.contentKey == rhs.contentKey
-            && lhs.viewStart == rhs.viewStart
-            && lhs.viewSpan == rhs.viewSpan
-            && lhs.scheme == rhs.scheme
-    }
-
-    var body: some View {
-        Canvas { ctx, size in
-            let trackHeight: CGFloat = 8
-            let track = CGRect(x: 0, y: (size.height - trackHeight) / 2, width: size.width, height: trackHeight)
-            let trackPath = Path(roundedRect: track, cornerRadius: trackHeight / 2)
-            ctx.fill(trackPath, with: .color((scheme == .dark ? Color.white : Color.black).opacity(0.04)))
-            let binCount = max(1, Int(size.width / 3))
-            let bins = MeetingMoodTimeline.bins(
-                segments: segments, viewStart: viewStart, viewSpan: viewSpan, binCount: binCount)
-            let binWidth = size.width / CGFloat(binCount)
-            ctx.clip(to: trackPath)
-            func opacity(_ bin: MeetingMoodBin) -> Double {
-                bin.emotion.isExpressive
-                    ? 0.22 + 0.73 * bin.intensity
-                    : (scheme == .dark ? 0.08 : 0.06) + 0.06 * bin.intensity
-            }
-            // Merge neighbouring columns of the same mood and (quantized) strength into one rect,
-            // so a turn reads as one smooth band instead of hairline-seamed columns.
-            var i = 0
-            while i < bins.count {
-                guard let bin = bins[i] else { i += 1; continue }
-                let level = (opacity(bin) * 20).rounded()
-                var j = i + 1
-                while j < bins.count, let next = bins[j], next.emotion == bin.emotion, (opacity(next) * 20).rounded() == level {
-                    j += 1
-                }
-                let rect = CGRect(
-                    x: CGFloat(i) * binWidth, y: track.minY, width: CGFloat(j - i) * binWidth, height: trackHeight)
-                ctx.fill(Path(rect), with: .color(MeetingMoodPalette.color(bin.emotion, scheme: scheme).opacity(level / 20)))
-                i = j
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
 /// Adaptive monospaced ruler + ink search-hit ticks.
 private struct TimeRulerCanvas: View, Equatable {
     let viewStart: Double

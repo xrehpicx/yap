@@ -1,0 +1,874 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Preview state
+
+/// Deterministic state for off-screen renders of the Ambient Timeline (see `AppStore.ambientPreview`).
+struct AmbientTimelinePreview {
+    struct Playback {
+        var sessionId: String
+        var duration: Double
+        var currentTime: Double
+    }
+
+    var docs: [String: MeetingTranscriptDocument] = [:]
+    var savedItems: [AmbientSavedItem] = []
+    var expandedId: String? = nil
+    var showsSaved = false
+    /// Non-nil opens the search field with this query.
+    var searchQuery: String? = nil
+    var playback: Playback? = nil
+}
+
+/// A request to open a moment and start playing at one transcript time (a saved quote, a scrubber tap).
+struct AmbientPlayRequest: Equatable {
+    var sessionId: String
+    var transcriptTime: Double
+    var segmentId: String?
+    var nonce = UUID()
+}
+
+/// Owns the timeline's audio player without republishing its 30 Hz clock to the whole page:
+/// only the expanded drawer observes `player`.
+final class AmbientPlayback: ObservableObject {
+    let player = MeetingAudioPlayer()
+}
+
+// MARK: - Formatting
+
+enum AmbientFormat {
+    /// `0:42`, `3:42`, `1:02:07`: the moment clock without the zero-padded minutes of `MeetingFormatting.clock`.
+    static func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded(.down)))
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// `45s`, `4m`, `1h 12m`.
+    static func duration(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        if s < 60 { return "\(s)s" }
+        let m = s / 60
+        if m < 60 { return "\(m)m" }
+        let h = m / 60
+        let rem = m % 60
+        return rem == 0 ? "\(h)h" : "\(h)h \(rem)m"
+    }
+
+    static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+
+    /// `10:34`: the now-pill's clock, without AM/PM.
+    static let pillTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm"
+        return f
+    }()
+
+    static let monthDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    static let weekday: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE"
+        return f
+    }()
+
+    static let year: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy"
+        return f
+    }()
+
+    /// `MacBook Pro Mic` from a route reason like `Default input (MacBook Pro Microphone)` or
+    /// `Built-in mic (keeping AirPods in high-quality audio)`: just the mic that is listening.
+    static func compactRoute(_ reason: String) -> String {
+        var name = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = name.firstIndex(of: "("), name.hasSuffix(")") {
+            let head = name[..<open].trimmingCharacters(in: .whitespaces)
+            let inner = String(name[name.index(after: open)..<name.index(before: name.endIndex)])
+            let wrapsDeviceName = ["Default input", "External mic", "Bluetooth mic active in call"].contains(head)
+            name = wrapsDeviceName ? inner : head
+        }
+        return name.replacingOccurrences(of: "Microphone", with: "Mic")
+    }
+
+    /// Monochrome outline glyph for a sound, so a row of them reads as quiet margin marks.
+    static func soundSymbol(_ filled: String) -> String {
+        switch filled {
+        case "hands.clap.fill": return "hands.clap"
+        case "bell.badge.fill": return "bell"
+        case "phone.and.waveform.fill": return "phone"
+        case "pawprint.fill": return "pawprint"
+        case "cloud.rain.fill": return "cloud.rain"
+        case "car.fill": return "car"
+        case "drop.fill": return "drop"
+        default: return filled
+        }
+    }
+}
+
+// MARK: - Speakers
+
+/// One consistent colour per speaker across Meetings and the Ambient Timeline: a saved profile
+/// colour first, the caret orange for you, then a stable hash of the name (or the slot for an
+/// unnamed `Speaker N`).
+enum MeetingSpeakerPalette {
+    static let colors: [Color] = [
+        Palette.accent,
+        Color(red: 0.28, green: 0.58, blue: 0.96),
+        Color(red: 0.22, green: 0.74, blue: 0.50),
+        Color(red: 0.68, green: 0.46, blue: 0.94),
+        Color(red: 0.92, green: 0.60, blue: 0.18),
+        Color(red: 0.88, green: 0.36, blue: 0.58),
+        Color(red: 0.20, green: 0.70, blue: 0.76),
+    ]
+
+    static func color(
+        forLabel label: String,
+        fallbackIndex: Int,
+        isYou: Bool,
+        profiles: [SpeakerVoiceprintStore.Entry]
+    ) -> Color {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let configured = profiles.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })?.colorHex,
+           let custom = color(fromHex: configured)
+        {
+            return custom
+        }
+        if isYou { return Palette.accent }
+        let lower = trimmed.lowercased()
+        if lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote" || lower == "remote (live)" || lower == "room (live)" {
+            return colors[(fallbackIndex + 1) % colors.count]
+        }
+        let hash = abs(lower.utf8.reduce(0) { ($0 &* 31) &+ Int($1) })
+        return colors[hash % colors.count]
+    }
+
+    static func color(fromHex hex: String) -> Color? {
+        guard let norm = SpeakerVoiceprintStore.normalizedHex(hex) else { return nil }
+        guard let value = UInt32(String(norm.dropFirst()), radix: 16) else { return nil }
+        return Color(
+            red: Double((value >> 16) & 0xFF) / 255.0,
+            green: Double((value >> 8) & 0xFF) / 255.0,
+            blue: Double(value & 0xFF) / 255.0)
+    }
+
+    /// The speaker colour tuned for small text: pulled toward ink on paper so 11 pt names stay
+    /// legible. The caret orange that means "you" is left exactly as it is.
+    static func textColor(_ color: Color, isYou: Bool = false, scheme: ColorScheme) -> Color {
+        if isYou && color == Palette.accent { return color }
+        let base = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        let mixed = scheme == .dark
+            ? base.blended(withFraction: 0.12, of: .white)
+            : base.blended(withFraction: 0.32, of: .black)
+        return Color(nsColor: mixed ?? base)
+    }
+}
+
+/// A speaker of one ambient moment, as shown in the meta line and on each turn.
+struct AmbientSpeakerInfo: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let isUnnamed: Bool
+    let isYou: Bool
+    /// Seconds this speaker talks in the moment (what a Voice ID would be made from).
+    let seconds: Double
+    /// Slot in the transcript's speaker list, for a stable fallback colour.
+    let index: Int
+    /// True when the transcript already carries a voice embedding for this speaker.
+    let hasEmbedding: Bool
+
+    /// Speakers who actually say something, longest-speaking first.
+    static func list(for doc: MeetingTranscriptDocument) -> [AmbientSpeakerInfo] {
+        var seconds: [String: Double] = [:]
+        var order: [String] = []
+        for seg in doc.segments where !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if seconds[seg.speakerId] == nil { order.append(seg.speakerId) }
+            seconds[seg.speakerId, default: 0] += max(0, seg.end - seg.start)
+        }
+        let slots = Dictionary(doc.speakers.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return order.enumerated().map { firstSeen, id in
+            let speaker = doc.speakers.first { $0.id == id }
+            let name = doc.resolvedLabel(for: id)
+            return AmbientSpeakerInfo(
+                id: id,
+                name: name,
+                isUnnamed: VibeAnalytics.isUnlabeledSpeakerName(name),
+                isYou: speaker?.isYou ?? (id == "YOU"),
+                seconds: seconds[id] ?? 0,
+                index: slots[id] ?? firstSeen,
+                hasEmbedding: !(speaker?.embedding ?? []).isEmpty)
+        }
+        .sorted { $0.seconds != $1.seconds ? $0.seconds > $1.seconds : $0.index < $1.index }
+    }
+}
+
+/// How a moment row lists its speakers: an explicit count once there are two or more voices
+/// (or any unnamed one), up to three names, and past three only two names plus `+N`.
+enum AmbientSpeakerSummary {
+    static func plan(_ speakers: [AmbientSpeakerInfo]) -> (countLabel: String?, shown: [AmbientSpeakerInfo], overflow: Int) {
+        let n = speakers.count
+        guard n > 0 else { return (nil, [], 0) }
+        let showCount = n >= 2 || speakers.contains(where: \.isUnnamed)
+        let label = showCount ? (n == 1 ? "1 speaker" : "\(n) speakers") : nil
+        let shown = n > 3 ? Array(speakers.prefix(2)) : speakers
+        return (label, shown, n - shown.count)
+    }
+}
+
+/// A dotted rule under an unnamed speaker: "this is a placeholder, click to name it".
+struct DottedUnderline: View {
+    var color: Color = .secondary
+
+    var body: some View {
+        GeometryReader { geo in
+            Path { p in
+                p.move(to: CGPoint(x: 0.5, y: 0.5))
+                p.addLine(to: CGPoint(x: max(0.5, geo.size.width - 0.5), y: 0.5))
+            }
+            .stroke(color, style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [0.01, 2.6]))
+        }
+        .frame(height: 1)
+        .allowsHitTesting(false)
+    }
+}
+
+/// A speaker name as an inline text token. Unnamed speakers carry a dotted underline. When
+/// `interactive`, a click opens the rename popover anchored right on the name.
+struct AmbientSpeakerToken: View {
+    let speaker: AmbientSpeakerInfo
+    let sessionId: String
+    let directory: URL
+    let store: AppStore
+    var font: Font = .system(size: 10, design: .monospaced)
+    var color: Color = .secondary
+    var interactive = true
+
+    @State private var renaming = false
+    @State private var hovering = false
+
+    var body: some View {
+        if interactive {
+            Button { renaming = true } label: { label }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .help(speaker.isUnnamed ? "Name this speaker" : "Rename \(speaker.name)")
+                .accessibilityLabel(speaker.isUnnamed ? "\(speaker.name), unnamed speaker" : speaker.name)
+                .accessibilityHint("Opens rename")
+                .popover(isPresented: $renaming, arrowEdge: .bottom) {
+                    AmbientSpeakerRenamePopover(
+                        speaker: speaker,
+                        directory: directory,
+                        profiles: store.speakerProfiles,
+                        onCommit: { name, isMe, saveVoiceID in
+                            renaming = false
+                            store.onRenameAmbientSpeaker?(sessionId, speaker.id, name, isMe, saveVoiceID)
+                        },
+                        onCancel: { renaming = false }
+                    )
+                }
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
+        Text(speaker.name)
+            .font(font)
+            .foregroundStyle(color)
+            .opacity(hovering ? 0.7 : 1)
+            .lineLimit(1)
+            .overlay(alignment: .bottom) {
+                // Hung below the text so named and unnamed rows keep the same height.
+                if speaker.isUnnamed { DottedUnderline(color: color).offset(y: 2) }
+            }
+            .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Inline rename popover
+
+/// Names a voice without leaving the timeline. Saving a Voice ID is opt-in here: ambient audio is
+/// far-field, so a name is the default and a voiceprint is only kept when asked for.
+struct AmbientSpeakerRenamePopover: View {
+    let speaker: AmbientSpeakerInfo
+    let directory: URL
+    let profiles: [SpeakerVoiceprintStore.Entry]
+    /// Preview/test override for "is there a voice centroid to enroll from".
+    var voiceprintOverride: Bool? = nil
+    let onCommit: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var name = ""
+    @State private var isMe = false
+    @State private var saveVoiceID = false
+    @State private var hasCentroid: Bool? = nil
+    @FocusState private var nameFocused: Bool
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canEnroll: Bool { hasCentroid == true }
+    private var selfProfile: SpeakerVoiceprintStore.Entry? { profiles.first(where: \.isSelfProfile) }
+
+    private var suggestions: [SpeakerVoiceprintStore.Entry] {
+        let q = trimmed.lowercased()
+        return profiles
+            .filter { entry in
+                let lower = entry.name.lowercased()
+                guard !lower.isEmpty, lower != q else { return false }
+                return q.isEmpty || lower.hasPrefix(q) || lower.contains(" " + q)
+            }
+            .prefix(4)
+            .map { $0 }
+    }
+
+    private var footer: String {
+        guard let hasCentroid else { return "Checking for a voiceprint…" }
+        if !hasCentroid { return "Name only — no voiceprint yet" }
+        if saveVoiceID {
+            return "Saves a Voice ID from ~\(AmbientFormat.duration(max(1, speaker.seconds))) of speech"
+        }
+        return "Name only. Yap won’t recognize this voice later."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(speaker.isUnnamed ? "NAME THIS VOICE" : "RENAME")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.0)
+                .foregroundStyle(.tertiary)
+
+            StablePlaceholderTextField(placeholder: "Who is this?", text: $name, font: .system(size: 13, weight: .medium))
+                .focused($nameFocused)
+                .onSubmit(commit)
+                .onExitCommand(perform: onCancel)
+                .padding(.bottom, 5)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(nameFocused ? Palette.accent.opacity(0.8) : Surface.hairline(scheme))
+                        .frame(height: nameFocused ? 1 : 0.5)
+                }
+
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(suggestions) { entry in
+                        SuggestionRow(entry: entry) {
+                            name = entry.name
+                            if entry.isSelfProfile { isMe = true }
+                            commit()
+                        }
+                    }
+                }
+            }
+
+            Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("That’s me", isOn: $isMe)
+                    .onChange(of: isMe) { _, on in
+                        if on, trimmed.isEmpty || trimmed == speaker.name, speaker.isUnnamed,
+                           let mine = selfProfile?.name
+                        {
+                            name = mine
+                        }
+                    }
+                Toggle("Save Voice ID", isOn: $saveVoiceID)
+                    .disabled(!canEnroll)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .font(.system(size: 11.5))
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(footer)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Save", action: commit)
+                    .buttonStyle(TimelineActionStyle(emphasized: true))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(width: 252, alignment: .leading)
+        .background(VibePalette.popoverSurface(scheme))
+        .onAppear {
+            name = speaker.isUnnamed ? "" : speaker.name
+            isMe = speaker.isYou
+            DispatchQueue.main.async { nameFocused = true }
+        }
+        .task {
+            if let voiceprintOverride {
+                hasCentroid = voiceprintOverride
+            } else if speaker.hasEmbedding {
+                hasCentroid = true
+            } else {
+                let dir = directory
+                let id = speaker.id
+                hasCentroid = await Task.detached(priority: .userInitiated) {
+                    !(MeetingStore.loadSpeakerEmbeddings(in: dir)[id] ?? []).isEmpty
+                }.value
+            }
+        }
+    }
+
+    private func commit() {
+        guard !trimmed.isEmpty else { return }
+        onCommit(trimmed, isMe, saveVoiceID && canEnroll)
+    }
+
+    private struct SuggestionRow: View {
+        let entry: SpeakerVoiceprintStore.Entry
+        let action: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(hovering ? Palette.accent : Color.primary.opacity(0.85))
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(entry.isSelfProfile ? "you" : (entry.hasVoiceprint ? "Voice ID" : ""))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+        }
+    }
+}
+
+// MARK: - Day scrubber
+
+/// The day at a glance on one rail: a dotted baseline for quiet time, solid caret-orange spans
+/// for ambient speech, ink bars for formal meetings, faint ticks for cues and open loops, and a
+/// floating orange now-pill as the rail's only badge.
+struct AmbientDayScrubber: View {
+    let day: Date
+    let items: [AmbientTimelineItem]
+    let isLive: Bool
+    let scheme: ColorScheme
+    let onSelectMoment: (String) -> Void
+    let onSelectMeeting: (String) -> Void
+
+    private static let baselineY: CGFloat = 22
+    private static let hitHeight: CGFloat = 17
+
+    private var range: ClosedRange<Date> {
+        let cal = Calendar.current
+        let dayStart = cal.startOfDay(for: day)
+        let dayEnd = dayStart.addingTimeInterval(86_400)
+        let real = items.filter {
+            if case .quiet = $0 { return false }
+            return true
+        }
+        let earliest = real.map(\.start).min()
+        let latest = real.map(\.end).max()
+        var lower = min(earliest ?? dayStart.addingTimeInterval(8 * 3600), dayStart.addingTimeInterval(8 * 3600))
+        lower = cal.dateInterval(of: .hour, for: lower)?.start ?? lower
+        var upperBase = latest ?? dayStart.addingTimeInterval(18 * 3600)
+        if cal.isDateInToday(day) {
+            upperBase = max(upperBase, Date())
+        } else {
+            upperBase = max(upperBase, dayStart.addingTimeInterval(18 * 3600))
+        }
+        var upper = (cal.dateInterval(of: .hour, for: upperBase)?.end ?? upperBase)
+        upper = min(upper, dayEnd)
+        if upper.timeIntervalSince(lower) < 3 * 3600 {
+            upper = min(dayEnd, lower.addingTimeInterval(3 * 3600))
+        }
+        return lower...upper
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let r = range
+            let span = max(1, r.upperBound.timeIntervalSince(r.lowerBound))
+            let width = geo.size.width
+            let x: (Date) -> CGFloat = { d in
+                CGFloat(min(max(0, d.timeIntervalSince(r.lowerBound) / span), 1)) * width
+            }
+            let hours = marks(in: r, every: 3600)
+            let step = hours.count > 12 ? 3 : (hours.count > 6 ? 2 : 1)
+            let ink = Palette.ink(scheme)
+            ZStack(alignment: .topLeading) {
+                // Quiet: nothing saved, so nothing solid.
+                Path { p in
+                    p.move(to: CGPoint(x: 0.5, y: Self.baselineY))
+                    p.addLine(to: CGPoint(x: max(0.5, width - 0.5), y: Self.baselineY))
+                }
+                .stroke(ink.opacity(scheme == .dark ? 0.30 : 0.26),
+                        style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [0.01, 4]))
+
+                if span <= 4 * 3600 {
+                    ForEach(Array(marks(in: r, every: 900).enumerated()), id: \.offset) { _, t in
+                        if Int(t.timeIntervalSince(r.lowerBound)) % 3600 != 0 {
+                            Rectangle()
+                                .fill(Surface.hairline(scheme))
+                                .frame(width: 0.5, height: 2.5)
+                                .offset(x: x(t), y: Self.baselineY + 2)
+                        }
+                    }
+                }
+
+                ForEach(Array(hours.enumerated()), id: \.offset) { idx, h in
+                    let major = idx % step == 0
+                    Rectangle()
+                        .fill(Surface.hairline(scheme))
+                        .frame(width: 0.5, height: major ? 5 : 3)
+                        .offset(x: x(h), y: Self.baselineY + 2)
+                    if major {
+                        Text(Self.hourLabel(h))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                            .offset(x: min(x(h) - 6, width - 20), y: Self.baselineY + 8)
+                    }
+                }
+
+                ForEach(items) { item in
+                    mark(item, x: x, width: width, ink: ink)
+                }
+
+                if isLive {
+                    TimelineView(.everyMinute) { ctx in
+                        nowPill(at: x(ctx.date), date: ctx.date, width: width)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mark(_ item: AmbientTimelineItem, x: (Date) -> CGFloat, width: CGFloat, ink: Color) -> some View {
+        switch item {
+        case .moment(let m):
+            let x0 = x(m.start)
+            let w = max(3, x(m.end) - x0)
+            Button { onSelectMoment(m.id) } label: {
+                Capsule(style: .continuous)
+                    .fill(Palette.accent)
+                    .frame(width: w, height: 3)
+                    .frame(width: w + 6, height: Self.hitHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(AmbientFormat.time.string(from: m.start)) · \(AmbientFormat.duration(m.durationSeconds)) · \(m.record.previewText)")
+            .accessibilityLabel("Moment at \(AmbientFormat.time.string(from: m.start))")
+            .offset(x: x0 - 3, y: Self.baselineY - Self.hitHeight / 2)
+            if !m.openLoops.isEmpty {
+                Rectangle()
+                    .fill(VibePalette.mood(.surprised, scheme))
+                    .frame(width: 1, height: 4)
+                    .offset(x: x0 + w / 2, y: Self.baselineY - 8)
+                    .allowsHitTesting(false)
+            }
+        case .meeting(let rec):
+            let s = AmbientTimelineStore.meetingSpan(of: rec)
+            let x0 = x(s.lowerBound)
+            let w = max(3, x(s.upperBound) - x0)
+            Button { onSelectMeeting(rec.id) } label: {
+                Capsule(style: .continuous)
+                    .fill(ink.opacity(scheme == .dark ? 0.50 : 0.42))
+                    .frame(width: w, height: 3)
+                    .frame(width: w + 6, height: Self.hitHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Recorded in meeting · \(rec.title)")
+            .accessibilityLabel("Meeting \(rec.title)")
+            .offset(x: x0 - 3, y: Self.baselineY - Self.hitHeight / 2)
+        case .cue(let c):
+            Rectangle()
+                .fill(VibePalette.mood(.neutral, scheme))
+                .frame(width: 1, height: 5)
+                .frame(width: 7, height: 9)
+                .contentShape(Rectangle())
+                .help("\(AmbientFormat.time.string(from: c.at)) · \(c.title)")
+                .offset(x: x(c.at) - 3.5, y: Self.baselineY - 4.5)
+        case .quiet:
+            EmptyView()
+        }
+    }
+
+    private func nowPill(at nx: CGFloat, date: Date, width: CGFloat) -> some View {
+        let label = AmbientFormat.pillTime.string(from: date)
+        let pillWidth = CGFloat(label.count) * 5.6 + 10
+        let px = min(max(0, nx - pillWidth / 2), max(0, width - pillWidth))
+        return ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(Palette.accent)
+                .frame(width: 1, height: Self.baselineY - 13)
+                .offset(x: min(max(0, nx - 0.5), width - 1), y: 15)
+            Text(label)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white)
+                .frame(width: pillWidth, height: 15)
+                .background(Capsule(style: .continuous).fill(Palette.accent))
+                .offset(x: px, y: 0)
+        }
+        .allowsHitTesting(false)
+        .accessibilityLabel("Now, \(label)")
+    }
+
+    private func marks(in r: ClosedRange<Date>, every step: TimeInterval) -> [Date] {
+        var out: [Date] = []
+        var t = r.lowerBound
+        while t <= r.upperBound {
+            out.append(t)
+            t = t.addingTimeInterval(step)
+        }
+        return out
+    }
+
+    private static let hourFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "ha"
+        f.amSymbol = "a"
+        f.pmSymbol = "p"
+        return f
+    }()
+
+    static func hourLabel(_ d: Date) -> String { hourFormatter.string(from: d) }
+}
+
+// MARK: - Unified mood + sound + seek strip
+
+/// One 4 pt strip under a moment's actions: the mood ribbon, tiny sound ticks above it, and the
+/// playhead. Click or drag to seek. With no expressive turns it settles into a hairline scrubber.
+struct AmbientSeekStrip: View {
+    let contentKey: String
+    let segments: [MeetingSegment]
+    let runs: [MeetingSoundRun]
+    let clock: AmbientMomentClock
+    /// Transcript time of the playhead, or nil when this moment is not loaded.
+    let playhead: Double?
+    let scheme: ColorScheme
+    /// Live scrub (drag in progress).
+    let onScrub: (Double) -> Void
+    /// Commit: seek there and play.
+    let onSeek: (Double) -> Void
+
+    private static let height: CGFloat = 18
+    private static let stripHeight: CGFloat = 4
+
+    private var hasMood: Bool { MeetingMoodTimeline.expressiveCount(segments) > 0 }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let midY = Self.height / 2 + 2
+            let ink = Palette.ink(scheme)
+            let notKept = clock.audioOffset > 0 ? CGFloat(clock.audioOffset / clock.total) * width : 0
+            let headX = playhead.map { CGFloat(clock.fraction($0)) * width }
+            ZStack(alignment: .topLeading) {
+                if hasMood {
+                    MoodRibbonCanvas(
+                        contentKey: contentKey,
+                        segments: segments,
+                        viewStart: clock.base,
+                        viewSpan: clock.total,
+                        scheme: scheme,
+                        trackHeight: Self.stripHeight,
+                        tint: .paper
+                    )
+                    .equatable()
+                    .frame(width: width, height: Self.stripHeight)
+                    .background(Capsule(style: .continuous).fill(ink.opacity(0.06)))
+                    .mask(alignment: .leading) { dimMask(width: width, notKept: notKept, headX: headX) }
+                    .offset(y: midY - Self.stripHeight / 2)
+                } else {
+                    Rectangle()
+                        .fill(Surface.hairline(scheme))
+                        .frame(width: width, height: 1)
+                        .mask(alignment: .leading) { dimMask(width: width, notKept: notKept, headX: nil) }
+                        .offset(y: midY - 0.5)
+                    if let headX, headX > notKept {
+                        Rectangle()
+                            .fill(ink.opacity(0.55))
+                            .frame(width: headX - notKept, height: 1.5)
+                            .offset(x: notKept, y: midY - 0.75)
+                    }
+                }
+
+                ForEach(runs) { run in
+                    Rectangle()
+                        .fill(ink.opacity(0.42))
+                        .frame(width: 1, height: 3)
+                        .offset(x: min(width - 1, CGFloat(clock.fraction(run.start)) * width), y: midY - Self.stripHeight / 2 - 5)
+                }
+
+                if let headX {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Palette.accent)
+                        .frame(width: 2, height: 12)
+                        .offset(x: min(width - 2, max(0, headX - 1)), y: midY - 6)
+                }
+            }
+            .frame(width: width, height: Self.height, alignment: .topLeading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if abs(value.translation.width) > 2 { onScrub(time(at: value.location.x, width: width)) }
+                    }
+                    .onEnded { value in onSeek(time(at: value.location.x, width: width)) }
+            )
+        }
+        .frame(height: Self.height)
+        .help(clock.audioOffset > 0 ? "Click or drag to seek. The faded start has no audio kept." : "Click or drag to seek")
+        .accessibilityElement()
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(playhead.map { "\(AmbientFormat.clock(clock.display($0))) of \(AmbientFormat.clock(clock.total))" } ?? "Not playing")
+    }
+
+    /// Audio that was not kept fades back, and once playing, what is still ahead sits a step quieter.
+    private func dimMask(width: CGFloat, notKept: CGFloat, headX: CGFloat?) -> some View {
+        let played = max(notKept, min(width, headX ?? width))
+        return HStack(spacing: 0) {
+            Color.black.opacity(0.3).frame(width: notKept)
+            Color.black.frame(width: max(0, played - notKept))
+            Color.black.opacity(0.55).frame(width: max(0, width - played))
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private func time(at x: CGFloat, width: CGFloat) -> Double {
+        clock.transcriptTime(atFraction: Double(min(width, max(0, x)) / width))
+    }
+}
+
+// MARK: - Small pieces
+
+/// The orange text caret from Yap's identity, blinking while speech is being captured.
+struct AmbientCaret: View {
+    let animate: Bool
+    @State private var on = true
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1, style: .continuous)
+            .fill(Palette.accent)
+            .frame(width: 2, height: 12)
+            .opacity(on ? 1 : 0.15)
+            .onAppear {
+                guard animate else { return }
+                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { on = false }
+            }
+    }
+}
+
+/// The header's bottom hairline. While clips are being transcribed it turns caret-orange, with a
+/// brighter stretch sweeping across (a steady line under Reduce Motion).
+struct AmbientHeaderHairline: View {
+    let isFinalizing: Bool
+    let scheme: ColorScheme
+    let animate: Bool
+    @State private var sweep = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            ZStack(alignment: .leading) {
+                Rectangle().fill(isFinalizing ? Palette.accent.opacity(0.28) : Surface.faintHairline(scheme))
+                if isFinalizing {
+                    Rectangle()
+                        .fill(Palette.accent)
+                        .frame(width: animate ? width * 0.22 : width)
+                        .opacity(animate ? 1 : 0.6)
+                        .offset(x: animate ? (sweep ? width : -width * 0.22) : 0)
+                        .onAppear {
+                            guard animate else { return }
+                            sweep = false
+                            withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) { sweep = true }
+                        }
+                }
+            }
+            .clipped()
+        }
+        .frame(height: isFinalizing ? 1.5 : 0.5)
+        .accessibilityHidden(!isFinalizing)
+        .accessibilityLabel("Finalizing clips")
+    }
+}
+
+/// Plain text actions: no pills or boxes, accent on hover / emphasis.
+struct TimelineActionStyle: ButtonStyle {
+    var emphasized = false
+    var destructive = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        TimelineActionLabel(configuration: configuration, emphasized: emphasized, destructive: destructive)
+    }
+}
+
+private struct TimelineActionLabel: View {
+    let configuration: ButtonStyleConfiguration
+    let emphasized: Bool
+    let destructive: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    var body: some View {
+        configuration.label
+            .font(.system(size: 11, weight: .medium))
+            .labelStyle(.titleAndIcon)
+            .foregroundStyle(isEnabled ? color : Color.secondary.opacity(0.4))
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+    }
+
+    private var color: Color {
+        if destructive { return hovering ? Color.red : Color.secondary }
+        if emphasized || hovering { return Palette.accent }
+        return Color.secondary
+    }
+}
+
+/// `All   Saved 3`: a plain text filter. The selected word is ink with a 1 px underline.
+struct AmbientFilterToggle: View {
+    let title: String
+    let count: Int?
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                if let count {
+                    Text("\(count)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .opacity(0.75)
+                }
+            }
+            .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary.opacity(0.8) : Color.secondary))
+            .padding(.bottom, 3)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(selected ? Color.primary : Color.clear).frame(height: 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}

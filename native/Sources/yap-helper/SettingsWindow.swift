@@ -45,6 +45,7 @@ final class AppStore: ObservableObject {
         case dictation
         case vocabulary
         case meetings
+        case ambient
         case ai
         case general
 
@@ -57,6 +58,7 @@ final class AppStore: ObservableObject {
             case .dictation: return "Dictation"
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
+            case .ambient: return "Ambient"
             case .ai: return "Agents"
             case .general: return "General"
             }
@@ -69,6 +71,7 @@ final class AppStore: ObservableObject {
             case .dictation: return "text.cursor"
             case .vocabulary: return "character.book.closed"
             case .meetings: return "person.2.wave.2"
+            case .ambient: return "waveform.badge.mic"
             case .ai: return "sparkles"
             case .general: return "gearshape"
             }
@@ -79,6 +82,7 @@ final class AppStore: ObservableObject {
             case "hotkey": return .shortcuts
             case "model": return .models
             case "meetings", "nearby": return .meetings
+            case "ambient": return .ambient
             case "ai", "skills", "agents": return .ai
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
@@ -173,6 +177,35 @@ final class AppStore: ObservableObject {
     @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues()
     var onPinAmbientNow: (() -> Void)?
     var onForgetAmbientMoment: ((String) -> Void)?
+    /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
+    /// off-screen renders never read disk. Always nil in the running app.
+    var ambientPreview: AmbientTimelinePreview?
+    /// Save / unsave a whole ambient moment (protects its audio from eviction). Serialized with
+    /// open-episode slice commits by `AmbientRecordingController`. Bumps `meetingsRevision`.
+    var onToggleAmbientSaved: ((_ sessionId: String, _ saved: Bool) -> Void)?
+    /// Inline speaker rename on the Ambient Timeline. `enrollVoiceprint` mirrors the
+    /// "Save Voice ID" checkbox (default off for far-field ambient). Bumps `meetingsRevision`.
+    var onRenameAmbientSpeaker: ((
+        _ sessionId: String, _ speakerId: String, _ name: String, _ markAsSelf: Bool, _ enrollVoiceprint: Bool
+    ) -> Void)?
+    /// Bookmark / un-bookmark one transcript turn (a saved quote). Any saved quote protects the
+    /// parent moment's whole audio. Bumps `meetingsRevision`.
+    var onToggleAmbientTurnBookmark: ((
+        _ sessionId: String, _ segmentId: String?, _ start: Double, _ end: Double,
+        _ quote: String, _ speakerNames: [String]
+    ) -> Void)?
+
+    /// Convenience for the Ambient Timeline: bookmark / un-bookmark `segment` of `sessionId`.
+    func toggleAmbientTurnBookmark(sessionId: String, segment: MeetingSegment, speakerName: String) {
+        let name = speakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        onToggleAmbientTurnBookmark?(
+            sessionId, segment.id, segment.start, segment.end, segment.text, name.isEmpty ? [] : [name])
+    }
+
+    /// All Saved ambient items across days (Saved moments + moments with bookmarked quotes).
+    func ambientSavedItems() -> [AmbientSavedItem] {
+        AmbientTimelineStore.savedItems(from: meetingSessions)
+    }
 
     /// Moves an ambient moment into MEETINGS (`isAmbient = false`); optionally opens it.
     func promoteAmbientToMeeting(id: String, open: Bool = false) {
@@ -616,8 +649,11 @@ final class AppStore: ObservableObject {
             let sessions = MeetingStore.listSessions()
             var targets: [(id: String, dir: URL, doc: MeetingTranscriptDocument)] = []
             for s in sessions {
+                // Never touch a live recording / open ambient episode (its writer owns the file).
+                guard s.status != .recording, s.status != .finalizing else { continue }
                 let dir = MeetingStore.sessionDirectory(id: s.id)
-                guard let doc = MeetingStore.loadTranscript(in: dir),
+                guard !MeetingStore.isSessionLocked(dir),
+                      let doc = MeetingStore.loadTranscript(in: dir),
                       !doc.segments.isEmpty,
                       forceRescan || !doc.segments.contains(where: { $0.parsedEmotion != nil })
                 else { continue }
@@ -632,12 +668,17 @@ final class AppStore: ObservableObject {
                 let rawMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: item.dir)
                 let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
                 let sys = MeetingStorageTier.loadChannelSamples(channel: .system, in: item.dir)
-                let annotated = await MeetingEmotionAnalyzer.shared.annotate(
+                // Off-ANE so a background rescan never contends with hold-to-talk dictation.
+                let annotated = await MeetingEmotionAnalyzer.offANE.annotate(
                     segments: item.doc.segments, mic: mic, sys: sys)
-                if annotated != item.doc.segments {
-                    var updated = item.doc
-                    updated.segments = annotated
-                    try? MeetingStore.saveTranscript(updated, in: item.dir)
+                guard annotated != item.doc.segments, !MeetingStore.isSessionLocked(item.dir),
+                      let latest = MeetingStore.loadTranscript(in: item.dir)
+                else { continue }
+                // Reload right before saving and merge ONLY mood fields, so renames, pins, titles,
+                // and bookmarks made while SenseVoice ran are never overwritten.
+                let merged = MeetingEmotionMerge.mergeMood(from: annotated, into: latest)
+                if merged != latest {
+                    try? MeetingStore.saveTranscript(merged, in: item.dir)
                 }
             }
             await MainActor.run { [weak self] in
@@ -887,7 +928,8 @@ final class AppStore: ObservableObject {
         sessions: [MeetingSessionRecord],
         cues: [AmbientTimelineCue],
         loops: [AmbientOpenLoop],
-        snapshot: AmbientRecordingController.Snapshot
+        snapshot: AmbientRecordingController.Snapshot,
+        timeline: AmbientTimelinePreview? = nil
     ) {
         skipDiskMeetingReload = true
         meetingLoadGeneration &+= 1
@@ -895,6 +937,7 @@ final class AppStore: ObservableObject {
         ambientCues = cues
         openLoops = loops
         ambientSnapshot = snapshot
+        ambientPreview = timeline
     }
 
     /// Populates an in-memory meeting document for deterministic UI preview tests.
@@ -3935,6 +3978,13 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder", category: .meetings),
+        SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
+        SearchEntry(id: "ambient-privacy", sectionID: "ambient", title: "Ambient privacy controls", keywords: "privacy mute snooze forget erase delete pause last 15 minutes hour episode", category: .ambient),
+        SearchEntry(id: "ambient-defer", sectionID: "ambient", title: "Defer processing on low battery or high heat", keywords: "battery thermal heat low power defer postpone transcription energy", category: .ambient),
+        SearchEntry(id: "ambient-alerts", sectionID: "ambient", title: "Headphones-on room alerts", keywords: "room alerts door knock doorbell phone ring alarm headphones airpods hud notify", category: .ambient),
+        SearchEntry(id: "ambient-names", sectionID: "ambient", title: "Call names", keywords: "name call nickname someone calling my name alert", category: .ambient),
+        SearchEntry(id: "ambient-loops", sectionID: "ambient", title: "Capture open loops & promises", keywords: "open loops promises commitments todo follow up remind tasks", category: .ambient),
+        SearchEntry(id: "ambient-agents", sectionID: "ambient", title: "Share rolling 15m context with coding agents", keywords: "agent context recent.md coding agents claude codex share rolling 15 minutes", category: .ambient),
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
@@ -3999,6 +4049,7 @@ private struct SettingsView: View {
                                 if ids.contains("replacements") { replacementsSection.id("replacements") }
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
+                                if ids.contains("ambient") { ambientSection.id("ambient") }
                                 if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
                                 if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
@@ -4024,6 +4075,8 @@ private struct SettingsView: View {
                             case .meetings:
                                 meetingsSection.id("meetings")
                                 NearbySettingsSection(store: store).id("nearby")
+                            case .ambient:
+                                ambientSection.id("ambient")
                             case .ai:
                                 AISettingsSection(store: store).id("ai")
                             case .general:
@@ -4262,6 +4315,45 @@ private struct SettingsView: View {
                 enhancementModelRow(.campPlus, title: "CAM++ speaker model", optional: true)
             }
 
+            LabeledContent {
+                FlowLayout(spacing: 5) {
+                    ForEach(MeetingRetentionManager.diskBudgetOptionsGB, id: \.self) { gb in
+                        let selected = abs(store.config.meetingStorageBudgetGB - gb) < 0.05
+                        Button(gb >= 1 ? "\(Int(gb)) GB" : String(format: "%.1f GB", gb)) {
+                            store.updateConfig { $0.meetingStorageBudgetGB = gb }
+                            store.onEnforceStoragePolicy?()
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                    }
+                }
+            } label: {
+                Text("Audio storage limit")
+                Text(storageMeterText)
+            }
+
+            LabeledContent {
+                FlowLayout(spacing: 5) {
+                    ForEach([(0, "Forever"), (30, "30 days"), (90, "90 days")], id: \.0) { days, label in
+                        let selected = store.config.meetingAudioRetentionDays == days
+                        Button(label) {
+                            store.updateConfig { $0.meetingAudioRetentionDays = days }
+                            store.onEnforceStoragePolicy?()
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                    }
+                }
+            } label: {
+                Text("Keep meeting audio")
+                Text("Transcripts, notes, moments, and waveforms stay searchable even after old audio is evicted. Pinned meetings are never evicted.")
+            }
+        } header: {
+            Text("Meetings")
+        }
+    }
+
+    /// `Settings → Ambient`: every Always-On Ambient control, split out of Meetings.
+    private var ambientSection: some View {
+        Section {
             Toggle(isOn: binding(\.ambientEnabled)) {
                 Text("Always-On Ambient Recording")
                 Text(ambientSubtitleText)
@@ -4341,40 +4433,8 @@ private struct SettingsView: View {
                     Text("Writes the last 15 minutes of ambient speech to ~/.yap/ambient/recent.md. Immediately scrubbed on Privacy Mute or Forget.")
                 }
             }
-
-            LabeledContent {
-                FlowLayout(spacing: 5) {
-                    ForEach(MeetingRetentionManager.diskBudgetOptionsGB, id: \.self) { gb in
-                        let selected = abs(store.config.meetingStorageBudgetGB - gb) < 0.05
-                        Button(gb >= 1 ? "\(Int(gb)) GB" : String(format: "%.1f GB", gb)) {
-                            store.updateConfig { $0.meetingStorageBudgetGB = gb }
-                            store.onEnforceStoragePolicy?()
-                        }
-                        .buttonStyle(ChipButtonStyle(selected: selected))
-                    }
-                }
-            } label: {
-                Text("Audio storage limit")
-                Text(storageMeterText)
-            }
-
-            LabeledContent {
-                FlowLayout(spacing: 5) {
-                    ForEach([(0, "Forever"), (30, "30 days"), (90, "90 days")], id: \.0) { days, label in
-                        let selected = store.config.meetingAudioRetentionDays == days
-                        Button(label) {
-                            store.updateConfig { $0.meetingAudioRetentionDays = days }
-                            store.onEnforceStoragePolicy?()
-                        }
-                        .buttonStyle(ChipButtonStyle(selected: selected))
-                    }
-                }
-            } label: {
-                Text("Keep meeting audio")
-                Text("Transcripts, notes, moments, and waveforms stay searchable even after old audio is evicted. Pinned meetings are never evicted.")
-            }
         } header: {
-            Text("Meetings")
+            Text("Ambient")
         }
     }
 

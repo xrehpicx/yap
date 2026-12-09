@@ -123,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 restoreNarrationAfterDictation()
                 onUpdater { $0.notifyIdle() }
             }
+            syncAmbientDictationFlag()
         }
     }
     private var hotkeyDownAt = Date.distantPast
@@ -239,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             self.syncTTSSpan()
+            self.syncAmbientDictationFlag()
             if speaking {
                 if self.config.hud && self.phase.isIdle {
                     self.hud.show(.speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate))
@@ -267,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupHooksAndPanels()
         setupUpdater()
         ambientController.applyConfig(config)
+        ambientController.runLaunchMaintenance()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.toolTip = "Yap"
@@ -525,15 +528,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onSaveRoomVoiceIDs = { [weak self] meetingId in self?.saveRoomVoiceIDs(meetingId: meetingId) }
         store.onDismissRoomVoiceIDs = { [weak self] meetingId in self?.dismissRoomVoiceIDs(meetingId: meetingId) }
         store.onTogglePinMeeting = { [weak self] id, pinned in
-            guard let self else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                MeetingRetentionManager.setPinned(pinned, id: id)
-                DispatchQueue.main.async {
-                    self.store?.reloadMeetings()
-                    if self.store?.selectedMeetingId == id {
-                        self.store?.selectMeeting(id: id)
-                    }
-                }
+            // Routed through the ambient controller so an open episode keeps the choice.
+            self?.ambientController.setPinned(sessionId: id, pinned: pinned) { [weak self] _ in
+                self?.ambientUserEditApplied(sessionId: id)
+            }
+        }
+        store.onToggleAmbientSaved = { [weak self] id, saved in
+            self?.ambientController.setPinned(sessionId: id, pinned: saved) { [weak self] _ in
+                self?.ambientUserEditApplied(sessionId: id)
+            }
+        }
+        store.onRenameAmbientSpeaker = { [weak self] id, speakerId, name, markAsSelf, enrollVoiceprint in
+            self?.ambientController.applySpeakerEdit(
+                sessionId: id, speakerId: speakerId, name: name, markAsSelf: markAsSelf,
+                enrollVoiceprint: enrollVoiceprint
+            ) { [weak self] _ in
+                if markAsSelf { self?.collab.refreshSelfVoiceCard() }
+                self?.ambientUserEditApplied(sessionId: id)
+            }
+        }
+        store.onToggleAmbientTurnBookmark = { [weak self] id, segmentId, start, end, quote, speakers in
+            self?.ambientController.toggleTurnBookmark(
+                sessionId: id, segmentId: segmentId, start: start, end: end, quote: quote, speakerNames: speakers
+            ) { [weak self] moments, _ in
+                guard let self else { return }
+                if self.store?.selectedMeetingId == id { self.store?.selectedMeetingMoments = moments }
+                self.ambientUserEditApplied(sessionId: id)
             }
         }
         store.onSetAmbientPrivacyMute = { [weak self] muted, duration in
@@ -547,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return }
                 if sessionId != nil { self.store?.reloadMeetings() }
                 if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
-                    self.hud.flash(symbol: "pin.fill", "Pinned", detail: "Last clip kept on your Ambient Timeline", for: 1.8)
+                    self.hud.flash(symbol: "bookmark.fill", "Saved", detail: "Last clip kept on your Ambient Timeline", for: 1.8)
                 }
             }
         }
@@ -3061,11 +3081,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    /// Main thread: pushes dictation / TTS state into the ambient controller (thread-safe flag +
+    /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
+    private func syncAmbientDictationFlag() {
+        ambientController.setDictationOrTTSActive(!phase.isIdle || speaker.isSpeaking)
+    }
+
     private func setupAmbientController() {
-        ambientController.isDictationOrTTSActive = { [weak self] in
-            guard let self else { return false }
-            return !self.phase.isIdle || self.speaker.isSpeaking
-        }
+        syncAmbientDictationFlag()
         ambientController.onSnapshotChange = { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -3110,23 +3133,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
+        ambientController.onEpisodeEarlyTitle = { [weak self] doc in
+            DispatchQueue.main.async {
+                guard let self, MeetingTitleGenerator.isAvailable else { return }
+                self.generateAmbientTitle(for: doc, notes: "", source: .early, completion: nil)
+            }
+        }
         ambientController.onEpisodeClosedForTitle = { [weak self] doc, notes in
             DispatchQueue.main.async {
                 guard let self else { return }
                 // `ambient.episode_finalized` is separate from `meeting.finalized` so meeting agents
                 // never auto-run on ambient snippets. It fires whether or not a title is generated.
-                guard MeetingTitleGenerator.isDefaultTitle(doc.title), MeetingTitleGenerator.isAvailable else {
+                let dir = MeetingStore.sessionDirectory(id: doc.id)
+                let needsTitle = AmbientTitlePolicy.shouldGenerateAtClose(
+                    userTitle: MeetingStore.loadTitleOverride(in: dir),
+                    generated: MeetingStore.loadGeneratedTitle(in: dir),
+                    currentTitle: doc.title,
+                    wordCount: AmbientTitlePolicy.wordCount(of: doc))
+                guard needsTitle, MeetingTitleGenerator.isAvailable else {
                     self.emitMeetingFinalized(doc, reason: .initial, ambient: true)
                     return
                 }
-                self.generateAndApplyMeetingTitle(
-                    for: doc,
-                    notes: notes,
-                    onlyIfStillDefault: true,
-                    notifyOnFailure: false
-                ) { [weak self] latest in
+                self.generateAmbientTitle(for: doc, notes: notes, source: .final) { [weak self] latest in
                     self?.emitMeetingFinalized(latest, reason: .initial, ambient: true)
                 }
+            }
+        }
+    }
+
+    /// LLM title for an ambient episode (early while open, final / refined at close), written to
+    /// the `title.generated` sidecar through the controller so it never races slice commits and
+    /// never overrides a user rename. `completion` runs once (title settled or 15 s elapsed).
+    private func generateAmbientTitle(
+        for doc: MeetingTranscriptDocument,
+        notes: String,
+        source: MeetingTitleSource,
+        completion: ((MeetingTranscriptDocument) -> Void)?
+    ) {
+        let keepWarm = config.localPolish || speaker.isSpeaking
+        let dir = MeetingStore.sessionDirectory(id: doc.id)
+        let words = AmbientTitlePolicy.wordCount(of: doc)
+        let once = OnceGate()
+        let finish: (MeetingTranscriptDocument?) -> Void = { latest in
+            guard let completion, once.claim() else { return }
+            completion(latest ?? MeetingStore.loadTranscript(in: dir) ?? doc)
+        }
+        if completion != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hookTitleWaitSeconds) { finish(nil) }
+        }
+        Task { @MainActor [weak self] in
+            let generated = await MeetingTitleGenerator.generate(for: doc, notes: notes, keepServerWarm: keepWarm)
+            guard let self, let title = generated, MeetingStore.loadTitleOverride(in: dir) == nil else {
+                finish(nil)
+                return
+            }
+            self.ambientController.applyGeneratedTitle(
+                sessionId: doc.id, title: title, source: source, wordCount: words
+            ) { updated in
+                if let updated { Log.info("ambient: \(source.rawValue) title \(doc.id) -> \"\(updated.title)\"") }
+                finish(updated)
             }
         }
     }
@@ -3625,20 +3690,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func renameMeetingSpeaker(id: String, speakerId: String, displayName: String) {
-        if let updated = try? MeetingStore.renameSpeaker(id: id, speakerId: speakerId, displayName: displayName) {
-            store?.reloadMeetings()
-            store?.selectMeeting(id: updated.id)
+        // Serialized with ambient slice commits; closed sessions fall through to MeetingStore.
+        ambientController.applySpeakerEdit(
+            sessionId: id, speakerId: speakerId, name: displayName, enrollVoiceprint: true
+        ) { [weak self] updated in
+            guard let self, let updated else { return }
+            self.store?.meetingsRevision &+= 1
+            self.store?.reloadMeetings()
+            self.store?.selectMeeting(id: updated.id)
         }
     }
 
     private func tagMeetingSpeakerAsMe(id: String, speakerId: String) {
         let name = config.resolvedCollabDisplayName
-        if let updated = try? MeetingStore.renameSpeaker(
-            id: id, speakerId: speakerId, displayName: name, markAsSelf: true)
-        {
-            collab.refreshSelfVoiceCard()
-            store?.reloadMeetings()
-            store?.selectMeeting(id: updated.id)
+        ambientController.applySpeakerEdit(
+            sessionId: id, speakerId: speakerId, name: name, markAsSelf: true, enrollVoiceprint: true
+        ) { [weak self] updated in
+            guard let self, let updated else { return }
+            self.collab.refreshSelfVoiceCard()
+            self.store?.meetingsRevision &+= 1
+            self.store?.reloadMeetings()
+            self.store?.selectMeeting(id: updated.id)
+        }
+    }
+
+    /// After an ambient Save / rename / bookmark: refresh lists, bump the revision the Ambient
+    /// Timeline and Vibes observe, and re-open the session if it is selected.
+    private func ambientUserEditApplied(sessionId: String) {
+        store?.meetingsRevision &+= 1
+        store?.reloadMeetings()
+        if store?.selectedMeetingId == sessionId {
+            store?.selectMeeting(id: sessionId)
         }
     }
 

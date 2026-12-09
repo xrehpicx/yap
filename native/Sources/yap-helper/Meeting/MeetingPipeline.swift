@@ -13,6 +13,92 @@ struct MeetingDiarizationOutput: Sendable {
     let processingSeconds: Double
 }
 
+// MARK: - Warm Model Cache (ambient-finalize worker)
+
+/// Keeps loaded Core ML models alive across requests inside the long-lived
+/// `yap-helper ambient-finalize` worker so progressive slices run warm instead of reloading
+/// Nemotron 3 / WeSpeaker / Parakeet on every slice. Disabled (pass-through) everywhere else so
+/// one-shot meeting finalization still returns its ML RAM as soon as it finishes.
+/// SenseVoice and CED-Tiny are already cached by their `offANE` singletons.
+final class MeetingWarmModelCache: @unchecked Sendable {
+    static let shared = MeetingWarmModelCache()
+
+    private let lock = NSLock()
+    private var enabled = false
+    private var asr: [String: AsrManager] = [:]
+    private var nemotron: [String: Nemotron3Models] = [:]
+    private var embedders: [String: OfflineDiarizerManager] = [:]
+
+    var isEnabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return enabled }
+        set { lock.lock(); enabled = newValue; lock.unlock() }
+    }
+
+    /// Drops every cached model (worker idle exit / memory pressure).
+    func purge() {
+        lock.lock()
+        asr.removeAll()
+        nemotron.removeAll()
+        embedders.removeAll()
+        lock.unlock()
+    }
+
+    var cachedModelCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return asr.count + nemotron.count + embedders.count
+    }
+
+    private static func key(_ name: String, _ units: MLComputeUnits) -> String { "\(name)#\(units.rawValue)" }
+
+    // Synchronous accessors: locks are never taken directly inside `async` functions.
+    private func cachedASR(_ k: String) -> AsrManager? { lock.lock(); defer { lock.unlock() }; return asr[k] }
+    private func storeASR(_ m: AsrManager, _ k: String) { lock.lock(); asr[k] = m; lock.unlock() }
+    private func cachedNemotron(_ k: String) -> Nemotron3Models? { lock.lock(); defer { lock.unlock() }; return nemotron[k] }
+    private func storeNemotron(_ m: Nemotron3Models, _ k: String) { lock.lock(); nemotron[k] = m; lock.unlock() }
+    private func cachedEmbedder(_ k: String) -> OfflineDiarizerManager? { lock.lock(); defer { lock.unlock() }; return embedders[k] }
+    private func storeEmbedder(_ m: OfflineDiarizerManager, _ k: String) { lock.lock(); embedders[k] = m; lock.unlock() }
+
+    func asrManager(
+        engine: String, computeUnits: MLComputeUnits, load: () async throws -> AsrManager
+    ) async throws -> AsrManager {
+        guard isEnabled else { return try await load() }
+        let k = Self.key(engine, computeUnits)
+        if let hit = cachedASR(k) { return hit }
+        let loaded = try await load()
+        storeASR(loaded, k)
+        return loaded
+    }
+
+    func nemotronModels(
+        computeUnits: MLComputeUnits, load: () async throws -> Nemotron3Models
+    ) async throws -> Nemotron3Models {
+        guard isEnabled else { return try await load() }
+        let k = Self.key("nemotron3", computeUnits)
+        if let hit = cachedNemotron(k) { return hit }
+        let loaded = try await load()
+        storeNemotron(loaded, k)
+        return loaded
+    }
+
+    /// Prepared WeSpeaker (`OfflineDiarizerManager`) embedder, or nil when the models can't load.
+    /// Off-ANE callers get an explicit `.cpuAndGPU` configuration.
+    func embedManager(computeUnits: MLComputeUnits) async -> OfflineDiarizerManager? {
+        let k = Self.key("wespeaker", computeUnits)
+        let caching = isEnabled
+        if caching, let hit = cachedEmbedder(k) { return hit }
+        let mgr = OfflineDiarizerManager(config: .default)
+        var cfg: MLModelConfiguration? = nil
+        if computeUnits != .cpuAndNeuralEngine {
+            let c = MLModelConfiguration()
+            c.computeUnits = .cpuAndGPU
+            cfg = c
+        }
+        guard (try? await mgr.prepareModels(configuration: cfg)) != nil else { return nil }
+        if caching { storeEmbedder(mgr, k) }
+        return mgr
+    }
+}
+
 // MARK: - Unified Core ML Diarizer Runner
 
 enum MeetingDiarizerRunner {
@@ -58,7 +144,9 @@ enum MeetingDiarizerRunner {
         case .nemotron3Offline:
             progress?("Loading NVIDIA Nemotron 3 Diarizer…")
             let cfg = Nemotron3Config.offline
-            let models = try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+            let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: computeUnits) {
+                try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+            }
             let diarizer = Nemotron3Diarizer(config: cfg, models: models)
             progress?("Diarizing speakers (Nemotron 3)…")
             let (probs, frameCount) = try diarizer.processComplete(audio)
@@ -70,9 +158,10 @@ enum MeetingDiarizerRunner {
             var matrix = compactProbabilityMatrix(
                 probs: probs, frameCount: frameCount, totalSpeakers: cfg.numSpeakers,
                 activeSlots: activeSlots, frameDurationSeconds: dt)
-            let embedManager = OfflineDiarizerManager(config: .default)
             var embMap: [String: [Float]] = [:]
-            if matrix.numSpeakers >= 2, (try? await embedManager.prepareModels()) != nil {
+            if matrix.numSpeakers >= 2,
+               let embedManager = await MeetingWarmModelCache.shared.embedManager(computeUnits: computeUnits)
+            {
                 let verified = await verifyLongTurnsWithEmbeddings(
                     audio: audio, matrix: matrix, embedManager: embedManager)
                 matrix = verified.matrix
@@ -275,7 +364,9 @@ enum MeetingDiarizerRunner {
 
         progress?("Loading NVIDIA Nemotron 3 + WeSpeaker diarizer…")
         let cfg = Nemotron3Config.offline
-        let models = try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+        let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: computeUnits) {
+            try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+        }
         let dt = Double(cfg.outputFrameSeconds)
 
         // Step 0: Fast single-pass offline probe (retains global speaker cache for <= 6 speakers).
@@ -287,8 +378,9 @@ enum MeetingDiarizerRunner {
             frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.05)
         let offActiveSlots = Array(Set(offRaw.map(\.speakerIndex))).sorted()
 
-        let embedManager = OfflineDiarizerManager(config: .default)
-        let hasEmbedder = (try? await embedManager.prepareModels()) != nil
+        let preparedEmbedder = await MeetingWarmModelCache.shared.embedManager(computeUnits: computeUnits)
+        let hasEmbedder = preparedEmbedder != nil
+        let embedManager = preparedEmbedder ?? OfflineDiarizerManager(config: .default)
 
         // If well below the 8-speaker ceiling OR shorter than a single window, keep global offline cache + turn check!
         if offActiveSlots.count < 7 || totalSec <= coreSec + ctxSec {
@@ -1769,6 +1861,22 @@ enum MeetingASRRunner {
         computeUnits: MLComputeUnits,
         progress: (@Sendable (String) -> Void)?
     ) async throws -> AsrManager {
+        try await MeetingWarmModelCache.shared.asrManager(engine: engine.rawValue, computeUnits: computeUnits) {
+            try await loadTDTManagerUncached(engine: engine, computeUnits: computeUnits, progress: progress)
+        }
+    }
+
+    /// Decoder / joint placement: ANE only when the caller allows it, otherwise CPU so off-ANE
+    /// finalization (ambient worker) never touches the Neural Engine.
+    static func decoderComputeUnits(for computeUnits: MLComputeUnits) -> MLComputeUnits {
+        computeUnits == .cpuAndNeuralEngine ? .cpuAndNeuralEngine : .cpuOnly
+    }
+
+    private static func loadTDTManagerUncached(
+        engine: MeetingASREngineID,
+        computeUnits: MLComputeUnits,
+        progress: (@Sendable (String) -> Void)?
+    ) async throws -> AsrManager {
         let modelID: ModelID
         switch engine {
         case .fluidPro: modelID = .fluidPro
@@ -1782,7 +1890,7 @@ enum MeetingASRRunner {
             let dir = ModelID.fluidProDirectory
             let preCfg = MLModelConfiguration(); preCfg.computeUnits = .cpuOnly
             let encCfg = MLModelConfiguration(); encCfg.computeUnits = computeUnits
-            let decCfg = MLModelConfiguration(); decCfg.computeUnits = .cpuAndNeuralEngine
+            let decCfg = MLModelConfiguration(); decCfg.computeUnits = decoderComputeUnits(for: computeUnits)
             let preprocessor = try MLModel(contentsOf: dir.appendingPathComponent("Preprocessor.mlmodelc"), configuration: preCfg)
             let encoder = try MLModel(contentsOf: dir.appendingPathComponent("Encoder.mlmodelc"), configuration: encCfg)
             let decoder = try MLModel(contentsOf: dir.appendingPathComponent("Decoder.mlmodelc"), configuration: decCfg)
@@ -1799,7 +1907,14 @@ enum MeetingASRRunner {
             return manager
         } else {
             let version: AsrModelVersion = modelID == .v2 ? .v2 : (modelID == .ultra ? .ultra : .v3)
-            let models = try await AsrModels.downloadAndLoad(version: version, encoderComputeUnits: computeUnits)
+            var decCfg: MLModelConfiguration? = nil
+            if computeUnits != .cpuAndNeuralEngine {
+                let c = MLModelConfiguration()
+                c.computeUnits = decoderComputeUnits(for: computeUnits)
+                decCfg = c
+            }
+            let models = try await AsrModels.downloadAndLoad(
+                configuration: decCfg, version: version, encoderComputeUnits: computeUnits)
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
             return manager

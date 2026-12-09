@@ -128,6 +128,32 @@ struct MeetingIPCResponse: Codable {
 enum MeetingIPC {
     static let socketURL: URL = Paths.support.appendingPathComponent("meeting.sock")
 
+    /// True when a daemon is listening on the socket (connect succeeds). Lets the CLI tell
+    /// "daemon not running" apart from "daemon slow to answer".
+    static func isDaemonListening(socketURL: URL = MeetingIPC.socketURL) -> Bool {
+        let path = socketURL.path
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count < maxLen else { return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in pathBytes.enumerated() { raw[i] = b }
+            raw[pathBytes.count] = 0
+        }
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let connRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(fd, sa, addrLen)
+            }
+        }
+        return connRes == 0
+    }
+
     /// Sends a synchronous authenticated request from the `yap` CLI to the running daemon.
     static func send(
         _ request: MeetingIPCRequest,

@@ -1,3 +1,4 @@
+import CoreML
 import FluidAudio
 import Foundation
 
@@ -120,9 +121,17 @@ enum MeetingEmotionTagger {
 /// transcript is built, so it never delays dictation or the transcript itself.
 actor MeetingEmotionAnalyzer {
     static let shared = MeetingEmotionAnalyzer()
+    /// Off-ANE (`.cpuAndGPU` encoder) instance for the Always-On Ambient worker.
+    static let offANE = MeetingEmotionAnalyzer(encoderComputeUnits: .cpuAndGPU)
     static let precision: SenseVoiceEncoderPrecision = .int8
 
     private var manager: SenseVoiceManager?
+    /// nil = FluidAudio's default (Neural Engine for the int8 encoder).
+    private let encoderComputeUnits: MLComputeUnits?
+
+    init(encoderComputeUnits: MLComputeUnits? = nil) {
+        self.encoderComputeUnits = encoderComputeUnits
+    }
 
     static var isModelCached: Bool { MeetingEnhancementModel.senseVoice.isCached }
 
@@ -185,11 +194,39 @@ actor MeetingEmotionAnalyzer {
 
     private func loadManager() throws -> SenseVoiceManager {
         if let manager { return manager }
-        let models = try SenseVoiceModels.load(
-            from: MeetingEnhancementModel.senseVoice.directory, precision: Self.precision)
+        let models: SenseVoiceModels
+        if let units = encoderComputeUnits {
+            models = try Self.loadModels(encoderComputeUnits: units)
+        } else {
+            models = try SenseVoiceModels.load(
+                from: MeetingEnhancementModel.senseVoice.directory, precision: Self.precision)
+        }
         let mgr = SenseVoiceManager(models: models)
         manager = mgr
         return mgr
+    }
+}
+
+extension MeetingEmotionAnalyzer {
+    /// Loads SenseVoice with the preprocessor on CPU and the int8 encoder on `encoderComputeUnits`.
+    static func loadModels(encoderComputeUnits: MLComputeUnits) throws -> SenseVoiceModels {
+        let dir = MeetingEnhancementModel.senseVoice.directory
+        let cpu = MLModelConfiguration()
+        cpu.computeUnits = .cpuOnly
+        let enc = MLModelConfiguration()
+        enc.computeUnits = encoderComputeUnits
+        let pre = try MLModel(
+            contentsOf: dir.appendingPathComponent(ModelNames.SenseVoice.preprocessorFile), configuration: cpu)
+        let encoder = try MLModel(
+            contentsOf: dir.appendingPathComponent(ModelNames.SenseVoice.encoderInt8File), configuration: enc)
+        let data = try Data(contentsOf: dir.appendingPathComponent(ModelNames.SenseVoice.vocabularyFile))
+        var vocab: [Int: String] = [:]
+        if let arr = try JSONSerialization.jsonObject(with: data) as? [String] {
+            for (i, tok) in arr.enumerated() { vocab[i] = tok }
+        } else if let dict = try JSONSerialization.jsonObject(with: data) as? [String: String] {
+            for (k, tok) in dict { if let i = Int(k) { vocab[i] = tok } }
+        }
+        return SenseVoiceModels(preprocessor: pre, encoder: encoder, vocabulary: vocab)
     }
 }
 
@@ -254,5 +291,25 @@ actor DictationSpeakerVerifier {
             return Result(isYou: false, speakerName: "Someone else")
         }
         return Result(isYou: true, speakerName: nil)
+    }
+}
+
+/// Merges SenseVoice mood tags onto the latest on-disk transcript without touching any other
+/// field (speaker renames, pins, titles, bookmarks stay exactly as the newest writer left them).
+enum MeetingEmotionMerge {
+    static func mergeMood(from annotated: [MeetingSegment], into latest: MeetingTranscriptDocument) -> MeetingTranscriptDocument {
+        var out = latest
+        var byId: [String: MeetingSegment] = [:]
+        for seg in annotated { byId[seg.id] = seg }
+        for i in out.segments.indices {
+            let cur = out.segments[i]
+            let source = byId[cur.id] ?? annotated.first {
+                abs($0.start - cur.start) < 0.05 && abs($0.end - cur.end) < 0.05
+            }
+            guard let source, source.emotion != nil else { continue }
+            out.segments[i].emotion = source.emotion
+            out.segments[i].emotionScore = source.emotionScore
+        }
+        return out
     }
 }

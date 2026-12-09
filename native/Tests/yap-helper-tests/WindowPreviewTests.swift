@@ -36,12 +36,53 @@ final class WindowPreviewTests: XCTestCase {
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),
+            // A normal day: meeting marker, mood dot, sound glyphs, an unnamed speaker, saved + quotes.
             ("ambient-timeline", CGSize(width: 780, height: 560), { store in
                 Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
                 store.selectedTab = .ambient
             }),
+            // Expanded drawer: action row, unified mood + sound + seek strip, turn bookmarks, margin notes.
+            ("ambient-timeline-expanded", CGSize(width: 780, height: 640), { store in
+                Self.seedAmbient(
+                    store, phase: .idleListening, pending: 0, expandedId: "amb-3",
+                    playback: .init(sessionId: "amb-3", duration: 252, currentTime: 71))
+                store.selectedTab = .ambient
+            }),
+            // A repaired legacy moment: the start of its audio was not kept.
+            ("ambient-timeline-legacy-audio", CGSize(width: 780, height: 860), { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0, expandedId: "amb-1")
+                store.selectedTab = .ambient
+            }),
+            // Finalizing after being switched off: the header hairline is the progress indicator.
             ("ambient-timeline-finalizing", CGSize(width: 780, height: 560), { store in
                 Self.seedAmbient(store, phase: .finalizing(remainingSlices: 2), pending: 2, enabled: false)
+                store.selectedTab = .ambient
+            }),
+            ("ambient-timeline-paused-meeting", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(store, phase: .pausedForManualMeeting, pending: 0)
+                store.isRecordingMeeting = true
+                store.meetingActiveTitle = "Voice Signature Rollout"
+                store.selectedTab = .ambient
+            }),
+            ("ambient-timeline-muted", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(
+                    store, phase: .privacyMuted(until: Calendar.current.startOfDay(for: Date()).addingTimeInterval(15 * 3600 + 40 * 60)),
+                    pending: 0, muted: true)
+                store.selectedTab = .ambient
+            }),
+            // The cross-day Saved shelf.
+            ("ambient-timeline-saved", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0, showsSaved: true)
+                store.selectedTab = .ambient
+            }),
+            // Search open: the field replaces the header actions and results span every day.
+            ("ambient-timeline-search", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0, searchQuery: "budget")
+                store.selectedTab = .ambient
+            }),
+            // The narrowest window: header actions fall back to glyphs.
+            ("ambient-timeline-narrow", CGSize(width: 580, height: 480), { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0)
                 store.selectedTab = .ambient
             }),
             ("home-ambient-strip", Self.compact, { store in
@@ -414,6 +455,29 @@ final class WindowPreviewTests: XCTestCase {
             let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
             try png.write(to: directory.appendingPathComponent("settings-ai-hooks-sheet-\(name).png"))
         }
+        // The Ambient speaker rename popover, rendered on its own (popovers never draw off screen).
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            let profiles = [
+                SpeakerVoiceprintStore.Entry(name: "Mayank", centroid: [0.2, 0.1]),
+                SpeakerVoiceprintStore.Entry(name: "Pooja", centroid: [0.3, 0.4]),
+                SpeakerVoiceprintStore.Entry(name: "Raj", centroid: [0.5, 0.1], isSelf: true),
+            ]
+            let states: [(String, AmbientSpeakerInfo, Bool)] = [
+                ("voice", AmbientSpeakerInfo(id: "S3", name: "Speaker 3", isUnnamed: true, isYou: false, seconds: 14, index: 2, hasEmbedding: true), true),
+                ("name-only", AmbientSpeakerInfo(id: "S1", name: "Hitesh", isUnnamed: false, isYou: false, seconds: 6, index: 0, hasEmbedding: false), false),
+            ]
+            for (state, speaker, hasVoice) in states {
+                let size = CGSize(width: 252, height: 250)
+                let view = AmbientSpeakerRenamePopover(
+                    speaker: speaker, directory: URL(fileURLWithPath: "/nonexistent"), profiles: profiles,
+                    voiceprintOverride: hasVoice, onCommit: { _, _, _ in }, onCancel: {})
+                    .frame(maxHeight: .infinity, alignment: .top)
+                let image = try renderView(view, size: size, appearance: appearance)
+                XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
+                let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                try png.write(to: directory.appendingPathComponent("ambient-rename-popover-\(state)-\(name).png"))
+            }
+        }
         print("Window previews: \(directory.path)")
     }
 
@@ -517,36 +581,133 @@ final class WindowPreviewTests: XCTestCase {
             delivery: delivery)
     }
 
-    /// A made-up ambient day: three spoken moments, two room cues and an open loop.
+    /// A made-up ambient day: three spoken moments (one saved, one with two saved quotes), a
+    /// recorded meeting, room cues, an open loop, plus one saved moment from yesterday.
     @MainActor
     private static func seedAmbient(
         _ store: AppStore,
         phase: AmbientRecordingController.Phase,
         pending: Int,
-        enabled: Bool = true
+        enabled: Bool = true,
+        muted: Bool = false,
+        expandedId: String? = nil,
+        showsSaved: Bool = false,
+        searchQuery: String? = nil,
+        playback: AmbientTimelinePreview.Playback? = nil
     ) {
         let iso = ISO8601DateFormatter()
         let today = Calendar.current.startOfDay(for: Date())
-        func at(_ h: Int, _ m: Int) -> Date { today.addingTimeInterval(Double(h * 3600 + m * 60)) }
-        func rec(_ id: String, _ title: String, _ start: Date, _ secs: Double, _ preview: String, _ names: [String], words: Int) -> MeetingSessionRecord {
+        func at(_ h: Int, _ m: Int, dayOffset: Int = 0) -> Date {
+            today.addingTimeInterval(Double(dayOffset * 86_400 + h * 3600 + m * 60))
+        }
+        func rec(
+            _ id: String, _ title: String, _ start: Date, _ secs: Double, _ preview: String, _ names: [String],
+            words: Int, pinned: Bool = false, quotes: Int = 0, ambient: Bool = true
+        ) -> MeetingSessionRecord {
             MeetingSessionRecord(
                 id: id, title: title, createdAt: iso.string(from: start),
                 endedAt: iso.string(from: start.addingTimeInterval(secs)), status: .completed,
-                captureMode: .singleMic, languageMode: .auto, durationSeconds: secs,
+                captureMode: ambient ? .singleMic : .dualChannel, languageMode: .auto, durationSeconds: secs,
                 speakerCount: max(1, names.count), wordCount: words, asrEngine: "", diarizerEngine: "",
                 previewText: preview, directoryPath: "/nonexistent/\(id)", speakerNames: names, soundLabels: [],
-                searchIndexText: preview, isAmbient: true)
+                searchIndexText: preview, isPinned: pinned, isAmbient: ambient, momentCount: quotes)
         }
+        func doc(
+            _ id: String, speakers: [MeetingSpeaker], _ turns: [(String, String, Double, Double, String, String?)],
+            sounds: [MeetingSoundEvent] = [], audioOffset: Double? = nil
+        ) -> MeetingTranscriptDocument {
+            var d = MeetingTranscriptDocument(
+                id: id, title: "Ambient — x", createdAt: "", captureMode: .singleMic, speakers: speakers,
+                segments: turns.map { t in
+                    MeetingSegment(
+                        id: t.0, speakerId: t.1, start: t.2, end: t.3, text: t.4, channel: .mic,
+                        emotion: t.5, emotionScore: t.5 == nil ? nil : (t.5 == "neutral" ? 0.6 : 0.82))
+                },
+                soundEvents: sounds, isAmbient: true)
+            d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+            d.metrics.durationSeconds = turns.map(\.3).max() ?? 0
+            d.audioStartOffsetSeconds = audioOffset
+            return d
+        }
+
+        let benchmark = doc(
+            "amb-3",
+            speakers: [
+                MeetingSpeaker(id: "S1", displayName: "Pooja", embedding: [0.1, 0.2]),
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "S3", displayName: "Speaker 3"),
+            ],
+            [
+                ("t1", "S1", 0.5, 14, "Can we move the benchmark to Thursday? The eval box is booked solid until then.", "neutral"),
+                ("t2", "YOU", 15, 31, "Thursday works. I'll send you the link after lunch so you can check the numbers first.", "neutral"),
+                ("t3", "S1", 33, 52, "Perfect, the new decoder is already twelve percent faster on the long clips!", "happy"),
+                ("t4", "S3", 64, 82, "Wait, twelve? I thought we capped out at eight last week.", "surprised"),
+                ("t5", "S1", 84, 118, "That was before the cache fix. It holds up on every clip over ten minutes.", "happy"),
+                ("t6", "YOU", 121, 149, "Then let's put it in the Thursday deck and keep the old run as the baseline.", "neutral"),
+                ("t7", "S3", 152, 190, "I can rerun the baseline tonight so both sets come from the same build.", "neutral"),
+                ("t8", "S1", 196, 250, "Great. Ping me when it's done and I'll update the chart.", "happy"),
+            ],
+            sounds: [
+                MeetingSoundEvent(id: "k1", label: "Keyboard typing", category: "workspace", start: 4, end: 30, confidence: 0.9),
+                MeetingSoundEvent(id: "l1", label: "Laughter", category: "reaction", start: 54, end: 56, confidence: 0.88),
+                MeetingSoundEvent(id: "d1", label: "Door knock", category: "workspace", start: 95, end: 96, confidence: 0.8),
+                MeetingSoundEvent(id: "m1", label: "Music", category: "music", start: 150, end: 170, confidence: 0.7),
+                MeetingSoundEvent(id: "m2", label: "Music", category: "music", start: 178, end: 240, confidence: 0.7),
+            ])
+        let coffee = doc(
+            "amb-2", speakers: [MeetingSpeaker(id: "S1", displayName: "Speaker 1")],
+            [("c1", "S1", 0.5, 12, "Two oat flat whites and the almond croissant, thanks.", "neutral")])
+        // A repaired legacy moment: the first 44 s of audio were not kept.
+        let standup = doc(
+            "amb-1",
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Hitesh"), MeetingSpeaker(id: "S2", displayName: "Pooja")],
+            [
+                ("s1", "S1", 0.5, 20, "The knock detector fired twice during standup, we should raise the threshold a bit.", "neutral"),
+                ("s2", "S2", 22, 42, "Agreed. It also caught the chair, so maybe gate it on the door band.", "neutral"),
+                ("s3", "S1", 46, 80, "I'll try 0.7 and replay yesterday's audio against it.", "neutral"),
+                ("s4", "S2", 84, 110, "Send me the false positives and I'll label them.", "neutral"),
+                ("s5", "S1", 112, 134, "Honestly this one is driving me up the wall.", "angry"),
+            ],
+            audioOffset: 44)
+        let retro = doc(
+            "amb-y", speakers: [MeetingSpeaker(id: "S1", displayName: "Mayank")],
+            [("y1", "S1", 0.5, 30, "The retro went long but we finally agreed on the storage budget.", "neutral")])
+
+        let quote3 = MeetingMoment(
+            id: "q3", timestampSeconds: 33, windowStart: 33, windowEnd: 52,
+            sourceQuote: "Perfect, the new decoder is already twelve percent faster on the long clips!",
+            speakerNames: ["Pooja"], segmentId: "t3")
+        let quotes1 = [
+            MeetingMoment(
+                id: "q1a", timestampSeconds: 46, windowStart: 46, windowEnd: 80,
+                sourceQuote: "I'll try 0.7 and replay yesterday's audio against it.", speakerNames: ["Hitesh"], segmentId: "s3"),
+            MeetingMoment(
+                id: "q1b", timestampSeconds: 84, windowStart: 84, windowEnd: 110,
+                sourceQuote: "Send me the false positives and I'll label them.", speakerNames: ["Pooja"], segmentId: "s4"),
+        ]
+
+        let amb3 = rec("amb-3", "Ambient — x", at(11, 42), 252, "Can we move the benchmark to Thursday? I'll send you the link after lunch.", ["Pooja", "You", "Speaker 3"], words: 318, pinned: true, quotes: 1)
+        let amb1 = rec("amb-1", "Ambient — y", at(9, 12), 136, "The knock detector fired twice during standup, we should raise the threshold a bit.", ["Hitesh", "Pooja"], words: 172, quotes: 2)
+        let ambY = rec("amb-y", "Storage budget", at(16, 20, dayOffset: -1), 96, "The retro went long but we finally agreed on the storage budget.", ["Mayank"], words: 124, pinned: true)
+
         store.config.ambientEnabled = enabled
+        store.setPreviewSpeakerProfiles([
+            SpeakerVoiceprintStore.Entry(name: "Mayank", centroid: [0.2, 0.1]),
+            SpeakerVoiceprintStore.Entry(name: "Pooja", centroid: [0.3, 0.4]),
+            SpeakerVoiceprintStore.Entry(name: "Hitesh"),
+        ])
         store.setPreviewAmbient(
             sessions: [
-                rec("amb-3", "Ambient — x", at(11, 42), 252, "Can we move the benchmark to Thursday? I'll send you the link after lunch.", ["Pooja"], words: 318),
+                amb3,
+                rec("mtg-1", "Voice Signature Rollout", at(10, 15), 24 * 60, "Cap voice samples at three or four per speaker.", ["Mayank", "You"], words: 2_840, ambient: false),
                 rec("amb-2", "Coffee order", at(10, 5), 64, "Two oat flat whites and the almond croissant, thanks.", [], words: 41),
-                rec("amb-1", "Ambient — y", at(9, 12), 136, "The knock detector fired twice during standup, we should raise the threshold a bit.", ["Hitesh", "Pooja"], words: 172),
+                amb1,
+                ambY,
             ],
             cues: [
                 AmbientTimelineCue(id: "c1", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(10, 48), sessionId: nil, confidence: 0.86),
                 AmbientTimelineCue(id: "c2", kind: "nameCall", symbol: "person.wave.2.fill", title: "Pooja called your name", detail: "“Raj, got a sec?”", at: at(11, 41), sessionId: "amb-3", confidence: nil),
+                AmbientTimelineCue(id: "c3", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(11, 42).addingTimeInterval(95), sessionId: nil, confidence: 0.81),
             ],
             loops: [
                 AmbientOpenLoop(id: "l1", text: "I'll send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
@@ -554,7 +715,18 @@ final class WindowPreviewTests: XCTestCase {
             ],
             snapshot: AmbientRecordingController.Snapshot(
                 isEnabled: enabled, phase: phase, routeReason: "MacBook Pro Microphone",
-                pendingSlicesCount: pending, capturingStartedAt: Date().addingTimeInterval(-24))
+                pendingSlicesCount: pending, isPrivacyMuted: muted, capturingStartedAt: Date().addingTimeInterval(-24)),
+            timeline: AmbientTimelinePreview(
+                docs: ["amb-3": benchmark, "amb-2": coffee, "amb-1": standup, "amb-y": retro],
+                savedItems: [
+                    AmbientSavedItem(record: amb3, moments: [quote3]),
+                    AmbientSavedItem(record: amb1, moments: quotes1),
+                    AmbientSavedItem(record: ambY, moments: []),
+                ],
+                expandedId: expandedId,
+                showsSaved: showsSaved,
+                searchQuery: searchQuery,
+                playback: playback)
         )
     }
 

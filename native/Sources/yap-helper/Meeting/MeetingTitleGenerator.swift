@@ -1,5 +1,108 @@
 import Foundation
 
+/// Where a session title came from. Precedence: `user > early/final (generated) > default`.
+enum MeetingTitleSource: String, Codable, Sendable {
+    case `default`
+    case early
+    case final
+    case user
+}
+
+/// `title.generated` sidecar: an LLM title plus how much transcript it was generated from.
+struct MeetingGeneratedTitle: Codable, Equatable, Sendable {
+    static let fileName = "title.generated"
+
+    var title: String
+    var source: MeetingTitleSource
+    var wordCount: Int
+}
+
+/// Pure rules for Ambient's early + final title generation.
+enum AmbientTitlePolicy {
+    /// Words an open episode needs before it gets an early title.
+    static let earlyTitleMinWords = 40
+    /// A close-time refinement runs only when the episode grew at least this much since the
+    /// early title was generated.
+    static let refineGrowthFactor = 3.0
+
+    static func shouldRequestEarlyTitle(
+        alreadyRequested: Bool, wordCount: Int, tier: AmbientResourceTier, dictating: Bool
+    ) -> Bool {
+        !alreadyRequested && wordCount >= earlyTitleMinWords && tier.allowsEarlyTitle && !dictating
+    }
+
+    /// Whether to (re)generate a title when an episode closes.
+    static func shouldGenerateAtClose(
+        userTitle: String?, generated: MeetingGeneratedTitle?, currentTitle: String, wordCount: Int
+    ) -> Bool {
+        if userTitle != nil { return false }
+        guard let generated else { return MeetingTitleGenerator.isDefaultTitle(currentTitle) }
+        return shouldRefineAtClose(source: generated.source, titledAtWords: generated.wordCount, currentWords: wordCount)
+    }
+
+    static func shouldRefineAtClose(source: MeetingTitleSource, titledAtWords: Int, currentWords: Int) -> Bool {
+        guard source == .early else { return false }
+        return Double(currentWords) >= Double(max(1, titledAtWords)) * refineGrowthFactor
+    }
+
+    /// `user > generated > current`; `current` counts as `.default` when it is a placeholder,
+    /// otherwise it is a legacy title kept as-is (reported as `.user`).
+    static func resolve(
+        user: String?, generated: MeetingGeneratedTitle?, current: String
+    ) -> (title: String, source: MeetingTitleSource) {
+        if let user, !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (user, .user)
+        }
+        if let generated, !generated.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (generated.title, generated.source == .user ? .final : generated.source)
+        }
+        return (current, MeetingTitleGenerator.isDefaultTitle(current) ? .default : .user)
+    }
+
+    static func wordCount(of doc: MeetingTranscriptDocument) -> Int {
+        doc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+    }
+}
+
+/// Reference-counts title generations sharing the local LLM server so one request finishing
+/// never shuts the server down underneath another still in flight.
+actor MeetingTitleServerLease {
+    static let shared = MeetingTitleServerLease()
+
+    private var active = 0
+    /// The server was not running when the first concurrent lease started it.
+    private var startedByLease = false
+    /// Any lease in the current group asked to keep the server warm.
+    private var keepWarm = false
+
+    /// Returns false when the server can't be made ready (the lease is not held then).
+    func acquire(keepServerWarm: Bool) async -> Bool {
+        // Count the lease before any `await` so a concurrent acquire can't also see `active == 0`.
+        active += 1
+        keepWarm = keepWarm || keepServerWarm
+        if active == 1 {
+            let running = await SpeechRewriter.shared.isRunning
+            startedByLease = startedByLease || !running
+        }
+        guard await SpeechRewriter.shared.ensureReady() else {
+            await release()
+            return false
+        }
+        return true
+    }
+
+    func release() async {
+        active = max(0, active - 1)
+        guard active == 0 else { return }
+        let shouldShutdown = startedByLease && !keepWarm
+        startedByLease = false
+        keepWarm = false
+        if shouldShutdown { await SpeechRewriter.shared.shutdown() }
+    }
+
+    var activeCount: Int { active }
+}
+
 /// Generates concise, topic-specific titles for saved meetings using the shared local
 /// `LFM2.5-1.2B-Instruct` server (`SpeechRewriter.shared`). Falls back cleanly to keeping
 /// the default timestamp title if `llama-server` is unavailable or the output fails validation.
@@ -65,6 +168,12 @@ enum MeetingTitleGenerator {
             || trimmed == "Meeting"
             || trimmed.hasPrefix("Meeting — ")
             || trimmed.hasPrefix("Meeting - ")
+            || trimmed == "Ambient"
+            || trimmed == "Conversation"
+            || trimmed.hasPrefix("Ambient — ")
+            || trimmed.hasPrefix("Ambient - ")
+            || trimmed.hasPrefix("Conversation — ")
+            || trimmed.hasPrefix("Conversation - ")
     }
 
     /// Builds a bounded notes + transcript excerpt sized cleanly for `LFM2.5-1.2B`'s 4K context.
@@ -215,8 +324,7 @@ enum MeetingTitleGenerator {
         guard isAvailable else { return nil }
         guard let excerpt = buildContextExcerpt(doc: doc, notes: notes) else { return nil }
 
-        let wasRunning = await SpeechRewriter.shared.isRunning
-        guard await SpeechRewriter.shared.ensureReady() else { return nil }
+        guard await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
 
         var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
         messages.append(contentsOf: fewShotMessages)
@@ -229,9 +337,7 @@ enum MeetingTitleGenerator {
             timeoutSeconds: timeoutSeconds
         )
 
-        if !wasRunning && !keepServerWarm {
-            await SpeechRewriter.shared.shutdown()
-        }
+        await MeetingTitleServerLease.shared.release()
 
         guard let raw else { return nil }
         return sanitizeTitle(raw)

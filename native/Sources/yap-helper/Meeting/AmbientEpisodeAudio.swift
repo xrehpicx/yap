@@ -1,0 +1,357 @@
+import Accelerate
+import Foundation
+
+// MARK: - Cumulative Ambient Episode Audio Spool
+
+/// Appends every committed slice of one Always-On Ambient episode into
+/// `Meetings/<id>/mic/chunk_%04d.wav` (and `sys/` when dual-channel) on the zero-anchored
+/// episode clock:
+/// - silence between slices is **padded**, so a 3:42 chat has 3:42 of playable audio aligned
+///   1:1 with wall clock, transcript times, and room cues;
+/// - the rolling-cut overlap prefix (already written by the previous slice) is skipped.
+///
+/// Also keeps a 20 Hz RMS envelope so `waveform.json` updates without re-reading audio.
+/// Not thread-safe: the controller touches it only from its serial audio I/O queue.
+final class AmbientEpisodeSpool {
+    static let sampleRate = 16_000
+    static let chunkFrames: Int64 = 60 * 16_000
+    /// 20 Hz envelope hop (800 samples @ 16 kHz).
+    static let envelopeHop = 800
+    /// Longest episode we spool before forcing a new episode.
+    static let maxSpoolSeconds: Double = 3 * 3600
+
+    final class ChannelWriter {
+        let directory: URL
+        private var file: PCM16WAVFile?
+        private var chunkIndex = 0
+        private var framesInChunk: Int64 = 0
+        private(set) var totalFrames: Int64 = 0
+
+        init(directory: URL) {
+            self.directory = directory
+        }
+
+        private func ensureFile() throws -> PCM16WAVFile {
+            if let file, framesInChunk < AmbientEpisodeSpool.chunkFrames { return file }
+            file?.close(sync: false)
+            let url = directory.appendingPathComponent(String(format: "chunk_%04d.wav", chunkIndex))
+            chunkIndex += 1
+            framesInChunk = 0
+            let f = try PCM16WAVFile(creating: url, sampleRate: AmbientEpisodeSpool.sampleRate)
+            file = f
+            return f
+        }
+
+        func append(_ samples: ArraySlice<Float>) throws {
+            var offset = samples.startIndex
+            while offset < samples.endIndex {
+                let f = try ensureFile()
+                let room = Int(AmbientEpisodeSpool.chunkFrames - framesInChunk)
+                let n = min(room, samples.endIndex - offset)
+                try f.append(floats: Array(samples[offset..<(offset + n)]))
+                offset += n
+                framesInChunk += Int64(n)
+                totalFrames += Int64(n)
+            }
+        }
+
+        func appendSilence(frames: Int64) throws {
+            var remaining = frames
+            while remaining > 0 {
+                let f = try ensureFile()
+                let room = AmbientEpisodeSpool.chunkFrames - framesInChunk
+                let n = min(room, remaining)
+                try f.appendSilence(frames: Int(n))
+                remaining -= n
+                framesInChunk += n
+                totalFrames += n
+            }
+        }
+
+        func close() {
+            file?.close(sync: true)
+            file = nil
+        }
+    }
+
+    let sessionDir: URL
+    private let mic: ChannelWriter
+    private var sys: ChannelWriter?
+    /// 20 Hz RMS values over the mic channel (silence padding included).
+    private(set) var envelope: [Float] = []
+    private var envSumSquares: Float = 0
+    private var envCount = 0
+
+    var micDirectory: URL { sessionDir.appendingPathComponent("mic", isDirectory: true) }
+    var sysDirectory: URL { sessionDir.appendingPathComponent("sys", isDirectory: true) }
+    var totalFrames: Int64 { max(mic.totalFrames, sys?.totalFrames ?? 0) }
+    var hasSystemChannel: Bool { sys != nil }
+    var durationSeconds: Double { Double(totalFrames) / Double(Self.sampleRate) }
+
+    init(sessionDir: URL) {
+        self.sessionDir = sessionDir
+        self.mic = ChannelWriter(directory: sessionDir.appendingPathComponent("mic", isDirectory: true))
+    }
+
+    /// Places one slice on the episode clock. `startSample` is the slice's episode-relative first
+    /// sample; the first `overlapPrefixSamples` were already spooled by the previous rolling slice.
+    func append(
+        primary: [Float],
+        secondary: [Float]?,
+        startSample: Int64,
+        overlapPrefixSamples: Int64
+    ) throws {
+        let target = max(0, startSample) + max(0, overlapPrefixSamples)
+        try place(primary, target: target, overlap: overlapPrefixSamples, into: mic, trackEnvelope: true)
+        if let secondary, !secondary.isEmpty {
+            if sys == nil { sys = ChannelWriter(directory: sysDirectory) }
+            try place(secondary, target: target, overlap: overlapPrefixSamples, into: sys!, trackEnvelope: false)
+        }
+    }
+
+    private func place(
+        _ samples: [Float], target: Int64, overlap: Int64, into writer: ChannelWriter, trackEnvelope: Bool
+    ) throws {
+        var dropFront = Int(max(0, overlap))
+        let cursor = writer.totalFrames
+        if target > cursor {
+            let pad = target - cursor
+            try writer.appendSilence(frames: pad)
+            if trackEnvelope { feedEnvelopeSilence(pad) }
+        } else if target < cursor {
+            // Rounding / overlap drift: never write the same instant twice.
+            dropFront += Int(cursor - target)
+        }
+        guard dropFront < samples.count else { return }
+        let tail = samples[dropFront...]
+        try writer.append(tail)
+        if trackEnvelope { feedEnvelope(tail) }
+    }
+
+    func close() {
+        mic.close()
+        sys?.close()
+    }
+
+    // MARK: Envelope
+
+    private func feedEnvelope(_ samples: ArraySlice<Float>) {
+        for v in samples {
+            envSumSquares += v * v
+            envCount += 1
+            if envCount == Self.envelopeHop {
+                envelope.append(sqrtf(envSumSquares / Float(envCount)))
+                envSumSquares = 0
+                envCount = 0
+            }
+        }
+    }
+
+    private func feedEnvelopeSilence(_ frames: Int64) {
+        var remaining = frames
+        if envCount > 0 {
+            let fill = min(Int64(Self.envelopeHop - envCount), remaining)
+            envCount += Int(fill)
+            remaining -= fill
+            if envCount == Self.envelopeHop {
+                envelope.append(sqrtf(envSumSquares / Float(envCount)))
+                envSumSquares = 0
+                envCount = 0
+            }
+        }
+        guard remaining > 0 else { return }
+        let whole = Int(remaining / Int64(Self.envelopeHop))
+        if whole > 0 { envelope.append(contentsOf: repeatElement(0, count: whole)) }
+        envCount = Int(remaining % Int64(Self.envelopeHop))
+    }
+
+    /// 320-bin normalized waveform from the running envelope (same curve as
+    /// `MeetingAudioPlayer.computeWaveformEnvelope`).
+    func waveformCache(binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount) -> WaveformCache? {
+        var env = envelope
+        if envCount > 0 { env.append(sqrtf(envSumSquares / Float(envCount))) }
+        let bins = Self.downsampleEnvelope(env, binCount: binCount)
+        guard !bins.isEmpty else { return nil }
+        return WaveformCache(binCount: bins.count, mic: bins, sys: [], mixed: bins)
+    }
+
+    static func downsampleEnvelope(_ env: [Float], binCount: Int) -> [Float] {
+        guard !env.isEmpty, binCount > 0 else { return [] }
+        let n = env.count
+        let bins = min(binCount, n)
+        var raw = [Float](repeating: 0, count: bins)
+        for b in 0..<bins {
+            let s0 = (b * n) / bins
+            let s1 = max(s0 + 1, ((b + 1) * n) / bins)
+            var sum: Float = 0
+            for i in s0..<min(n, s1) { sum += env[i] * env[i] }
+            raw[b] = sqrtf(sum / Float(max(1, min(n, s1) - s0)))
+        }
+        let sorted = raw.sorted()
+        let refPeak = max(0.012, sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))])
+        return raw.map { rms in
+            let norm = min(1.0, max(0.0, rms / refPeak))
+            return norm > 0 ? powf(norm, 0.72) : 0
+        }
+    }
+
+    /// Free space for "important" writes on the volume holding `url`, in bytes (nil if unknown).
+    static func availableCapacity(at url: URL) -> Int64? {
+        let probe = FileManager.default.fileExists(atPath: url.path) ? url : url.deletingLastPathComponent()
+        let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
+    static let minimumFreeBytes: Int64 = 1024 * 1024 * 1024
+}
+
+// MARK: - Episode close + crash sweep archival
+
+enum AmbientEpisodeArchiver {
+    /// Builds the final compact audio for a closed (or crashed) ambient episode from its spooled
+    /// WAV chunks, refreshes `waveform.json`, and deletes the spool once verified.
+    /// Single-mic episodes keep only `audio.m4a` (no duplicate `mic.m4a`).
+    @discardableResult
+    static func archiveSpool(in sessionDir: URL, gain: Float, waveform: WaveformCache?) -> Bool {
+        let fm = FileManager.default
+        let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
+        for dir in [micDir, sysDir] {
+            for url in wavFiles(in: dir) { PCM16WAVFile.repairHeaderIfNeeded(at: url) }
+        }
+        let hasMic = !wavFiles(in: micDir).isEmpty
+        let hasSys = !wavFiles(in: sysDir).isEmpty
+        guard hasMic || hasSys else { return false }
+
+        let playback = sessionDir.appendingPathComponent("audio.m4a")
+        let primaryDir = hasMic ? micDir : sysDir
+        guard MeetingStorageTier.writeCompactAAC(
+            streamingFromWAVChunksIn: primaryDir,
+            mixingWith: hasMic && hasSys ? sysDir : nil,
+            to: playback,
+            gain: hasMic ? gain : 1.0)
+        else { return false }
+
+        // Dual-channel episodes keep separate channel archives for future re-finalization.
+        if hasMic && hasSys {
+            guard MeetingStorageTier.writeCompactAAC(
+                streamingFromWAVChunksIn: micDir, to: sessionDir.appendingPathComponent(MeetingStorageTier.micArchiveName)),
+                MeetingStorageTier.writeCompactAAC(
+                    streamingFromWAVChunksIn: sysDir,
+                    to: sessionDir.appendingPathComponent(MeetingStorageTier.sysArchiveName))
+            else { return false }
+        }
+
+        if let waveform {
+            WaveformCache.save(waveform, in: sessionDir)
+        } else if let wf = WaveformCache.compute(fromPlaybackURL: playback) {
+            WaveformCache.save(wf, in: sessionDir)
+        }
+        guard fm.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path) else { return true }
+        MeetingStorageTier.removeWAVFiles(in: micDir)
+        MeetingStorageTier.removeWAVFiles(in: sysDir)
+        return true
+    }
+
+    static func wavFiles(in dir: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "wav" }
+    }
+
+    /// Crash sweep: any unlocked ambient session with leftover `mic/*.wav` spool (the app quit or
+    /// crashed mid-episode) gets its `audio.m4a` rebuilt from the spool. Returns sessions swept.
+    @discardableResult
+    static func sweepOrphanedSpools(root: URL = MeetingStore.rootDirectory, excluding: Set<String> = []) -> Int {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return 0 }
+        var swept = 0
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  !excluding.contains(dir.lastPathComponent),
+                  !MeetingStore.isSessionLocked(dir),
+                  !wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true)).isEmpty,
+                  let doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient
+            else { continue }
+            let gain = MeetingBleedGate.normalizeQuietMicIfNeeded(
+                (try? PCM16WAVFile.readFloats(
+                    from: wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true))
+                        .sorted { $0.lastPathComponent < $1.lastPathComponent }[0],
+                    maxFrames: 16_000 * 60)) ?? []
+            ).gain
+            if archiveSpool(in: dir, gain: gain, waveform: nil) {
+                swept += 1
+                Log.info("ambient: crash sweep rebuilt audio for \(dir.lastPathComponent)")
+            }
+        }
+        return swept
+    }
+}
+
+// MARK: - Legacy Ambient clock repair (`ambientClockVersion = 2`)
+
+enum AmbientLegacyClockRepair {
+    /// Legacy ambient transcripts stored segment times on the daemon's absolute ambient clock
+    /// (minutes since Ambient was switched on), so moments showed inflated durations ("23m") and
+    /// could not seek. Shifts everything so the first word sits at 0.5 s, recomputes the duration,
+    /// and records `audioStartOffsetSeconds` because old archives only kept the last slice's audio.
+    static func repaired(_ doc: MeetingTranscriptDocument, audioDurationSeconds: Double?) -> MeetingTranscriptDocument {
+        var out = doc
+        out.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        let starts = doc.segments.map(\.start) + doc.soundEvents.map(\.start)
+        guard let minStart = starts.min() else { return out }
+        let shift = max(0, minStart - 0.5)
+        if shift > 0 {
+            for i in out.segments.indices {
+                out.segments[i].start -= shift
+                out.segments[i].end -= shift
+                for w in out.segments[i].words.indices {
+                    out.segments[i].words[w].start -= shift
+                    out.segments[i].words[w].end -= shift
+                }
+            }
+            for i in out.soundEvents.indices {
+                out.soundEvents[i].start -= shift
+                out.soundEvents[i].end -= shift
+            }
+        }
+        let maxEnd = max(
+            out.segments.map(\.end).max() ?? 0,
+            out.soundEvents.map(\.end).max() ?? 0)
+        out.metrics.durationSeconds = maxEnd
+        if let audio = audioDurationSeconds, audio > 0 {
+            out.audioStartOffsetSeconds = max(0, maxEnd - audio)
+        }
+        return out
+    }
+
+    /// One-time, idempotent on-disk repair of every unlocked legacy ambient transcript.
+    @discardableResult
+    static func repairAll(root: URL = MeetingStore.rootDirectory) -> Int {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return 0 }
+        var count = 0
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  !MeetingStore.isSessionLocked(dir),
+                  let doc = MeetingStore.loadTranscript(in: dir),
+                  doc.isAmbient, doc.ambientClockVersion == nil
+            else { continue }
+            var audioDuration: Double? = nil
+            for name in ["audio.m4a", "audio.wav"] {
+                let url = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path), let d = MeetingStorageTier.audioDurationSeconds(of: url) {
+                    audioDuration = d
+                    break
+                }
+            }
+            let fixed = repaired(doc, audioDurationSeconds: audioDuration)
+            if (try? MeetingStore.saveTranscript(fixed, in: dir)) != nil { count += 1 }
+        }
+        if count > 0 { Log.info("ambient: repaired \(count) legacy ambient transcript clock(s)") }
+        return count
+    }
+}

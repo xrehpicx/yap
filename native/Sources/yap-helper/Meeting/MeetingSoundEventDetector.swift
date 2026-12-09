@@ -13,6 +13,14 @@ import Foundation
 /// model can be re-exported or fine-tuned at any time via `scripts/export-sound-tagger.py`.
 final class MeetingSoundEventDetector: @unchecked Sendable {
     static let shared = MeetingSoundEventDetector()
+    /// Off-ANE instance for the Always-On Ambient worker so it never contends with dictation.
+    static let offANE = MeetingSoundEventDetector(computeUnits: .cpuAndGPU)
+
+    let computeUnits: MLComputeUnits
+
+    init(computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
+        self.computeUnits = computeUnits
+    }
 
     static let sampleRate = 16_000
     static let windowSamples = 40_800 // 2.55 s (256 mel frames @ 10 ms hop)
@@ -514,7 +522,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
                 return false
             }
             let cfg = MLModelConfiguration()
-            cfg.computeUnits = .cpuAndNeuralEngine
+            cfg.computeUnits = computeUnits
             let loadedModel = try MLModel(contentsOf: modelURL, configuration: cfg)
             self.model = loadedModel
             self.labels = decodedLabels

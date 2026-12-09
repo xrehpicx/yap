@@ -259,15 +259,22 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
     }
 
     private let excludeMediaApps: Bool
+    /// Extra bundle IDs (e.g. `Config.ambientExcludedApps`) excluded alongside the media list.
+    private let additionalExcludedBundleIDs: Set<String>
     private var isStarted = false
     private var rebuildPending = false
 
     /// Called after an automatic mid-session rebuild with the approximate rebuild gap in seconds.
     var onRebuilt: ((Double) -> Void)?
 
-    init(ringBuffer: SPSCFloatRingBuffer, excludeMediaApps: Bool = false) {
+    init(
+        ringBuffer: SPSCFloatRingBuffer,
+        excludeMediaApps: Bool = false,
+        additionalExcludedBundleIDs: Set<String> = []
+    ) {
         self.ringBuffer = ringBuffer
         self.excludeMediaApps = excludeMediaApps
+        self.additionalExcludedBundleIDs = additionalExcludedBundleIDs.filter { !$0.isEmpty }
         self.sampleRatePtr = .allocate(capacity: 1)
         self.sampleRatePtr.initialize(to: 48_000.0)
         self.scratchMono = .allocate(capacity: scratchCapacity)
@@ -327,11 +334,12 @@ final class CoreAudioProcessTapCapture: @unchecked Sendable {
         if let selfObj = Self.translatePIDToProcessObject(pid: getpid()) {
             excluded.append(selfObj)
         }
-        if excludeMediaApps {
+        if excludeMediaApps || !additionalExcludedBundleIDs.isEmpty {
             // Match both main app processes and helper processes (e.g. Spotify Helper) via CoreAudio's
             // process object list + bundle ID.
+            let excludedIDs = (excludeMediaApps ? Self.excludedMediaBundleIDs : []).union(additionalExcludedBundleIDs)
             for app in NSWorkspace.shared.runningApplications {
-                guard let bid = app.bundleIdentifier, Self.matchesBundleID(bid, in: Self.excludedMediaBundleIDs) else { continue }
+                guard let bid = app.bundleIdentifier, Self.matchesBundleID(bid, in: excludedIDs) else { continue }
                 if let obj = Self.translatePIDToProcessObject(pid: app.processIdentifier), !excluded.contains(obj) {
                     excluded.append(obj)
                 }

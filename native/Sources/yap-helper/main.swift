@@ -711,21 +711,15 @@ case "ambient":
         if let resp = MeetingIPC.send(req, timeoutSeconds: 10.0) {
             if resp.ok { printJSON(["ok": true, "message": resp.message ?? "Forgot recent ambient audio."]) }
             else { fail(resp.error ?? "failed to forget ambient audio") }
+        } else if MeetingIPC.isDaemonListening() {
+            // The daemon is alive but slow: it owns the open episode, so never race it on disk.
+            fail("Yap is busy and did not confirm the forget in time. Try again in a moment.")
         } else {
-            // Offline forget: permanently delete recent ambient sessions on disk.
+            // Offline forget (daemon not running): delete every ambient episode whose span
+            // overlaps the window, then prune cues, open loops, and the agent context file.
             let win = AmbientRecordingController.ForgetWindow(rawValue: rawWin) ?? .last15Minutes
-            var count = 0
-            if let secs = win.seconds {
-                let cutoff = Date().addingTimeInterval(-secs)
-                let iso = ISO8601DateFormatter()
-                for rec in MeetingStore.listSessions() where rec.isAmbient {
-                    if let dt = iso.date(from: rec.createdAt), dt >= cutoff {
-                        MeetingRetentionManager.permanentlyDeleteSession(id: rec.id)
-                        count += 1
-                    }
-                }
-            }
-            printJSON(["ok": true, "message": "Permanently removed \(count) ambient episode(s) (\(win.label))."])
+            let result = AmbientOfflineForget.run(window: win)
+            printJSON(["ok": true, "message": "Permanently removed \(result) ambient episode(s) (\(win.label))."])
         }
     case "status":
         let req = MeetingIPCRequest(command: "ambient-status")

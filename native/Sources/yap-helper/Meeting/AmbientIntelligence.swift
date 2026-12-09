@@ -40,8 +40,8 @@ final class AmbientRoomAwareness: @unchecked Sendable {
 
     private let windowSamples = MeetingSoundEventDetector.windowSamples // 2.55 s @ 16 kHz
     private let checkHopSamples = 20_400 // 1.275 s
-    private let soundCooldown: TimeInterval = 15
-    private let nameCallCooldown: TimeInterval = 20
+    private let soundCooldown: TimeInterval = 60
+    private let nameCallCooldown: TimeInterval = 25
 
     func reset() {
         lock.lock()
@@ -81,11 +81,11 @@ final class AmbientRoomAwareness: @unchecked Sendable {
         samples.withUnsafeBufferPointer { buf in
             vDSP_maxmgv(buf.baseAddress!, 1, &peak, vDSP_Length(samples.count))
         }
-        guard peak >= 0.035 else { return nil }
+        guard peak >= 0.05 else { return nil }
 
         let hits = MeetingSoundEventDetector.shared.detect(samples16k: samples, channel: .mic)
         guard let best = hits
-            .filter({ Self.actionableSoundLabels[$0.label] != nil && $0.confidence >= 0.42 })
+            .filter({ Self.actionableSoundLabels[$0.label] != nil && $0.confidence >= 0.72 })
             .max(by: { $0.confidence < $1.confidence }),
             let meta = Self.actionableSoundLabels[best.label]
         else { return nil }
@@ -284,7 +284,42 @@ enum AmbientOpenLoopStore {
         return snippet
     }
 
+    /// Serializes every read-modify-write of `open-loops.json` + its dismissed-keys sidecar
+    /// (slice commits on the audio I/O queue race UI completes / dismisses on main).
+    private static let lock = NSRecursiveLock()
+
+    static func dedupeKey(sessionId: String, text: String) -> String {
+        "\(sessionId)::\(text.lowercased())"
+    }
+
+    /// Sidecar holding keys the user dismissed so later slice commits never re-add them.
+    static func dismissedURL(for url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension("dismissed.json")
+    }
+
+    static func loadDismissedKeys(for url: URL = defaultURL) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: dismissedURL(for: url)),
+              let keys = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return Set(keys)
+    }
+
+    private static func saveDismissedKeys(_ keys: Set<String>, for url: URL) {
+        let target = dismissedURL(for: url)
+        if keys.isEmpty {
+            try? FileManager.default.removeItem(at: target)
+            return
+        }
+        try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
+        let bounded = Array(keys.sorted().suffix(500))
+        guard let data = try? JSONEncoder().encode(bounded) else { return }
+        try? data.write(to: target, options: .atomic)
+    }
+
     static func load(from url: URL = defaultURL) -> [AmbientOpenLoop] {
+        lock.lock(); defer { lock.unlock() }
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data)
         else { return [] }
@@ -292,6 +327,7 @@ enum AmbientOpenLoopStore {
     }
 
     static func save(_ items: [AmbientOpenLoop], to url: URL = defaultURL) {
+        lock.lock(); defer { lock.unlock() }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -306,12 +342,15 @@ enum AmbientOpenLoopStore {
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop] {
         let extracted = extract(from: document, youAliases: youAliases)
+        lock.lock(); defer { lock.unlock() }
         guard !extracted.isEmpty else { return load(from: url) }
         var existing = load(from: url)
-        var seen = Set(existing.map { "\($0.sessionId)::\($0.text.lowercased())" })
+        let dismissed = loadDismissedKeys(for: url)
+        var seen = Set(existing.map { dedupeKey(sessionId: $0.sessionId, text: $0.text) })
         var changed = false
         for item in extracted {
-            let key = "\(item.sessionId)::\(item.text.lowercased())"
+            let key = dedupeKey(sessionId: item.sessionId, text: item.text)
+            guard !dismissed.contains(key) else { continue }
             if seen.insert(key).inserted {
                 existing.insert(item, at: 0)
                 changed = true
@@ -327,6 +366,7 @@ enum AmbientOpenLoopStore {
 
     @discardableResult
     static func setCompleted(id: String, completed: Bool, in url: URL = defaultURL) -> [AmbientOpenLoop] {
+        lock.lock(); defer { lock.unlock() }
         var existing = load(from: url)
         if let idx = existing.firstIndex(where: { $0.id == id }) {
             existing[idx].completed = completed
@@ -335,16 +375,25 @@ enum AmbientOpenLoopStore {
         return existing
     }
 
+    /// Dismisses an open loop: removed now and remembered so re-extraction never brings it back.
     @discardableResult
     static func delete(id: String, in url: URL = defaultURL) -> [AmbientOpenLoop] {
+        lock.lock(); defer { lock.unlock() }
         var existing = load(from: url)
+        let removed = existing.filter { $0.id == id }
         existing.removeAll { $0.id == id }
         save(existing, to: url)
+        if !removed.isEmpty {
+            var dismissed = loadDismissedKeys(for: url)
+            for item in removed { dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text)) }
+            saveDismissedKeys(dismissed, for: url)
+        }
         return existing
     }
 
     @discardableResult
     static func prune(sessionIds: Set<String> = [], since cutoff: Date? = nil, in url: URL = defaultURL) -> [AmbientOpenLoop] {
+        lock.lock(); defer { lock.unlock() }
         var existing = load(from: url)
         let before = existing.count
         existing.removeAll { item in
@@ -355,6 +404,14 @@ enum AmbientOpenLoopStore {
         if existing.count != before {
             save(existing, to: url)
         }
+        // Forgotten sessions leave nothing behind, not even their dismissed-keys entries.
+        if !sessionIds.isEmpty {
+            let dismissed = loadDismissedKeys(for: url)
+            let kept = dismissed.filter { key in
+                !sessionIds.contains(where: { key.hasPrefix("\($0)::") })
+            }
+            if kept.count != dismissed.count { saveDismissedKeys(kept, for: url) }
+        }
         return existing
     }
 }
@@ -362,6 +419,9 @@ enum AmbientOpenLoopStore {
 // MARK: - 3. Opt-In Ambient Context Bridge for Coding Agents (~/.yap/ambient/recent.md)
 
 enum AmbientAgentContextBridge {
+    /// `recent.md` is removed once the room has been quiet this long.
+    static let quietExpirySeconds: TimeInterval = 15 * 60
+
     static var recentMarkdownURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".yap", isDirectory: true)
@@ -369,13 +429,18 @@ enum AmbientAgentContextBridge {
             .appendingPathComponent("recent.md")
     }
 
+    /// Serializes writes against `clear()` so a Forget can never be undone by a late write.
+    private static let lock = NSLock()
+
     /// Writes a clean, bounded Markdown rolling transcript of the last `windowMinutes` (default 15m)
     /// of ambient speech when the user has explicitly opted into Agent Context.
+    /// `shouldWrite` is re-checked under the lock right before writing (e.g. "not forgotten").
     static func updateRecentContext(
         from doc: MeetingTranscriptDocument,
         windowMinutes: Double = 15,
         now: Date = Date(),
-        to url: URL = recentMarkdownURL
+        to url: URL = recentMarkdownURL,
+        shouldWrite: () -> Bool = { true }
     ) {
         let iso = ISO8601DateFormatter()
         let baseDate = iso.date(from: doc.createdAt) ?? now
@@ -405,13 +470,32 @@ enum AmbientAgentContextBridge {
         }
         lines.append("")
 
+        lock.lock()
+        defer { lock.unlock() }
+        guard shouldWrite() else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     /// Immediately scrubs `~/.yap/ambient/recent.md` whenever Privacy Mute, Forget, or opt-out is triggered.
     static func clear(at url: URL = recentMarkdownURL) {
+        lock.lock()
+        defer { lock.unlock() }
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Removes `recent.md` when it hasn't been refreshed for `quietExpirySeconds`.
+    /// Returns true when the file was expired.
+    @discardableResult
+    static func expireIfStale(now: Date = Date(), at url: URL = recentMarkdownURL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date,
+              now.timeIntervalSince(modified) >= quietExpirySeconds
+        else { return false }
+        try? FileManager.default.removeItem(at: url)
+        return true
     }
 }
 

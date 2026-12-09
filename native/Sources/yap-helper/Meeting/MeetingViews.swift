@@ -254,16 +254,6 @@ struct HomeNotetakerView: View {
     @State private var transcriptScrollRequest: TranscriptScrollRequest? = nil
     @StateObject private var audioPlayer = MeetingAudioPlayer()
 
-    private let speakerPalette: [Color] = [
-        Palette.accent,
-        Color(red: 0.28, green: 0.58, blue: 0.96),
-        Color(red: 0.22, green: 0.74, blue: 0.50),
-        Color(red: 0.68, green: 0.46, blue: 0.94),
-        Color(red: 0.92, green: 0.60, blue: 0.18),
-        Color(red: 0.88, green: 0.36, blue: 0.58),
-        Color(red: 0.20, green: 0.70, blue: 0.76),
-    ]
-
     var body: some View {
         canvasWithMeetingAlerts
             .alert(
@@ -3510,22 +3500,8 @@ struct HomeNotetakerView: View {
     /// person name (falling back to slot index for generic `"Speaker N"` labels) so a speaker
     /// keeps the same colour across chips, multitrack lanes, turns, and profile.
     private func speakerColor(forLabel label: String, fallbackIndex: Int, isYou: Bool) -> Color {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty,
-           let configured = store.speakerProfiles.first(where: {
-               $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
-           })?.colorHex,
-           let custom = Self.color(fromHex: configured)
-        {
-            return custom
-        }
-        if isYou { return Palette.accent }
-        let lower = trimmed.lowercased()
-        if lower.isEmpty || lower.hasPrefix("speaker ") || lower == "remote" || lower == "remote (live)" || lower == "room (live)" {
-            return speakerPalette[(fallbackIndex + 1) % speakerPalette.count]
-        }
-        let hash = abs(lower.utf8.reduce(0) { ($0 &* 31) &+ Int($1) })
-        return speakerPalette[hash % speakerPalette.count]
+        MeetingSpeakerPalette.color(
+            forLabel: label, fallbackIndex: fallbackIndex, isYou: isYou, profiles: store.speakerProfiles)
     }
 
     private func startMeeting() {

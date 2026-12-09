@@ -168,12 +168,54 @@ struct VibeInsightsView: View {
             style: style,
             scheme: currentScheme
         )
-        let renderer = ImageRenderer(content: snapshotView)
-        renderer.scale = 2.0
-        guard let nsImage = renderer.nsImage,
-              let tiff = nsImage.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:])
+
+        // Render via an offscreen NSHostingView (not SwiftUI ImageRenderer, which renders blank
+        // rectangles for ScrollView-backed layouts). Captures crisp @2x Retina PNG for all 7 styles.
+        let hosting = NSHostingView(rootView: snapshotView)
+        hosting.appearance = NSAppearance(named: currentScheme == .dark ? .darkAqua : .aqua)
+        let targetWidth: CGFloat = 740
+        let fitting = hosting.fittingSize
+        let size = NSSize(width: targetWidth, height: max(540, ceil(fitting.height)))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.wantsLayer = true
+        hosting.layoutSubtreeIfNeeded()
+
+        // Host briefly in an offscreen borderless window so ScrollViews and Canvases realize fully.
+        let offscreen = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        offscreen.isOpaque = false
+        offscreen.backgroundColor = .clear
+        offscreen.appearance = hosting.appearance
+        offscreen.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+
+        let scale = 2
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width) * scale,
+            pixelsHigh: Int(size.height) * scale,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            offscreen.orderOut(nil)
+            return
+        }
+        rep.size = size
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        offscreen.orderOut(nil)
+
+        guard let png = rep.representation(using: .png, properties: [:]),
+              let tiff = rep.tiffRepresentation
         else { return }
 
         // Put ONLY image representations (PNG + TIFF) on the pasteboard — omitting plain text
