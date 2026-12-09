@@ -243,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return .speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate)
         }
         meetingHUD.levelProvider = { [weak self] in self?.meetingController.level ?? 0 }
+        meetingController.isScreenContextEnabled = { [weak self] in self?.config.screenContext ?? false }
         meetingHUD.onOpen = { [weak self] in
             self?.openActiveMeetingFromMenu()
         }

@@ -21,8 +21,8 @@ final class LabStream {
 
     let shape: Shape
     private let encoder: MLModel
-    private let decoder: MLModel
-    private let joint: MLModel
+    private let decoder: MLModel?
+    private let joint: MLModel?
     private let vocab: [Int: String]
     private let mel: AudioMelSpectrogram
     private let blank: Int32 = 1024
@@ -58,18 +58,28 @@ final class LabStream {
 
     var nativeDec: NativeRNNT?
 
-    init(shape: Shape, encoderUnits: MLComputeUnits = .cpuAndNeuralEngine, decoderUnits: MLComputeUnits = .cpuOnly) throws {
+    init(
+        shape: Shape,
+        encoderUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        decoderUnits: MLComputeUnits = .cpuOnly,
+        loadCoreMLDecoder: Bool = true
+    ) throws {
         self.shape = shape
         let encCfg = MLModelConfiguration()
         encCfg.computeUnits = encoderUnits
-        let cpu = MLModelConfiguration()
-        cpu.computeUnits = decoderUnits
         encoder = try MLModel(
             contentsOf: Self.modelDir.appendingPathComponent("parakeet_unified_encoder_streaming_\(shape.suffix)_int8.mlmodelc"),
             configuration: encCfg)
-        decoder = try MLModel(contentsOf: Self.modelDir.appendingPathComponent("parakeet_unified_decoder.mlmodelc"), configuration: cpu)
-        joint = try MLModel(
-            contentsOf: Self.modelDir.appendingPathComponent("parakeet_unified_joint_decision_single_step.mlmodelc"), configuration: cpu)
+        if loadCoreMLDecoder {
+            let cpu = MLModelConfiguration()
+            cpu.computeUnits = decoderUnits
+            decoder = try MLModel(contentsOf: Self.modelDir.appendingPathComponent("parakeet_unified_decoder.mlmodelc"), configuration: cpu)
+            joint = try MLModel(
+                contentsOf: Self.modelDir.appendingPathComponent("parakeet_unified_joint_decision_single_step.mlmodelc"), configuration: cpu)
+        } else {
+            decoder = nil
+            joint = nil
+        }
         let tok = try Tokenizer(vocabPath: Self.modelDir.appendingPathComponent("vocab.json"))
         var v: [Int: String] = [:]
         for (k, _) in tok.vocabulary { if let p = tok.piece(forId: k) { v[k] = p.replacingOccurrences(of: "\u{2581}", with: " ") } }
@@ -331,6 +341,9 @@ final class LabStream {
     }()
 
     private func runDecoder(token: Int32, h: MLMultiArray, c: MLMultiArray) throws -> (MLMultiArray, MLMultiArray, MLMultiArray) {
+        guard let decoder else {
+            throw NSError(domain: "LabStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "CoreML decoder not loaded"])
+        }
         targetArr[0] = NSNumber(value: token)
         let out = try decoder.prediction(
             from: try MLDictionaryFeatureProvider(dictionary: [
@@ -343,6 +356,9 @@ final class LabStream {
     }
 
     private func decode(enc: MLMultiArray, range: Range<Int>, state: DecState) throws -> (String, DecState) {
+        guard let joint else {
+            throw NSError(domain: "LabStream", code: 2, userInfo: [NSLocalizedDescriptionKey: "CoreML joint model not loaded"])
+        }
         var tok = state.lastToken
         var h = state.h
         var c = state.c

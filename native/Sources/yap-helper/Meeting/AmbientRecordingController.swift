@@ -199,6 +199,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     var resourceInputsProvider: (() -> AmbientResourceGovernor.Inputs)?
     /// Hardware Secure Enclave key backend for encrypting Ambient episodes (injectable for tests).
     var vaultBackend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+    /// Ephemeral in-RAM Accessibility term sampler (active ONLY during speech when Screen Context
+    /// is enabled and Privacy Mute is off; never stored on disk).
+    private let screenCollector = MeetingScreenContextCollector()
 
     private struct PendingSliceJob {
         let episodeToken: UUID
@@ -211,6 +214,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var excludedSpans: [[Double]] = []
         var emotionTagging: Bool = false
         var detectSounds: Bool = true
+        /// Ephemeral in-RAM screen terms captured while this slice's speech was active.
+        var ephemeralScreen: EphemeralScreenTerms? = nil
     }
 
     /// Audio-side state of one episode. Touched only on `ioQueue`.
@@ -897,6 +902,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
                 teardownCaptureLocked(flushOpenSlice: true)
                 roomAwareness.reset()
+                screenCollector.clear()
                 AmbientAgentContextBridge.clear()
             } else {
                 privacyMuteUntil = nil
@@ -916,6 +922,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             if paused {
                 teardownCaptureLocked(flushOpenSlice: true)
                 roomAwareness.reset()
+                screenCollector.clear()
                 AmbientAgentContextBridge.clear()
             } else if isEnabled && !privacyMuted && !isSleeping {
                 applyCurrentRouteLocked()
@@ -1459,6 +1466,11 @@ final class AmbientRecordingController: @unchecked Sendable {
             capturingStartedAt = Date()
             publishSnapshotLocked()
         }
+        // Sample ephemeral AX screen terms sparsely (<= 1/15s, off-audio-thread, RAM-only) ONLY
+        // while speech is active and Screen Context is enabled with Privacy Mute off.
+        if stateMachine.state == .active && speech && config.screenContext && !privacyMuted && hardwareEnabled {
+            screenCollector.sampleIfDue()
+        }
         if let sealed {
             if stateMachine.state == .idle { capturingStartedAt = nil }
             Log.info("ambient: sealed slice \(sealed.index) (\(sealed.trigger.rawValue), \(String(format: "%.1f", sealed.endSeconds - sealed.startSeconds)) s)")
@@ -1627,7 +1639,10 @@ final class AmbientRecordingController: @unchecked Sendable {
             pinOnCommit: pinOnCommit,
             excludedSpans: localSpans,
             emotionTagging: config.meetingEmotionHeatmap,
-            detectSounds: true
+            detectSounds: true,
+            ephemeralScreen: (config.screenContext && !privacyMuted && hardwareEnabled)
+                ? screenCollector.snapshot()
+                : nil
         )
         pendingFinalizeSlices.append(job)
         ep.pendingJobs += 1
@@ -1802,10 +1817,32 @@ final class AmbientRecordingController: @unchecked Sendable {
         if let override = sliceFinalizerOverride {
             return override(job.slice)
         }
-        let sliceDoc: MeetingTranscriptDocument
+        var sliceDoc: MeetingTranscriptDocument
         switch transcribeSlice(job) {
         case .success(let doc): sliceDoc = doc
         case .failure(let reason): return .failed(reason.message)
+        }
+
+        // Fast (~0.1–1 ms) deterministic spelling cleanup using user vocabulary, replacements,
+        // learned edits, enrolled speaker names, and ephemeral in-RAM AX screen terms.
+        let vocabContext: MeetingVocabularyContext = workQueue.sync {
+            if hardwareEnabled {
+                return MeetingVocabularyContext.from(
+                    config: config,
+                    learned: LearnedStore.load(),
+                    enrolledSpeakers: SpeakerVoiceprintStore.load(root: storage.meetingsRoot),
+                    ephemeralScreen: job.ephemeralScreen)
+            }
+            // Hermetic test mode: honor only this controller's explicit config + injected screen terms.
+            return MeetingVocabularyContext(
+                userVocabulary: config.vocabulary,
+                replacements: config.replacements,
+                learnedRules: .empty,
+                enrolledSpeakerNames: [],
+                ephemeralScreen: job.ephemeralScreen)
+        }
+        if !vocabContext.isEmpty {
+            MeetingVocabularyCorrector.apply(to: &sliceDoc, context: vocabContext)
         }
 
         // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
@@ -2236,6 +2273,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         ep.closedAt = Date()
         activeEpisode = nil
         activeEpisodeIndex = nil
+        screenCollector.clear()
         finalizeEpisodeIfDrained(ep.token)
     }
 

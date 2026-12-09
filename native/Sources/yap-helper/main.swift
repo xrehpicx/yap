@@ -434,6 +434,7 @@ case "meeting-finalize":
     if let strat = value(of: "--strategy", in: rest) {
         opts.strategy = strat
     }
+    opts.vocabularyContext = MeetingVocabularyContext.loadFromDisk()
     runAsync {
         let doc = try await MeetingFinalizer.finalizeSession(at: URL(fileURLWithPath: sessionPath), options: opts) { msg in
             Log.info(msg)

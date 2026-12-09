@@ -21,6 +21,7 @@ struct AmbientMomentDrawer: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     let store: AppStore
     @ObservedObject var player: MeetingAudioPlayer
+    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
     @Binding var playRequest: AmbientPlayRequest?
     let previewPlayback: AmbientTimelinePreview.Playback?
     /// Present when this moment was unlocked for a single access via Touch ID / Secure Enclave.

@@ -1974,6 +1974,9 @@ enum MeetingFinalizer {
         var speakerEmbedder: MeetingSpeakerEmbedderChoice = .wespeaker
         /// How readily enrolled voices are auto-labeled (unsure matches get a `?` to confirm).
         var speakerMatchSensitivity: SpeakerMatchSensitivity = .balanced
+        /// Optional vocabulary, learned rules, replacements, and enrolled speaker names applied
+        /// deterministically (~0.1–1 ms) to finalized segments. Nil by default for hermetic tests.
+        var vocabularyContext: MeetingVocabularyContext? = nil
 
         /// Copies the opt-in Core ML enhancements from the user's config.
         mutating func applyEnhancements(from config: Config) {
@@ -2494,6 +2497,9 @@ enum MeetingFinalizer {
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
         doc.pauseEvents = MeetingPauseEvent.merge(rawPauseEvents)
+        if let vocabCtx = resolvedOpts.vocabularyContext, !vocabCtx.isEmpty {
+            MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
+        }
 
         // Detect non-voice background/reaction sound events via local Core ML CED-Tiny (AudioSet-527).
         if MeetingSoundEventDetector.shared.isAvailable {

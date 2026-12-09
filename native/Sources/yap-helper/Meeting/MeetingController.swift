@@ -643,6 +643,12 @@ final class MeetingController: @unchecked Sendable {
     private let previewLock = NSLock()
     private let previewSysRing = PreviewFloatRing()
     private let previewMicRing = PreviewFloatRing()
+    /// Ephemeral in-RAM Accessibility screen terms sampled sparsely while recording a meeting
+    /// (zero screenshots, zero disk persistence, cleared as soon as the meeting finalizes).
+    private let screenCollector = MeetingScreenContextCollector()
+    private var sessionScreenTerms: [String: EphemeralScreenTerms] = [:]
+    /// Read from current config so Manual Meetings honor the Screen Context setting dynamically.
+    var isScreenContextEnabled: () -> Bool = { Config.load().screenContext }
 
     private(set) var isRecording = false
     private(set) var isPaused = false
@@ -761,6 +767,7 @@ final class MeetingController: @unchecked Sendable {
         systemAudioWarning = false
         liveSegments = []
         statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
+        screenCollector.clear()
 
         previewWorker.resetForNewSession()
         previewWorker.configureSession(captureMode: activeCaptureMode, localDisplayName: localDisplayName)
@@ -817,6 +824,7 @@ final class MeetingController: @unchecked Sendable {
         systemAudioWarning = false
         liveSegments = resumed.existingSegments
         statusMessage = "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
+        screenCollector.clear()
 
         previewWorker.resetForNewSession()
         previewWorker.configureSession(captureMode: activeCaptureMode, localDisplayName: localDisplayName)
@@ -1106,6 +1114,7 @@ final class MeetingController: @unchecked Sendable {
         if !wasResumed && stopped.durationSeconds < 0.8 && !hasNotes
             && CollabSessionState.load(in: stopped.directory) == nil
         {
+            screenCollector.clear()
             MeetingStore.discardSessionDirectory(stopped.directory)
             statusMessage = nil
             Log.info(String(format: "meeting: discarded empty short session %@ (%.2f s)", stopped.id, stopped.durationSeconds))
@@ -1113,6 +1122,10 @@ final class MeetingController: @unchecked Sendable {
             return false
         }
 
+        let capturedScreen = screenCollector.drain()
+        if !capturedScreen.isEmpty {
+            sessionScreenTerms[stopped.id] = capturedScreen
+        }
         statusMessage = "Queued for diarization & transcription…"
         onStateChange?()
 
@@ -1334,15 +1347,32 @@ final class MeetingController: @unchecked Sendable {
                                 activeSessionId: activeId)
                         }
                     }
+                    let ephemeralScreen = self.sessionScreenTerms.removeValue(forKey: sessionId)
+                    func applyEphemeralScreenIfNeeded(_ input: MeetingTranscriptDocument) -> MeetingTranscriptDocument {
+                        guard let ephemeralScreen, !ephemeralScreen.isEmpty else { return input }
+                        var updated = input
+                        let vocabCtx = MeetingVocabularyContext.from(
+                            config: config,
+                            learned: LearnedStore.load(),
+                            enrolledSpeakers: SpeakerVoiceprintStore.load(),
+                            ephemeralScreen: ephemeralScreen)
+                        MeetingVocabularyCorrector.apply(to: &updated, context: vocabCtx)
+                        if updated.segments != input.segments {
+                            try? MeetingStore.saveTranscript(updated, in: sessionDir)
+                        }
+                        return updated
+                    }
                     if proc.terminationStatus == 0,
                        let doc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: outData)
                     {
+                        let finalDoc = applyEphemeralScreenIfNeeded(doc)
                         self.publishRoomPackageIfHost(sessionDir)
-                        self.onSessionFinalized?(doc, reason)
+                        self.onSessionFinalized?(finalDoc, reason)
                         enforceRetention()
                     } else if let saved = MeetingStore.loadTranscript(in: sessionDir) {
+                        let finalDoc = applyEphemeralScreenIfNeeded(saved)
                         self.publishRoomPackageIfHost(sessionDir)
-                        self.onSessionFinalized?(saved, reason)
+                        self.onSessionFinalized?(finalDoc, reason)
                         enforceRetention()
                     } else {
                         self.onError?("Meeting finalization failed (exit \(proc.terminationStatus)). Audio is safely saved on disk; click Recover to retry.")
@@ -1352,6 +1382,7 @@ final class MeetingController: @unchecked Sendable {
             } catch {
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 DispatchQueue.main.async {
+                    self.sessionScreenTerms.removeValue(forKey: sessionId)
                     self.activeFinalizeProcess = nil
                     self.activeFinalizingSessionId = nil
                     self.onError?(error.localizedDescription)
@@ -1368,6 +1399,9 @@ final class MeetingController: @unchecked Sendable {
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.isRecording else { return }
             self.elapsedSeconds = self.recorder.elapsedSeconds
+            if !self.isPaused && self.isScreenContextEnabled() {
+                self.screenCollector.sampleIfDue()
+            }
             self.onTick?()
         }
         RunLoop.main.add(timer, forMode: .common)

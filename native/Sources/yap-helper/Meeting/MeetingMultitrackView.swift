@@ -20,6 +20,7 @@ import SwiftUI
 struct MeetingMultitrackTimeline: View {
     let doc: MeetingTranscriptDocument
     @ObservedObject var audioPlayer: MeetingAudioPlayer
+    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
     @ObservedObject var store: AppStore
     @Binding var selectedSpeakerFilter: String?
     /// Bookmarks and timestamped notes, drawn as orange ticks above the lanes.
@@ -145,7 +146,7 @@ struct MeetingMultitrackTimeline: View {
         .onChange(of: selectedSpeakerFilter) { _, newFilter in
             audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: newFilter)
         }
-        .onChange(of: audioPlayer.currentTime) { old, new in
+        .onChange(of: playhead.currentTime) { old, new in
             followPlayheadIfNeeded(old: old, new: new)
         }
     }

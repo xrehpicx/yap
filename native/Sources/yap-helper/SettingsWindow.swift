@@ -785,6 +785,7 @@ final class AppStore: ObservableObject {
                     try? MeetingStore.saveTranscript(merged, in: item.dir)
                 }
             }
+            await MeetingEmotionAnalyzer.offANE.evictNow()
             await MainActor.run { [weak self] in
                 self?.vibeScanInProgress = false
                 self?.vibeScanStatus = nil

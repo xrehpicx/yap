@@ -30,6 +30,7 @@ struct AmbientConversationView: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     let store: AppStore
     @ObservedObject var player: MeetingAudioPlayer
+    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
     let focus: AmbientConversationFocus
     let previewPlayback: AmbientTimelinePreview.Playback?
     let unlockedSession: UnlockedAmbientSession?
@@ -217,7 +218,7 @@ struct AmbientConversationView: View {
         .onChange(of: player.isLoading) { _, isLoading in
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
-        .onChange(of: player.currentTime) { _, _ in stopAtScopeEnd() }
+        .onChange(of: self.playhead.currentTime) { _, _ in stopAtScopeEnd() }
     }
 
     // MARK: Top bar

@@ -434,8 +434,11 @@ actor Transcriber {
                 try await downloader.loadModels(progressHandler: handler)
             }
             progress?("optimizing model")
-            let engine = try LabStream(shape: .init(left: 70, chunk: 7, right: 7))
-            engine.nativeDec = try NativeRNNT(dir: LabStream.modelDir)
+            let nativeDec = try? NativeRNNT(dir: LabStream.modelDir)
+            let engine = try LabStream(
+                shape: .init(left: 70, chunk: 7, right: 7),
+                loadCoreMLDecoder: nativeDec == nil)
+            engine.nativeDec = nativeDec
             engine.append([Float](repeating: 0, count: Transcriber.minimumSamples * 2))
             try engine.process()
             _ = try engine.speculativeFinish()

@@ -15,6 +15,7 @@ actor MLXEngine: ChatEngine {
     private let cacheDir: URL
     private var container: ModelContainer?
     private var loading: Task<ModelContainer, Error>?
+    private var trimTask: Task<Void, Never>?
     private let scheduler = GPUScheduler()
     private let cacheState = PrefixCacheState()
 
@@ -27,10 +28,38 @@ actor MLXEngine: ChatEngine {
         self.cacheDir = cacheDir
         let lower = modelID.lowercased()
         self.isMoE = lower.contains("moe") || lower.contains("a1b")
-        // Give >= 16 GB Macs 1 GB of MLX buffer cache so large-vocab logit/PLE tensors (e.g. Gemma 4's
-        // 262k vocab) do not thrash the Metal allocator on every call; keep 8 GB Macs modest.
+        // Cap MLX's reusable Metal buffer pool to avoid pinning 500–1000 MB of temporary
+        // activation/logit buffers between dictations while still avoiding allocator thrash.
         let memGB = ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)
-        Memory.cacheLimit = memGB >= 16 ? 1024 * 1024 * 1024 : 256 * 1024 * 1024
+        Memory.cacheLimit = memGB >= 24
+            ? 512 * 1024 * 1024
+            : (memGB >= 16 ? 384 * 1024 * 1024 : 192 * 1024 * 1024)
+    }
+
+    private func cancelIdleTrim() {
+        trimTask?.cancel()
+        trimTask = nil
+    }
+
+    /// Releases unreferenced Metal allocator buffers after a short quiet period without evicting
+    /// model weights or warm KV prefixes. Acquires the GPU scheduler so it never races a forward pass.
+    private func scheduleIdleTrim(delaySeconds: UInt64 = 15) {
+        trimTask?.cancel()
+        trimTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.trimMetalCacheNow()
+        }
+    }
+
+    private func trimMetalCacheNow() async {
+        guard container != nil else { return }
+        if let lease = try? await scheduler.acquire(priority: .speculative) {
+            if !lease.cancelFlag.isCancelled, container != nil {
+                Memory.clearCache()
+            }
+            await scheduler.release(lease)
+        }
     }
 
     func isLoaded() -> Bool { container != nil }
@@ -66,6 +95,7 @@ actor MLXEngine: ChatEngine {
     }
 
     func unload() async {
+        cancelIdleTrim()
         loading?.cancel()
         loading = nil
         // Wait for any running generation so its arrays are not freed underneath it.
@@ -84,6 +114,7 @@ actor MLXEngine: ChatEngine {
     /// Pre-computes and stores the KV/SSM prefix cache for `request`'s static header so the very
     /// first real dictation request hits the warm cache with zero static-prompt prefill.
     func warmPrefix(_ request: ChatCompletionRequest) async throws -> Int {
+        cancelIdleTrim()
         let container = try await loadedContainer()
         let lease = try await scheduler.acquire(priority: .speculative)
         let cacheState = self.cacheState
@@ -100,11 +131,14 @@ actor MLXEngine: ChatEngine {
             cacheState.storeKVPrefix(tokens: prefixTokens, caches: cache)
             return prefixTokens.count
         }
+        // Release temporary prefill activation buffers right away while keeping the warm KV cache.
+        Memory.clearCache()
         await scheduler.release(lease)
         return cachedCount
     }
 
     func generate(_ request: ChatCompletionRequest) async throws -> AsyncThrowingStream<String, Error> {
+        cancelIdleTrim()
         let container = try await loadedContainer()
         let lease = try await scheduler.acquire(
             priority: request.priority, group: request.requestGroup, seq: request.requestSeq)
@@ -116,7 +150,7 @@ actor MLXEngine: ChatEngine {
         // Exact Prompt-Lookup Speculative Decoder directly inside `container.perform`.
         if !request.stream && request.temperature == 0.0 {
             return AsyncThrowingStream { continuation in
-                let task = Task {
+                let task = Task { [weak self] in
                     do {
                         let text: String = try await container.perform { (context: ModelContext) in
                             try Self.runGreedy(
@@ -127,6 +161,7 @@ actor MLXEngine: ChatEngine {
                                 isMoE: isMoE)
                         }
                         await scheduler.release(lease)
+                        await self?.scheduleIdleTrim()
                         if !lease.cancelFlag.isCancelled && !Task.isCancelled {
                             if !text.isEmpty { continuation.yield(text) }
                             continuation.finish()
@@ -135,6 +170,7 @@ actor MLXEngine: ChatEngine {
                         }
                     } catch {
                         await scheduler.release(lease)
+                        await self?.scheduleIdleTrim()
                         continuation.finish(throwing: error)
                     }
                 }
@@ -165,11 +201,12 @@ actor MLXEngine: ChatEngine {
             }
         } catch {
             await scheduler.release(lease)
+            scheduleIdleTrim()
             throw error
         }
 
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let task = Task { [weak self] in
                 var filter = ThinkFilter()
                 for await event in stream {
                     if lease.cancelFlag.isCancelled || Task.isCancelled { break }
@@ -183,6 +220,7 @@ actor MLXEngine: ChatEngine {
                     continuation.yield(tail)
                 }
                 await scheduler.release(lease)
+                await self?.scheduleIdleTrim()
                 if lease.cancelFlag.isCancelled || Task.isCancelled {
                     continuation.finish(throwing: CancellationError())
                 } else {
@@ -560,7 +598,7 @@ private final class PrefixCacheState: @unchecked Sendable {
         let caches: [KVCache]
     }
 
-    private let maxKVEntries = 4
+    private let maxKVEntries = 2
     private let maxTemplateEntries = 8
     private var kvEntries: [KVEntry] = []
     private var templateEntries: [TemplatePrefixKey: TemplatePrefixEntry] = [:]

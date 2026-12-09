@@ -14,6 +14,26 @@ actor MeetingVoiceIsolator {
 
     static let voicesFilename = "voices.m4a"
     private var cachedManager: LocalVqeManager?
+    private var evictTask: Task<Void, Never>?
+    private static let idleEvictSeconds: UInt64 = 90
+
+    func evictNow() {
+        evictTask?.cancel()
+        evictTask = nil
+        if cachedManager != nil {
+            cachedManager = nil
+            Log.info("voice-isolator: evicted idle LocalVQE model")
+        }
+    }
+
+    private func touchIdleEviction() {
+        evictTask?.cancel()
+        evictTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleEvictSeconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.evictNow()
+        }
+    }
 
     static func voicesAudioURL(in sessionDir: URL) -> URL {
         sessionDir.appendingPathComponent(voicesFilename)
@@ -43,6 +63,7 @@ actor MeetingVoiceIsolator {
         let manager = try await loadManager { dlFrac in
             progress?(0.02 + dlFrac * 0.18, "Downloading voice isolator model…")
         }
+        defer { touchIdleEviction() }
 
         progress?(0.22, "Loading meeting audio…")
         let doc = MeetingStore.loadTranscript(in: sessionDir)
@@ -117,6 +138,7 @@ actor MeetingVoiceIsolator {
     /// Downloads (if needed) and loads LocalVQE, e.g. from the Settings toggle.
     func prepareModel(progress: (@Sendable (Double) -> Void)? = nil) async throws {
         _ = try await loadManager(onDownloadProgress: progress)
+        touchIdleEviction()
     }
 
     /// Enhances 16 kHz mono `samples` (noise, reverb, and — with a far-end `reference` — echo
@@ -134,6 +156,7 @@ actor MeetingVoiceIsolator {
             throw LocalVqeError.modelLoadingFailed("LocalVQE model is not downloaded")
         }
         let manager = try await loadManager(onDownloadProgress: nil)
+        defer { touchIdleEviction() }
         let ref = reference.map { pad($0, to: samples.count) }
         let out = try await enhanceStreaming(
             manager: manager, mic: samples, reference: ref, progressRange: 0...1, label: label, progress: progress)
@@ -143,6 +166,8 @@ actor MeetingVoiceIsolator {
     private func loadManager(
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> LocalVqeManager {
+        evictTask?.cancel()
+        evictTask = nil
         if let cached = cachedManager { return cached }
         let config = Self.modelConfig
         let manager = try await LocalVqeManager(config: config) { prog in

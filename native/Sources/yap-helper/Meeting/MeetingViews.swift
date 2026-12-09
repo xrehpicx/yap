@@ -255,6 +255,9 @@ struct HomeNotetakerView: View {
     /// Scroll the transcript to a block (timeline click/scrub, search step), even while paused.
     @State private var transcriptScrollRequest: TranscriptScrollRequest? = nil
     @StateObject private var audioPlayer = MeetingAudioPlayer()
+    /// Background-computed SQLite FTS5 + transcript search matches so `body` never does synchronous DB/disk I/O.
+    @State private var librarySearchResults: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = []
+    @State private var librarySearchCompletedQuery: String = ""
 
     var body: some View {
         canvasWithMeetingAlerts
@@ -308,6 +311,47 @@ struct HomeNotetakerView: View {
             }
     }
 
+    private var librarySearchTaskKey: String {
+        "\(librarySearchQuery)|\(store.meetingsRevision)|\(store.meetingSessions.count)|\(store.activeMeetingId ?? "")"
+    }
+
+    @MainActor
+    private func runLibrarySearch() async {
+        let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if libQuery.isEmpty {
+            librarySearchResults = []
+            librarySearchCompletedQuery = ""
+            return
+        }
+        let savedSessions = store.meetingSessions.formalMeetings.filter {
+            $0.id != store.activeMeetingId && $0.status != .recording
+        }
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        guard !Task.isCancelled else { return }
+        let computed: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = await Task.detached(
+            priority: .userInitiated
+        ) {
+            let ftsIds: Set<String>? = savedSessions.count > 15
+                ? Set(MeetingSearchIndex.shared.search(query: libQuery, limit: 200))
+                : nil
+            let q = libQuery.lowercased()
+            return savedSessions.compactMap { rec -> (session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)? in
+                if let ftsIds, !ftsIds.isEmpty {
+                    let metadataHit = rec.title.lowercased().contains(q)
+                        || rec.speakerNames.contains(where: { $0.lowercased().contains(q) })
+                    if !ftsIds.contains(rec.id) && !metadataHit {
+                        return nil
+                    }
+                }
+                guard let m = MeetingStore.searchMatch(query: libQuery, in: rec) else { return nil }
+                return (rec, m)
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        librarySearchResults = computed
+        librarySearchCompletedQuery = libQuery
+    }
+
     private var canvasWithMeetingAlerts: some View {
         activeCanvas
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -357,6 +401,9 @@ struct HomeNotetakerView: View {
             }
             .onChange(of: store.meetingMomentJump) { _, jump in
                 handleMomentJump(jump)
+            }
+            .task(id: librarySearchTaskKey) {
+                await runLibrarySearch()
             }
             .alert(
                 "Leave or end this room?",
@@ -519,20 +566,19 @@ struct HomeNotetakerView: View {
                 if libQuery.isEmpty {
                     return savedSessions.map { ($0, nil) }
                 }
-                let ftsIds: Set<String>? = savedSessions.count > 15
-                    ? Set(MeetingSearchIndex.shared.search(query: libQuery, limit: 200))
-                    : nil
+                if librarySearchCompletedQuery == libQuery {
+                    return librarySearchResults
+                }
+                // While the debounced background SQLite FTS5 + transcript search is running,
+                // keep the list responsive with zero-I/O metadata filtering.
+                let q = libQuery.lowercased()
                 return savedSessions.compactMap { rec in
-                    if let ftsIds, !ftsIds.isEmpty {
-                        let q = libQuery.lowercased()
-                        let metadataHit = rec.title.lowercased().contains(q)
-                            || rec.speakerNames.contains(where: { $0.lowercased().contains(q) })
-                        if !ftsIds.contains(rec.id) && !metadataHit {
-                            return nil
-                        }
+                    if rec.title.lowercased().contains(q)
+                        || rec.speakerNames.contains(where: { $0.lowercased().contains(q) })
+                    {
+                        return (rec, nil)
                     }
-                    guard let m = MeetingStore.searchMatch(query: libQuery, in: rec) else { return nil }
-                    return (rec, m)
+                    return nil
                 }
             }()
 
@@ -1876,6 +1922,7 @@ struct HomeNotetakerView: View {
                 MeetingMultitrackTimeline(
                     doc: doc,
                     audioPlayer: audioPlayer,
+                    playhead: audioPlayer.clock,
                     store: store,
                     selectedSpeakerFilter: $selectedSpeakerFilter,
                     moments: MeetingStore.reviewMoments(moments: store.selectedMeetingMoments, notes: store.selectedMeetingNotes),
@@ -2100,80 +2147,83 @@ struct HomeNotetakerView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || audioPlayer.currentTime > 0)
-                    let activeSegmentIds: Set<String> = playbackActive
-                        ? layout.timelineIndex.activeSegmentIDs(at: audioPlayer.currentTime)
-                        : []
-                    let primaryActiveSegmentId = playbackActive
-                        ? layout.timelineIndex.activeSegmentID(at: audioPlayer.currentTime)
-                        : nil
                     let displayBlocks = layout.displayBlocks
                     let blockIdForSegment = layout.blockIdForSegment
                     let speakerMetaById = layout.speakerMetaById
 
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(displayBlocks) { block in
-                                    switch block {
-                                    case .single(let seg):
-                                        let playingTurn = activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id
-                                        transcriptTurnRow(
-                                            doc: doc, seg: seg,
-                                            isPlayingTurn: playingTurn,
-                                            activeWordTime: playingTurn ? audioPlayer.currentTime : nil,
-                                            speakerMetaById: speakerMetaById)
-                                            .id(block.id)
-                                    case .overlap(_, let group):
-                                        overlapClusterCard(
-                                            doc: doc,
-                                            segments: group,
-                                            activeSegmentIds: activeSegmentIds,
-                                            momentHighlightSegmentId: momentHighlightSegmentId,
-                                            activeWordTime: playbackActive ? audioPlayer.currentTime : nil,
-                                            speakerMetaById: speakerMetaById)
-                                            .id(block.id)
-                                    case .pause(let ev):
-                                        pauseAuditRow(ev)
-                                            .id(block.id)
+                    PlayheadClockObserver(clock: audioPlayer.clock) { currentTime in
+                        let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || currentTime > 0)
+                        let activeSegmentIds: Set<String> = playbackActive
+                            ? layout.timelineIndex.activeSegmentIDs(at: currentTime)
+                            : []
+                        let primaryActiveSegmentId = playbackActive
+                            ? layout.timelineIndex.activeSegmentID(at: currentTime)
+                            : nil
+
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 6) {
+                                    ForEach(displayBlocks) { block in
+                                        switch block {
+                                        case .single(let seg):
+                                            let playingTurn = activeSegmentIds.contains(seg.id) || momentHighlightSegmentId == seg.id
+                                            transcriptTurnRow(
+                                                doc: doc, seg: seg,
+                                                isPlayingTurn: playingTurn,
+                                                activeWordTime: playingTurn ? currentTime : nil,
+                                                speakerMetaById: speakerMetaById)
+                                                .id(block.id)
+                                        case .overlap(_, let group):
+                                            overlapClusterCard(
+                                                doc: doc,
+                                                segments: group,
+                                                activeSegmentIds: activeSegmentIds,
+                                                momentHighlightSegmentId: momentHighlightSegmentId,
+                                                activeWordTime: playbackActive ? currentTime : nil,
+                                                speakerMetaById: speakerMetaById)
+                                                .id(block.id)
+                                        case .pause(let ev):
+                                            pauseAuditRow(ev)
+                                                .id(block.id)
+                                        }
                                     }
                                 }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 10)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 10)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onChange(of: primaryActiveSegmentId) { _, newId in
-                            guard audioPlayer.isPlaying, let newId else { return }
-                            let target = blockIdForSegment[newId] ?? newId
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(target, anchor: .center)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .onChange(of: primaryActiveSegmentId) { _, newId in
+                                guard audioPlayer.isPlaying, let newId else { return }
+                                let target = blockIdForSegment[newId] ?? newId
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    proxy.scrollTo(target, anchor: .center)
+                                }
                             }
-                        }
-                        .onChange(of: momentHighlightSegmentId) { _, newId in
-                            guard let newId else { return }
-                            let target = blockIdForSegment[newId] ?? newId
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(target, anchor: .center)
+                            .onChange(of: momentHighlightSegmentId) { _, newId in
+                                guard let newId else { return }
+                                let target = blockIdForSegment[newId] ?? newId
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    proxy.scrollTo(target, anchor: .center)
+                                }
                             }
-                        }
-                        .onChange(of: transcriptScrollRequest) { _, request in
-                            guard let request else { return }
-                            let target = blockIdForSegment[request.segmentId] ?? request.segmentId
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                proxy.scrollTo(target, anchor: .center)
+                            .onChange(of: transcriptScrollRequest) { _, request in
+                                guard let request else { return }
+                                let target = blockIdForSegment[request.segmentId] ?? request.segmentId
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(target, anchor: .center)
+                                }
                             }
-                        }
-                        .onAppear {
-                            if transcriptCache.key != layoutKey {
-                                transcriptCache = layout
+                            .onAppear {
+                                if transcriptCache.key != layoutKey {
+                                    transcriptCache = layout
+                                }
+                                if let id = momentHighlightSegmentId { proxy.scrollTo(id, anchor: .center) }
                             }
-                            if let id = momentHighlightSegmentId { proxy.scrollTo(id, anchor: .center) }
-                        }
-                        .onChange(of: layoutKey) { _, newKey in
-                            if transcriptCache.key != newKey {
-                                transcriptCache = buildTranscriptLayout(
-                                    doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: newKey)
+                            .onChange(of: layoutKey) { _, newKey in
+                                if transcriptCache.key != newKey {
+                                    transcriptCache = buildTranscriptLayout(
+                                        doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: newKey)
+                                }
                             }
                         }
                     }
@@ -4052,132 +4102,134 @@ struct HomeNotetakerView: View {
     }
 
     private var meetingAudioPlayerBar: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let progress: Double = audioPlayer.duration > 0
-            ? min(1, max(0, audioPlayer.currentTime / audioPlayer.duration))
-            : 0
-        let rateLabel: String = {
-            let r = audioPlayer.playbackRate
-            if abs(r - round(r)) < 0.01 { return "\(Int(round(r)))×" }
-            return String(format: "%.2g×", r)
-        }()
+        PlayheadClockObserver(clock: audioPlayer.clock) { currentTime in
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            let progress: Double = audioPlayer.duration > 0
+                ? min(1, max(0, currentTime / audioPlayer.duration))
+                : 0
+            let rateLabel: String = {
+                let r = audioPlayer.playbackRate
+                if abs(r - round(r)) < 0.01 { return "\(Int(round(r)))×" }
+                return String(format: "%.2g×", r)
+            }()
 
-        return HStack(spacing: 8) {
-            if audioPlayer.isLoading {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 24, height: 24)
-                Text("Preparing meeting audio…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                Button {
-                    audioPlayer.togglePlayPause()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(Palette.accent)
-                        Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .offset(x: audioPlayer.isPlaying ? 0 : 0.8)
-                    }
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(audioPlayer.isPlaying ? "Pause playback" : "Play meeting audio")
-
-                HStack(spacing: 3) {
+            HStack(spacing: 8) {
+                if audioPlayer.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 24, height: 24)
+                    Text("Preparing meeting audio…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                } else {
                     Button {
-                        audioPlayer.skip(by: -10)
+                        audioPlayer.togglePlayPause()
                     } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
+                        ZStack {
+                            Circle()
+                                .fill(Palette.accent)
+                            Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .offset(x: audioPlayer.isPlaying ? 0 : 0.8)
+                        }
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Skip back 10 seconds")
+                    .help(audioPlayer.isPlaying ? "Pause playback" : "Play meeting audio")
+
+                    HStack(spacing: 3) {
+                        Button {
+                            audioPlayer.skip(by: -10)
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Skip back 10 seconds")
+
+                        Button {
+                            audioPlayer.skip(by: 10)
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Skip forward 10 seconds")
+                    }
+
+                    Text(MeetingFormatting.clock(currentTime))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(audioPlayer.isPlaying ? .primary : .secondary)
+                        .frame(minWidth: 34, alignment: .trailing)
+
+                    GeometryReader { geo in
+                        let width = max(1, geo.size.width)
+                        let filled = width * CGFloat(progress)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.11))
+                                .frame(height: 4)
+                            Capsule()
+                                .fill(Palette.accent)
+                                .frame(width: max(0, filled), height: 4)
+                            Circle()
+                                .fill(Palette.accent)
+                                .frame(width: 10, height: 10)
+                                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                                .offset(x: min(max(0, filled - 5), max(0, width - 10)))
+                        }
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let ratio = min(1, max(0, Double(value.location.x / width)))
+                                    audioPlayer.seek(to: ratio * audioPlayer.duration)
+                                }
+                        )
+                    }
+                    .frame(height: 20)
+
+                    Text(MeetingFormatting.clock(audioPlayer.duration))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .frame(minWidth: 34, alignment: .leading)
 
                     Button {
-                        audioPlayer.skip(by: 10)
+                        audioPlayer.cyclePlaybackRate()
                     } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
+                        Text(rateLabel)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(audioPlayer.playbackRate == 1.0 ? .secondary : Palette.accent)
+                            .padding(.horizontal, 6)
+                            .frame(height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Surface.control(scheme))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                            )
                     }
                     .buttonStyle(.plain)
-                    .help("Skip forward 10 seconds")
+                    .help("Change playback speed (1×, 1.25×, 1.5×, 2×)")
                 }
-
-                Text(MeetingFormatting.clock(audioPlayer.currentTime))
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(audioPlayer.isPlaying ? .primary : .secondary)
-                    .frame(minWidth: 34, alignment: .trailing)
-
-                GeometryReader { geo in
-                    let width = max(1, geo.size.width)
-                    let filled = width * CGFloat(progress)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.11))
-                            .frame(height: 4)
-                        Capsule()
-                            .fill(Palette.accent)
-                            .frame(width: max(0, filled), height: 4)
-                        Circle()
-                            .fill(Palette.accent)
-                            .frame(width: 10, height: 10)
-                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-                            .offset(x: min(max(0, filled - 5), max(0, width - 10)))
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let ratio = min(1, max(0, Double(value.location.x / width)))
-                                audioPlayer.seek(to: ratio * audioPlayer.duration)
-                            }
-                    )
-                }
-                .frame(height: 20)
-
-                Text(MeetingFormatting.clock(audioPlayer.duration))
-                    .font(.system(size: 10.5).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                    .frame(minWidth: 34, alignment: .leading)
-
-                Button {
-                    audioPlayer.cyclePlaybackRate()
-                } label: {
-                    Text(rateLabel)
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(audioPlayer.playbackRate == 1.0 ? .secondary : Palette.accent)
-                        .padding(.horizontal, 6)
-                        .frame(height: 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Surface.control(scheme))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Change playback speed (1×, 1.25×, 1.5×, 2×)")
             }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(shape.fill(Surface.card(scheme)))
+            .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(shape.fill(Surface.card(scheme)))
-        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
     private func highlightedTurnText(_ seg: MeetingSegment, isActive: Bool, activeTime: Double?) -> Text {
@@ -4590,5 +4642,16 @@ struct StablePlaceholderTextField: View {
                 .font(font)
                 .accessibilityLabel(placeholder)
         }
+    }
+}
+
+/// Observes `MeetingAudioPlayer.PlayheadClock` in isolation so 30 Hz playhead ticks only
+/// re-render the subtree inside `content` instead of invalidating `HomeNotetakerView.body`.
+private struct PlayheadClockObserver<Content: View>: View {
+    @ObservedObject var clock: MeetingAudioPlayer.PlayheadClock
+    @ViewBuilder let content: (Double) -> Content
+
+    var body: some View {
+        content(clock.currentTime)
     }
 }

@@ -6,11 +6,29 @@ import Foundation
 /// demand from `mic/` and `sys/` chunks for older meetings) with 30 Hz playhead tracking and
 /// real RMS waveform envelopes for the Multitrack timeline and word-level transcript highlighting.
 final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    /// Isolated 30 Hz playhead clock so observing `MeetingAudioPlayer` (e.g. from
+    /// `HomeNotetakerView`) does not re-evaluate the entire window tree 30 times per second during
+    /// playback. Only views that observe `player.clock` re-render on playhead ticks.
+    final class PlayheadClock: ObservableObject {
+        @Published var currentTime: Double = 0
+    }
+
+    let clock = PlayheadClock()
+
     @Published private(set) var sessionId: String?
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var isAvailable: Bool = false
     @Published private(set) var isPlaying: Bool = false
-    @Published var currentTime: Double = 0
+    /// Non-publishing convenience accessor backed by `clock.currentTime`.
+    /// Views that need live 30 Hz playhead updates must observe `clock` directly.
+    var currentTime: Double {
+        get { clock.currentTime }
+        set {
+            if clock.currentTime != newValue {
+                clock.currentTime = newValue
+            }
+        }
+    }
     @Published private(set) var duration: Double = 0
     @Published private(set) var playbackRate: Float = 1.0
     @Published private(set) var audioURL: URL?

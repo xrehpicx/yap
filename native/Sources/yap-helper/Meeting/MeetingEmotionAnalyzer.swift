@@ -148,6 +148,8 @@ actor MeetingEmotionAnalyzer {
     static let precision: SenseVoiceEncoderPrecision = .int8
 
     private var manager: SenseVoiceManager?
+    private var evictTask: Task<Void, Never>?
+    private static let idleEvictSeconds: UInt64 = 120
     /// nil = FluidAudio's default (Neural Engine for the int8 encoder).
     private let encoderComputeUnits: MLComputeUnits?
 
@@ -156,6 +158,25 @@ actor MeetingEmotionAnalyzer {
     }
 
     static var isModelCached: Bool { MeetingEnhancementModel.senseVoice.isCached }
+
+    /// Immediately releases the cached SenseVoice Core ML model to return its RAM to the OS.
+    func evictNow() {
+        evictTask?.cancel()
+        evictTask = nil
+        if manager != nil {
+            manager = nil
+            Log.info("meeting-emotion: evicted idle SenseVoice model")
+        }
+    }
+
+    private func touchIdleEviction() {
+        evictTask?.cancel()
+        evictTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleEvictSeconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.evictNow()
+        }
+    }
 
     /// Classifies a single 16 kHz mono audio clip (e.g. a dictation take from ANY ASR model) using
     /// the cached SenseVoice-Small Core ML model. Returns nil when the clip is too short (< 0.8 s)
@@ -172,9 +193,9 @@ actor MeetingEmotionAnalyzer {
         } else {
             window = samples16k
         }
-        guard let mgr = try? loadManager(),
-              let result = try? await mgr.transcribeDetailed(audio: window)
-        else { return nil }
+        guard let mgr = try? loadManager() else { return nil }
+        defer { touchIdleEviction() }
+        guard let result = try? await mgr.transcribeDetailed(audio: window) else { return nil }
         return MeetingEmotionTagger.tag(from: result.scores.emotion, context: .dictation)
     }
 
@@ -196,6 +217,7 @@ actor MeetingEmotionAnalyzer {
             Log.info("meeting-emotion: SenseVoice unavailable (\(error.localizedDescription)); skipping mood tags")
             return segments
         }
+        defer { touchIdleEviction() }
         var out = segments
         var tagged = 0
         for i in out.indices {
@@ -217,6 +239,8 @@ actor MeetingEmotionAnalyzer {
     }
 
     private func loadManager() throws -> SenseVoiceManager {
+        evictTask?.cancel()
+        evictTask = nil
         if let manager { return manager }
         let models: SenseVoiceModels
         if let units = encoderComputeUnits {
@@ -265,21 +289,48 @@ actor DictationSpeakerVerifier {
     }
 
     private var diarizerManager: OfflineDiarizerManager?
+    private var evictTask: Task<Void, Never>?
+    private static let idleEvictSeconds: UInt64 = 120
+
+    func evictNow() {
+        evictTask?.cancel()
+        evictTask = nil
+        if diarizerManager != nil {
+            diarizerManager = nil
+            Log.info("dictation-speaker: evicted idle WeSpeaker model")
+        }
+    }
+
+    private func touchIdleEviction() {
+        evictTask?.cancel()
+        evictTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleEvictSeconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.evictNow()
+        }
+    }
 
     func verify(samples16k: [Float]) async -> Result? {
         let profiles = SpeakerVoiceprintStore.load().filter(\.hasVoiceprint)
         guard let selfProfile = profiles.first(where: { $0.isSelf == true }) else { return nil }
         guard samples16k.count >= 24_000 else { return nil } // >= 1.5 s
 
+        evictTask?.cancel()
+        evictTask = nil
         let mgr: OfflineDiarizerManager
         if let diarizerManager {
             mgr = diarizerManager
         } else {
             let created = OfflineDiarizerManager(config: .default)
-            guard (try? await created.prepareModels()) != nil else { return nil }
+            // Keep WeSpeaker on CPU: ~28 ms, avoids ANE/GPU contention during dictation,
+            // ~9× lower RAM, and immune to CoreML Metal 512-d output padding.
+            let cpuCfg = MLModelConfiguration()
+            cpuCfg.computeUnits = .cpuOnly
+            guard (try? await created.prepareModels(configuration: cpuCfg)) != nil else { return nil }
             diarizerManager = created
             mgr = created
         }
+        defer { touchIdleEviction() }
 
         guard let emb = try? await MeetingFinalizer.extractVoiceprintEmbedding(
             fromSamples: samples16k, manager: mgr)
