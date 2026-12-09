@@ -11,6 +11,8 @@ struct VibeInsightsView: View {
     @State private var loading = false
     @State private var copiedCard = false
     @State private var showInfo = false
+    @State private var customPersona: VibePersona?
+    @State private var regenerating = false
 
     private var actions: VibeActions {
         VibeActions(
@@ -23,7 +25,9 @@ struct VibeInsightsView: View {
             onRescanAll: { store.scanUntaggedMeetingsForMood(forceRescan: true) },
             onShare: {
                 if let report { copyShareCard(report: report) }
-            }
+            },
+            isRegenerating: regenerating,
+            onRegenerate: { regeneratePersona() }
         )
     }
 
@@ -33,7 +37,7 @@ struct VibeInsightsView: View {
                 if report.totalYourSamples == 0 && report.speakers.isEmpty {
                     emptyState(report: report)
                 } else {
-                    layoutBody(report: report)
+                    layoutBody(report: report.applying(persona: customPersona))
                         .id(store.vibeLayoutStyle)
                         .transition(.opacity)
                 }
@@ -51,7 +55,10 @@ struct VibeInsightsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VibePalette.paper(scheme))
-        .onAppear { reloadReport() }
+        .onAppear {
+            if customPersona == nil { customPersona = VibePersonaGenerator.loadCached() }
+            reloadReport()
+        }
         .onChange(of: store.historyRevision) { _, _ in reloadReport() }
         .onChange(of: store.meetingsRevision) { _, _ in reloadReport() }
         .onChange(of: store.vibeScanInProgress) { _, scanning in
@@ -155,13 +162,38 @@ struct VibeInsightsView: View {
             await MainActor.run {
                 self.report = built
                 self.loading = false
+                self.refreshPersonaIfStale(for: built)
+            }
+        }
+    }
+
+    /// Keeps showing the last cached persona, and quietly asks the (already warm) local LLM for a
+    /// fresh one when your Voice DNA fingerprint has moved on. Never cold-starts the model here.
+    @MainActor
+    private func refreshPersonaIfStale(for built: VibeAnalytics.Report) {
+        let print = VibePersonaGenerator.fingerprint(for: built)
+        guard customPersona?.fingerprint != print, built.totalYourSamples > 0 else { return }
+        Task {
+            if let fresh = await VibePersonaGenerator.generate(from: built) {
+                customPersona = fresh
             }
         }
     }
 
     @MainActor
+    private func regeneratePersona() {
+        guard let report, !regenerating else { return }
+        regenerating = true
+        Task {
+            let fresh = await VibePersonaGenerator.generate(from: report, force: true)
+            if let fresh { customPersona = fresh }
+            regenerating = false
+        }
+    }
+
+    @MainActor
     private func copyShareCard(report: VibeAnalytics.Report) {
-        guard let rep = VibeExportSnapshot.renderBitmap(report: report),
+        guard let rep = VibeExportSnapshot.renderBitmap(report: report, persona: customPersona),
               let png = rep.representation(using: .png, properties: [:]),
               let tiff = rep.tiffRepresentation
         else { return }
@@ -193,6 +225,8 @@ private struct VibeActions {
     let onScanUntagged: () -> Void
     let onRescanAll: () -> Void
     let onShare: () -> Void
+    var isRegenerating: Bool = false
+    var onRegenerate: () -> Void = {}
 
     static let exportDummy = VibeActions(
         isScanning: false,
@@ -289,6 +323,7 @@ private struct VibeActionLinkStrip: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy Vibes UI image to clipboard")
+                    VibeRegenerateButton(actions: actions)
                 }
 
                 VibeInfoTrigger(report: report, actions: actions)
@@ -314,6 +349,68 @@ private struct BlinkingCaret: View {
                     dim = true
                 }
             }
+    }
+}
+
+/// Subtle "Regenerate vibe" icon: asks the on-device LLM for a fresh persona.
+private struct VibeRegenerateButton: View {
+    let actions: VibeActions
+    var size: CGFloat = 11.5
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        if !actions.isExportSnapshot {
+            Button(action: actions.onRegenerate) {
+                Group {
+                    if actions.isRegenerating {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: size, weight: .regular))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: hovering ? 0.9 : 0.5))
+                    }
+                }
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(actions.isRegenerating)
+            .onHover { hovering = $0 }
+            .help("Regenerate vibe with the on-device model")
+            .accessibilityLabel("Regenerate vibe")
+        }
+    }
+}
+
+/// Minimal sentence-case Voice DNA line: `158 wpm · 14 words/turn · 38% talk share · Peak 7:30 AM · “actually”`.
+private struct VoiceDNAStrip: View {
+    let dna: VibeAnalytics.VoiceDNA
+    var compact: Bool = false
+    var alignment: TextAlignment = .leading
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let items = dna.stripItems(compact: compact)
+        if !items.isEmpty {
+            Text(items.joined(separator: " · "))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
+                .multilineTextAlignment(alignment)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(helpText)
+        }
+    }
+
+    private var helpText: String {
+        var bits: [String] = []
+        if let style = dna.turnStyleLabel { bits.append(style) }
+        if let share = dna.talkShareLabel { bits.append(share) }
+        if let window = dna.peakWindowLabel { bits.append(window) }
+        if dna.signaturePhrases.count > 1 {
+            bits.append("You often say " + dna.signaturePhrases.map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", "))
+        }
+        return (["Voice DNA, computed locally from your dictations and meeting turns"] + bits).joined(separator: " · ")
     }
 }
 
@@ -356,6 +453,12 @@ private struct DottedLeader: View {
 }
 
 private func speakerMetaString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool = false) -> String {
+    let base = speakerCountString(sp, short: short)
+    guard let wpm = sp.wordsPerMinute else { return base }
+    return "\(wpm) wpm · \(base)"
+}
+
+private func speakerCountString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool) -> String {
     if sp.isYou {
         if short { return "\(sp.totalSamples) moments" }
         if sp.dictationCount > 0 && sp.turnCount > 0 {
@@ -410,14 +513,16 @@ private struct AlmanacVibeLayout: View {
                             }
 
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(report.archetype.title)
+                                Text(report.displayArchetype.title)
                                     .font(.system(size: 21, design: .serif))
                                     .italic()
                                     .foregroundStyle(VibePalette.ink(scheme))
-                                Text("\(report.archetype.tagline)")
+                                Text("\(report.displayArchetype.tagline)")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
                                     .lineLimit(2)
+                                VoiceDNAStrip(dna: report.voiceDNA)
+                                    .padding(.top, 2)
                             }
                             .padding(.top, 6)
                             .padding(.leading, 6)
@@ -612,7 +717,7 @@ private struct PortraitFieldVibeLayout: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
 
-                    Text(report.archetype.title)
+                    Text(report.displayArchetype.title)
                         .font(.system(size: 25, design: .serif))
                         .foregroundStyle(VibePalette.ink(scheme))
                         .padding(.top, 8)
@@ -628,10 +733,13 @@ private struct PortraitFieldVibeLayout: View {
                     }
                     .padding(.top, 6)
 
-                    Text(report.archetype.tagline)
+                    Text(report.displayArchetype.tagline)
                         .font(.system(size: 11.5))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
                         .lineSpacing(2)
+                        .padding(.top, 6)
+
+                    VoiceDNAStrip(dna: report.voiceDNA, compact: true)
                         .padding(.top, 6)
 
                     // Proportional dictation vs meetings split rule
@@ -692,6 +800,7 @@ private struct PortraitFieldVibeLayout: View {
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .buttonStyle(MatteButtonStyle())
+                            VibeRegenerateButton(actions: actions)
 
                             Spacer()
 
@@ -957,14 +1066,16 @@ private struct InstrumentVibeLayout: View {
                         .frame(height: 118)
 
                     VStack(spacing: 3) {
-                        Text(report.archetype.title)
+                        Text(report.displayArchetype.title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(VibePalette.ink(scheme))
-                        Text(report.chillComparison?.headline ?? report.archetype.tagline)
+                        Text(report.chillComparison?.headline ?? report.displayArchetype.tagline)
                             .font(.system(size: 11.5, design: .serif))
                             .italic()
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.6))
                             .multilineTextAlignment(.center)
+                        VoiceDNAStrip(dna: report.voiceDNA, compact: true, alignment: .center)
+                            .padding(.top, 2)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -1079,6 +1190,7 @@ private struct InstrumentVibeLayout: View {
                             }
                         }
                         hardwareKey(actions.copiedCard ? "Copied" : "Share", action: actions.onShare)
+                        VibeRegenerateButton(actions: actions)
                         VibeInfoTrigger(report: report, actions: actions)
                     }
                 }
@@ -1377,7 +1489,7 @@ private struct JournalVibeLayout: View {
                             (
                                 Text("Lately you’ve been a ")
                                     .font(.system(size: 20, design: .serif))
-                                + Text(report.archetype.title)
+                                + Text(report.displayArchetype.title)
                                     .font(.system(size: 20, design: .serif))
                                     .italic()
                                 + Text(" — ")
@@ -1398,6 +1510,7 @@ private struct JournalVibeLayout: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
                                 .lineSpacing(2)
+                            VoiceDNAStrip(dna: report.voiceDNA)
                         }
 
                         // Vertical timeline rail with collapsed quiet stretches
@@ -1561,6 +1674,7 @@ private struct JournalVibeLayout: View {
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .buttonStyle(MatteButtonStyle())
+                            VibeRegenerateButton(actions: actions)
                         }
                     }
                 }
@@ -1583,7 +1697,7 @@ private struct JournalVibeLayout: View {
         } else if report.yourMeetings.total > 0 {
             parts.append("\(report.yourMeetings.total) tagged meeting turns across \(report.taggedMeetingCount) call\(report.taggedMeetingCount == 1 ? "" : "s").")
         }
-        return parts.isEmpty ? report.archetype.tagline : parts.joined(separator: " ")
+        return parts.isEmpty ? report.displayArchetype.tagline : parts.joined(separator: " ")
     }
 }
 
@@ -1628,19 +1742,22 @@ private struct PosterVibeLayout: View {
 
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
-                            Text(report.archetype.title)
+                            Text(report.displayArchetype.title)
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(VibePalette.ink(scheme))
                             Spacer()
                             VibeInfoTrigger(report: report, actions: actions)
                         }
 
-                        Text(report.chillComparison.map { "\($0.headline) — \($0.detail)" } ?? report.archetype.tagline)
+                        Text(report.chillComparison.map { "\($0.headline) — \($0.detail)" } ?? report.displayArchetype.tagline)
                             .font(.system(size: 14, design: .serif))
                             .italic()
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.65))
                             .lineSpacing(2)
                             .padding(.top, 8)
+
+                        VoiceDNAStrip(dna: report.voiceDNA)
+                            .padding(.top, 6)
 
                         Spacer(minLength: 10)
 
@@ -1743,6 +1860,7 @@ private struct PosterVibeLayout: View {
                         Spacer()
                         HStack {
                             Spacer()
+                            VibeRegenerateButton(actions: actions)
                             Button(action: actions.onShare) {
                                 Text(actions.copiedCard ? "Copied" : "Share")
                                     .font(.system(size: 11, weight: .medium))
@@ -1874,7 +1992,7 @@ private struct OrbitVibeLayout: View {
                                 Spacer()
                                 VibeInfoTrigger(report: report, actions: actions)
                             }
-                            Text(report.archetype.title)
+                            Text(report.displayArchetype.title)
                                 .font(.system(size: 24, design: .serif))
                                 .foregroundStyle(VibePalette.ink(scheme))
                                 .padding(.top, 2)
@@ -1887,10 +2005,12 @@ private struct OrbitVibeLayout: View {
                                     .font(.system(size: 13))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                             }
-                            Text(report.chillComparison.map { "\($0.headline). Closer orbits share your composure." } ?? report.archetype.tagline)
+                            Text(report.chillComparison.map { "\($0.headline). Closer orbits share your composure." } ?? report.displayArchetype.tagline)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.6))
                                 .lineSpacing(2)
+                                .padding(.top, 2)
+                            VoiceDNAStrip(dna: report.voiceDNA, compact: true)
                                 .padding(.top, 2)
                         }
 
@@ -1942,6 +2062,7 @@ private struct OrbitVibeLayout: View {
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .buttonStyle(MatteButtonStyle())
+                            VibeRegenerateButton(actions: actions)
 
                             Spacer()
 
@@ -2121,12 +2242,13 @@ private struct SpotlightVibeLayout: View {
             // Editorial headline header
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(report.chillComparison?.headline ?? report.archetype.title)
+                    Text(report.chillComparison?.headline ?? report.displayArchetype.title)
                         .font(.system(size: 27, design: .serif))
                         .foregroundStyle(VibePalette.ink(scheme))
                     Text(spotlightSummaryLine)
                         .font(.system(size: 11.5).monospacedDigit())
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                    VoiceDNAStrip(dna: report.voiceDNA)
                 }
                 Spacer(minLength: 10)
                 HStack(spacing: 8) {
@@ -2135,6 +2257,7 @@ private struct SpotlightVibeLayout: View {
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(MatteButtonStyle())
+                    VibeRegenerateButton(actions: actions)
 
                     if actions.isScanning {
                         HStack(spacing: 5) {
@@ -2289,7 +2412,7 @@ private struct SpotlightVibeLayout: View {
     }
 
     private var spotlightSummaryLine: String {
-        var bits = ["\(report.yourChillScore)%", report.archetype.title, "\(report.totalYourSamples) moments"]
+        var bits = ["\(report.yourChillScore)%", report.displayArchetype.title, "\(report.totalYourSamples) moments"]
         if report.yourDictations.total > 0 && report.yourMeetings.total > 0 {
             bits.append("(\(report.yourDictations.total) takes · \(report.yourDictations.chillScore)%, \(report.yourMeetings.total) turns · \(report.yourMeetings.chillScore)%)")
         }
@@ -2305,6 +2428,8 @@ private struct SpotlightVibeLayout: View {
 struct VibeExportSnapshot: View {
     let report: VibeAnalytics.Report
     var date: Date = Date()
+    /// On-device LLM persona; falls back to the deterministic Voice DNA archetype.
+    var persona: VibePersona? = nil
 
     static let cardWidth: CGFloat = 760
     static let renderScale = 2
@@ -2388,17 +2513,31 @@ struct VibeExportSnapshot: View {
             }
             .fixedSize()
 
-            Text(report.archetype.title)
+            Text(Self.title(for: report, persona: persona))
                 .font(Font.system(size: 26, weight: .regular, design: .serif).italic())
                 .foregroundStyle(Self.ink)
                 .padding(.top, 2)
 
-            Text(Self.descriptionLine(for: report))
+            Text(Self.descriptionLine(for: report, persona: persona))
                 .font(.system(size: 12.5))
                 .foregroundStyle(Self.inkSoft)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 8)
+
+            if let dna = Self.dnaLine(for: report) {
+                Text(dna)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Self.inkSoft)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Self.ink.opacity(0.14)).frame(height: 0.75)
+                    }
+                    .padding(.top, 12)
+            }
         }
     }
 
@@ -2495,14 +2634,29 @@ struct VibeExportSnapshot: View {
         return report.yourChillScore - avg
     }
 
-    static func descriptionLine(for report: VibeAnalytics.Report) -> String {
-        let tagline = report.archetype.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func title(for report: VibeAnalytics.Report, persona: VibePersona? = nil) -> String {
+        persona?.title ?? report.displayArchetype.title
+    }
+
+    /// Compact Voice DNA hairline strip, e.g. `158 wpm · 14 w/turn · Peak 7:30a · “actually”` (nil when empty).
+    /// At most four items so it fits the left column; items never break internally.
+    static func dnaLine(for report: VibeAnalytics.Report) -> String? {
+        var items = report.voiceDNA.stripItems(compact: true).filter { !$0.hasSuffix("% Qs") }
+        if items.count > 4 { items.removeAll { $0.hasSuffix("% talk") } }
+        items = Array(items.prefix(4)).map { $0.replacingOccurrences(of: " ", with: "\u{00A0}") }
+        return items.isEmpty ? nil : items.joined(separator: " · ")
+    }
+
+    static func descriptionLine(for report: VibeAnalytics.Report, persona: VibePersona? = nil) -> String {
+        let tagline = (persona?.tagline ?? report.displayArchetype.tagline).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let delta = circleDelta(for: report), delta != 0 else { return tagline }
         var base = tagline
         while let last = base.last, ".!".contains(last) { base.removeLast() }
         let amount = delta > 0 ? "+\(delta)" : "\(abs(delta))"
         let word = delta > 0 ? "calmer" : "livelier"
-        return "\(base) — \(amount) pts \(word) than your circle average."
+        // Taglines that already use an em dash get the delta as its own sentence (never two dashes).
+        let joiner = base.contains("—") ? ". " : " — "
+        return "\(base)\(joiner)\(amount) pts \(word) than your circle average."
     }
 
     static func circleRows(for report: VibeAnalytics.Report, limit: Int = 5) -> [Row] {
@@ -2522,16 +2676,23 @@ struct VibeExportSnapshot: View {
         let you = report.speakers.first { $0.isYou }
         let ranked = report.speakers.filter { keepIDs.contains($0.id) || $0.id == you?.id }
         return ranked.map { sp in
+            // Pace sets people apart even when everyone reads 100% calm.
             if sp.isYou {
-                let detail = sp.turnCount > 0
-                    ? "\(sp.chillScore)% · \(sp.turnCount) turn\(sp.turnCount == 1 ? "" : "s")"
-                    : "\(sp.chillScore)% · \(sp.dictationCount) take\(sp.dictationCount == 1 ? "" : "s")"
+                let detail: String
+                if let wpm = sp.wordsPerMinute {
+                    detail = "\(sp.chillScore)% · \(wpm) wpm"
+                } else if sp.turnCount > 0 {
+                    detail = "\(sp.chillScore)% · \(sp.turnCount) turn\(sp.turnCount == 1 ? "" : "s")"
+                } else {
+                    detail = "\(sp.chillScore)% · \(sp.dictationCount) take\(sp.dictationCount == 1 ? "" : "s")"
+                }
                 return Row(name: "You", detail: detail, isYou: true)
             }
             let calls = sp.meetingCount
             return Row(
                 name: displayName(sp.displayName),
-                detail: "\(sp.chillScore)% · \(calls) call\(calls == 1 ? "" : "s")",
+                detail: sp.wordsPerMinute.map { "\(sp.chillScore)% · \($0) wpm" }
+                    ?? "\(sp.chillScore)% · \(calls) call\(calls == 1 ? "" : "s")",
                 isYou: false
             )
         }
@@ -2574,8 +2735,8 @@ struct VibeExportSnapshot: View {
     /// Renders the card to an @2x bitmap via an offscreen `NSHostingView` (not `ImageRenderer`,
     /// which drops some effects). Shared by the Share button and tests.
     @MainActor
-    static func renderBitmap(report: VibeAnalytics.Report, date: Date = Date()) -> NSBitmapImageRep? {
-        let hosting = NSHostingView(rootView: VibeExportSnapshot(report: report, date: date))
+    static func renderBitmap(report: VibeAnalytics.Report, persona: VibePersona? = nil, date: Date = Date()) -> NSBitmapImageRep? {
+        let hosting = NSHostingView(rootView: VibeExportSnapshot(report: report, date: date, persona: persona))
         hosting.appearance = NSAppearance(named: .aqua)
         let fitting = hosting.fittingSize
         let size = NSSize(width: cardWidth, height: max(200, ceil(fitting.height)))

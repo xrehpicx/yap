@@ -98,8 +98,78 @@ final class VibeExportCardTests: XCTestCase {
         XCTAssertTrue(line.contains(" pts calmer than your circle average.") || line.contains(" pts livelier than your circle average."), line)
         XCTAssertFalse(line.contains(".."), line)
         XCTAssertFalse(line.contains(". —"), line)
+        XCTAssertLessThanOrEqual(line.components(separatedBy: "—").count - 1, 1, line)
         XCTAssertEqual(VibeExportSnapshot.footerLine(for: report), "8 moments · 1 meeting · 6 dictations")
         XCTAssertEqual(VibeExportSnapshot.issueLabel(for: now), "Dec 2026")
+    }
+
+    // MARK: Voice DNA + persona
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }
+
+    private func words(_ n: Int, _ w: String = "word") -> String { Array(repeating: w, count: n).joined(separator: " ") }
+
+    /// Everyone is 100% calm; only pace, turn length, and timing differ.
+    private func dnaReport() -> VibeAnalytics.Report {
+        let lines = [
+            "Actually the benchmark makes sense, let's ship the new build tonight.",
+            "Honestly the benchmark run looks solid, actually better than expected.",
+            "That makes sense to me, actually let's rerun the benchmark at noon.",
+            "Can we ship the release candidate before the demo tomorrow?",
+        ]
+        let history = (0..<8).map { i in
+            HistoryEntry(at: "2026-12-0\(i % 7 + 1)T07:3\(i % 3):00Z", text: lines[i % lines.count], raw: nil,
+                         audioSeconds: 4.2, transcribeMs: 40, delivery: "pasted", model: "fluid-speech-pro",
+                         emotion: "neutral", emotionScore: 0.9)
+        }
+        let meeting = MeetingTranscriptDocument(
+            id: "dna", title: "Sync", createdAt: "2026-12-08T07:00:00Z", status: .completed,
+            captureMode: .dualChannel, languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "S0", displayName: "Mayank", isYou: false),
+                MeetingSpeaker(id: "S1", displayName: "hitesh", isYou: false),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 8, text: words(20), channel: .mic, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 8, end: 18, text: words(24), channel: .system, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 18, end: 28, text: words(23), channel: .system, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "S1", speakerLabel: "hitesh", start: 28, end: 40, text: words(24), channel: .system, emotion: "neutral", emotionScore: 0.9),
+                MeetingSegment(speakerId: "S1", speakerLabel: "hitesh", start: 40, end: 52, text: words(22), channel: .system, emotion: "neutral", emotionScore: 0.9),
+            ]
+        )
+        return VibeAnalytics.buildReport(history: history, meetings: [meeting], now: now, calendar: utc)
+    }
+
+    func testCircleRowsShowWPMSoCalmSpeakersNoLongerTie() {
+        let rows = VibeExportSnapshot.circleRows(for: dnaReport())
+        XCTAssertEqual(rows.first { $0.name == "Mayank" }?.detail, "100% · 141 wpm")
+        XCTAssertEqual(rows.first { $0.name == "Hitesh" }?.detail, "100% · 115 wpm")
+        let you = rows.first { $0.isYou }
+        XCTAssertTrue(you?.detail.hasPrefix("100% · ") == true && you?.detail.hasSuffix(" wpm") == true, you?.detail ?? "")
+        XCTAssertEqual(Set(rows.map(\.detail)).count, rows.count, "every circle row should stand apart")
+    }
+
+    func testDNALineAndPersonaOverrideOnCard() {
+        let report = dnaReport()
+        let line = try? XCTUnwrap(VibeExportSnapshot.dnaLine(for: report))
+        let nbsp = "\u{00A0}"
+        XCTAssertEqual(line, ["153 wpm", "12 w/turn", "Peak 7:30a", "\u{201C}actually\u{201D}"]
+            .map { $0.replacingOccurrences(of: " ", with: nbsp) }.joined(separator: " · "))
+        XCTAssertEqual(report.voiceDNA.signaturePhrases.first, "actually") // not the one turn that repeats “word” 20×
+
+        XCTAssertEqual(VibeExportSnapshot.title(for: report), report.archetype.title)
+        XCTAssertNotEqual(report.archetype.title, "Zen Operator")
+        let persona = VibePersona(title: "Dawn Shipwright", tagline: "151 wpm before 8 AM — you ship while everyone else boots.", fingerprint: "f", generatedAt: "t")
+        XCTAssertEqual(VibeExportSnapshot.title(for: report, persona: persona), "Dawn Shipwright")
+        XCTAssertTrue(VibeExportSnapshot.descriptionLine(for: report, persona: persona).hasPrefix("151 wpm before 8 AM"))
+
+        let solo = VibeAnalytics.buildReport(history: [], meetings: [], now: now)
+        XCTAssertNil(VibeExportSnapshot.dnaLine(for: solo))
     }
 
     // MARK: Rendering
@@ -156,6 +226,25 @@ final class VibeExportCardTests: XCTestCase {
                let soloPNG = soloRep.representation(using: .png, properties: [:]) {
                 try soloPNG.write(to: URL(fileURLWithPath: "/tmp/yap-vibe-export-preview-solo.png"))
             }
+        }
+    }
+
+    @MainActor
+    func testRendersVoiceDNACardWithPersona() throws {
+        _ = NSApplication.shared
+        let report = dnaReport()
+        let persona = VibePersona(title: "Dawn Shipwright", tagline: "Crisp 7:30 AM bursts and a benchmark habit — you ship before the coffee cools.", fingerprint: "f", generatedAt: "t")
+        let plain = try XCTUnwrap(VibeExportSnapshot.renderBitmap(report: report, date: now))
+        let rep = try XCTUnwrap(VibeExportSnapshot.renderBitmap(report: report, persona: persona, date: now))
+        XCTAssertEqual(rep.pixelsWide, 1520)
+        XCTAssertLessThan(rep.pixelsHigh, 1000)
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let plainPNG = try XCTUnwrap(plain.representation(using: .png, properties: [:]))
+        XCTAssertNotEqual(png, plainPNG, "persona should change the rendered title")
+
+        if ProcessInfo.processInfo.environment["YAP_WRITE_PREVIEW"] == "1" {
+            try png.write(to: URL(fileURLWithPath: "/tmp/yap-vibe-export-preview-dna.png"))
+            try plainPNG.write(to: URL(fileURLWithPath: "/tmp/yap-vibe-export-preview-dna-fallback.png"))
         }
     }
 }

@@ -68,6 +68,9 @@ enum VibeAnalytics {
         let turnCount: Int
         let dictationCount: Int
         let distribution: MoodDistribution
+        /// Speaking pace from this speaker's meeting turns (≥ 0.8 s, ≥ 3 words); for You, combined
+        /// with dictations. Nil when there isn't enough timed speech yet.
+        var wordsPerMinute: Int? = nil
 
         var totalSamples: Int { distribution.total }
         var chillScore: Int { distribution.chillScore }
@@ -112,30 +115,30 @@ enum VibeAnalytics {
         var totalYourSamples: Int { yourOverall.total }
         var yourChillScore: Int { yourOverall.chillScore }
 
+        /// Your local speech fingerprint (pace, turn length, talk share, questions, peak hour, phrases).
+        var voiceDNA: VoiceDNA = .empty
+        /// Cached on-device LLM persona; when set it replaces the deterministic archetype on screen.
+        var persona: VibePersona? = nil
+
+        /// The persona when one is cached, otherwise the deterministic Voice DNA archetype.
+        var displayArchetype: (title: String, tagline: String) {
+            if let persona { return (persona.title, persona.tagline) }
+            return archetype
+        }
+
+        func applying(persona: VibePersona?) -> Report {
+            var copy = self
+            copy.persona = persona
+            return copy
+        }
+
+        /// Deterministic Voice DNA archetype (Mood × pace × turn style × talk share × questions × peak hour),
+        /// used until an on-device LLM persona is cached.
         var archetype: (title: String, tagline: String) {
             guard yourOverall.total > 0 else {
                 return ("No vibes yet", "Dictate or scan your meetings to unlock your mood profile.")
             }
-            let chill = yourOverall.chillScore
-            let upbeat = yourOverall.fraction(for: .happy) + yourOverall.fraction(for: .surprised)
-            let heated = yourOverall.fraction(for: .angry)
-            let reflective = yourOverall.fraction(for: .sad)
-            if heated >= 0.28 {
-                return ("Passionate Driver", "Direct, fired-up energy when pushing things across the line.")
-            }
-            if upbeat >= 0.38 {
-                return ("Upbeat Builder", "Warm, high-momentum energy across your takes and calls.")
-            }
-            if reflective >= 0.28 {
-                return ("Deep Thinker", "Measured, thoughtful cadence—you weigh ideas out loud.")
-            }
-            if chill >= 88 {
-                return ("Zen Operator", "Ice-cold composure. Almost nothing rattles your cadence.")
-            }
-            if chill >= 74 {
-                return ("Steady & Chill", "Grounded, calm delivery with bursts of energy when it counts.")
-            }
-            return ("Dynamic Communicator", "Balanced mix of calm focus and expressive moments.")
+            return VibeAnalytics.archetype(for: yourOverall, dna: voiceDNA)
         }
 
         /// Comparison of your chill score against other recurring speakers you meet with.
@@ -166,7 +169,9 @@ enum VibeAnalytics {
         /// Plain-text shareable summary for clipboard/social posts.
         var shareText: String {
             var lines: [String] = []
-            lines.append("My Yap Vibe Check — \(archetype.title) (\(yourChillScore)% chill)")
+            lines.append("My Yap Vibe Check — \(displayArchetype.title) (\(yourChillScore)% chill)")
+            let dnaLine = voiceDNA.stripItems(compact: false).joined(separator: " · ")
+            if !dnaLine.isEmpty { lines.append("• Voice DNA: \(dnaLine)") }
             if let comp = chillComparison {
                 lines.append("• \(comp.headline) (\(comp.detail))")
             }
@@ -202,6 +207,7 @@ enum VibeAnalytics {
         var yourDictations = MoodDistribution()
         var yourMeetings = MoodDistribution()
         var modelSet: Set<String> = []
+        var dna = VoiceDNABuilder(calendar: calendar)
 
         // Daily 14-day buckets (oldest -> newest)
         let dayFmt = DateFormatter()
@@ -227,9 +233,12 @@ enum VibeAnalytics {
             }
         }
 
-        // 1) Dictations across all ASR models (exclude takes Voice ID flagged as someone else)
+        // 1) Dictations across all ASR models (exclude takes Voice ID flagged as someone else).
+        //    Voice DNA reads every take of yours, tagged with a mood or not.
         for entry in history {
-            guard entry.isByMe, let mood = entry.parsedEmotion else { continue }
+            guard entry.isByMe else { continue }
+            dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date)
+            guard let mood = entry.parsedEmotion else { continue }
             yourOverall.add(mood)
             yourDictations.add(mood)
             if let m = entry.model, !m.isEmpty { modelSet.insert(m) }
@@ -251,142 +260,134 @@ enum VibeAnalytics {
         }
 
         var accum: [String: SpeakerAccum] = [:]
+        var paceBySpeaker: [String: PaceAccumulator] = [:]
         var taggedMeetingCount = 0
         var untaggedMeetingCount = 0
         let iso = ISO8601DateFormatter()
 
         for doc in meetings {
-            let taggedSegments = doc.segments.filter { !$0.isProvisional && $0.parsedEmotion != nil }
-            if taggedSegments.isEmpty {
-                let hasScannableTurn = doc.segments.contains { !$0.isProvisional && ($0.end - $0.start) >= 0.8 }
-                if hasScannableTurn { untaggedMeetingCount += 1 }
-                continue
-            }
-            taggedMeetingCount += 1
+            let finalSegments = doc.segments.filter { !$0.isProvisional }
             let meetingDate = iso.date(from: doc.createdAt)
-            let dayKey = meetingDate.map { dayFmt.string(from: $0) }
-
             let youSpeakerIDs = Set(doc.speakers.filter(\.isYou).map(\.id))
 
-            for seg in taggedSegments {
-                guard let mood = seg.parsedEmotion else { continue }
+            func identity(_ seg: MeetingSegment) -> (key: String, name: String, isYou: Bool) {
                 let rawResolved = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
                 let matchesSelfProfile = !normalizedYouAliases.isEmpty && normalizedYouAliases.contains(rawResolved.lowercased())
                 let isYou = seg.speakerId == "YOU" || seg.channel == .mic || youSpeakerIDs.contains(seg.speakerId) || matchesSelfProfile
                 let resolved = isYou ? "You" : rawResolved
                 let cleanName = resolved.isEmpty ? "Speaker" : resolved
-                let key = isYou ? "__you__" : cleanName.lowercased()
+                return (isYou ? "__you__" : cleanName.lowercased(), cleanName, isYou)
+            }
 
-                if isYou {
+            // Voice DNA + per-speaker pace read every finalized turn, mood-tagged or not.
+            var durationBySpeaker: [String: Double] = [:]
+            for seg in finalSegments {
+                let who = identity(seg)
+                let duration = max(0, seg.end - seg.start)
+                durationBySpeaker[who.isYou ? "__you__" : "id:\(seg.speakerId)", default: 0] += duration
+                paceBySpeaker[who.key, default: PaceAccumulator()].add(words: VoiceDNABuilder.wordCount(seg.text), seconds: duration)
+                if who.isYou {
+                    dna.addTurn(
+                        text: seg.text,
+                        seconds: duration,
+                        at: meetingDate.map { $0.addingTimeInterval(seg.start) },
+                        includeInPace: false
+                    )
+                }
+            }
+            dna.addMeeting(durationBySpeaker: durationBySpeaker)
+
+            let taggedSegments = finalSegments.filter { $0.parsedEmotion != nil }
+            if taggedSegments.isEmpty {
+                let hasScannableTurn = finalSegments.contains { ($0.end - $0.start) >= 0.8 }
+                if hasScannableTurn { untaggedMeetingCount += 1 }
+                continue
+            }
+            taggedMeetingCount += 1
+            let dayKey = meetingDate.map { dayFmt.string(from: $0) }
+
+            for seg in taggedSegments {
+                guard let mood = seg.parsedEmotion else { continue }
+                let who = identity(seg)
+
+                if who.isYou {
                     yourOverall.add(mood)
                     yourMeetings.add(mood)
                     if let dayKey, dailyMap[dayKey] != nil {
                         dailyMap[dayKey]?.add(mood)
                     }
-                } else if isUnlabeledSpeakerName(resolved) {
+                } else if isUnlabeledSpeakerName(who.name) {
                     continue
                 }
 
-                var entry = accum[key] ?? SpeakerAccum(displayName: cleanName, isYou: isYou)
-                if !isYou, let first = cleanName.first, first.isUppercase,
+                var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name, isYou: who.isYou)
+                if !who.isYou, let first = who.name.first, first.isUppercase,
                    let existingFirst = entry.displayName.first, !existingFirst.isUppercase
                 {
-                    entry.displayName = cleanName
+                    entry.displayName = who.name
                 }
                 entry.meetingIDs.insert(doc.id)
                 entry.turnCount += 1
                 entry.dist.add(mood)
-                accum[key] = entry
+                accum[who.key] = entry
             }
         }
 
+        // Your pace blends dictations with your meeting turns.
+        if let youPace = paceBySpeaker["__you__"] { dna.mergeMeetingPace(youPace) }
+        let voiceDNA = dna.build()
+
+        var rows: [SpeakerVibe] = []
         // Include "You" in the speaker leaderboard with combined dictation + meeting samples.
+        let youMeetings = accum.removeValue(forKey: "__you__")
         if yourOverall.total > 0 {
-            let youMeetings = accum["__you__"]
-            let youRow = SpeakerVibe(
+            rows.append(SpeakerVibe(
                 id: "__you__",
                 displayName: "You",
                 isYou: true,
                 meetingCount: youMeetings?.meetingIDs.count ?? 0,
                 turnCount: youMeetings?.turnCount ?? 0,
                 dictationCount: yourDictations.total,
-                distribution: yourOverall
-            )
-            accum.removeValue(forKey: "__you__")
-
-            var rows: [SpeakerVibe] = [youRow]
-            for (k, v) in accum where v.dist.total > 0 {
-                rows.append(
-                    SpeakerVibe(
-                        id: k,
-                        displayName: v.displayName,
-                        isYou: false,
-                        meetingCount: v.meetingIDs.count,
-                        turnCount: v.turnCount,
-                        dictationCount: 0,
-                        distribution: v.dist
-                    )
-                )
-            }
-            rows.sort { a, b in
-                if a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
-                if a.totalSamples != b.totalSamples { return a.totalSamples > b.totalSamples }
-                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
-            }
-
-            let awards = computeAwards(from: rows)
-            let timeline = dayKeys.compactMap { key -> DailyPoint? in
-                guard let d = dayDates[key], let dist = dailyMap[key] else { return nil }
-                return DailyPoint(id: key, date: d, shortLabel: shortFmt.string(from: d), distribution: dist)
-            }
-
-            return Report(
-                yourOverall: yourOverall,
-                yourDictations: yourDictations,
-                yourMeetings: yourMeetings,
-                modelsObserved: modelSet.sorted(),
-                speakers: rows,
-                awards: awards,
-                timeline: timeline,
-                taggedMeetingCount: taggedMeetingCount,
-                untaggedMeetingCount: untaggedMeetingCount
-            )
-        } else {
-            var rows: [SpeakerVibe] = []
-            for (k, v) in accum where v.dist.total > 0 {
-                rows.append(
-                    SpeakerVibe(
-                        id: k,
-                        displayName: v.displayName,
-                        isYou: false,
-                        meetingCount: v.meetingIDs.count,
-                        turnCount: v.turnCount,
-                        dictationCount: 0,
-                        distribution: v.dist
-                    )
-                )
-            }
-            rows.sort { a, b in
-                if a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
-                return a.totalSamples > b.totalSamples
-            }
-            let awards = computeAwards(from: rows)
-            let timeline = dayKeys.compactMap { key -> DailyPoint? in
-                guard let d = dayDates[key], let dist = dailyMap[key] else { return nil }
-                return DailyPoint(id: key, date: d, shortLabel: shortFmt.string(from: d), distribution: dist)
-            }
-            return Report(
-                yourOverall: yourOverall,
-                yourDictations: yourDictations,
-                yourMeetings: yourMeetings,
-                modelsObserved: modelSet.sorted(),
-                speakers: rows,
-                awards: awards,
-                timeline: timeline,
-                taggedMeetingCount: taggedMeetingCount,
-                untaggedMeetingCount: untaggedMeetingCount
-            )
+                distribution: yourOverall,
+                wordsPerMinute: voiceDNA.wordsPerMinute
+            ))
         }
+        for (k, v) in accum where v.dist.total > 0 {
+            rows.append(SpeakerVibe(
+                id: k,
+                displayName: v.displayName,
+                isYou: false,
+                meetingCount: v.meetingIDs.count,
+                turnCount: v.turnCount,
+                dictationCount: 0,
+                distribution: v.dist,
+                wordsPerMinute: paceBySpeaker[k]?.wordsPerMinute
+            ))
+        }
+        rows.sort { a, b in
+            if a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
+            if a.totalSamples != b.totalSamples { return a.totalSamples > b.totalSamples }
+            return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+        }
+
+        let awards = computeAwards(from: rows)
+        let timeline = dayKeys.compactMap { key -> DailyPoint? in
+            guard let d = dayDates[key], let dist = dailyMap[key] else { return nil }
+            return DailyPoint(id: key, date: d, shortLabel: shortFmt.string(from: d), distribution: dist)
+        }
+
+        return Report(
+            yourOverall: yourOverall,
+            yourDictations: yourDictations,
+            yourMeetings: yourMeetings,
+            modelsObserved: modelSet.sorted(),
+            speakers: rows,
+            awards: awards,
+            timeline: timeline,
+            taggedMeetingCount: taggedMeetingCount,
+            untaggedMeetingCount: untaggedMeetingCount,
+            voiceDNA: voiceDNA
+        )
     }
 
     private static func computeAwards(from rows: [SpeakerVibe]) -> [Award] {
@@ -470,5 +471,417 @@ enum VibeAnalytics {
         if genericExact.contains(trimmed) { return true }
         let pattern = #"^(?:(?:speaker|spk|participant|guest|remote|unknown)[\s_\-#]*[a-z0-9]+|s\d+)$"#
         return trimmed.range(of: pattern, options: .regularExpression) != nil
+    }
+}
+
+// MARK: - Voice DNA (pace, turn style, talk share, questions, peak hour, signature phrases)
+
+extension VibeAnalytics {
+    /// A local, text-and-timing fingerprint of how you speak. SenseVoice tags almost all calm speech
+    /// as neutral, so this is what actually tells two "99% chill" people apart.
+    struct VoiceDNA: Equatable, Sendable {
+        var wordsPerMinute: Int?
+        var avgWordsPerTurn: Int?
+        var meetingTalkSharePercent: Int?
+        var questionRatePercent: Int?
+        var peakHour: Int?
+        /// Typical start time inside your peak hour, e.g. "7:30 AM".
+        var peakTimeLabel: String?
+        /// "Early Bird", "Midday Sprinter", "Afternoon Closer", or "Night Owl".
+        var peakWindowLabel: String?
+        var signaturePhrases: [String] = []
+        /// Short clean sentences from your recent speech (only ever sent to the on-device LLM).
+        var sampleSnippets: [String] = []
+        var turnCount: Int = 0
+
+        static let empty = VoiceDNA()
+
+        var isEmpty: Bool {
+            wordsPerMinute == nil && avgWordsPerTurn == nil && meetingTalkSharePercent == nil
+                && questionRatePercent == nil && peakHour == nil && signaturePhrases.isEmpty
+        }
+
+        /// "Snappy bursts" (< 14 words), "Conversational" (14–27), or "Storyteller" (≥ 28).
+        var turnStyleLabel: String? {
+            guard let n = avgWordsPerTurn else { return nil }
+            if n < 14 { return "Snappy bursts" }
+            if n < 28 { return "Conversational" }
+            return "Storyteller"
+        }
+
+        /// "Quiet anchor" (< 30%), "Balanced" (30–48%), or "Room driver" (> 48%).
+        var talkShareLabel: String? {
+            guard let p = meetingTalkSharePercent else { return nil }
+            if p < 30 { return "Quiet anchor" }
+            if p <= 48 { return "Balanced" }
+            return "Room driver"
+        }
+
+        /// Only the metrics we actually have, e.g. `158 wpm · 14 words/turn · 38% talk share · Peak 7:30 AM · “actually”`.
+        func stripItems(compact: Bool) -> [String] {
+            var items: [String] = []
+            if let wpm = wordsPerMinute { items.append("\(wpm) wpm") }
+            if let n = avgWordsPerTurn { items.append(compact ? "\(n) w/turn" : "\(n) words/turn") }
+            if let share = meetingTalkSharePercent { items.append(compact ? "\(share)% talk" : "\(share)% talk share") }
+            if let q = questionRatePercent, q >= 10 { items.append(compact ? "\(q)% Qs" : "\(q)% questions") }
+            if let hour = peakHour {
+                let label = compact ? VibeAnalytics.compactClockLabel(hour: hour, from: peakTimeLabel) : (peakTimeLabel ?? VibeAnalytics.clockLabel(hour: hour, minute: 0))
+                items.append("Peak \(label)")
+            }
+            if let phrase = signaturePhrases.first { items.append("\u{201C}\(phrase)\u{201D}") }
+            return items
+        }
+    }
+
+    /// Duration-weighted pace accumulator for timed turns (≥ 0.8 s and ≥ 3 words; per-turn WPM clamped to 40…280).
+    struct PaceAccumulator: Equatable, Sendable {
+        var weightedWPM: Double = 0
+        var seconds: Double = 0
+
+        mutating func add(words: Int, seconds duration: Double?) {
+            guard let duration, duration >= 0.8, words >= 3 else { return }
+            let wpm = min(280, max(40, Double(words) / (duration / 60.0)))
+            weightedWPM += wpm * duration
+            seconds += duration
+        }
+
+        mutating func merge(_ other: PaceAccumulator) {
+            weightedWPM += other.weightedWPM
+            seconds += other.seconds
+        }
+
+        var wordsPerMinute: Int? {
+            guard seconds > 0 else { return nil }
+            return Int((weightedWPM / seconds).rounded())
+        }
+    }
+
+    struct VoiceDNABuilder {
+        let calendar: Calendar
+        private var pace = PaceAccumulator()
+        private var turns = 0
+        private var words = 0
+        private var questionEligible = 0
+        private var questions = 0
+        private var yourMeetingSeconds: Double = 0
+        private var allMeetingSeconds: Double = 0
+        private var hourCounts: [Int: Int] = [:]
+        private var minutesByHour: [Int: [Int]] = [:]
+        private var corpus: [[String]] = []
+        private var snippetCandidates: [(date: Date?, text: String)] = []
+
+        init(calendar: Calendar) { self.calendar = calendar }
+
+        mutating func addTurn(text: String, seconds: Double?, at date: Date?, includeInPace: Bool = true) {
+            let tokens = Self.tokens(text)
+            let count = Self.wordCount(text)
+            guard count > 0 else { return }
+            turns += 1
+            words += count
+            if includeInPace { pace.add(words: count, seconds: seconds) }
+            if count >= 3 {
+                questionEligible += 1
+                if Self.isQuestion(text) { questions += 1 }
+            }
+            if let date {
+                let comps = calendar.dateComponents([.hour, .minute], from: date)
+                if let h = comps.hour {
+                    hourCounts[h, default: 0] += 1
+                    minutesByHour[h, default: []].append(comps.minute ?? 0)
+                }
+            }
+            corpus.append(tokens)
+            for sentence in Self.sentences(text) {
+                snippetCandidates.append((date, sentence))
+            }
+        }
+
+        mutating func mergeMeetingPace(_ meetingPace: PaceAccumulator) {
+            pace.merge(meetingPace)
+        }
+
+        /// Counts a meeting toward talk share when ≥ 2 speakers (including you) spoke ≥ 15 s in total.
+        mutating func addMeeting(durationBySpeaker: [String: Double]) {
+            let spoken = durationBySpeaker.filter { $0.value > 0 }
+            guard spoken.count >= 2, let yours = spoken["__you__"] else { return }
+            let total = spoken.values.reduce(0, +)
+            guard total >= 15 else { return }
+            yourMeetingSeconds += yours
+            allMeetingSeconds += total
+        }
+
+        func build() -> VoiceDNA {
+            var dna = VoiceDNA()
+            dna.turnCount = turns
+            dna.wordsPerMinute = pace.wordsPerMinute
+            if turns >= 3 {
+                dna.avgWordsPerTurn = Int((Double(words) / Double(turns)).rounded())
+            }
+            if allMeetingSeconds > 0 {
+                dna.meetingTalkSharePercent = Int((yourMeetingSeconds / allMeetingSeconds * 100).rounded())
+            }
+            if questionEligible >= 3 {
+                dna.questionRatePercent = Int((Double(questions) / Double(questionEligible) * 100).rounded())
+            }
+            let timed = hourCounts.values.reduce(0, +)
+            if timed >= 3, let peak = hourCounts.max(by: { a, b in a.value == b.value ? a.key > b.key : a.value < b.value })?.key {
+                dna.peakHour = peak
+                let minutes = minutesByHour[peak] ?? [0]
+                let avg = Double(minutes.reduce(0, +)) / Double(max(1, minutes.count))
+                let quarter = min(45, Int((avg / 15).rounded()) * 15)
+                dna.peakTimeLabel = VibeAnalytics.clockLabel(hour: peak, minute: quarter)
+                dna.peakWindowLabel = VibeAnalytics.peakWindowLabel(hour: peak)
+            }
+            dna.signaturePhrases = VibeAnalytics.signaturePhrases(in: corpus)
+            dna.sampleSnippets = Self.pickSnippets(snippetCandidates)
+            return dna
+        }
+
+        // MARK: Text helpers
+
+        static func normalized(_ text: String) -> String {
+            text.lowercased()
+                .replacingOccurrences(of: "\u{2019}", with: "'")
+                .replacingOccurrences(of: "\u{2018}", with: "'")
+        }
+
+        static func tokens(_ text: String) -> [String] {
+            normalized(text)
+                .split { !($0.isLetter || $0.isNumber || $0 == "'") }
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
+                .filter { !$0.isEmpty }
+        }
+
+        static func wordCount(_ text: String) -> Int {
+            text.split(whereSeparator: \.isWhitespace).filter { $0.contains { $0.isLetter || $0.isNumber } }.count
+        }
+
+        private static let questionOpeners = [
+            "how ", "why ", "what ", "can we", "should we", "do you", "is it", "could we",
+        ]
+
+        static func isQuestion(_ text: String) -> Bool {
+            let t = normalized(text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasSuffix("?") { return true }
+            return questionOpeners.contains { t.hasPrefix($0) }
+        }
+
+        static func sentences(_ text: String) -> [String] {
+            var out: [String] = []
+            var current = ""
+            for ch in text {
+                current.append(ch)
+                if ".!?".contains(ch) {
+                    out.append(current)
+                    current = ""
+                }
+            }
+            out.append(current)
+            return out.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+                .filter { s in
+                    (35...110).contains(s.count) && wordCount(s) >= 5 && s.first.map { $0.isLetter || $0.isNumber } == true
+                }
+        }
+
+        static func pickSnippets(_ candidates: [(date: Date?, text: String)], limit: Int = 6) -> [String] {
+            let ordered = candidates.enumerated().sorted { a, b in
+                switch (a.element.date, b.element.date) {
+                case let (da?, db?) where da != db: return da > db
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return a.offset < b.offset
+                }
+            }
+            var seen: Set<String> = []
+            var out: [String] = []
+            for item in ordered {
+                let key = item.element.text.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                out.append(item.element.text)
+                if out.count == limit { break }
+            }
+            return out
+        }
+    }
+
+    // MARK: Signature phrases
+
+    static let signatureBigrams: [String] = [
+        "makes sense", "right now", "let's see", "i think", "kind of", "for sure", "fair enough",
+        "by the way", "sort of", "i mean", "you know what", "to be honest", "at the end of the day",
+        "let's go", "sounds good", "no worries", "the thing is", "at this point", "in terms of",
+        "that said", "game changer", "low key", "high level", "real quick", "let's do it", "end to end",
+    ]
+
+    /// Conversational verbal tics that are characteristic when frequent.
+    static let signatureTics: Set<String> = [
+        "actually", "basically", "literally", "honestly", "probably", "definitely", "totally",
+        "seriously", "obviously", "essentially", "super", "awesome", "perfect", "exactly",
+        "absolutely", "anyway", "alright", "interesting", "amazing", "crazy", "insane", "solid",
+    ]
+
+    static let signatureStopWords: Set<String> = [
+        "the", "and", "that", "this", "have", "with", "from", "just", "like", "yeah", "okay", "you", "your",
+        "are", "was", "were", "for", "not", "but", "what", "can", "will", "get", "got", "one", "all", "out",
+        "some", "would", "there", "their", "about", "into", "more", "very", "also", "then", "than", "when",
+        "where", "which", "they", "them", "been", "being", "here", "still", "going", "know", "want", "need",
+        "make", "take", "good", "well", "really", "thing", "things", "something", "anything", "because",
+        // pronouns, articles, prepositions, auxiliaries, fillers
+        "a", "an", "i", "me", "my", "mine", "we", "us", "our", "ours", "he", "him", "his", "she", "her", "hers",
+        "it", "its", "it's", "they're", "we're", "you're", "i'm", "i've", "i'll", "i'd", "don't", "didn't",
+        "doesn't", "isn't", "aren't", "wasn't", "can't", "won't", "that's", "there's", "let's", "what's",
+        "is", "am", "be", "do", "does", "did", "done", "has", "had", "having", "should", "could", "might",
+        "must", "shall", "may", "of", "to", "in", "on", "at", "by", "as", "or", "if", "so", "no", "yes",
+        "up", "down", "over", "under", "after", "before", "again", "once", "only", "own", "same", "such",
+        "too", "these", "those", "who", "whom", "whose", "why", "how", "each", "every", "both", "few",
+        "most", "other", "any", "many", "much", "even", "now", "just", "back", "through", "while",
+        "during", "without", "within", "between", "against", "around", "across", "along", "upon",
+        "said", "says", "say", "see", "look", "come", "came", "goes", "went", "gonna", "wanna", "gotta",
+        "think", "mean", "right", "sure", "kind", "sort", "lot", "lots", "um", "uh", "hmm", "oh", "ah",
+        "hey", "okay", "ok", "yep", "nope", "maybe", "like", "already", "always", "never", "ever", "else",
+        "able", "made", "makes", "making", "doing", "done", "using", "use", "used", "put", "let", "able",
+        "first", "next", "last", "new", "old", "way", "time", "times", "today", "tomorrow", "yesterday",
+        "someone", "everyone", "anyone", "everything", "nothing", "somewhere", "stuff", "bit", "little",
+        "please", "thanks", "thank", "yeah", "yea", "basically_", "whatever", "though", "although",
+    ]
+
+    /// Top 1–3 phrases/words you lean on (in ≥ 3 separate turns). Curated conversational bigrams and tics
+    /// rank above high-frequency content words; stop words and pronouns never qualify.
+    static func signaturePhrases(in corpus: [[String]], limit: Int = 3) -> [String] {
+        var counts: [String: Double] = [:]
+        var raw: [String: Int] = [:]
+        let phraseTokens = signatureBigrams.map { $0.split(separator: " ").map(String.init) }
+
+        // Counted once per turn, so one rambling take can't masquerade as a habit.
+        for tokens in corpus where !tokens.isEmpty {
+            var seen: Set<String> = []
+            for (phrase, parts) in zip(signatureBigrams, phraseTokens) where tokens.count >= parts.count {
+                for i in 0...(tokens.count - parts.count) where Array(tokens[i..<(i + parts.count)]) == parts {
+                    seen.insert(phrase)
+                    break
+                }
+            }
+            for t in tokens {
+                if signatureTics.contains(t) {
+                    seen.insert(t)
+                } else if t.count >= 4, !t.contains("'"), t.allSatisfy(\.isLetter), !signatureStopWords.contains(t) {
+                    seen.insert(t)
+                }
+            }
+            for key in seen { raw[key, default: 0] += 1 }
+        }
+
+        for (key, n) in raw where n >= 3 {
+            let weight: Double
+            if key.contains(" ") { weight = 1.6 } else if signatureTics.contains(key) { weight = 1.4 } else { weight = 1.0 }
+            counts[key] = Double(n) * weight
+        }
+
+        var out: [String] = []
+        for (key, _) in counts.sorted(by: { a, b in a.value == b.value ? a.key < b.key : a.value > b.value }) {
+            // Skip words already covered by a chosen phrase ("sense" after "makes sense").
+            if out.contains(where: { $0.split(separator: " ").contains(Substring(key)) || key.split(separator: " ").contains(Substring($0)) }) {
+                continue
+            }
+            out.append(key)
+            if out.count == limit { break }
+        }
+        return out
+    }
+
+    // MARK: Peak hour labels
+
+    static func peakWindowLabel(hour: Int) -> String {
+        switch hour {
+        case 5..<10: return "Early Bird"
+        case 10..<14: return "Midday Sprinter"
+        case 14..<19: return "Afternoon Closer"
+        default: return "Night Owl"
+        }
+    }
+
+    /// "7:30 AM", "12 PM", "9:15 PM".
+    static func clockLabel(hour: Int, minute: Int) -> String {
+        let h12 = hour % 12 == 0 ? 12 : hour % 12
+        let suffix = hour < 12 ? "AM" : "PM"
+        return minute == 0 ? "\(h12) \(suffix)" : "\(h12):\(String(format: "%02d", minute)) \(suffix)"
+    }
+
+    /// "7:30a" from "7:30 AM" (falls back to the hour).
+    static func compactClockLabel(hour: Int, from label: String?) -> String {
+        let full = label ?? clockLabel(hour: hour, minute: 0)
+        return full.replacingOccurrences(of: " AM", with: "a").replacingOccurrences(of: " PM", with: "p")
+    }
+
+    // MARK: Archetypes (Mood × Voice DNA)
+
+    /// 14 deterministic archetypes. Taglines quote your real numbers so the fallback still feels yours.
+    static func archetype(for mood: MoodDistribution, dna: VoiceDNA) -> (title: String, tagline: String) {
+        let chill = mood.chillScore
+        let upbeat = mood.fraction(for: .happy) + mood.fraction(for: .surprised)
+        let heated = mood.fraction(for: .angry)
+        let reflective = mood.fraction(for: .sad)
+        let wpm = dna.wordsPerMinute
+        let turn = dna.avgWordsPerTurn
+        let share = dna.meetingTalkSharePercent
+        let qRate = dna.questionRatePercent
+        let peak = dna.peakHour
+        let peakLabel = dna.peakTimeLabel ?? peak.map { clockLabel(hour: $0, minute: 0) }
+
+        if heated >= 0.28 {
+            let pace = wpm.map { "\($0) wpm of " } ?? ""
+            return ("Passionate Driver", "\(pace)fired-up conviction — you push things across the line.".capitalizedFirst)
+        }
+        if upbeat >= 0.38 {
+            let pace = wpm.map { " at \($0) wpm" } ?? ""
+            return ("Upbeat Catalyst", "Warm, high-momentum energy\(pace) — you lift every take and call.")
+        }
+        if reflective >= 0.28 {
+            let len = turn.map { "\($0)-word turns, " } ?? ""
+            return ("Deep Thinker", "\(len)measured cadence — you weigh ideas out loud.".capitalizedFirst)
+        }
+        if let wpm, wpm >= 155, (turn ?? 0) <= 22, chill >= 80 {
+            return ("Rapid-Fire Builder", "\(wpm) wpm crisp bursts with zero panic — sharp, concise, and unflappable.")
+        }
+        if let qRate, qRate >= 22 {
+            return ("Socratic Explorer", "\(qRate)% of your turns are questions — you steer the room by asking.")
+        }
+        if let share, share >= 48, chill >= 82 {
+            return ("Room Anchor", "You hold \(share)% of the airtime and keep every room steady.")
+        }
+        if let share, share < 30, chill >= 85 {
+            return ("Quiet Closer", "Just \(share)% of the airtime — then you land the point that matters.")
+        }
+        if let turn, turn >= 28 {
+            return ("Deep Storyteller", "\(turn)-word turns that build a whole arc — you think in stories.")
+        }
+        if let turn, turn <= 12, chill >= 85 {
+            return ("Crisp Minimalist", "\(turn) words a turn, zero filler — you say it once and move on.")
+        }
+        if let peak, peak >= 20 || peak < 5 {
+            return ("Night-Owl Architect", "Sharpest around \(peakLabel ?? "late") — you build while the world winds down.")
+        }
+        if let peak, (5..<10).contains(peak), (turn ?? 0) <= 20 {
+            return ("Dawn Sprinter", "Peak voice at \(peakLabel ?? "dawn") — crisp, early, and already moving.")
+        }
+        if let wpm, wpm <= 115, chill >= 85 {
+            return ("Measured Narrator", "Unhurried \(wpm) wpm with calm control — every word lands on purpose.")
+        }
+        if chill >= 74 {
+            var bits: [String] = []
+            if let wpm { bits.append("\(wpm) wpm") }
+            if let turn { bits.append("\(turn)-word turns") }
+            let lead = bits.isEmpty ? "Grounded, calm delivery" : "Calm " + bits.joined(separator: ", ")
+            return ("Steady Strategist", "\(lead) — deliberate and hard to rattle.")
+        }
+        let pace = wpm.map { "\($0) wpm, " } ?? ""
+        return ("Dynamic Communicator", "\(pace)a live mix of calm focus and expressive moments.".capitalizedFirst)
+    }
+}
+
+private extension String {
+    var capitalizedFirst: String {
+        guard let first else { return self }
+        return first.uppercased() + dropFirst()
     }
 }
