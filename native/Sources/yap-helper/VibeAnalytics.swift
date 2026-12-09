@@ -6,57 +6,108 @@ import Foundation
 /// and their finalized meetings to build personal chill stats, a 14-day mood graph,
 /// "You vs. everyone you talk to" comparisons, and a meeting speaker vibe leaderboard.
 enum VibeAnalytics {
+    /// Solo dictation carries a strong calm baseline (people speak flatter to a text cursor than
+    /// in live conversation). Calm dictations are weighted at 0.25× while expressive dictations
+    /// keep full 1.0× weight so genuine vocal energy isn't drowned out by routine calm takes.
+    static let dictationCalmWeight: Double = 0.25
+    /// When you also have meeting turns, solo dictations contribute at most this multiple of your
+    /// meeting turn weight (with a floor of 5.0 while meetings are sparse) so high dictation volume
+    /// never overwhelms live human conversations.
+    static let maxDictationToMeetingWeightRatio: Double = 0.5
+    /// Minimum SenseVoice neutral confidence to count as Calm; ignores legacy low-confidence
+    /// neutral fallthrough tags (`emotionScore < 0.35`) written before tagger calibration.
+    static let minNeutralConfidence: Double = 0.35
+
     struct MoodDistribution: Equatable, Sendable {
         var counts: [MeetingEmotion: Int] = [:]
+        /// Statistical weights per mood; when empty, falls back to exact raw `counts`.
+        var weights: [MeetingEmotion: Double] = [:]
 
         var total: Int { counts.values.reduce(0, +) }
+        var effectiveTotal: Double {
+            weights.isEmpty ? Double(total) : weights.values.reduce(0, +)
+        }
 
         func count(for mood: MeetingEmotion) -> Int { counts[mood] ?? 0 }
 
+        func effectiveWeight(for mood: MeetingEmotion) -> Double {
+            weights.isEmpty ? Double(count(for: mood)) : (weights[mood] ?? 0)
+        }
+
         func fraction(for mood: MeetingEmotion) -> Double {
-            guard total > 0 else { return 0 }
-            return Double(count(for: mood)) / Double(total)
+            let denom = effectiveTotal
+            guard denom > 0 else { return 0 }
+            return effectiveWeight(for: mood) / denom
         }
 
         /// Weighted calmness/chill score (0–100):
         /// Calm = 1.0, Upbeat = 0.85, Reflective = 0.65, Excited = 0.55, Heated = 0.0.
         var chillScore: Int {
-            guard total > 0 else { return 0 }
+            let denom = effectiveTotal
+            guard denom > 0 else { return 0 }
             let weighted =
-                Double(count(for: .neutral)) * 1.0
-                + Double(count(for: .happy)) * 0.85
-                + Double(count(for: .sad)) * 0.65
-                + Double(count(for: .surprised)) * 0.55
-                + Double(count(for: .angry)) * 0.0
-            return Int(((weighted / Double(total)) * 100.0).rounded())
+                effectiveWeight(for: .neutral) * 1.0
+                + effectiveWeight(for: .happy) * 0.85
+                + effectiveWeight(for: .sad) * 0.65
+                + effectiveWeight(for: .surprised) * 0.55
+                + effectiveWeight(for: .angry) * 0.0
+            return Int(((weighted / denom) * 100.0).rounded())
         }
 
         var upbeatEnergyScore: Int {
-            guard total > 0 else { return 0 }
-            let n = count(for: .happy) + count(for: .surprised)
-            return Int(((Double(n) / Double(total)) * 100.0).rounded())
+            let denom = effectiveTotal
+            guard denom > 0 else { return 0 }
+            let n = effectiveWeight(for: .happy) + effectiveWeight(for: .surprised)
+            return Int(((n / denom) * 100.0).rounded())
         }
 
         var intensityScore: Int {
-            guard total > 0 else { return 0 }
+            let denom = effectiveTotal
+            guard denom > 0 else { return 0 }
             let weighted =
-                Double(count(for: .angry)) * 1.0
-                + Double(count(for: .surprised)) * 0.45
-                + Double(count(for: .sad)) * 0.35
-            return Int(((weighted / Double(total)) * 100.0).rounded())
+                effectiveWeight(for: .angry) * 1.0
+                + effectiveWeight(for: .surprised) * 0.45
+                + effectiveWeight(for: .sad) * 0.35
+            return Int(((weighted / denom) * 100.0).rounded())
         }
 
         var dominantMood: MeetingEmotion {
             let order: [MeetingEmotion] = [.neutral, .happy, .surprised, .sad, .angry]
             return order.max { a, b in
-                let ca = count(for: a)
-                let cb = count(for: b)
-                return ca == cb ? false : ca < cb
+                let wa = effectiveWeight(for: a)
+                let wb = effectiveWeight(for: b)
+                return wa == wb ? false : wa < wb
             } ?? .neutral
         }
 
-        mutating func add(_ mood: MeetingEmotion) {
+        mutating func add(_ mood: MeetingEmotion, weight: Double = 1.0) {
+            let w = max(0, weight)
+            let useWeights = !weights.isEmpty || w != 1.0
+            if useWeights && weights.isEmpty {
+                for (k, v) in counts { weights[k] = Double(v) }
+            }
             counts[mood, default: 0] += 1
+            if useWeights {
+                weights[mood, default: 0] += w
+            }
+        }
+
+        /// Merges raw moment counts and scaled statistical weights from `other`.
+        mutating func merge(_ other: MoodDistribution, weightScale: Double = 1.0) {
+            let scale = max(0, weightScale)
+            let needsWeights = !weights.isEmpty || !other.weights.isEmpty || scale != 1.0
+            if needsWeights && weights.isEmpty {
+                for (k, v) in counts { weights[k] = Double(v) }
+            }
+            for (k, v) in other.counts {
+                counts[k, default: 0] += v
+            }
+            if needsWeights {
+                for mood in MeetingEmotion.allCases {
+                    let w = other.effectiveWeight(for: mood) * scale
+                    if w > 0 { weights[mood, default: 0] += w }
+                }
+            }
         }
     }
 
@@ -115,6 +166,17 @@ enum VibeAnalytics {
         var totalYourSamples: Int { yourOverall.total }
         var yourChillScore: Int { yourOverall.chillScore }
 
+        /// Apples-to-apples chill score used when comparing you against other speakers in meetings:
+        /// uses your meeting turns once you have ≥ 2, so solo dictations never pad your circle rank.
+        var circleChillScore: Int {
+            yourMeetings.total >= 2 ? yourMeetings.chillScore : yourOverall.chillScore
+        }
+
+        /// True when Your Circle compares your meeting voice directly against other meeting speakers.
+        var comparesMeetingsApplesToApples: Bool {
+            yourDictations.total > 0 && yourMeetings.total >= 2
+        }
+
         /// Your local speech fingerprint (pace, turn length, talk share, questions, peak hour, phrases).
         var voiceDNA: VoiceDNA = .empty
         /// Cached on-device LLM persona; when set it replaces the deterministic archetype on screen.
@@ -142,11 +204,12 @@ enum VibeAnalytics {
         }
 
         /// Comparison of your chill score against other recurring speakers you meet with.
+        /// Uses your meeting turns (when ≥ 2) so solo dictation's calm bias doesn't skew the comparison.
         var chillComparison: (headline: String, detail: String)? {
             guard yourOverall.total > 0 else { return nil }
             let others = speakers.filter { !$0.isYou && $0.totalSamples >= 2 }
             guard !others.isEmpty else { return nil }
-            let myChill = yourOverall.chillScore
+            let myChill = circleChillScore
             let calmerThan = others.filter { myChill > $0.chillScore }.count
             let avgOthers = Int((Double(others.map(\.chillScore).reduce(0, +)) / Double(others.count)).rounded())
             let diff = myChill - avgOthers
@@ -163,7 +226,8 @@ enum VibeAnalytics {
             let deltaText = diff == 0
                 ? "same chill score as the \(avgOthers)% group average"
                 : (diff > 0 ? "+\(diff) pts calmer than the \(avgOthers)% group average" : "\(diff) pts vs. the \(avgOthers)% group average")
-            return (headline, "You're \(myChill)% chill (\(deltaText)).")
+            let lead = comparesMeetingsApplesToApples ? "In meetings, you're" : "You're"
+            return (headline, "\(lead) \(myChill)% chill (\(deltaText)).")
         }
 
         /// Plain-text shareable summary for clipboard/social posts.
@@ -235,17 +299,20 @@ enum VibeAnalytics {
 
         // 1) Dictations across all ASR models (exclude takes Voice ID flagged as someone else).
         //    Voice DNA reads every take of yours, tagged with a mood or not.
+        //    Calm solo dictations are discounted (dictationCalmWeight) to account for the baseline
+        //    bias of speaking calmly to a text cursor.
         for entry in history {
             guard entry.isByMe else { continue }
             dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date)
             guard let mood = entry.parsedEmotion else { continue }
-            yourOverall.add(mood)
-            yourDictations.add(mood)
+            if mood == .neutral, let score = entry.emotionScore, score < minNeutralConfidence { continue }
+            let weight = (mood == .neutral) ? dictationCalmWeight : 1.0
+            yourDictations.add(mood, weight: weight)
             if let m = entry.model, !m.isEmpty { modelSet.insert(m) }
             if let d = entry.date {
                 let key = dayFmt.string(from: d)
                 if dailyMap[key] != nil {
-                    dailyMap[key]?.add(mood)
+                    dailyMap[key]?.add(mood, weight: weight)
                 }
             }
         }
@@ -308,10 +375,10 @@ enum VibeAnalytics {
 
             for seg in taggedSegments {
                 guard let mood = seg.parsedEmotion else { continue }
+                if mood == .neutral, let score = seg.emotionScore, Double(score) < minNeutralConfidence { continue }
                 let who = identity(seg)
 
                 if who.isYou {
-                    yourOverall.add(mood)
                     yourMeetings.add(mood)
                     if let dayKey, dailyMap[dayKey] != nil {
                         dailyMap[dayKey]?.add(mood)
@@ -333,22 +400,40 @@ enum VibeAnalytics {
             }
         }
 
+        // Blend dictations and meetings into `yourOverall` with dictation-volume capping so
+        // hundreds of calm solo takes never overwhelm your live conversational voice.
+        if yourMeetings.total == 0 {
+            yourOverall = yourDictations
+        } else if yourDictations.total == 0 {
+            yourOverall = yourMeetings
+        } else {
+            yourOverall = yourMeetings
+            let dictCap = max(5.0, Double(yourMeetings.total) * maxDictationToMeetingWeightRatio)
+            let dictEff = yourDictations.effectiveTotal
+            let dictScale = dictEff > dictCap ? (dictCap / dictEff) : 1.0
+            yourOverall.merge(yourDictations, weightScale: dictScale)
+        }
+
         // Your pace blends dictations with your meeting turns.
         if let youPace = paceBySpeaker["__you__"] { dna.mergeMeetingPace(youPace) }
         let voiceDNA = dna.build()
 
         var rows: [SpeakerVibe] = []
-        // Include "You" in the speaker leaderboard with combined dictation + meeting samples.
-        let youMeetings = accum.removeValue(forKey: "__you__")
+        // Include "You" in the speaker leaderboard. When comparing against other meeting speakers
+        // and you have ≥ 2 meeting turns, compare your meeting voice apples-to-apples so solo
+        // dictations don't artificially inflate your circle rank or awards.
+        let youMeetingsAccum = accum.removeValue(forKey: "__you__")
+        let hasOtherNamedSpeakers = !accum.isEmpty
         if yourOverall.total > 0 {
+            let useMeetingsOnlyForCircle = hasOtherNamedSpeakers && yourMeetings.total >= 2
             rows.append(SpeakerVibe(
                 id: "__you__",
                 displayName: "You",
                 isYou: true,
-                meetingCount: youMeetings?.meetingIDs.count ?? 0,
-                turnCount: youMeetings?.turnCount ?? 0,
-                dictationCount: yourDictations.total,
-                distribution: yourOverall,
+                meetingCount: youMeetingsAccum?.meetingIDs.count ?? 0,
+                turnCount: youMeetingsAccum?.turnCount ?? 0,
+                dictationCount: useMeetingsOnlyForCircle ? 0 : yourDictations.total,
+                distribution: useMeetingsOnlyForCircle ? yourMeetings : yourOverall,
                 wordsPerMinute: voiceDNA.wordsPerMinute
             ))
         }

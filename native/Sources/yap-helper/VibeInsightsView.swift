@@ -2193,7 +2193,7 @@ private struct OrbitVibeLayout: View {
             let rad = (baseDeg + spread) * .pi / 180.0
             let cosR = CGFloat(cos(rad))
             let sinR = CGFloat(sin(rad))
-            let delta = abs(report.yourChillScore - sp.chillScore)
+            let delta = abs(report.circleChillScore - sp.chillScore)
             let scaled = maxR * 0.22 + CGFloat(delta) / 30.0 * maxR * 0.62
             let dist = min(maxR * 0.84, max(maxR * 0.24, scaled))
             let px = cx + dist * cosR
@@ -2223,7 +2223,7 @@ private struct OrbitVibeLayout: View {
 
         ctx.fill(Path(ellipseIn: CGRect(x: cx - 12, y: cy - 12, width: 24, height: 24)), with: .color(Palette.accent.opacity(0.18)))
         ctx.fill(Path(ellipseIn: CGRect(x: cx - 5.5, y: cy - 5.5, width: 11, height: 11)), with: .color(Palette.accent))
-        let youLbl = Text("YOU · \(report.yourChillScore)")
+        let youLbl = Text("YOU · \(report.circleChillScore)")
             .font(.system(size: 9, weight: .semibold, design: .monospaced))
             .foregroundStyle(Palette.accent)
         ctx.draw(youLbl, at: CGPoint(x: cx, y: cy + 19), anchor: .center)
@@ -2626,12 +2626,13 @@ struct VibeExportSnapshot: View {
     }
 
     /// Your chill score minus the average of recurring speakers (≥ 2 samples), or nil without a circle.
+    /// Compares your meeting voice apples-to-apples once you have ≥ 2 meeting turns.
     static func circleDelta(for report: VibeAnalytics.Report) -> Int? {
         guard report.yourOverall.total > 0 else { return nil }
         let others = report.speakers.filter { !$0.isYou && $0.totalSamples >= 2 }
         guard !others.isEmpty else { return nil }
         let avg = Int((Double(others.map(\.chillScore).reduce(0, +)) / Double(others.count)).rounded())
-        return report.yourChillScore - avg
+        return report.circleChillScore - avg
     }
 
     static func title(for report: VibeAnalytics.Report, persona: VibePersona? = nil) -> String {

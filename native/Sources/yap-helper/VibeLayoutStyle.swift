@@ -561,6 +561,11 @@ struct VibeHowItWorksPopover: View {
                 }
             }
 
+            Text("Calm solo dictations are discounted (0.25×) so flat typing voice doesn’t skew your score, and Your Circle compares your meeting voice apples-to-apples with everyone else.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
+                .fixedSize(horizontal: false, vertical: true)
+
             Text("Generic diarization labels (Speaker 1, Speaker 2) are hidden. Switch layouts anytime in Settings → Vibes.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))

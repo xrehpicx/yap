@@ -449,4 +449,77 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(withPersona.archetype.title, report.archetype.title)
         XCTAssertTrue(withPersona.shareText.contains("Signal Smith"))
     }
+
+    // MARK: - Dictation Calm-Bias Accounting
+
+    func testCalmDictationsAreDiscountedSoExpressiveTakesSurface() {
+        // 20 calm solo dictations + 4 heated dictations:
+        // Unadjusted would be 20/24 = 83% chill; discounting calm solo dictations (0.25×)
+        // yields 5 calm vs 4 heated = 56% chill while keeping raw count at 24.
+        let calm = (0..<20).map { _ in take("Routine note", seconds: 2, mood: "neutral") }
+        let heated = (0..<4).map { _ in take("This broke again!", seconds: 2, mood: "angry") }
+        let report = VibeAnalytics.buildReport(history: calm + heated, meetings: [], now: dnaNow, calendar: utc)
+
+        XCTAssertEqual(report.yourDictations.total, 24)
+        XCTAssertEqual(report.yourDictations.count(for: .neutral), 20)
+        XCTAssertEqual(report.yourDictations.chillScore, 56)
+        XCTAssertEqual(report.yourChillScore, 56)
+    }
+
+    func testHeavyCalmDictationVolumeDoesNotSwampMeetingsOrBiasCircleComparison() {
+        // 200 calm solo dictations should NOT mask an animated meeting voice (50% chill)
+        // or unfairly beat a genuinely calmer teammate (90% chill) in Your Circle.
+        let dictations = (0..<200).map { _ in take("Just typing calmly", seconds: 2, mood: "neutral") }
+        let meeting = MeetingTranscriptDocument(
+            id: "m-bias",
+            title: "Design Critique",
+            createdAt: "2026-12-09T12:00:00Z",
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                MeetingSpeaker(id: "S0", displayName: "Mayank", isYou: false),
+            ],
+            segments: (0..<10).flatMap { i -> [MeetingSegment] in
+                let t = Double(i * 10)
+                return [
+                    MeetingSegment(
+                        speakerId: "YOU", speakerLabel: "You", start: t, end: t + 4,
+                        text: "Push back on this", channel: .mic,
+                        emotion: i < 5 ? "angry" : "neutral", emotionScore: 0.9
+                    ),
+                    MeetingSegment(
+                        speakerId: "S0", speakerLabel: "Mayank", start: t + 5, end: t + 9,
+                        text: "Steady response", channel: .system,
+                        emotion: i == 0 ? "angry" : "neutral", emotionScore: 0.9
+                    ),
+                ]
+            }
+        )
+
+        let report = VibeAnalytics.buildReport(history: dictations, meetings: [meeting], now: dnaNow, calendar: utc)
+        // Raw counts stay honest.
+        XCTAssertEqual(report.yourDictations.total, 200)
+        XCTAssertEqual(report.yourMeetings.total, 10)
+        XCTAssertEqual(report.yourMeetings.chillScore, 50)
+        // Overall chill is capped so 200 calm dictations don't push a 50% meeting voice to 98%.
+        XCTAssertLessThan(report.yourChillScore, 75)
+        // Circle & awards compare meetings apples-to-apples: Mayank (90%) beats You (50%).
+        XCTAssertEqual(report.circleChillScore, 50)
+        XCTAssertEqual(report.speakers.first?.displayName, "Mayank")
+        XCTAssertEqual(report.awards.first(where: { $0.id == "chillest" })?.winnerName, "Mayank")
+        XCTAssertEqual(report.awards.first(where: { $0.id == "serious" })?.winnerName, "You")
+        XCTAssertTrue(report.chillComparison?.detail.hasPrefix("In meetings, you're 50% chill") == true)
+    }
+
+    func testLegacyLowConfidenceNeutralTagsAreIgnored() {
+        let history = [
+            HistoryEntry(at: "2026-12-09T08:00:00Z", text: "Ambiguous take", raw: nil, audioSeconds: 2, transcribeMs: 40, delivery: "pasted", model: "fluid-speech-pro", emotion: "neutral", emotionScore: 0.16),
+            HistoryEntry(at: "2026-12-09T08:01:00Z", text: "Excited take", raw: nil, audioSeconds: 2, transcribeMs: 40, delivery: "pasted", model: "fluid-speech-pro", emotion: "happy", emotionScore: 0.85),
+        ]
+        let report = VibeAnalytics.buildReport(history: history, meetings: [], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.yourDictations.total, 1)
+        XCTAssertEqual(report.yourDictations.dominantMood, .happy)
+    }
 }

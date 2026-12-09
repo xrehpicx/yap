@@ -59,6 +59,21 @@ final class MeetingEnhancementTests: XCTestCase {
         XCTAssertGreaterThan(tag?.score ?? 0, 0.95)
     }
 
+    func testDictationContextDetectsSubtleExpressiveInflectionsAboveCalmBaseline() {
+        // 38% happy vs 62% neutral: calm in a meeting, upbeat in solo dictation where tone is flatter.
+        let s = scores([("NEUTRAL", 0.62), ("HAPPY", 0.38)])
+        XCTAssertEqual(MeetingEmotionTagger.tag(from: s, context: .meeting)?.emotion, .neutral)
+        XCTAssertEqual(MeetingEmotionTagger.tag(from: s, context: .dictation)?.emotion, .happy)
+    }
+
+    func testCombinedExpressiveMassNeverMislabelsAsCalm() {
+        // 43% surprised + 40% happy + 17% neutral = 83% expressive; must NOT fall through to Calm!
+        let tag = MeetingEmotionTagger.tag(from: scores([("SURPRISED", 0.43), ("HAPPY", 0.40), ("NEUTRAL", 0.17)]))
+        XCTAssertEqual(tag?.emotion, .surprised)
+        // Completely ambiguous split where neutral < 35% and no expressive mood beats neutral stays untagged.
+        XCTAssertNil(MeetingEmotionTagger.tag(from: scores([("NEUTRAL", 0.25), ("HAPPY", 0.25), ("SAD", 0.25), ("ANGRY", 0.25)])))
+    }
+
     func testAudioWindowPicksTheTurnsChannelAndCapsLength() {
         let mic = [Float](repeating: 0.1, count: 16_000 * 60)
         let sys = [Float](repeating: 0.2, count: 16_000 * 60)

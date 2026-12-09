@@ -47,6 +47,14 @@ extension MeetingSegment {
 // MARK: - Pure tag → mood mapping
 
 enum MeetingEmotionTagger {
+    /// Whether audio comes from a live conversation or solo dictation to a cursor.
+    /// Solo dictations carry a strong calm/neutral baseline, so genuine expressive inflections
+    /// appear as smaller spikes over neutral than in live meetings.
+    enum Context: Sendable {
+        case meeting
+        case dictation
+    }
+
     struct Tag: Equatable, Sendable {
         let emotion: MeetingEmotion
         let score: Float
@@ -55,12 +63,19 @@ enum MeetingEmotionTagger {
     /// An expressive mood must carry at least this share of the *known* emotion probability mass
     /// (excluding `EMO_UNKNOWN` / `OTHER`, which often absorb 55–80% of raw SenseVoice mass on English).
     static let minExpressiveProbability: Float = 0.45
+    /// Lower expressive threshold for solo dictations to account for calm-dictation register bias.
+    static let minDictationExpressiveProbability: Float = 0.35
+    /// When expressive moods jointly dominate neutral and the top expressive mood beats neutral,
+    /// pick that expressive mood instead of mislabeling the clip as Calm.
+    static let minCombinedExpressiveProbability: Float = 0.55
+    /// Neutral must carry at least this share of known emotion mass to stamp a clip as Calm.
+    static let minNeutralProbability: Float = 0.35
     /// When the model spends nearly all of its mass (> 92%) on OTHER / EMO_UNKNOWN, stay untagged.
     static let minMappedProbability: Float = 0.08
 
     /// Folds SenseVoice's per-slot emotion probabilities into one Yap mood, conditioning on the
     /// known emotion vocabulary (`{NEUTRAL, HAPPY, SURPRISED, ANGRY/DISGUSTED, SAD/FEARFUL}`).
-    static func tag(from scores: [SenseVoiceTagScore]) -> Tag? {
+    static func tag(from scores: [SenseVoiceTagScore], context: Context = .meeting) -> Tag? {
         var mass: [MeetingEmotion: Float] = [:]
         for s in scores where s.probability.isFinite && s.probability > 0 {
             guard let e = MeetingEmotion(senseVoiceTag: s.tag) else { continue }
@@ -68,17 +83,23 @@ enum MeetingEmotionTagger {
         }
         let mapped = mass.values.reduce(0, +)
         guard mapped >= minMappedProbability else { return nil }
+        let neutralMass = mass[.neutral] ?? 0
+        let expressiveTotal = mapped - neutralMass
+        let threshold = (context == .dictation) ? minDictationExpressiveProbability : minExpressiveProbability
         let expressive = mass
             .filter { $0.key.isExpressive }
             .max { a, b in a.value == b.value ? a.key.rawValue > b.key.rawValue : a.value < b.value }
         if let expressive {
             let conditional = expressive.value / mapped
-            if conditional >= minExpressiveProbability {
+            if conditional >= threshold {
+                return Tag(emotion: expressive.key, score: min(1, conditional))
+            }
+            if expressiveTotal / mapped >= minCombinedExpressiveProbability && expressive.value > neutralMass {
                 return Tag(emotion: expressive.key, score: min(1, conditional))
             }
         }
-        let calm = (mass[.neutral] ?? 0) / mapped
-        guard calm > 0 else { return nil }
+        let calm = neutralMass / mapped
+        guard calm >= minNeutralProbability else { return nil }
         return Tag(emotion: .neutral, score: min(1, calm))
     }
 
@@ -153,7 +174,7 @@ actor MeetingEmotionAnalyzer {
         guard let mgr = try? loadManager(),
               let result = try? await mgr.transcribeDetailed(audio: window)
         else { return nil }
-        return MeetingEmotionTagger.tag(from: result.scores.emotion)
+        return MeetingEmotionTagger.tag(from: result.scores.emotion, context: .dictation)
     }
 
     /// Returns `segments` with `emotion` / `emotionScore` filled where the model was confident.
