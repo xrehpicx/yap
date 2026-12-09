@@ -9,6 +9,9 @@ enum HookCLI {
           add --id <id> --event <event> [--event <event> …] --cmd "<command>" [--name "…"] [--timeout <sec>]
               [--cwd <dir>] [--env KEY=VAL …] [--min-duration <sec>] [--min-words <n>] [--app <bundle-id> …]
               [--panel <panel-id> …] [--created-by <agent>] [--allow-when-history-off] [--disabled] [--replace]
+              [--action notify|hud|speak|annotate|open …] [--allow-ambient-text] [--cooldown <sec>]
+              [--kind <kind> …] [--speaker <name> …] [--min-confidence <0-1>] [--exclude-unsure]
+              [--source ambient|meeting|collab|dictation …] [--hours <from>-<to>]
           remove <id>
           enable <id> | disable <id>
           on | off
@@ -127,6 +130,37 @@ enum HookCLI {
         if !apps.isEmpty { filter.appBundleIDs = apps }
         let panels = values(of: "--panel", in: rest)
         if !panels.isEmpty { filter.panelIds = panels }
+        let kinds = values(of: "--kind", in: rest)
+        if !kinds.isEmpty { filter.kinds = kinds }
+        let speakers = values(of: "--speaker", in: rest)
+        if !speakers.isEmpty { filter.speakers = speakers }
+        if let raw = value(of: "--min-confidence", in: rest) {
+            guard let c = Double(raw), (0...1).contains(c) else { fail("--min-confidence expects 0…1") }
+            filter.minConfidence = c
+        }
+        if rest.contains("--exclude-unsure") { filter.includeUnsure = false }
+        let sources = values(of: "--source", in: rest)
+        for source in sources where HookEventSource(rawValue: source) == nil {
+            fail("unknown --source \"\(source)\" (\(HookEventSource.allCases.map(\.rawValue).joined(separator: ", ")))")
+        }
+        if !sources.isEmpty { filter.sources = sources }
+        if let raw = value(of: "--hours", in: rest) {
+            guard let hours = HookHourRange.parse(raw) else { fail("--hours expects <from>-<to> in local hours 0-23, e.g. 23-6") }
+            filter.hours = hours
+        }
+
+        var actions: [HookActionKind] = []
+        for raw in values(of: "--action", in: rest) {
+            guard let action = HookActionKind(rawValue: raw) else {
+                fail("unknown --action \"\(raw)\" (\(HookActionKind.allCases.map(\.rawValue).joined(separator: ", ")))")
+            }
+            if !actions.contains(action) { actions.append(action) }
+        }
+        var cooldown: Double?
+        if let raw = value(of: "--cooldown", in: rest) {
+            guard let c = Double(raw), c >= 0, c.isFinite else { fail("--cooldown expects seconds") }
+            cooldown = c
+        }
 
         var timeout: Int?
         if let raw = value(of: "--timeout", in: rest) {
@@ -146,6 +180,9 @@ enum HookCLI {
             timeoutSeconds: timeout,
             filter: filter.isEmpty ? nil : filter,
             allowWhenHistoryOff: rest.contains("--allow-when-history-off"),
+            actions: actions.isEmpty ? nil : actions,
+            allowAmbientText: rest.contains("--allow-ambient-text"),
+            cooldownSeconds: cooldown,
             createdBy: value(of: "--created-by", in: rest) ?? ProcessInfo.processInfo.environment["YAP_HOOK_ID"].map { "hook:\($0)" } ?? "cli",
             createdAt: HookClock.now(),
             approvalSeal: nil)
@@ -219,7 +256,7 @@ enum HookCLI {
             ])
             return
         }
-        let record = HookEngine.execute(
+        let (record, response) = HookEngine.run(
             hook: hook, event: event, isTest: true, runner: PosixHookProcessRunner.shared, yapBinaryPath: yapBin,
             configDirectory: configDir)
         history.append(record)
@@ -232,6 +269,14 @@ enum HookCLI {
         ]
         out["exitCode"] = record.exitCode.map { Int($0) } as Any
         if let hint = record.diagnosticHint { out["diagnosticHint"] = hint }
+        if let response {
+            // Test runs never act; this shows what a real run would have done.
+            let allowed = hook.effectiveActions(for: type)
+            out["response"] = [
+                "requested": response.kinds.map(\.rawValue).sorted(),
+                "wouldApply": response.restricted(to: allowed).kinds.map(\.rawValue).sorted(),
+            ]
+        }
         printJSON(out)
     }
 
@@ -271,5 +316,78 @@ enum HookCLI {
             return [:]
         }
         return obj
+    }
+}
+
+/// `yap loops …`: list open loops (commitments heard in meetings and ambient), and complete,
+/// reopen, or dismiss them. Goes through the running daemon when it is up, so the change shows
+/// at once and fires `open_loop.changed`; edits the store directly otherwise.
+enum LoopsCLI {
+    static let usage = """
+        usage: loops <list|complete|reopen|dismiss>
+          list [--all] [--limit <n>]
+          complete <id> | reopen <id> | dismiss <id>     (an unambiguous id prefix is enough)
+        """
+
+    static func run(_ args: [String], url: URL = AmbientOpenLoopStore.defaultURL) {
+        let sub = args.first ?? "list"
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "list", "ls":
+            let all = rest.contains("--all")
+            let limit = max(1, min(500, value(of: "--limit", in: rest).flatMap(Int.init) ?? 50))
+            let loops = AmbientOpenLoopStore.load(from: url).filter { all || !$0.completed }.prefix(limit)
+            printJSON(["loops": loops.map(json), "count": loops.count, "path": url.path])
+        case "complete", "done", "reopen", "dismiss":
+            guard let prefix = rest.first, !prefix.hasPrefix("--") else { fail("usage: loops \(sub) <id>") }
+            let loops = AmbientOpenLoopStore.load(from: url)
+            let id: String
+            switch resolve(prefix, in: loops) {
+            case .success(let found): id = found
+            case .failure(let error): fail(error.message)
+            }
+            let change: OpenLoopChange = sub == "reopen" ? .reopened : (sub == "dismiss" ? .dismissed : .completed)
+            let command = change == .completed ? "loops-complete" : (change == .reopened ? "loops-reopen" : "loops-dismiss")
+            let depth = Int(ProcessInfo.processInfo.environment["YAP_HOOK_DEPTH"] ?? "") ?? 0
+            if let resp = MeetingIPC.send(MeetingIPCRequest(command: command, hookDepth: depth, loopId: id)) {
+                guard resp.ok else { fail(resp.error ?? "could not update open loop") }
+                printJSON(["ok": true, "id": id, "change": change.rawValue, "message": resp.message ?? ""])
+                return
+            }
+            if MeetingIPC.isDaemonListening() { fail("Yap is busy and did not confirm the change. Try again in a moment.") }
+            switch change {
+            case .completed, .reopened: AmbientOpenLoopStore.setCompleted(id: id, completed: change == .completed, in: url)
+            case .dismissed: AmbientOpenLoopStore.delete(id: id, in: url)
+            case .created: break
+            }
+            printJSON(["ok": true, "id": id, "change": change.rawValue, "message": "Updated (Yap is not running)."])
+        case "help", "--help", "-h":
+            print(usage)
+        default:
+            fail(usage)
+        }
+    }
+
+    struct LookupError: Error { var message: String }
+
+    /// Exact id, else a unique prefix.
+    static func resolve(_ prefix: String, in loops: [AmbientOpenLoop]) -> Result<String, LookupError> {
+        if loops.contains(where: { $0.id == prefix }) { return .success(prefix) }
+        let matches = loops.filter { $0.id.hasPrefix(prefix) }
+        if matches.count == 1 { return .success(matches[0].id) }
+        if matches.isEmpty { return .failure(LookupError(message: "no open loop matching \"\(prefix)\"")) }
+        return .failure(LookupError(message: "ambiguous open loop prefix \"\(prefix)\" (\(matches.count) matches)"))
+    }
+
+    static func json(_ loop: AmbientOpenLoop) -> [String: Any] {
+        var out: [String: Any] = [
+            "id": loop.id, "text": loop.text, "completed": loop.completed, "sessionId": loop.sessionId,
+            "sessionTitle": loop.sessionTitle, "createdAt": loop.createdAt,
+        ]
+        if let v = loop.withSpeaker { out["withSpeaker"] = v }
+        if let v = loop.spokenAt { out["spokenAt"] = HookClock.string(from: v) }
+        if let v = loop.contextSummary { out["contextSummary"] = v }
+        if let v = loop.originalText { out["originalText"] = v }
+        return out
     }
 }

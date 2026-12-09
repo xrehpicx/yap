@@ -98,6 +98,8 @@ struct MeetingIPCRequest: Codable {
     /// `YAP_HOOK_DEPTH` of the CLI process that sent this (set when a hook drives Yap), so events
     /// it causes carry the depth forward and the loop guard can stop runaway chains.
     let hookDepth: Int?
+    /// Target of `loops-complete` / `loops-reopen` / `loops-dismiss`.
+    let loopId: String?
 
     init(
         command: String,
@@ -106,7 +108,8 @@ struct MeetingIPCRequest: Codable {
         lang: String? = nil,
         window: String? = nil,
         minutes: Int? = nil,
-        hookDepth: Int? = nil
+        hookDepth: Int? = nil,
+        loopId: String? = nil
     ) {
         self.command = command
         self.title = title
@@ -115,6 +118,7 @@ struct MeetingIPCRequest: Codable {
         self.window = window
         self.minutes = minutes
         self.hookDepth = hookDepth
+        self.loopId = loopId
     }
 }
 

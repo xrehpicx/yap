@@ -1066,6 +1066,11 @@ private final class NotificationDelegate: NSObject, UNUserNotificationCenterDele
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        // Event-hook notifications share Yap's notification center; they never open the updater.
+        if HookActionPresenter.handleNotificationResponse(response) {
+            completionHandler()
+            return
+        }
         let onOpen = self.onOpen
         DispatchQueue.main.async { MainActor.assumeIsolated { onOpen() } }
         completionHandler()

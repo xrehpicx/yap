@@ -914,6 +914,9 @@ case "skill":
 case "hook", "hooks":
     HookCLI.run(Array(arguments.dropFirst()))
 
+case "loops", "loop":
+    LoopsCLI.run(Array(arguments.dropFirst()))
+
 case "login-item":
     let action = arguments.dropFirst().first ?? "status"
     switch action {

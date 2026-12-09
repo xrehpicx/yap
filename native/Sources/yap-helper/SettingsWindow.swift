@@ -255,13 +255,21 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Fires `open_loop.changed` for a user check-off / reopen / dismiss (set by the app).
+    var onOpenLoopChanged: ((AmbientOpenLoop, OpenLoopChange) -> Void)?
+
     func toggleOpenLoop(id: String) {
         guard let current = openLoops.first(where: { $0.id == id }) else { return }
         openLoops = AmbientOpenLoopStore.setCompleted(id: id, completed: !current.completed)
+        if let updated = openLoops.first(where: { $0.id == id }) {
+            onOpenLoopChanged?(updated, updated.completed ? .completed : .reopened)
+        }
     }
 
     func deleteOpenLoop(id: String) {
+        let removed = openLoops.first(where: { $0.id == id })
         openLoops = AmbientOpenLoopStore.delete(id: id)
+        if let removed { onOpenLoopChanged?(removed, .dismissed) }
     }
     @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
     @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []

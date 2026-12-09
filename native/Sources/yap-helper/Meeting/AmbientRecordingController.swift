@@ -62,6 +62,15 @@ final class AmbientRecordingController: @unchecked Sendable {
         case forgotten
     }
 
+    /// Identifiers erased by one Forget, for `privacy.forgotten` (never any transcript content).
+    struct ForgetReceipt: Equatable, Sendable {
+        var sessionIds: [String]
+        var loopIds: [String]
+        /// `15m`, `1h`, `episode`, or `moment`.
+        var window: String
+        var at: Date
+    }
+
     enum ForgetWindow: String, Sendable {
         case last15Minutes = "15m"
         case lastHour = "1h"
@@ -375,6 +384,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// (Fast / Balanced tier, not dictating) so long conversations get a real title early.
     var onEpisodeEarlyTitle: ((MeetingTranscriptDocument) -> Void)?
     var onAmbientAlert: ((AmbientAlertEvent) -> Void)?
+    /// After a Forget (window or single moment) finishes: what was erased, as identifiers only.
+    var onForgotten: ((ForgetReceipt) -> Void)?
     var onOpenLoopsUpdated: (([AmbientOpenLoop]) -> Void)?
     var onCuesUpdated: (([AmbientTimelineCue]) -> Void)?
 
@@ -822,17 +833,23 @@ final class AmbientRecordingController: @unchecked Sendable {
             publishSnapshotLocked()
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
+            let forgottenCb = onForgotten
             ioQueue.async { [self] in
                 for ep in doomed { releaseEpisodeIO(ep) }
+                let loopsBefore = Set(AmbientOpenLoopStore.load(from: storage.loopsURL).map(\.id))
                 let result = AmbientTimelineStore.forgetMoment(
                     id: id, span: span, root: storage.meetingsRoot,
                     loopsURL: storage.loopsURL, cuesURL: storage.cuesURL)
                 // A commit that was already on this queue may have rewritten recent.md.
                 AmbientAgentContextBridge.clear()
                 Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
+                let receipt = ForgetReceipt(
+                    sessionIds: [id], loopIds: Array(loopsBefore.subtracting(result.loops.map(\.id))),
+                    window: "moment", at: Date())
                 DispatchQueue.main.async {
                     loopsCb?(result.loops)
                     cuesCb?(result.cues)
+                    forgottenCb?(receipt)
                     completion?(true)
                 }
             }
@@ -993,6 +1010,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
+            let forgottenCb = onForgotten
             let scrubbedCount = idsToScrub.count
             let cueSince = cutoff ?? episodeStart
             ioQueue.async { [self] in
@@ -1000,7 +1018,11 @@ final class AmbientRecordingController: @unchecked Sendable {
                 for id in idsToScrub {
                     MeetingRetentionManager.permanentlyDeleteSession(id: id, root: storage.meetingsRoot)
                 }
+                let loopsBefore = Set(AmbientOpenLoopStore.load(from: storage.loopsURL).map(\.id))
                 let updatedLoops = AmbientOpenLoopStore.prune(sessionIds: idsToScrub, since: cutoff, in: storage.loopsURL)
+                let receipt = ForgetReceipt(
+                    sessionIds: Array(idsToScrub), loopIds: Array(loopsBefore.subtracting(updatedLoops.map(\.id))),
+                    window: window.rawValue, at: Date())
                 let updatedCues = AmbientTimelineStore.pruneCues(
                     sessionIds: idsToScrub, since: cueSince, in: storage.cuesURL)
                 // A commit that was already queued here may have rewritten recent.md.
@@ -1009,6 +1031,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     loopsCb?(updatedLoops)
                     cuesCb?(updatedCues)
+                    forgottenCb?(receipt)
                     completion?(scrubbedCount)
                 }
             }
@@ -1409,6 +1432,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Fires the live HUD alert and persists a lightweight cue on the Ambient Timeline.
     private func emitAlertLocked(_ alert: AmbientAlertEvent, sessionId: String?) {
         let cues = AmbientTimelineStore.recordCue(alert, sessionId: sessionId, in: storage.cuesURL)
+        var alert = alert
+        if alert.sessionId == nil { alert.sessionId = sessionId }
         let alertCb = onAmbientAlert
         let cuesCb = onCuesUpdated
         DispatchQueue.main.async {

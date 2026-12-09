@@ -258,10 +258,21 @@ struct HooksManagerSheet: View {
             if let w = filter.minWordCount { f.append("≥ \(w) words") }
             if let apps = filter.appBundleIDs, !apps.isEmpty { f.append(apps.joined(separator: ", ")) }
             if let panels = filter.panelIds, !panels.isEmpty { f.append("panels \(panels.joined(separator: ", "))") }
+            if let kinds = filter.kinds, !kinds.isEmpty { f.append(kinds.joined(separator: ", ")) }
+            if let speakers = filter.speakers, !speakers.isEmpty { f.append("with \(speakers.joined(separator: ", "))") }
+            if let c = filter.minConfidence { f.append("≥ \(Int((c * 100).rounded()))% sure") }
+            if filter.includeUnsure == false { f.append("confirmed speakers") }
+            if let sources = filter.sources, !sources.isEmpty { f.append(sources.joined(separator: ", ")) }
+            if let hours = filter.hours { f.append(hours.label) }
             parts.append("only " + f.joined(separator: ", "))
         }
         if let t = hook.timeoutSeconds { parts.append("timeout \(t) s") }
+        if let cd = hook.cooldownSeconds, cd > 0 { parts.append("at most every \(Int(cd)) s") }
         if hook.allowWhenHistoryOff { parts.append("runs with history off") }
+        if let actions = hook.actions, !actions.isEmpty {
+            parts.append("may " + actions.map { $0.label.lowercased() }.joined(separator: ", "))
+        }
+        if hook.allowAmbientText { parts.append("sees ambient speech") }
         return parts.joined(separator: " · ")
     }
 

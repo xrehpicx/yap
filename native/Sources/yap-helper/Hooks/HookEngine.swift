@@ -22,7 +22,11 @@ struct HookEngineSnapshot: Equatable, Sendable {
 
 /// Runs local hook commands for Yap lifecycle events.
 ///
-/// - Serial FIFO per hook (backlog ≤ 16), at most `maxConcurrent` hooks running at once.
+/// - Serial FIFO per hook (backlog ≤ 16), at most `maxConcurrent` hooks running at once. A queued
+///   event with a `coalesceKey` replaces an older queued one with the same key.
+/// - Per-hook `cooldownSeconds` (tracked per coalesce key) drops events quietly, before the breaker.
+/// - Actionable hooks (sealed `actions`) may answer with a `{"yap": 1, …}` stdout line; Yap applies
+///   the sanitized parts through the `on…` callbacks on the callback queue.
 /// - Never runs an unapproved hook (HMAC seal), never runs past `YAP_HOOK_DEPTH` 3.
 /// - Circuit breaker: > 12 starts in 60 s or 5 consecutive failures auto-disables the hook.
 /// - `meeting.notes_updated` is debounced 10 s and de-duplicated by content hash.
@@ -34,6 +38,8 @@ final class HookEngine: @unchecked Sendable {
     static let rateLimitRuns = 12
     static let rateLimitWindow: TimeInterval = 60
     static let maxConsecutiveFailures = 5
+    /// One spoken response per hook per this many seconds.
+    static let speakMinInterval: TimeInterval = 120
 
     let store: HookStore
     let history: HookRunHistory
@@ -43,6 +49,7 @@ final class HookEngine: @unchecked Sendable {
     private let notesDebounce: TimeInterval
     private let watchFilesystem: Bool
     private let callbackQueue: DispatchQueue
+    private let clock: @Sendable () -> Date
     private let stateQueue = DispatchQueue(label: "yap.hooks.engine")
     private let workQueue = DispatchQueue(label: "yap.hooks.run", qos: .utility, attributes: .concurrent)
 
@@ -52,6 +59,9 @@ final class HookEngine: @unchecked Sendable {
     private var hooksEnabledSetting = true
     private var historyEnabledSetting = true
     private var queues: [String: [(hook: EventHook, event: HookEvent)]] = [:]
+    /// Last accepted event per hook + coalesce key, for `cooldownSeconds`.
+    private var lastAccepted: [String: Date] = [:]
+    private var lastSpokeAt: [String: Date] = [:]
     private var running: Set<String> = []
     private var recentStarts: [String: [Date]] = [:]
     private var consecutiveFailures: [String: Int] = [:]
@@ -66,9 +76,21 @@ final class HookEngine: @unchecked Sendable {
     /// Event types with at least one runnable subscriber; read from any thread without touching
     /// `stateQueue` (which may be busy loading hooks or waiting on the Keychain).
     private var _subscribedTypes: Set<HookEventType> = []
+    /// Event types with a runnable subscriber that also runs while History is off.
+    private var _historyOffTypes: Set<HookEventType> = []
 
     /// Called on `callbackQueue` (main) whenever hooks, approvals, or recent runs change.
     var onSnapshot: ((HookEngineSnapshot) -> Void)?
+
+    // Response actions, called on `callbackQueue`. Set these before `start`.
+    var onNotify: ((HookResponse.Notify, HookActionOrigin) -> Void)?
+    var onHUD: ((HookResponse.HUD, HookActionOrigin) -> Void)?
+    /// Already rate-limited to once per `speakMinInterval` per hook; the app still decides
+    /// whether now is a good moment (not dictating, speaking, recording, or playing audio).
+    var onSpeak: ((String, HookActionOrigin) -> Void)?
+    /// `loopId` always comes from the event, never from the hook.
+    var onAnnotateOpenLoop: ((_ loopId: String, _ contextSummary: String, HookActionOrigin) -> Void)?
+    var onOpenURL: ((URL, HookActionOrigin) -> Void)?
 
     init(
         store: HookStore = HookStore(),
@@ -78,7 +100,8 @@ final class HookEngine: @unchecked Sendable {
         configDirectory: URL? = nil,
         notesDebounce: TimeInterval = 10,
         watchFilesystem: Bool = true,
-        callbackQueue: DispatchQueue = .main
+        callbackQueue: DispatchQueue = .main,
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
         self.history = history
@@ -88,6 +111,7 @@ final class HookEngine: @unchecked Sendable {
         self.notesDebounce = notesDebounce
         self.watchFilesystem = watchFilesystem
         self.callbackQueue = callbackQueue
+        self.clock = clock
     }
 
     deinit {
@@ -130,6 +154,14 @@ final class HookEngine: @unchecked Sendable {
     /// Cheap, lock-guarded read used on the dictation hot path before building any payload.
     var hasApprovedDictationHooks: Bool { hasActiveSubscriber(for: .dictationCompleted) }
 
+    /// Like `hasActiveSubscriber(for:)`, but for History-gated events while History may be off.
+    func wantsEvent(_ type: HookEventType, historyEnabled: Bool) -> Bool {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        if historyEnabled || !type.followsHistorySetting { return _subscribedTypes.contains(type) }
+        return _historyOffTypes.contains(type)
+    }
+
     /// Blocks until queued and running hooks finish (tests and quit). Returns false on timeout.
     @discardableResult
     func waitUntilIdle(timeout: TimeInterval) -> Bool {
@@ -162,7 +194,7 @@ final class HookEngine: @unchecked Sendable {
             && hook.events.contains(event.type)
         {
             guard Self.filterMatches(hook.filter, context: event.context) else { continue }
-            if event.type == .dictationCompleted && !historyEnabledSetting && !hook.allowWhenHistoryOff { continue }
+            if event.type.followsHistorySetting && !historyEnabledSetting && !hook.allowWhenHistoryOff { continue }
             guard approvals[hook.id]?.isApproved == true else {
                 recordSkipLocked(hook: hook, event: event, status: .skippedUnapproved)
                 continue
@@ -171,7 +203,17 @@ final class HookEngine: @unchecked Sendable {
                 recordSkipLocked(hook: hook, event: event, status: .skippedDepth)
                 continue
             }
+            if let cooldown = hook.cooldownSeconds, cooldown > 0 {
+                let key = hook.id + "\u{1F}" + (event.coalesceKey ?? "")
+                let now = clock()
+                if let last = lastAccepted[key], now.timeIntervalSince(last) < cooldown { continue }
+                lastAccepted[key] = now
+            }
             var queue = queues[hook.id] ?? []
+            if let key = event.coalesceKey, let idx = queue.firstIndex(where: { $0.event.coalesceKey == key }) {
+                // Still waiting: the newer occurrence replaces it instead of piling up behind it.
+                queue.remove(at: idx)
+            }
             guard queue.count < Self.maxBacklogPerHook else {
                 recordSkipLocked(hook: hook, event: event, status: .skippedQueueFull)
                 continue
@@ -194,7 +236,32 @@ final class HookEngine: @unchecked Sendable {
         if let panels = filter.panelIds, !panels.isEmpty, let panel = context.panelId, !panels.contains(panel) {
             return false
         }
+        if let kinds = filter.kinds, !kinds.isEmpty, let have = context.kinds {
+            guard have.contains(where: { k in kinds.contains { $0.caseInsensitiveCompare(k) == .orderedSame } })
+            else { return false }
+        }
+        if let speakers = filter.speakers, !speakers.isEmpty, let have = context.speakers {
+            let wanted = Set(speakers.map(normalizedSpeaker))
+            guard have.contains(where: { wanted.contains(normalizedSpeaker($0)) }) else { return false }
+        }
+        if let min = filter.minConfidence, let confidence = context.confidence, confidence < min { return false }
+        if filter.includeUnsure == false, context.isUnsure == true { return false }
+        if let sources = filter.sources, !sources.isEmpty, let source = context.source {
+            guard sources.contains(where: { $0.caseInsensitiveCompare(source.rawValue) == .orderedSame }) else {
+                return false
+            }
+        }
+        if let hours = filter.hours {
+            let hour = context.localHour ?? Calendar.current.component(.hour, from: Date())
+            guard hours.contains(hour: hour) else { return false }
+        }
         return true
+    }
+
+    /// `Mayank ?` and `mayank` match the same filter entry.
+    private static func normalizedSpeaker(_ raw: String) -> String {
+        raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?")))
+            .lowercased()
     }
 
     private func pumpLocked() {
@@ -221,11 +288,17 @@ final class HookEngine: @unchecked Sendable {
             let configDir = configDirectory
             let history = self.history
             workQueue.async {
-                let record = Self.execute(
+                var (record, response) = Self.run(
                     hook: current, event: item.event, isTest: false, runner: runner, yapBinaryPath: yapBin,
                     configDirectory: configDir)
+                let allowed = record.status == .succeeded ? current.effectiveActions(for: item.event.type) : []
+                let applied = response?.restricted(to: allowed)
+                if let applied, !applied.isEmpty { record.responseActions = applied.kinds.map(\.rawValue).sorted() }
                 history.append(record)
-                self.stateQueue.async { self.finishLocked(hook: current, record: record) }
+                self.stateQueue.async {
+                    self.finishLocked(hook: current, record: record)
+                    if let applied, !applied.isEmpty { self.applyLocked(applied, hook: current, event: item.event) }
+                }
             }
         }
     }
@@ -247,6 +320,30 @@ final class HookEngine: @unchecked Sendable {
         }
         publishLocked()
         pumpLocked()
+    }
+
+    /// Hands a sanitized, approved response to the app. Annotations only ever target the loop the
+    /// event was about.
+    private func applyLocked(_ response: HookResponse, hook: EventHook, event: HookEvent) {
+        let origin = HookActionOrigin(
+            hookId: hook.id, hookName: hook.displayName, event: event.type, eventId: event.id)
+        if let notify = response.notify, let cb = onNotify { callbackQueue.async { cb(notify, origin) } }
+        if let hud = response.hud, let cb = onHUD { callbackQueue.async { cb(hud, origin) } }
+        if let text = response.speak, let cb = onSpeak {
+            let now = clock()
+            if let last = lastSpokeAt[hook.id], now.timeIntervalSince(last) < Self.speakMinInterval {
+                Log.info("hook \(hook.id): speak skipped (once per \(Int(Self.speakMinInterval)) s)")
+            } else {
+                lastSpokeAt[hook.id] = now
+                callbackQueue.async { cb(text, origin) }
+            }
+        }
+        if let note = response.annotate, event.type == .openLoopChanged,
+           let loopId = event.data["loopId"]?.stringValue, let cb = onAnnotateOpenLoop
+        {
+            callbackQueue.async { cb(loopId, note.contextSummary, origin) }
+        }
+        if let url = response.open, let cb = onOpenURL { callbackQueue.async { cb(url, origin) } }
     }
 
     private func tripRateLimitIfNeededLocked(_ hook: EventHook) -> Bool {
@@ -301,6 +398,18 @@ final class HookEngine: @unchecked Sendable {
         hook: EventHook, event: HookEvent, isTest: Bool, runner: HookProcessRunning, yapBinaryPath: String,
         configDirectory: URL
     ) -> HookRunRecord {
+        run(
+            hook: hook, event: event, isTest: isTest, runner: runner, yapBinaryPath: yapBinaryPath,
+            configDirectory: configDirectory
+        ).record
+    }
+
+    /// `execute`, plus the parsed `{"yap": 1, …}` response of a successful run of a hook that
+    /// declares `actions` (unfiltered: callers restrict it to what is approved).
+    static func run(
+        hook: EventHook, event: HookEvent, isTest: Bool, runner: HookProcessRunning, yapBinaryPath: String,
+        configDirectory: URL
+    ) -> (record: HookRunRecord, response: HookResponse?) {
         let startedAt = HookClock.now()
         let env = environment(
             for: hook, event: event, isTest: isTest, yapBinaryPath: yapBinaryPath, configDirectory: configDirectory)
@@ -332,15 +441,21 @@ final class HookEngine: @unchecked Sendable {
         } else if let sig = result.terminatingSignal {
             hint = "Terminated by signal \(sig)."
         }
-        // Real dictation output may echo what the user said, so it is never stored. Test runs use
-        // a fixed sample sentence, so their output is kept to help debugging.
-        let dropStdout = event.type == .dictationCompleted && !isTest
-        return HookRunRecord(
+        // Real output for sensitive events may echo what someone said, so it is never stored. Test
+        // runs use fixed sample text, so their output is kept to help debugging.
+        let dropStdout = event.type.isSensitive && !isTest
+        let response = status == .succeeded && !(hook.actions ?? []).isEmpty
+            ? HookResponse.parse(stdout: result.stdoutTail.isEmpty ? result.stdout : result.stdoutTail) : nil
+        var record = HookRunRecord(
             id: UUID().uuidString, hookId: hook.id, hookName: hook.displayName, event: event.type, eventId: event.id,
             startedAt: startedAt, durationMs: result.durationMs, exitCode: result.exitCode, status: status,
             stdoutSnippet: dropStdout ? nil : (result.stdout.isEmpty ? nil : result.stdout),
             stderrSnippet: result.stderr.isEmpty ? nil : result.stderr,
             diagnosticHint: hint, isTestRun: isTest)
+        if isTest, let response, !response.isEmpty {
+            record.responseActions = response.kinds.map(\.rawValue).sorted()
+        }
+        return (record, response)
     }
 
     /// Environment for a hook: a minimal login-ish base, the hook's static env, a robust PATH, and
@@ -434,6 +549,11 @@ final class HookEngine: @unchecked Sendable {
             id: meetingId ?? "test-meeting", title: "Test Meeting", createdAt: HookClock.now(),
             speakers: [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)],
             metrics: MeetingQualityMetadata(durationSeconds: 120, wordCount: 240, speakerCount: 1))
+        if let fixture = HookEvent.testFixture(for: type) {
+            var event = fixture
+            event.depth = depth
+            return event
+        }
         var event: HookEvent
         switch type {
         case .meetingStarted:
@@ -463,6 +583,8 @@ final class HookEngine: @unchecked Sendable {
             event = .meetingTodoToggled(
                 meetingId: fixture.id, panelId: "test-panel", blockId: "test-block", item: item, checked: true,
                 previousChecked: false)
+        case .openLoopChanged, .ambientAlert, .voiceCommand, .dictationAnalyzed, .privacyForgotten:
+            preconditionFailure("handled by HookEvent.testFixture")
         }
         event.depth = depth
         return event
@@ -591,6 +713,8 @@ final class HookEngine: @unchecked Sendable {
         let ids = Set(load.document.hooks.map(\.id))
         consecutiveFailures = consecutiveFailures.filter { ids.contains($0.key) }
         recentStarts = recentStarts.filter { ids.contains($0.key) }
+        lastSpokeAt = lastSpokeAt.filter { ids.contains($0.key) }
+        lastAccepted = lastAccepted.filter { entry in ids.contains(where: { entry.key.hasPrefix($0 + "\u{1F}") }) }
         queues = queues.filter { ids.contains($0.key) }
         refreshSubscriberCacheLocked()
         publishLocked()
@@ -599,8 +723,16 @@ final class HookEngine: @unchecked Sendable {
     private func refreshSubscriberCacheLocked() {
         let types: Set<HookEventType> = isGloballyEnabled
             ? Set(HookEventType.allCases.filter { hasActiveSubscriberLocked($0) }) : []
+        let historyOff: Set<HookEventType> = isGloballyEnabled
+            ? Set(HookEventType.allCases.filter { type in
+                load.document.hooks.contains {
+                    $0.enabled && $0.autoDisabledReason == nil && $0.events.contains(type) && $0.allowWhenHistoryOff
+                        && approvals[$0.id]?.isApproved == true
+                }
+            }) : []
         flagLock.lock()
         _subscribedTypes = types
+        _historyOffTypes = historyOff
         flagLock.unlock()
     }
 
