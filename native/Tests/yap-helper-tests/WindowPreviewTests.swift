@@ -22,17 +22,21 @@ final class WindowPreviewTests: XCTestCase {
                 $0.state.accessibility = false
                 $0.state.microphone = "not requested"
             }),
-            ("walkthrough-3-nearby", Self.compact, {
+            ("walkthrough-3-models", Self.compact, {
                 $0.showOnboarding = true
                 $0.onboardingStep = 2
             }),
-            ("walkthrough-4-shortcuts", Self.compact, {
+            ("walkthrough-4-nearby", Self.compact, {
                 $0.showOnboarding = true
                 $0.onboardingStep = 3
             }),
-            ("walkthrough-5", Self.compact, {
+            ("walkthrough-5-shortcuts", Self.compact, {
                 $0.showOnboarding = true
                 $0.onboardingStep = 4
+            }),
+            ("walkthrough-6", Self.compact, {
+                $0.showOnboarding = true
+                $0.onboardingStep = 5
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),

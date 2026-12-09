@@ -2344,11 +2344,13 @@ private struct Hero<Actions: View>: View {
 
 private struct OnboardingView: View {
     @ObservedObject var store: AppStore
-    private let stepCount = 5
+    private let stepCount = 6
+    /// On-device models step so mood, noise cleanup, CAM++ and MLX start downloading early.
+    private let modelsStep = 2
     /// The Nearby explainer, before shortcuts and the final "try it" step.
-    private let nearbyStep = 2
+    private let nearbyStep = 3
     /// Default shortcuts overview where users can inspect or rebind before starting.
-    private let shortcutsStep = 3
+    private let shortcutsStep = 4
 
     private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
 
@@ -2356,6 +2358,7 @@ private struct OnboardingView: View {
         switch step {
         case 0: return "Your Mac just\nlearned to listen"
         case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
+        case modelsStep: return "Private models,\non your Mac"
         case nearbyStep: return "Other Yappers,\nright here"
         case shortcutsStep: return "Your shortcuts,\nready to go"
         default: return "Hold \(store.hotkeyDisplay).\nJust talk."
@@ -2372,6 +2375,9 @@ private struct OnboardingView: View {
                 ? "Accessibility lets Yap notice your key and paste for you. "
                     + "The microphone is only on while you hold the key."
                 : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
+        case modelsStep:
+            return "Voice mood, noise cleanup, speaker verification, and local language intelligence "
+                + "all run offline. Start them downloading in the background — you can use Yap right away."
         case nearbyStep:
             return "Yap can find other Yappers on this network, to share who’s who "
                 + "and record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
@@ -2396,6 +2402,7 @@ private struct OnboardingView: View {
             Stage {
                 switch step {
                 case 1: PermissionsStage(store: store).transition(.opacity)
+                case modelsStep: OnboardingModelsStage(store: store).transition(.opacity)
                 case nearbyStep: NearbyIntroStage(store: store).transition(.opacity)
                 case shortcutsStep: ShortcutsStage(store: store).transition(.opacity)
                 default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
@@ -2435,6 +2442,17 @@ private struct OnboardingView: View {
             }
 
             Button(step < stepCount - 1 ? "Next" : "Start Using Yap") {
+                if step == modelsStep {
+                    if store.config.meetingEmotionHeatmap { store.downloadEnhancementModel(.senseVoice) }
+                    if store.config.meetingDenoiseBeforeTranscribe { store.downloadEnhancementModel(.localVqe) }
+                    store.downloadEnhancementModel(.campPlus)
+                    let llm = store.config.localLLMModel.resolved()
+                    if llm.engine == .mlx, SpeechRewriter.isMLXHelperAvailable, !LocalLLMPaths.isCached(llm) {
+                        Task.detached(priority: .utility) {
+                            _ = await MLXModelDownloads.shared.download(llm) { _ in }
+                        }
+                    }
+                }
                 if step < stepCount - 1 {
                     store.onboardingStep = step + 1
                 } else {

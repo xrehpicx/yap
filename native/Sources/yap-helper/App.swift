@@ -164,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
         signal(SIGPIPE, SIG_IGN)
+        if Config.migrateDefaultEnhancementsIfNeeded() {
+            config = Config.load()
+        }
         SpeechRewriter.setPreferredModel(config.localLLMModel)
 
         // A key set as the main one can still be listed in extraHotkeys; show it once.
@@ -1080,24 +1083,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Pre-downloads meeting enhancement models (SenseVoice mood, LocalVQE denoise, CAM++ speaker
-    /// stitching) sequentially in the background as part of setup so they are ready on disk without
-    /// waiting for the user to manually click Download in Settings → Meetings.
+    /// stitching) and the recommended on-device MLX language model sequentially in the background
+    /// so every local feature works out of the box without manual clicks in Settings.
     private func prefetchMeetingEnhancementModels() {
         let missing = MeetingEnhancementModel.allCases.filter { !$0.isCached }
-        guard !missing.isEmpty else { return }
-        if let store = self.store {
-            store.downloadAllEnhancementModelsIfNeeded()
-        } else {
-            Task.detached(priority: .utility) {
-                for model in missing {
-                    guard !model.isCached else { continue }
-                    do {
-                        try await model.download()
-                        Log.info("setup: downloaded \(model.displayName) meeting model")
-                    } catch {
-                        Log.info("setup: \(model.displayName) prefetch failed: \(error.localizedDescription)")
+        if !missing.isEmpty {
+            if let store = self.store {
+                store.downloadAllEnhancementModelsIfNeeded()
+            } else {
+                Task.detached(priority: .utility) {
+                    for model in missing {
+                        guard !model.isCached else { continue }
+                        do {
+                            try await model.download()
+                            Log.info("setup: downloaded \(model.displayName) meeting model")
+                        } catch {
+                            Log.info("setup: \(model.displayName) prefetch failed: \(error.localizedDescription)")
+                        }
                     }
                 }
+            }
+        }
+
+        let llm = config.localLLMModel.resolved()
+        if llm.engine == .mlx, SpeechRewriter.isMLXHelperAvailable, !LocalLLMPaths.isCached(llm) {
+            Task.detached(priority: .utility) {
+                let ok = await MLXModelDownloads.shared.download(llm) { _ in }
+                Log.info("setup: \(llm.shortName) MLX prefetch \(ok ? "ready" : "deferred")")
             }
         }
     }

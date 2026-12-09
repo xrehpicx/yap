@@ -212,11 +212,11 @@ struct Config: Codable, Equatable {
     /// Speaker diarizer used when finalizing meeting recordings.
     var meetingDiarizer = MeetingDiarizerID.nemotron3Rolling.rawValue
     /// Tag each finalized meeting turn with an emotion (SenseVoice on the Neural Engine) and draw a
-    /// Mood ribbon above the timeline. Off by default; needs the SenseVoice model downloaded.
-    var meetingEmotionHeatmap = false
+    /// Mood ribbon above the timeline. Enabled by default; downloads SenseVoice in the background.
+    var meetingEmotionHeatmap = true
     /// Clean noisy-room audio with LocalVQE before diarization and transcription (stored audio is
-    /// never modified). Off by default; runs only when the LocalVQE model is already downloaded.
-    var meetingDenoiseBeforeTranscribe = false
+    /// never modified). Enabled by default; runs once the LocalVQE model is downloaded.
+    var meetingDenoiseBeforeTranscribe = true
     /// Speaker embedder for cross-slice speaker stitching: "auto" (CAM++ when downloaded, else
     /// WeSpeaker), "campplus", or "wespeaker". Saved Voice IDs always stay WeSpeaker.
     var meetingSpeakerEmbedder = "auto"
@@ -421,6 +421,37 @@ struct Config: Codable, Equatable {
         var object = existing as? [String: Any] ?? [:]
         object[key] = value
         writeJSONDictionary(object, to: url)
+    }
+
+    static let defaultEnhancementsMigrationKey = "yap.migratedDefaultEnhancementsV1"
+
+    /// One-time migration for existing installs created when Mood tagging and LocalVQE noise cleanup
+    /// defaulted to `false`: turns both on once and persists to `config.json`, while honoring any
+    /// later opt-out by the user.
+    @discardableResult
+    static func migrateDefaultEnhancementsIfNeeded(
+        to url: URL = Paths.config,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard !defaults.bool(forKey: defaultEnhancementsMigrationKey) else { return false }
+        defaults.set(true, forKey: defaultEnhancementsMigrationKey)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return false }
+        var changed = false
+        if (object["meetingEmotionHeatmap"] as? Bool) != true {
+            object["meetingEmotionHeatmap"] = true
+            changed = true
+        }
+        if (object["meetingDenoiseBeforeTranscribe"] as? Bool) != true {
+            object["meetingDenoiseBeforeTranscribe"] = true
+            changed = true
+        }
+        if changed {
+            writeJSONDictionary(object, to: url)
+        }
+        return changed
     }
 
     /// Writes the config atomically to `url`, preserving any unknown keys already present on disk.

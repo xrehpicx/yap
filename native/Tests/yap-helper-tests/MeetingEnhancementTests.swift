@@ -297,14 +297,21 @@ final class MeetingEnhancementTests: XCTestCase {
 
     func testMeetingEnhancementConfigDefaultsAndDecoding() throws {
         let defaults = Config()
-        XCTAssertFalse(defaults.meetingEmotionHeatmap)
-        XCTAssertFalse(defaults.meetingDenoiseBeforeTranscribe)
+        XCTAssertTrue(defaults.meetingEmotionHeatmap)
+        XCTAssertTrue(defaults.meetingDenoiseBeforeTranscribe)
         XCTAssertEqual(defaults.meetingSpeakerEmbedder, "auto")
 
         let legacy = try JSONDecoder().decode(Config.self, from: Data(#"{"meetingDiarizer": "nemotron3-rolling"}"#.utf8))
-        XCTAssertFalse(legacy.meetingEmotionHeatmap)
-        XCTAssertFalse(legacy.meetingDenoiseBeforeTranscribe)
+        XCTAssertTrue(legacy.meetingEmotionHeatmap)
+        XCTAssertTrue(legacy.meetingDenoiseBeforeTranscribe)
         XCTAssertEqual(legacy.meetingSpeakerEmbedder, "auto")
+
+        let explicitOff = try JSONDecoder().decode(
+            Config.self,
+            from: Data(#"{"meetingEmotionHeatmap": false, "meetingDenoiseBeforeTranscribe": false}"#.utf8)
+        )
+        XCTAssertFalse(explicitOff.meetingEmotionHeatmap)
+        XCTAssertFalse(explicitOff.meetingDenoiseBeforeTranscribe)
 
         let json = #"{"meetingEmotionHeatmap": true, "meetingDenoiseBeforeTranscribe": true, "meetingSpeakerEmbedder": "CAM++"}"#
         let on = try JSONDecoder().decode(Config.self, from: Data(json.utf8))
@@ -320,6 +327,29 @@ final class MeetingEnhancementTests: XCTestCase {
         XCTAssertTrue(opts.denoiseBeforeTranscribe)
         XCTAssertTrue(opts.emotionTagging)
         XCTAssertEqual(opts.speakerEmbedder, .campplus)
+    }
+
+    func testDefaultEnhancementsMigrationRunsOnceForExistingInstalls() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yap-migrate-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try #"{"meetingEmotionHeatmap": false, "meetingDenoiseBeforeTranscribe": false}"#.write(
+            to: tmp, atomically: true, encoding: .utf8)
+
+        let suiteName = "yap.migration.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(Config.migrateDefaultEnhancementsIfNeeded(to: tmp, defaults: ud))
+        let migrated = try JSONDecoder().decode(Config.self, from: Data(contentsOf: tmp))
+        XCTAssertTrue(migrated.meetingEmotionHeatmap)
+        XCTAssertTrue(migrated.meetingDenoiseBeforeTranscribe)
+
+        // If user later explicitly opts out, migration must NOT flip them back on.
+        Config.persist("meetingEmotionHeatmap", false, to: tmp)
+        XCTAssertFalse(Config.migrateDefaultEnhancementsIfNeeded(to: tmp, defaults: ud))
+        let optedOut = try JSONDecoder().decode(Config.self, from: Data(contentsOf: tmp))
+        XCTAssertFalse(optedOut.meetingEmotionHeatmap)
+        XCTAssertTrue(optedOut.meetingDenoiseBeforeTranscribe)
     }
 
     func testDenoiseFallsBackToRawAudioWhenModelMissing() async throws {
