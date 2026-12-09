@@ -502,6 +502,10 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let sent: Bool?
     let emotion: String?
     let emotionScore: Double?
+    /// Speaker label when Voice ID detects someone else spoke this dictation (nil for your own takes).
+    let speaker: String?
+    /// False when Voice ID matched another speaker (or clearly not your enrolled Voice ID).
+    let isYou: Bool?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
@@ -509,7 +513,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         asrMs: Double? = nil, formatMs: Double? = nil, insertMs: Double? = nil, speculateMs: Double? = nil,
         silenceAtKeyUpMs: Double? = nil, appBundleID: String? = nil, handsFree: Bool? = nil,
         lowLatencyAudio: Bool? = nil, sent: Bool? = nil,
-        emotion: String? = nil, emotionScore: Double? = nil
+        emotion: String? = nil, emotionScore: Double? = nil,
+        speaker: String? = nil, isYou: Bool? = nil
     ) {
         self.at = at
         self.text = text
@@ -532,7 +537,12 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.sent = sent
         self.emotion = emotion
         self.emotionScore = emotionScore
+        self.speaker = speaker
+        self.isYou = isYou
     }
+
+    /// True unless Voice ID explicitly flagged this dictation as spoken by someone else.
+    var isByMe: Bool { isYou != false }
 
     /// Typed mood when SenseVoice tagged this dictation clip.
     var parsedEmotion: MeetingEmotion? {
@@ -639,6 +649,20 @@ enum History {
         score: Double,
         in url: URL = Paths.history
     ) {
+        updateTags(at: timestamp, text: text, emotion: emotion, score: score, speaker: nil, isYou: nil, in: url)
+    }
+
+    /// Updates mood and/or Voice ID speaker metadata on a recently appended dictation entry off the hot path.
+    static func updateTags(
+        at timestamp: String,
+        text: String,
+        emotion: String? = nil,
+        score: Double? = nil,
+        speaker: String? = nil,
+        isYou: Bool? = nil,
+        in url: URL = Paths.history
+    ) {
+        guard emotion != nil || speaker != nil || isYou != nil else { return }
         guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
         var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         var updated = false
@@ -647,8 +671,10 @@ enum History {
                   obj["at"] as? String == timestamp,
                   obj["text"] as? String == text
             else { continue }
-            obj["emotion"] = emotion
-            obj["emotionScore"] = (score * 1000).rounded() / 1000
+            if let emotion { obj["emotion"] = emotion }
+            if let score { obj["emotionScore"] = (score * 1000).rounded() / 1000 }
+            if let speaker { obj["speaker"] = speaker }
+            if let isYou { obj["isYou"] = isYou }
             if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
                let serialized = String(data: data, encoding: .utf8)
             {

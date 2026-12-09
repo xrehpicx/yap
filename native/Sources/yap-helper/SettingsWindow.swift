@@ -3372,18 +3372,34 @@ private struct HistoryView: View {
     @ObservedObject var store: AppStore
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
+    @State private var moodFilter: MeetingEmotion? = nil
+    @State private var onlyNotMe = false
     @State private var confirmClear = false
     @FocusState private var searchFocused: Bool
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasActiveFilter: Bool { moodFilter != nil || onlyNotMe }
+    private var hasAnyNotMeEntries: Bool { store.historyEntries.contains { !$0.isByMe } }
+    private var hasAnyMoodEntries: Bool { store.historyEntries.contains { $0.parsedEmotion != nil } }
 
     private var matchingDays: [HistoryDay] {
         let query = trimmedQuery
-        guard !query.isEmpty else { return store.historyDays }
+        let mood = moodFilter
+        let notMe = onlyNotMe
+        guard !query.isEmpty || mood != nil || notMe else { return store.historyDays }
         return store.historyDays.compactMap { day in
-            let items = day.items.filter {
-                $0.entry.text.localizedCaseInsensitiveContains(query)
-                    || $0.entry.raw?.localizedCaseInsensitiveContains(query) == true
+            let items = day.items.filter { item in
+                let e = item.entry
+                if notMe && e.isByMe { return false }
+                if let mood, e.parsedEmotion != mood { return false }
+                if !query.isEmpty {
+                    let textHit = e.text.localizedCaseInsensitiveContains(query)
+                        || e.raw?.localizedCaseInsensitiveContains(query) == true
+                        || e.speaker?.localizedCaseInsensitiveContains(query) == true
+                        || e.parsedEmotion?.label.localizedCaseInsensitiveContains(query) == true
+                    if !textHit { return false }
+                }
+                return true
             }
             return items.isEmpty ? nil : HistoryDay(title: day.title, items: items)
         }
@@ -3392,15 +3408,22 @@ private struct HistoryView: View {
     var body: some View {
         let days = matchingDays
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                searchField
-                Button("Clear…") { confirmClear = true }
-                    .buttonStyle(MatteButtonStyle())
-                    .disabled(store.historyEntries.isEmpty)
-                    .help("Delete every saved dictation")
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    searchField
+                    Button("Clear…") { confirmClear = true }
+                        .buttonStyle(MatteButtonStyle())
+                        .disabled(store.historyEntries.isEmpty)
+                        .help("Delete every saved dictation")
+                }
+
+                if !store.historyEntries.isEmpty && (hasAnyMoodEntries || hasAnyNotMeEntries || hasActiveFilter) {
+                    filterBar
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
 
             if days.isEmpty {
                 emptyState
@@ -3491,6 +3514,89 @@ private struct HistoryView: View {
         .animation(.easeOut(duration: 0.12), value: searchFocused)
     }
 
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                historyFilterPill(
+                    title: "All",
+                    dotColor: nil,
+                    active: !hasActiveFilter
+                ) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        moodFilter = nil
+                        onlyNotMe = false
+                    }
+                }
+
+                ForEach(VibePalette.moodOrder, id: \.self) { mood in
+                    let count = store.historyEntries.filter { $0.isByMe && $0.parsedEmotion == mood }.count
+                    if count > 0 || moodFilter == mood {
+                        historyFilterPill(
+                            title: count > 0 ? "\(mood.label) \(count)" : mood.label,
+                            dotColor: VibePalette.mood(mood, scheme),
+                            active: moodFilter == mood
+                        ) {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                moodFilter = moodFilter == mood ? nil : mood
+                                if moodFilter != nil { onlyNotMe = false }
+                            }
+                        }
+                    }
+                }
+
+                if hasAnyNotMeEntries || onlyNotMe {
+                    let notMeCount = store.historyEntries.filter { !$0.isByMe }.count
+                    historyFilterPill(
+                        title: notMeCount > 0 ? "Not me \(notMeCount)" : "Not me",
+                        dotColor: Palette.accent,
+                        active: onlyNotMe
+                    ) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            onlyNotMe.toggle()
+                            if onlyNotMe { moodFilter = nil }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func historyFilterPill(
+        title: String,
+        dotColor: Color?,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5.5, height: 5.5)
+                }
+                Text(title)
+                    .font(.system(size: 10.5, weight: active ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(active ? (dotColor ?? .primary) : .secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule().fill(
+                    active
+                        ? (dotColor ?? Palette.accent).opacity(scheme == .dark ? 0.16 : 0.12)
+                        : Surface.control(scheme).opacity(0.65)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    active ? (dotColor ?? Palette.accent).opacity(0.45) : Surface.hairline(scheme),
+                    lineWidth: 0.5
+                )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var emptyState: some View {
         let filtering = !store.historyEntries.isEmpty
         return VStack(spacing: 6) {
@@ -3502,7 +3608,9 @@ private struct HistoryView: View {
             }
             Text(
                 filtering
-                    ? "Nothing you’ve dictated matches “\(trimmedQuery)”."
+                    ? (trimmedQuery.isEmpty
+                        ? "No dictations match the active filter."
+                        : "Nothing you’ve dictated matches “\(trimmedQuery)”.")
                     : store.config.history
                         ? "Hold \(store.hotkeyDisplay) and speak. What you say is kept here, on this Mac."
                         : "Keeping a history is turned off in Settings."
@@ -3511,6 +3619,14 @@ private struct HistoryView: View {
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
             .frame(maxWidth: 300)
+            if hasActiveFilter {
+                Button("Reset filters") {
+                    moodFilter = nil
+                    onlyNotMe = false
+                }
+                .buttonStyle(MatteButtonStyle())
+                .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 30)
@@ -3551,10 +3667,47 @@ private struct HistoryRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                Text(detail)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+
+                    if !item.entry.isByMe {
+                        let label = item.entry.speaker ?? "Not you"
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text(label)
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(Palette.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule().fill(Palette.accent.opacity(scheme == .dark ? 0.14 : 0.10))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(Palette.accent.opacity(0.35), lineWidth: 0.5)
+                        )
+                        .help("Voice ID detected this dictation wasn’t spoken by you")
+                    } else if let mood = item.entry.parsedEmotion {
+                        let col = VibePalette.mood(mood, scheme)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(col)
+                                .frame(width: 5, height: 5)
+                            Text(mood.label)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(col)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule().fill(col.opacity(scheme == .dark ? 0.12 : 0.10))
+                        )
+                    }
+                }
             }
 
             HStack(spacing: 2) {

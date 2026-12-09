@@ -2115,19 +2115,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
                 delivery: delivery.rawValue, telemetry: enriched)
         }
-        // Tag dictation mood asynchronously off the hot path (works for EVERY ASR model).
-        if let entryAt = historyTimestamp, MeetingEmotionAnalyzer.isModelCached,
+        // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
+        if let entryAt = historyTimestamp,
            audioForMood != nil || rawSegmentsForMood != nil
         {
             let preResampled = audioForMood
             let rawSegs = rawSegmentsForMood
             let entryText = text
+            let hasSenseVoice = MeetingEmotionAnalyzer.isModelCached
             Task.detached(priority: .utility) { [weak self] in
                 let samples = preResampled ?? rawSegs.map { Recorder.resample($0) } ?? []
-                guard let tag = await MeetingEmotionAnalyzer.shared.classifyClip(samples) else { return }
-                History.updateEmotion(
-                    at: entryAt, text: entryText, emotion: tag.emotion.rawValue, score: Double(tag.score))
-                await MainActor.run {
+                guard !samples.isEmpty else { return }
+                let moodTag = hasSenseVoice ? await MeetingEmotionAnalyzer.shared.classifyClip(samples) : nil
+                let speakerCheck = await DictationSpeakerVerifier.shared.verify(samples16k: samples)
+                guard moodTag != nil || speakerCheck != nil else { return }
+                History.updateTags(
+                    at: entryAt,
+                    text: entryText,
+                    emotion: moodTag?.emotion.rawValue,
+                    score: moodTag.map { Double($0.score) },
+                    speaker: speakerCheck?.speakerName,
+                    isYou: speakerCheck?.isYou
+                )
+                await MainActor.run { [weak self] in
                     if self?.windowController?.isVisible == true {
                         self?.store?.reloadHistory()
                     }

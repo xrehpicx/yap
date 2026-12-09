@@ -152,4 +152,38 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(report.totalYourSamples, 2)
         XCTAssertEqual(report.speakers.first(where: { $0.isYou })?.turnCount, 2)
     }
+
+    func testHistoryUpdateTagsAndNotMeDictationExcludedFromPersonalVibe() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-vibe-tags-\(UUID().uuidString.prefix(8)).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let ts = History.append(
+            text: "Hey can you check this?",
+            raw: nil,
+            audioSeconds: 2.4,
+            transcribeMs: 52,
+            delivery: "pasted",
+            telemetry: HistoryTelemetry(model: "fluid-speech-pro"),
+            to: url
+        )
+        History.updateTags(
+            at: ts,
+            text: "Hey can you check this?",
+            emotion: "angry",
+            score: 0.91,
+            speaker: "Mayank",
+            isYou: false,
+            in: url
+        )
+        let entries = History.entries(limit: 10, from: url)
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].speaker, "Mayank")
+        XCTAssertEqual(entries[0].isYou, false)
+        XCTAssertFalse(entries[0].isByMe)
+
+        let report = VibeAnalytics.buildReport(history: entries, meetings: [])
+        XCTAssertEqual(report.yourDictations.total, 0)
+        XCTAssertEqual(report.totalYourSamples, 0)
+    }
 }

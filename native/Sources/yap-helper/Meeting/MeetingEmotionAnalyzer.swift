@@ -192,3 +192,67 @@ actor MeetingEmotionAnalyzer {
         return mgr
     }
 }
+
+/// Conservatively verifies whether a dictation clip (>= 1.5 s) was spoken by the user's enrolled
+/// `isSelf` Voice ID or by another person, running off the dictation hot path.
+actor DictationSpeakerVerifier {
+    static let shared = DictationSpeakerVerifier()
+
+    struct Result: Equatable, Sendable {
+        let isYou: Bool
+        let speakerName: String?
+    }
+
+    private var diarizerManager: OfflineDiarizerManager?
+
+    func verify(samples16k: [Float]) async -> Result? {
+        let profiles = SpeakerVoiceprintStore.load().filter(\.hasVoiceprint)
+        guard let selfProfile = profiles.first(where: { $0.isSelf == true }) else { return nil }
+        guard samples16k.count >= 24_000 else { return nil } // >= 1.5 s
+
+        let mgr: OfflineDiarizerManager
+        if let diarizerManager {
+            mgr = diarizerManager
+        } else {
+            let created = OfflineDiarizerManager(config: .default)
+            guard (try? await created.prepareModels()) != nil else { return nil }
+            diarizerManager = created
+            mgr = created
+        }
+
+        guard let emb = try? await MeetingFinalizer.extractVoiceprintEmbedding(
+            fromSamples: samples16k, manager: mgr)
+        else { return nil }
+
+        func bestScore(against entry: SpeakerVoiceprintStore.Entry) -> Float {
+            var best: Float = -1
+            if entry.centroid.count == emb.count {
+                best = max(best, SpeakerVoiceprintStore.cosine(emb, entry.centroid))
+            }
+            for s in entry.samples where s.embedding.count == emb.count {
+                best = max(best, SpeakerVoiceprintStore.cosine(emb, s.embedding))
+            }
+            return best
+        }
+
+        let selfScore = bestScore(against: selfProfile)
+        guard selfScore > -1 else { return nil }
+
+        // Check if another enrolled speaker clearly matches better than You.
+        var bestOther: (name: String, score: Float)?
+        for p in profiles where p.isSelf != true {
+            let s = bestScore(against: p)
+            if s > (bestOther?.score ?? -1) {
+                bestOther = (p.name, s)
+            }
+        }
+        if let other = bestOther, other.score >= 0.62, other.score >= selfScore + 0.08 {
+            return Result(isYou: false, speakerName: other.name)
+        }
+        // Only flag as "Someone else" on >= 2.0 s clips with clearly low similarity to your Voice ID.
+        if samples16k.count >= 32_000 && selfScore < 0.36 {
+            return Result(isYou: false, speakerName: "Someone else")
+        }
+        return Result(isYou: true, speakerName: nil)
+    }
+}

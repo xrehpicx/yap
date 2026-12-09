@@ -161,19 +161,29 @@ struct VibeInsightsView: View {
 
     @MainActor
     private func copyShareCard(report: VibeAnalytics.Report) {
+        let style = store.vibeLayoutStyle
+        let currentScheme = scheme
+        let snapshotView = VibeExportSnapshot(
+            report: report,
+            style: style,
+            scheme: currentScheme
+        )
+        let renderer = ImageRenderer(content: snapshotView)
+        renderer.scale = 2.0
+        guard let nsImage = renderer.nsImage,
+              let tiff = nsImage.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:])
+        else { return }
+
+        // Put ONLY image representations (PNG + TIFF) on the pasteboard — omitting plain text
+        // ensures pasting (⌘V) into X, Slack, Messages, Discord, and Notes always drops the image.
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(report.shareText, forType: .string)
+        pb.declareTypes([.png, .tiff], owner: nil)
+        pb.setData(png, forType: .png)
+        pb.setData(tiff, forType: .tiff)
 
-        let cardView = VibeShareCardSnapshot(report: report)
-        let renderer = ImageRenderer(content: cardView)
-        renderer.scale = 2.0
-        if let nsImage = renderer.nsImage, let tiff = nsImage.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:])
-        {
-            pb.setData(png, forType: .png)
-        }
         copiedCard = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             copiedCard = false
@@ -188,10 +198,23 @@ private struct VibeActions {
     let scanStatus: String?
     let copiedCard: Bool
     let canScanModel: Bool
+    var isExportSnapshot: Bool = false
     let showInfo: Binding<Bool>
     let onScanUntagged: () -> Void
     let onRescanAll: () -> Void
     let onShare: () -> Void
+
+    static let exportDummy = VibeActions(
+        isScanning: false,
+        scanStatus: nil,
+        copiedCard: false,
+        canScanModel: false,
+        isExportSnapshot: true,
+        showInfo: .constant(false),
+        onScanUntagged: {},
+        onRescanAll: {},
+        onShare: {}
+    )
 }
 
 private struct VibeInfoTrigger: View {
@@ -201,32 +224,34 @@ private struct VibeInfoTrigger: View {
     @State private var hovering = false
 
     var body: some View {
-        Button {
-            actions.showInfo.wrappedValue.toggle()
-        } label: {
-            Image(systemName: "info.circle")
-                .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(VibePalette.ink(scheme, opacity: hovering ? 0.92 : 0.48))
-                .frame(width: 22, height: 22)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("How Voice Vibes works (100% local)")
-        .popover(isPresented: actions.showInfo, arrowEdge: .bottom) {
-            VibeHowItWorksPopover(
-                report: report,
-                isScanning: actions.isScanning,
-                scanStatus: actions.scanStatus,
-                onScanUntagged: {
-                    actions.showInfo.wrappedValue = false
-                    actions.onScanUntagged()
-                },
-                onRescanAll: {
-                    actions.showInfo.wrappedValue = false
-                    actions.onRescanAll()
-                }
-            )
+        if !actions.isExportSnapshot {
+            Button {
+                actions.showInfo.wrappedValue.toggle()
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: hovering ? 0.92 : 0.48))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help("How Voice Vibes works (100% local)")
+            .popover(isPresented: actions.showInfo, arrowEdge: .bottom) {
+                VibeHowItWorksPopover(
+                    report: report,
+                    isScanning: actions.isScanning,
+                    scanStatus: actions.scanStatus,
+                    onScanUntagged: {
+                        actions.showInfo.wrappedValue = false
+                        actions.onScanUntagged()
+                    },
+                    onRescanAll: {
+                        actions.showInfo.wrappedValue = false
+                        actions.onRescanAll()
+                    }
+                )
+            }
         }
     }
 }
@@ -239,43 +264,45 @@ private struct VibeActionLinkStrip: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: compact ? 8 : 11) {
-            if actions.isScanning {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.mini)
-                    Text(actions.scanStatus ?? "Scanning…")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+        if !actions.isExportSnapshot {
+            HStack(spacing: compact ? 8 : 11) {
+                if actions.isScanning {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(actions.scanStatus ?? "Scanning…")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
+                    }
+                } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
+                    Button(action: actions.onScanUntagged) {
+                        Text("Scan \(report.untaggedMeetingCount) →")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Palette.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Scan \(report.untaggedMeetingCount) untagged meeting\(report.untaggedMeetingCount == 1 ? "" : "s") with SenseVoice locally")
+                } else if actions.canScanModel && report.taggedMeetingCount > 0 {
+                    Button(action: actions.onRescanAll) {
+                        Text("Rescan")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Re-run local SenseVoice mood tagging across all meetings")
                 }
-            } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
-                Button(action: actions.onScanUntagged) {
-                    Text("Scan \(report.untaggedMeetingCount) →")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Palette.accent)
-                }
-                .buttonStyle(.plain)
-                .help("Scan \(report.untaggedMeetingCount) untagged meeting\(report.untaggedMeetingCount == 1 ? "" : "s") with SenseVoice locally")
-            } else if actions.canScanModel && report.taggedMeetingCount > 0 {
-                Button(action: actions.onRescanAll) {
-                    Text("Rescan")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
-                }
-                .buttonStyle(.plain)
-                .help("Re-run local SenseVoice mood tagging across all meetings")
-            }
 
-            if report.totalYourSamples > 0 {
-                Button(action: actions.onShare) {
-                    Text(actions.copiedCard ? "Copied" : "Share")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(actions.copiedCard ? VibePalette.mood(.happy, scheme) : VibePalette.ink(scheme, opacity: 0.68))
+                if report.totalYourSamples > 0 {
+                    Button(action: actions.onShare) {
+                        Text(actions.copiedCard ? "Copied image" : "Share")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(actions.copiedCard ? VibePalette.mood(.happy, scheme) : VibePalette.ink(scheme, opacity: 0.68))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Vibes UI image to clipboard")
                 }
-                .buttonStyle(.plain)
-                .help("Copy Vibe Card image & summary to clipboard")
-            }
 
-            VibeInfoTrigger(report: report, actions: actions)
+                VibeInfoTrigger(report: report, actions: actions)
+            }
         }
     }
 }
@@ -2310,92 +2337,86 @@ private struct SpotlightVibeLayout: View {
     }
 }
 
-// MARK: - Editorial Share Card PNG Snapshot
+// MARK: - Full-UI Image Export Snapshot
 
-private struct VibeShareCardSnapshot: View {
+private struct VibeExportSnapshot: View {
     let report: VibeAnalytics.Report
+    let style: VibeLayoutStyle
+    let scheme: ColorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let bg = scheme == .dark
+            ? Color(red: 0.086, green: 0.086, blue: 0.094)
+            : Color(red: 0.969, green: 0.953, blue: 0.918)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
+        VStack(spacing: 0) {
+            // Subtle minimal header bar
             HStack {
-                Text("YAP · VOICE VIBES")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(1.4)
-                    .foregroundStyle(.white.opacity(0.55))
+                HStack(spacing: 6) {
+                    Circle().fill(Palette.accent).frame(width: 6, height: 6)
+                    Text("YAP · VOICE VIBES")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(1.4)
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+                }
                 Spacer()
                 Text("100% LOCAL · MAC")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .tracking(1.0)
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.40))
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
             }
 
-            Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+            // Render the exact chosen Vibes UI layout
+            renderedLayout
+                .frame(width: 740, height: 472)
 
-            HStack(alignment: .center, spacing: 14) {
-                HStack(alignment: .center, spacing: 4) {
-                    Text("\(report.yourChillScore)")
-                        .font(.system(size: 56, weight: .ultraLight).monospacedDigit())
-                        .tracking(-2)
-                        .foregroundStyle(.white)
-                    RoundedRectangle(cornerRadius: 0.5)
-                        .fill(Palette.accent)
-                        .frame(width: 2, height: 38)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(report.archetype.title)
-                        .font(.system(size: 20, design: .serif))
-                        .italic()
-                        .foregroundStyle(.white)
-                    if let comp = report.chillComparison {
-                        Text(comp.headline)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.7))
-                    } else {
-                        Text(report.archetype.tagline)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-            }
-
-            if !report.awards.isEmpty {
-                Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
-                HStack(spacing: 14) {
-                    ForEach(report.awards.prefix(3)) { award in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(award.title.uppercased())
-                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                .tracking(0.8)
-                                .foregroundStyle(.white.opacity(0.45))
-                            Text(award.winnerName)
-                                .font(.system(size: 14, design: .serif))
-                                .foregroundStyle(.white)
-                            Text(award.metricLabel.split(separator: " ").first.map(String.init) ?? award.metricLabel)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(VibePalette.mood(award.mood, .dark))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-
+            // Subtle signature footer
             HStack {
                 Text("\(report.totalYourSamples) moments · \(report.taggedMeetingCount) meetings")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.38))
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
                 Spacer()
                 Text("yap.raj.how")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 10)
+            .overlay(alignment: .top) {
+                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
             }
         }
-        .padding(24)
-        .frame(width: 480)
-        .background(Color(red: 0.075, green: 0.075, blue: 0.082))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(0.1), lineWidth: 0.75)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(width: 740)
+        .background(bg)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(VibePalette.hairline(scheme), lineWidth: 0.8))
+        .environment(\.colorScheme, scheme)
+    }
+
+    @ViewBuilder
+    private var renderedLayout: some View {
+        let dummy = VibeActions.exportDummy
+        switch style {
+        case .almanac:
+            AlmanacVibeLayout(report: report, actions: dummy)
+        case .portrait:
+            PortraitFieldVibeLayout(report: report, actions: dummy)
+        case .instrument:
+            InstrumentVibeLayout(report: report, actions: dummy)
+        case .journal:
+            JournalVibeLayout(report: report, actions: dummy)
+        case .poster:
+            PosterVibeLayout(report: report, actions: dummy)
+        case .orbit:
+            OrbitVibeLayout(report: report, actions: dummy)
+        case .spotlight:
+            SpotlightVibeLayout(report: report, actions: dummy)
+        }
     }
 }

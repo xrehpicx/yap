@@ -69,7 +69,7 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         CuratedRule(
             canonicalLabel: "Crying",
             category: "reaction",
-            threshold: 0.56,
+            threshold: 0.46,
             rawLabels: ["Crying", "Baby cry", "Whimper", "Wail"]
         ),
         CuratedRule(
@@ -271,13 +271,17 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         while offset < total {
             let endIdx = min(total, offset + win)
             let count = endIdx - offset
-            // Skip tiny tail fragments (< 0.4 s) and pure silence (< 0.002 RMS).
+            // Skip tiny tail fragments (< 0.4 s) and pure silence (check both RMS and peak so brief
+            // transients like sneezes, coughs, and door knocks inside a quiet 2.55 s window pass).
             if count >= Int(0.4 * Double(Self.sampleRate)) {
                 var rms: Float = 0
+                var peak: Float = 0
                 samples16k.withUnsafeBufferPointer { buf in
-                    vDSP_rmsqv(buf.baseAddress! + offset, 1, &rms, vDSP_Length(count))
+                    let base = buf.baseAddress! + offset
+                    vDSP_rmsqv(base, 1, &rms, vDSP_Length(count))
+                    vDSP_maxmgv(base, 1, &peak, vDSP_Length(count))
                 }
-                if rms >= 0.002 {
+                if rms >= 0.0015 || peak >= 0.015 {
                     let nominalStart = Double(offset) / Double(Self.sampleRate)
                     let nominalEnd = Double(endIdx) / Double(Self.sampleRate)
                     let t0 = mapper?.sessionTime(forNominalSeconds: nominalStart) ?? nominalStart
@@ -327,6 +331,17 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
         let n = min(probs.count, labels.count)
         guard n > 0 else { return [] }
 
+        // Measure dominant speech presence in this window so harmonic speech resonance doesn't
+        // falsely trigger Music or Whimper tags during normal conversation.
+        var speechProb: Float = 0
+        for i in 0..<n {
+            let raw = labels[i]
+            if raw == "Speech" || raw == "Conversation" || raw == "Male speech" || raw == "Female speech" {
+                if probs[i] > speechProb { speechProb = probs[i] }
+            }
+        }
+        let speechDominant = speechProb >= 0.70
+
         // Keep the strongest probability per canonical label within this window.
         var bestByLabel: [String: (category: String, prob: Float)] = [:]
         for i in 0..<n {
@@ -336,7 +351,13 @@ final class MeetingSoundEventDetector: @unchecked Sendable {
             if ignoredRawLabels.contains(raw) { continue }
 
             if let rule = rawLabelToRule[raw] {
-                guard p >= rule.threshold else { continue }
+                let effectiveThreshold: Float
+                if speechDominant && (rule.canonicalLabel == "Music" || rule.canonicalLabel == "Crying") {
+                    effectiveThreshold = max(rule.threshold, 0.62)
+                } else {
+                    effectiveThreshold = rule.threshold
+                }
+                guard p >= effectiveThreshold else { continue }
                 if let prev = bestByLabel[rule.canonicalLabel] {
                     if p > prev.prob { bestByLabel[rule.canonicalLabel] = (rule.category, p) }
                 } else {

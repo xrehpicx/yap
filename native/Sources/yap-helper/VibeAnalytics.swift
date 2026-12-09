@@ -227,9 +227,9 @@ enum VibeAnalytics {
             }
         }
 
-        // 1) Dictations across all ASR models
+        // 1) Dictations across all ASR models (exclude takes Voice ID flagged as someone else)
         for entry in history {
-            guard let mood = entry.parsedEmotion else { continue }
+            guard entry.isByMe, let mood = entry.parsedEmotion else { continue }
             yourOverall.add(mood)
             yourDictations.add(mood)
             if let m = entry.model, !m.isEmpty { modelSet.insert(m) }
