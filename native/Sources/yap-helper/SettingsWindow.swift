@@ -239,6 +239,32 @@ final class AppStore: ObservableObject {
         selectMeeting(id: id)
     }
 
+    /// A request for the Ambient tab to open one moment (consumed by `AmbientTimelineView`).
+    @Published var pendingAmbientJump: AmbientJumpTarget? = nil
+
+    /// Opens an ambient moment on the Ambient tab, never in MEETINGS: the timeline switches to its
+    /// day and expands it, and with `focused` opens the conversation reader scoped to the
+    /// conversation around `timestampSeconds`. Leaves `selectedMeetingId` alone.
+    func openAmbientMoment(id: String, at timestampSeconds: Double? = nil, focused: Bool = false) {
+        pendingAmbientJump = AmbientJumpTarget(
+            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused)
+        showingSpeakerProfiles = false
+        selectedTab = .ambient
+    }
+
+    /// "Jump to moment" on an open loop: an ambient loop opens its conversation on the Ambient
+    /// tab; a loop from a recorded meeting opens that meeting at the moment it was said.
+    func openOpenLoopSession(id: String, at timestampSeconds: Double) {
+        if meetingSessions.first(where: { $0.id == id })?.isAmbient == true {
+            openAmbientMoment(id: id, at: timestampSeconds, focused: true)
+            return
+        }
+        prepareMeetingJump(id: id, at: timestampSeconds)
+        showingSpeakerProfiles = false
+        viewingLiveMeeting = false
+        selectMeeting(id: id)
+    }
+
     /// A jump waiting for its meeting's transcript and audio to load (see `jumpToMeetingAudio`).
     var pendingMeetingJump: MeetingMomentJump?
 
@@ -2680,10 +2706,9 @@ private struct HomeView: View {
             }
 
             if showsLibraryDashboard {
-                HomeOpenLoopsStrip(store: store) { meetingId in
-                    store.showingSpeakerProfiles = false
-                    store.viewingLiveMeeting = false
-                    store.selectMeeting(id: meetingId)
+                HomeOpenLoopsStrip(store: store) { sessionId, timestamp in
+                    // Ambient loops open their conversation on the Ambient tab, never in MEETINGS.
+                    store.openOpenLoopSession(id: sessionId, at: timestamp)
                 }
             }
 

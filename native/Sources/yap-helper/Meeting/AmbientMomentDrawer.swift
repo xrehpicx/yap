@@ -24,6 +24,8 @@ struct AmbientMomentDrawer: View {
     @Binding var playRequest: AmbientPlayRequest?
     let previewPlayback: AmbientTimelinePreview.Playback?
     let onForget: () -> Void
+    /// Opens the focused conversation reader, at the playhead when this moment is playing.
+    let onFocus: (_ transcriptTime: Double?) -> Void
     let scrollTo: (String) -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -191,21 +193,16 @@ struct AmbientMomentDrawer: View {
                 .buttonStyle(TimelineActionStyle())
                 .help("Copy the transcript")
 
-            Menu {
-                Button("Open full view") { store.openMeetingDetail(id: moment.id) }
+            Button {
+                let head: Double? = isThis && player.isAvailable && player.currentTime > 0
+                    ? clock.transcriptTime(forAudio: player.currentTime) : nil
+                onFocus(head)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 14)
-                    .contentShape(Rectangle())
+                Label("Focus", systemImage: "arrow.up.left.and.arrow.down.right")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .tint(.secondary)
-            .fixedSize()
-            .help("More")
-            .accessibilityLabel("More actions")
+            .buttonStyle(TimelineActionStyle())
+            .help("Focus conversation: read it on its own page")
+            .accessibilityLabel("Focus conversation")
 
             Spacer(minLength: 6)
             Button("Forget", action: onForget)

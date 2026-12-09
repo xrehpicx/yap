@@ -109,6 +109,19 @@ final class WindowPreviewTests: XCTestCase {
                 Self.seedAmbient(store, phase: .idleListening, pending: 0)
                 store.selectedTab = .ambient
             }),
+            // An Open Loop jump into a 43-minute episode: the reader opens scoped to the one 3-minute
+            // conversation the loop was said in, with that turn marked. No multitrack, no Resume.
+            ("ambient-conversation-focused", CGSize(width: 780, height: 640), { store in
+                Self.seedAmbient(
+                    store, phase: .idleListening, pending: 0, longEpisode: true,
+                    playback: .init(sessionId: "amb-long", duration: 2580, currentTime: 1962))
+                store.openOpenLoopSession(id: "amb-long", at: 1988)
+            }),
+            // The same episode read whole: quiet breaks mark where each later conversation starts.
+            ("ambient-conversation-all", CGSize(width: 780, height: 640), { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0, longEpisode: true)
+                store.openAmbientMoment(id: "amb-long", focused: true)
+            }),
             ("home-ambient-strip", Self.compact, { store in
                 Self.seedAmbient(store, phase: .idleListening, pending: 0)
             }),
@@ -696,6 +709,7 @@ final class WindowPreviewTests: XCTestCase {
         expandedId: String? = nil,
         showsSaved: Bool = false,
         searchQuery: String? = nil,
+        longEpisode: Bool = false,
         playback: AmbientTimelinePreview.Playback? = nil
     ) {
         let iso = ISO8601DateFormatter()
@@ -798,6 +812,63 @@ final class WindowPreviewTests: XCTestCase {
         let amb1 = rec("amb-1", "Ambient — y", at(9, 12), 136, "The knock detector fired twice during standup, we should raise the threshold a bit.", ["Hitesh", "Pooja"], words: 172, quotes: 2)
         let ambY = rec("amb-y", "Storage budget", at(16, 20, dayOffset: -1), 96, "The retro went long but we finally agreed on the storage budget.", ["Mayank"], words: 124, pinned: true)
 
+        // A 43-minute episode with three separate conversations and long quiet stretches between.
+        var sessions = [
+            amb3,
+            rec("mtg-1", "Voice Signature Rollout", at(10, 15), 24 * 60, "Cap voice samples at three or four per speaker.", ["Mayank", "You"], words: 2_840, ambient: false),
+            rec("amb-2", "Coffee order", at(10, 5), 64, "Two oat flat whites and the almond croissant, thanks.", [], words: 41),
+            amb1,
+            ambY,
+        ]
+        var docs = ["amb-3": benchmark, "amb-2": coffee, "amb-1": standup, "amb-y": retro]
+        var loops = [
+            AmbientOpenLoop(id: "l1", text: "Send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
+                            sessionTitle: "", timestampSeconds: 40, createdAt: iso.string(from: at(11, 42)), completed: false),
+        ]
+        if longEpisode {
+            var long = doc(
+                "amb-long",
+                speakers: [
+                    MeetingSpeaker(id: "YOU", displayName: "Raj", isYou: true),
+                    MeetingSpeaker(id: "S1", displayName: "Bishal", embedding: [0.1, 0.4]),
+                    MeetingSpeaker(id: "S2", displayName: "Mayank", embedding: [0.2, 0.3]),
+                ],
+                [
+                    ("a1", "YOU", 240, 262, "Did the nightly eval finish? I saw the box was still warm this morning.", "neutral"),
+                    ("a2", "S1", 265, 300, "It did, but two of the long clips timed out again around the forty minute mark.", "neutral"),
+                    ("a3", "YOU", 330, 400, "Then let's split those clips before they hit the decoder and rerun just the failures.", "neutral"),
+                    ("a4", "S1", 460, 540, "Fine. I'll queue them after standup and post the diff in the channel.", "neutral"),
+                    ("b1", "S2", 1260, 1300, "Quick one: are we still on for the pricing review on Friday?", "neutral"),
+                    ("b2", "YOU", 1310, 1420, "Yes, but I want the annual tier numbers first. The monthly ones look fine.", "neutral"),
+                    ("b3", "S2", 1440, 1500, "I'll pull them from the dashboard tonight.", "neutral"),
+                    ("c1", "YOU", 1921, 1940, "Bishal, before I forget, the revised pricing sheet is ready.", "neutral"),
+                    ("c2", "S1", 1942, 1960, "Great, can you send it over before the call with Mayank?", "happy"),
+                    ("c3", "YOU", 1962, 1990, "Yes, I'll send you the revised pricing sheet tonight, with the annual tier split out.", "neutral"),
+                    ("c4", "S2", 1994, 2020, "Wait, are we dropping the starter plan entirely?", "surprised"),
+                    ("c5", "S1", 2024, 2060, "Only for new teams. Everyone already on it keeps it for a year.", "neutral"),
+                    ("c6", "YOU", 2064, 2088, "That's the version I'd put in front of finance.", "neutral"),
+                    ("c7", "S2", 2090, 2110, "Okay. Send it to both of us and I'll book the room.", "happy"),
+                ],
+                sounds: [
+                    MeetingSoundEvent(id: "lg1", label: "Laughter", category: "reaction", start: 2021, end: 2023, confidence: 0.86),
+                ])
+            long.metrics.durationSeconds = 2580
+            long.speakerSuggestions = ["S2": SpeakerMatchSuggestion(
+                assumedName: "Mayank", confidencePercent: 81, runnerUpName: "Pooja", runnerUpPercent: 74,
+                originalLabel: "Speaker 3")]
+            long.speakerRenames["S2"] = "Mayank"
+            sessions.insert(
+                rec("amb-long", "Pricing sheet", at(12, 8), 2580,
+                    "Did the nightly eval finish? I saw the box was still warm this morning.", ["Raj", "Bishal", "Mayank"],
+                    words: 1_120), at: 0)
+            docs["amb-long"] = long
+            loops.insert(
+                AmbientOpenLoop(id: "l-long", text: "Send Bishal the revised pricing sheet", withSpeaker: "Bishal",
+                                sessionId: "amb-long", sessionTitle: "Pricing sheet", timestampSeconds: 1988,
+                                createdAt: iso.string(from: at(12, 41)), completed: false),
+                at: 0)
+        }
+
         store.config.ambientEnabled = enabled
         store.setPreviewSpeakerProfiles([
             SpeakerVoiceprintStore.Entry(name: "Mayank", centroid: [0.2, 0.1]),
@@ -805,27 +876,18 @@ final class WindowPreviewTests: XCTestCase {
             SpeakerVoiceprintStore.Entry(name: "Hitesh"),
         ])
         store.setPreviewAmbient(
-            sessions: [
-                amb3,
-                rec("mtg-1", "Voice Signature Rollout", at(10, 15), 24 * 60, "Cap voice samples at three or four per speaker.", ["Mayank", "You"], words: 2_840, ambient: false),
-                rec("amb-2", "Coffee order", at(10, 5), 64, "Two oat flat whites and the almond croissant, thanks.", [], words: 41),
-                amb1,
-                ambY,
-            ],
+            sessions: sessions,
             cues: [
                 AmbientTimelineCue(id: "c1", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(10, 48), sessionId: nil, confidence: 0.86),
                 AmbientTimelineCue(id: "c2", kind: "nameCall", symbol: "person.wave.2.fill", title: "Pooja called your name", detail: "“Raj, got a sec?”", at: at(11, 41), sessionId: "amb-3", confidence: nil),
                 AmbientTimelineCue(id: "c3", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(11, 42).addingTimeInterval(95), sessionId: nil, confidence: 0.81),
             ],
-            loops: [
-                AmbientOpenLoop(id: "l1", text: "Send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
-                                sessionTitle: "", timestampSeconds: 40, createdAt: iso.string(from: at(11, 42)), completed: false),
-            ],
+            loops: loops,
             snapshot: AmbientRecordingController.Snapshot(
                 isEnabled: enabled, phase: phase, routeReason: "MacBook Pro Microphone",
                 pendingSlicesCount: pending, isPrivacyMuted: muted, capturingStartedAt: Date().addingTimeInterval(-24)),
             timeline: AmbientTimelinePreview(
-                docs: ["amb-3": benchmark, "amb-2": coffee, "amb-1": standup, "amb-y": retro],
+                docs: docs,
                 savedItems: [
                     AmbientSavedItem(record: amb3, moments: [quote3]),
                     AmbientSavedItem(record: amb1, moments: quotes1),

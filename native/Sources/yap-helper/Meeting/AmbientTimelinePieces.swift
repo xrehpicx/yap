@@ -28,6 +28,15 @@ struct AmbientPlayRequest: Equatable {
     var nonce = UUID()
 }
 
+/// Where an Open Loop (or any other entry point) wants the Ambient tab to land: one moment,
+/// optionally a time inside it, and whether to open the focused conversation reader.
+struct AmbientJumpTarget: Equatable {
+    let id = UUID()
+    let sessionId: String
+    let timestampSeconds: Double?
+    let openFocusedView: Bool
+}
+
 /// Owns the timeline's audio player without republishing its 30 Hz clock to the whole page:
 /// only the expanded drawer observes `player`.
 final class AmbientPlayback: ObservableObject {
@@ -55,6 +64,28 @@ enum AmbientFormat {
         let rem = m % 60
         return rem == 0 ? "\(h)h" : "\(h)h \(rem)m"
     }
+
+    /// `45s`, `3m 10s`, `1h 2m`: a chapter's length, to the second under an hour.
+    static func preciseDuration(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        if s < 60 { return "\(s)s" }
+        let m = s / 60, rem = s % 60
+        if m < 60 { return rem == 0 ? "\(m)m" : "\(m)m \(rem)s" }
+        return duration(seconds)
+    }
+
+    /// `Today`, `Yesterday`, or `Mon, Dec 7`.
+    static func relativeDay(_ date: Date, calendar: Calendar = .current) -> String {
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        return shortDay.string(from: date)
+    }
+
+    static let shortDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEE, MMM d"
+        return f
+    }()
 
     static let time: DateFormatter = {
         let f = DateFormatter()

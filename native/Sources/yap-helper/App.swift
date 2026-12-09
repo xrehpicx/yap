@@ -3766,7 +3766,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func renameMeetingTitle(id: String, title: String) {
         if let updated = try? MeetingStore.renameTitle(id: id, title: title) {
             store?.reloadMeetings()
-            store?.selectMeeting(id: updated.id)
+            // Re-read only a meeting that is already open: renaming an ambient moment from the
+            // Ambient tab must never select it into MEETINGS.
+            if store?.selectedMeetingId == id || store?.selectedMeetingId == updated.id {
+                store?.selectMeeting(id: updated.id)
+            }
         }
     }
 
