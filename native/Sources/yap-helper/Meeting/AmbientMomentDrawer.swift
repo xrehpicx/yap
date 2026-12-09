@@ -24,6 +24,8 @@ struct AmbientMomentDrawer: View {
     @Binding var playRequest: AmbientPlayRequest?
     let previewPlayback: AmbientTimelinePreview.Playback?
     let onForget: () -> Void
+    /// Opens the focused conversation reader, at the playhead when this moment is playing.
+    let onFocus: (_ transcriptTime: Double?) -> Void
     let scrollTo: (String) -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -191,21 +193,16 @@ struct AmbientMomentDrawer: View {
                 .buttonStyle(TimelineActionStyle())
                 .help("Copy the transcript")
 
-            Menu {
-                Button("Open full view") { store.openMeetingDetail(id: moment.id) }
+            Button {
+                let head: Double? = isThis && player.isAvailable && player.currentTime > 0
+                    ? clock.transcriptTime(forAudio: player.currentTime) : nil
+                onFocus(head)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 14)
-                    .contentShape(Rectangle())
+                Label("Focus", systemImage: "arrow.up.left.and.arrow.down.right")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .tint(.secondary)
-            .fixedSize()
-            .help("More")
-            .accessibilityLabel("More actions")
+            .buttonStyle(TimelineActionStyle())
+            .help("Focus conversation: read it on its own page")
+            .accessibilityLabel("Focus conversation")
 
             Spacer(minLength: 6)
             Button("Forget", action: onForget)
@@ -250,7 +247,8 @@ struct AmbientMomentDrawer: View {
                         directory: directory,
                         store: store,
                         scheme: scheme,
-                        onPlay: { play(fromTranscript: seg.start) }
+                        onPlay: { play(fromTranscript: seg.start) },
+                        onPause: { if isThis, player.isPlaying { player.togglePlayPause() } }
                     )
                     .equatable()
                     .id("turn-\(moment.id)-\(seg.id)")
@@ -377,6 +375,7 @@ struct AmbientTurnRow: View, Equatable {
         lhs.segment == rhs.segment && lhs.speaker == rhs.speaker && lhs.speakerColor == rhs.speakerColor
             && lhs.timeLabel == rhs.timeLabel && lhs.hasAudio == rhs.hasAudio && lhs.isActive == rhs.isActive
             && lhs.isBookmarked == rhs.isBookmarked && lhs.sessionId == rhs.sessionId && lhs.scheme == rhs.scheme
+            && (lhs.onPause == nil) == (rhs.onPause == nil)
     }
 
     let segment: MeetingSegment
@@ -391,18 +390,27 @@ struct AmbientTurnRow: View, Equatable {
     let store: AppStore
     let scheme: ColorScheme
     let onPlay: () -> Void
+    /// Pauses playback when this turn is the one playing (the play button turns into pause).
+    var onPause: (() -> Void)? = nil
 
+    /// The play / pause button at the very start of the row.
+    static let playWidth: CGFloat = 16
     static let timeWidth: CGFloat = 34
     static let gutterWidth: CGFloat = 6
     static let speakerWidth: CGFloat = 72
     /// Leading inset of the turn text, so notes and "Show more" can line up with it.
-    static let textInset: CGFloat = timeWidth + gutterWidth + speakerWidth + 20
+    static let textInset: CGFloat = playWidth + timeWidth + gutterWidth + speakerWidth + 20
 
     @State private var hovering = false
     @State private var copied = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
+            AmbientTurnPlayButton(
+                isPlaying: isActive, hasAudio: hasAudio, rowHovered: hovering, timeLabel: timeLabel,
+                action: { if isActive, let onPause { onPause() } else { onPlay() } })
+                .frame(width: Self.playWidth, alignment: .leading)
+
             AmbientPlayTimeButton(label: timeLabel, hasAudio: hasAudio, isActive: isActive, action: onPlay)
                 .frame(width: Self.timeWidth, alignment: .trailing)
 
@@ -480,6 +488,40 @@ struct AmbientTurnRow: View, Equatable {
     }
 }
 
+/// The play / pause glyph at the start of a turn: quiet at rest, caret orange on hover or while
+/// that turn plays. Absent where the audio was not kept.
+struct AmbientTurnPlayButton: View {
+    let isPlaying: Bool
+    let hasAudio: Bool
+    let rowHovered: Bool
+    let timeLabel: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        if hasAudio {
+            Button(action: action) {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(color)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(isPlaying ? "Pause" : "Play this line")
+            .accessibilityLabel(isPlaying ? "Pause" : "Play from \(timeLabel)")
+        } else {
+            Color.clear.frame(width: 14, height: 14).accessibilityHidden(true)
+        }
+    }
+
+    private var color: Color {
+        if isPlaying || hovering { return Palette.accent }
+        return Color.primary.opacity(rowHovered ? 0.55 : 0.3)
+    }
+}
+
 /// The left timestamp of a turn or note: click to play from there. Greyed out where the audio
 /// was not kept.
 struct AmbientPlayTimeButton: View {
@@ -522,6 +564,7 @@ struct AmbientMarginNote: View {
     var body: some View {
         Button(action: onPlay) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
                 Text(timeLabel)
                     .font(.system(size: 9.5, design: .monospaced))
                     .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)

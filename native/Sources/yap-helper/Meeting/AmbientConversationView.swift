@@ -1,0 +1,868 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Focused conversation reader
+
+/// What the focused reader opens on: one ambient moment, and optionally the time inside it that
+/// was clicked (an open loop, the playhead). A new value means a new jump, even to the same time.
+struct AmbientConversationFocus: Equatable {
+    let sessionId: String
+    let timestampSeconds: Double?
+    var nonce = UUID()
+}
+
+/// One ambient moment read on its own, inside the Ambient tab: a calm editorial page instead of
+/// the multitrack meeting view. A long episode with several conversations in it opens scoped to
+/// the one that was clicked, with a pill per conversation (and `All`) to switch in one click.
+/// Playback stays a single slim strip that never runs past the conversation being read.
+struct AmbientConversationView: View {
+    let moment: AmbientTimelineMoment
+    let doc: MeetingTranscriptDocument?
+    /// True once loading finished without a transcript.
+    let isMissing: Bool
+    /// Bumped by the timeline every time transcripts and saved quotes are reloaded.
+    let revision: Int
+    let quotes: [MeetingMoment]
+    /// Room cues heard inside this moment.
+    let cues: [AmbientTimelineCue]
+    /// Every cue, for de-duplicating sound events against live room cues.
+    let allCues: [AmbientTimelineCue]
+    let profiles: [SpeakerVoiceprintStore.Entry]
+    let store: AppStore
+    @ObservedObject var player: MeetingAudioPlayer
+    let focus: AmbientConversationFocus
+    let previewPlayback: AmbientTimelinePreview.Playback?
+    let onBack: () -> Void
+    let onForget: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    /// The conversation being read; nil reads the whole episode.
+    @State private var chapterIndex: Int?
+    @State private var appliedFocus: UUID?
+    @State private var highlightedId: String?
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+    @State private var editingTitle = false
+    @State private var titleDraft = ""
+    @FocusState private var titleFocused: Bool
+    @State private var hoveringTitle = false
+    @State private var copied = false
+    @State private var pendingAudioTime: Double?
+    @State private var triedLoading = false
+    @State private var cache: Derived?
+
+    /// Seconds of air kept around a conversation when it is scoped.
+    static let scopePad: Double = 1
+    static let skipSeconds: Double = 10
+    static let horizontalPadding: CGFloat = 26
+
+    private struct Derived {
+        let key: String
+        let clock: AmbientMomentClock
+        let runs: [MeetingSoundRun]
+        let lines: [AmbientTranscriptLine]
+        let chapters: [AmbientConversationChapter]
+        let speakerList: [AmbientSpeakerInfo]
+        let speakers: [String: AmbientSpeakerInfo]
+        let colors: [String: Color]
+        let bookmarkedIds: Set<String>
+        let bookmarkedStarts: [Double]
+        let stripKey: String
+    }
+
+    /// The part of the moment on screen: transcript-time bounds and the clock the strip and
+    /// labels read (chapter-relative when scoped). Audio is always mapped through `Derived.clock`.
+    private struct Scope {
+        let lo: Double
+        let hi: Double
+        let viewClock: AmbientMomentClock
+        let chapter: AmbientConversationChapter?
+
+        func contains(_ t: Double) -> Bool { t >= lo - 0.01 && t <= hi + 0.01 }
+    }
+
+    /// One row of the reader.
+    private enum Row: Identifiable {
+        case line(AmbientTranscriptLine)
+        /// The start of a conversation when reading the whole episode, after `quiet` seconds of
+        /// silence (nil for the first one).
+        case chapterBreak(AmbientConversationChapter, quiet: Double?)
+
+        var id: String {
+            switch self {
+            case .line(let line): return line.id
+            case .chapterBreak(let chapter, _): return "break-\(chapter.id)"
+            }
+        }
+    }
+
+    private var isThis: Bool { player.sessionId == moment.id }
+    private var directory: URL { URL(fileURLWithPath: moment.record.directoryPath, isDirectory: true) }
+    private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    // MARK: Derived data
+
+    private var derivedKey: String {
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")"
+    }
+
+    private var derived: Derived {
+        if let cache, cache.key == derivedKey { return cache }
+        return makeDerived()
+    }
+
+    private func makeDerived() -> Derived {
+        guard let doc else {
+            return Derived(
+                key: derivedKey, clock: AmbientMomentClock(total: moment.durationSeconds), runs: [], lines: [],
+                chapters: [], speakerList: [], speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [],
+                stripKey: moment.id)
+        }
+        let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
+        let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
+        let lines = AmbientTimelineStore.transcriptLines(
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
+        let speakerList = AmbientSpeakerInfo.list(for: doc)
+        var colors: [String: Color] = [:]
+        for speaker in speakerList {
+            colors[speaker.id] = MeetingSpeakerPalette.textColor(
+                MeetingSpeakerPalette.color(
+                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
+                isYou: speaker.isYou, scheme: scheme)
+        }
+        let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
+        return Derived(
+            key: derivedKey,
+            clock: clock,
+            runs: runs,
+            lines: lines,
+            chapters: AmbientTimelineStore.chapters(for: doc, sessionStart: moment.start),
+            speakerList: speakerList,
+            speakers: Dictionary(speakerList.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
+            colors: colors,
+            bookmarkedIds: Set(quotes.compactMap(\.segmentId)),
+            bookmarkedStarts: quotes.filter { $0.segmentId == nil }.map(\.timestampSeconds),
+            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)")
+    }
+
+    private func scope(_ derived: Derived) -> Scope {
+        let clock = derived.clock
+        guard derived.chapters.count >= 2, let i = chapterIndex, derived.chapters.indices.contains(i) else {
+            return Scope(lo: clock.base, hi: clock.base + clock.total, viewClock: clock, chapter: nil)
+        }
+        let chapter = derived.chapters[i]
+        let lo = max(clock.base, chapter.startSeconds - Self.scopePad)
+        let hi = max(lo + 1, chapter.endSeconds + Self.scopePad)
+        let firstAudio = clock.base + clock.audioOffset
+        let viewClock = AmbientMomentClock(
+            base: lo, audioOffset: min(hi - lo, max(0, firstAudio - lo)), total: hi - lo)
+        return Scope(lo: lo, hi: hi, viewClock: viewClock, chapter: chapter)
+    }
+
+    // MARK: Body
+
+    var body: some View {
+        let derived = self.derived
+        let scope = self.scope(derived)
+        let clock = derived.clock
+        let playhead: Double? = isThis && player.isAvailable && (player.isPlaying || player.currentTime > 0)
+            ? clock.transcriptTime(forAudio: player.currentTime) : nil
+
+        return ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                topBar(scope: scope, derived: derived)
+                    .padding(.horizontal, Self.horizontalPadding - 4)
+                    .padding(.top, 14)
+                    .padding(.bottom, 12)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    titleRow
+                    if derived.chapters.count >= 2 {
+                        chapterBar(derived: derived)
+                    }
+                    if doc != nil {
+                        audioBar(derived: derived, scope: scope, playhead: playhead)
+                    }
+                    if doc != nil {
+                        speakerAndSearchRow(derived: derived, scope: scope)
+                    }
+                }
+                .padding(.horizontal, Self.horizontalPadding)
+                .padding(.bottom, 10)
+
+                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+                content(derived: derived, scope: scope, playhead: playhead)
+            }
+            .onChange(of: "\(focus.nonce)|\(doc != nil)|\(derived.chapters.count)", initial: true) { _, _ in
+                applyFocus(proxy: proxy)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            if let previewPlayback, previewPlayback.sessionId == moment.id {
+                player.applyPreviewState(
+                    sessionId: moment.id, duration: previewPlayback.duration,
+                    currentTime: previewPlayback.currentTime, micBins: [], sysBins: [])
+            }
+        }
+        .onChange(of: derivedKey, initial: true) { _, _ in cache = makeDerived() }
+        .onChange(of: player.isAvailable) { _, available in
+            if available, isThis, let start = pendingAudioTime {
+                pendingAudioTime = nil
+                player.play(from: start)
+            }
+        }
+        .onChange(of: player.isLoading) { _, isLoading in
+            if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
+        }
+        .onChange(of: player.currentTime) { _, _ in stopAtScopeEnd() }
+    }
+
+    // MARK: Top bar
+
+    private func topBar(scope: Scope, derived: Derived) -> some View {
+        let saved = moment.record.isPinned
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Button(action: onBack) {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Ambient")
+                }
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TimelineActionStyle())
+            .keyboardShortcut("[", modifiers: .command)
+            .help("Back to the Ambient timeline (⌘[)")
+            .accessibilityLabel("Back to Ambient")
+
+            Text(subtitle(scope: scope, derived: derived))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 10)
+
+            HStack(spacing: 14) {
+                Button {
+                    store.onToggleAmbientSaved?(moment.id, !saved)
+                } label: {
+                    Label(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark")
+                }
+                .buttonStyle(TimelineActionStyle())
+                .help(saved ? "Saved: its audio is kept. Click to unsave" : "Keep this moment and its audio")
+
+                Button(copied ? "Copied" : "Copy") { copy(scope: scope) }
+                    .buttonStyle(TimelineActionStyle())
+                    .help(scope.chapter == nil ? "Copy the transcript" : "Copy this conversation")
+
+                Button("Forget", action: onForget)
+                    .buttonStyle(TimelineActionStyle(destructive: true))
+                    .help("Permanently delete this moment")
+            }
+            .fixedSize()
+        }
+        .lineLimit(1)
+    }
+
+    /// `Today, 12:40 PM · 3m 10s · Raj, Bishal`, for the conversation in view.
+    private func subtitle(scope: Scope, derived: Derived) -> String {
+        let start = scope.chapter?.wallClockStart ?? moment.start
+        let length = scope.chapter?.durationSeconds ?? derived.clock.total
+        var parts = [
+            "\(AmbientFormat.relativeDay(start)), \(AmbientFormat.time.string(from: start))",
+            AmbientFormat.preciseDuration(length),
+        ]
+        let names: [String]
+        if let chapter = scope.chapter {
+            names = chapter.speakers
+        } else if doc != nil {
+            names = derived.speakerList.map(\.name)
+        } else {
+            names = moment.record.speakerNames
+        }
+        if !names.isEmpty {
+            parts.append(names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " +\(names.count - 3)" : ""))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: Title
+
+    private var displayTitle: String {
+        let t = moment.record.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("Ambient — ") || t.isEmpty { return "Conversation" }
+        return t
+    }
+
+    @ViewBuilder
+    private var titleRow: some View {
+        if editingTitle {
+            TextField("Title", text: $titleDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 20, weight: .semibold))
+                .focused($titleFocused)
+                .onSubmit { commitTitle() }
+                .onExitCommand { editingTitle = false }
+                .onChange(of: titleFocused) { _, focused in
+                    if !focused, editingTitle { commitTitle() }
+                }
+                .padding(.bottom, 2)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Palette.accent.opacity(0.8)).frame(height: 1)
+                }
+                .onAppear { DispatchQueue.main.async { titleFocused = true } }
+        } else {
+            Button(action: beginTitleEdit) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(displayTitle)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(hoveringTitle ? Palette.accent : Color.secondary.opacity(0.45))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringTitle = $0 }
+            .help("Rename")
+            .accessibilityLabel("Title, \(displayTitle)")
+            .accessibilityHint("Rename this conversation")
+        }
+    }
+
+    private func beginTitleEdit() {
+        titleDraft = displayTitle == "Conversation" ? "" : displayTitle
+        editingTitle = true
+    }
+
+    private func commitTitle() {
+        let title = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        editingTitle = false
+        guard !title.isEmpty, title != moment.record.title else { return }
+        store.onRenameMeetingTitle?(moment.id, title)
+    }
+
+    // MARK: Chapter pills
+
+    private func chapterBar(derived: Derived) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(derived.chapters) { chapter in
+                    AmbientChapterPill(
+                        label: "\(AmbientFormat.time.string(from: chapter.wallClockStart)) · \(AmbientFormat.duration(max(1, chapter.durationSeconds)))",
+                        selected: chapterIndex == chapter.index,
+                        help: chapter.preview
+                    ) { select(chapter: chapter.index) }
+                }
+                AmbientChapterPill(
+                    label: "All · \(AmbientFormat.duration(derived.clock.total))",
+                    selected: chapterIndex == nil,
+                    help: "The whole episode, \(derived.chapters.count) conversations"
+                ) { select(chapter: nil) }
+            }
+            .padding(.vertical, 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Conversations in this episode")
+    }
+
+    private func select(chapter: Int?) {
+        guard chapter != chapterIndex else { return }
+        withAnimation(.easeOut(duration: 0.16)) { chapterIndex = chapter }
+        // A scoped strip never plays a different conversation's audio.
+        if isThis, player.isPlaying { player.togglePlayPause() }
+    }
+
+    // MARK: Audio bar
+
+    private func audioBar(derived: Derived, scope: Scope, playhead: Double?) -> some View {
+        let clock = derived.clock
+        let viewClock = scope.viewClock
+        let playing = isThis && player.isPlaying
+        let loading = isThis && player.isLoading
+        let noAudio = isThis && triedLoading && !player.isLoading && !player.isAvailable && pendingAudioTime == nil
+        let headInScope = playhead.flatMap { scope.contains($0) ? $0 : nil }
+        let shownTime = headInScope.map { viewClock.display($0) } ?? 0
+        let segments = scope.chapter?.segments ?? (doc?.segments ?? [])
+        let runs = derived.runs.filter { scope.contains($0.start) }
+        return HStack(spacing: 12) {
+            Button { togglePlay(scope: scope, clock: clock) } label: {
+                Group {
+                    if loading {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 9.5))
+                            .offset(x: playing ? 0 : 0.5)
+                    }
+                }
+                .foregroundStyle(Color.white)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(noAudio ? Color.secondary.opacity(0.4) : Palette.accent))
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(noAudio)
+            .help(noAudio ? "No audio kept for this moment" : (playing ? "Pause" : (scope.chapter == nil ? "Play" : "Play this conversation")))
+            .accessibilityLabel(playing ? "Pause" : "Play")
+
+            HStack(spacing: 10) {
+                skipButton(-Self.skipSeconds, symbol: "gobackward.10", scope: scope, clock: clock, playhead: headInScope)
+                skipButton(Self.skipSeconds, symbol: "goforward.10", scope: scope, clock: clock, playhead: headInScope)
+            }
+
+            Text("\(AmbientFormat.clock(shownTime)) / \(AmbientFormat.clock(viewClock.total))")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+
+            AmbientSeekStrip(
+                contentKey: "\(derived.stripKey)|\(scope.chapter?.id ?? "all")",
+                segments: segments,
+                runs: runs,
+                clock: viewClock,
+                playhead: headInScope,
+                scheme: scheme,
+                onScrub: { t in
+                    if isThis, player.isAvailable, let audio = clock.audioTime(for: t) { player.seek(to: audio) }
+                },
+                onSeek: { t in play(fromTranscript: max(t, clock.base + clock.audioOffset), clock: clock) }
+            )
+            .frame(maxWidth: .infinity)
+        }
+        .frame(height: 24)
+    }
+
+    private func skipButton(
+        _ delta: Double, symbol: String, scope: Scope, clock: AmbientMomentClock, playhead: Double?
+    ) -> some View {
+        let enabled = isThis && player.isAvailable
+        return Button {
+            let from = playhead ?? scope.lo
+            let target = min(scope.hi, max(scope.lo, from + delta))
+            if let audio = clock.audioTime(for: target) { player.seek(to: audio) }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .regular))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TimelineActionStyle())
+        .disabled(!enabled)
+        .help(delta < 0 ? "Back 10 seconds" : "Forward 10 seconds")
+        .accessibilityLabel(delta < 0 ? "Back 10 seconds" : "Forward 10 seconds")
+    }
+
+    // MARK: Speakers + search
+
+    private func speakerAndSearchRow(derived: Derived, scope: Scope) -> some View {
+        let inScope = scope.chapter.map { chapter in
+            var seconds: [String: Double] = [:]
+            for seg in chapter.segments { seconds[seg.speakerId, default: 0] += max(0, seg.end - seg.start) }
+            return derived.speakerList
+                .filter { seconds[$0.id] != nil }
+                .sorted { (seconds[$0.id] ?? 0) > (seconds[$1.id] ?? 0) }
+                .map { ($0, seconds[$0.id] ?? 0) }
+        } ?? derived.speakerList.map { ($0, $0.seconds) }
+        return HStack(alignment: .center, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                speakerChips(Array(inScope.prefix(5)), derived: derived, overflow: max(0, inScope.count - 5))
+                speakerChips(Array(inScope.prefix(3)), derived: derived, overflow: max(0, inScope.count - 3))
+                speakerChips(Array(inScope.prefix(1)), derived: derived, overflow: max(0, inScope.count - 1))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            searchField
+        }
+    }
+
+    private func speakerChips(
+        _ speakers: [(AmbientSpeakerInfo, Double)], derived: Derived, overflow: Int
+    ) -> some View {
+        HStack(spacing: 6) {
+            ForEach(speakers, id: \.0.id) { speaker, seconds in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Circle()
+                        .fill(derived.colors[speaker.id] ?? Color.secondary)
+                        .frame(width: 6, height: 6)
+                        .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - 0.5 }
+                    AmbientSpeakerToken(
+                        speaker: speaker,
+                        sessionId: moment.id,
+                        directory: directory,
+                        store: store,
+                        font: .system(size: 11, weight: .medium),
+                        color: Color.primary.opacity(0.85))
+                    Text(AmbientFormat.duration(seconds))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(Capsule().fill(Surface.wash(scheme)))
+                .fixedSize()
+            }
+            if overflow > 0 {
+                Text("+\(overflow)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            StablePlaceholderTextField(placeholder: "Search conversation…", text: $query, font: .system(size: 11.5))
+                .focused($searchFocused)
+                .onExitCommand { query = ""; searchFocused = false }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .frame(width: 190)
+        .padding(.bottom, 3)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(searchFocused ? Palette.accent.opacity(0.8) : Surface.hairline(scheme))
+                .frame(height: searchFocused ? 1 : 0.5)
+        }
+    }
+
+    // MARK: Transcript
+
+    @ViewBuilder
+    private func content(derived: Derived, scope: Scope, playhead: Double?) -> some View {
+        if let doc {
+            let rows = self.rows(derived: derived, scope: scope, doc: doc)
+            if rows.isEmpty {
+                note(trimmedQuery.isEmpty ? "Nothing was said in this stretch." : "No lines match “\(trimmedQuery)”.")
+            } else {
+                let activeId: String? = playhead.flatMap { t in
+                    player.isPlaying ? MeetingAudioPlayer.activeSegmentID(in: doc.segments, at: t) : nil
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(rows) { row in
+                            rowView(row, doc: doc, derived: derived, activeId: activeId)
+                        }
+                    }
+                    .padding(.leading, Self.horizontalPadding - 12)
+                    .padding(.trailing, Self.horizontalPadding)
+                    .padding(.vertical, 14)
+                }
+            }
+        } else if isMissing {
+            note("This moment’s transcript isn’t on this Mac any more.")
+        } else {
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+    }
+
+    private func rows(derived: Derived, scope: Scope, doc: MeetingTranscriptDocument) -> [Row] {
+        let q = trimmedQuery.lowercased()
+        if !q.isEmpty {
+            return derived.lines.compactMap { line -> Row? in
+                guard case .turn(let seg) = line, scope.contains(seg.start) else { return nil }
+                let name = (derived.speakers[seg.speakerId]?.name ?? doc.resolvedLabel(for: seg.speakerId)).lowercased()
+                return seg.text.lowercased().contains(q) || name.contains(q) ? .line(line) : nil
+            }
+        }
+        let visible = derived.lines.filter { scope.contains($0.time) }
+        guard scope.chapter == nil, derived.chapters.count >= 2 else { return visible.map(Row.line) }
+        // The whole episode: a heading where each conversation begins, with the quiet before it.
+        var out: [Row] = []
+        var next = 0
+        for line in visible {
+            while next < derived.chapters.count,
+                  next == 0 || line.time >= derived.chapters[next].startSeconds - Self.scopePad
+            {
+                let chapter = derived.chapters[next]
+                out.append(.chapterBreak(
+                    chapter, quiet: next == 0 ? nil : chapter.startSeconds - derived.chapters[next - 1].endSeconds))
+                next += 1
+            }
+            out.append(.line(line))
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: Row, doc: MeetingTranscriptDocument, derived: Derived, activeId: String?) -> some View {
+        let clock = derived.clock
+        switch row {
+        case .chapterBreak(let chapter, let quiet):
+            AmbientChapterBreak(
+                time: AmbientFormat.time.string(from: chapter.wallClockStart),
+                quiet: quiet.map { AmbientFormat.duration($0) },
+                scheme: scheme
+            ) { select(chapter: chapter.index) }
+            .id(row.id)
+        case .line(let line):
+            switch line {
+            case .turn(let seg):
+                let speaker = derived.speakers[seg.speakerId] ?? AmbientSpeakerInfo(
+                    id: seg.speakerId, name: doc.resolvedLabel(for: seg.speakerId),
+                    isUnnamed: true, isYou: seg.speakerId == "YOU", seconds: 0, index: 0, hasEmbedding: false)
+                let highlighted = highlightedId == seg.id
+                AmbientTurnRow(
+                    segment: seg,
+                    speaker: speaker,
+                    speakerColor: derived.colors[seg.speakerId] ?? Color.primary.opacity(0.8),
+                    timeLabel: AmbientFormat.clock(timeOffset(seg.start, derived: derived)),
+                    hasAudio: clock.hasAudio(at: seg.start),
+                    isActive: activeId == seg.id,
+                    isBookmarked: derived.bookmarkedIds.contains(seg.id)
+                        || derived.bookmarkedStarts.contains { abs($0 - max(0, seg.start)) < 0.5 },
+                    sessionId: moment.id,
+                    directory: directory,
+                    store: store,
+                    scheme: scheme,
+                    onPlay: { play(fromTranscript: seg.start, clock: clock) },
+                    onPause: { if isThis, player.isPlaying { player.togglePlayPause() } }
+                )
+                .equatable()
+                .padding(.vertical, 4)
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .background(alignment: .leading) {
+                    if highlighted {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Palette.accent.opacity(scheme == .dark ? 0.12 : 0.08))
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(Palette.accent.opacity(0.9)).frame(width: 2)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                }
+                .id(Self.turnAnchor(seg.id))
+            case .sound(let run):
+                AmbientMarginNote(
+                    timeLabel: AmbientFormat.clock(timeOffset(run.start, derived: derived)),
+                    symbol: AmbientFormat.soundSymbol(run.symbolName),
+                    text: Self.soundText(run),
+                    hasAudio: clock.hasAudio(at: run.start),
+                    onPlay: { play(fromTranscript: run.start, clock: clock) }
+                )
+                .padding(.leading, 10)
+            case .cue(let cue, let time):
+                AmbientMarginNote(
+                    timeLabel: AmbientFormat.clock(timeOffset(time, derived: derived)),
+                    symbol: cue.symbol,
+                    text: cue.isNameCall ? (cue.detail.isEmpty ? cue.title : "\(cue.title) · \(cue.detail)") : cue.title,
+                    hasAudio: clock.hasAudio(at: time),
+                    onPlay: { play(fromTranscript: time, clock: clock) }
+                )
+                .padding(.leading, 10)
+            }
+        }
+    }
+
+    /// Row clock: from the start of the conversation in view, so a scoped chapter reads `0:00…3:10`.
+    private func timeOffset(_ t: Double, derived: Derived) -> Double {
+        scope(derived).viewClock.display(t)
+    }
+
+    static func turnAnchor(_ segmentId: String) -> String { "cturn-\(segmentId)" }
+
+    private static func soundText(_ run: MeetingSoundRun) -> String {
+        let length = run.end - run.start
+        if length >= 20 { return "\(run.label) · \(AmbientFormat.duration(length))" }
+        return run.count > 1 ? "\(run.label) · ×\(run.count)" : run.label
+    }
+
+    // MARK: Focus
+
+    /// Scopes to the conversation holding the clicked time, marks the turn it points at, scrolls
+    /// there and starts playing (once per focus).
+    private func applyFocus(proxy: ScrollViewProxy) {
+        guard let doc, appliedFocus != focus.nonce else { return }
+        appliedFocus = focus.nonce
+        let derived = self.derived
+        guard let t = focus.timestampSeconds else {
+            chapterIndex = nil
+            return
+        }
+        chapterIndex = derived.chapters.count >= 2
+            ? AmbientTimelineStore.chapterIndex(containing: t, in: derived.chapters) : nil
+        let segId = AmbientTimelineStore.segmentId(nearest: t, in: doc.segments)
+        highlightedId = segId
+        if let segId {
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(Self.turnAnchor(segId), anchor: .center) }
+            }
+        }
+        // Previews never touch audio on disk.
+        guard store.ambientPreview == nil else { return }
+        let start = segId.flatMap { id in doc.segments.first { $0.id == id }?.start } ?? t
+        play(fromTranscript: max(start, derived.clock.base + derived.clock.audioOffset), clock: derived.clock)
+    }
+
+    // MARK: Playback
+
+    private func togglePlay(scope: Scope, clock: AmbientMomentClock) {
+        if isThis && player.isAvailable {
+            let head = clock.transcriptTime(forAudio: player.currentTime)
+            if !player.isPlaying, !(scope.lo..<(scope.hi - 0.25)).contains(head) {
+                play(fromTranscript: max(scope.lo, clock.base + clock.audioOffset), clock: clock)
+            } else {
+                player.togglePlayPause()
+            }
+        } else {
+            play(fromTranscript: max(scope.lo, clock.base + clock.audioOffset), clock: clock)
+        }
+    }
+
+    private func play(fromTranscript t: Double, clock: AmbientMomentClock) {
+        guard let audio = clock.audioTime(for: t) else { return }
+        if isThis && player.isAvailable {
+            player.play(from: audio)
+            return
+        }
+        triedLoading = true
+        pendingAudioTime = audio
+        player.load(
+            sessionId: moment.id,
+            directory: directory,
+            fallbackDuration: moment.durationSeconds,
+            revision: moment.record.endedAt ?? ""
+        )
+        if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
+            pendingAudioTime = nil
+            player.play(from: audio)
+        }
+    }
+
+    /// Scoped playback ends with the conversation instead of running into the next one.
+    private func stopAtScopeEnd() {
+        guard isThis, player.isPlaying else { return }
+        let derived = self.derived
+        let scope = self.scope(derived)
+        guard scope.chapter != nil else { return }
+        if derived.clock.transcriptTime(forAudio: player.currentTime) >= scope.hi {
+            player.togglePlayPause()
+        }
+    }
+
+    private func copy(scope: Scope) {
+        let text: String
+        if let doc {
+            text = doc.segments
+                .filter { scope.contains($0.start) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }
+                .joined(separator: "\n")
+        } else {
+            text = moment.record.previewText
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+    }
+}
+
+// MARK: - Pieces
+
+/// One conversation in the chapter bar: `12:40 PM · 3m`. The one being read is ink on a quiet
+/// wash with a caret-orange edge; the rest stay secondary.
+struct AmbientChapterPill: View {
+    let label: String
+    let selected: Bool
+    var help: String = ""
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    private var fill: Color {
+        if scheme == .dark { return Color(white: selected ? 0.235 : (hovering ? 0.215 : 0.185)) }
+        return Color(white: selected || hovering ? 1.0 : 0.985)
+    }
+
+    private var border: Color {
+        if selected { return Palette.accent.opacity(0.8) }
+        return scheme == .dark ? Color(white: 0.275) : Color(white: 0.885)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary.opacity(0.8) : Color.secondary))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .frame(height: 22)
+                // The edge is a filled ring behind an opaque fill, not a stroke: a stroked capsule
+                // this round renders unevenly (see `OpenLoopPill`).
+                .background(Capsule().inset(by: 1).fill(fill))
+                .background(Capsule().fill(border))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Where a later conversation begins when the whole episode is in view: its start time and the
+/// silence before it, on a hairline. Click to read just that conversation.
+private struct AmbientChapterBreak: View {
+    let time: String
+    let quiet: String?
+    let scheme: ColorScheme
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(time)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(hovering ? Palette.accent : Color.primary.opacity(0.7))
+                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                if let quiet {
+                    Text("after \(quiet) quiet")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.top, quiet == nil ? 2 : 12)
+            .padding(.bottom, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Read just this conversation")
+    }
+}

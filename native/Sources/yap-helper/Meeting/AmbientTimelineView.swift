@@ -30,6 +30,10 @@ struct AmbientTimelineView: View {
     @State private var savedItems: [AmbientSavedItem]
     @State private var playRequest: AmbientPlayRequest?
     @State private var confirmForget: AmbientTimelineMoment?
+    /// The moment open in the focused conversation reader, which replaces the stream.
+    @State private var focus: AmbientConversationFocus?
+    /// The `store.pendingAmbientJump` already applied (by `init` for the first frame).
+    @State private var consumedJumpId: UUID?
 
     private static let timeWidth: CGFloat = 66
     /// The node column between the time and the content. The hairline and every marker are
@@ -57,6 +61,21 @@ struct AmbientTimelineView: View {
         _savedItems = State(initialValue: preview?.savedItems ?? [])
         _query = State(initialValue: preview?.searchQuery ?? "")
         _searchOpen = State(initialValue: preview?.searchQuery != nil)
+        // An Open Loop jump that switched tabs lands on its moment from the very first frame.
+        if let jump = store.pendingAmbientJump,
+           let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient })
+        {
+            _selectedDay = State(initialValue: Calendar.current.startOfDay(for: AmbientTimelineStore.span(of: rec).lowerBound))
+            _expandedId = State(initialValue: rec.id)
+            _filter = State(initialValue: .all)
+            _query = State(initialValue: "")
+            _searchOpen = State(initialValue: false)
+            _consumedJumpId = State(initialValue: jump.id)
+            if jump.openFocusedView {
+                _focus = State(initialValue: AmbientConversationFocus(
+                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds))
+            }
+        }
     }
 
     // MARK: Derived data
@@ -137,16 +156,112 @@ struct AmbientTimelineView: View {
     /// turn bookmark (`meetingsRevision`) changes.
     private var docsLoadKey: String {
         visibleMoments.map { "\($0.id)@\($0.record.endedAt ?? "")#\($0.record.momentCount)" }.joined(separator: "|")
-            + "|\(expandedId ?? "")|\(store.meetingsRevision)|\(filter == .saved ? "saved" : "day")"
+            + "|\(expandedId ?? "")|\(focus?.sessionId ?? "")|\(store.meetingsRevision)|\(filter == .saved ? "saved" : "day")"
     }
 
     private var expandedMoment: AmbientTimelineMoment? {
         expandedId.flatMap { id in allMoments.first { $0.id == id } }
     }
 
+    private var focusedMoment: AmbientTimelineMoment? {
+        guard let focus else { return nil }
+        if let m = allMoments.first(where: { $0.id == focus.sessionId }) { return m }
+        return savedItems.first { $0.id == focus.sessionId }.map(moment(for:))
+    }
+
     // MARK: Body
 
     var body: some View {
+        Group {
+            if let focus, let m = focusedMoment {
+                conversation(m, focus: focus)
+                    .id(focus.nonce)
+                    .transition(.opacity)
+            } else {
+                timeline
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.clear)
+        .background { shortcuts }
+        .task(id: docsLoadKey) { await loadDocs() }
+        .onChange(of: expandedId) { old, new in
+            // A closed drawer has no pause button, so its audio never keeps playing unseen.
+            if let old, old != new, player.sessionId == old { player.stop() }
+        }
+        .onAppear { consumeJump() }
+        // A voice sample in a speaker popover never plays over the moment.
+        .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
+            if player.isPlaying { player.togglePlayPause() }
+        }
+        .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
+        .onDisappear { player.stop() }
+        .confirmationDialog(
+            "Forget this moment?",
+            isPresented: Binding(get: { confirmForget != nil }, set: { if !$0 { confirmForget = nil } }),
+            presenting: confirmForget
+        ) { moment in
+            Button("Forget Permanently", role: .destructive) { forget(moment) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Deletes its audio, transcript, open loops and room cues from this Mac. This can’t be undone.")
+        }
+    }
+
+    /// The focused conversation reader for one moment, in place of the stream.
+    private func conversation(_ m: AmbientTimelineMoment, focus: AmbientConversationFocus) -> some View {
+        AmbientConversationView(
+            moment: m,
+            doc: docs[m.id],
+            isMissing: docs[m.id] == nil && missingDocs.contains(m.id),
+            revision: docsGeneration,
+            quotes: quotesBySession[m.id] ?? [],
+            cues: AmbientTimelineStore.cues(inside: m, from: store.ambientCues),
+            allCues: store.ambientCues,
+            profiles: store.speakerProfiles,
+            store: store,
+            player: player,
+            focus: focus,
+            previewPlayback: store.ambientPreview?.playback,
+            onBack: { closeFocus() },
+            onForget: { confirmForget = m }
+        )
+    }
+
+    private func openFocus(_ m: AmbientTimelineMoment, at transcriptTime: Double?) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            expandedId = m.id
+            focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: transcriptTime)
+        }
+    }
+
+    private func closeFocus() {
+        withAnimation(.easeOut(duration: 0.18)) { focus = nil }
+    }
+
+    /// Applies an Open Loop (or other) jump: the moment's day, the full stream, the moment open,
+    /// and the focused reader when asked for. Never routes through MEETINGS.
+    private func consumeJump() {
+        guard let jump = store.pendingAmbientJump else { return }
+        store.pendingAmbientJump = nil
+        guard jump.id != consumedJumpId else { return }
+        consumedJumpId = jump.id
+        guard let m = allMoments.first(where: { $0.id == jump.sessionId })
+            ?? savedItems.first(where: { $0.id == jump.sessionId }).map(moment(for:))
+        else { return }
+        query = ""
+        searchFocused = false
+        searchOpen = false
+        filter = .all
+        selectedDay = calendar.startOfDay(for: m.start)
+        expandedId = m.id
+        focus = jump.openFocusedView
+            ? AmbientConversationFocus(sessionId: m.id, timestampSeconds: jump.timestampSeconds)
+            : nil
+    }
+
+    private var timeline: some View {
         let items = dayItems
         let showsScrubber = filter == .all && !isSearching
         return ScrollViewReader { proxy in
@@ -180,25 +295,6 @@ struct AmbientTimelineView: View {
 
                 stream(items: items, proxy: proxy)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.clear)
-        .background { shortcuts }
-        .task(id: docsLoadKey) { await loadDocs() }
-        .onChange(of: expandedId) { old, new in
-            // A closed drawer has no pause button, so its audio never keeps playing unseen.
-            if let old, old != new, player.sessionId == old { player.stop() }
-        }
-        .onDisappear { player.stop() }
-        .confirmationDialog(
-            "Forget this moment?",
-            isPresented: Binding(get: { confirmForget != nil }, set: { if !$0 { confirmForget = nil } }),
-            presenting: confirmForget
-        ) { moment in
-            Button("Forget Permanently", role: .destructive) { forget(moment) }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Deletes its audio, transcript, open loops and room cues from this Mac. This can’t be undone.")
         }
     }
 
@@ -745,6 +841,7 @@ struct AmbientTimelineView: View {
                 .onTapGesture { toggle(m) }
 
                 if let loop = m.openLoops.first {
+                    Button { openFocus(m, at: loop.timestampSeconds) } label: {
                     HStack(spacing: 5) {
                         // An open ring: a loop that is still open.
                         Circle()
@@ -760,7 +857,10 @@ struct AmbientTimelineView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .help("Open loop from this moment")
+                    .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open loop from this moment · click to read the conversation around it")
                 }
 
                 if expanded {
@@ -783,6 +883,7 @@ struct AmbientTimelineView: View {
                             playRequest: $playRequest,
                             previewPlayback: store.ambientPreview?.playback,
                             onForget: { confirmForget = m },
+                            onFocus: { t in openFocus(m, at: t) },
                             scrollTo: { id in
                                 withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
                             }
@@ -1045,6 +1146,7 @@ struct AmbientTimelineView: View {
     private func forget(_ m: AmbientTimelineMoment) {
         if player.sessionId == m.id { player.reset() }
         if expandedId == m.id { expandedId = nil }
+        if focus?.sessionId == m.id { focus = nil }
         docs[m.id] = nil
         savedItems.removeAll { $0.id == m.id }
         store.onForgetAmbientMoment?(m.id)
@@ -1058,7 +1160,10 @@ struct AmbientTimelineView: View {
             savedItems = preview.savedItems
             return
         }
-        let wanted = visibleMoments.map { ($0.id, $0.record.directoryPath) }
+        var wanted = visibleMoments.map { ($0.id, $0.record.directoryPath) }
+        if let m = focusedMoment, !wanted.contains(where: { $0.0 == m.id }) {
+            wanted.append((m.id, m.record.directoryPath))
+        }
         let sessions = store.meetingSessions
         let loaded = await Task.detached(priority: .utility) {
             () -> (docs: [String: MeetingTranscriptDocument], missing: Set<String>, saved: [AmbientSavedItem]) in

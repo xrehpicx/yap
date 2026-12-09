@@ -865,8 +865,8 @@ enum AmbientAgentContextBridge {
 /// Q3 deck`). Clicking a pill opens the conversation around it; a `×` appears on hover.
 struct HomeOpenLoopsStrip: View {
     @ObservedObject var store: AppStore
-    /// Opens the loop's session (the strip queues the jump to the exact moment first).
-    let onOpenSession: (String) -> Void
+    /// Opens the loop's session at the moment the loop was said.
+    let onOpenSession: (_ sessionId: String, _ timestampSeconds: Double) -> Void
 
     /// Pills shown before the rest fold into `+N more`.
     static let collapsedLimit = 6
@@ -875,7 +875,11 @@ struct HomeOpenLoopsStrip: View {
     /// Loops just ticked off: struck through for a beat before they leave.
     @State private var completing: Set<String> = []
 
-    init(store: AppStore, expanded: Bool = false, onOpenSession: @escaping (String) -> Void) {
+    init(
+        store: AppStore,
+        expanded: Bool = false,
+        onOpenSession: @escaping (_ sessionId: String, _ timestampSeconds: Double) -> Void
+    ) {
         _store = ObservedObject(wrappedValue: store)
         _expanded = State(initialValue: expanded)
         self.onOpenSession = onOpenSession
@@ -930,8 +934,7 @@ struct HomeOpenLoopsStrip: View {
     }
 
     private func jump(to loop: AmbientOpenLoop) {
-        store.prepareMeetingJump(id: loop.sessionId, at: loop.timestampSeconds)
-        onOpenSession(loop.sessionId)
+        onOpenSession(loop.sessionId, loop.timestampSeconds)
     }
 }
 

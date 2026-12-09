@@ -635,3 +635,124 @@ extension Array where Element == MeetingSessionRecord {
     var formalMeetings: [MeetingSessionRecord] { filter { !$0.isAmbient } }
     var ambientMoments: [MeetingSessionRecord] { filter(\.isAmbient) }
 }
+
+// MARK: - Conversation chapters inside one ambient episode
+
+/// One conversation inside a long ambient episode. An episode can stay open for most of an hour
+/// with several separate conversations in it; a silence of `gapThresholdSeconds` or more between
+/// two turns starts a new chapter, so the reader can scope to just the one that was clicked.
+struct AmbientConversationChapter: Identifiable, Equatable, Sendable {
+    let id: String
+    /// 0-based position within the episode, oldest first.
+    let index: Int
+    /// Transcript-clock start of the first turn.
+    let startSeconds: Double
+    /// Transcript-clock end of the last turn.
+    let endSeconds: Double
+    /// Wall-clock time the first turn was spoken.
+    let wallClockStart: Date
+    /// Unique, non-empty resolved speaker names, in order of first appearance.
+    let speakers: [String]
+    let segments: [MeetingSegment]
+    /// The opening words, for a one-line preview.
+    let preview: String
+
+    var durationSeconds: Double { max(0, endSeconds - startSeconds) }
+    var wallClockEnd: Date { wallClockStart.addingTimeInterval(durationSeconds) }
+
+    func contains(_ transcriptTime: Double) -> Bool {
+        transcriptTime >= startSeconds && transcriptTime <= endSeconds
+    }
+}
+
+extension AmbientTimelineStore {
+    /// Silence that splits one episode into separate conversations.
+    static let chapterGapThreshold: Double = 90
+    /// How far outside a chapter a timestamp may fall and still belong to it.
+    static let chapterSnapSeconds: Double = 30
+    static let chapterPreviewLimit = 90
+
+    /// Splits an episode's finished turns into conversations separated by `gapThresholdSeconds`
+    /// or more of silence (`prev.end` → `next.start`). Provisional and empty turns are ignored.
+    /// `sessionStart` is the episode's wall-clock start (transcript time 0 on a v2 clock).
+    static func chapters(
+        for doc: MeetingTranscriptDocument,
+        sessionStart: Date,
+        gapThresholdSeconds: Double = chapterGapThreshold
+    ) -> [AmbientConversationChapter] {
+        let turns = doc.segments
+            .filter { !$0.isProvisional && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { $0.start != $1.start ? $0.start < $1.start : $0.end < $1.end }
+        guard !turns.isEmpty else { return [] }
+        // Legacy transcripts sit on the absolute daemon clock: map them the way the moment clock does.
+        let clockBase = AmbientMomentClock(doc: doc, fallbackDuration: 0).base
+
+        var groups: [[MeetingSegment]] = []
+        var current: [MeetingSegment] = []
+        var lastEnd = -Double.infinity
+        for seg in turns {
+            if !current.isEmpty, seg.start - lastEnd >= gapThresholdSeconds {
+                groups.append(current)
+                current = []
+            }
+            current.append(seg)
+            lastEnd = current.count == 1 ? seg.end : max(lastEnd, seg.end)
+        }
+        if !current.isEmpty { groups.append(current) }
+
+        return groups.enumerated().map { index, segs in
+            let start = segs.map(\.start).min() ?? 0
+            let end = segs.map(\.end).max() ?? start
+            var seen = Set<String>()
+            var speakers: [String] = []
+            for seg in segs {
+                let name = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+                speakers.append(name)
+            }
+            let joined = segs.prefix(3).map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .joined(separator: " ")
+            let preview = joined.count > chapterPreviewLimit
+                ? String(joined.prefix(chapterPreviewLimit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+                : joined
+            return AmbientConversationChapter(
+                id: "\(doc.id)-ch\(index)",
+                index: index,
+                startSeconds: start,
+                endSeconds: end,
+                wallClockStart: sessionStart.addingTimeInterval(max(0, start - clockBase)),
+                speakers: speakers,
+                segments: segs,
+                preview: preview)
+        }
+    }
+
+    /// The chapter holding `timestampSeconds`: an exact `[start, end]` hit, else the nearest
+    /// chapter within `chapterSnapSeconds`, else nil.
+    static func chapterIndex(
+        containing timestampSeconds: Double,
+        in chapters: [AmbientConversationChapter]
+    ) -> Int? {
+        if let exact = chapters.firstIndex(where: { $0.contains(timestampSeconds) }) { return exact }
+        func distance(_ c: AmbientConversationChapter) -> Double {
+            timestampSeconds < c.startSeconds ? c.startSeconds - timestampSeconds : timestampSeconds - c.endSeconds
+        }
+        guard let nearest = chapters.indices.min(by: { distance(chapters[$0]) < distance(chapters[$1]) }),
+              distance(chapters[nearest]) <= chapterSnapSeconds
+        else { return nil }
+        return nearest
+    }
+
+    /// The turn an open loop (or any timestamp) points at: the one spoken over it, else the
+    /// closest turn start within `chapterSnapSeconds`.
+    static func segmentId(nearest timestampSeconds: Double, in segments: [MeetingSegment]) -> String? {
+        let turns = segments.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if let hit = turns.first(where: { timestampSeconds >= $0.start - 0.05 && timestampSeconds <= $0.end + 0.05 }) {
+            return hit.id
+        }
+        guard let closest = turns.min(by: { abs($0.start - timestampSeconds) < abs($1.start - timestampSeconds) }),
+              abs(closest.start - timestampSeconds) <= chapterSnapSeconds
+        else { return nil }
+        return closest.id
+    }
+}
