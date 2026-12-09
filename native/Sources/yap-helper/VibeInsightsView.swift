@@ -161,60 +161,8 @@ struct VibeInsightsView: View {
 
     @MainActor
     private func copyShareCard(report: VibeAnalytics.Report) {
-        let style = store.vibeLayoutStyle
-        let currentScheme = scheme
-        let snapshotView = VibeExportSnapshot(
-            report: report,
-            style: style,
-            scheme: currentScheme
-        )
-
-        // Render via an offscreen NSHostingView (not SwiftUI ImageRenderer, which renders blank
-        // rectangles for ScrollView-backed layouts). Captures crisp @2x Retina PNG for all 7 styles.
-        let hosting = NSHostingView(rootView: snapshotView)
-        hosting.appearance = NSAppearance(named: currentScheme == .dark ? .darkAqua : .aqua)
-        let targetWidth: CGFloat = 740
-        let fitting = hosting.fittingSize
-        let size = NSSize(width: targetWidth, height: max(540, ceil(fitting.height)))
-        hosting.frame = NSRect(origin: .zero, size: size)
-        hosting.wantsLayer = true
-        hosting.layoutSubtreeIfNeeded()
-
-        // Host briefly in an offscreen borderless window so ScrollViews and Canvases realize fully.
-        let offscreen = NSWindow(
-            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        offscreen.isOpaque = false
-        offscreen.backgroundColor = .clear
-        offscreen.appearance = hosting.appearance
-        offscreen.contentView = hosting
-        hosting.layoutSubtreeIfNeeded()
-        hosting.displayIfNeeded()
-
-        let scale = 2
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(size.width) * scale,
-            pixelsHigh: Int(size.height) * scale,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            offscreen.orderOut(nil)
-            return
-        }
-        rep.size = size
-        hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        offscreen.orderOut(nil)
-
-        guard let png = rep.representation(using: .png, properties: [:]),
+        guard let rep = VibeExportSnapshot.renderBitmap(report: report),
+              let png = rep.representation(using: .png, properties: [:]),
               let tiff = rep.tiffRepresentation
         else { return }
 
@@ -443,8 +391,8 @@ private struct AlmanacVibeLayout: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // 01 SCORE
-                almanacSection("01\nSCORE", showTopRule: false) {
+                // Score (self-evident: no header)
+                almanacSection(nil, showTopRule: false) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 12) {
                             HStack(alignment: .center, spacing: 4) {
@@ -507,8 +455,7 @@ private struct AlmanacVibeLayout: View {
                     }
                 }
 
-                // 02 FORTNIGHT
-                almanacSection("02\nFORTNIGHT") {
+                almanacSection("Last 14 days") {
                     let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
                     HStack(alignment: .bottom, spacing: 4) {
                         ForEach(Array(report.timeline.enumerated()), id: \.element.id) { idx, day in
@@ -546,9 +493,8 @@ private struct AlmanacVibeLayout: View {
                     }
                 }
 
-                // 03 HONORS
                 if !report.awards.isEmpty {
-                    almanacSection("03\nHONORS") {
+                    almanacSection("Highlights") {
                         LazyVGrid(
                             columns: [GridItem(.flexible(), spacing: 24), GridItem(.flexible(), spacing: 24)],
                             spacing: 7
@@ -571,9 +517,8 @@ private struct AlmanacVibeLayout: View {
                     }
                 }
 
-                // 04 CIRCLE
                 if !report.speakers.isEmpty {
-                    almanacSection(report.awards.isEmpty ? "03\nCIRCLE" : "04\nCIRCLE") {
+                    almanacSection("Your circle") {
                         VStack(spacing: 7) {
                             ForEach(report.speakers) { sp in
                                 HStack(spacing: 12) {
@@ -613,7 +558,7 @@ private struct AlmanacVibeLayout: View {
     }
 
     private func almanacSection<Content: View>(
-        _ indexLabel: String,
+        _ label: String?,
         showTopRule: Bool = true,
         @ViewBuilder content: () -> Content
     ) -> some View {
@@ -624,13 +569,11 @@ private struct AlmanacVibeLayout: View {
                     .frame(height: 0.5)
             }
             HStack(alignment: .top, spacing: 14) {
-                Text(indexLabel)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .tracking(1.0)
-                    .lineSpacing(2)
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                Text(label ?? "")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.5))
                     .frame(width: gutterWidth, alignment: .leading)
-                    .padding(.top, 3)
+                    .padding(.top, 2)
 
                 content()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -665,9 +608,8 @@ private struct PortraitFieldVibeLayout: View {
             HStack(spacing: 0) {
                 // Fixed warm portrait pane
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("YOUR VIBE")
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .tracking(1.4)
+                    Text("Your vibe")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
 
                     Text(report.archetype.title)
@@ -797,14 +739,12 @@ private struct PortraitFieldVibeLayout: View {
                         // Smooth Bézier Calm Curve
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("14-DAY CALM CURVE")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .tracking(1.0)
+                                Text("Last 14 days")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 Spacer()
-                                Text("DASHED = QUIET DAYS")
-                                    .font(.system(size: 9, design: .monospaced))
-                                    .tracking(0.8)
+                                Text("Dashed line = quiet days")
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
                             }
                             CalmBezierCurveChart(timeline: report.timeline)
@@ -849,14 +789,12 @@ private struct PortraitFieldVibeLayout: View {
                         if !report.speakers.isEmpty {
                             VStack(alignment: .leading, spacing: 9) {
                                 HStack {
-                                    Text("NAMED CIRCLE")
-                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                        .tracking(1.0)
+                                    Text("Your circle")
+                                        .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                     Spacer()
-                                    Text("CHILL SCORE")
-                                        .font(.system(size: 9, design: .monospaced))
-                                        .tracking(0.8)
+                                    Text("Chill score")
+                                        .font(.system(size: 10.5))
                                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
                                 }
                                 ForEach(report.speakers) { sp in
@@ -1006,13 +944,12 @@ private struct InstrumentVibeLayout: View {
                 // LEFT COLUMN: Analog needle meter + A/B LED meters
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Text("CHILL METER")
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .tracking(1.3)
+                        Text("Chill meter")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                         Spacer()
-                        Text("CALM BAND")
-                            .font(.system(size: 8.5, design: .monospaced))
+                        Text("Calm band")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(VibePalette.mood(.neutral, scheme))
                     }
 
@@ -1020,9 +957,8 @@ private struct InstrumentVibeLayout: View {
                         .frame(height: 118)
 
                     VStack(spacing: 3) {
-                        Text(report.archetype.title.uppercased())
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .tracking(1.4)
+                        Text(report.archetype.title)
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(VibePalette.ink(scheme))
                         Text(report.chillComparison?.headline ?? report.archetype.tagline)
                             .font(.system(size: 11.5, design: .serif))
@@ -1037,13 +973,13 @@ private struct InstrumentVibeLayout: View {
 
                     VStack(spacing: 12) {
                         ledMeterRow(
-                            code: "A · DICTATION",
+                            code: "Dictations",
                             score: report.yourDictations.chillScore,
                             count: report.yourDictations.total,
                             color: VibePalette.mood(.neutral, scheme)
                         )
                         ledMeterRow(
-                            code: "B · MEETINGS",
+                            code: "Meetings",
                             score: report.yourMeetings.chillScore,
                             count: report.yourMeetings.total,
                             color: VibePalette.mood(.happy, scheme)
@@ -1058,13 +994,12 @@ private struct InstrumentVibeLayout: View {
                 // CENTER COLUMN: 14-Channel LED Equalizer + Hardware Keys
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Text("14-CH MOOD EQUALIZER")
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .tracking(1.3)
+                        Text("Last 14 days")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                         Spacer()
-                        Text("\(report.totalYourSamples) MOMENTS")
-                            .font(.system(size: 8.5, design: .monospaced))
+                        Text("\(report.totalYourSamples) moments")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
                     }
 
@@ -1111,7 +1046,7 @@ private struct InstrumentVibeLayout: View {
                         ForEach(VibePalette.moodOrder, id: \.self) { mood in
                             let pct = Int((report.yourOverall.fraction(for: mood) * 100).rounded())
                             if pct > 0 {
-                                Text("\(mood.label.prefix(3).uppercased()) \(pct)%")
+                                Text("\(mood.label) \(pct)%")
                                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(VibePalette.mood(mood, scheme))
                             }
@@ -1127,10 +1062,10 @@ private struct InstrumentVibeLayout: View {
                                 .frame(width: 6, height: 6)
                             Text(
                                 actions.isScanning
-                                    ? (actions.scanStatus ?? "SCANNING").uppercased()
-                                    : (report.untaggedMeetingCount > 0 ? "\(report.untaggedMeetingCount) UNSCANNED" : "SYNCED")
+                                    ? (actions.scanStatus ?? "Scanning…")
+                                    : (report.untaggedMeetingCount > 0 ? "\(report.untaggedMeetingCount) unscanned" : "Synced")
                             )
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 10.5))
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
                         }
 
@@ -1138,12 +1073,12 @@ private struct InstrumentVibeLayout: View {
 
                         if !actions.isScanning && actions.canScanModel {
                             if report.untaggedMeetingCount > 0 {
-                                hardwareKey("SCAN \(report.untaggedMeetingCount)", action: actions.onScanUntagged)
+                                hardwareKey("Scan \(report.untaggedMeetingCount)", action: actions.onScanUntagged)
                             } else {
-                                hardwareKey("RESCAN", action: actions.onRescanAll)
+                                hardwareKey("Rescan", action: actions.onRescanAll)
                             }
                         }
-                        hardwareKey(actions.copiedCard ? "COPIED" : "SHARE", action: actions.onShare)
+                        hardwareKey(actions.copiedCard ? "Copied" : "Share", action: actions.onShare)
                         VibeInfoTrigger(report: report, actions: actions)
                     }
                 }
@@ -1154,17 +1089,16 @@ private struct InstrumentVibeLayout: View {
 
                 // RIGHT COLUMN: Fader Mixer + Mono Readouts
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("CIRCLE MIXER")
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .tracking(1.3)
+                    Text("Your circle")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
 
                     VStack(spacing: 11) {
                         ForEach(report.speakers.prefix(6)) { sp in
                             VStack(spacing: 4) {
                                 HStack {
-                                    Text(sp.displayName.uppercased())
-                                        .font(.system(size: 9.5, weight: sp.isYou ? .semibold : .regular, design: .monospaced))
+                                    Text(sp.displayName)
+                                        .font(.system(size: 11.5, weight: sp.isYou ? .semibold : .regular))
                                         .foregroundStyle(VibePalette.ink(scheme))
                                         .lineLimit(1)
                                     Spacer()
@@ -1193,9 +1127,8 @@ private struct InstrumentVibeLayout: View {
                     Spacer(minLength: 14)
                     if !report.awards.isEmpty {
                         EtchedRule()
-                        Text("READOUTS")
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .tracking(1.3)
+                        Text("Highlights")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                         VStack(spacing: 5) {
                             ForEach(report.awards) { award in
@@ -1204,8 +1137,8 @@ private struct InstrumentVibeLayout: View {
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
                                         .frame(width: 30, alignment: .leading)
-                                    Text(award.winnerName.uppercased())
-                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    Text(award.winnerName)
+                                        .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(VibePalette.ink(scheme))
                                         .lineLimit(1)
                                     Spacer()
@@ -1244,7 +1177,7 @@ private struct InstrumentVibeLayout: View {
         return VStack(spacing: 4) {
             HStack {
                 Text(code)
-                    .font(.system(size: 8.5, design: .monospaced))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                 Spacer()
                 Text(count > 0 ? "\(score) · \(count)" : "—")
@@ -1264,8 +1197,7 @@ private struct InstrumentVibeLayout: View {
     private func hardwareKey(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .tracking(0.9)
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(VibePalette.ink(scheme))
                 .padding(.horizontal, 10)
                 .frame(height: 25)
@@ -1568,9 +1500,8 @@ private struct JournalVibeLayout: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if !report.awards.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("HONORS")
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .tracking(1.1)
+                            Text("Highlights")
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                             ForEach(report.awards) { award in
                                 HStack(alignment: .firstTextBaseline) {
@@ -1593,9 +1524,8 @@ private struct JournalVibeLayout: View {
                         VStack(alignment: .leading, spacing: 7) {
                             Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
                                 .padding(.bottom, 6)
-                            Text("CIRCLE NOTES")
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .tracking(1.1)
+                            Text("Your circle")
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                             ForEach(report.speakers) { sp in
                                 (
@@ -1680,9 +1610,8 @@ private struct PosterVibeLayout: View {
                         VStack {
                             Spacer()
                             HStack {
-                                Text("CHILL INDEX · \(report.totalYourSamples) MOMENTS · LOCAL")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .tracking(1.4)
+                                Text("Chill index · \(report.totalYourSamples) moments · on-device")
+                                    .font(.system(size: 11))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 Spacer()
                             }
@@ -1699,9 +1628,8 @@ private struct PosterVibeLayout: View {
 
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
-                            Text(report.archetype.title.uppercased())
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .tracking(2.0)
+                            Text(report.archetype.title)
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(VibePalette.ink(scheme))
                             Spacer()
                             VibeInfoTrigger(report: report, actions: actions)
@@ -1743,23 +1671,21 @@ private struct PosterVibeLayout: View {
                         if actions.isScanning {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini)
-                                Text((actions.scanStatus ?? "SCANNING").uppercased())
-                                    .font(.system(size: 9, design: .monospaced))
+                                Text(actions.scanStatus ?? "Scanning…")
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
                             }
                         } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
                             Button(action: actions.onScanUntagged) {
-                                Text("SCAN \(report.untaggedMeetingCount) UNREAD MEETINGS →")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .tracking(0.8)
+                                Text("Scan \(report.untaggedMeetingCount) unread meeting\(report.untaggedMeetingCount == 1 ? "" : "s") →")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Palette.accent)
                             }
                             .buttonStyle(.plain)
                         } else if actions.canScanModel {
                             Button(action: actions.onRescanAll) {
-                                Text("RESCAN ALL MEETINGS →")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .tracking(0.8)
+                                Text("Rescan all meetings →")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
                             }
                             .buttonStyle(.plain)
@@ -1780,9 +1706,8 @@ private struct PosterVibeLayout: View {
                 HStack(spacing: 0) {
                     ForEach(Array(report.awards.prefix(4).enumerated()), id: \.element.id) { idx, award in
                         VStack(alignment: .leading) {
-                            Text("0\(idx + 1) / \(award.title.uppercased())")
-                                .font(.system(size: 8.5, design: .monospaced))
-                                .tracking(0.8)
+                            Text(award.title)
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 .lineLimit(1)
                             Spacer()
@@ -1819,9 +1744,8 @@ private struct PosterVibeLayout: View {
                         HStack {
                             Spacer()
                             Button(action: actions.onShare) {
-                                Text(actions.copiedCard ? "COPIED" : "SHARE")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .tracking(1.2)
+                                Text(actions.copiedCard ? "Copied" : "Share")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
@@ -1879,7 +1803,7 @@ private struct TactileRulerChart: View {
                 }
 
                 if i == 0 || i == timeline.count / 2 || isToday {
-                    let label = isToday ? "TODAY" : day.shortLabel.uppercased()
+                    let label = isToday ? "Today" : day.shortLabel
                     let anc: UnitPoint = isToday ? .trailing : (i == 0 ? .leading : .center)
                     let t = Text(label)
                         .font(.system(size: 8, weight: isToday ? .semibold : .regular, design: .monospaced))
@@ -1925,9 +1849,8 @@ private struct OrbitVibeLayout: View {
                     VStack {
                         Spacer()
                         HStack {
-                            Text("RADIUS = CHILL DELTA · RIM = 14 DAYS")
-                                .font(.system(size: 8.5, design: .monospaced))
-                                .tracking(0.8)
+                            Text("Radius = chill delta · rim = last 14 days")
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
                             Spacer()
                         }
@@ -1945,9 +1868,8 @@ private struct OrbitVibeLayout: View {
                     VStack(alignment: .leading, spacing: 18) {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
-                                Text("ORBITAL VIBE")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .tracking(1.3)
+                                Text("Your vibe")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 Spacer()
                                 VibeInfoTrigger(report: report, actions: actions)
@@ -1989,9 +1911,8 @@ private struct OrbitVibeLayout: View {
 
                         if !report.awards.isEmpty {
                             VStack(alignment: .leading, spacing: 0) {
-                                Text("HONORS")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .tracking(1.2)
+                                Text("Highlights")
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                     .padding(.bottom, 6)
                                 ForEach(report.awards) { award in
@@ -2077,7 +1998,7 @@ private struct OrbitVibeLayout: View {
         let maxR = min(size.width, size.height) * 0.37
 
         let sectors: [(String, Double)] = [
-            ("CALM", -90), ("UPBEAT", -18), ("EXCITED", 54), ("HEATED", 126), ("REFLECTIVE", 198),
+            ("Calm", -90), ("Upbeat", -18), ("Excited", 54), ("Heated", 126), ("Reflective", 198),
         ]
         for (lbl, deg) in sectors {
             let rad = deg * .pi / 180.0
@@ -2090,7 +2011,7 @@ private struct OrbitVibeLayout: View {
 
             let lr = maxR + 22
             let txt = Text(lbl)
-                .font(.system(size: 7.5, design: .monospaced))
+                .font(.system(size: 9.5))
                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
             ctx.draw(txt, at: CGPoint(x: cx + lr * cosR, y: cy + lr * sinR), anchor: .center)
         }
@@ -2279,8 +2200,7 @@ private struct SpotlightVibeLayout: View {
                                 if let award {
                                     let col = VibePalette.mood(award.mood, scheme)
                                     Text(VibePalette.ribbonLabel(award.id))
-                                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                        .tracking(0.8)
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(col)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -2323,14 +2243,12 @@ private struct SpotlightVibeLayout: View {
             // 14-day ambient wash calendar strip footer
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("LAST 14 DAYS")
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .tracking(1.1)
+                    Text("Last 14 days")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.4))
                     Spacer()
-                    Text("AMBIENT WASH = VOLUME & MOOD")
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .tracking(0.8)
+                    Text("Shade = volume & mood")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
                 }
                 let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
@@ -2379,86 +2297,320 @@ private struct SpotlightVibeLayout: View {
     }
 }
 
-// MARK: - Full-UI Image Export Snapshot
+// MARK: - Editorial Print Share Card (warm ivory paper on studio matte)
 
-private struct VibeExportSnapshot: View {
+/// The image copied by "Share": a fixed-design editorial print card (warm ivory paper on a dark
+/// studio matte) that reads well on both dark and light social feeds. Independent of the
+/// on-screen layout style and appearance so every export looks the same.
+struct VibeExportSnapshot: View {
     let report: VibeAnalytics.Report
-    let style: VibeLayoutStyle
-    let scheme: ColorScheme
+    var date: Date = Date()
 
-    var body: some View {
-        let bg = scheme == .dark
-            ? Color(red: 0.086, green: 0.086, blue: 0.094)
-            : Color(red: 0.969, green: 0.953, blue: 0.918)
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    static let cardWidth: CGFloat = 760
+    static let renderScale = 2
 
-        VStack(spacing: 0) {
-            // Subtle minimal header bar
-            HStack {
-                HStack(spacing: 6) {
-                    Circle().fill(Palette.accent).frame(width: 6, height: 6)
-                    Text("YAP · VOICE VIBES")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .tracking(1.4)
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
-                }
-                Spacer()
-                Text("100% LOCAL · MAC")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.40))
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
-            }
+    // Print palette (fixed; never follows system appearance)
+    static let matte = Color(red: 0.090, green: 0.086, blue: 0.082)      // #171615
+    static let paper = Color(red: 0.957, green: 0.945, blue: 0.918)      // #F4F1EA
+    static let ink = Color(red: 0.086, green: 0.082, blue: 0.075)        // #161513
+    static let inkSoft = Color(red: 0.341, green: 0.325, blue: 0.306)    // #57534E
+    static let inkMuted = Color(red: 0.471, green: 0.443, blue: 0.424)   // #78716C
+    static let vermilion = Color(red: 0.910, green: 0.298, blue: 0.118)  // #E84C1E
 
-            // Render the exact chosen Vibes UI layout
-            renderedLayout
-                .frame(width: 740, height: 472)
+    private static let mattePadding: CGFloat = 16
+    private static let paperHPadding: CGFloat = 28
+    private static let columnSpacing: CGFloat = 24
+    private static var contentWidth: CGFloat { cardWidth - mattePadding * 2 - paperHPadding * 2 }
+    private static var leftColumnWidth: CGFloat { ((contentWidth - columnSpacing) * 0.54).rounded() }
+    private static var rightColumnWidth: CGFloat { contentWidth - columnSpacing - leftColumnWidth }
 
-            // Subtle signature footer
-            HStack {
-                Text("\(report.totalYourSamples) moments · \(report.taggedMeetingCount) meetings")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.36))
-                Spacer()
-                Text("yap.raj.how")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 10)
-            .overlay(alignment: .top) {
-                Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
-            }
-        }
-        .frame(width: 740)
-        .background(bg)
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(VibePalette.hairline(scheme), lineWidth: 0.8))
-        .environment(\.colorScheme, scheme)
+    struct Row: Equatable {
+        let name: String
+        let detail: String
+        let isYou: Bool
     }
 
-    @ViewBuilder
-    private var renderedLayout: some View {
-        let dummy = VibeActions.exportDummy
-        switch style {
-        case .almanac:
-            AlmanacVibeLayout(report: report, actions: dummy)
-        case .portrait:
-            PortraitFieldVibeLayout(report: report, actions: dummy)
-        case .instrument:
-            InstrumentVibeLayout(report: report, actions: dummy)
-        case .journal:
-            JournalVibeLayout(report: report, actions: dummy)
-        case .poster:
-            PosterVibeLayout(report: report, actions: dummy)
-        case .orbit:
-            OrbitVibeLayout(report: report, actions: dummy)
-        case .spotlight:
-            SpotlightVibeLayout(report: report, actions: dummy)
+    var body: some View {
+        let sheet = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            masthead
+            HStack(alignment: .top, spacing: Self.columnSpacing) {
+                leftColumn.frame(width: Self.leftColumnWidth, alignment: .leading)
+                rightColumn.frame(width: Self.rightColumnWidth, alignment: .leading)
+            }
+            .padding(.vertical, 18)
+            footer
         }
+        .padding(.horizontal, Self.paperHPadding)
+        .padding(.top, 22)
+        .padding(.bottom, 18)
+        .background(sheet.fill(Self.paper).shadow(color: Color.black.opacity(0.45), radius: 18, y: 8))
+        .padding(Self.mattePadding)
+        .frame(width: Self.cardWidth)
+        .background(Self.matte)
+        .environment(\.colorScheme, .light)
+    }
+
+    // MARK: Masthead
+
+    private var masthead: some View {
+        HStack(alignment: .center) {
+            HStack(spacing: 7) {
+                Circle().fill(Self.vermilion).frame(width: 7, height: 7)
+                Text("Yap · Voice Vibes")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Self.ink)
+            }
+            Spacer(minLength: 12)
+            Text("\(Self.issueLabel(for: date)) · 100% local")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Self.inkSoft)
+        }
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Self.ink).frame(height: 1.5)
+        }
+    }
+
+    // MARK: Left column — score, archetype, description
+
+    private var leftColumn: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 2) {
+                Text("\(report.yourChillScore)")
+                    .font(.system(size: 82, weight: .light).monospacedDigit())
+                    .tracking(-3.5)
+                    .foregroundStyle(Self.ink)
+                Text("%")
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(Self.vermilion)
+                    .padding(.top, 14)
+            }
+            .fixedSize()
+
+            Text(report.archetype.title)
+                .font(Font.system(size: 26, weight: .regular, design: .serif).italic())
+                .foregroundStyle(Self.ink)
+                .padding(.top, 2)
+
+            Text(Self.descriptionLine(for: report))
+                .font(.system(size: 12.5))
+                .foregroundStyle(Self.inkSoft)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
+        }
+    }
+
+    // MARK: Right column — circle (or solo breakdown)
+
+    private var rightColumn: some View {
+        let rows = Self.circleRows(for: report)
+        let solo = !report.speakers.contains { !$0.isYou && $0.totalSamples > 0 }
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(solo ? "Your voice" : "Your circle")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Self.inkMuted)
+                .padding(.bottom, 8)
+            ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
+                if idx > 0 { DottedHairline().frame(height: 1) }
+                HStack(spacing: 8) {
+                    if row.isYou {
+                        Circle().fill(Self.vermilion).frame(width: 6, height: 6)
+                    }
+                    Text(row.name)
+                        .font(.system(size: 12.5, weight: row.isYou ? .bold : .regular))
+                        .foregroundStyle(row.isYou ? Self.vermilion : Self.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(row.detail)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Self.inkSoft)
+                        .lineLimit(1)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .padding(.leading, 20)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Self.ink.opacity(0.14)).frame(width: 0.75)
+        }
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack {
+            Text(Self.footerLine(for: report))
+                .font(.system(size: 11))
+                .foregroundStyle(Self.inkMuted)
+            Spacer(minLength: 12)
+            Text("yap.raj.how")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Self.inkMuted)
+        }
+        .padding(.top, 10)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Self.ink.opacity(0.14)).frame(height: 0.75)
+        }
+    }
+
+    private struct DottedHairline: View {
+        var body: some View {
+            GeometryReader { geo in
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: 0.5))
+                    p.addLine(to: CGPoint(x: geo.size.width, y: 0.5))
+                }
+                .stroke(VibeExportSnapshot.ink.opacity(0.16), style: StrokeStyle(lineWidth: 1, dash: [1.5, 2.5]))
+            }
+        }
+    }
+
+    // MARK: Content helpers (pure; unit-tested)
+
+    static func issueLabel(for date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "MMM yyyy"
+        return fmt.string(from: date)
+    }
+
+    /// Capitalizes all-lowercase names ("hitesh" → "Hitesh"); leaves any name that already has
+    /// uppercase letters untouched ("Mayank", "MKBHD", "deVos").
+    static func displayName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == trimmed.lowercased() else { return trimmed }
+        return trimmed.split(separator: " ", omittingEmptySubsequences: false)
+            .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            .joined(separator: " ")
+    }
+
+    /// Your chill score minus the average of recurring speakers (≥ 2 samples), or nil without a circle.
+    static func circleDelta(for report: VibeAnalytics.Report) -> Int? {
+        guard report.yourOverall.total > 0 else { return nil }
+        let others = report.speakers.filter { !$0.isYou && $0.totalSamples >= 2 }
+        guard !others.isEmpty else { return nil }
+        let avg = Int((Double(others.map(\.chillScore).reduce(0, +)) / Double(others.count)).rounded())
+        return report.yourChillScore - avg
+    }
+
+    static func descriptionLine(for report: VibeAnalytics.Report) -> String {
+        let tagline = report.archetype.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let delta = circleDelta(for: report), delta != 0 else { return tagline }
+        var base = tagline
+        while let last = base.last, ".!".contains(last) { base.removeLast() }
+        let amount = delta > 0 ? "+\(delta)" : "\(abs(delta))"
+        let word = delta > 0 ? "calmer" : "livelier"
+        return "\(base) — \(amount) pts \(word) than your circle average."
+    }
+
+    static func circleRows(for report: VibeAnalytics.Report, limit: Int = 5) -> [Row] {
+        let others = report.speakers.filter { !$0.isYou && $0.totalSamples > 0 }
+        if others.isEmpty {
+            return soloRows(for: report)
+        }
+        // Keep the most-heard named speakers, then show them in chill rank alongside You.
+        let topOthers = others
+            .sorted { a, b in
+                a.totalSamples != b.totalSamples
+                    ? a.totalSamples > b.totalSamples
+                    : a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            }
+            .prefix(limit - 1)
+        let keepIDs = Set(topOthers.map(\.id))
+        let you = report.speakers.first { $0.isYou }
+        let ranked = report.speakers.filter { keepIDs.contains($0.id) || $0.id == you?.id }
+        return ranked.map { sp in
+            if sp.isYou {
+                let detail = sp.turnCount > 0
+                    ? "\(sp.chillScore)% · \(sp.turnCount) turn\(sp.turnCount == 1 ? "" : "s")"
+                    : "\(sp.chillScore)% · \(sp.dictationCount) take\(sp.dictationCount == 1 ? "" : "s")"
+                return Row(name: "You", detail: detail, isYou: true)
+            }
+            let calls = sp.meetingCount
+            return Row(
+                name: displayName(sp.displayName),
+                detail: "\(sp.chillScore)% · \(calls) call\(calls == 1 ? "" : "s")",
+                isYou: false
+            )
+        }
+    }
+
+    private static func soloRows(for report: VibeAnalytics.Report) -> [Row] {
+        let overall = report.yourOverall
+        var rows: [Row] = []
+        if report.yourDictations.total > 0 {
+            let n = report.yourDictations.total
+            rows.append(Row(name: "Dictations", detail: "\(report.yourDictations.chillScore)% · \(n) take\(n == 1 ? "" : "s")", isYou: false))
+        }
+        if report.yourMeetings.total > 0 {
+            let n = report.yourMeetings.total
+            rows.append(Row(name: "Meetings", detail: "\(report.yourMeetings.chillScore)% · \(n) turn\(n == 1 ? "" : "s")", isYou: false))
+        }
+        if overall.total > 0 {
+            let calm = Int((overall.fraction(for: .neutral) * 100).rounded())
+            rows.append(Row(name: "Calm", detail: "\(calm)% of moments", isYou: false))
+            rows.append(Row(name: "Upbeat", detail: "\(overall.upbeatEnergyScore)% of moments", isYou: false))
+        }
+        return rows
+    }
+
+    static func footerLine(for report: VibeAnalytics.Report) -> String {
+        func part(_ n: Int, _ singular: String, _ plural: String) -> String? {
+            n > 0 ? "\(n) \(n == 1 ? singular : plural)" : nil
+        }
+        return [
+            part(report.totalYourSamples, "moment", "moments"),
+            part(report.taggedMeetingCount, "meeting", "meetings"),
+            part(report.yourDictations.total, "dictation", "dictations"),
+        ]
+        .compactMap { $0 }
+        .joined(separator: " · ")
+    }
+
+    // MARK: Rendering
+
+    /// Renders the card to an @2x bitmap via an offscreen `NSHostingView` (not `ImageRenderer`,
+    /// which drops some effects). Shared by the Share button and tests.
+    @MainActor
+    static func renderBitmap(report: VibeAnalytics.Report, date: Date = Date()) -> NSBitmapImageRep? {
+        let hosting = NSHostingView(rootView: VibeExportSnapshot(report: report, date: date))
+        hosting.appearance = NSAppearance(named: .aqua)
+        let fitting = hosting.fittingSize
+        let size = NSSize(width: cardWidth, height: max(200, ceil(fitting.height)))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.wantsLayer = true
+
+        let offscreen = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        offscreen.isReleasedWhenClosed = false
+        offscreen.isOpaque = true
+        offscreen.backgroundColor = .black
+        offscreen.appearance = hosting.appearance
+        offscreen.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+        defer { offscreen.orderOut(nil) }
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width) * renderScale,
+            pixelsHigh: Int(size.height) * renderScale,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = size
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        return rep
     }
 }

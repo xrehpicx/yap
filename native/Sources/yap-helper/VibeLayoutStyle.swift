@@ -120,11 +120,11 @@ enum VibePalette {
 
     static func ribbonLabel(_ id: String) -> String {
         switch id {
-        case "chillest": return "CHILLEST"
-        case "upbeat": return "MOST UPBEAT"
-        case "serious": return "MOST INTENSE"
-        case "reflective": return "REFLECTIVE"
-        default: return id.uppercased()
+        case "chillest": return "Chillest"
+        case "upbeat": return "Most upbeat"
+        case "serious": return "Most intense"
+        case "reflective": return "Reflective"
+        default: return id.capitalized
         }
     }
 }
