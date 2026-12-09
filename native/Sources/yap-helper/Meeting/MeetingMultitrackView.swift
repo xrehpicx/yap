@@ -2314,13 +2314,12 @@ struct MeetingLiveTranscriptRail: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Text("LIVE TRANSCRIPT")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .tracking(0.6)
+                    Text("Live transcript")
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text("On device")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                 }
 
@@ -2490,9 +2489,8 @@ struct RecentDictationsCard: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("RECENT DICTATIONS")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.5)
+                Text("Recent dictations")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {

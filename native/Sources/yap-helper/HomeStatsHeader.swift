@@ -1769,15 +1769,14 @@ private struct StatsInlineFigure: View {
     }
 }
 
-/// Matches the "MEETINGS" / "RECENT DICTATIONS" column headings below.
+/// Matches the "Meetings" / "Recent dictations" column headings below.
 private struct StatsEyebrow: View {
     let text: String
 
     var body: some View {
-        Text(text.uppercased())
-            .font(.system(size: 9.5, weight: .semibold))
-            .tracking(0.6)
-            .foregroundStyle(.tertiary)
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
             .lineLimit(1)
     }
 }

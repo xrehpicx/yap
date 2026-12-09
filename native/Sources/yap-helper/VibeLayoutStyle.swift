@@ -530,10 +530,9 @@ struct VibeHowItWorksPopover: View {
                     .italic()
                     .foregroundStyle(VibePalette.ink(scheme))
                 Spacer()
-                Text("LOCAL · ON-MAC")
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .tracking(1.1)
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                Text("100% local on Mac")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
             }
 
             // Minimal hairline acoustic trace (zero boxes)
@@ -550,10 +549,9 @@ struct VibeHowItWorksPopover: View {
 
             // Clean tabular weights ledger (no colored boxes)
             VStack(alignment: .leading, spacing: 6) {
-                Text("CHILL WEIGHTS")
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .tracking(1.1)
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                Text("Chill weights")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
                 HStack(spacing: 0) {
                     weightItem("Calm", "100", .neutral)
                     weightItem("Upbeat", "85", .happy)
@@ -563,7 +561,7 @@ struct VibeHowItWorksPopover: View {
                 }
             }
 
-            Text("Generic diarization labels (Speaker 1, Speaker 2) are hidden. Switch layouts anytime in Settings → General.")
+            Text("Generic diarization labels (Speaker 1, Speaker 2) are hidden. Switch layouts anytime in Settings → Vibes.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
                 .fixedSize(horizontal: false, vertical: true)
@@ -657,16 +655,15 @@ struct VibeHowItWorksPopover: View {
             .frame(height: 24)
 
             HStack {
-                Text("VOICE")
+                Text("Voice")
                 Spacer()
-                Text("SENSEVOICE · CORE ML")
+                Text("SenseVoice · Core ML")
                     .foregroundStyle(Palette.accent.opacity(0.9))
                 Spacer()
-                Text("THIS MAC ONLY")
+                Text("This Mac only")
             }
-            .font(.system(size: 8, weight: .medium, design: .monospaced))
-            .tracking(0.9)
-            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
         }
     }
 

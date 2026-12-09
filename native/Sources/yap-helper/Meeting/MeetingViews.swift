@@ -540,9 +540,8 @@ struct HomeNotetakerView: View {
                 emptyLibraryState
             } else {
                 HStack(spacing: 6) {
-                    Text("MEETINGS")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.5)
+                    Text("Meetings")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Text(libQuery.isEmpty ? "\(savedSessions.count)" : "\(matchedSessions.count) / \(savedSessions.count)")
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
@@ -2261,9 +2260,8 @@ struct HomeNotetakerView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        Text("PROVISIONAL PREVIEW")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .tracking(0.5)
+                        Text("Live preview")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.tertiary)
                         ForEach(store.selectedMeetingLiveSegments) { seg in
                             VStack(alignment: .leading, spacing: 2) {
@@ -2483,9 +2481,8 @@ struct HomeNotetakerView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("SAVED SPEAKERS")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .tracking(0.5)
+                Text("Saved speakers")
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
@@ -3043,9 +3040,8 @@ struct HomeNotetakerView: View {
                     // Meetings featuring this speaker
                     if !isCreatingNewProfile && !profileMeetings.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("MEETINGS (\(profileMeetings.count))")
-                                .font(.system(size: 10, weight: .semibold))
-                                .tracking(0.5)
+                            Text("Meetings (\(profileMeetings.count))")
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             ForEach(profileMeetings) { session in
                                 let stamp = MeetingFormatting.shortDateTime(session.createdAt)
@@ -3203,9 +3199,8 @@ struct HomeNotetakerView: View {
                 let available = sampleCandidates.filter { !existingPairs.contains($0.id) }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("PICK A SPEAKER FROM A SAVED MEETING")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .tracking(0.4)
+                        Text("Pick a speaker from a saved meeting")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Toggle("Also rename in meeting", isOn: $renameCandidateInMeeting)

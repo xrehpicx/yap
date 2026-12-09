@@ -1126,10 +1126,9 @@ struct OpenLoopContextPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(headline.uppercased())
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundStyle(.tertiary)
+                Text(headline)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Text(loop.text)
                     .font(.system(size: 13, weight: .semibold))

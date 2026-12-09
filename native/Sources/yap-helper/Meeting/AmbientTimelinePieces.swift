@@ -441,10 +441,9 @@ struct AmbientSpeakerRenamePopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             if let guess {
-                Text("ASSUMED · \(guess.confidencePercent)% MATCH")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(.tertiary)
+                Text("Assumed · \(guess.confidencePercent)% match")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 2) {
                     DecisionRow(title: "Confirm \(guess.assumedName)", detail: nil, kind: .primary) {
@@ -477,10 +476,9 @@ struct AmbientSpeakerRenamePopover: View {
 
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
             } else {
-                Text(speaker.isUnnamed ? "NAME THIS VOICE" : "RENAME")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(.tertiary)
+                Text(speaker.isUnnamed ? "Name this voice" : "Rename speaker")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
 
             StablePlaceholderTextField(

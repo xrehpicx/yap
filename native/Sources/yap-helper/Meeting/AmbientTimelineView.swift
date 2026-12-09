@@ -239,9 +239,8 @@ struct AmbientTimelineView: View {
     private func centerStack(items: [AmbientTimelineItem]) -> some View {
         let showsSaved = filter == .saved
         return VStack(spacing: 2) {
-            Text(showsSaved ? "SAVED" : dayKicker(selectedDay))
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .tracking(1.0)
+            Text(showsSaved ? "Saved" : dayKicker(selectedDay))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(showsSaved || calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
             HStack(spacing: 4) {
                 if !showsSaved {
@@ -615,10 +614,9 @@ struct AmbientTimelineView: View {
     }
 
     private func dayHeading(_ day: Date) -> some View {
-        Text(dayHeadingText(day).uppercased())
-            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-            .tracking(1.0)
-            .foregroundStyle(.tertiary)
+        Text(dayHeadingText(day))
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.secondary)
             .padding(.leading, Self.railX + 18)
             .padding(.top, 14)
             .padding(.bottom, 2)
@@ -1084,11 +1082,11 @@ struct AmbientTimelineView: View {
 
     // MARK: Formatting
 
-    /// `TODAY`, `YESTERDAY`, or the weekday (with the year once it is not this year).
+    /// `Today`, `Yesterday`, or the weekday (with the year once it is not this year).
     private func dayKicker(_ day: Date) -> String {
-        if calendar.isDateInToday(day) { return "TODAY" }
-        if calendar.isDateInYesterday(day) { return "YESTERDAY" }
-        let weekday = AmbientFormat.weekday.string(from: day).uppercased()
+        if calendar.isDateInToday(day) { return "Today" }
+        if calendar.isDateInYesterday(day) { return "Yesterday" }
+        let weekday = AmbientFormat.weekday.string(from: day)
         if calendar.component(.year, from: day) != calendar.component(.year, from: Date()) {
             return "\(weekday) · \(AmbientFormat.year.string(from: day))"
         }

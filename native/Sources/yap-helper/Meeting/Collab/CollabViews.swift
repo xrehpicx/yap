@@ -126,8 +126,8 @@ struct CollabPairingPromptView: View {
 
     private var switcher: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("\(requests.count) MACS ASKING TO JOIN")
-                .font(.system(size: 9.5, weight: .semibold)).tracking(0.4).foregroundStyle(.secondary)
+            Text("\(requests.count) \(requests.count == 1 ? "Mac" : "Macs") asking to join")
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(requests) { request in
@@ -554,8 +554,8 @@ struct VoiceprintSyncSheet: View {
                     }
                     CollabNote(symbol: "info.circle", text: "Open Yap on the other Mac with Nearby on. Both Macs need to be on the same Wi-Fi or near each other.")
                 } else {
-                    Text("NEARBY MACS")
-                        .font(.system(size: 9.5, weight: .semibold)).tracking(0.4).foregroundStyle(.secondary)
+                    Text("Nearby Macs")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                     ForEach(Array(peers.enumerated()), id: \.element.id) { index, peer in
                         NearbyPeerRow(index: index, peer: peer) {
                             store.onSyncVoiceprintsWithPeer?(peer.id)
@@ -572,7 +572,7 @@ struct VoiceprintSyncSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    section(title: "FROM \(review.peerName.uppercased())") {
+                    section(title: "From \(review.peerName)") {
                         if review.incoming.isEmpty {
                             Text("No speaker profiles with a voice on that Mac yet.")
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -589,7 +589,7 @@ struct VoiceprintSyncSheet: View {
                                     set: { on in if on { pullIds.insert(item.id) } else { pullIds.remove(item.id) } }))
                         }
                     }
-                    section(title: "SEND TO \(review.peerName.uppercased())") {
+                    section(title: "Send to \(review.peerName)") {
                         if review.outgoing.isEmpty {
                             Text("No speaker profiles with a voice on this Mac yet.")
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -639,7 +639,7 @@ struct VoiceprintSyncSheet: View {
 
     private func section<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.system(size: 9.5, weight: .semibold)).tracking(0.4).foregroundStyle(.secondary)
+            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
             content()
         }
     }
