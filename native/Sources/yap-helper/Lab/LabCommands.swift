@@ -108,7 +108,40 @@ enum Lab {
         let clips = try loadManifest(manifest, limit: value(of: "--limit", in: args).map { Int($0)! }, only: value(of: "--only", in: args))
         let speed = Double(value(of: "--speed", in: args) ?? "1")!
         let noFormat = args.contains("--no-format")
+        let localPolish = args.contains("--local-polish")
+        let mlxModelArg = value(of: "--mlx-model", in: args)
         let specExtra = Int(value(of: "--spec-extra", in: args) ?? "0")! * 16
+
+        if localPolish {
+            if let mlxModelArg, let choice = LocalLLMModelChoice(rawValue: mlxModelArg) {
+                SpeechRewriter.setPreferredModel(choice)
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var ready = false
+            Task {
+                ready = await DictationRewriter.warmUp()
+                sem.signal()
+            }
+            sem.wait()
+            Log.info("lab: local-polish LLM ready=\(ready) backend=\(SpeechRewriter.currentBackend?.label ?? "none")")
+            guard ready else { fail("lab: --local-polish requested but SpeechRewriter failed to start") }
+        }
+
+        func runFinalize(_ raw: String, priority: String? = nil, group: String? = nil, seq: Int? = nil, draftHint: String? = nil) -> String {
+            if noFormat { return raw }
+            guard localPolish else { return format(raw) }
+            let sem = DispatchSemaphore(value: 0)
+            var out = raw
+            Task {
+                out = await Dictation.finalizeDetailed(
+                    from: raw, format: true, localPolish: true, screen: nil,
+                    llmPriority: priority, llmGroup: group, llmSeq: seq, llmDraftHint: draftHint
+                ).text
+                sem.signal()
+            }
+            sem.wait()
+            return out
+        }
 
         DisfluencyCleaner.shared.warmUp()
         Vocabulary.warmUp()
@@ -121,7 +154,6 @@ enum Lab {
         _ = format("warm up the formatter please")
 
         let engineQ = DispatchQueue(label: "lab.engine", qos: .userInitiated)
-        let formatQ = DispatchQueue(label: "lab.format", qos: .userInitiated)
         var rng = SystemRandomNumberGenerator()
         func gauss() -> Float {
             let u1 = Float.random(in: 1e-7..<1, using: &rng), u2 = Float.random(in: 0..<1, using: &rng)
@@ -142,12 +174,22 @@ enum Lab {
             eng.decodeMs.removeAll()
             let vad = VAD()
 
-            // Speculation bookkeeping (engine queue owns spec*).
+            // Speculation bookkeeping using the real `SpeculativePolisher` (latest-wins +
+            // cancellation + single-flight memo — zero serial queue pileup!).
+            let polisher = SpeculativePolisher()
+            let takeID = UInt64(rows.count + 1)
+            let takeCtx = TakePolishContext(
+                take: rows.count + 1, format: !noFormat, localPolish: localPolish, enableITN: false,
+                bundleIdentifier: nil, inlineCode: false, learned: .empty, voiceCommands: [])
+            let resetSem = DispatchSemaphore(value: 0)
+            Task { await polisher.beginTake(takeID); resetSem.signal() }
+            resetSem.wait()
+
             final class Spec: @unchecked Sendable {
                 var coveredSample = -1
                 var raw: String?
                 var text: String?
-                var group = DispatchGroup()
+                var activeKey: PolishRequestKey?
                 var count = 0
                 var lastSpeechAtSpec = -2
             }
@@ -173,18 +215,47 @@ enum Lab {
                     eng.append(chunk)
                     try? eng.process()
                     lock.lock(); let ls = lastSpeech; lock.unlock()
+                    if spec.lastSpeechAtSpec >= 0, ls > spec.lastSpeechAtSpec {
+                        spec.lastSpeechAtSpec = -2
+                        Task.detached(priority: .userInitiated) {
+                            await polisher.cancelInFlightSpeculative()
+                        }
+                    }
+                    if localPolish, silence < specSilenceMs {
+                        let committed = eng.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !committed.isEmpty {
+                            Task.detached(priority: .utility) {
+                                await polisher.warmMidSpeech(
+                                    takeID: takeID, committedText: committed, context: takeCtx,
+                                    screen: nil, screenVersion: 0)
+                            }
+                        }
+                    }
                     if silence >= specSilenceMs, spec.lastSpeechAtSpec != ls {
                         // Speculate: final flush as if the take ended now.
                         spec.lastSpeechAtSpec = ls
                         spec.coveredSample = endSample
                         spec.count += 1
                         let raw = (try? eng.speculativeFinish(padSamples: specExtra > 0 ? 2560 + specExtra : LabStream.finalPadSamples)) ?? ""
+                        if spec.raw == raw, spec.text != nil {
+                            return
+                        }
                         spec.raw = raw
                         spec.text = nil
-                        spec.group.enter()
-                        formatQ.async {
-                            let t = noFormat ? raw : format(raw)
-                            engineQ.async { if spec.raw == raw { spec.text = t }; spec.group.leave() }
+                        let key = PolishRequestKey(takeID: takeID, raw: raw, context: takeCtx, screenVersion: 0)
+                        spec.activeKey = key
+                        if let cached = polisher.cachedResult(for: key) {
+                            spec.text = cached.output.text
+                            return
+                        }
+                        Task.detached(priority: .userInitiated) {
+                            await polisher.submitSpeculative(key: key, context: takeCtx, screen: nil) { completedKey, entry in
+                                engineQ.async {
+                                    if spec.activeKey == completedKey {
+                                        spec.text = entry.output.text
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -194,18 +265,31 @@ enum Lab {
             let kuWall = CFAbsoluteTimeGetCurrent()
             let silenceAtKeyUp = vad.silenceMs(at: keyUp) ?? 0
 
-            // SPEC: wait for any in-flight engine work + spec format, check validity.
+            // SPEC: check synchronous 0 ms memo first; if still in-flight, join the exact same task!
             var specMs = -1.0
             var specText: String?
             var specRaw: String?
-            engineQ.sync {}
-            spec.group.wait()
             engineQ.sync {
                 lock.lock(); let ls = lastSpeech; lock.unlock()
-                if spec.raw != nil, spec.lastSpeechAtSpec == ls, let t = spec.text {
-                    specText = t
-                    specRaw = spec.raw
+                if let raw = spec.raw, spec.lastSpeechAtSpec == ls {
+                    specRaw = raw
+                    if let t = spec.text {
+                        specText = t
+                    } else if let key = spec.activeKey, let cached = polisher.cachedResult(for: key) {
+                        specText = cached.output.text
+                    }
                 }
+            }
+            if specText == nil, let raw = specRaw {
+                let key = PolishRequestKey(takeID: takeID, raw: raw, context: takeCtx, screenVersion: 0)
+                let sem = DispatchSemaphore(value: 0)
+                var joinedText: String?
+                Task {
+                    joinedText = await polisher.resolveFinal(key: key, context: takeCtx, screen: nil).output.text
+                    sem.signal()
+                }
+                sem.wait()
+                specText = joinedText
             }
             if specText != nil { specMs = ms(kuWall) }
 
@@ -217,7 +301,7 @@ enum Lab {
             if silenceAtKeyUp >= 100 {
                 let t = CFAbsoluteTimeGetCurrent()
                 notailRaw = try engineQ.sync { try eng.finish() }
-                notailText = noFormat ? notailRaw : format(notailRaw)
+                notailText = runFinalize(notailRaw, priority: "final")
                 notailMs = ms(t)
                 engineQ.sync { eng.restore(snap) }
             }
@@ -241,7 +325,7 @@ enum Lab {
                 try eng.process()
                 return try eng.finish()
             }
-            let baseText = noFormat ? baseRaw : format(baseRaw)
+            let baseText = runFinalize(baseRaw, priority: "final")
             let baseCompute = ms(tb)
             let baseMs = tail + baseCompute
 
@@ -266,6 +350,14 @@ enum Lab {
             let line = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
             FileHandle.standardOutput.write(line + Data("\n".utf8))
             _ = kuWall
+        }
+        if localPolish {
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                await SpeechRewriter.shared.shutdown()
+                sem.signal()
+            }
+            sem.wait()
         }
     }
 

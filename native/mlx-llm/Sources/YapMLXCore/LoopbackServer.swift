@@ -1,6 +1,165 @@
 import Foundation
 import Network
 
+/// Thread-safe cooperative cancellation flag checked between GPU forward passes.
+public final class CancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+/// Priority, group-superseding GPU scheduler.
+///
+/// - Higher `RequestPriority` waiters (`.final` > `.normal` > `.speculative`) jump ahead of
+///   queued lower-priority requests.
+/// - Within the same `group`, a newer `seq` immediately cancels older queued waiters (without
+///   letting them touch the GPU) and signals the older running request's `CancellationFlag` so it
+///   exits at the next forward-pass boundary (~5–15 ms).
+public actor GPUScheduler {
+    public struct Lease: Sendable {
+        public let id: UInt64
+        public let cancelFlag: CancellationFlag
+    }
+
+    private struct Waiter {
+        let id: UInt64
+        let priority: RequestPriority
+        let group: String?
+        let seq: Int?
+        let cancelFlag: CancellationFlag
+        let continuation: CheckedContinuation<Lease, Error>
+    }
+
+    private struct Active {
+        let id: UInt64
+        let group: String?
+        let seq: Int?
+        let cancelFlag: CancellationFlag
+    }
+
+    private var nextID: UInt64 = 0
+    private var active: Active?
+    private var waiters: [Waiter] = []
+    /// Latest sequence number seen per group so out-of-order stale arrivals abort immediately.
+    private var latestGroupSeq: [String: Int] = [:]
+
+    public init() {}
+
+    public func acquire(
+        priority: RequestPriority = .normal,
+        group: String? = nil,
+        seq: Int? = nil,
+        externalCancel: CancellationFlag? = nil
+    ) async throws -> Lease {
+        let flag = externalCancel ?? CancellationFlag()
+        if flag.isCancelled || Task.isCancelled {
+            flag.cancel()
+            throw CancellationError()
+        }
+
+        if let group, let seq {
+            if let existing = latestGroupSeq[group], seq < existing {
+                flag.cancel()
+                throw CancellationError()
+            }
+            if seq > (latestGroupSeq[group] ?? Int.min) {
+                latestGroupSeq[group] = seq
+                supersede(group: group, belowSeq: seq)
+            }
+        }
+
+        nextID &+= 1
+        let id = nextID
+
+        if active == nil {
+            active = Active(id: id, group: group, seq: seq, cancelFlag: flag)
+            return Lease(id: id, cancelFlag: flag)
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if flag.isCancelled || Task.isCancelled {
+                    flag.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append(
+                    Waiter(
+                        id: id, priority: priority, group: group, seq: seq,
+                        cancelFlag: flag, continuation: continuation))
+            }
+        } onCancel: {
+            flag.cancel()
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    public func release(_ lease: Lease) {
+        guard active?.id == lease.id else { return }
+        active = nil
+        dispatchNext()
+    }
+
+    /// Cancels any active or queued request belonging to `group` with `seq < threshold`.
+    private func supersede(group: String, belowSeq threshold: Int) {
+        if let running = active, running.group == group, let runningSeq = running.seq, runningSeq < threshold {
+            running.cancelFlag.cancel()
+        }
+        var kept: [Waiter] = []
+        kept.reserveCapacity(waiters.count)
+        for waiter in waiters {
+            if waiter.group == group, let wSeq = waiter.seq, wSeq < threshold {
+                waiter.cancelFlag.cancel()
+                waiter.continuation.resume(throwing: CancellationError())
+            } else {
+                kept.append(waiter)
+            }
+        }
+        waiters = kept
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let w = waiters.remove(at: idx)
+            w.cancelFlag.cancel()
+            w.continuation.resume(throwing: CancellationError())
+        } else if active?.id == id {
+            active?.cancelFlag.cancel()
+        }
+    }
+
+    private func dispatchNext() {
+        while active == nil && !waiters.isEmpty {
+            // Pick highest-priority waiter (FIFO tie-breaking by insertion order).
+            var bestIdx = 0
+            for i in 1..<waiters.count where waiters[i].priority > waiters[bestIdx].priority {
+                bestIdx = i
+            }
+            let next = waiters.remove(at: bestIdx)
+            if next.cancelFlag.isCancelled {
+                next.continuation.resume(throwing: CancellationError())
+                continue
+            }
+            active = Active(id: next.id, group: next.group, seq: next.seq, cancelFlag: next.cancelFlag)
+            next.continuation.resume(returning: Lease(id: next.id, cancelFlag: next.cancelFlag))
+            return
+        }
+    }
+}
+
 /// The model behind the server. `yap-mlx` plugs in MLX; tests plug in a fake.
 public protocol ChatEngine: Sendable {
     var modelID: String { get }
@@ -9,8 +168,15 @@ public protocol ChatEngine: Sendable {
     func load() async throws
     /// Streams answer text (reasoning already removed). Cancelling the consumer stops generation.
     func generate(_ request: ChatCompletionRequest) async throws -> AsyncThrowingStream<String, Error>
+    /// Pre-computes and caches the KV prefix for `request`'s static prompt header.
+    /// Returns the number of tokens cached.
+    func warmPrefix(_ request: ChatCompletionRequest) async throws -> Int
     /// Drops the model and returns GPU memory to the system.
     func unload() async
+}
+
+extension ChatEngine {
+    public func warmPrefix(_ request: ChatCompletionRequest) async throws -> Int { 0 }
 }
 
 /// A parsed HTTP/1.1 request.
@@ -165,9 +331,22 @@ public final class LoopbackServer: @unchecked Sendable {
             case .complete(let request):
                 let writer = ResponseWriter(connection: connection)
                 self.activity.begin()
-                Task {
+                let task = Task {
                     await self.route(request, writer: writer)
                     self.activity.end()
+                }
+                writer.onDisconnect {
+                    task.cancel()
+                }
+                // Arm an EOF read so a client closing its socket mid-generation cancels the GPU task
+                // even on non-streaming requests where no SSE chunks are being written.
+                if request.path == "/v1/chat/completions" {
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isDone, err in
+                        if isDone || err != nil {
+                            writer.markClosed()
+                            task.cancel()
+                        }
+                    }
                 }
             case .invalid(let status, let message):
                 ResponseWriter(connection: connection).sendJSON(status: status, body: ChatAPI.error(message))
@@ -200,12 +379,34 @@ public final class LoopbackServer: @unchecked Sendable {
         case ("POST", "/v1/unload"):
             await engine.unload()
             writer.sendJSON(status: 200, body: ChatAPI.health(model: engine.modelID, loaded: false))
+        case ("POST", "/v1/warm-prefix"):
+            await warmPrefix(request, writer: writer)
         case ("POST", "/v1/chat/completions"):
             await chatCompletions(request, writer: writer)
-        case (_, "/health"), (_, "/v1/load"), (_, "/v1/unload"), (_, "/v1/chat/completions"):
+        case (_, "/health"), (_, "/v1/load"), (_, "/v1/unload"), (_, "/v1/warm-prefix"), (_, "/v1/chat/completions"):
             writer.sendJSON(status: 405, body: ChatAPI.error("method not allowed"))
         default:
             writer.sendJSON(status: 404, body: ChatAPI.error("not found"))
+        }
+    }
+
+    private func warmPrefix(_ http: HTTPRequest, writer: ResponseWriter) async {
+        let request: ChatCompletionRequest
+        do {
+            request = try ChatCompletionRequest.decode(http.body)
+        } catch {
+            writer.sendJSON(status: 400, body: ChatAPI.error(String(describing: error)))
+            return
+        }
+        do {
+            let cached = try await engine.warmPrefix(request)
+            writer.sendJSON(
+                status: 200,
+                body: ChatAPI.json(["status": "ok", "model": engine.modelID, "cached_tokens": cached]))
+        } catch is CancellationError {
+            writer.finish()
+        } catch {
+            writer.sendJSON(status: 503, body: ChatAPI.error(error.localizedDescription, type: "model_unavailable"))
         }
     }
 
@@ -222,6 +423,9 @@ public final class LoopbackServer: @unchecked Sendable {
         let stream: AsyncThrowingStream<String, Error>
         do {
             stream = try await engine.generate(request)
+        } catch is CancellationError {
+            writer.finish()
+            return
         } catch {
             writer.sendJSON(status: 503, body: ChatAPI.error(error.localizedDescription, type: "model_unavailable"))
             return
@@ -230,10 +434,14 @@ public final class LoopbackServer: @unchecked Sendable {
             writer.sendHead(status: 200, contentType: "text/event-stream", contentLength: nil)
             do {
                 for try await piece in stream {
-                    guard !writer.isClosed else { break }
+                    guard !writer.isClosed, !Task.isCancelled else { break }
                     writer.sendBody(ChatAPI.streamChunk(model: model, content: piece, created: created))
                 }
-                writer.sendBody(ChatAPI.streamEnd(model: model, created: created))
+                if !writer.isClosed && !Task.isCancelled {
+                    writer.sendBody(ChatAPI.streamEnd(model: model, created: created))
+                }
+            } catch is CancellationError {
+                // Superseded or disconnected; close quietly.
             } catch {
                 writer.sendBody(ChatAPI.streamError(error.localizedDescription))
             }
@@ -241,8 +449,17 @@ public final class LoopbackServer: @unchecked Sendable {
         } else {
             var text = ""
             do {
-                for try await piece in stream { text += piece }
-                writer.sendJSON(status: 200, body: ChatAPI.completion(model: model, content: text, created: created))
+                for try await piece in stream {
+                    if writer.isClosed || Task.isCancelled { break }
+                    text += piece
+                }
+                if writer.isClosed || Task.isCancelled {
+                    writer.finish()
+                } else {
+                    writer.sendJSON(status: 200, body: ChatAPI.completion(model: model, content: text, created: created))
+                }
+            } catch is CancellationError {
+                writer.finish()
             } catch {
                 writer.sendJSON(status: 500, body: ChatAPI.error(error.localizedDescription, type: "server_error"))
             }
@@ -255,6 +472,7 @@ final class ResponseWriter: @unchecked Sendable {
     private let connection: NWConnection
     private let lock = NSLock()
     private var closed = false
+    private var disconnectHandler: (@Sendable () -> Void)?
 
     init(connection: NWConnection) {
         self.connection = connection
@@ -272,10 +490,24 @@ final class ResponseWriter: @unchecked Sendable {
         return closed
     }
 
-    private func markClosed() {
+    func onDisconnect(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyClosed: Bool
         lock.lock()
-        closed = true
+        alreadyClosed = closed
+        if !alreadyClosed { disconnectHandler = handler }
         lock.unlock()
+        if alreadyClosed { handler() }
+    }
+
+    func markClosed() {
+        let handler: (@Sendable () -> Void)?
+        lock.lock()
+        let wasClosed = closed
+        closed = true
+        handler = wasClosed ? nil : disconnectHandler
+        disconnectHandler = nil
+        lock.unlock()
+        handler?()
     }
 
     static func reason(_ status: Int) -> String {

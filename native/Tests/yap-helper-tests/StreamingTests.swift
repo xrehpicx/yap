@@ -160,6 +160,66 @@ final class StreamingTests: XCTestCase {
         XCTAssertFalse(box.shouldAttempt(take: 9, loudEnd: 1.0, coveredEnd: 1.30, refreshInterval: 0.10))
     }
 
+    func testSpeculationCoverageExtensionByASREqualityPreservesValidPolish() {
+        let box = SpeculationBox()
+        // Early speculation triggers at 40 ms silence (loudEnd = 2.00, covered = 2.05) while LLM starts.
+        XCTAssertTrue(box.shouldAttempt(take: 12, loudEnd: 2.00, coveredEnd: 2.05, refreshInterval: 0.06))
+        box.recordPendingASR(take: 12, loudEnd: 2.00, coveredEnd: 2.05, raw: "Ship it tomorrow.", screenVersion: 1)
+
+        // While the LLM is still running, silence continues to 2.13s; ASR refresh sees the exact same `raw`
+        // and extends `coveredEnd` in O(1) without re-launching the LLM.
+        XCTAssertTrue(box.shouldAttempt(take: 12, loudEnd: 2.00, coveredEnd: 2.13, refreshInterval: 0.06))
+        XCTAssertTrue(
+            box.extendCoverageIfUnchanged(
+                take: 12, loudEnd: 2.00, coveredEnd: 2.13, raw: "Ship it tomorrow.", screenVersion: 1))
+
+        // Now the decoupled LLM finishes for the original 2.05s pass -> inherits the extended 2.13s coverage!
+        box.storePolish(
+            take: 12, loudEnd: 2.00, coveredEnd: 2.05, raw: "Ship it tomorrow.",
+            text: "Ship it tomorrow.", ms: 42, screenVersion: 1)
+
+        let keyUpTimeline = Recorder.CaptureTimeline(
+            totalSeconds: 2.18, loudEndSeconds: 2.00, heard: true, noiseFloorReady: true)
+        guard let res = box.result(take: 12) else { return XCTFail("Expected stored polish result") }
+        XCTAssertEqual(res.coveredEndSeconds, 2.13, accuracy: 1e-6)
+        XCTAssertTrue(
+            SpeculationBox.canAccept(
+                spec: res, take: 12, timeline: keyUpTimeline,
+                stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10))
+
+        // Invariant I5: a newer raw hypothesis invalidates stale polish completions.
+        box.recordPendingASR(take: 12, loudEnd: 2.25, coveredEnd: 2.30, raw: "Ship it tomorrow morning.", screenVersion: 1)
+        XCTAssertNil(box.result(take: 12))
+        box.storePolish(
+            take: 12, loudEnd: 2.00, coveredEnd: 2.05, raw: "Ship it tomorrow.",
+            text: "STALE", ms: 90, screenVersion: 1)
+        XCTAssertNil(box.result(take: 12), "Stale polish for superseded ASR must never overwrite newer hypothesis")
+    }
+
+    func testSpeculativePolisherDeduplicatesAndReusesSyncMemo() async {
+        let polisher = SpeculativePolisher()
+        await polisher.beginTake(42)
+        let ctx = TakePolishContext(
+            take: 1, format: true, localPolish: false, enableITN: false,
+            bundleIdentifier: nil, inlineCode: false, learned: .empty, voiceCommands: [])
+        let key = PolishRequestKey(takeID: 42, raw: "um ship it tomorrow", context: ctx, screenVersion: 0)
+
+        let exp = expectation(description: "speculative polish finishes")
+        await polisher.submitSpeculative(key: key, context: ctx, screen: nil) { completedKey, entry in
+            XCTAssertEqual(completedKey, key)
+            XCTAssertEqual(entry.output.text, "Ship it tomorrow")
+            exp.fulfill()
+        }
+        await fulfillment(of: [exp], timeout: 5.0)
+
+        // Synchronous O(1) lookup on the key-up critical path returns immediately!
+        XCTAssertEqual(polisher.cachedResult(for: key)?.output.text, "Ship it tomorrow")
+
+        // Normal-path `resolveFinal` hits the exact same memoized entry with zero duplicate compute.
+        let finalEntry = await polisher.resolveFinal(key: key, context: ctx, screen: nil)
+        XCTAssertEqual(finalEntry.output.text, "Ship it tomorrow")
+    }
+
     func testVoicedSpeechDetectorDistinguishesSpeechFromSilenceAndStationaryNoise() {
         // Pure silence -> false
         XCTAssertFalse(LabStream.hasVoicedSpeech([Float](repeating: 0, count: 16_000)))

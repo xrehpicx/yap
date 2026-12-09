@@ -136,14 +136,31 @@ actor SpeechRewriter {
 
     // MARK: - Request formatting
 
+    /// Dedicated loopback `URLSession` with zero disk/cookie/shared-pool contention for sub-ms IPC.
+    private static let loopbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
     /// OpenAI-style request body for the active engine. MLX gets the model id, `enable_thinking: false`,
-    /// and the empty `<think></think>` prefill for always-thinking models; `llama-server` gets prompt caching.
+    /// the empty `<think></think>` prefill for always-thinking models, and optional prompt-lookup /
+    /// priority scheduling hints; `llama-server` gets prompt caching.
     static func requestBody(
         messages: [[String: String]],
         maxTokens: Int,
         temperature: Double,
         stream: Bool,
-        backend: Backend?
+        backend: Backend?,
+        priority: String? = nil,
+        requestGroup: String? = nil,
+        requestSeq: Int? = nil,
+        draftHint: String? = nil,
+        promptLookup: Bool? = nil
     ) -> [String: Any] {
         var body: [String: Any] = [
             "model": "local",
@@ -159,6 +176,11 @@ actor SpeechRewriter {
             if model.requiresNoThinkPrefill {
                 body["assistant_prefill"] = LocalLLMModelChoice.noThinkPrefill
             }
+            if let priority { body["priority"] = priority }
+            if let requestGroup { body["request_group"] = requestGroup }
+            if let requestSeq { body["request_seq"] = requestSeq }
+            if let draftHint, !draftHint.isEmpty { body["draft_hint"] = draftHint }
+            if let promptLookup { body["prompt_lookup"] = promptLookup }
         case .llamaServer, nil:
             body["cache_prompt"] = true
         }
@@ -196,7 +218,12 @@ actor SpeechRewriter {
         messages: [[String: String]],
         maxTokens: Int,
         temperature: Double = 0.0,
-        timeoutSeconds: Double = 3.0
+        timeoutSeconds: Double = 3.0,
+        priority: String? = nil,
+        requestGroup: String? = nil,
+        requestSeq: Int? = nil,
+        draftHint: String? = nil,
+        promptLookup: Bool? = nil
     ) async -> String? {
         guard serverReady, serverPort != 0,
             let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions")
@@ -207,12 +234,14 @@ actor SpeechRewriter {
         request.timeoutInterval = timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = Self.requestBody(
-            messages: messages, maxTokens: maxTokens, temperature: temperature, stream: false, backend: runningBackend)
+            messages: messages, maxTokens: maxTokens, temperature: temperature, stream: false,
+            backend: runningBackend, priority: priority, requestGroup: requestGroup,
+            requestSeq: requestSeq, draftHint: draftHint, promptLookup: promptLookup)
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         request.httpBody = httpBody
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await Self.loopbackSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                 let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let choices = json["choices"] as? [[String: Any]],
@@ -223,6 +252,22 @@ actor SpeechRewriter {
         } catch {
             return nil
         }
+    }
+
+    /// Pre-computes and pins a static prompt prefix (e.g. `DictationRewriter`'s system + 7-shot header)
+    /// into `yap-mlx`'s KV/SSM prefix cache so the very first dictation avoids cold static prefill.
+    func warmPrefix(messages: [[String: String]]) async {
+        guard serverReady, serverPort != 0, case .mlx = runningBackend,
+            let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/warm-prefix")
+        else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body = Self.requestBody(
+            messages: messages, maxTokens: 1, temperature: 0.0, stream: false, backend: runningBackend)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await Self.loopbackSession.data(for: request)
     }
 
     /// Ensures the model is present and the local engine is running and warmed.
@@ -786,7 +831,17 @@ actor SpeechRewriter {
     }
 
     private func warmPrefixCache() async {
-        guard serverPort != 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions") else {
+        guard serverPort != 0 else { return }
+        if case .mlx = runningBackend {
+            // Pin DictationRewriter's exact 7-shot prefix KV cache AND run a tiny 1-token pass
+            // so Metal shaders and the dictation prefix cache are both hot before the first take.
+            await warmPrefix(messages: DictationRewriter.warmPrefixMessages)
+            _ = await complete(
+                messages: DictationRewriter.warmPrefixMessages, maxTokens: 4, temperature: 0.0,
+                timeoutSeconds: 10, priority: "speculative")
+            return
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions") else {
             return
         }
         var request = URLRequest(url: url)
@@ -800,7 +855,7 @@ actor SpeechRewriter {
             ],
             maxTokens: 4, temperature: 0.0, stream: false, backend: runningBackend)
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: request)
+        _ = try? await Self.loopbackSession.data(for: request)
     }
 
     /// Downloads the legacy LFM2.5-1.2B GGUF when missing (used by the `llama-server` fallback).

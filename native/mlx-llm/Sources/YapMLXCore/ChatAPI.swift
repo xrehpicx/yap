@@ -1,13 +1,33 @@
 import Foundation
 
 /// One OpenAI chat message. `content` may arrive as a string or an array of `{type:"text"}` parts.
-public struct ChatMessage: Equatable, Sendable {
+public struct ChatMessage: Equatable, Hashable, Sendable {
     public var role: String
     public var content: String
 
     public init(role: String, content: String) {
         self.role = role
         self.content = content
+    }
+}
+
+/// Scheduling priority for GPU inference requests.
+/// Higher priority requests jump ahead of queued lower-priority requests.
+public enum RequestPriority: Int, Comparable, Equatable, Sendable {
+    case speculative = 0
+    case normal = 1
+    case final = 2
+
+    public static func < (lhs: RequestPriority, rhs: RequestPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public init(rawLabel: String?) {
+        switch rawLabel?.lowercased() {
+        case "speculative", "low": self = .speculative
+        case "final", "high": self = .final
+        default: self = .normal
+        }
     }
 }
 
@@ -23,6 +43,18 @@ public struct ChatCompletionRequest: Equatable, Sendable {
     public var assistantPrefill: String?
     /// Forwarded to chat templates that read it (Qwen 3.5, Gemma 4). `nil` leaves the default.
     public var enableThinking: Bool?
+    /// Enables exact greedy prompt-lookup speculative decoding (default `true` for temperature == 0).
+    public var promptLookup: Bool = true
+    /// Optional draft hint text (e.g. previous partial rewrite or raw dictation input) used to seed
+    /// prompt-lookup speculation without changing the greedy output distribution.
+    public var draftHint: String?
+    /// Scheduling priority (`speculative`, `normal`, `final`).
+    public var priority: RequestPriority = .normal
+    /// Optional superseding group id (e.g. dictation take id). A newer `requestSeq` in the same
+    /// group cancels older queued or in-flight requests in that group.
+    public var requestGroup: String?
+    /// Monotonic sequence number within `requestGroup`.
+    public var requestSeq: Int?
 
     public static let maxTokensCeiling = 4096
 
@@ -73,6 +105,21 @@ public struct ChatCompletionRequest: Equatable, Sendable {
             let thinking = kwargs["enable_thinking"] as? Bool
         {
             request.enableThinking = thinking
+        }
+        if let lookup = object["prompt_lookup"] as? Bool {
+            request.promptLookup = lookup
+        }
+        if let hint = object["draft_hint"] as? String, !hint.isEmpty {
+            request.draftHint = hint
+        }
+        if let prio = object["priority"] as? String {
+            request.priority = RequestPriority(rawLabel: prio)
+        }
+        if let group = object["request_group"] as? String, !group.isEmpty {
+            request.requestGroup = group
+        }
+        if let seq = number(object["request_seq"]) {
+            request.requestSeq = Int(seq)
         }
         return request
     }
