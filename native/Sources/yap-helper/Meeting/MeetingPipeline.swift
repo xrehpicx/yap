@@ -81,16 +81,18 @@ final class MeetingWarmModelCache: @unchecked Sendable {
     }
 
     /// Prepared WeSpeaker (`OfflineDiarizerManager`) embedder, or nil when the models can't load.
-    /// Off-ANE callers get an explicit `.cpuAndGPU` configuration.
+    /// Off-ANE callers use `.cpuOnly` (27.8 ms p50, 9× less RAM than `.cpuAndGPU`, and immune to
+    /// CoreML Metal 512-d output buffer padding).
     func embedManager(computeUnits: MLComputeUnits) async -> OfflineDiarizerManager? {
-        let k = Self.key("wespeaker", computeUnits)
+        let effectiveUnits: MLComputeUnits = (computeUnits == .cpuAndNeuralEngine) ? .cpuAndNeuralEngine : .cpuOnly
+        let k = Self.key("wespeaker", effectiveUnits)
         let caching = isEnabled
         if caching, let hit = cachedEmbedder(k) { return hit }
         let mgr = OfflineDiarizerManager(config: .default)
         var cfg: MLModelConfiguration? = nil
-        if computeUnits != .cpuAndNeuralEngine {
+        if effectiveUnits != .cpuAndNeuralEngine {
             let c = MLModelConfiguration()
-            c.computeUnits = .cpuAndGPU
+            c.computeUnits = effectiveUnits
             cfg = c
         }
         guard (try? await mgr.prepareModels(configuration: cfg)) != nil else { return nil }
@@ -2639,7 +2641,9 @@ enum MeetingFinalizer {
             embedManager = existingManager
         } else {
             embedManager = OfflineDiarizerManager(config: .default)
-            try await embedManager.prepareModels()
+            let cpuCfg = MLModelConfiguration()
+            cpuCfg.computeUnits = .cpuOnly
+            try await embedManager.prepareModels(configuration: cpuCfg)
         }
         let embs = try await embedManager.embedSpans(
             audioSource: ArrayAudioSampleSource(samples: samples),
@@ -2710,7 +2714,7 @@ enum MeetingFinalizer {
         let samples16k = loadPlaybackSamples16k(in: dir)
         guard !samples16k.isEmpty else { return 0 }
 
-        guard let embedManager = await MeetingWarmModelCache.shared.embedManager(computeUnits: .cpuAndGPU) else {
+        guard let embedManager = await MeetingWarmModelCache.shared.embedManager(computeUnits: .cpuOnly) else {
             return 0
         }
 

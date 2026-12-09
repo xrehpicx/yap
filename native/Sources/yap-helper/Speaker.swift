@@ -116,6 +116,9 @@ final class Speaker: @unchecked Sendable {
     private var tapInstalled = false
     private var scheduledBuffers = 0
     private var streamFinished = false
+    /// Delayed engine stop scheduled on `audioQueue` once playback goes idle so `coreaudiod`
+    /// never keeps firing a 1024-frame tap while Read Aloud is silent.
+    private var idleStopWorkItem: DispatchWorkItem?
 
     // Held via AnyObject so this class builds cleanly under macOS 14 deployment target while
     // running Phonon 31M (`PocketTtsSmallManager`) on macOS 15+.
@@ -285,6 +288,7 @@ final class Speaker: @unchecked Sendable {
             self.playerNode?.stop()
             self.scheduledBuffers = 0
             self.streamFinished = false
+            self.scheduleEngineIdleStopLocked()
         }
 
         if notify && wasSpeaking {
@@ -296,6 +300,8 @@ final class Speaker: @unchecked Sendable {
     func shutdown() {
         stop(notify: false)
         audioQueue.sync {
+            idleStopWorkItem?.cancel()
+            idleStopWorkItem = nil
             if tapInstalled {
                 timePitchNode?.removeTap(onBus: 0)
                 tapInstalled = false
@@ -530,6 +536,8 @@ final class Speaker: @unchecked Sendable {
     /// change rewires the player → time-pitch → mixer graph; the same rate reuses it untouched.
     private func prepareAudioEngine(sampleRate: Double = 24_000) throws {
         try audioQueue.sync {
+            idleStopWorkItem?.cancel()
+            idleStopWorkItem = nil
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
                 throw NSError(domain: "Speaker", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
             }
@@ -565,6 +573,9 @@ final class Speaker: @unchecked Sendable {
                 installLevelTap(on: pitch, format: format)
                 self.playbackFormat = format
                 self.tapInstalled = true
+            } else if !tapInstalled, let pitch = timePitchNode, let current = playbackFormat {
+                installLevelTap(on: pitch, format: current)
+                self.tapInstalled = true
             }
             guard let eng = engine, let node = playerNode else { return }
             timePitchNode?.rate = playbackRate
@@ -578,6 +589,28 @@ final class Speaker: @unchecked Sendable {
                 node.play()
             }
         }
+    }
+
+    /// Runs on `audioQueue`: stops `AVAudioEngine` and removes the level tap after 2 s of idle
+    /// silence so `coreaudiod` stops waking at ~47 Hz once Read Aloud finishes.
+    private func scheduleEngineIdleStopLocked() {
+        idleStopWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleStopWorkItem = nil
+            guard !self.isSpeaking, self.scheduledBuffers == 0 else { return }
+            if self.tapInstalled {
+                self.timePitchNode?.removeTap(onBus: 0)
+                self.tapInstalled = false
+            }
+            self.playerNode?.stop()
+            if self.engine?.isRunning == true {
+                self.engine?.stop()
+            }
+            self.setLevel(0)
+        }
+        idleStopWorkItem = item
+        audioQueue.asyncAfter(deadline: .now() + 2.0, execute: item)
     }
 
     private func installLevelTap(on pitch: AVAudioUnitTimePitch, format: AVAudioFormat) {
@@ -632,6 +665,7 @@ final class Speaker: @unchecked Sendable {
                         self.setLevel(0)
                         if self.streamFinished {
                             _ = self.setStopped(finishedNaturally: true)
+                            self.scheduleEngineIdleStopLocked()
                             DispatchQueue.main.async { self.onStateChange?(false) }
                         }
                     }
@@ -650,6 +684,7 @@ final class Speaker: @unchecked Sendable {
             if self.scheduledBuffers == 0 {
                 self.setLevel(0)
                 _ = self.setStopped(finishedNaturally: true)
+                self.scheduleEngineIdleStopLocked()
                 DispatchQueue.main.async { self.onStateChange?(false) }
             }
         }

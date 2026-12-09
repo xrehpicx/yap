@@ -811,10 +811,8 @@ final class AppStore: ObservableObject {
             var counts: [String: Int] = [:]
             if !profiles.isEmpty {
                 let profileKeys = Set(profiles.map { $0.name.lowercased() })
-                for session in sessions where session.status == .completed {
-                    let dir = URL(fileURLWithPath: session.directoryPath, isDirectory: true)
-                    guard let transcript = MeetingStore.loadTranscript(in: dir) else { continue }
-                    let seen = Set(transcript.speakers.map { transcript.resolvedLabel(for: $0.id).lowercased() })
+                for session in sessions where session.status == .completed && !session.isEncrypted {
+                    let seen = Set(session.speakerNames.map { $0.lowercased() })
                     for key in seen where profileKeys.contains(key) {
                         counts[key, default: 0] += 1
                     }
@@ -839,7 +837,7 @@ final class AppStore: ObservableObject {
                 moments = []
                 roomVoiceIDs = []
             }
-            let storageStats = MeetingRetentionManager.storageStats()
+            let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
                 if sessions != self.meetingSessions {

@@ -678,6 +678,9 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
 }
 
 enum History {
+    /// Serializes all `history.jsonl` reads and writes so concurrent `append` (at paste) and
+    /// async `updateTags` (SenseVoice mood / Voice ID) can never race or lose a dictation.
+    private static let ioQueue = DispatchQueue(label: "yap.history.io")
     private static let timestampLock = NSLock()
     private static let timestampFormatter = ISO8601DateFormatter()
 
@@ -689,17 +692,19 @@ enum History {
     /// Structured history entries, newest first. When `limit` is provided, reads only from the tail
     /// of the JSONL file so opening the menu or Settings stays fast even after thousands of takes.
     static func entries(limit: Int? = nil, from url: URL = Paths.history) -> [HistoryEntry] {
-        let rawLines: [String]
-        if let limit {
-            guard limit > 0 else { return [] }
-            rawLines = readTailLines(limit: limit, from: url)
-        } else {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-            rawLines = contents.split(separator: "\n").map(String.init)
-        }
-        let decoder = JSONDecoder()
-        return rawLines.reversed().compactMap { line in
-            try? decoder.decode(HistoryEntry.self, from: Data(line.utf8))
+        ioQueue.sync {
+            let rawLines: [String]
+            if let limit {
+                guard limit > 0 else { return [] }
+                rawLines = readTailLines(limit: limit, from: url)
+            } else {
+                guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+                rawLines = contents.split(separator: "\n").map(String.init)
+            }
+            let decoder = JSONDecoder()
+            return rawLines.reversed().compactMap { line in
+                try? decoder.decode(HistoryEntry.self, from: Data(line.utf8))
+            }
         }
     }
 
@@ -735,27 +740,31 @@ enum History {
     }
 
     static func clear(at url: URL = Paths.history) {
-        try? FileManager.default.removeItem(at: url)
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Deletes a single matching dictation entry from `history.jsonl` cleanly.
     static func delete(_ entry: HistoryEntry, at url: URL = Paths.history) {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let decoder = JSONDecoder()
-        var removed = false
-        let kept = text.split(separator: "\n", omittingEmptySubsequences: true).filter { line in
-            if removed { return true }
-            if let decoded = try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)),
-               decoded.at == entry.at && decoded.text == entry.text
-            {
-                removed = true
-                return false
+        ioQueue.sync {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+            let decoder = JSONDecoder()
+            var removed = false
+            let kept = text.split(separator: "\n", omittingEmptySubsequences: true).filter { line in
+                if removed { return true }
+                if let decoded = try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)),
+                   decoded.at == entry.at && decoded.text == entry.text
+                {
+                    removed = true
+                    return false
+                }
+                return true
             }
-            return true
+            guard removed else { return }
+            let out = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+            try? Data(out.utf8).write(to: url, options: .atomic)
         }
-        guard removed else { return }
-        let out = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
-        try? Data(out.utf8).write(to: url, options: .atomic)
     }
 
     /// Updates `emotion` and `emotionScore` on an existing history line (matching `at` and `text`)
@@ -781,29 +790,31 @@ enum History {
         in url: URL = Paths.history
     ) {
         guard emotion != nil || speaker != nil || isYou != nil else { return }
-        guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
-        var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        var updated = false
-        for i in stride(from: lines.count - 1, through: 0, by: -1) {
-            guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
-                  obj["at"] as? String == timestamp,
-                  obj["text"] as? String == text
-            else { continue }
-            if let emotion { obj["emotion"] = emotion }
-            if let score { obj["emotionScore"] = (score * 1000).rounded() / 1000 }
-            if let speaker { obj["speaker"] = speaker }
-            if let isYou { obj["isYou"] = isYou }
-            if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-               let serialized = String(data: data, encoding: .utf8)
-            {
-                lines[i] = serialized
-                updated = true
+        ioQueue.sync {
+            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
+            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            var updated = false
+            for i in stride(from: lines.count - 1, through: 0, by: -1) {
+                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
+                      obj["at"] as? String == timestamp,
+                      obj["text"] as? String == text
+                else { continue }
+                if let emotion { obj["emotion"] = emotion }
+                if let score { obj["emotionScore"] = (score * 1000).rounded() / 1000 }
+                if let speaker { obj["speaker"] = speaker }
+                if let isYou { obj["isYou"] = isYou }
+                if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                   let serialized = String(data: data, encoding: .utf8)
+                {
+                    lines[i] = serialized
+                    updated = true
+                }
+                break
             }
-            break
+            guard updated else { return }
+            let out = lines.joined(separator: "\n") + "\n"
+            try? Data(out.utf8).write(to: url, options: .atomic)
         }
-        guard updated else { return }
-        let out = lines.joined(separator: "\n") + "\n"
-        try? Data(out.utf8).write(to: url, options: .atomic)
     }
 
     /// `raw` is the model's output, recorded only when formatting changed it.
@@ -841,14 +852,16 @@ enum History {
         }
         guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return at }
         data.append(0x0A)
-        if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: url)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        ioQueue.sync {
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: url)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
         }
         return at
     }

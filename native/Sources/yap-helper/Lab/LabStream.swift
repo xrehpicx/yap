@@ -98,6 +98,9 @@ final class LabStream {
         state = try! Self.zeroState()
         text = ""
         activeStartBlankPenalty = 0
+        encoderMs.removeAll(keepingCapacity: false)
+        decodeMs.removeAll(keepingCapacity: false)
+        melMs.removeAll(keepingCapacity: false)
     }
 
     var totalSamples: Int { samplesGlobalStart + samples.count }

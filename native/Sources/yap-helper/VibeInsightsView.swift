@@ -17,6 +17,7 @@ struct VibeInsightsView: View {
     @State private var speakerPersonas: [String: VibePersona] = [:]
     @State private var regeneratingSpeaker = false
     @State private var copiedSpeakerCard = false
+    @State private var reloadTask: Task<Void, Never>?
 
     private var actions: VibeActions {
         VibeActions(
@@ -87,12 +88,16 @@ struct VibeInsightsView: View {
         .onAppear {
             if customPersona == nil { customPersona = VibePersonaGenerator.loadCached() }
             if speakerPersonas.isEmpty { speakerPersonas = VibePersonaGenerator.loadCachedSpeakers() }
-            reloadReport()
+            reloadReport(debounced: false)
         }
-        .onChange(of: store.historyRevision) { _, _ in reloadReport() }
-        .onChange(of: store.meetingsRevision) { _, _ in reloadReport() }
+        .onDisappear {
+            reloadTask?.cancel()
+            reloadTask = nil
+        }
+        .onChange(of: store.historyRevision) { _, _ in reloadReport(debounced: true) }
+        .onChange(of: store.meetingsRevision) { _, _ in reloadReport(debounced: true) }
         .onChange(of: store.vibeScanInProgress) { _, scanning in
-            if !scanning { reloadReport() }
+            if !scanning { reloadReport(debounced: false) }
         }
     }
 
@@ -174,14 +179,21 @@ struct VibeInsightsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func reloadReport() {
-        loading = true
-        Task.detached(priority: .userInitiated) {
+    private func reloadReport(debounced: Bool = false) {
+        reloadTask?.cancel()
+        if report == nil { loading = true }
+        reloadTask = Task.detached(priority: .userInitiated) {
+            if debounced {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+            }
             let entries = History.entries(limit: 1000)
             let summaries = MeetingStore.listSessions()
             let docs: [MeetingTranscriptDocument] = summaries.compactMap { summary in
-                MeetingStore.loadTranscript(in: MeetingStore.sessionDirectory(id: summary.id))
+                guard !summary.isEncrypted else { return nil }
+                return MeetingStore.loadTranscript(in: MeetingStore.sessionDirectory(id: summary.id))
             }
+            if Task.isCancelled { return }
             let selfAliases = Set(
                 SpeakerVoiceprintStore.load()
                     .filter { $0.isSelf == true }
@@ -189,6 +201,7 @@ struct VibeInsightsView: View {
                     .filter { !$0.isEmpty }
             )
             let built = VibeAnalytics.buildReport(history: entries, meetings: docs, youAliases: selfAliases)
+            if Task.isCancelled { return }
             await MainActor.run {
                 self.report = built
                 self.loading = false

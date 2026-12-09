@@ -232,10 +232,27 @@ enum SpeechFormatter {
         return nil
     }
 
+    private static let regexCacheLock = NSLock()
+    private static var regexCache: [String: NSRegularExpression] = [:]
+
+    private static func compiledRegex(_ pattern: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        if let hit = regexCache[pattern] {
+            regexCacheLock.unlock()
+            return hit
+        }
+        regexCacheLock.unlock()
+        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        regexCacheLock.lock()
+        regexCache[pattern] = re
+        regexCacheLock.unlock()
+        return re
+    }
+
     private static func replaceRegex(
         _ input: String, _ pattern: String, transform: ([String]) -> String
     ) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return input }
+        guard let re = compiledRegex(pattern) else { return input }
         let ns = input as NSString
         let matches = re.matches(in: input, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return input }

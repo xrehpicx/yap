@@ -153,9 +153,10 @@ enum MeetingStorageTier {
         {
             return decoded
         }
-        // Single-mic Ambient episodes keep only `audio.m4a` (no duplicate `mic.m4a`).
-        if channel != .system, let doc = MeetingStore.loadTranscript(in: sessionDir),
-           doc.isAmbient, doc.captureMode == .singleMic
+        // Single-mic sessions (Ambient or room meetings) keep only `audio.m4a` (no duplicate `mic.m4a`).
+        if channel != .system,
+           let doc = MeetingStore.loadTranscript(in: sessionDir),
+           doc.captureMode == .singleMic || !FileManager.default.fileExists(atPath: sessionDir.appendingPathComponent(sysArchiveName).path)
         {
             let playback = sessionDir.appendingPathComponent("audio.m4a")
             if FileManager.default.fileExists(atPath: playback.path),
@@ -273,10 +274,13 @@ enum MeetingStorageTier {
             WaveformCache.save(wf, in: sessionDir)
         }
 
-        // 2. Write separate compact Tier 2 channel archives (24 kbps AAC-LC) so future
-        // re-finalization / bleed gating keeps separate mic & sys channels at ~11 MB/hr per track.
+        // 2. Write separate compact Tier 2 channel archives (24 kbps AAC-LC) for dual-channel
+        // sessions so future re-finalization / bleed gating keeps separate mic & sys tracks.
+        // Single-mic sessions skip the duplicate `mic.m4a` encode and keep only `audio.m4a`
+        // (2× faster archival and 50% less disk space).
+        let isSingleMicOnly = !micSamples.isEmpty && sysSamples.isEmpty
         var micArchived = micSamples.isEmpty
-        if !micSamples.isEmpty {
+        if !micSamples.isEmpty && !isSingleMicOnly {
             micArchived = writeCompactAAC(
                 samples16k: micSamples,
                 to: sessionDir.appendingPathComponent(micArchiveName)
@@ -297,6 +301,9 @@ enum MeetingStorageTier {
             sysSamples: sysSamples,
             forceRegenerate: true
         )
+        if isSingleMicOnly {
+            micArchived = (playbackURL != nil)
+        }
 
         // 4. Only delete hot PCM16 WAV chunks after transcript + playback + channel archives verify on disk.
         let hasTranscript = fm.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path)
@@ -360,17 +367,30 @@ enum MeetingRetentionManager {
 
     private static let audioExtensions: Set<String> = ["wav", "m4a", "caf", "aac", "mp3", "opus"]
 
-    static func storageStats(root: URL = MeetingStore.rootDirectory) -> StorageStats {
+    static func storageStats(
+        root: URL = MeetingStore.rootDirectory,
+        sessions: [MeetingSessionRecord]? = nil
+    ) -> StorageStats {
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
         else { return StorageStats() }
 
+        let pinnedById: [String: Bool]? = sessions.map {
+            Dictionary($0.map { ($0.id, $0.isPinned) }, uniquingKeysWith: { a, _ in a })
+        }
         var stats = StorageStats()
         for dir in dirs {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             stats.sessionCount += 1
-            if let doc = MeetingStore.loadTranscript(in: dir), doc.isPinned {
+            if let pinnedById {
+                if pinnedById[dir.lastPathComponent] == true { stats.pinnedCount += 1 }
+            } else if MeetingStore.loadSummary(in: dir)?.isPinned == true {
+                stats.pinnedCount += 1
+            } else if !AmbientVault.isSessionEncrypted(in: dir),
+                      MeetingStore.loadSummary(in: dir) == nil,
+                      MeetingStore.loadTranscript(in: dir)?.isPinned == true
+            {
                 stats.pinnedCount += 1
             }
             let (audio, text) = measureSessionBytes(in: dir)

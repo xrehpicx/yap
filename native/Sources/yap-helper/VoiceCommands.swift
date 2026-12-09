@@ -134,6 +134,41 @@ enum VoiceCommandMatcher {
         let rule: VoiceCommandRule
     }
 
+    private static let compiledCacheLock = NSLock()
+    private static var compiledCache: (rules: [VoiceCommandRule], entries: [(rule: VoiceCommandRule, regex: NSRegularExpression)])?
+
+    private static func compiledEntries(for rules: [VoiceCommandRule]) -> [(rule: VoiceCommandRule, regex: NSRegularExpression)] {
+        compiledCacheLock.lock()
+        if let cached = compiledCache, cached.rules == rules {
+            compiledCacheLock.unlock()
+            return cached.entries
+        }
+        compiledCacheLock.unlock()
+
+        // Prefer longer phrases first so specific triggers beat shorter suffixes.
+        let candidates = rules
+            .filter { $0.enabled }
+            .map { (rule: $0, words: normalizedWords($0.phrase)) }
+            .filter { !$0.words.isEmpty }
+            .sorted {
+                if $0.words.count != $1.words.count { return $0.words.count > $1.words.count }
+                return $0.rule.phrase.count > $1.rule.phrase.count
+            }
+        let entries: [(rule: VoiceCommandRule, regex: NSRegularExpression)] = candidates.compactMap { candidate in
+            let pattern = #"(?:^|[\s,.;:!?\-–—])"#
+                + candidate.words.map { NSRegularExpression.escapedPattern(for: $0) }
+                    .joined(separator: #"[\s,\-–—]+"#)
+                + #"$"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            return (candidate.rule, regex)
+        }
+
+        compiledCacheLock.lock()
+        compiledCache = (rules, entries)
+        compiledCacheLock.unlock()
+        return entries
+    }
+
     static func match(in input: String, rules: [VoiceCommandRule]) -> Match? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -151,23 +186,8 @@ enum VoiceCommandMatcher {
         guard endIdx > trimmed.startIndex else { return nil }
         let core = String(trimmed[..<endIdx])
 
-        // Prefer longer phrases first so specific triggers beat shorter suffixes.
-        let candidates = rules
-            .filter { $0.enabled }
-            .map { (rule: $0, words: normalizedWords($0.phrase)) }
-            .filter { !$0.words.isEmpty }
-            .sorted {
-                if $0.words.count != $1.words.count { return $0.words.count > $1.words.count }
-                return $0.rule.phrase.count > $1.rule.phrase.count
-            }
-
-        for candidate in candidates {
-            let pattern = #"(?:^|[\s,.;:!?\-–—])"#
-                + candidate.words.map { NSRegularExpression.escapedPattern(for: $0) }
-                    .joined(separator: #"[\s,\-–—]+"#)
-                + #"$"#
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let found = regex.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)),
+        for candidate in compiledEntries(for: rules) {
+            guard let found = candidate.regex.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)),
                   let matchRange = Range(found.range, in: core)
             else { continue }
 

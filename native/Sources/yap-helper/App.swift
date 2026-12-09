@@ -2594,17 +2594,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         learnedDidChange()
     }
 
+    private var cachedReplacementRegexes: (source: [String: String], compiled: [(regex: NSRegularExpression, template: String)])?
+
     private func applyReplacements(to text: String) -> String {
+        guard !config.replacements.isEmpty else { return text }
+        let compiled: [(regex: NSRegularExpression, template: String)]
+        if let cached = cachedReplacementRegexes, cached.source == config.replacements {
+            compiled = cached.compiled
+        } else {
+            let ordered = config.replacements
+                .filter { !$0.key.isEmpty }
+                .sorted { $0.key.count > $1.key.count }
+            let built: [(regex: NSRegularExpression, template: String)] = ordered.compactMap { phrase, replacement in
+                let pattern = "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b"
+                guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+                return (regex, NSRegularExpression.escapedTemplate(for: replacement))
+            }
+            cachedReplacementRegexes = (config.replacements, built)
+            compiled = built
+        }
         var text = text
-        let ordered = config.replacements
-            .filter { !$0.key.isEmpty }
-            .sorted { $0.key.count > $1.key.count }
-        for (phrase, replacement) in ordered {
-            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b"
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { continue }
-            text = regex.stringByReplacingMatches(
+        for entry in compiled {
+            text = entry.regex.stringByReplacingMatches(
                 in: text, range: NSRange(text.startIndex..., in: text),
-                withTemplate: NSRegularExpression.escapedTemplate(for: replacement))
+                withTemplate: entry.template)
         }
         return text
     }
