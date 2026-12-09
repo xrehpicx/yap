@@ -66,9 +66,9 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
     }
 
     func testPlausibleRunnerUpIsReported() {
-        let result = match(["S1": voice(0.62, 0.56)])
+        let result = match(["S1": voice(0.58, 0.52)])
         XCTAssertEqual(result.unsure["S1"], SpeakerMatchSuggestion(
-            assumedName: "Mayank", confidencePercent: 84, runnerUpName: "Bishal", runnerUpPercent: 78))
+            assumedName: "Mayank", confidencePercent: 80, runnerUpName: "Bishal", runnerUpPercent: 74))
     }
 
     func testNarrowMarginAboveConfidentThresholdIsStillUnsure() {
@@ -76,7 +76,7 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
         let similar = SpeakerVoiceprintStore.Entry(name: "Bishal", centroid: voice(0.9, (1 - 0.81 as Float).squareRoot(), spare: 3))
         let probe = voice(0.76, 0.05)
         let result = match(["S1": probe], against: [mayank, similar])
-        XCTAssertTrue(result.confident.isEmpty, "above 0.68 but too close to the runner-up to call")
+        XCTAssertTrue(result.confident.isEmpty, "above 0.62 but too close to the runner-up to call")
         XCTAssertEqual(result.unsure["S1"]?.assumedName, "Mayank")
         XCTAssertEqual(result.unsure["S1"]?.runnerUpName, "Bishal")
 
@@ -85,8 +85,8 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
     }
 
     func testBelowUnsureFloorStaysUnlabeled() {
-        XCTAssertTrue(match(["S1": voice(0.40, 0.10)]).isEmpty)
-        XCTAssertTrue(match(["S1": voice(0.40, 0.10)], .relaxed).isEmpty)
+        XCTAssertTrue(match(["S1": voice(0.32, 0.10)]).isEmpty)
+        XCTAssertTrue(match(["S1": voice(0.32, 0.10)], .relaxed).isEmpty)
         XCTAssertTrue(match([:]).isEmpty)
         XCTAssertTrue(match(["S1": voice(0.9)], against: []).isEmpty)
     }
@@ -97,25 +97,25 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
             if result.confident["S1"] != nil { return "confident" }
             return result.unsure["S1"] != nil ? "unsure" : "none"
         }
-        // 0.70: only Strict still asks.
-        XCTAssertEqual(tier(0.70, .strict), "unsure")
-        XCTAssertEqual(tier(0.70, .balanced), "confident")
-        XCTAssertEqual(tier(0.70, .relaxed), "confident")
-        // 0.64: Relaxed labels outright, the others ask.
-        XCTAssertEqual(tier(0.64, .strict), "unsure")
-        XCTAssertEqual(tier(0.64, .balanced), "unsure")
-        XCTAssertEqual(tier(0.64, .relaxed), "confident")
-        // 0.55: under Strict's floor.
-        XCTAssertEqual(tier(0.55, .strict), "none")
-        XCTAssertEqual(tier(0.55, .balanced), "unsure")
-        XCTAssertEqual(tier(0.55, .relaxed), "unsure")
-        // 0.47: only Relaxed guesses at all.
-        XCTAssertEqual(tier(0.47, .strict), "none")
-        XCTAssertEqual(tier(0.47, .balanced), "none")
-        XCTAssertEqual(tier(0.47, .relaxed), "unsure")
+        // 0.66: only Strict still asks.
+        XCTAssertEqual(tier(0.66, .strict), "unsure")
+        XCTAssertEqual(tier(0.66, .balanced), "confident")
+        XCTAssertEqual(tier(0.66, .relaxed), "confident")
+        // 0.58: Relaxed labels outright, the others ask.
+        XCTAssertEqual(tier(0.58, .strict), "unsure")
+        XCTAssertEqual(tier(0.58, .balanced), "unsure")
+        XCTAssertEqual(tier(0.58, .relaxed), "confident")
+        // 0.48: under Strict's floor (0.52).
+        XCTAssertEqual(tier(0.48, .strict), "none")
+        XCTAssertEqual(tier(0.48, .balanced), "unsure")
+        XCTAssertEqual(tier(0.48, .relaxed), "unsure")
+        // 0.37: only Relaxed guesses at all.
+        XCTAssertEqual(tier(0.37, .strict), "none")
+        XCTAssertEqual(tier(0.37, .balanced), "none")
+        XCTAssertEqual(tier(0.37, .relaxed), "unsure")
 
-        XCTAssertEqual(SpeakerMatchSensitivity.allCases.map(\.confidentCosine), [0.74, 0.68, 0.62])
-        XCTAssertEqual(SpeakerMatchSensitivity.allCases.map(\.unsureFloorCosine), [0.60, 0.50, 0.44])
+        XCTAssertEqual(SpeakerMatchSensitivity.allCases.map(\.confidentCosine), [0.72, 0.62, 0.56])
+        XCTAssertEqual(SpeakerMatchSensitivity.allCases.map(\.unsureFloorCosine), [0.52, 0.40, 0.35])
         XCTAssertEqual(SpeakerMatchSensitivity(configValue: " Relaxed "), .relaxed)
         XCTAssertEqual(SpeakerMatchSensitivity(configValue: "nonsense"), .balanced)
         XCTAssertEqual(Config().speakerMatchSensitivity, .balanced)
@@ -440,5 +440,188 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
         XCTAssertEqual(doc.speakerRenames, [a: "Hitesh", b: "Bishal"])
         XCTAssertNil(doc.speakerSuggestions)
         XCTAssertNil(doc.speakerMatchDecisions)
+    }
+
+    // MARK: 5. 512-d Metal padding repair, multi-turn enrollment, retroactive matching & v1 migration
+
+    func testSanitizeWeSpeakerSlices512PaddedVectorAndRepairsSavedSessions() throws {
+        // Real 256-d WeSpeaker unit vector + 256 floats of Metal padding garbage.
+        let true256 = axis(3, dim: 256)
+        let garbageTail = (0..<256).map { Float(($0 % 7) + 1) * 0.37 }
+        let padded512 = true256 + garbageTail
+
+        let sanitized = SpeakerVoiceprintStore.sanitizeWeSpeaker(padded512)
+        XCTAssertEqual(sanitized.count, 256)
+        XCTAssertEqual(sanitized, true256)
+
+        let norm = SpeakerVoiceprintStore.normalize(padded512)
+        XCTAssertEqual(norm.count, 256)
+        XCTAssertEqual(SpeakerVoiceprintStore.cosine(norm, true256), 1.0, accuracy: 0.0001)
+
+        // Saved session with 512-d embeddings in both transcript and speaker-embeddings.json gets repaired on disk.
+        let created = try MeetingStore.createSession(title: "Ambient — Test", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)
+        let doc = MeetingTranscriptDocument(
+            id: created.id, title: "Ambient — Test", createdAt: "2026-12-09T12:00:00Z",
+            captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "SPEAKER_00", displayName: "Speaker 1", embedding: padded512)],
+            segments: [MeetingSegment(speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 0, end: 3, text: "Hello", channel: .mic)],
+            isAmbient: true
+        )
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+        MeetingStore.saveSpeakerEmbeddings(["SPEAKER_00": padded512], in: created.directory)
+
+        XCTAssertEqual(MeetingStore.repairPaddedEmbeddings(root: tmpRoot), 1)
+        XCTAssertEqual(MeetingStore.repairPaddedEmbeddings(root: tmpRoot), 0, "idempotent on second run")
+
+        let repairedDoc = try XCTUnwrap(MeetingStore.loadTranscript(in: created.directory))
+        XCTAssertEqual(repairedDoc.speakers.first?.embedding?.count, 256)
+        let repairedEmbs = MeetingStore.loadSpeakerEmbeddings(in: created.directory)
+        XCTAssertEqual(repairedEmbs["SPEAKER_00"]?.count, 256)
+    }
+
+    func testAllowDuplicateUnsureSuggestionsOffersMergeGuessesForFragmentedAmbientSpeakers() {
+        let entries = [mayank, bishal]
+        let embeddings: [String: [Float]] = [
+            "S1": voice(0.82, 0.05),   // confident Mayank
+            "S2": voice(0.54, 0.04),   // over-split second cluster of Mayank (clear lead over Bishal)
+            "S3": voice(0.46, 0.38),   // ambiguous lead (< 0.14): must NOT duplicate Mayank
+        ]
+        let strictNoDup = SpeakerVoiceprintStore.matchDetailed(
+            embeddings: embeddings, against: entries, sensitivity: .balanced, allowDuplicateUnsureSuggestions: false)
+        XCTAssertEqual(strictNoDup.confident, ["S1": "Mayank"])
+        XCTAssertNil(strictNoDup.unsure["S2"])
+
+        let ambientDup = SpeakerVoiceprintStore.matchDetailed(
+            embeddings: embeddings, against: entries, sensitivity: .balanced, allowDuplicateUnsureSuggestions: true)
+        XCTAssertEqual(ambientDup.confident, ["S1": "Mayank"])
+        XCTAssertEqual(ambientDup.unsure["S2"]?.assumedName, "Mayank")
+        XCTAssertNil(ambientDup.unsure["S3"], "weak lead should not generate duplicate unsure spam")
+    }
+
+    func testEnrollTurnSamplesDeduplicatesAndRetroactiveMatchRespectsManualEdits() throws {
+        let added = SpeakerVoiceprintStore.enrollTurnSamples(
+            name: "Pooja",
+            embeddings: [
+                axis(0),
+                voice(0.99, 0.05),   // near-duplicate (>= 0.94 cosine) -> skipped
+                voice(0.80, 0.0, spare: 3), // distinct prosody -> kept
+            ],
+            sourceLabel: "Morning sync",
+            meetingId: "seed",
+            speakerId: "S0",
+            root: tmpRoot
+        )
+        XCTAssertEqual(added, 2)
+        let profile = try XCTUnwrap(SpeakerVoiceprintStore.load(root: tmpRoot).first { $0.name == "Pooja" })
+        XCTAssertEqual(profile.sampleCount, 2)
+
+        // Create an older Ambient session with:
+        // - S1 unnamed matching Pooja confidently
+        // - S2 unnamed matching Pooja tentatively (fragmented cluster)
+        // - S3 manually renamed to "Priya" (must stay "Priya")
+        // - S4 marked Unknown (must stay unnamed)
+        let created = try MeetingStore.createSession(title: "Ambient — Old", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)
+        var doc = MeetingTranscriptDocument(
+            id: created.id, title: "Ambient — Old", createdAt: "2026-12-08T10:00:00Z",
+            captureMode: .singleMic,
+            speakers: [
+                MeetingSpeaker(id: "S1", displayName: "Speaker 1", embedding: axis(0)),
+                MeetingSpeaker(id: "S2", displayName: "Speaker 2", embedding: voice(0.55, 0.02, spare: 4)),
+                MeetingSpeaker(id: "S3", displayName: "Priya", embedding: axis(0)),
+                MeetingSpeaker(id: "S4", displayName: "Speaker 4", embedding: axis(0)),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "S1", speakerLabel: "Speaker 1", start: 0, end: 3, text: "Hi", channel: .mic),
+                MeetingSegment(speakerId: "S2", speakerLabel: "Speaker 2", start: 4, end: 7, text: "Hey", channel: .mic),
+                MeetingSegment(speakerId: "S3", speakerLabel: "Priya", start: 8, end: 11, text: "Yo", channel: .mic),
+                MeetingSegment(speakerId: "S4", speakerLabel: "Speaker 4", start: 12, end: 15, text: "Test", channel: .mic),
+            ],
+            speakerRenames: ["S3": "Priya"],
+            isAmbient: true
+        )
+        doc.speakerMatchDecisions = ["S4": .unknown]
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+        try MeetingStore.appendManifestEvent(.speakerRenamed(speakerId: "S3", displayName: "Priya"), in: created.directory)
+        try MeetingStore.appendManifestEvent(.speakerMarkedUnknown(speakerId: "S4"), in: created.directory)
+
+        let summary = MeetingStore.retroactivelyMatchSavedSessions(sensitivity: .balanced, root: tmpRoot)
+        XCTAssertEqual(summary.updatedSessions, 1)
+        XCTAssertEqual(summary.newlyLabeledSpeakers, 1)
+        XCTAssertEqual(summary.newlySuggestedSpeakers, 1)
+
+        let updated = try XCTUnwrap(MeetingStore.loadTranscript(in: created.directory))
+        XCTAssertEqual(updated.resolvedLabel(for: "S1"), "Pooja")
+        XCTAssertNil(updated.activeSuggestion(for: "S1"))
+        XCTAssertEqual(updated.activeSuggestion(for: "S2")?.assumedName, "Pooja")
+        XCTAssertEqual(updated.resolvedLabel(for: "S3"), "Priya", "manual rename must be preserved")
+        XCTAssertEqual(updated.resolvedLabel(for: "S4"), "Speaker 4", "unknown decision must be preserved")
+    }
+
+    func testDataMigrationRunnerV1RepairsBackfillsMatchesClearsCachesOnce() throws {
+        let suiteName = "yap.migration.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pooja256 = axis(5, dim: 256)
+        let garbage = [Float](repeating: 0.25, count: 256)
+
+        // Session A: labeled Pooja with a 512-d Metal-padded embedding (simulating skipped voiceprint enrollment).
+        let sA = try MeetingStore.createSession(title: "Ambient — Labeled", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)
+        let docA = MeetingTranscriptDocument(
+            id: sA.id, title: "Ambient — Labeled", createdAt: "2026-12-08T10:00:00Z",
+            captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S0", displayName: "Pooja", embedding: pooja256 + garbage)],
+            segments: [MeetingSegment(speakerId: "S0", speakerLabel: "Pooja", start: 0, end: 3, text: "Hello", channel: .mic)],
+            speakerRenames: ["S0": "Pooja"],
+            isAmbient: true
+        )
+        try MeetingStore.saveTranscript(docA, in: sA.directory)
+
+        // Session B: unnamed Speaker 1 with a 512-d Metal-padded embedding matching Pooja.
+        let sB = try MeetingStore.createSession(title: "Ambient — Unnamed", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)
+        let docB = MeetingTranscriptDocument(
+            id: sB.id, title: "Ambient — Unnamed", createdAt: "2026-12-09T10:00:00Z",
+            captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S0", displayName: "Speaker 1", embedding: pooja256 + garbage)],
+            segments: [MeetingSegment(speakerId: "S0", speakerLabel: "Speaker 1", start: 0, end: 3, text: "Back again", channel: .mic)],
+            isAmbient: true
+        )
+        try MeetingStore.saveTranscript(docB, in: sB.directory)
+
+        // Stale persona cache files from before v1.
+        let pURL = tmpRoot.appendingPathComponent("vibe-persona.json")
+        let spURL = tmpRoot.appendingPathComponent("vibe-circle-personas.json")
+        try Data("{}".utf8).write(to: pURL)
+        try Data("{}".utf8).write(to: spURL)
+
+        let report = try XCTUnwrap(DataMigrationRunner.runIfNeeded(
+            sensitivity: .balanced,
+            defaults: defaults,
+            meetingsRoot: tmpRoot,
+            personaCacheURL: pURL,
+            speakerPersonaCacheURL: spURL
+        ))
+        XCTAssertEqual(report.fromVersion, 0)
+        XCTAssertEqual(report.toVersion, DataMigrationRunner.currentVersion)
+        XCTAssertEqual(report.repairedEmbeddingsSessions, 2)
+        XCTAssertEqual(report.backfilledVoiceprintSamples, 1)
+        XCTAssertEqual(report.retroactivelyUpdatedSessions, 1)
+        XCTAssertEqual(report.newlyLabeledSpeakers, 1)
+        XCTAssertEqual(report.retiredAudiolessSessions, 2)
+        XCTAssertEqual(MeetingStore.loadTranscript(in: sA.directory)?.moodScanVersion, MeetingTranscriptDocument.currentMoodScanVersion)
+        XCTAssertTrue(report.clearedStalePersonas)
+        XCTAssertTrue(report.shouldTriggerMoodBackfill)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: spURL.path))
+        XCTAssertEqual(MeetingStore.loadTranscript(in: sB.directory)?.resolvedLabel(for: "S0"), "Pooja")
+
+        // Second run is a no-op because the stored version is already current.
+        XCTAssertNil(DataMigrationRunner.runIfNeeded(
+            sensitivity: .balanced,
+            defaults: defaults,
+            meetingsRoot: tmpRoot,
+            personaCacheURL: pURL,
+            speakerPersonaCacheURL: spURL
+        ))
     }
 }

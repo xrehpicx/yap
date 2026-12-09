@@ -297,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupUpdater()
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
+        runBackgroundDataMigrationsIfNeeded()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.toolTip = "Yap"
@@ -584,16 +585,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.ambientUserEditApplied(sessionId: id)
             }
         }
-        store.onRenameAmbientSpeaker = { [weak self] id, speakerId, name, markAsSelf, enrollVoiceprint in
+        store.onRenameAmbientSpeaker = { [weak self] id, speakerId, name, markAsSelf, _ in
             self?.ambientController.applySpeakerEdit(
                 sessionId: id, speakerId: speakerId, name: name, markAsSelf: markAsSelf,
-                enrollVoiceprint: enrollVoiceprint
+                enrollVoiceprint: true
             ) { [weak self] _ in
                 if markAsSelf { self?.collab.refreshSelfVoiceCard() }
                 self?.ambientUserEditApplied(sessionId: id)
+                self?.harvestAndRetroactivelyMatchSpeaker(sessionId: id, speakerName: name, markAsSelf: markAsSelf)
             }
         }
-        store.onConfirmAmbientSpeaker = { [weak self] id, speakerId, name, addSample in
+        store.onConfirmAmbientSpeaker = { [weak self] id, speakerId, name, _ in
             guard let self else { return }
             // Confirming your own Voice ID is the same as "That's me".
             let isSelf = SpeakerVoiceprintStore.load().contains {
@@ -601,10 +603,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self.ambientController.applySpeakerEdit(
                 sessionId: id, speakerId: speakerId, name: name, markAsSelf: isSelf,
-                enrollVoiceprint: addSample
+                enrollVoiceprint: true
             ) { [weak self] _ in
                 if isSelf { self?.collab.refreshSelfVoiceCard() }
                 self?.ambientUserEditApplied(sessionId: id)
+                self?.harvestAndRetroactivelyMatchSpeaker(sessionId: id, speakerName: name, markAsSelf: isSelf)
             }
         }
         store.onMarkAmbientSpeakerUnknown = { [weak self] id, speakerId in
@@ -3981,6 +3984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.store?.meetingsRevision &+= 1
             self.store?.reloadMeetings()
             self.store?.selectMeeting(id: updated.id)
+            self.harvestAndRetroactivelyMatchSpeaker(sessionId: updated.id, speakerName: displayName, markAsSelf: false)
         }
     }
 
@@ -3994,6 +3998,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.store?.meetingsRevision &+= 1
             self.store?.reloadMeetings()
             self.store?.selectMeeting(id: updated.id)
+            self.harvestAndRetroactivelyMatchSpeaker(sessionId: updated.id, speakerName: name, markAsSelf: true)
+        }
+    }
+
+    /// Background pass triggered after labeling/confirming a speaker: immediately propagates the
+    /// newly updated voiceprint across other saved meetings & Ambient episodes, then extracts
+    /// diverse turn-level voice clips from this session's audio and re-matches once enriched.
+    private func harvestAndRetroactivelyMatchSpeaker(sessionId: String, speakerName: String, markAsSelf: Bool) {
+        let sensitivity = config.speakerMatchSensitivity
+        Task.detached(priority: .utility) { [weak self] in
+            let firstPass = MeetingStore.retroactivelyMatchSavedSessions(
+                sensitivity: sensitivity, excludingSessionId: sessionId)
+            if firstPass.updatedSessions > 0 {
+                await MainActor.run { [weak self] in
+                    self?.store?.meetingsRevision &+= 1
+                    self?.store?.reloadMeetings()
+                }
+            }
+            let added = await MeetingFinalizer.harvestMultiTurnVoiceSamples(
+                sessionId: sessionId, speakerName: speakerName, markAsSelf: markAsSelf)
+            if added > 0 {
+                let secondPass = MeetingStore.retroactivelyMatchSavedSessions(
+                    sensitivity: sensitivity, excludingSessionId: sessionId)
+                Log.info("voiceprints: harvested \(added) turn clip(s) for \(speakerName); retroactively updated \(secondPass.updatedSessions) session(s)")
+                await MainActor.run { [weak self] in
+                    self?.store?.meetingsRevision &+= 1
+                    self?.store?.reloadMeetings()
+                    if markAsSelf { self?.collab.refreshSelfVoiceCard() }
+                }
+            }
+        }
+    }
+
+    /// Runs any pending cheap local data migrations once in the background after an update,
+    /// refreshing Meetings / Ambient / Vibes views and scheduling off-ANE mood backfill if needed.
+    private func runBackgroundDataMigrationsIfNeeded() {
+        let sensitivity = config.speakerMatchSensitivity
+        let wantsMoodBackfill = config.meetingEmotionHeatmap
+        Task.detached(priority: .utility) { [weak self] in
+            guard let report = DataMigrationRunner.runIfNeeded(sensitivity: sensitivity) else { return }
+            Log.info(
+                "migration: v\(report.fromVersion)->v\(report.toVersion) "
+                + "repaired=\(report.repairedEmbeddingsSessions) "
+                + "backfilled=\(report.backfilledVoiceprintSamples) "
+                + "updatedSessions=\(report.retroactivelyUpdatedSessions) "
+                + "(labeled=\(report.newlyLabeledSpeakers), suggested=\(report.newlySuggestedSpeakers))"
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.collab.refreshSelfVoiceCard()
+                self.store?.meetingsRevision &+= 1
+                self.store?.reloadMeetings()
+                if report.shouldTriggerMoodBackfill && wantsMoodBackfill && MeetingEmotionAnalyzer.isModelCached {
+                    self.store?.scanUntaggedMeetingsForMood(forceRescan: false)
+                }
+            }
         }
     }
 

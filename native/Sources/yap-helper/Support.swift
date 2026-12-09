@@ -431,6 +431,7 @@ struct Config: Codable, Equatable {
     static let defaultEnhancementsMigrationKey = "yap.migratedDefaultEnhancementsV1"
     static let defaultLocalPolishMigrationKey = "yap.migratedDefaultLocalPolishV1"
     static let pendingUpgradeNoticeKey = "yap.pendingDefaultUpgradeNotice"
+    static let dataMigrationVersionKey = "yap.dataMigrationVersion"
 
     /// One-time migration for existing installs: turns on the new speculative MLX AI Polish flow
     /// and ensures non-experimental installs use the Most Accurate (`fluid-speech-pro`) default,
@@ -845,5 +846,66 @@ enum History {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
         return at
+    }
+}
+
+/// Versioned, idempotent background migration runner for local derived data (voiceprints,
+/// speaker matching, Vibes personas, mood tags). Whenever a Yap update improves a local
+/// algorithm and increments `currentVersion`, existing data is recalculated once automatically
+/// in the background without blocking startup or overwriting user edits.
+enum DataMigrationRunner {
+    static let currentVersion = 1
+
+    struct Report: Equatable, Sendable {
+        let fromVersion: Int
+        let toVersion: Int
+        var repairedEmbeddingsSessions: Int = 0
+        var backfilledVoiceprintSamples: Int = 0
+        var retroactivelyUpdatedSessions: Int = 0
+        var newlyLabeledSpeakers: Int = 0
+        var newlySuggestedSpeakers: Int = 0
+        var retiredAudiolessSessions: Int = 0
+        var clearedStalePersonas: Bool = false
+        var shouldTriggerMoodBackfill: Bool = false
+    }
+
+    @discardableResult
+    static func runIfNeeded(
+        sensitivity: SpeakerMatchSensitivity,
+        defaults: UserDefaults = .standard,
+        meetingsRoot: URL = MeetingStore.rootDirectory,
+        personaCacheURL: URL = VibePersonaGenerator.defaultCacheURL,
+        speakerPersonaCacheURL: URL = VibePersonaGenerator.speakerCacheURL
+    ) -> Report? {
+        let stored = defaults.integer(forKey: Config.dataMigrationVersionKey)
+        guard stored < currentVersion else { return nil }
+        var report = Report(fromVersion: stored, toVersion: currentVersion)
+
+        if stored < 1 {
+            // v1: Repair 512-d Metal-padded WeSpeaker embeddings, recover skipped voiceprint
+            // samples, retroactively apply tuned speaker matching across saved meetings/Ambient
+            // episodes, retire audio-less sessions from "hasn't been read yet", and invalidate
+            // pre-v2 Vibes persona caches.
+            report.repairedEmbeddingsSessions = MeetingStore.repairPaddedEmbeddings(root: meetingsRoot)
+            report.backfilledVoiceprintSamples = MeetingStore.backfillVoiceprintsFromLabeledSessions(root: meetingsRoot)
+            let matched = MeetingStore.retroactivelyMatchSavedSessions(
+                sensitivity: sensitivity, root: meetingsRoot)
+            report.retroactivelyUpdatedSessions = matched.updatedSessions
+            report.newlyLabeledSpeakers = matched.newlyLabeledSpeakers
+            report.newlySuggestedSpeakers = matched.newlySuggestedSpeakers
+            report.retiredAudiolessSessions = MeetingStore.retireAudiolessSessionsFromMoodScan(root: meetingsRoot)
+
+            let fm = FileManager.default
+            var cleared = false
+            for url in [personaCacheURL, speakerPersonaCacheURL] where fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+                cleared = true
+            }
+            report.clearedStalePersonas = cleared
+            report.shouldTriggerMoodBackfill = true
+        }
+
+        defaults.set(currentVersion, forKey: Config.dataMigrationVersionKey)
+        return report
     }
 }

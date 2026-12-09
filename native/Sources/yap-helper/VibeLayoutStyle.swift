@@ -554,14 +554,14 @@ struct VibeHowItWorksPopover: View {
                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
                 HStack(spacing: 0) {
                     weightItem("Calm", "100", .neutral)
-                    weightItem("Upbeat", "85", .happy)
+                    weightItem("Upbeat", "72", .happy)
                     weightItem("Reflect", "65", .sad)
-                    weightItem("Excited", "55", .surprised)
+                    weightItem("Excited", "45", .surprised)
                     weightItem("Heated", "0", .angry)
                 }
             }
 
-            Text("Calm solo dictations are discounted (0.25×) so flat typing voice doesn’t skew your score, and Your Circle compares your meeting voice apples-to-apples with everyone else.")
+            Text("Calm solo dictations are discounted (0.20×) so flat typing voice doesn’t skew your score, and Your Circle compares your meeting voice apples-to-apples with everyone else.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
                 .fixedSize(horizontal: false, vertical: true)

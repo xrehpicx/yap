@@ -133,11 +133,12 @@ enum MeetingDiarizerRunner {
                 .filter { $0.endTimeSeconds > $0.startTimeSeconds }
                 .map { (speakerId: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds)) }
             let matrix = SpeakerProbabilityMatrix.fromSegments(segs, frameDurationSeconds: 0.01)
+            let cleanDB = (result.speakerDatabase ?? [:]).mapValues { SpeakerVoiceprintStore.sanitizeWeSpeaker($0) }
             return MeetingDiarizationOutput(
                 engine: engine,
                 segments: segs,
                 matrix: matrix,
-                speakerEmbeddings: result.speakerDatabase ?? [:],
+                speakerEmbeddings: cleanDB,
                 processingSeconds: Date().timeIntervalSince(t0)
             )
 
@@ -842,7 +843,7 @@ enum MeetingDiarizerRunner {
             spans: [0.0..<dur]),
             let first = embs.first, !first.isEmpty
         else { return nil }
-        return l2Normalize(first)
+        return l2Normalize(SpeakerVoiceprintStore.sanitizeWeSpeaker(first))
     }
 
     /// Leave-one-out WeSpeaker turn verification (§3):
@@ -2528,6 +2529,7 @@ enum MeetingFinalizer {
                 progress?("Reading the room…")
                 doc.segments = await MeetingEmotionAnalyzer.shared.annotate(
                     segments: doc.segments, mic: procMic, sys: procSys, progress: progress)
+                doc.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
             } else {
                 Log.info("meeting-emotion: SenseVoice model not downloaded; skipping mood tags")
             }
@@ -2647,12 +2649,109 @@ enum MeetingFinalizer {
                 domain: "Yap", code: 23,
                 userInfo: [NSLocalizedDescriptionKey: "Could not extract a voice signature from that clip."])
         }
-        let unit = SpeakerVoiceprintStore.normalize(first)
+        let unit = SpeakerVoiceprintStore.normalize(SpeakerVoiceprintStore.sanitizeWeSpeaker(first))
         guard !unit.isEmpty else {
             throw NSError(
                 domain: "Yap", code: 24,
                 userInfo: [NSLocalizedDescriptionKey: "Voice signature was degenerate; please try recording again."])
         }
         return unit
+    }
+
+    /// Selects up to `maxClips` well-spaced clean turns spoken by `speakerName` in `sessionId`,
+    /// extracts 256-d WeSpeaker embeddings off the ANE (`.cpuAndGPU`), and enrolls all diverse
+    /// samples into `SpeakerVoiceprintStore` so future meetings recognize that person far better.
+    @discardableResult
+    static func harvestMultiTurnVoiceSamples(
+        sessionId: String,
+        speakerName: String,
+        markAsSelf: Bool = false,
+        maxClips: Int = 5,
+        root: URL = MeetingStore.rootDirectory
+    ) async -> Int {
+        let clean = speakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(clean) else { return 0 }
+        let dir = MeetingStore.sessionDirectory(id: sessionId, root: root)
+        guard let doc = MeetingStore.loadTranscript(in: dir) else { return 0 }
+
+        let matchingIds = Set(doc.speakers.compactMap { spk -> String? in
+            doc.resolvedLabel(for: spk.id).caseInsensitiveCompare(clean) == .orderedSame ? spk.id : nil
+        })
+        guard !matchingIds.isEmpty else { return 0 }
+
+        let eligible = doc.segments
+            .filter { seg in
+                !seg.isProvisional && !seg.isOverlap
+                    && matchingIds.contains(seg.speakerId)
+                    && (seg.end - seg.start) >= 1.8
+            }
+            .sorted { $0.start < $1.start }
+        guard !eligible.isEmpty else { return 0 }
+
+        // Pick up to `maxClips` turns spread evenly across the session (preferring the longest turn
+        // in each time bucket) so prosody, volume, and room acoustics are richly represented.
+        let picked: [MeetingSegment]
+        if eligible.count <= maxClips {
+            picked = eligible
+        } else {
+            var chosen: [MeetingSegment] = []
+            let bucketSize = Double(eligible.count) / Double(maxClips)
+            for b in 0..<maxClips {
+                let lo = Int(floor(Double(b) * bucketSize))
+                let hi = min(eligible.count, max(lo + 1, Int(floor(Double(b + 1) * bucketSize))))
+                if let best = eligible[lo..<hi].max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
+                    chosen.append(best)
+                }
+            }
+            picked = chosen
+        }
+
+        // Load audio for the session (WAV fast path, else resample m4a/chunks).
+        let samples16k = loadPlaybackSamples16k(in: dir)
+        guard !samples16k.isEmpty else { return 0 }
+
+        guard let embedManager = await MeetingWarmModelCache.shared.embedManager(computeUnits: .cpuAndGPU) else {
+            return 0
+        }
+
+        let sr = 16_000.0
+        var harvested: [[Float]] = []
+        for seg in picked {
+            let start = max(0, seg.start + 0.05)
+            let end = min(Double(samples16k.count) / sr, min(seg.end - 0.05, start + 8.0))
+            guard end - start >= 1.6 else { continue }
+            let s0 = Int(round(start * sr))
+            let s1 = min(samples16k.count, Int(round(end * sr)))
+            guard s1 - s0 >= Int(1.5 * sr) else { continue }
+            let clip = Array(samples16k[s0..<s1])
+            if let emb = try? await extractVoiceprintEmbedding(fromSamples: clip, manager: embedManager),
+               !emb.isEmpty
+            {
+                harvested.append(emb)
+            }
+        }
+        guard !harvested.isEmpty else { return 0 }
+        let primarySpkId = matchingIds.sorted().first ?? "SPEAKER"
+        return SpeakerVoiceprintStore.enrollTurnSamples(
+            name: clean,
+            embeddings: harvested,
+            sourceLabel: doc.title,
+            meetingId: doc.id,
+            speakerId: primarySpkId,
+            markAsSelf: markAsSelf,
+            root: root
+        )
+    }
+
+    /// Loads 16 kHz mono Float samples from a session's playback audio (`audio.wav`, `audio.m4a`,
+    /// or stitched mic/sys chunks) without requiring callers to import `FluidAudio`.
+    static func loadPlaybackSamples16k(in dir: URL) -> [Float] {
+        guard let playbackURL = MeetingStore.ensurePlaybackAudio(in: dir) else { return [] }
+        if playbackURL.pathExtension.lowercased() == "wav",
+           let pcm = try? PCM16WAVFile.readFloats(from: playbackURL), !pcm.isEmpty
+        {
+            return pcm
+        }
+        return (try? AudioConverter().resampleAudioFile(playbackURL)) ?? []
     }
 }

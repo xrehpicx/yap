@@ -511,8 +511,13 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     var speakerMatchDecisions: [String: SpeakerMatchDecision]? {
         didSet { if speakerMatchDecisions?.isEmpty == true { speakerMatchDecisions = nil } }
     }
+    /// Mood-scan schema version completed on this session (`nil` = never scanned or legacy).
+    /// Prevents sessions with deleted audio or low-confidence/unclassifiable turns from staying
+    /// stuck forever in Vibes' "N meetings haven't been read yet — Scan now" banner.
+    var moodScanVersion: Int?
 
     static let currentAmbientClockVersion = 2
+    static let currentMoodScanVersion = 1
 
     init(
         id: String,
@@ -554,7 +559,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
-        case speakerSuggestions, speakerMatchDecisions
+        case speakerSuggestions, speakerMatchDecisions, moodScanVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -584,6 +589,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         speakerSuggestions = suggestions?.isEmpty == false ? suggestions : nil
         let decisions = (try? c.decodeIfPresent([String: SpeakerMatchDecision].self, forKey: .speakerMatchDecisions)) ?? nil
         speakerMatchDecisions = decisions?.isEmpty == false ? decisions : nil
+        moodScanVersion = try? c.decodeIfPresent(Int.self, forKey: .moodScanVersion)
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still
@@ -1958,6 +1964,249 @@ enum MeetingStore {
         }
     }
 
+    // MARK: - Retroactive Voiceprint Repair, Backfill & Matching
+
+    struct RetroactiveMatchSummary: Equatable, Sendable {
+        var repairedEmbeddingsSessions: Int = 0
+        var backfilledSamples: Int = 0
+        var updatedSessions: Int = 0
+        var newlyLabeledSpeakers: Int = 0
+        var newlySuggestedSpeakers: Int = 0
+    }
+
+    /// Repairs any legacy 512-d Metal-padded WeSpeaker embeddings across saved meetings back to
+    /// normalized 256-d vectors in both `transcript.json` and `speaker_embeddings.json`.
+    @discardableResult
+    static func repairPaddedEmbeddings(root: URL = rootDirectory) -> Int {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var repaired = 0
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            var dirTouched = false
+            if var doc = loadTranscript(in: dir) {
+                var docChanged = false
+                for i in doc.speakers.indices {
+                    if let emb = doc.speakers[i].embedding, emb.count == SpeakerVoiceprintStore.weSpeakerDimension * 2 {
+                        let fixed = SpeakerVoiceprintStore.normalize(emb)
+                        if !fixed.isEmpty {
+                            doc.speakers[i].embedding = fixed
+                            docChanged = true
+                        }
+                    }
+                }
+                if docChanged {
+                    try? saveTranscript(doc, in: dir)
+                    dirTouched = true
+                }
+            }
+            let saved = loadSpeakerEmbeddings(in: dir)
+            if saved.values.contains(where: { $0.count == SpeakerVoiceprintStore.weSpeakerDimension * 2 }) {
+                var fixedMap: [String: [Float]] = [:]
+                for (k, v) in saved {
+                    let norm = SpeakerVoiceprintStore.normalize(v)
+                    if !norm.isEmpty { fixedMap[k] = norm }
+                }
+                saveSpeakerEmbeddings(fixedMap, in: dir)
+                dirTouched = true
+            }
+            if dirTouched { repaired += 1 }
+        }
+        return repaired
+    }
+
+    /// Backfills `voiceprints.json` from speakers already manually labeled in saved meetings
+    /// (recovering samples previously skipped due to the 512-d bug).
+    @discardableResult
+    static func backfillVoiceprintsFromLabeledSessions(root: URL = rootDirectory) -> Int {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var added = 0
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  let doc = loadTranscript(in: dir)
+            else { continue }
+            let savedEmbs = loadSpeakerEmbeddings(in: dir)
+            for spk in doc.speakers {
+                if doc.activeSuggestion(for: spk.id) != nil { continue }
+                let label = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty, label.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(label) else { continue }
+                guard let raw = spk.embedding ?? savedEmbs[spk.id], !raw.isEmpty else { continue }
+                let unit = SpeakerVoiceprintStore.normalize(raw)
+                guard !unit.isEmpty else { continue }
+                added += SpeakerVoiceprintStore.enrollTurnSamples(
+                    name: label,
+                    embeddings: [unit],
+                    sourceLabel: doc.title,
+                    meetingId: doc.id,
+                    speakerId: spk.id,
+                    markAsSelf: spk.isYou,
+                    root: root
+                )
+            }
+        }
+        return added
+    }
+
+    /// Retroactively matches unnamed (or still-unsure `?`) speakers across all saved meetings and
+    /// Ambient episodes against the latest `voiceprints.json`, strictly preserving manual renames
+    /// and explicit "Mark as Unknown" decisions.
+    @discardableResult
+    static func retroactivelyMatchSavedSessions(
+        sensitivity: SpeakerMatchSensitivity = .balanced,
+        excludingSessionId: String? = nil,
+        root: URL = rootDirectory
+    ) -> RetroactiveMatchSummary {
+        var summary = RetroactiveMatchSummary()
+        let enrolled = SpeakerVoiceprintStore.load(root: root).filter(\.hasVoiceprint)
+        guard !enrolled.isEmpty else { return summary }
+
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return summary }
+
+        let selfNames = Set(enrolled.filter(\.isSelfProfile).map { $0.name.lowercased() })
+
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  var doc = loadTranscript(in: dir)
+            else { continue }
+            if let excluded = excludingSessionId, doc.id == excluded { continue }
+
+            let savedEmbs = loadSpeakerEmbeddings(in: dir)
+            var manifestUnknown: Set<String> = []
+            var manifestRenamed: Set<String> = []
+            for event in readManifest(in: dir) {
+                switch event {
+                case .speakerRenamed(let sid, let name):
+                    manifestUnknown.remove(sid)
+                    if !MeetingSpeaker.isUnnamedLabel(name) {
+                        manifestRenamed.insert(sid)
+                    } else {
+                        manifestRenamed.remove(sid)
+                    }
+                case .speakerMarkedUnknown(let sid):
+                    manifestUnknown.insert(sid)
+                    manifestRenamed.remove(sid)
+                default:
+                    break
+                }
+            }
+            let docUnknown = Set((doc.speakerMatchDecisions ?? [:]).compactMap { $0.value == .unknown ? $0.key : nil })
+            let unknownIds = docUnknown.union(manifestUnknown)
+            let suggestionKeys = Set((doc.speakerSuggestions ?? [:]).keys)
+            let manualRenamed = manifestRenamed.subtracting(suggestionKeys)
+
+            var guessable: [String: [Float]] = [:]
+            for spk in doc.speakers {
+                guard !spk.isYou, spk.id != "YOU", !unknownIds.contains(spk.id) else { continue }
+                if manualRenamed.contains(spk.id) { continue }
+                let label = doc.resolvedLabel(for: spk.id)
+                let isUnnamed = MeetingSpeaker.isUnnamedLabel(label)
+                let isUnsure = doc.activeSuggestion(for: spk.id) != nil
+                guard isUnnamed || isUnsure else { continue }
+                if let raw = spk.embedding ?? savedEmbs[spk.id], !raw.isEmpty {
+                    let norm = SpeakerVoiceprintStore.normalize(raw)
+                    if !norm.isEmpty { guessable[spk.id] = norm }
+                }
+            }
+            guard !guessable.isEmpty else { continue }
+
+            let isAmbientLike = doc.isAmbient || doc.captureMode == .singleMic
+            let matches = SpeakerVoiceprintStore.matchDetailed(
+                embeddings: guessable,
+                against: enrolled,
+                sensitivity: sensitivity,
+                allowDuplicateUnsureSuggestions: isAmbientLike
+            )
+
+            let beforeRenames = doc.speakerRenames
+            let beforeSuggestions = doc.speakerSuggestions ?? [:]
+            var renames = doc.speakerRenames
+            var suggestions = beforeSuggestions
+            let originals = Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
+
+            let confidentIds = MeetingTranscriptDocument.applyMatches(
+                matches,
+                guessed: Set(guessable.keys),
+                originalLabels: originals,
+                renames: &renames,
+                suggestions: &suggestions
+            )
+
+            guard renames != beforeRenames || suggestions != beforeSuggestions else { continue }
+
+            doc.speakerRenames = renames
+            doc.speakerSuggestions = suggestions.isEmpty ? nil : suggestions
+            for i in doc.speakers.indices {
+                let sid = doc.speakers[i].id
+                if let newName = renames[sid] {
+                    doc.speakers[i].displayName = newName
+                    if confidentIds.contains(sid), selfNames.contains(newName.lowercased()) {
+                        doc.speakers[i].isYou = true
+                    }
+                } else if beforeRenames[sid] != nil {
+                    doc.speakers[i].displayName = doc.resolvedLabel(for: sid)
+                }
+            }
+            for i in doc.segments.indices {
+                let sid = doc.segments[i].speakerId
+                if let newName = renames[sid] {
+                    doc.segments[i].speakerLabel = newName
+                } else if beforeRenames[sid] != nil {
+                    doc.segments[i].speakerLabel = doc.resolvedLabel(for: sid)
+                }
+            }
+
+            if (try? saveTranscript(doc, in: dir)) != nil {
+                summary.updatedSessions += 1
+                summary.newlyLabeledSpeakers += confidentIds.count
+                summary.newlySuggestedSpeakers += matches.unsure.count
+            }
+        }
+        return summary
+    }
+
+    /// Returns true if the session directory still has any playable audio on disk that SenseVoice
+    /// can scan for mood tags.
+    static func hasReadableAudio(in dir: URL) -> Bool {
+        let fm = FileManager.default
+        let names = ["audio.m4a", "audio.wav", "mic.m4a", "mic.wav", "sys.m4a", "sys.wav", "voices.m4a"]
+        return names.contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    }
+
+    /// Marks completed sessions whose audio has already been removed from disk as mood-scanned at
+    /// `currentMoodScanVersion` so they never stay stuck in Vibes' "N meetings haven't been read"
+    /// banner across repeated clicks of "Scan now".
+    @discardableResult
+    static func retireAudiolessSessionsFromMoodScan(root: URL = rootDirectory) -> Int {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var retired = 0
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  !isSessionLocked(dir),
+                  var doc = loadTranscript(in: dir),
+                  doc.status != .recording,
+                  doc.status != .finalizing,
+                  (doc.moodScanVersion ?? 0) < MeetingTranscriptDocument.currentMoodScanVersion,
+                  !hasReadableAudio(in: dir)
+            else { continue }
+            doc.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
+            if (try? saveTranscript(doc, in: dir)) != nil {
+                retired += 1
+            }
+        }
+        return retired
+    }
+
     /// Propagates a speaker profile rename across all saved meeting transcripts on disk.
     @discardableResult
     static func propagateSpeakerProfileRename(
@@ -2499,18 +2748,18 @@ enum SpeakerMatchSensitivity: String, Codable, CaseIterable, Sendable {
     /// Cosine at or above which a clear match is labeled with no `?`.
     var confidentCosine: Float {
         switch self {
-        case .strict: return 0.74
-        case .balanced: return 0.68
-        case .relaxed: return 0.62
+        case .strict: return 0.72
+        case .balanced: return 0.62
+        case .relaxed: return 0.56
         }
     }
 
     /// Bottom of the assumed band: below this the speaker stays `Speaker N`.
     var unsureFloorCosine: Float {
         switch self {
-        case .strict: return 0.60
-        case .balanced: return 0.50
-        case .relaxed: return 0.44
+        case .strict: return 0.52
+        case .balanced: return 0.40
+        case .relaxed: return 0.35
         }
     }
 
@@ -2855,12 +3104,24 @@ enum SpeakerVoiceprintStore {
         }
     }
 
+    /// WeSpeaker embeddings are always 256-d. On `.cpuAndGPU` (off-ANE Ambient workers), CoreML's
+    /// WeSpeaker output buffer can arrive 2× stride-padded to 512 floats where `0..<256` is the
+    /// real embedding and `256..<512` is Metal padding garbage. Truncating to 256 before
+    /// normalization keeps stitching, matching, and enrollment in the same 256-d space.
+    static let weSpeakerDimension = 256
+
+    static func sanitizeWeSpeaker(_ raw: [Float]) -> [Float] {
+        raw.count == weSpeakerDimension * 2 ? Array(raw.prefix(weSpeakerDimension)) : raw
+    }
+
     static func normalize(_ v: [Float]) -> [Float] {
+        let clean = sanitizeWeSpeaker(v)
+        guard !clean.isEmpty else { return [] }
         var sumSq: Float = 0
-        for x in v { sumSq += x * x }
+        for x in clean where x.isFinite { sumSq += x * x }
         let norm = sqrt(sumSq)
         guard norm > 1e-6 else { return [] }
-        return v.map { $0 / norm }
+        return clean.map { $0.isFinite ? $0 / norm : 0 }
     }
 
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {
@@ -2978,6 +3239,75 @@ enum SpeakerVoiceprintStore {
         }
         save(entries, root: root)
         return load(root: root)
+    }
+
+    /// Enrolls multiple turn-level voice embeddings for `name` from one meeting, deduplicating
+    /// near-identical samples (cosine ≥ 0.94) so the 24-sample budget captures diverse prosody,
+    /// volume, and mic distance for sharper future recognition.
+    @discardableResult
+    static func enrollTurnSamples(
+        name: String,
+        embeddings: [[Float]],
+        sourceLabel: String? = nil,
+        meetingId: String,
+        speakerId: String,
+        markAsSelf: Bool = false,
+        duplicateCosine: Float = 0.94,
+        root: URL = MeetingStore.rootDirectory
+    ) -> Int {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(clean) else { return 0 }
+        let units = embeddings.map { normalize($0) }.filter { !$0.isEmpty }
+        guard !units.isEmpty else { return 0 }
+
+        var entries = load(root: root)
+        let now = ISO8601DateFormatter().string(from: Date())
+        let baseLabel = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Meeting sample"
+        var added = 0
+
+        let idx: Int
+        if let existing = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            idx = existing
+        } else {
+            entries.append(Entry(name: clean, samples: [], updatedAt: now, isSelf: markAsSelf ? true : nil))
+            idx = entries.count - 1
+        }
+        if markAsSelf { entries[idx].isSelf = true }
+
+        var samples = entries[idx].samples
+        for (i, unit) in units.enumerated() {
+            guard acceptsEmbedding(unit, into: entries[idx]) else { continue }
+            let isDup = samples.contains { existing in
+                existing.embedding.count == unit.count && cosine(existing.embedding, unit) >= duplicateCosine
+            }
+            if isDup { continue }
+            let sample = VoiceSample(
+                label: "\(baseLabel) (clip \(i + 1))",
+                meetingId: meetingId,
+                speakerId: "\(speakerId)#t\(i)",
+                embedding: unit,
+                createdAt: now
+            )
+            if samples.count >= 24 {
+                if let sharedIdx = samples.firstIndex(where: { $0.source == "collab-room" }) {
+                    samples.remove(at: sharedIdx)
+                } else {
+                    samples.removeFirst()
+                }
+            }
+            samples.append(sample)
+            added += 1
+        }
+
+        if added > 0 {
+            entries[idx].name = clean
+            entries[idx].samples = samples
+            entries[idx].centroid = recomputeCentroid(from: samples)
+            entries[idx].sampleCount = samples.count
+            entries[idx].updatedAt = now
+            save(entries, root: root)
+        }
+        return added
     }
 
     /// Removes one individual voice signature sample from a speaker profile and recomputes centroid.
@@ -3299,7 +3629,8 @@ enum SpeakerVoiceprintStore {
         embeddings: [String: [Float]],
         against entries: [Entry],
         sensitivity: SpeakerMatchSensitivity = .balanced,
-        minMargin: Float = confidentMargin
+        minMargin: Float = confidentMargin,
+        allowDuplicateUnsureSuggestions: Bool = false
     ) -> DetailedMatch {
         guard !embeddings.isEmpty, !entries.isEmpty else { return DetailedMatch() }
         let confidentCosine = sensitivity.confidentCosine
@@ -3331,12 +3662,19 @@ enum SpeakerVoiceprintStore {
 
         var result = DetailedMatch()
         var usedNames: Set<String> = []
-        for c in confident.sorted(by: byScore) where usedNames.insert(c.best.name.lowercased()).inserted {
-            result.confident[c.speakerId] = c.best.name
+        for c in confident.sorted(by: byScore) {
+            if usedNames.insert(c.best.name.lowercased()).inserted {
+                result.confident[c.speakerId] = c.best.name
+            } else if allowDuplicateUnsureSuggestions {
+                result.unsure[c.speakerId] = SpeakerMatchSuggestion(
+                    assumedName: c.best.name,
+                    confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score))
+            }
         }
         let confidentNames = usedNames
         for c in unsure.sorted(by: byScore) {
             let plausibleSecond = c.second.flatMap { $0.score >= floor ? $0 : nil }
+            let lead = c.best.score - (c.second?.score ?? 0)
             if usedNames.insert(c.best.name.lowercased()).inserted {
                 let runnerUp = plausibleSecond.flatMap { confidentNames.contains($0.name.lowercased()) ? nil : $0 }
                 result.unsure[c.speakerId] = SpeakerMatchSuggestion(
@@ -3348,6 +3686,10 @@ enum SpeakerVoiceprintStore {
                 result.unsure[c.speakerId] = SpeakerMatchSuggestion(
                     assumedName: second.name,
                     confidencePercent: SpeakerMatchSuggestion.percent(forCosine: second.score))
+            } else if allowDuplicateUnsureSuggestions, c.best.score >= max(floor, 0.42), lead >= 0.14 {
+                result.unsure[c.speakerId] = SpeakerMatchSuggestion(
+                    assumedName: c.best.name,
+                    confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score))
             }
         }
         return result

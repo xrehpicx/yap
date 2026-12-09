@@ -7,9 +7,9 @@ import Foundation
 /// "You vs. everyone you talk to" comparisons, and a meeting speaker vibe leaderboard.
 enum VibeAnalytics {
     /// Solo dictation carries a strong calm baseline (people speak flatter to a text cursor than
-    /// in live conversation). Calm dictations are weighted at 0.25× while expressive dictations
+    /// in live conversation). Calm dictations are weighted at 0.20× while expressive dictations
     /// keep full 1.0× weight so genuine vocal energy isn't drowned out by routine calm takes.
-    static let dictationCalmWeight: Double = 0.25
+    static let dictationCalmWeight: Double = 0.20
     /// When you also have meeting turns, solo dictations contribute at most this multiple of your
     /// meeting turn weight (with a floor of 5.0 while meetings are sparse) so high dictation volume
     /// never overwhelms live human conversations.
@@ -41,15 +41,15 @@ enum VibeAnalytics {
         }
 
         /// Weighted calmness/chill score (0–100):
-        /// Calm = 1.0, Upbeat = 0.85, Reflective = 0.65, Excited = 0.55, Heated = 0.0.
+        /// Calm = 1.00, Upbeat = 0.72, Reflective = 0.65, Excited = 0.45, Heated = 0.00.
         var chillScore: Int {
             let denom = effectiveTotal
             guard denom > 0 else { return 0 }
             let weighted =
                 effectiveWeight(for: .neutral) * 1.0
-                + effectiveWeight(for: .happy) * 0.85
+                + effectiveWeight(for: .happy) * 0.72
                 + effectiveWeight(for: .sad) * 0.65
-                + effectiveWeight(for: .surprised) * 0.55
+                + effectiveWeight(for: .surprised) * 0.45
                 + effectiveWeight(for: .angry) * 0.0
             return Int(((weighted / denom) * 100.0).rounded())
         }
@@ -149,6 +149,7 @@ enum VibeAnalytics {
         let id: String
         let displayName: String
         let meetingCount: Int
+        /// Total finalized spoken turns across shared calls (matches Voice DNA pace & questions).
         let turnCount: Int
         /// Strictly raw, unadjusted meeting-audio mood counts (`weights` is always empty).
         let distribution: MoodDistribution
@@ -158,6 +159,7 @@ enum VibeAnalytics {
         /// Your meeting-only chill score (when ≥ 2 meeting turns exist) for apples-to-apples comparison.
         let yourMeetingChillScore: Int?
 
+        var moodTurnCount: Int { distribution.total }
         var chillScore: Int { distribution.chillScore }
         var upbeatPercent: Int { distribution.upbeatEnergyScore }
         var heatedPercent: Int { Int((distribution.fraction(for: .angry) * 100).rounded()) }
@@ -389,7 +391,8 @@ enum VibeAnalytics {
         //    bias of speaking calmly to a text cursor.
         for entry in history {
             guard entry.isByMe else { continue }
-            dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date)
+            let dictSession = entry.date.map { "dict:\(dayFmt.string(from: $0))" } ?? "dict:unknown"
+            dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date, sessionId: dictSession)
             guard let mood = entry.parsedEmotion else { continue }
             if mood == .neutral, let score = entry.emotionScore, score < minNeutralConfidence { continue }
             let weight = (mood == .neutral) ? dictationCalmWeight : 1.0
@@ -414,6 +417,8 @@ enum VibeAnalytics {
 
         var accum: [String: SpeakerAccum] = [:]
         var paceBySpeaker: [String: PaceAccumulator] = [:]
+        var spokenTurnsBySpeaker: [String: Int] = [:]
+        var spokenTurnsByCall: [String: [String: Int]] = [:]
         var dnaBySpeaker: [String: VoiceDNABuilder] = [:]
         var dailyBySpeaker: [String: [String: MoodDistribution]] = [:]
         var callsBySpeaker: [String: [String: (title: String, date: Date?, turns: Int, dist: MoodDistribution)]] = [:]
@@ -429,13 +434,16 @@ enum VibeAnalytics {
             func identity(_ seg: MeetingSegment) -> (key: String, name: String, isYou: Bool) {
                 let rawResolved = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
                 let matchesSelfProfile = !normalizedYouAliases.isEmpty && normalizedYouAliases.contains(rawResolved.lowercased())
-                let isYou = seg.speakerId == "YOU" || seg.channel == .mic || youSpeakerIDs.contains(seg.speakerId) || matchesSelfProfile
+                let isYou = seg.speakerId == "YOU"
+                    || (doc.captureMode == .dualChannel && seg.channel == .mic)
+                    || youSpeakerIDs.contains(seg.speakerId)
+                    || matchesSelfProfile
                 let resolved = isYou ? "You" : rawResolved
                 let cleanName = resolved.isEmpty ? "Speaker" : resolved
                 return (isYou ? "__you__" : cleanName.lowercased(), cleanName, isYou)
             }
 
-            // Voice DNA + per-speaker pace read every finalized turn, mood-tagged or not.
+            // Voice DNA + per-speaker pace + spoken turn counts read every finalized turn, mood-tagged or not.
             var durationBySpeaker: [String: Double] = [:]
             var namedSpeakersInMeeting: Set<String> = []
             for seg in finalSegments {
@@ -443,13 +451,19 @@ enum VibeAnalytics {
                 let duration = max(0, seg.end - seg.start)
                 let durationKey = who.isYou ? "__you__" : (isUnlabeledSpeakerName(who.name) ? "id:\(seg.speakerId)" : who.key)
                 durationBySpeaker[durationKey, default: 0] += duration
-                paceBySpeaker[who.key, default: PaceAccumulator()].add(words: VoiceDNABuilder.wordCount(seg.text), seconds: duration)
+                let wc = VoiceDNABuilder.wordCount(seg.text)
+                paceBySpeaker[who.key, default: PaceAccumulator()].add(words: wc, seconds: duration)
+                if wc > 0 {
+                    spokenTurnsBySpeaker[who.key, default: 0] += 1
+                    spokenTurnsByCall[who.key, default: [:]][doc.id, default: 0] += 1
+                }
                 if who.isYou {
                     dna.addTurn(
                         text: seg.text,
                         seconds: duration,
                         at: meetingDate.map { $0.addingTimeInterval(seg.start) },
-                        includeInPace: false
+                        includeInPace: false,
+                        sessionId: "meet:\(doc.id)"
                     )
                 } else if !isUnlabeledSpeakerName(who.name) {
                     namedSpeakersInMeeting.insert(who.key)
@@ -458,7 +472,8 @@ enum VibeAnalytics {
                         text: seg.text,
                         seconds: duration,
                         at: meetingDate.map { $0.addingTimeInterval(seg.start) },
-                        includeInPace: false
+                        includeInPace: false,
+                        sessionId: "meet:\(doc.id)"
                     )
                     dnaBySpeaker[who.key] = spDNA
                 }
@@ -469,12 +484,17 @@ enum VibeAnalytics {
             }
 
             let taggedSegments = finalSegments.filter { $0.parsedEmotion != nil }
+            let audioOffset = doc.audioStartOffsetSeconds ?? 0
+            let needsMoodScan = (doc.moodScanVersion ?? 0) < MeetingTranscriptDocument.currentMoodScanVersion
+            let untaggedScannableCount = finalSegments.filter {
+                $0.parsedEmotion == nil && ($0.end - max($0.start, audioOffset)) >= 0.8
+            }.count
             if taggedSegments.isEmpty {
-                let hasScannableTurn = finalSegments.contains { ($0.end - $0.start) >= 0.8 }
-                if hasScannableTurn { untaggedMeetingCount += 1 }
+                if needsMoodScan && untaggedScannableCount > 0 { untaggedMeetingCount += 1 }
                 continue
             }
             taggedMeetingCount += 1
+            if needsMoodScan && untaggedScannableCount >= 5 { untaggedMeetingCount += 1 }
             let dayKey = meetingDate.map { dayFmt.string(from: $0) }
             let cleanTitle = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled meeting" : doc.title
 
@@ -559,12 +579,13 @@ enum VibeAnalytics {
         var profiles: [String: SpeakerProfile] = [:]
         let yourMeetingBaseline = yourMeetings.total >= 2 ? yourMeetings.chillScore : nil
         for (k, v) in accum where v.dist.total > 0 {
+            let totalSpoken = max(v.turnCount, spokenTurnsBySpeaker[k] ?? v.turnCount)
             rows.append(SpeakerVibe(
                 id: k,
                 displayName: v.displayName,
                 isYou: false,
                 meetingCount: v.meetingIDs.count,
-                turnCount: v.turnCount,
+                turnCount: totalSpoken,
                 dictationCount: 0,
                 distribution: v.dist,
                 wordsPerMinute: paceBySpeaker[k]?.wordsPerMinute
@@ -578,11 +599,12 @@ enum VibeAnalytics {
                 return DailyPoint(id: key, date: d, shortLabel: shortFmt.string(from: d), distribution: dist)
             }
             let spCalls = (callsBySpeaker[k] ?? [:]).map { (callId, info) in
-                SpeakerCallSummary(
+                let callSpoken = max(info.turns, spokenTurnsByCall[k]?[callId] ?? info.turns)
+                return SpeakerCallSummary(
                     id: callId,
                     title: info.title,
                     date: info.date,
-                    turnCount: info.turns,
+                    turnCount: callSpoken,
                     distribution: info.dist
                 )
             }.sorted { a, b in
@@ -597,7 +619,7 @@ enum VibeAnalytics {
                 id: k,
                 displayName: v.displayName,
                 meetingCount: v.meetingIDs.count,
-                turnCount: v.turnCount,
+                turnCount: totalSpoken,
                 distribution: v.dist,
                 voiceDNA: spDNA.build(),
                 timeline: spTimeline,
@@ -810,11 +832,18 @@ extension VibeAnalytics {
         private var hourCounts: [Int: Int] = [:]
         private var minutesByHour: [Int: [Int]] = [:]
         private var corpus: [[String]] = []
+        private var corpusSessions: [String] = []
         private var snippetCandidates: [(date: Date?, text: String)] = []
 
         init(calendar: Calendar) { self.calendar = calendar }
 
-        mutating func addTurn(text: String, seconds: Double?, at date: Date?, includeInPace: Bool = true) {
+        mutating func addTurn(
+            text: String,
+            seconds: Double?,
+            at date: Date?,
+            includeInPace: Bool = true,
+            sessionId: String? = nil
+        ) {
             let tokens = Self.tokens(text)
             let count = Self.wordCount(text)
             guard count > 0 else { return }
@@ -833,6 +862,7 @@ extension VibeAnalytics {
                 }
             }
             corpus.append(tokens)
+            corpusSessions.append(sessionId ?? "turn:\(turns)")
             for sentence in Self.sentences(text) {
                 snippetCandidates.append((date, sentence))
             }
@@ -874,7 +904,7 @@ extension VibeAnalytics {
                 dna.peakTimeLabel = VibeAnalytics.clockLabel(hour: peak, minute: quarter)
                 dna.peakWindowLabel = VibeAnalytics.peakWindowLabel(hour: peak)
             }
-            dna.signaturePhrases = VibeAnalytics.signaturePhrases(in: corpus)
+            dna.signaturePhrases = VibeAnalytics.signaturePhrases(in: corpus, sessions: corpusSessions)
             dna.sampleSnippets = Self.pickSnippets(snippetCandidates)
             return dna
         }
@@ -960,6 +990,13 @@ extension VibeAnalytics {
         "actually", "basically", "literally", "honestly", "probably", "definitely", "totally",
         "seriously", "obviously", "essentially", "super", "awesome", "perfect", "exactly",
         "absolutely", "anyway", "alright", "interesting", "amazing", "crazy", "insane", "solid",
+        "bro", "dude", "wait", "wild", "fair", "valid", "meanwhile",
+    ]
+
+    /// Meta/app words that should never masquerade as a person's personal catchphrases.
+    static let signatureMetaExcluded: Set<String> = [
+        "ambient", "transcript", "recording", "meeting", "meetings", "audio", "speaker", "speakers",
+        "microphone", "dictation", "voiceprint",
     ]
 
     static let signatureStopWords: Set<String> = [
@@ -988,14 +1025,17 @@ extension VibeAnalytics {
     ]
 
     /// Top 1–3 phrases/words you lean on (in ≥ 3 separate turns). Curated conversational bigrams and tics
-    /// rank above high-frequency content words; stop words and pronouns never qualify.
-    static func signaturePhrases(in corpus: [[String]], limit: Int = 3) -> [String] {
+    /// qualify from ≥ 3 turns; non-curated content words must also recur across ≥ 2 distinct sessions/days
+    /// so one-off meeting topics (like "ambient" or "plug") never masquerade as a personal catchphrase.
+    static func signaturePhrases(in corpus: [[String]], sessions: [String]? = nil, limit: Int = 3) -> [String] {
         var counts: [String: Double] = [:]
         var raw: [String: Int] = [:]
+        var distinctSessions: [String: Set<String>] = [:]
         let phraseTokens = signatureBigrams.map { $0.split(separator: " ").map(String.init) }
 
         // Counted once per turn, so one rambling take can't masquerade as a habit.
-        for tokens in corpus where !tokens.isEmpty {
+        for (idx, tokens) in corpus.enumerated() where !tokens.isEmpty {
+            let sid = (sessions != nil && idx < sessions!.count) ? sessions![idx] : "turn:\(idx)"
             var seen: Set<String> = []
             for (phrase, parts) in zip(signatureBigrams, phraseTokens) where tokens.count >= parts.count {
                 for i in 0...(tokens.count - parts.count) where Array(tokens[i..<(i + parts.count)]) == parts {
@@ -1006,14 +1046,22 @@ extension VibeAnalytics {
             for t in tokens {
                 if signatureTics.contains(t) {
                     seen.insert(t)
-                } else if t.count >= 4, !t.contains("'"), t.allSatisfy(\.isLetter), !signatureStopWords.contains(t) {
+                } else if t.count >= 4, !t.contains("'"), t.allSatisfy(\.isLetter),
+                          !signatureStopWords.contains(t), !signatureMetaExcluded.contains(t) {
                     seen.insert(t)
                 }
             }
-            for key in seen { raw[key, default: 0] += 1 }
+            for key in seen {
+                raw[key, default: 0] += 1
+                distinctSessions[key, default: []].insert(sid)
+            }
         }
 
         for (key, n) in raw where n >= 3 {
+            let isCurated = key.contains(" ") || signatureTics.contains(key)
+            if !isCurated && (distinctSessions[key]?.count ?? 0) < 2 {
+                continue
+            }
             let weight: Double
             if key.contains(" ") { weight = 1.6 } else if signatureTics.contains(key) { weight = 1.4 } else { weight = 1.0 }
             counts[key] = Double(n) * weight

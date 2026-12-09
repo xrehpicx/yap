@@ -391,8 +391,8 @@ struct AmbientSpeakerRenamePopover: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     /// Preview/test override for "is there a voice centroid to enroll from".
     var voiceprintOverride: Bool? = nil
-    /// Whether a brand-new name saves a Voice ID by default (off for Ambient, on for meetings).
-    var savesVoiceIDForNewNames = false
+    /// Always saves voice samples to the person's Voice ID when labeling them.
+    var savesVoiceIDForNewNames = true
     let onCommit: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
     /// 1-click confirm / switch of an unsure guess. Falls back to `onCommit` when nil.
     var onConfirm: ((_ name: String, _ addSampleToVoiceID: Bool) -> Void)? = nil
@@ -408,9 +408,6 @@ struct AmbientSpeakerRenamePopover: View {
     @StateObject private var clips = AmbientClipPlayer()
     @State private var name = ""
     @State private var isMe = false
-    @State private var saveVoiceID = false
-    /// Until the checkbox is touched it follows the default for whoever is being named.
-    @State private var saveTouched = false
     @State private var hasCentroid: Bool? = nil
     @FocusState private var nameFocused: Bool
 
@@ -418,7 +415,7 @@ struct AmbientSpeakerRenamePopover: View {
     private var canEnroll: Bool { hasCentroid == true }
     private var selfProfile: SpeakerVoiceprintStore.Entry? { profiles.first(where: \.isSelfProfile) }
     private var guess: SpeakerMatchSuggestion? { speaker.suggestion }
-    /// Who the checkbox currently applies to: the typed name, else the assumed one.
+    /// Who the label currently applies to: the typed name, else the assumed one.
     private var targetName: String { trimmed.isEmpty ? (guess?.assumedName ?? "") : trimmed }
 
     private func profile(named n: String) -> SpeakerVoiceprintStore.Entry? {
@@ -427,22 +424,9 @@ struct AmbientSpeakerRenamePopover: View {
 
     private func isEnrolled(_ n: String) -> Bool { profile(named: n)?.hasVoiceprint == true }
 
-    /// The Voice ID choice for `n`: the checkbox once touched, otherwise on for an enrolled
-    /// person being confirmed and `savesVoiceIDForNewNames` for anyone else.
-    private func savesVoiceID(for n: String) -> Bool {
-        guard canEnroll else { return false }
-        if saveTouched { return saveVoiceID }
-        if guess != nil, isEnrolled(n) { return true }
-        return savesVoiceIDForNewNames
-    }
-
-    private var saveBinding: Binding<Bool> {
-        Binding(
-            get: { savesVoiceID(for: targetName) },
-            set: {
-                saveVoiceID = $0
-                saveTouched = true
-            })
+    /// Labeling a speaker with a person's name always enrolls all clean voice samples from this session.
+    private func savesVoiceID(for _: String) -> Bool {
+        true
     }
 
     private var suggestions: [SpeakerVoiceprintStore.Entry] {
@@ -460,18 +444,12 @@ struct AmbientSpeakerRenamePopover: View {
     }
 
     private var footer: String {
-        guard let hasCentroid else { return "Checking for a voiceprint…" }
-        if !hasCentroid { return "Name only — no voiceprint yet" }
-        let clip = "~\(AmbientFormat.duration(max(1, speaker.seconds)))"
         let who = targetName
-        if savesVoiceID(for: who) {
-            return isEnrolled(who)
-                ? "Adds \(clip) of this voice to \(who)’s Voice ID"
-                : "Saves a Voice ID from \(clip) of speech"
+        let clip = "~\(AmbientFormat.duration(max(1, speaker.seconds)))"
+        if !who.isEmpty && isEnrolled(who) {
+            return "Adds \(clip) of turns to \(who)’s Voice ID"
         }
-        return isEnrolled(who)
-            ? "Name only. \(who)’s Voice ID stays as it is."
-            : "Name only. Yap won’t recognize this voice later."
+        return "Saves voice samples from \(clip) of speech"
     }
 
     var body: some View {
@@ -551,21 +529,17 @@ struct AmbientSpeakerRenamePopover: View {
 
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("That’s me", isOn: $isMe)
-                    .onChange(of: isMe) { _, on in
-                        if on, trimmed.isEmpty || trimmed == speaker.name, speaker.isUnnamed || guess != nil,
-                           let mine = selfProfile?.name
-                        {
-                            name = mine
-                        }
+            Toggle("That’s me", isOn: $isMe)
+                .onChange(of: isMe) { _, on in
+                    if on, trimmed.isEmpty || trimmed == speaker.name, speaker.isUnnamed || guess != nil,
+                       let mine = selfProfile?.name
+                    {
+                        name = mine
                     }
-                Toggle(isEnrolled(targetName) ? "Add sample to Voice ID" : "Save Voice ID", isOn: saveBinding)
-                    .disabled(!canEnroll)
-            }
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-            .font(.system(size: 11.5))
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.system(size: 11.5))
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(footer)

@@ -726,9 +726,16 @@ final class AppStore: ObservableObject {
                 let dir = MeetingStore.sessionDirectory(id: s.id)
                 guard !MeetingStore.isSessionLocked(dir),
                       let doc = MeetingStore.loadTranscript(in: dir),
-                      !doc.segments.isEmpty,
-                      forceRescan || !doc.segments.contains(where: { $0.parsedEmotion != nil })
+                      !doc.segments.isEmpty
                 else { continue }
+                let audioOffset = doc.audioStartOffsetSeconds ?? 0
+                let untaggedLong = doc.segments.filter {
+                    !$0.isProvisional && $0.parsedEmotion == nil && ($0.end - max($0.start, audioOffset)) >= 0.8
+                }
+                let hasAnyTag = doc.segments.contains { $0.parsedEmotion != nil }
+                let alreadyScanned = (doc.moodScanVersion ?? 0) >= MeetingTranscriptDocument.currentMoodScanVersion
+                if !forceRescan && alreadyScanned { continue }
+                guard forceRescan || (!hasAnyTag && !untaggedLong.isEmpty) || untaggedLong.count >= 5 else { continue }
                 targets.append((s.id, dir, doc))
             }
             let totalCount = targets.count
@@ -737,18 +744,42 @@ final class AppStore: ObservableObject {
                 await MainActor.run { [weak self] in
                     self?.vibeScanStatus = status
                 }
-                let rawMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: item.dir)
-                let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
+                var rawMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: item.dir)
                 let sys = MeetingStorageTier.loadChannelSamples(channel: .system, in: item.dir)
+                if rawMic.isEmpty && sys.isEmpty {
+                    rawMic = MeetingFinalizer.loadPlaybackSamples16k(in: item.dir)
+                }
+                let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
+                if mic.isEmpty && sys.isEmpty {
+                    // Audio was pruned or never written — stamp moodScanVersion so this session
+                    // never stays stuck forever in "N meetings haven't been read yet".
+                    if !MeetingStore.isSessionLocked(item.dir),
+                       var latest = MeetingStore.loadTranscript(in: item.dir),
+                       (latest.moodScanVersion ?? 0) < MeetingTranscriptDocument.currentMoodScanVersion
+                    {
+                        latest.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
+                        try? MeetingStore.saveTranscript(latest, in: item.dir)
+                    }
+                    continue
+                }
+                let audioOffset = item.doc.audioStartOffsetSeconds ?? 0
+                let segmentsToScan: [MeetingSegment] = forceRescan
+                    ? item.doc.segments
+                    : item.doc.segments.filter {
+                        !$0.isProvisional && $0.parsedEmotion == nil && ($0.end - max($0.start, audioOffset)) >= 0.8
+                    }
+                guard !segmentsToScan.isEmpty else { continue }
                 // Off-ANE so a background rescan never contends with hold-to-talk dictation.
                 let annotated = await MeetingEmotionAnalyzer.offANE.annotate(
-                    segments: item.doc.segments, mic: mic, sys: sys)
-                guard annotated != item.doc.segments, !MeetingStore.isSessionLocked(item.dir),
+                    segments: segmentsToScan, mic: mic, sys: sys, audioStartOffset: audioOffset)
+                guard !MeetingStore.isSessionLocked(item.dir),
                       let latest = MeetingStore.loadTranscript(in: item.dir)
                 else { continue }
                 // Reload right before saving and merge ONLY mood fields, so renames, pins, titles,
-                // and bookmarks made while SenseVoice ran are never overwritten.
-                let merged = MeetingEmotionMerge.mergeMood(from: annotated, into: latest)
+                // and bookmarks made while SenseVoice ran are never overwritten. Always stamp
+                // moodScanVersion even when SenseVoice leaves ambiguous/quiet turns untagged.
+                var merged = MeetingEmotionMerge.mergeMood(from: annotated, into: latest)
+                merged.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
                 if merged != latest {
                     try? MeetingStore.saveTranscript(merged, in: item.dir)
                 }

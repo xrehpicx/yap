@@ -2711,6 +2711,11 @@ private struct SpeakerVibeDetailView: View {
                                 }
                             }
                         }
+                        if profile.moodTurnCount < profile.turnCount {
+                            Text("Based on \(profile.moodTurnCount) of \(profile.turnCount) turns tagged for mood — use Scan or Rescan in Vibes to analyze the rest.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
+                        }
                     }
                 }
 

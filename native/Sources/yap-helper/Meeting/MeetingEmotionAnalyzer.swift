@@ -111,7 +111,8 @@ enum MeetingEmotionTagger {
         sys: [Float],
         sampleRate: Double = 16_000,
         minSeconds: Double = 0.8,
-        maxSeconds: Double = 25
+        maxSeconds: Double = 25,
+        audioStartOffset: Double = 0
     ) -> [Float]? {
         let source: [Float]
         switch segment.channel {
@@ -120,8 +121,8 @@ enum MeetingEmotionTagger {
         default: source = mic.isEmpty ? sys : mic
         }
         guard !source.isEmpty else { return nil }
-        var start = max(0, segment.start)
-        var end = min(Double(source.count) / sampleRate, segment.end)
+        var start = max(0, segment.start - audioStartOffset)
+        var end = min(Double(source.count) / sampleRate, segment.end - audioStartOffset)
         guard end - start >= minSeconds else { return nil }
         if end - start > maxSeconds {
             let mid = 0.5 * (start + end)
@@ -183,6 +184,7 @@ actor MeetingEmotionAnalyzer {
         segments: [MeetingSegment],
         mic: [Float],
         sys: [Float],
+        audioStartOffset: Double = 0,
         progress: (@Sendable (String) -> Void)? = nil
     ) async -> [MeetingSegment] {
         guard !segments.isEmpty, Self.isModelCached else { return segments }
@@ -199,7 +201,8 @@ actor MeetingEmotionAnalyzer {
         for i in out.indices {
             if i % 25 == 0 { progress?("Reading the room… \(i)/\(out.count) turns") }
             guard !out[i].isProvisional,
-                  let audio = MeetingEmotionTagger.audioWindow(for: out[i], mic: mic, sys: sys)
+                  let audio = MeetingEmotionTagger.audioWindow(
+                    for: out[i], mic: mic, sys: sys, audioStartOffset: audioStartOffset)
             else { continue }
             guard let result = try? await mgr.transcribeDetailed(audio: audio),
                   let tag = MeetingEmotionTagger.tag(from: result.scores.emotion)

@@ -21,12 +21,12 @@ enum VibePersonaGenerator {
     static var speakerCacheURL: URL { Paths.support.appendingPathComponent("vibe-circle-personas.json") }
 
     /// Phrases a persona must never use.
-    static let bannedPhrases = ["zen operator", "synergy", "passionate communicator"]
+    static let bannedPhrases = ["zen operator", "synergy", "passionate communicator", "ambient"]
 
     // MARK: Fingerprint
 
     /// Coarse buckets so tiny day-to-day changes don't churn the persona:
-    /// samples / 20, wpm / 10, peak hour, top phrase, chill / 5.
+    /// schema v2, samples / 20, wpm / 10, peak hour, top phrase, chill / 5.
     static func fingerprint(for report: VibeAnalytics.Report) -> String {
         let dna = report.voiceDNA
         let sampleBucket = report.totalYourSamples / 20
@@ -34,7 +34,7 @@ enum VibePersonaGenerator {
         let peak = dna.peakHour.map(String.init) ?? "-"
         let phrase = dna.signaturePhrases.first ?? "-"
         let chillBucket = report.yourChillScore / 5
-        return "s\(sampleBucket)|w\(wpmBucket)|h\(peak)|p\(phrase)|c\(chillBucket)"
+        return "v2|s\(sampleBucket)|w\(wpmBucket)|h\(peak)|p\(phrase)|c\(chillBucket)"
     }
 
     // MARK: Cache
@@ -91,7 +91,7 @@ enum VibePersonaGenerator {
 
         let complete = completer ?? { messages in await defaultCompleter(messages: messages, force: force) }
         guard let raw = await complete(messages(for: report)),
-              let parsed = parse(raw)
+              let parsed = parse(raw, forbiddenName: report.subjectName)
         else { return nil }
 
         let persona = VibePersona(
@@ -124,7 +124,7 @@ enum VibePersonaGenerator {
 
         let complete = completer ?? { messages in await defaultCompleter(messages: messages, force: force) }
         guard let raw = await complete(messages(for: report)),
-              let parsed = parse(raw)
+              let parsed = parse(raw, forbiddenName: report.subjectName)
         else { return nil }
 
         let persona = VibePersona(
@@ -153,8 +153,10 @@ enum VibePersonaGenerator {
         let system = """
         You name a person's speaking style from their voice stats. Reply with ONLY strict JSON: \
         {"title":"<2-3 vivid words>","tagline":"<1 crisp punchy sentence, max 115 chars>"}. \
-        The title is a fresh, specific persona name in Title Case. The tagline must cite one or two of the real numbers. \
-        Never use: Zen Operator, AI, synergy, passionate communicator, quotes inside values, emojis, or hashtags.
+        The title is a fresh, specific speaking-style archetype in Title Case (describe HOW they talk: \
+        pace, brevity, questions, cadence, composure — NEVER meeting topics or their proper name). \
+        The tagline must cite one or two of the real numbers. \
+        Never use: Zen Operator, Ambient, AI, synergy, passionate communicator, quotes inside values, emojis, or hashtags.
         """
         return [
             ["role": "system", "content": system],
@@ -165,8 +167,8 @@ enum VibePersonaGenerator {
     static func userPrompt(for report: VibeAnalytics.Report) -> String {
         let dna = report.voiceDNA
         var lines: [String] = []
-        if let name = report.subjectName, !name.isEmpty {
-            lines.append("Speaker: \(name) (from meeting audio)")
+        if report.isPersonProfile {
+            lines.append("Context: meeting participant (voice stats from meeting audio only)")
         }
         if let wpm = dna.wordsPerMinute { lines.append("Pace: \(wpm) words per minute") }
         if let n = dna.avgWordsPerTurn { lines.append("Words per turn: \(n)") }
@@ -191,7 +193,7 @@ enum VibePersonaGenerator {
     // MARK: Parse
 
     /// Extracts and validates `{"title","tagline"}` from a model reply (tolerates ``` fences and chatter).
-    static func parse(_ raw: String) -> (title: String, tagline: String)? {
+    static func parse(_ raw: String, forbiddenName: String? = nil) -> (title: String, tagline: String)? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         text = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
         guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close else { return nil }
@@ -215,6 +217,12 @@ enum VibePersonaGenerator {
         if bannedPhrases.contains(where: { lowered.contains($0) }) { return nil }
         let words = Set(lowered.split { !$0.isLetter }.map(String.init))
         if words.contains("ai") { return nil }
+        if let forbidden = forbiddenName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           forbidden.count >= 2
+        {
+            let titleTokens = Set(title.lowercased().split { !$0.isLetter }.map(String.init))
+            if titleTokens.contains(forbidden) { return nil }
+        }
         return (title, tagline)
     }
 }

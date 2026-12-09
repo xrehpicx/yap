@@ -156,6 +156,45 @@ final class VibePersonaGeneratorTests: XCTestCase {
         let n = await calls.value
         XCTAssertEqual(n, 0)
     }
+
+    func testRejectsSpeakerProperNameAndAmbientAndOmitsNameFromPrompt() {
+        // Banned "ambient" and speaker proper name in title are rejected.
+        XCTAssertNil(VibePersonaGenerator.parse(
+            #"{"title":"Pooja Ambient","tagline":"157 wpm crisp bursts across three calls."}"#,
+            forbiddenName: "Pooja"
+        ))
+        XCTAssertNil(VibePersonaGenerator.parse(
+            #"{"title":"Pooja Sprinter","tagline":"157 wpm crisp bursts across three calls."}"#,
+            forbiddenName: "Pooja"
+        ))
+        XCTAssertNil(VibePersonaGenerator.parse(
+            #"{"title":"Ambient Closer","tagline":"157 wpm crisp bursts across three calls."}"#
+        ))
+        let clean = VibePersonaGenerator.parse(
+            #"{"title":"Crisp Inquirer","tagline":"157 wpm with 24% questions and 6-word bursts."}"#,
+            forbiddenName: "Pooja"
+        )
+        XCTAssertEqual(clean?.title, "Crisp Inquirer")
+
+        // Fingerprint carries v2 schema prefix and person prompt does NOT leak the speaker's proper name.
+        let meeting = MeetingTranscriptDocument(
+            id: "m1", title: "Ambient — Today", createdAt: "2026-12-09T12:15:00Z",
+            status: .completed, captureMode: .singleMic, languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "S0", displayName: "Pooja", isYou: false)],
+            segments: [
+                MeetingSegment(speakerId: "S0", speakerLabel: "Pooja", start: 0, end: 4, text: "Should we check the build again?", channel: .mic, emotion: "neutral", emotionScore: 0.9),
+            ],
+            isAmbient: true
+        )
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let full = VibeAnalytics.buildReport(history: [], meetings: [meeting], now: now, calendar: utc)
+        let spReport = full.speakerProfile(for: "pooja")!.asReport()
+        XCTAssertTrue(VibePersonaGenerator.fingerprint(for: spReport).hasPrefix("v2|"))
+        let userPrompt = VibePersonaGenerator.userPrompt(for: spReport)
+        XCTAssertFalse(userPrompt.contains("Pooja"), "speaker proper name should not be passed into persona prompt: \(userPrompt)")
+        XCTAssertTrue(userPrompt.contains("meeting participant"), userPrompt)
+    }
 }
 
 private actor Counter {

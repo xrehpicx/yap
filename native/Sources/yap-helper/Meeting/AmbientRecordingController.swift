@@ -1927,7 +1927,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         if !guessable.isEmpty {
             let matches = SpeakerVoiceprintStore.matchDetailed(
-                embeddings: guessable, against: enrolled, sensitivity: plan.sensitivity)
+                embeddings: guessable, against: enrolled, sensitivity: plan.sensitivity,
+                allowDuplicateUnsureSuggestions: true)
             let confident = MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),

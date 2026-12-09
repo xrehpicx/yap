@@ -454,16 +454,16 @@ final class VibeAnalyticsTests: XCTestCase {
 
     func testCalmDictationsAreDiscountedSoExpressiveTakesSurface() {
         // 20 calm solo dictations + 4 heated dictations:
-        // Unadjusted would be 20/24 = 83% chill; discounting calm solo dictations (0.25×)
-        // yields 5 calm vs 4 heated = 56% chill while keeping raw count at 24.
+        // Unadjusted would be 20/24 = 83% chill; discounting calm solo dictations (0.20×)
+        // yields 4 calm vs 4 heated = 50% chill while keeping raw count at 24.
         let calm = (0..<20).map { _ in take("Routine note", seconds: 2, mood: "neutral") }
         let heated = (0..<4).map { _ in take("This broke again!", seconds: 2, mood: "angry") }
         let report = VibeAnalytics.buildReport(history: calm + heated, meetings: [], now: dnaNow, calendar: utc)
 
         XCTAssertEqual(report.yourDictations.total, 24)
         XCTAssertEqual(report.yourDictations.count(for: .neutral), 20)
-        XCTAssertEqual(report.yourDictations.chillScore, 56)
-        XCTAssertEqual(report.yourChillScore, 56)
+        XCTAssertEqual(report.yourDictations.chillScore, 50)
+        XCTAssertEqual(report.yourChillScore, 50)
     }
 
     func testHeavyCalmDictationVolumeDoesNotSwampMeetingsOrBiasCircleComparison() {
@@ -563,11 +563,11 @@ final class VibeAnalyticsTests: XCTestCase {
         let report = VibeAnalytics.buildReport(history: [], meetings: [m1, m2], now: dnaNow, calendar: utc)
         let profile = try XCTUnwrap(report.speakerProfile(for: "mayank"))
 
-        // Strictly raw, unadjusted meeting audio (weights empty: 2 calm + 1 happy = (2 + 0.85)/3 = 95%).
+        // Strictly raw, unadjusted meeting audio (weights empty: 2 calm + 1 happy = (2 + 0.72)/3 = 91%).
         XCTAssertTrue(profile.distribution.weights.isEmpty)
         XCTAssertEqual(profile.turnCount, 3)
         XCTAssertEqual(profile.meetingCount, 2)
-        XCTAssertEqual(profile.chillScore, 95)
+        XCTAssertEqual(profile.chillScore, 91)
 
         // Full Voice DNA built from Mayank's meeting turns (30 s / 50 s total = 60% airtime).
         XCTAssertEqual(profile.voiceDNA.meetingTalkSharePercent, 60)
@@ -579,14 +579,95 @@ final class VibeAnalyticsTests: XCTestCase {
         // Calls list ordered newest first.
         XCTAssertEqual(profile.meetings.map(\.id), ["call-2", "call-1"])
         XCTAssertEqual(profile.yourMeetingChillScore, 100)
-        XCTAssertEqual(profile.comparisonToYou?.delta, -5)
+        XCTAssertEqual(profile.comparisonToYou?.delta, -9)
 
         // Converts cleanly to a person-scoped Report for share cards & local LLM personas.
         let asReport = profile.asReport()
         XCTAssertTrue(asReport.isPersonProfile)
         XCTAssertEqual(asReport.subjectName, "Mayank")
-        XCTAssertEqual(asReport.yourChillScore, 95)
+        XCTAssertEqual(asReport.yourChillScore, 91)
         XCTAssertEqual(asReport.yourDictations.total, 0)
-        XCTAssertEqual(asReport.subjectVsYouDelta, -5)
+        XCTAssertEqual(asReport.subjectVsYouDelta, -9)
+    }
+
+    func testSignaturePhrasesBlockSingleMeetingTopicsAndMetaWordsWhileKeepingVerbalTics() {
+        let singleSessionLines = [
+            "Bro check the ambient plug right now",
+            "Wait bro the ambient plug works great",
+            "Bro unplug the ambient plug again",
+            "The ambient recording transcript looks clean",
+        ]
+        let corpus = singleSessionLines.map { VibeAnalytics.VoiceDNABuilder.tokens($0) }
+        let sameSession = Array(repeating: "meet:1", count: corpus.count)
+
+        let phrases = VibeAnalytics.signaturePhrases(in: corpus, sessions: sameSession)
+        XCTAssertTrue(phrases.contains("bro"), "curated verbal tic should qualify within one session: \(phrases)")
+        XCTAssertFalse(phrases.contains("ambient"), "meta word must never appear: \(phrases)")
+        XCTAssertFalse(phrases.contains("plug"), "single-session topic word must not masquerade as catchphrase: \(phrases)")
+
+        // Same content word across >= 2 distinct sessions DOES qualify.
+        let crossSessions = ["meet:1", "meet:1", "meet:2", "meet:2"]
+        let multi = VibeAnalytics.signaturePhrases(in: corpus, sessions: crossSessions)
+        XCTAssertTrue(multi.contains("plug"), "word recurring across distinct sessions qualifies: \(multi)")
+        XCTAssertFalse(multi.contains("ambient"), "meta-excluded word still blocked across sessions: \(multi)")
+    }
+
+    func testSpeakerProfileTurnCountMatchesSpokenTurnsAndDetectsPartiallyTaggedMeetings() throws {
+        // 10 spoken turns by Pooja in one Ambient session, only 2 have mood tags ->
+        // turnCount must be 10 (consistent with Voice DNA), moodTurnCount must be 2,
+        // and the session must be flagged as needing mood backfill (>= 5 untagged >= 0.8s turns).
+        var segments: [MeetingSegment] = []
+        for i in 0..<10 {
+            let t = Double(i * 4)
+            segments.append(MeetingSegment(
+                speakerId: "S0",
+                speakerLabel: "Pooja",
+                start: t,
+                end: t + 2.5,
+                text: i < 3 ? "Did we check this already?" : "Looks good to me right now",
+                channel: .mic,
+                emotion: i < 2 ? "neutral" : nil,
+                emotionScore: i < 2 ? 0.9 : nil
+            ))
+        }
+        let meeting = MeetingTranscriptDocument(
+            id: "partial-ambient",
+            title: "Ambient — Today, 12:12 PM",
+            createdAt: "2026-12-09T12:12:00Z",
+            status: .completed,
+            captureMode: .singleMic,
+            languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "S0", displayName: "Pooja", isYou: false)],
+            segments: segments,
+            isAmbient: true
+        )
+        let report = VibeAnalytics.buildReport(history: [], meetings: [meeting], now: dnaNow, calendar: utc)
+        XCTAssertEqual(report.untaggedMeetingCount, 1, "partially tagged session with 8 untagged >=0.8s turns needs scan")
+
+        let pooja = try XCTUnwrap(report.speakerProfile(for: "pooja"))
+        XCTAssertEqual(pooja.turnCount, 10)
+        XCTAssertEqual(pooja.moodTurnCount, 2)
+        XCTAssertEqual(pooja.voiceDNA.questionRatePercent, 30)
+        XCTAssertEqual(report.speakers.first { $0.displayName == "Pooja" }?.turnCount, 10)
+
+        // Once moodScanVersion is stamped, the session never stays stuck in "hasn't been read yet"
+        // even if SenseVoice left ambiguous/quiet turns untagged.
+        var scanned = meeting
+        scanned.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
+        let scannedReport = VibeAnalytics.buildReport(history: [], meetings: [scanned], now: dnaNow, calendar: utc)
+        XCTAssertEqual(scannedReport.untaggedMeetingCount, 0)
+
+        // Offset Ambient sessions ignore turns before audioStartOffsetSeconds and slice audio at seg - offset.
+        var offsetDoc = meeting
+        offsetDoc.audioStartOffsetSeconds = 100.0
+        let offsetReport = VibeAnalytics.buildReport(history: [], meetings: [offsetDoc], now: dnaNow, calendar: utc)
+        XCTAssertEqual(offsetReport.untaggedMeetingCount, 0, "turns before audioStartOffsetSeconds have no audio to scan")
+
+        let tailAudio = [Float](repeating: 0.2, count: 16_000 * 10) // 10s starting at t = 100s
+        let lateSeg = MeetingSegment(speakerId: "S0", speakerLabel: "Pooja", start: 102, end: 105, text: "Late turn", channel: .mic)
+        let window = MeetingEmotionTagger.audioWindow(for: lateSeg, mic: tailAudio, sys: [], audioStartOffset: 100)
+        XCTAssertEqual(window?.count, 16_000 * 3)
+        let earlySeg = MeetingSegment(speakerId: "S0", speakerLabel: "Pooja", start: 10, end: 14, text: "Pruned turn", channel: .mic)
+        XCTAssertNil(MeetingEmotionTagger.audioWindow(for: earlySeg, mic: tailAudio, sys: [], audioStartOffset: 100))
     }
 }
