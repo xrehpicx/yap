@@ -588,6 +588,13 @@ actor Transcriber {
         return (try? lab.speculativeFinish())?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Committed live transcript decoded so far (O(1), zero inference), used to warm the local
+    /// LLM's draft hint while the user is still speaking long utterances.
+    func committedStreamingText(generation: UInt64) -> String? {
+        guard activeStreamingGeneration == generation, let lab else { return nil }
+        return lab.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func finishStreaming(generation: UInt64) async throws -> Transcript {
         if let lab {
             guard activeStreamingGeneration == generation else { throw CancellationError() }
@@ -1166,7 +1173,11 @@ enum Dictation {
         from transcript: String, format: Bool, localPolish: Bool = false, useFDT: Bool = true,
         screen: ScreenVocabulary?, bundleIdentifier: String? = nil, inlineCode: Bool? = nil,
         learned: LearnedRules? = nil, acoustic: [String: Float] = [:], itn: Bool = false,
-        voiceCommands: [VoiceCommandRule] = []
+        voiceCommands: [VoiceCommandRule] = [],
+        llmPriority: String? = nil,
+        llmGroup: String? = nil,
+        llmSeq: Int? = nil,
+        llmDraftHint: String? = nil
     ) async -> Output {
         // Peel any trailing enabled voice command BEFORE deterministic formatting, neural disfluency
         // cleanup, and local LLM polishing so neither Formatter ("text message, send message") nor
@@ -1189,7 +1200,9 @@ enum Dictation {
             trace.rawBeforePolish = text
             let style = DictationStyle.forApp(bundleIdentifier: bundleIdentifier)
             let hints = processed.learned.hints.map { (heard: $0.heard, intended: $0.intended) }
-            let polished = await DictationRewriter.polish(text, style: style, formattingRaw: !format, hints: hints)
+            let polished = await DictationRewriter.polish(
+                text, style: style, formattingRaw: !format, hints: hints,
+                priority: llmPriority, requestGroup: llmGroup, requestSeq: llmSeq, draftHint: llmDraftHint)
             if polished != text {
                 text = wantsInlineCode
                     ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])

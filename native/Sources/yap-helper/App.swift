@@ -31,14 +31,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let minimumTail: TimeInterval = 0.05
     /// Continuous silence required before adaptive VAD finishes early (between `minimumTail` and `tail`).
     private static let adaptiveSilenceThreshold: TimeInterval = 0.10
-    /// Held silence (sample-clock) after which speculative pre-flush runs (matches `adaptiveSilenceThreshold`
-    /// so every launched speculative pass is immediately eligible for `canAccept`, with zero wasted passes).
+    /// Early held-silence trigger (sample-clock) for launching speculative ASR + decoupled LLM
+    /// polish while the hotkey is still held. Starting at 40 ms lets both ASR (~15 ms) and warm
+    /// prompt-lookup LLM (~35–50 ms) finish BEFORE the typical 100–130 ms key-up.
+    static let speculateTriggerSilence: TimeInterval = 0.04
+    /// Held silence (sample-clock) required before a speculative result can be accepted at key-up.
     static let speculateAfterSilence: TimeInterval = adaptiveSilenceThreshold
     /// Maximum audio duration (seconds) eligible for single-pass offline speculative pre-transcription.
     static let offlineSpeculateMaxSeconds: TimeInterval = 15.0
-    /// Re-speculate whenever this much additional quiet audio arrives after the last speculation,
-    /// ensuring `coveredEndSeconds` stays within `<= 100 ms` of `totalSeconds` at key-up.
-    static let speculateRefreshInterval: TimeInterval = 0.10
+    /// Re-check ASR whenever this much additional quiet audio arrives after the last speculation;
+    /// if the raw transcript is unchanged, advances `coveredEndSeconds` in O(1) without re-running the LLM.
+    static let speculateRefreshInterval: TimeInterval = 0.06
+    /// Maximum un-examined trailing silence allowed at key-up for `SpeculationBox.canAccept`.
+    static let maxSpeculationUncoveredSeconds: TimeInterval = 0.10
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -87,7 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
     /// Immutable snapshot of active learned rules, rebuilt only when `learned.json` changes.
-    private var learnedRules = LearnedRules.empty
+    private var learnedRules = LearnedRules.empty {
+        didSet { learnedRulesVersion &+= 1 }
+    }
+    private var learnedRulesVersion = 0
     private let learnedPersistence = LearnedPersistence()
     private var transcriber: Transcriber!
     private var dictationSpanStartUptime: TimeInterval?
@@ -136,7 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var handsFreeLimitWork: DispatchWorkItem?
     /// Counts takes, so a vocabulary prepared for an old take is not used for a new one.
     private var take = 0
-    private var screenVocabulary: ScreenVocabulary?
+    private var screenVocabulary: ScreenVocabulary? {
+        didSet { screenVocabBox.set(screenVocabulary) }
+    }
+    private let screenVocabBox = ScreenVocabularyBox()
+    /// Decoupled single-flight polisher shared by pre-key-up speculation and post-key-up fallback.
+    private let polisher = SpeculativePolisher()
+    /// Immutable settings snapshot captured once at `keyDown` for the streaming feed loop.
+    private var activeTakeContext: TakePolishContext?
     /// Ordered live audio stream fed to streaming ASR engines while the hotkey is held.
     private var streamingContinuation: AsyncStream<([Float], Double)>.Continuation?
     private var streamingFeedTask: Task<Void, Never>?
@@ -1615,10 +1630,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         activeStreamingTakeID = takeID
         streamingTranscriber = isStreamingModel ? transcriber : nil
 
+        // Capture immutable take settings ONCE on the main thread so the audio feed loop never
+        // stalls on `MainActor.run` hops while feeding chunks to Parakeet or launching speculation.
+        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let takeContext = TakePolishContext(
+            take: self.take,
+            format: self.config.format,
+            localPolish: self.config.localPolish,
+            enableITN: self.config.enableITN,
+            bundleIdentifier: frontBundleID,
+            inlineCode: ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID),
+            learned: self.learnedRules,
+            learnedVersion: self.learnedRulesVersion,
+            voiceCommands: self.config.voiceCommandsEnabled ? self.config.voiceCommands : [])
+        self.activeTakeContext = takeContext
+        let polisher = self.polisher
+        let screenBox = self.screenVocabBox
+        let speculation = self.speculation
+
         // Chain strictly onto `previousTask` so any prior take's cancel/feed finishes before
         // `beginStreaming(generation:)` resets the engine — eliminating cancel/begin races.
         streamingFeedTask = Task.detached(priority: .userInitiated) {
             await previousTask?.value
+            await polisher.beginTake(takeID)
             if let previousTranscriber, previousTranscriber !== transcriber, let previousTakeID {
                 await previousTranscriber.cancelStreaming(generation: previousTakeID)
             }
@@ -1626,39 +1660,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard await transcriber.beginStreaming(generation: takeID) else { return }
             }
             var fedEndSeconds: Double = 0
+            var lastSpecLoudEnd: Double = -1
             for await (mono, rate) in stream {
                 fedEndSeconds += Double(mono.count) / max(1, rate)
                 if isStreamingModel {
                     await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
                 }
                 guard Transcriber.labSpeculate else { continue }
-                // Sample-clock speculative pre-flush: trigger ONLY once ingested quiet audio meets
-                // `speculateStopSilence` (so every launched pass can actually pass `canAccept`), and
-                // stop immediately once key-up seals speculation for this take.
                 let timeline = self.recorder.captureTimeline
                 guard timeline.heard, timeline.noiseFloorReady else { continue }
                 let covered = isStreamingModel ? fedEndSeconds : timeline.totalSeconds
-                let stopSilence = Self.speculateAfterSilence + (self.recorder.isLowLatencyActive ? 0 : self.recorder.captureLatencySeconds)
-                guard covered - timeline.loudEndSeconds >= stopSilence else { continue }
+                let captureLatency = self.recorder.isLowLatencyActive ? 0 : self.recorder.captureLatencySeconds
+                let triggerSilence = Self.speculateTriggerSilence + captureLatency
+                let stopSilence = Self.speculateAfterSilence + captureLatency
+
+                // If speech resumed after a micro-pause, cancel any in-flight stale speculative
+                // LLM call immediately so the GPU is 100% free when the speaker truly finishes.
+                if lastSpecLoudEnd >= 0, timeline.loudEndSeconds > lastSpecLoudEnd + 1e-6 {
+                    lastSpecLoudEnd = -1
+                    await polisher.cancelInFlightSpeculative()
+                }
+
+                // Mid-speech warming: while the user is actively talking in a longer take with local
+                // LLM polish enabled, periodically warm the LLM on committed streaming text so GPU
+                // clocks stay hot and `draftHint` is already seeded when speech ends.
+                if isStreamingModel, takeContext.localPolish, covered - timeline.loudEndSeconds < triggerSilence {
+                    if let committed = await transcriber.committedStreamingText(generation: takeID), !committed.isEmpty {
+                        let screenSnap = screenBox.snapshot()
+                        await polisher.warmMidSpeech(
+                            takeID: takeID, committedText: committed, context: takeContext,
+                            screen: screenSnap.vocab, screenVersion: screenSnap.version)
+                    }
+                    continue
+                }
+
+                // Sample-clock speculative pre-flush: starts early at `triggerSilence` (~40 ms) so
+                // ASR (~15 ms) + decoupled warm MLX LLM (~35–50 ms) finish BEFORE key-up (~130 ms).
+                guard covered - timeline.loudEndSeconds >= triggerSilence else { continue }
                 if !isStreamingModel && covered > Self.offlineSpeculateMaxSeconds { continue }
-                guard self.speculation.shouldAttempt(
+                guard speculation.shouldAttempt(
                     take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: covered,
                     refreshInterval: Self.speculateRefreshInterval)
                 else { continue }
+                lastSpecLoudEnd = timeline.loudEndSeconds
 
                 let t0 = Date()
-                let (shouldFormat, shouldPolish, screen, frontBundleID, shouldITN) = await MainActor.run {
-                    (
-                        self.config.format, self.config.localPolish, self.screenVocabulary,
-                        NSWorkspace.shared.frontmostApplication?.bundleIdentifier, self.config.enableITN
-                    )
-                }
+                let screenSnap = screenBox.snapshot()
                 let raw: String
                 let actualCoveredEnd: Double
                 var acoustic: [String: Float] = [:]
                 if isStreamingModel {
                     guard let specRaw = await transcriber.speculate(generation: takeID) else {
-                        self.speculation.fail(take: takeID)
+                        speculation.fail(take: takeID)
                         continue
                     }
                     raw = specRaw
@@ -1666,60 +1719,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 } else {
                     let snap = self.recorder.snapshotRaw()
                     guard snap.endSeconds <= Self.offlineSpeculateMaxSeconds else {
-                        self.speculation.fail(take: takeID)
+                        speculation.fail(take: takeID)
                         continue
                     }
                     let samples16k = Recorder.resample(snap.segments)
                     guard !samples16k.isEmpty,
-                        let transcript = try? await transcriber.transcribe(samples16k, plan: screen?.plan)
+                        let transcript = try? await transcriber.transcribe(samples16k, plan: screenSnap.vocab?.plan)
                     else {
-                        self.speculation.fail(take: takeID)
+                        speculation.fail(take: takeID)
                         continue
                     }
                     raw = transcript.text
                     acoustic = transcript.acoustic
                     actualCoveredEnd = snap.endSeconds
                 }
-                let inline = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                let (learned, activeVoiceCommands) = await MainActor.run {
-                    (self.learnedRules, self.config.voiceCommandsEnabled ? self.config.voiceCommands : [])
-                }
-                let output = await Dictation.finalizeDetailed(
-                    from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
-                    bundleIdentifier: frontBundleID, inlineCode: inline, learned: learned, acoustic: acoustic,
-                    itn: shouldITN, voiceCommands: activeVoiceCommands)
-                let text = output.text
-                self.speculation.store(
-                    take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: actualCoveredEnd,
-                    raw: raw, text: text, ms: Self.milliseconds(since: t0), trace: output.trace)
-                // Stage the speculative text on the clipboard only when it already satisfies the
-                // sample-clock acceptance invariant (hold-to-talk only), so key-up is a bare ⌘V.
-                let postTimeline = self.recorder.captureTimeline
-                if let latest = self.speculation.result(take: takeID),
-                    SpeculationBox.canAccept(
-                        spec: latest, take: takeID, timeline: postTimeline,
-                        stopSilenceSeconds: stopSilence,
-                        maxUncoveredSeconds: Self.speculateRefreshInterval)
+
+                let asrElapsedMs = Self.milliseconds(since: t0)
+                let loudEndAtSpec = timeline.loudEndSeconds
+
+                // Coverage extension by ASR equality: if silence continued and ASR confirmed the
+                // exact same `raw` text (under the same screen vocabulary), advance `coveredEnd`
+                // without re-running the LLM so long LLM calls NEVER invalidate valid coverage!
+                if speculation.extendCoverageIfUnchanged(
+                    take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
+                    raw: raw, screenVersion: screenSnap.version)
                 {
-                    await MainActor.run {
-                        guard case .recording(_, handsFree: false) = self.phase,
-                            self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
-                        else { return }
-                        let resolved = self.resolveDeliveryPayload(
-                            formatted: text, targetFocus: prepared.targetSnapshot, screen: screen)
-                        guard !resolved.text.isEmpty else { return }
-                        Inserter.preArm(
-                            resolved.text,
-                            prepared: prepared,
-                            config: self.config,
-                            pressReturn: resolved.postAction?.action.suppressesTrailingSpace ?? false,
-                            preformattedPasteText: resolved.pasteText)
+                    if let latest = speculation.result(take: takeID),
+                        SpeculationBox.canAccept(
+                            spec: latest, take: takeID, timeline: self.recorder.captureTimeline,
+                            stopSilenceSeconds: stopSilence,
+                            maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds)
+                    {
+                        self.preArmSpeculativeText(
+                            latest.text, takeID: takeID, screen: screenSnap.vocab)
+                    }
+                    continue
+                }
+
+                // Decoupled polish: hand `raw` to `SpeculativePolisher` without awaiting it inside
+                // the audio feed loop so `fedEndSeconds` keeps advancing smoothly!
+                speculation.recordPendingASR(
+                    take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
+                    raw: raw, screenVersion: screenSnap.version)
+                let polishKey = PolishRequestKey(
+                    takeID: takeID, raw: raw, context: takeContext, screenVersion: screenSnap.version)
+                await polisher.submitSpeculative(
+                    key: polishKey, acoustic: acoustic, context: takeContext, screen: screenSnap.vocab
+                ) { [weak self] completedKey, entry in
+                    guard let self else { return }
+                    self.speculation.storePolish(
+                        take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
+                        raw: completedKey.raw, text: entry.output.text,
+                        ms: asrElapsedMs + entry.elapsedMs, trace: entry.output.trace,
+                        screenVersion: completedKey.screenVersion)
+                    let postTimeline = self.recorder.captureTimeline
+                    // Pre-arm clipboard as soon as polish finishes and speech hasn't resumed (even
+                    // if `Q` evidence is still completing), so key-up is a bare 0.06 ms Cmd+V!
+                    if let latest = self.speculation.result(take: takeID),
+                        latest.raw == completedKey.raw,
+                        postTimeline.loudEndSeconds <= latest.loudEndAtSpec + 1e-6
+                    {
+                        self.preArmSpeculativeText(
+                            entry.output.text, takeID: takeID, screen: screenSnap.vocab)
                     }
                 }
             }
         }
         recorder.setChunkHandler { mono, rate in
             continuation.yield((mono, rate))
+        }
+    }
+
+    private func preArmSpeculativeText(_ text: String, takeID: UInt64, screen: ScreenVocabulary?) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard case .recording(_, handsFree: false) = self.phase,
+                self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
+            else { return }
+            let resolved = self.resolveDeliveryPayload(
+                formatted: text, targetFocus: prepared.targetSnapshot, screen: screen)
+            guard !resolved.text.isEmpty else { return }
+            Inserter.preArm(
+                resolved.text,
+                prepared: prepared,
+                config: self.config,
+                pressReturn: resolved.postAction?.action.suppressesTrailingSpace ?? false,
+                preformattedPasteText: resolved.pasteText)
         }
     }
 
@@ -1747,7 +1833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Adaptive VAD tail: always waits at least `minimumTail` (50 ms) so in-flight hardware
-    /// audio buffers flush into `Recorder`, then polls in 15 ms steps until `adaptiveSilenceThreshold`
+    /// audio buffers flush into `Recorder`, then polls in 5 ms steps until `adaptiveSilenceThreshold`
     /// (100 ms) of continuous silence has been observed, capped at `tail` (150 ms).
     private func waitForAdaptiveTail(earliest: Date, deadline: Date, completion: @escaping () -> Void) {
         let now = Date()
@@ -1756,12 +1842,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return
         }
         let remaining = deadline.timeIntervalSince(now)
-        guard remaining > 0.005 else {
+        guard remaining > 0.003 else {
             completion()
             return
         }
         let untilEarliest = earliest.timeIntervalSince(now)
-        let step = untilEarliest > 0.005 ? min(untilEarliest, remaining) : min(0.015, remaining)
+        let step = untilEarliest > 0.003 ? min(untilEarliest, remaining) : min(0.005, remaining)
         DispatchQueue.main.asyncAfter(deadline: .now() + step) { [weak self] in
             guard let self else { return }
             self.waitForAdaptiveTail(earliest: earliest, deadline: deadline, completion: completion)
@@ -1818,18 +1904,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return Inserter.captureFocusSnapshot()
         }
 
-        let requiredStopSilence = Self.adaptiveSilenceThreshold + (lowLatencyAudio ? 0 : recorder.captureLatencySeconds)
+        let captureLatency = lowLatencyAudio ? 0 : recorder.captureLatencySeconds
+        let requiredStopSilence = Self.adaptiveSilenceThreshold + captureLatency
+        let currentScreenSnap = screenVocabBox.snapshot()
+        let currentFrontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let contextMatchesKeyDown = activeTakeContext == nil || activeTakeContext?.bundleIdentifier == currentFrontBundleID
 
-        // Sample-clock speculative fast path (for both streaming and <=15s offline models):
-        // accept BEFORE flashing `.transcribing` HUD or tearing down audio ONLY when the
-        // sample-indexed invariant proves the engine saw every loud sample + full stop silence.
-        if Transcriber.labSpeculate, let takeID = capturedStreamTakeID {
+        // Fast Path 1: 0 ms Instant Speculative Hit!
+        // Accepts BEFORE flashing `.transcribing` HUD, logging, or tearing down audio ONLY when:
+        // - sample-indexed invariant proves ASR saw every loud sample + full stop silence,
+        // - screen vocabulary & frontmost app match what the polish was computed against.
+        if Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
             if let spec = speculation.result(take: takeID),
+                spec.screenVersion == currentScreenSnap.version,
                 SpeculationBox.canAccept(
                     spec: spec, take: takeID, timeline: timeline,
                     stopSilenceSeconds: requiredStopSilence,
-                    maxUncoveredSeconds: Self.speculateRefreshInterval)
+                    maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds)
             {
                 speculation.seal(take: takeID)
                 deliverSpeculation(
@@ -1938,16 +2030,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         // Decide Markdown inline-code eligibility against the actual delivery app, not a stale start app.
                         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                         let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                        // Run formatting, neural inference, and optional local AI polish off the main actor.
+                        // Run formatting, neural inference, and optional local AI polish through the
+                        // shared single-flight `SpeculativePolisher`: if speculation already computed
+                        // or is computing this exact `(raw, context)` key, reuses it in 0 ms!
                         let formatStart = Date()
                         let acoustic = transcript.acoustic
                         let activeVoiceCommands = self.config.voiceCommandsEnabled ? self.config.voiceCommands : []
-                        let output = await Task.detached(priority: .userInitiated) {
-                            await Dictation.finalizeDetailed(
-                                from: raw, format: shouldFormat, localPolish: shouldPolish, screen: screen,
-                                bundleIdentifier: frontBundleID, inlineCode: wantsInlineCode, learned: learned,
-                                acoustic: acoustic, itn: shouldITN, voiceCommands: activeVoiceCommands)
-                        }.value
+                        let finalTakeID = capturedStreamTakeID ?? (self.streamingTakeID &+ 1)
+                        let finalScreenSnap = self.screenVocabBox.snapshot()
+                        let finalContext = TakePolishContext(
+                            take: thisTake,
+                            format: shouldFormat,
+                            localPolish: shouldPolish,
+                            enableITN: shouldITN,
+                            bundleIdentifier: frontBundleID,
+                            inlineCode: wantsInlineCode,
+                            learned: learned,
+                            learnedVersion: self.learnedRulesVersion,
+                            voiceCommands: activeVoiceCommands)
+                        let finalKey = PolishRequestKey(
+                            takeID: finalTakeID, raw: raw, context: finalContext,
+                            screenVersion: finalScreenSnap.version)
+                        let polisher = self.polisher
+                        let entry = await polisher.resolveFinal(
+                            key: finalKey, acoustic: acoustic, context: finalContext, screen: screen)
+                        let output = entry.output
                         let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
@@ -1988,50 +2095,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
-        if Transcriber.labSpeculate, let takeID = capturedStreamTakeID {
+        if Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
-            // Seal speculation for this take immediately so the feed loop launches zero post-key-up passes,
-            // while still joining an already in-flight pass ONLY if its coverage can satisfy `canAccept`.
-            speculation.seal(take: takeID)
+            // Fast Path 2: Fine-grained join / evidence wait.
+            // If an ASR+polish pass is already in flight OR already finished waiting only for the
+            // remaining `Q - S` ms of quiet evidence (e.g. user released at 60 ms silence while
+            // speculation started at 40 ms), wait finely (2 ms steps) instead of falling through
+            // to `normalPath`'s full tail + re-flush! Abort immediately if `loudEnd` advances.
             if timeline.heard, timeline.noiseFloorReady,
-                speculation.canJoinPending(take: takeID, timeline: timeline, stopSilenceSeconds: requiredStopSilence)
+                let anchorLoudEnd = speculation.joinableLoudEnd(take: takeID, timeline: timeline)
             {
+                let joinTimeout: TimeInterval = config.localPolish ? 0.22 : 0.12
                 Task { @MainActor [self] in
-                    let joined = await speculation.wait(take: takeID, timeout: 0.08)
-                    let postTimeline = self.recorder.captureTimeline
-                    if let spec = joined, self.take == thisTake,
-                        SpeculationBox.canAccept(
-                            spec: spec, take: takeID, timeline: postTimeline,
-                            stopSilenceSeconds: requiredStopSilence,
-                            maxUncoveredSeconds: Self.speculateRefreshInterval)
-                    {
-                        self.deliverSpeculation(
-                            spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
-                            streamTranscriber: capturedStreamTranscriber, joined: true,
-                            modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
-                            handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
-                    } else {
-                        normalPath()
+                    let deadline = ProcessInfo.processInfo.systemUptime + joinTimeout
+                    while ProcessInfo.processInfo.systemUptime < deadline {
+                        guard !self.config.paused, self.take == thisTake else {
+                            self.speculation.seal(take: takeID)
+                            return
+                        }
+                        let curTimeline = self.recorder.captureTimeline
+                        // Speech resumed after key-up -> abort join immediately and run full normalPath.
+                        if curTimeline.loudEndSeconds > anchorLoudEnd + 1e-6 {
+                            self.speculation.seal(take: takeID)
+                            normalPath()
+                            return
+                        }
+                        let screenVer = self.screenVocabBox.snapshot().version
+                        if let spec = self.speculation.result(take: takeID),
+                            spec.screenVersion == screenVer,
+                            SpeculationBox.canAccept(
+                                spec: spec, take: takeID, timeline: curTimeline,
+                                stopSilenceSeconds: requiredStopSilence,
+                                maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds)
+                        {
+                            self.speculation.seal(take: takeID)
+                            self.deliverSpeculation(
+                                spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
+                                streamTranscriber: capturedStreamTranscriber, joined: true,
+                                modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
+                                handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
+                            return
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000)
                     }
+                    self.speculation.seal(take: takeID)
+                    normalPath()
                 }
                 return
             }
+            speculation.seal(take: takeID)
         }
         normalPath()
     }
 
-    /// R&D: paste a speculative result at key-up FIRST, then tear down audio & retire the stream
-    /// so synchronous `AVAudioEngine.stop()` / `AudioOutputUnitStop()` (5–25 ms) never delays paste.
+    /// R&D: paste a speculative result at key-up FIRST, then tear down audio, log, & retire the stream
+    /// so synchronous `AVAudioEngine.stop()`, `Log.info`, and mood snapshots NEVER delay `Cmd+V`.
     private func deliverSpeculation(
         _ spec: SpeculationBox.Result, takeID: UInt64, keyUpAt: Date, targetFocus: Inserter.FocusSnapshot?,
         streamTranscriber: Transcriber?, joined: Bool, modelID: String,
         silenceAtKeyUpMs: Double?, handsFree: Bool, lowLatencyAudio: Bool
     ) {
-        let readyMs = Self.milliseconds(since: keyUpAt)
         let audioSeconds = recorder.recordedSeconds
         let capturedScreen = screenVocabulary
         screenVocabulary = nil
-        Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
         let telemetry = HistoryTelemetry(
             model: modelID,
             path: joined ? "speculative_join" : "speculative_hit",
@@ -2042,13 +2168,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             silenceAtKeyUpMs: silenceAtKeyUpMs,
             handsFree: handsFree,
             lowLatencyAudio: lowLatencyAudio)
-        let snapForMood = (MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8) ? recorder.snapshotRaw() : nil
+        let shouldTagMood = MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8
         deliver(
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace,
-            screen: capturedScreen, rawSegmentsForMood: snapForMood?.segments)
+            screen: capturedScreen,
+            lazyRawSegmentsForMood: shouldTagMood ? { [weak self] in self?.recorder.snapshotRaw().segments } : nil)
 
-        // Tear down capture and retire the live stream AFTER Cmd+V has been posted!
+        // Log, tear down capture, and retire the live stream strictly AFTER Cmd+V has been posted!
+        let readyMs = Self.milliseconds(since: keyUpAt)
+        Log.info("speculative \(joined ? "join" : "hit"): text ready \(readyMs) ms after key-up (speculated in \(spec.ms) ms)")
         let feedTask = streamingFeedTask
         streamingTakeActive = false
         activeStreamingTakeID = nil
@@ -2119,7 +2248,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         _ formatted: String, raw: String, audioSeconds: Double, transcribeMs: Int, keyUpAt: Date,
         targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none,
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
-        rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil
+        rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
+        lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil
     ) {
         let resolved = resolveDeliveryPayload(formatted: formatted, targetFocus: targetFocus, screen: screen ?? screenVocabulary)
         let text = resolved.text
@@ -2209,11 +2339,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 delivery: delivery.rawValue, telemetry: enriched)
         }
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
+        let resolvedRawSegmentsForMood = rawSegmentsForMood ?? lazyRawSegmentsForMood?()
         if let entryAt = historyTimestamp,
-           audioForMood != nil || rawSegmentsForMood != nil
+           audioForMood != nil || resolvedRawSegmentsForMood != nil
         {
             let preResampled = audioForMood
-            let rawSegs = rawSegmentsForMood
+            let rawSegs = resolvedRawSegmentsForMood
             let entryText = text
             let hasSenseVoice = MeetingEmotionAnalyzer.isModelCached
             Task.detached(priority: .utility) { [weak self] in
@@ -4555,15 +4686,26 @@ final class SpeculationBox: @unchecked Sendable {
     struct Result: Sendable {
         let take: UInt64
         let loudEndAtSpec: Double
-        let coveredEndSeconds: Double
+        var coveredEndSeconds: Double
         let raw: String
         let text: String
         let ms: Int
         var trace = DictationTrace.none
+        var screenVersion: Int = 0
     }
+
+    private struct PendingASR {
+        let take: UInt64
+        let loudEnd: Double
+        var coveredEnd: Double
+        let raw: String
+        let screenVersion: Int
+    }
+
     private let lock = NSLock()
     private var latest: Result?
     private var pending: (take: UInt64, loudEnd: Double, coveredEnd: Double)?
+    private var latestASR: PendingASR?
     private var lastAttempted: (take: UInt64, loudEnd: Double, coveredEnd: Double)?
     /// Sealed takes (after key-up or cancel) refuse any new speculative passes so the feed loop
     /// never launches wasted post-key-up work or contends with the normal path.
@@ -4595,8 +4737,7 @@ final class SpeculationBox: @unchecked Sendable {
     }
 
     /// Decides whether to launch a new speculation pass at `(loudEnd, coveredEnd)`.
-    /// Caller already enforces `coveredEnd - loudEnd >= stopSilence`, so every pass is eligible
-    /// for acceptance; refreshes at most once per `refreshInterval` of continued silence.
+    /// Refreshes at most once per `refreshInterval` of continued silence.
     func shouldAttempt(take: UInt64, loudEnd: Double, coveredEnd: Double, refreshInterval: Double) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard take > sealedTake else { return false }
@@ -4611,17 +4752,103 @@ final class SpeculationBox: @unchecked Sendable {
         return true
     }
 
-    func store(
-        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
-        trace: DictationTrace = .none
+    /// Coverage extension by ASR equality: if silence continued without `loudEnd` moving and ASR
+    /// returned the exact same `raw` transcript (under the same screen vocabulary), advance
+    /// `coveredEndSeconds` in O(1) without re-running the LLM.
+    func extendCoverageIfUnchanged(
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int
+    ) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if var cur = latestASR, cur.take == take,
+            abs(cur.loudEnd - loudEnd) < 1e-6,
+            cur.raw == raw,
+            cur.screenVersion == screenVersion
+        {
+            cur.coveredEnd = max(cur.coveredEnd, coveredEnd)
+            latestASR = cur
+            if var res = latest, res.take == take,
+                abs(res.loudEndAtSpec - loudEnd) < 1e-6,
+                res.raw == raw,
+                res.screenVersion == screenVersion
+            {
+                res.coveredEndSeconds = max(res.coveredEndSeconds, coveredEnd)
+                latest = res
+            }
+            if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
+                pending = nil
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Records the newest ASR hypothesis for `take` before handing it off to the decoupled polisher.
+    /// Invariant I5: older polishes for superseded `raw` hypotheses are ignored when they finish.
+    func recordPendingASR(
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int
     ) {
         lock.lock(); defer { lock.unlock() }
-        latest = Result(
-            take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw, text: text, ms: ms,
-            trace: trace)
+        latestASR = PendingASR(
+            take: take, loudEnd: loudEnd, coveredEnd: coveredEnd, raw: raw, screenVersion: screenVersion)
+        if let res = latest, res.take == take,
+            (res.raw != raw || res.screenVersion != screenVersion || abs(res.loudEndAtSpec - loudEnd) >= 1e-6)
+        {
+            latest = nil
+        }
+    }
+
+    /// Stores a completed decoupled polish ONLY if its `(raw, screenVersion, loudEnd)` still matches
+    /// the newest ASR snapshot for `take`, inheriting any coverage extension accumulated while the
+    /// LLM was running.
+    func storePolish(
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
+        trace: DictationTrace = .none, screenVersion: Int = 0
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        if let cur = latestASR, cur.take == take {
+            guard cur.raw == raw, cur.screenVersion == screenVersion, abs(cur.loudEnd - loudEnd) < 1e-6 else {
+                return
+            }
+            let effectiveCovered = max(coveredEnd, cur.coveredEnd)
+            latest = Result(
+                take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: effectiveCovered, raw: raw,
+                text: text, ms: ms, trace: trace, screenVersion: screenVersion)
+        } else {
+            latest = Result(
+                take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw,
+                text: text, ms: ms, trace: trace, screenVersion: screenVersion)
+        }
         if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
             pending = nil
         }
+    }
+
+    func store(
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
+        trace: DictationTrace = .none, screenVersion: Int = 0
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        latestASR = PendingASR(
+            take: take, loudEnd: loudEnd, coveredEnd: coveredEnd, raw: raw, screenVersion: screenVersion)
+        latest = Result(
+            take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw, text: text, ms: ms,
+            trace: trace, screenVersion: screenVersion)
+        if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
+            pending = nil
+        }
+    }
+
+    /// Returns the anchored `loudEnd` when `take` already has a speculative ASR snapshot or pending
+    /// pass matching the current `timeline.loudEndSeconds` (eligible for fine join / evidence wait).
+    func joinableLoudEnd(take: UInt64, timeline: Recorder.CaptureTimeline) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        if let cur = latestASR, cur.take == take, abs(timeline.loudEndSeconds - cur.loudEnd) < 1e-6 {
+            return cur.loudEnd
+        }
+        if let p = pending, p.take == take, abs(timeline.loudEndSeconds - p.loudEnd) < 1e-6 {
+            return p.loudEnd
+        }
+        return nil
     }
 
     func isPending(take: UInt64) -> Bool {

@@ -300,6 +300,133 @@ final class LoopbackServerTests: XCTestCase {
         let entries = await order.entries
         XCTAssertEqual(entries, ["first", "second"])
     }
+
+    func testWarmPrefixEndpoint() async throws {
+        let engine = FakeEngine()
+        let server = LoopbackServer(engine: engine)
+        let port = try await server.start(port: 0)
+        defer { server.stop() }
+        let (status, data) = try await post(
+            port, "/v1/warm-prefix",
+            #"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"hello"}]}"#)
+        XCTAssertEqual(status, 200)
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(json?["status"] as? String, "ok")
+        XCTAssertEqual(json?["cached_tokens"] as? Int, 0)
+    }
+}
+
+final class PromptLookupDrafterTests: XCTestCase {
+    func testExtractSourceTextAndCapitalizedVariant() {
+        let wrapped = "Clean (technical):\n\"\"\"\ncan you check Formatter.swift today\n\"\"\""
+        XCTAssertEqual(PromptLookupDrafter.extractSourceText(from: wrapped), "can you check Formatter.swift today")
+        XCTAssertEqual(
+            PromptLookupDrafter.capitalizedDraftVariant(of: "can you check Formatter.swift"),
+            "Can you check Formatter.swift")
+        // Never capitalize code tokens, file names, or slash commands.
+        XCTAssertNil(PromptLookupDrafter.capitalizedDraftVariant(of: "camelCase identifier"))
+        XCTAssertNil(PromptLookupDrafter.capitalizedDraftVariant(of: "snake_case_var"))
+        XCTAssertNil(PromptLookupDrafter.capitalizedDraftVariant(of: "foo.swift"))
+        XCTAssertNil(PromptLookupDrafter.capitalizedDraftVariant(of: "/tmp/file"))
+        XCTAssertNil(PromptLookupDrafter.capitalizedDraftVariant(of: "Already capitalized"))
+    }
+
+    func testRound1AndAlignmentAcrossEdits() {
+        // Tokens: [10:"can", 11:" you", 12:" um", 13:" check", 14:" it", 15:"."]
+        let cand = PromptLookupDrafter.Candidate(
+            tokens: [10, 11, 12, 13, 14, 15],
+            normalizedPieces: ["can", "you", "um", "check", "it", ""])
+        var drafter = PromptLookupDrafter(candidates: [cand], eosToken: 99)
+
+        // Round 1 proposes whole candidate + EOS.
+        XCTAssertEqual(drafter.propose(emitted: [], maxDraft: 16), [10, 11, 12, 13, 14, 15, 99])
+
+        // Model capitalized token 0 -> 110 ("Can"). Normalized alignment maps "Can" -> "can" and proposes rest!
+        XCTAssertEqual(
+            drafter.propose(emitted: [110], lastEmittedPiece: "Can", maxDraft: 16),
+            [11, 12, 13, 14, 15, 99])
+
+        // Model accepted 11 (" you"), skipped 12 (" um"), and emitted 13 (" check").
+        // Exact suffix match aligns at 13 and proposes [14, 15, 99]!
+        XCTAssertEqual(
+            drafter.propose(emitted: [110, 11, 13], lastEmittedPiece: " check", maxDraft: 16),
+            [14, 15, 99])
+
+        // Model inserted a comma (token 200) without advancing words: cursor stays at 14!
+        XCTAssertEqual(
+            drafter.propose(emitted: [110, 11, 13, 200], lastEmittedPiece: ",", maxDraft: 16),
+            [14, 15, 99])
+
+        // Model inserted an article (" a", token 250) between " have" (13) and " downloads" (14):
+        // insertion-recovery aligns on token 13 and immediately drafts [14, 15, 99]!
+        XCTAssertEqual(
+            drafter.propose(emitted: [110, 11, 13, 250], lastEmittedPiece: " a", maxDraft: 16),
+            [14, 15, 99])
+
+        // Model replaced "." with "?" (token 201) at the end: proposes EOS!
+        XCTAssertEqual(
+            drafter.propose(emitted: [110, 11, 13, 14, 201], lastEmittedPiece: "?", maxDraft: 16),
+            [99])
+    }
+
+    func testDecodesAccelerationRequestFields() throws {
+        let body = """
+            {"messages":[{"role":"user","content":"hi"}],
+             "prompt_lookup":false,"draft_hint":"Hi.",
+             "priority":"final","request_group":"take-7","request_seq":3}
+            """
+        let r = try ChatCompletionRequest.decode(Data(body.utf8))
+        XCTAssertFalse(r.promptLookup)
+        XCTAssertEqual(r.draftHint, "Hi.")
+        XCTAssertEqual(r.priority, .final)
+        XCTAssertEqual(r.requestGroup, "take-7")
+        XCTAssertEqual(r.requestSeq, 3)
+    }
+
+    func testGPUSchedulerPriorityAndSuperseding() async throws {
+        let sched = GPUScheduler()
+        let first = try await sched.acquire(priority: .speculative, group: "t1", seq: 1)
+        let order = OrderLog()
+
+        // Queue a speculative seq=2 and a final seq=3 (should supersede seq=1 & seq=2!).
+        let spec2 = Task {
+            do {
+                let l = try await sched.acquire(priority: .speculative, group: "t1", seq: 2)
+                await order.add("spec2")
+                await sched.release(l)
+            } catch {
+                await order.add("spec2-cancelled")
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(first.cancelFlag.isCancelled, "seq=2 should cancel active seq=1")
+
+        let otherSpec = Task {
+            let l = try await sched.acquire(priority: .speculative, group: "t2", seq: 1)
+            await order.add("otherSpec")
+            await sched.release(l)
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+
+        let final3 = Task {
+            let l = try await sched.acquire(priority: .final, group: "t1", seq: 3)
+            await order.add("final3")
+            await sched.release(l)
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        await sched.release(first)
+        await spec2.value
+        try await final3.value
+        try await otherSpec.value
+
+        let entries = await order.entries
+        XCTAssertTrue(entries.contains("spec2-cancelled"))
+        // final3 must run before otherSpec because .final > .speculative
+        let idxFinal = entries.firstIndex(of: "final3") ?? 99
+        let idxOther = entries.firstIndex(of: "otherSpec") ?? -1
+        XCTAssertLessThan(idxFinal, idxOther)
+    }
 }
 
 actor OrderLog {

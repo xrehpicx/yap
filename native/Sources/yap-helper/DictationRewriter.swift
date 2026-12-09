@@ -146,10 +146,22 @@ enum DictationRewriter {
         ],
     ]
 
-    /// Pre-warms the shared local `llama-server` in the background so the first polish is fast.
+    /// Static message template used to pre-warm `yap-mlx`'s prefix KV cache at engine startup.
+    static var warmPrefixMessages: [[String: String]] {
+        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        messages.append(contentsOf: fewShotMessages)
+        messages.append(["role": "user", "content": "Clean:\n\"\"\"\nHello world.\n\"\"\""])
+        return messages
+    }
+
+    /// Pre-warms the shared local engine (and pins the dictation KV prefix) in the background.
     @discardableResult
     static func warmUp(statusUpdate: (@Sendable (String) -> Void)? = nil) async -> Bool {
-        await SpeechRewriter.shared.ensureReady(statusUpdate: statusUpdate)
+        let ready = await SpeechRewriter.shared.ensureReady(statusUpdate: statusUpdate)
+        if ready {
+            await SpeechRewriter.shared.warmPrefix(messages: warmPrefixMessages)
+        }
+        return ready
     }
 
     /// Formats and lightly polishes `text` using the local LLM, returning `text` unchanged if the
@@ -159,7 +171,11 @@ enum DictationRewriter {
         style: DictationStyle = .standard,
         formattingRaw: Bool = false,
         hints: [(heard: String, intended: String)] = [],
-        timeoutSeconds: Double = 3.0
+        timeoutSeconds: Double = 3.0,
+        priority: String? = nil,
+        requestGroup: String? = nil,
+        requestSeq: Int? = nil,
+        draftHint: String? = nil
     ) async -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
@@ -198,7 +214,8 @@ enum DictationRewriter {
 
         let maxTokens = max(48, Int(Double(inputWords.count) * 1.35) + 24)
         guard let rawResponse = await SpeechRewriter.shared.complete(
-            messages: messages, maxTokens: maxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds)
+            messages: messages, maxTokens: maxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds,
+            priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint)
         else {
             return text
         }
