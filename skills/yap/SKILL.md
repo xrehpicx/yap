@@ -59,6 +59,8 @@ yap meeting rename <id> <speaker-id> "<New Name>"
 
 ## Controlling Recordings & Always-On Ambient Mode
 
+If the user opted into **Share rolling 15m context with coding agents** in Ambient settings, the last 15 minutes of ambient room speech are mirrored locally at `~/.yap/ambient/recent.md` (and automatically scrubbed on Privacy Mute or Forget). Read it when the user asks to act on something they just discussed out loud.
+
 ```bash
 yap meeting status
 yap meeting start --title "Design Review" [--mode dual-channel|single-mic] [--lang auto|en|multilingual]

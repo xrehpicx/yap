@@ -36,6 +36,17 @@ final class WindowPreviewTests: XCTestCase {
                 $0.pinnedDemoPhase = .waiting
             }),
             ("home", Self.compact, { _ in }),
+            ("ambient-timeline", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
+                store.selectedTab = .ambient
+            }),
+            ("ambient-timeline-finalizing", CGSize(width: 780, height: 560), { store in
+                Self.seedAmbient(store, phase: .finalizing(remainingSlices: 2), pending: 2, enabled: false)
+                store.selectedTab = .ambient
+            }),
+            ("home-ambient-strip", Self.compact, { store in
+                Self.seedAmbient(store, phase: .idleListening, pending: 0)
+            }),
             ("home-meeting-live", CGSize(width: 780, height: 500), { store in
                 store.isRecordingMeeting = true
                 store.viewingLiveMeeting = true
@@ -504,6 +515,47 @@ final class WindowPreviewTests: XCTestCase {
         HistoryEntry(
             at: ISO8601DateFormatter().string(from: date), text: text, raw: raw, audioSeconds: 3, transcribeMs: ms,
             delivery: delivery)
+    }
+
+    /// A made-up ambient day: three spoken moments, two room cues and an open loop.
+    @MainActor
+    private static func seedAmbient(
+        _ store: AppStore,
+        phase: AmbientRecordingController.Phase,
+        pending: Int,
+        enabled: Bool = true
+    ) {
+        let iso = ISO8601DateFormatter()
+        let today = Calendar.current.startOfDay(for: Date())
+        func at(_ h: Int, _ m: Int) -> Date { today.addingTimeInterval(Double(h * 3600 + m * 60)) }
+        func rec(_ id: String, _ title: String, _ start: Date, _ secs: Double, _ preview: String, _ names: [String], words: Int) -> MeetingSessionRecord {
+            MeetingSessionRecord(
+                id: id, title: title, createdAt: iso.string(from: start),
+                endedAt: iso.string(from: start.addingTimeInterval(secs)), status: .completed,
+                captureMode: .singleMic, languageMode: .auto, durationSeconds: secs,
+                speakerCount: max(1, names.count), wordCount: words, asrEngine: "", diarizerEngine: "",
+                previewText: preview, directoryPath: "/nonexistent/\(id)", speakerNames: names, soundLabels: [],
+                searchIndexText: preview, isAmbient: true)
+        }
+        store.config.ambientEnabled = enabled
+        store.setPreviewAmbient(
+            sessions: [
+                rec("amb-3", "Ambient — x", at(11, 42), 252, "Can we move the benchmark to Thursday? I'll send you the link after lunch.", ["Pooja"], words: 318),
+                rec("amb-2", "Coffee order", at(10, 5), 64, "Two oat flat whites and the almond croissant, thanks.", [], words: 41),
+                rec("amb-1", "Ambient — y", at(9, 12), 136, "The knock detector fired twice during standup, we should raise the threshold a bit.", ["Hitesh", "Pooja"], words: 172),
+            ],
+            cues: [
+                AmbientTimelineCue(id: "c1", kind: "roomSound", symbol: "door.left.hand.closed", title: "Door knock", detail: "", at: at(10, 48), sessionId: nil, confidence: 0.86),
+                AmbientTimelineCue(id: "c2", kind: "nameCall", symbol: "person.wave.2.fill", title: "Pooja called your name", detail: "“Raj, got a sec?”", at: at(11, 41), sessionId: "amb-3", confidence: nil),
+            ],
+            loops: [
+                AmbientOpenLoop(id: "l1", text: "I'll send you the link after lunch", withSpeaker: "Pooja", sessionId: "amb-3",
+                                sessionTitle: "", timestampSeconds: 40, createdAt: iso.string(from: at(11, 42)), completed: false),
+            ],
+            snapshot: AmbientRecordingController.Snapshot(
+                isEnabled: enabled, phase: phase, routeReason: "MacBook Pro Microphone",
+                pendingSlicesCount: pending, capturingStartedAt: Date().addingTimeInterval(-24))
+        )
     }
 
     @MainActor

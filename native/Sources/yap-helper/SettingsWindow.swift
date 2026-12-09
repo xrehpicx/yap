@@ -30,8 +30,13 @@ final class AppStore: ObservableObject {
         case vibes = "Vibes"
         case history = "History"
         case settings = "Settings"
+        /// Rendered as its own end-of-row tab with the on/off switch embedded (see `AmbientHeaderTab`).
+        case ambient = "Ambient"
 
         var id: String { rawValue }
+
+        /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
+        static let primary: [Tab] = [.home, .vibes, .history, .settings]
     }
 
     enum SettingsCategory: String, CaseIterable, Identifiable {
@@ -164,6 +169,39 @@ final class AppStore: ObservableObject {
     var onTestTTSVoice: (() -> Void)?
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
+    @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load()
+    @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues()
+    var onPinAmbientNow: (() -> Void)?
+    var onForgetAmbientMoment: ((String) -> Void)?
+
+    /// Moves an ambient moment into MEETINGS (`isAmbient = false`); optionally opens it.
+    func promoteAmbientToMeeting(id: String, open: Bool = false) {
+        meetingIOQueue.async { [weak self] in
+            let doc = AmbientTimelineStore.promoteToMeeting(id: id)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.reloadMeetings()
+                if open, doc != nil { self.openMeetingDetail(id: id) }
+            }
+        }
+    }
+
+    /// Opens the full meeting detail (speaker renaming, notes, multitrack) on Home.
+    func openMeetingDetail(id: String) {
+        showingSpeakerProfiles = false
+        viewingLiveMeeting = false
+        selectedTab = .home
+        selectMeeting(id: id)
+    }
+
+    func toggleOpenLoop(id: String) {
+        guard let current = openLoops.first(where: { $0.id == id }) else { return }
+        openLoops = AmbientOpenLoopStore.setCompleted(id: id, completed: !current.completed)
+    }
+
+    func deleteOpenLoop(id: String) {
+        openLoops = AmbientOpenLoopStore.delete(id: id)
+    }
     @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
     @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []
     @Published private(set) var speakerMeetingCounts: [String: Int] = [:]
@@ -842,6 +880,21 @@ final class AppStore: ObservableObject {
     func setPreviewHooks(_ snapshot: HookEngineSnapshot, testResults: [String: HookRunRecord] = [:]) {
         hooksSnapshot = snapshot
         hookTestResults = testResults
+    }
+
+    /// Seeds ambient moments, cues, open loops and live status for deterministic preview renders.
+    func setPreviewAmbient(
+        sessions: [MeetingSessionRecord],
+        cues: [AmbientTimelineCue],
+        loops: [AmbientOpenLoop],
+        snapshot: AmbientRecordingController.Snapshot
+    ) {
+        skipDiskMeetingReload = true
+        meetingLoadGeneration &+= 1
+        meetingSessions = sessions
+        ambientCues = cues
+        openLoops = loops
+        ambientSnapshot = snapshot
     }
 
     /// Populates an in-memory meeting document for deterministic UI preview tests.
@@ -1803,6 +1856,8 @@ struct MainWindowView: View {
                             HistoryView(store: store).transition(.opacity)
                         case .settings:
                             SettingsView(store: store).transition(.opacity)
+                        case .ambient:
+                            AmbientTimelineView(store: store).transition(.opacity)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1837,13 +1892,17 @@ private struct TopBar: View {
         case .capturingEpisode: return Palette.accent
         case .idleListening: return .green
         case .privacyMuted, .pausedClamshell, .pausedForManualMeeting, .sleeping: return .orange
+        case .finalizing: return Palette.accent.opacity(0.55)
         case .off: return Color.secondary.opacity(0.35)
         }
     }
 
     private var ambientTooltip: String {
         guard store.config.ambientEnabled else {
-            return "Always-on ambient listening (off). Turn on to automatically group background conversations into Meetings."
+            if case .finalizing(let n) = store.ambientSnapshot.phase {
+                return "Ambient is off · mic closed · finalizing \(n) clip\(n == 1 ? "" : "s")"
+            }
+            return "Always-on ambient listening (off). Turn on to keep a private timeline of conversations around you."
         }
         let route = store.ambientSnapshot.routeReason.isEmpty ? "" : " · \(store.ambientSnapshot.routeReason)"
         return "Always-on ambient listening: \(store.ambientSnapshot.phase.label)\(route)"
@@ -1857,31 +1916,21 @@ private struct TopBar: View {
                     StatusLabel(store: store)
                         .frame(maxWidth: 140, alignment: .trailing)
                 }
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(ambientDotColor)
-                            .frame(width: 6, height: 6)
-                        Text("Ambient")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(store.config.ambientEnabled ? .primary : .secondary)
-                    }
-                    Toggle(
-                        "Always-On Ambient Listening",
-                        isOn: Binding(
-                            get: { store.config.ambientEnabled },
-                            set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
-                        )
-                    )
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                }
-                .help(ambientTooltip)
             }
             .padding(.trailing, 14)
 
-            TabSwitcher(selection: $store.selectedTab)
+            // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
+            // with matched-geometry sliding thumb across all five destinations.
+            TabSwitcher(
+                selection: $store.selectedTab,
+                ambientEnabled: Binding(
+                    get: { store.config.ambientEnabled },
+                    set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
+                ),
+                ambientSnapshot: store.ambientSnapshot,
+                ambientDotColor: ambientDotColor,
+                ambientTooltip: ambientTooltip
+            )
         }
         .frame(height: chrome.barHeight)
         .zIndex(10)
@@ -1917,13 +1966,28 @@ private struct StatusLabel: View {
 
 private struct TabSwitcher: View {
     @Binding var selection: AppStore.Tab
+    @Binding var ambientEnabled: Bool
+    let ambientSnapshot: AmbientRecordingController.Snapshot
+    let ambientDotColor: Color
+    let ambientTooltip: String
     @Environment(\.colorScheme) private var scheme
     @Namespace private var thumb
     @State private var hovered: AppStore.Tab?
 
+    private var activeThumb: some View {
+        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+            .fill(scheme == .dark ? Color.white.opacity(0.13) : Color.white)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.1), radius: 1, y: 0.5)
+            .matchedGeometryEffect(id: "thumb", in: thumb)
+    }
+
     var body: some View {
         HStack(spacing: 1) {
-            ForEach(AppStore.Tab.allCases) { tab in
+            ForEach(AppStore.Tab.primary) { tab in
                 let active = selection == tab
                 Button {
                     withAnimation(.snappy(duration: 0.24)) { selection = tab }
@@ -1933,18 +1997,9 @@ private struct TabSwitcher: View {
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
-                        .frame(width: 66, height: 22)
+                        .frame(width: 64, height: 22)
                         .background {
-                            if active {
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(scheme == .dark ? Color.white.opacity(0.13) : Color.white)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                            .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
-                                    )
-                                    .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.1), radius: 1, y: 0.5)
-                                    .matchedGeometryEffect(id: "thumb", in: thumb)
-                            }
+                            if active { activeThumb }
                         }
                         .contentShape(Rectangle())
                 }
@@ -1952,6 +2007,8 @@ private struct TabSwitcher: View {
                 .onHover { hovered = $0 ? tab : (hovered == tab ? nil : hovered) }
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
+
+            ambientEndSegment
         }
         .padding(2)
         .background(
@@ -1963,6 +2020,63 @@ private struct TabSwitcher: View {
                 .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
         )
         .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+
+    /// Rightmost segment inside the single continuous rail: label selects the Ambient Timeline,
+    /// embedded micro-switch toggles listening without stealing the tab click.
+    private var ambientEndSegment: some View {
+        let active = selection == .ambient
+        let isFinalizing: Bool = {
+            if case .finalizing = ambientSnapshot.phase { return true }
+            return false
+        }()
+        let showsStatusDot = ambientSnapshot.isCapturing || ambientSnapshot.isPrivacyMuted
+        return HStack(spacing: 5) {
+            Button {
+                withAnimation(.snappy(duration: 0.24)) { selection = .ambient }
+            } label: {
+                HStack(spacing: 4.5) {
+                    if isFinalizing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.58)
+                            .frame(width: 7, height: 7)
+                    } else if showsStatusDot {
+                        Circle()
+                            .fill(ambientDotColor)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                    Text("Ambient")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(
+                            active ? Color.primary
+                                : hovered == .ambient ? Color.primary.opacity(0.85)
+                                : ambientEnabled ? Color.primary.opacity(0.88) : Color.secondary
+                        )
+                }
+                .padding(.leading, 8)
+                .frame(height: 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Ambient Timeline")
+            .accessibilityAddTraits(active ? .isSelected : [])
+
+            Toggle("Always-On Ambient Listening", isOn: $ambientEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Palette.accent)
+                .labelsHidden()
+                .focusable(false)
+                .scaleEffect(0.84)
+                .padding(.trailing, 4)
+        }
+        .frame(height: 22)
+        .background {
+            if active { activeThumb }
+        }
+        .onHover { hovered = $0 ? .ambient : (hovered == .ambient ? nil : hovered) }
+        .help(ambientTooltip)
     }
 }
 
@@ -2490,6 +2604,14 @@ private struct HomeView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 12)
                 .transition(.opacity)
+            }
+
+            if showsLibraryDashboard {
+                HomeOpenLoopsStrip(store: store) { meetingId in
+                    store.showingSpeakerProfiles = false
+                    store.viewingLiveMeeting = false
+                    store.selectMeeting(id: meetingId)
+                }
             }
 
             HStack(spacing: 0) {
@@ -4183,6 +4305,40 @@ private struct SettingsView: View {
                 Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
                     Text("Defer processing on low battery or high heat")
                     Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
+                }
+
+                Toggle(isOn: binding(\.ambientRoomAlerts)) {
+                    Text("Headphones-on room alerts")
+                    Text("Shows a quiet HUD alert for door knocks, phone rings, alarms, and someone calling your name while AirPods stay full quality.")
+                }
+
+                if store.config.ambientRoomAlerts {
+                    LabeledContent {
+                        TextField(
+                            "Names",
+                            text: Binding(
+                                get: { store.config.ambientAlertNames },
+                                set: { value in store.updateConfig { $0.ambientAlertNames = value } }
+                            ),
+                            prompt: Text(store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName)
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                    } label: {
+                        Text("Call names")
+                        Text("Your Voice ID name is included automatically. Add extra nicknames separated by commas.")
+                    }
+                }
+
+                Toggle(isOn: binding(\.ambientExtractOpenLoops)) {
+                    Text("Capture open loops & promises")
+                    Text("Automatically surfaces commitments like “I’ll send…” or “Remind me to…” on Home with jump-to-audio.")
+                }
+
+                Toggle(isOn: binding(\.ambientAgentContext)) {
+                    Text("Share rolling 15m context with coding agents")
+                    Text("Writes the last 15 minutes of ambient speech to ~/.yap/ambient/recent.md. Immediately scrubbed on Privacy Mute or Forget.")
                 }
             }
 

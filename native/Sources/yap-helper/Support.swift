@@ -254,6 +254,14 @@ struct Config: Codable, Equatable {
     var ambientEnabled = false
     /// Defer background ambient finalization when on battery below 30% or macOS thermal state >= serious.
     var ambientDeferOnBatteryThermal = true
+    /// Headphones-On Awareness: spot door knocks, alarms, phone rings, and someone calling your name while Ambient is on.
+    var ambientRoomAlerts = true
+    /// Optional extra comma-separated wake names for Ambient name-call alerts (in addition to your Voice ID name).
+    var ambientAlertNames = ""
+    /// Automatically extract spoken commitments ("I'll send…", "Remind me to…") into Home → Open Loops.
+    var ambientExtractOpenLoops = true
+    /// Opt-in rolling 15-minute local transcript at `~/.yap/ambient/recent.md` for coding agents (scrubbed on Privacy Mute / Forget).
+    var ambientAgentContext = false
     /// Bundle identifiers of apps excluded from ambient system-audio capture (in addition to default media apps).
     var ambientExcludedApps: [String] = []
     /// Total disk budget (GB) for stored meeting & ambient audio. Oldest unpinned audio is evicted first;
@@ -347,6 +355,14 @@ struct Config: Codable, Equatable {
         ambientEnabled = decode(Bool.self, forKey: .ambientEnabled, default: ambientEnabled)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
+        ambientRoomAlerts = decode(Bool.self, forKey: .ambientRoomAlerts, default: ambientRoomAlerts)
+        ambientAlertNames = String(
+            decode(String.self, forKey: .ambientAlertNames, default: ambientAlertNames)
+                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        ambientExtractOpenLoops = decode(
+            Bool.self, forKey: .ambientExtractOpenLoops, default: ambientExtractOpenLoops)
+        ambientAgentContext = decode(
+            Bool.self, forKey: .ambientAgentContext, default: ambientAgentContext)
         ambientExcludedApps = decode([String].self, forKey: .ambientExcludedApps, default: ambientExcludedApps)
         let decodedBudget = decode(Double.self, forKey: .meetingStorageBudgetGB, default: meetingStorageBudgetGB)
         meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))

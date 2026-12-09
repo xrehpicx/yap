@@ -494,13 +494,14 @@ struct HomeNotetakerView: View {
                     .padding(.bottom, 10)
             }
 
-            if store.ambientSnapshot.isEnabled {
+            if showsAmbientStrip {
                 ambientStatusBar
                     .padding(.horizontal, 14)
                     .padding(.bottom, 8)
             }
 
-            let savedSessions = store.meetingSessions.filter {
+            // MEETINGS stays clean: ambient moments live only on the Ambient Timeline.
+            let savedSessions = store.meetingSessions.formalMeetings.filter {
                 $0.id != store.activeMeetingId && $0.status != .recording
             }
             let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -640,7 +641,7 @@ struct HomeNotetakerView: View {
                                 .padding(.top, 20)
                         } else if libQuery.isEmpty {
                             let dayGroups = groupSessionsByDay(savedSessions)
-                            if dayGroups.count > 1 || savedSessions.contains(where: \.isAmbient) {
+                            if dayGroups.count > 1 {
                                 ForEach(dayGroups, id: \.dayKey) { group in
                                     HStack(spacing: 6) {
                                         Text(group.label)
@@ -716,50 +717,91 @@ struct HomeNotetakerView: View {
         return groups
     }
 
+    /// Today's ambient moments (for the compact Home summary).
+    private var todaysAmbientMoments: [MeetingSessionRecord] {
+        let cal = Calendar.current
+        return store.meetingSessions.ambientMoments.filter { rec in
+            rec.createdDate.map(cal.isDateInToday) ?? false
+        }
+    }
+
+    /// Shown while Ambient runs, while it is still finalizing after being switched off,
+    /// or when today already has moments to jump back into.
+    private var showsAmbientStrip: Bool {
+        store.ambientSnapshot.isRunningOrFinalizing || !todaysAmbientMoments.isEmpty
+    }
+
     private var ambientStatusBar: some View {
         let snap = store.ambientSnapshot
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let isMuted: Bool = {
-            if case .privacyMuted = snap.phase { return true }
+        let today = todaysAmbientMoments
+        let isMuted = snap.isPrivacyMuted
+        let isFinalizingOff: Bool = {
+            if case .finalizing = snap.phase { return true }
             return false
         }()
-        let isCapturing: Bool = {
-            if case .capturingEpisode = snap.phase { return true }
-            return false
+        let dotColor: Color = {
+            if !snap.isEnabled || isMuted { return Color.secondary.opacity(0.45) }
+            return snap.isCapturing ? Palette.accent : Color.green
+        }()
+        let headline: String = {
+            if isFinalizingOff { return "Ambient · \(snap.phase.label)" }
+            if snap.isEnabled { return "Ambient · \(snap.phase.label)" }
+            return "Ambient · Off"
+        }()
+        let detail: String = {
+            if isFinalizingOff {
+                return "Mic off · \(snap.pendingSlicesCount) slice\(snap.pendingSlicesCount == 1 ? "" : "s") remaining"
+            }
+            let count = today.count
+            let summary = count == 0 ? "" : "\(count) moment\(count == 1 ? "" : "s") today"
+            if snap.isEnabled, !snap.routeReason.isEmpty {
+                return summary.isEmpty ? snap.routeReason : "\(summary) · \(snap.routeReason)"
+            }
+            return summary
         }()
         return HStack(spacing: 8) {
-            Circle()
-                .fill(isMuted ? Color.secondary.opacity(0.45) : (isCapturing ? Palette.accent : Color.green))
-                .frame(width: 6.5, height: 6.5)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Ambient · \(snap.phase.label)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                if !snap.routeReason.isEmpty {
-                    Text(snap.routeReason)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 4)
-            Button(isMuted ? "Resume" : "Privacy Mute") {
-                store.onSetAmbientPrivacyMute?(!isMuted, nil)
-            }
-            .buttonStyle(ChipButtonStyle(selected: isMuted))
-
-            Menu {
-                Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
-                Button("Last hour") { store.onForgetAmbient?(.lastHour) }
-                Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
+            Button {
+                store.selectedTab = .ambient
             } label: {
-                Text("Forget")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if isFinalizingOff {
+                        ProgressView().controlSize(.mini).frame(width: 10, height: 10)
+                    } else {
+                        Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(headline)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if !detail.isEmpty {
+                            Text(detail)
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text("Timeline")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                }
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .help("Open the Ambient Timeline")
+
+            if snap.isEnabled {
+                Button(isMuted ? "Resume" : "Mute") {
+                    store.onSetAmbientPrivacyMute?(!isMuted, nil)
+                }
+                .buttonStyle(ChipButtonStyle(selected: isMuted))
+                .help(isMuted ? "Resume ambient listening" : "Privacy mute — stops microphone immediately")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)

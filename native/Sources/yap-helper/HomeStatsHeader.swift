@@ -162,7 +162,7 @@ struct HomeStatsData {
         let latest = store.historyDays.lazy.flatMap(\.items).prefix(Self.latencyWindow).compactMap(\.entry.transcribeMs)
         recentLatencies = Array(latest).reversed()
 
-        meetings = store.meetingSessions.compactMap { session in
+        meetings = store.meetingSessions.formalMeetings.compactMap { session in
             guard let date = session.createdDate, calendar.isDate(date, inSameDayAs: now) else { return nil }
             let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
             return Meeting(

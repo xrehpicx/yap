@@ -542,6 +542,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onForgetAmbient = { [weak self] window in
             self?.forgetAmbient(window)
         }
+        store.onPinAmbientNow = { [weak self] in
+            self?.ambientController.pinNow { [weak self] sessionId in
+                guard let self else { return }
+                if sessionId != nil { self.store?.reloadMeetings() }
+                if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                    self.hud.flash(symbol: "pin.fill", "Pinned", detail: "Last clip kept on your Ambient Timeline", for: 1.8)
+                }
+            }
+        }
+        store.onForgetAmbientMoment = { [weak self] id in
+            self?.ambientController.forgetSession(id: id) { [weak self] _ in
+                self?.store?.reloadMeetings()
+            }
+        }
         store.onEnforceStoragePolicy = { [weak self] in
             self?.enforceMeetingStoragePolicy()
         }
@@ -843,6 +857,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         if previous.ambientEnabled != normalized.ambientEnabled
             || previous.ambientDeferOnBatteryThermal != normalized.ambientDeferOnBatteryThermal
+            || previous.ambientRoomAlerts != normalized.ambientRoomAlerts
+            || previous.ambientAlertNames != normalized.ambientAlertNames
+            || previous.ambientExtractOpenLoops != normalized.ambientExtractOpenLoops
+            || previous.ambientAgentContext != normalized.ambientAgentContext
             || previous.ambientExcludedApps != normalized.ambientExcludedApps
             || previous.meetingStorageBudgetGB != normalized.meetingStorageBudgetGB
             || previous.meetingAudioRetentionDays != normalized.meetingAudioRetentionDays
@@ -2557,7 +2575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(forgetRoot)
         }
 
-        let recentMeetings = (store?.meetingSessions ?? []).filter { $0.status == .completed }.prefix(5)
+        let recentMeetings = (store?.meetingSessions ?? []).formalMeetings.filter { $0.status == .completed }.prefix(5)
         if !recentMeetings.isEmpty {
             let mSub = NSMenu()
             for session in recentMeetings {
@@ -3066,6 +3084,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.store?.reloadMeetings()
                 if self.store?.selectedMeetingId == sessionId {
                     self.store?.selectMeeting(id: sessionId)
+                }
+            }
+        }
+        ambientController.onAmbientAlert = { [weak self] event in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.config.hud {
+                    self.hud.flash(symbol: event.symbol, event.title, detail: event.detail, for: 5.0)
+                }
+                if self.config.sounds {
+                    self.playSound(Click.press)
+                }
+            }
+        }
+        ambientController.onOpenLoopsUpdated = { [weak self] loops in
+            DispatchQueue.main.async {
+                self?.store?.openLoops = loops
+            }
+        }
+        ambientController.onCuesUpdated = { [weak self] cues in
+            DispatchQueue.main.async {
+                if self?.store?.ambientCues != cues {
+                    self?.store?.ambientCues = cues
                 }
             }
         }
@@ -3830,6 +3871,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func emitMeetingFinalized(
         _ doc: MeetingTranscriptDocument, reason: MeetingFinalizedReason, ambient: Bool = false
     ) {
+        if config.ambientExtractOpenLoops {
+            let docCopy = doc
+            notesIOQueue.async { [weak self] in
+                let selfAliases = Set(
+                    SpeakerVoiceprintStore.load()
+                        .filter { $0.isSelf == true }
+                        .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                        .filter { !$0.isEmpty }
+                )
+                let updated = AmbientOpenLoopStore.ingest(document: docCopy, youAliases: selfAliases)
+                DispatchQueue.main.async {
+                    self?.store?.openLoops = updated
+                }
+            }
+        }
         let type: HookEventType = ambient ? .ambientEpisodeFinalized : .meetingFinalized
         guard hookEngine.hasActiveSubscriber(for: type) else { return }
         let dir = MeetingStore.sessionDirectory(id: doc.id)

@@ -519,206 +519,171 @@ struct VibeHowItWorksPopover: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
+    @State private var phase: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-                Text("100% Local on Your Mac")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Spacer()
-                Text("ZERO CLOUD")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundStyle(VibePalette.mood(.happy, scheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule()
-                            .fill(VibePalette.mood(.happy, scheme).opacity(0.14))
-                    )
-            }
-
-            // Custom on-device signal pipeline visual
-            localPipelineVisual
-
-            VStack(alignment: .leading, spacing: 7) {
+            // Editorial header
+            HStack(alignment: .firstTextBaseline) {
                 Text("How Voice Vibes works")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 16, design: .serif))
+                    .italic()
                     .foregroundStyle(VibePalette.ink(scheme))
-                Text("SenseVoice runs privately on Apple Silicon to read vocal tone across your dictations (any model) and meeting turns. Only tiny mood labels are saved inside your local history & transcripts — no audio or stats ever leave this Mac.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.68))
-                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Text("LOCAL · ON-MAC")
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .tracking(1.1)
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
             }
 
-            // Chill score formula strip
+            // Minimal hairline acoustic trace (zero boxes)
+            signalTraceVisual
+                .frame(height: 44)
+
+            Text("SenseVoice runs privately on Apple Silicon to tag vocal tone across your dictations and named meeting speakers. Only tiny mood labels are written to local files — audio never leaves your Mac.")
+                .font(.system(size: 11.5))
+                .lineSpacing(2)
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.68))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
+
+            // Clean tabular weights ledger (no colored boxes)
             VStack(alignment: .leading, spacing: 6) {
-                Text("CHILL SCORE WEIGHTS")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
-                HStack(spacing: 6) {
-                    weightBadge("Calm", "100", .neutral)
-                    weightBadge("Upbeat", "85", .happy)
-                    weightBadge("Reflect", "65", .sad)
-                    weightBadge("Excited", "55", .surprised)
-                    weightBadge("Heated", "0", .angry)
+                Text("CHILL WEIGHTS")
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .tracking(1.1)
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
+                HStack(spacing: 0) {
+                    weightItem("Calm", "100", .neutral)
+                    weightItem("Upbeat", "85", .happy)
+                    weightItem("Reflect", "65", .sad)
+                    weightItem("Excited", "55", .surprised)
+                    weightItem("Heated", "0", .angry)
                 }
             }
 
-            Text("Only you and explicitly named speakers appear in comparisons & honors. Generic diarization tags (Speaker 1, Speaker 2) are automatically hidden.")
-                .font(.system(size: 11))
-                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
+            Text("Generic diarization labels (Speaker 1, Speaker 2) are hidden. Switch layouts anytime in Settings → General.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
                 .fixedSize(horizontal: false, vertical: true)
 
-            Divider().overlay(VibePalette.hairline(scheme))
+            Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 if isScanning {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
                         Text(scanStatus ?? "Scanning…")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.55))
                     }
                 } else {
                     if let report, report.untaggedMeetingCount > 0 {
-                        Button {
-                            onScanUntagged()
-                        } label: {
-                            Label("Scan \(report.untaggedMeetingCount) unread", systemImage: "waveform.badge.magnifyingglass")
-                                .font(.system(size: 11, weight: .medium))
+                        Button(action: onScanUntagged) {
+                            Text("Scan \(report.untaggedMeetingCount) unread →")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Palette.accent)
                         }
-                        .buttonStyle(MatteButtonStyle())
+                        .buttonStyle(.plain)
                     }
-                    Button {
-                        onRescanAll()
-                    } label: {
-                        Label("Rescan all meetings", systemImage: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .medium))
+                    Button(action: onRescanAll) {
+                        Text("Rescan all meetings")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.72))
                     }
-                    .buttonStyle(MatteButtonStyle())
+                    .buttonStyle(.plain)
                     .disabled(!MeetingEmotionAnalyzer.isModelCached)
                 }
                 Spacer()
             }
         }
-        .padding(16)
-        .frame(width: 368)
+        .padding(18)
+        .frame(width: 344)
         .background(VibePalette.popoverSurface(scheme))
         .onAppear {
             guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
-                pulse = true
+            withAnimation(.linear(duration: 3.6).repeatForever(autoreverses: false)) {
+                phase = 1
             }
         }
     }
 
-    private var localPipelineVisual: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return ZStack {
-            shape
-                .fill(VibePalette.warmPane(scheme))
-                .overlay(shape.strokeBorder(VibePalette.hairline(scheme), lineWidth: 0.6))
-                .overlay(
-                    shape
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [VibePalette.specular(scheme), .clear],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.8
-                        )
+    private var signalTraceVisual: some View {
+        VStack(spacing: 6) {
+            Canvas { ctx, size in
+                let midY = size.height * 0.5
+                let leftX: CGFloat = 4
+                let rightX = size.width - 4
+                let span = rightX - leftX
+
+                // Hairline rail
+                var rail = Path()
+                rail.move(to: CGPoint(x: leftX, y: midY))
+                rail.addLine(to: CGPoint(x: rightX, y: midY))
+                ctx.stroke(rail, with: .color(VibePalette.hairline(scheme)), lineWidth: 0.7)
+
+                // Subtle acoustic wave on left third
+                var wave = Path()
+                let waveEnd = leftX + span * 0.34
+                let steps = 28
+                for i in 0...steps {
+                    let t = CGFloat(i) / CGFloat(steps)
+                    let x = leftX + t * (waveEnd - leftX)
+                    let env = sin(t * .pi)
+                    let y = midY + sin(t * .pi * 5.0 + phase * .pi * 2.0) * 7.5 * env
+                    if i == 0 { wave.move(to: CGPoint(x: x, y: y)) }
+                    else { wave.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(wave, with: .color(VibePalette.mood(.neutral, scheme)), lineWidth: 1.2)
+
+                // Center Core ML orange caret node
+                let midX = leftX + span * 0.52
+                ctx.fill(
+                    Path(roundedRect: CGRect(x: midX - 1, y: midY - 7, width: 2, height: 14), cornerRadius: 1),
+                    with: .color(Palette.accent)
                 )
 
-            // Subtle ambient glow behind the on-device chip
-            Circle()
-                .fill(Palette.accent.opacity(pulse ? 0.14 : 0.06))
-                .frame(width: 90, height: 90)
-                .blur(radius: 22)
-
-            VStack(spacing: 10) {
-                HStack(spacing: 0) {
-                    pipelineNode(icon: "waveform", title: "Voice", sub: "Mic & calls", tint: VibePalette.mood(.neutral, scheme))
-                    pipelineConnector
-                    pipelineNode(icon: "cpu", title: "SenseVoice", sub: "Core ML", tint: Palette.accent, highlight: true)
-                    pipelineConnector
-                    pipelineNode(icon: "internaldrive", title: "Local File", sub: "This Mac only", tint: VibePalette.mood(.happy, scheme))
-                }
-
-                HStack(spacing: 6) {
-                    Image(systemName: "wifi.slash")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.5))
-                    Text("No network calls · Audio never uploaded · Switch layouts in Settings → General")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.52))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
-        }
-        .frame(height: 104)
-    }
-
-    private func pipelineNode(icon: String, title: String, sub: String, tint: Color, highlight: Bool = false) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(highlight ? 0.16 : 0.11))
-                    .frame(width: 34, height: 34)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(tint.opacity(highlight ? 0.55 : 0.25), lineWidth: 0.7)
+                // Right mood beads (stored locally)
+                let moods: [MeetingEmotion] = [.neutral, .happy, .sad, .surprised]
+                for (idx, m) in moods.enumerated() {
+                    let bx = leftX + span * (0.72 + CGFloat(idx) * 0.08)
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: bx - 2.5, y: midY - 2.5, width: 5, height: 5)),
+                        with: .color(VibePalette.mood(m, scheme))
                     )
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(tint)
+                }
             }
-            Text(title)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(VibePalette.ink(scheme))
-            Text(sub)
-                .font(.system(size: 9))
-                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
+            .frame(height: 24)
+
+            HStack {
+                Text("VOICE")
+                Spacer()
+                Text("SENSEVOICE · CORE ML")
+                    .foregroundStyle(Palette.accent.opacity(0.9))
+                Spacer()
+                Text("THIS MAC ONLY")
+            }
+            .font(.system(size: 8, weight: .medium, design: .monospaced))
+            .tracking(0.9)
+            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.38))
         }
-        .frame(maxWidth: .infinity)
     }
 
-    private var pipelineConnector: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<4, id: \.self) { idx in
+    private func weightItem(_ label: String, _ score: String, _ mood: MeetingEmotion) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
                 Circle()
-                    .fill(VibePalette.ink(scheme, opacity: pulse && idx == 2 ? 0.55 : 0.2))
-                    .frame(width: 2.5, height: 2.5)
-            }
-        }
-        .offset(y: -11)
-    }
-
-    private func weightBadge(_ label: String, _ score: String, _ mood: MeetingEmotion) -> some View {
-        let col = VibePalette.mood(mood, scheme)
-        return VStack(spacing: 1) {
-            HStack(spacing: 3) {
-                Circle().fill(col).frame(width: 4.5, height: 4.5)
+                    .fill(VibePalette.mood(mood, scheme))
+                    .frame(width: 4.5, height: 4.5)
                 Text(score)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(VibePalette.ink(scheme))
             }
             Text(label)
-                .font(.system(size: 9))
-                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.48))
+                .font(.system(size: 9.5))
+                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(col.opacity(0.08))
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
