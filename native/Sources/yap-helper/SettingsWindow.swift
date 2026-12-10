@@ -83,7 +83,7 @@ final class AppStore: ObservableObject {
         static func forAnchor(_ anchor: String) -> SettingsCategory? {
             switch anchor {
             case "hotkey": return .shortcuts
-            case "model": return .models
+            case "model", "localllm", "tts", "imggen": return .models
             case "meetings", "nearby": return .meetings
             case "ambient": return .ambient
             case "vibes", "vibesLayout", "vibesMood": return .vibes
@@ -1364,6 +1364,35 @@ final class AppStore: ObservableObject {
 
     var meetingBookmarkHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingBookmarkHotkey) }
     var meetingNoteHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingNoteHotkey) }
+    var speakImageHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.speakImageHotkey) }
+
+    func setSpeakImageHotkey(_ spec: String) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearSpeakImageHotkey()
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different shortcut."
+                return
+            }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: \.speakImageHotkey) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0.speakImageHotkey = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearSpeakImageHotkey() {
+        hotkeyError = nil
+        updateConfig { $0.speakImageHotkey = nil }
+    }
 
     private static func optionalHotkeyDisplay(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
@@ -1378,6 +1407,7 @@ final class AppStore: ObservableObject {
             (\.readClipboardHotkey, "reading the clipboard"),
             (\.meetingBookmarkHotkey, "instant bookmarks"),
             (\.meetingNoteHotkey, "bookmark + note"),
+            (\.speakImageHotkey, "Speak-an-Image"),
         ]
         for (key, label) in named where key != field {
             if let existing = config[keyPath: key], HotkeySpec.same(existing, spec) { return label }
@@ -4149,7 +4179,9 @@ private struct SettingsView: View {
         SearchEntry(id: "hotkey-meeting", sectionID: "hotkey", title: "Meeting toggle shortcut", keywords: "meeting record hotkey shortcut keybind", category: .shortcuts),
         SearchEntry(id: "hotkey-bookmark", sectionID: "hotkey", title: "Meeting bookmark & note shortcuts", keywords: "bookmark meeting note timestamp moment mark pin quick note keybind shortcut", category: .shortcuts),
         SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
+        SearchEntry(id: "hotkey-speak-image", sectionID: "hotkey", title: "Speak-an-Image shortcut", keywords: "speak image art flux klein visual picture overlay keybind shortcut", category: .shortcuts),
         SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
+        SearchEntry(id: "models-imggen", sectionID: "imggen", title: "Local album art & Speak-an-Image (FLUX.2-Klein-4B)", keywords: "image album art cover flux klein 4b mlx 512 visual speak-an-image color tinting download apache", category: .models),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
         SearchEntry(id: "dictation-live-typing", sectionID: "text", title: "Type as you speak & liquid ink shimmer", keywords: "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor", category: .dictation),
@@ -4225,6 +4257,7 @@ private struct SettingsView: View {
                                 if ids.contains("hotkey") { hotkeySection.id("hotkey") }
                                 if ids.contains("model") { modelSection.id("model") }
                                 if ids.contains("localllm") { LocalLLMModelSection(store: store).id("localllm") }
+                                if ids.contains("imggen") { LocalImageModelSection(store: store).id("imggen") }
                                 if ids.contains("text") { textSection.id("text") }
                                 if ids.contains("voicecommands") { voiceCommandsSection.id("voicecommands") }
                                 if ids.contains("autosend") { autoSendSection.id("autosend") }
@@ -4249,6 +4282,7 @@ private struct SettingsView: View {
                             case .models:
                                 modelSection.id("model")
                                 LocalLLMModelSection(store: store).id("localllm")
+                                LocalImageModelSection(store: store).id("imggen")
                                 readAloudVoiceSection.id("tts")
                             case .dictation:
                                 textSection.id("text")
@@ -4772,6 +4806,22 @@ private struct SettingsView: View {
             } label: {
                 Text("Read aloud")
                 Text("Read selected text (or clipboard) aloud, or stop if already speaking")
+            }
+
+            LabeledContent {
+                HotkeyKeysField(
+                    keys: store.speakImageHotkeyDisplay.map { [$0] } ?? [],
+                    rawSpecs: store.config.speakImageHotkey.map { [$0] } ?? [],
+                    canAdd: store.speakImageHotkeyDisplay == nil,
+                    allowEmpty: true,
+                    emptyAddLabel: "Set shortcut…",
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec, _ in store.setSpeakImageHotkey(spec) },
+                    onRemove: { _ in store.clearSpeakImageHotkey() }
+                )
+            } label: {
+                Text("Speak an image")
+                Text("Speak a visual idea and render a 512×512 local FLUX.2-Klein image")
             }
         } header: {
             Text("Hotkey")

@@ -79,6 +79,45 @@ if options.deleteMusic {
     }
 }
 
+if options.imageStatus {
+    let status = Flux2Downloader(cacheDir: options.imageCacheDir).status
+    emit(String(decoding: status.jsonData, as: UTF8.self))
+    exit(0)
+}
+
+if options.deleteImage {
+    let downloader = Flux2Downloader(cacheDir: options.imageCacheDir)
+    do {
+        try downloader.deleteCache()
+        emit(String(decoding: downloader.status.jsonData, as: UTF8.self))
+        exit(0)
+    } catch {
+        fail("failed to delete image cache: \(error.localizedDescription)", code: 1)
+    }
+}
+
+if options.downloadImage {
+    let cacheDir = options.imageCacheDir
+    Task {
+        let downloader = Flux2Downloader(cacheDir: cacheDir)
+        let throttle = Throttle(interval: 0.25)
+        let modelID = Flux2BundlePaths.defaultRepoID
+        do {
+            let root = try await downloader.ensureDownloaded { done, total in
+                if throttle.shouldEmit(final: done >= total) {
+                    emit(DownloadEvent.progress(model: modelID, completedBytes: done, totalBytes: total).jsonLine)
+                }
+            }
+            emit(DownloadEvent.done(model: modelID, path: root.path).jsonLine)
+            exit(0)
+        } catch {
+            emit(DownloadEvent.failed(model: modelID, message: error.localizedDescription).jsonLine)
+            exit(1)
+        }
+    }
+    dispatchMain()
+}
+
 if options.downloadMusic {
     let cacheDir = options.musicCacheDir
     Task {
@@ -170,10 +209,48 @@ if let prompt = options.generateMusicPrompt {
     dispatchMain()
 }
 
+if options.generateImage, let prompt = options.imagePrompt {
+    let outputURL = options.outputPath ?? URL(fileURLWithPath: "/tmp/flux2-output.png")
+    let request = ImageGenerationRequest(
+        prompt: prompt,
+        width: options.imageWidth,
+        height: options.imageHeight,
+        steps: options.imageSteps,
+        seed: options.imageSeed,
+        modelPath: options.imageModelPath?.path,
+        outputPath: outputURL.path,
+        responseFormat: "path")
+    let imageCacheDir = options.imageCacheDir
+    Task {
+        let engine = Flux2ImageEngine(cacheDir: imageCacheDir)
+        do {
+            let result = try await engine.generate(request)
+            let payload: [String: Any] = [
+                "status": "ok",
+                "output": result.savedPath ?? outputURL.path,
+                "width": result.width,
+                "height": result.height,
+                "steps": result.steps,
+                "seed": result.seed,
+                "gen_seconds": (result.generationSeconds * 1000.0).rounded() / 1000.0,
+                "peak_mem_gb": (result.peakMemoryGB * 100.0).rounded() / 100.0,
+                "bytes": result.pngData.count,
+                "sanitized_prompt": result.sanitizedPrompt,
+            ]
+            emit(String(decoding: ChatAPI.json(payload), as: UTF8.self))
+            exit(0)
+        } catch {
+            fail("image generation failed: \(error.localizedDescription)", code: 1)
+        }
+    }
+    dispatchMain()
+}
+
 let activity = ActivityTracker()
 let engine = MLXEngine(modelID: options.model, cacheDir: options.cacheDir)
 let musicEngine = SA3MusicEngine(cacheDir: options.musicCacheDir)
-let server = LoopbackServer(engine: engine, musicEngine: musicEngine, activity: activity)
+let imageEngine = Flux2ImageEngine(cacheDir: options.imageCacheDir)
+let server = LoopbackServer(engine: engine, musicEngine: musicEngine, imageEngine: imageEngine, activity: activity)
 
 signal(SIGPIPE, SIG_IGN)
 for sig in [SIGTERM, SIGINT] {

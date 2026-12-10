@@ -242,6 +242,14 @@ struct Config: Codable, Equatable {
     var meetingBookmarkHotkey: String? = "right_command"
     /// Optional shortcut that drops a bookmark and opens the Quick-Note composer during a meeting.
     var meetingNoteHotkey: String? = "double:right_command"
+    /// Optional global shortcut for Speak-an-Image (`⌥⇧I` by default, `FLUX.2-Klein-4B-4bit`).
+    var speakImageHotkey: String? = "option+shift+i"
+    /// Auto-generate per-day `512×512` square album art in Ambient Timeline when `FLUX.2-Klein-4B-4bit` is installed.
+    var ambientAlbumArtEnabled = true
+    /// Auto-generate per-meeting `512×512` square cover art when `FLUX.2-Klein-4B-4bit` is installed.
+    var meetingAlbumArtEnabled = true
+    /// Auto-generate persona `512×512` square cover art in Voice Vibes when `FLUX.2-Klein-4B-4bit` is installed.
+    var vibeAlbumArtEnabled = true
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
     /// Opt-in mood-tuned background music for long Read Aloud narrations (>20 s). Off by default.
@@ -370,6 +378,10 @@ struct Config: Codable, Equatable {
         readClipboardHotkey = optionalHotkey(.readClipboardHotkey, default: readClipboardHotkey)
         meetingBookmarkHotkey = optionalHotkey(.meetingBookmarkHotkey, default: meetingBookmarkHotkey)
         meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
+        speakImageHotkey = optionalHotkey(.speakImageHotkey, default: speakImageHotkey)
+        ambientAlbumArtEnabled = decode(Bool.self, forKey: .ambientAlbumArtEnabled, default: ambientAlbumArtEnabled)
+        meetingAlbumArtEnabled = decode(Bool.self, forKey: .meetingAlbumArtEnabled, default: meetingAlbumArtEnabled)
+        vibeAlbumArtEnabled = decode(Bool.self, forKey: .vibeAlbumArtEnabled, default: vibeAlbumArtEnabled)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
         narrationMusic = decode(Bool.self, forKey: .narrationMusic, default: narrationMusic)
@@ -544,6 +556,7 @@ struct Config: Codable, Equatable {
         if readClipboardHotkey == nil { object["readClipboardHotkey"] = NSNull() }
         if meetingBookmarkHotkey == nil { object["meetingBookmarkHotkey"] = NSNull() }
         if meetingNoteHotkey == nil { object["meetingNoteHotkey"] = NSNull() }
+        if speakImageHotkey == nil { object["speakImageHotkey"] = NSNull() }
         Self.writeJSONDictionary(object, to: url)
     }
 

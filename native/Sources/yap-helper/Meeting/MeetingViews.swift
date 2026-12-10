@@ -258,6 +258,8 @@ struct HomeNotetakerView: View {
     /// Background-computed SQLite FTS5 + transcript search matches so `body` never does synchronous DB/disk I/O.
     @State private var librarySearchResults: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = []
     @State private var librarySearchCompletedQuery: String = ""
+    /// Adaptive 3-stop palette extracted from the active meeting's `cover.png` for Apple Music–style tinting.
+    @State private var activeMeetingCoverPalette: CoverColorPalette? = nil
 
     var body: some View {
         canvasWithMeetingAlerts
@@ -1137,6 +1139,11 @@ struct HomeNotetakerView: View {
         let isSelectedForCombine = isCombiningMeetings && selectedCombineIds.contains(session.id)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let stamp = MeetingFormatting.shortDateTime(session.createdAt)
+        let rowCoverURL: URL? = (store.config.meetingAlbumArtEnabled && !session.directoryPath.isEmpty)
+            ? LocalImageGenerator.meetingCoverURL(meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true))
+            : nil
+        let rowHasCover = rowCoverURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let rowPalette: CoverColorPalette? = rowHasCover ? rowCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) } : nil
         return Button {
             if isCombiningMeetings {
                 guard isEligibleForCombine else { return }
@@ -1155,6 +1162,19 @@ struct HomeNotetakerView: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(isSelectedForCombine ? Palette.accent : .secondary.opacity(0.6))
                         .frame(width: 20, height: 20)
+                }
+
+                if let coverURL = rowCoverURL, rowHasCover {
+                    SquareAlbumArtCover(
+                        destinationURL: coverURL,
+                        prompt: Flux2PromptSanitizer.promptForMeeting(title: session.title, summary: session.previewText),
+                        seed: Flux2PromptSanitizer.stableSeed(from: ["meeting", session.id]),
+                        enabled: store.config.meetingAlbumArtEnabled,
+                        size: 38,
+                        cornerRadius: 7,
+                        allowAutoGenerate: false,
+                        allowRegenerateButton: false
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 2.5) {
@@ -1240,18 +1260,29 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
-                shape.fill(
-                    isSelectedForCombine
-                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
-                        : (hovered ? Surface.wash(scheme) : Color.clear)
-                )
+                ZStack {
+                    shape.fill(
+                        isSelectedForCombine
+                            ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
+                            : (hovered ? Surface.wash(scheme) : Color.clear)
+                    )
+                    if let rowPalette, !isSelectedForCombine {
+                        CoverPaletteBackdropWash(
+                            palette: rowPalette,
+                            cornerRadius: 8,
+                            intensity: hovered ? 0.95 : 0.55
+                        )
+                    }
+                }
             )
             .overlay(
                 shape.strokeBorder(
                     isSelectedForCombine
                         ? Palette.accent.opacity(0.45)
-                        : (hovered ? Surface.faintHairline(scheme) : Color.clear),
-                    lineWidth: isSelectedForCombine ? 0.75 : 0.5
+                        : (rowPalette != nil
+                            ? rowPalette!.hairlineColor(for: scheme).opacity(hovered ? 1.0 : 0.6)
+                            : (hovered ? Surface.faintHairline(scheme) : Color.clear)),
+                    lineWidth: isSelectedForCombine ? 0.75 : 0.6
                 )
             )
             .opacity(isCombiningMeetings && !isEligibleForCombine ? 0.45 : 1)
@@ -1695,6 +1726,7 @@ struct HomeNotetakerView: View {
         let filteredSegments = layout.filteredSegments
 
         return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
             // Header row: Back + inline-editable Title + Copy + Overflow menu
             HStack(spacing: 6) {
                 Button {
@@ -1823,65 +1855,123 @@ struct HomeNotetakerView: View {
             .padding(.top, windowChrome == nil ? 12 : 0)
             .padding(.bottom, windowChrome == nil ? 6 : 2)
 
-            // Title (click text to rename inline) + Date & Metadata
-            VStack(alignment: .leading, spacing: 2) {
-                if editingTitle {
-                    HStack(spacing: 6) {
-                        TextField("Meeting title", text: $draftTitle)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .focused($titleFieldFocused)
-                            .onSubmit { commitTitleRename(docId: doc.id) }
-                            .onExitCommand { editingTitle = false }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Surface.control(scheme))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Palette.accent.opacity(0.6), lineWidth: 0.75)
-                            )
-                        Button("Save") { commitTitleRename(docId: doc.id) }
-                            .buttonStyle(ChipButtonStyle(selected: true))
-                        Button("Cancel") { editingTitle = false }
-                            .buttonStyle(ChipButtonStyle(selected: false))
-                    }
-                } else {
-                    Button {
-                        draftTitle = doc.title
-                        editingTitle = true
-                        titleFieldFocused = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(doc.title)
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Image(systemName: "pencil")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
+            // Title (click text to rename inline) + Date & Metadata (+ optional 512×512 square cover art)
+            HStack(alignment: .center, spacing: 12) {
+                if store.config.meetingAlbumArtEnabled && LocalImageGenerator.isCached {
+                    let meetingDir = MeetingStore.sessionDirectory(id: doc.id)
+                    let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: meetingDir)
+                    let sampleSummary = doc.segments.prefix(6).map(\.text).joined(separator: " ")
+                    let emotions = doc.segments.compactMap(\.emotion)
+                    let dominantMood = Dictionary(grouping: emotions, by: { $0 })
+                        .max(by: { $0.value.count < $1.value.count })?.key
+                    let artPrompt = Flux2PromptSanitizer.promptForMeeting(
+                        title: doc.title,
+                        summary: String(sampleSummary.prefix(240)),
+                        mood: dominantMood
+                    )
+                    let artSeed = Flux2PromptSanitizer.stableSeed(from: ["meeting", doc.id, doc.title])
+                    SquareAlbumArtCover(
+                        destinationURL: coverURL,
+                        prompt: artPrompt,
+                        seed: artSeed,
+                        enabled: store.config.meetingAlbumArtEnabled,
+                        size: 56,
+                        cornerRadius: 9,
+                        allowAutoGenerate: true,
+                        allowRegenerateButton: true,
+                        onPaletteResolved: { resolved in
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                activeMeetingCoverPalette = resolved
+                            }
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Click to rename meeting")
+                    )
                 }
 
-                let stamp = MeetingFormatting.shortDateTime(doc.createdAt)
-                Text(
-                    (stamp.isEmpty ? "" : "\(stamp) · ")
-                        + "\(MeetingFormatting.clock(doc.metrics.durationSeconds)) · "
-                        + "\(doc.speakers.count) \(doc.speakers.count == 1 ? "speaker" : "speakers") · "
-                        + "\(doc.metrics.wordCount) words"
-                )
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    if editingTitle {
+                        HStack(spacing: 6) {
+                            TextField("Meeting title", text: $draftTitle)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .focused($titleFieldFocused)
+                                .onSubmit { commitTitleRename(docId: doc.id) }
+                                .onExitCommand { editingTitle = false }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Surface.control(scheme))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder((activeMeetingCoverPalette?.accentColor(for: scheme) ?? Palette.accent).opacity(0.6), lineWidth: 0.75)
+                                )
+                            Button("Save") { commitTitleRename(docId: doc.id) }
+                                .buttonStyle(ChipButtonStyle(selected: true))
+                            Button("Cancel") { editingTitle = false }
+                                .buttonStyle(ChipButtonStyle(selected: false))
+                        }
+                    } else {
+                        Button {
+                            draftTitle = doc.title
+                            editingTitle = true
+                            titleFieldFocused = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(doc.title)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to rename meeting")
+                    }
+
+                    let stamp = MeetingFormatting.shortDateTime(doc.createdAt)
+                    Text(
+                        (stamp.isEmpty ? "" : "\(stamp) · ")
+                            + "\(MeetingFormatting.clock(doc.metrics.durationSeconds)) · "
+                            + "\(doc.speakers.count) \(doc.speakers.count == 1 ? "speaker" : "speakers") · "
+                            + "\(doc.metrics.wordCount) words"
+                    )
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
+            }
+            .background(
+                CoverPaletteBackdropWash(palette: activeMeetingCoverPalette)
+            )
+            .overlay(alignment: .bottom) {
+                if let palette = activeMeetingCoverPalette {
+                    Rectangle()
+                        .fill(palette.hairlineColor(for: scheme))
+                        .frame(height: 0.75)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.35), value: activeMeetingCoverPalette)
+            .onChange(of: doc.id, initial: true) { _, newId in
+                guard store.config.meetingAlbumArtEnabled else {
+                    activeMeetingCoverPalette = nil
+                    return
+                }
+                let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: newId))
+                let loaded = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    activeMeetingCoverPalette = loaded
+                }
+            }
 
             if store.finalizingMeetingIds.contains(doc.id) {
                 finalizingInlineBanner(docId: doc.id)
@@ -1950,7 +2040,9 @@ struct HomeNotetakerView: View {
                     },
                     onOpenSpeakerProfile: { profile in
                         openSpeakerProfile(profile, returnToMeetingId: doc.id)
-                    }
+                    },
+                    accentOverride: activeMeetingCoverPalette?.accentColor(for: scheme),
+                    paletteBorderOverride: activeMeetingCoverPalette?.hairlineColor(for: scheme)
                 )
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)

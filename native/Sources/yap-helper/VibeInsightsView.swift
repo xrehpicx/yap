@@ -18,6 +18,8 @@ struct VibeInsightsView: View {
     @State private var regeneratingSpeaker = false
     @State private var copiedSpeakerCard = false
     @State private var reloadTask: Task<Void, Never>?
+    /// Adaptive 3-stop palette extracted from the Voice DNA persona `512×512` cover art.
+    @State private var vibeCoverPalette: CoverColorPalette? = nil
 
     private var actions: VibeActions {
         VibeActions(
@@ -67,9 +69,18 @@ struct VibeInsightsView: View {
                 } else if report.totalYourSamples == 0 && report.speakers.isEmpty {
                     emptyState(report: report)
                 } else {
-                    layoutBody(report: report.applying(persona: customPersona))
-                        .id(store.vibeLayoutStyle)
-                        .transition(.opacity)
+                    let applied = report.applying(persona: customPersona)
+                    VStack(spacing: 0) {
+                        if store.config.vibeAlbumArtEnabled && LocalImageGenerator.isCached && applied.totalYourSamples > 0 {
+                            vibePersonaHeaderCard(report: applied)
+                                .padding(.horizontal, 24)
+                                .padding(.top, 14)
+                                .padding(.bottom, 4)
+                        }
+                        layoutBody(report: applied)
+                            .id(store.vibeLayoutStyle)
+                            .transition(.opacity)
+                    }
                 }
             } else if loading {
                 VStack(spacing: 10) {
@@ -84,7 +95,15 @@ struct VibeInsightsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VibePalette.paper(scheme))
+        .background(
+            ZStack {
+                VibePalette.paper(scheme)
+                if store.config.vibeAlbumArtEnabled {
+                    CoverPaletteBackdropWash(palette: vibeCoverPalette, intensity: 0.85)
+                }
+            }
+        )
+        .animation(.easeInOut(duration: 0.35), value: vibeCoverPalette)
         .onAppear {
             if customPersona == nil { customPersona = VibePersonaGenerator.loadCached() }
             if speakerPersonas.isEmpty { speakerPersonas = VibePersonaGenerator.loadCachedSpeakers() }
@@ -99,6 +118,35 @@ struct VibeInsightsView: View {
         .onChange(of: store.vibeScanInProgress) { _, scanning in
             if !scanning { reloadReport(debounced: false) }
         }
+    }
+
+    @ViewBuilder
+    private func vibePersonaHeaderCard(report: VibeAnalytics.Report) -> some View {
+        let arch = report.displayArchetype
+        let moodLabel = report.yourOverall.dominantMood.label
+        let chill = report.yourChillScore
+        let hash = Flux2PromptSanitizer.contentHash(parts: [arch.title, arch.tagline, moodLabel, "\(chill / 10)"])
+        let destURL = LocalImageGenerator.vibeCoverURL(identifier: "self", contentHash: hash)
+        let prompt = Flux2PromptSanitizer.promptForVibePersona(
+            title: arch.title,
+            tagline: arch.tagline,
+            chillScore: chill,
+            dominantMood: moodLabel
+        )
+        let seed = Flux2PromptSanitizer.stableSeed(from: ["vibe-persona", arch.title, hash])
+        VibePersonaAlbumCard(
+            archetypeTitle: arch.title,
+            tagline: arch.tagline,
+            destinationURL: destURL,
+            prompt: prompt,
+            seed: seed,
+            enabled: store.config.vibeAlbumArtEnabled,
+            onPaletteResolved: { resolved in
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    vibeCoverPalette = resolved
+                }
+            }
+        )
     }
 
     @ViewBuilder

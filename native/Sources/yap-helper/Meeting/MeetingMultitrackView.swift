@@ -35,8 +35,16 @@ struct MeetingMultitrackTimeline: View {
     let onRenameSpeaker: (_ speakerId: String, _ currentLabel: String) -> Void
     var onTagSpeakerAsMe: ((_ speakerId: String) -> Void)? = nil
     let onOpenSpeakerProfile: (_ profile: SpeakerVoiceprintStore.Entry) -> Void
+    /// Optional adaptive accent color extracted from the meeting's cover art (`CoverColorPalette`).
+    var accentOverride: Color? = nil
+    /// Optional adaptive hairline border color derived from the meeting's cover art.
+    var paletteBorderOverride: Color? = nil
 
     @Environment(\.colorScheme) private var scheme
+
+    private var activeAccent: Color {
+        accentOverride ?? Palette.accent
+    }
 
     /// nil = Fit (whole meeting visible).
     @State private var zoomedViewport: MeetingTimelineViewport? = nil
@@ -125,7 +133,10 @@ struct MeetingMultitrackTimeline: View {
         }
         .background(shape.fill(Surface.card(scheme)))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .overlay(
+            shape.strokeBorder(paletteBorderOverride ?? Surface.hairline(scheme), lineWidth: paletteBorderOverride != nil ? 0.75 : 0.5)
+        )
+        .animation(.easeInOut(duration: 0.35), value: accentOverride != nil)
         .onAppear {
             scrollMonitor.install()
             applyPreviewStateIfNeeded(snap: snap)
@@ -260,7 +271,7 @@ struct MeetingMultitrackTimeline: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .fill(Palette.accent)
+                            .fill(activeAccent)
                         Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.white)
@@ -470,7 +481,7 @@ struct MeetingMultitrackTimeline: View {
 
                     if audioPlayer.isAvailable, vp.contains(audioPlayer.currentTime) {
                         let px = CGFloat(vp.x(for: audioPlayer.currentTime, width: Double(width)))
-                        PlayheadFlag()
+                        PlayheadFlag(color: activeAccent)
                             .offset(x: px - 3.5, y: rulerHeight - 5)
                             .allowsHitTesting(false)
                     }
@@ -821,7 +832,7 @@ struct MeetingMultitrackTimeline: View {
                     if audioPlayer.isAvailable, vp.contains(audioPlayer.currentTime) {
                         let px = CGFloat(vp.x(for: audioPlayer.currentTime, width: Double(width)))
                         Rectangle()
-                            .fill(Palette.accent)
+                            .fill(activeAccent)
                             .frame(width: 1.5, height: height)
                             .offset(x: px - 0.75)
                             .allowsHitTesting(false)
@@ -1914,10 +1925,12 @@ private struct TimelineHoverCard: View {
 
 /// The ember playhead cap sitting on the ruler's baseline.
 private struct PlayheadFlag: View {
+    var color: Color = Palette.accent
+
     var body: some View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(Palette.accent)
+                .fill(color)
                 .frame(width: 7, height: 5)
         }
         .frame(width: 7, height: 5)

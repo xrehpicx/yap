@@ -39,6 +39,8 @@ struct AmbientTimelineView: View {
     @State private var unlockingId: String?
     @State private var unlockErrorId: String?
     @State private var unlockErrorMessage: String?
+    /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
+    @State private var activeDayPalette: CoverColorPalette? = nil
 
     private static let timeWidth: CGFloat = 66
     /// The node column between the time and the content. The hairline and every marker are
@@ -257,6 +259,7 @@ struct AmbientTimelineView: View {
             focus: focus,
             previewPlayback: store.ambientPreview?.playback,
             unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
+            dayPalette: activeDayPalette,
             onBack: { closeFocus() },
             onForget: { confirmForget = m }
         )
@@ -301,34 +304,56 @@ struct AmbientTimelineView: View {
     private var timeline: some View {
         let items = dayItems
         let showsScrubber = filter == .all && !isSearching
+        let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                header(items: items)
-                    .padding(.horizontal, 22)
-                    .padding(.top, 10)
-                    .padding(.bottom, showsScrubber ? 8 : 12)
+                VStack(alignment: .leading, spacing: 0) {
+                    header(items: items)
+                        .padding(.horizontal, 22)
+                        .padding(.top, 10)
+                        .padding(.bottom, showsScrubber ? 8 : 12)
 
-                if showsScrubber {
-                    AmbientDayScrubber(
-                        day: selectedDay,
-                        items: items,
-                        isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
-                        scheme: scheme,
-                        onSelectMoment: { id in
-                            if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
-                                unlockMoment(m)
-                            } else {
-                                withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                    if filter == .all && !isSearching && store.config.ambientAlbumArtEnabled && LocalImageGenerator.isCached {
+                        dayAlbumArtHeader(items: items)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 10)
+                    }
+
+                    if showsScrubber {
+                        AmbientDayScrubber(
+                            day: selectedDay,
+                            items: items,
+                            isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
+                            scheme: scheme,
+                            accentColor: dayAccent,
+                            onSelectMoment: { id in
+                                if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
+                                    unlockMoment(m)
+                                } else {
+                                    withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                                }
+                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
+                            },
+                            onSelectMeeting: { id in
+                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("mtg-\(id)", anchor: .center) }
                             }
-                            withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
-                        },
-                        onSelectMeeting: { id in
-                            withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("mtg-\(id)", anchor: .center) }
-                        }
+                        )
+                        .frame(height: 40)
+                        .padding(.horizontal, 22)
+                        .padding(.bottom, 8)
+                    }
+                }
+                .background(
+                    CoverPaletteBackdropWash(
+                        palette: (filter == .all && !isSearching && store.config.ambientAlbumArtEnabled) ? activeDayPalette : nil,
+                        intensity: 0.85
                     )
-                    .frame(height: 40)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 8)
+                )
+                .animation(.easeInOut(duration: 0.35), value: activeDayPalette)
+                .onChange(of: selectedDay) { _, _ in
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        activeDayPalette = nil
+                    }
                 }
 
                 AmbientHeaderHairline(
@@ -425,6 +450,48 @@ struct AmbientTimelineView: View {
 
     private var previousDay: Date? { days.first { $0 < selectedDay } }
     private var nextDay: Date? { days.last { $0 > selectedDay } }
+
+    @ViewBuilder
+    private func dayAlbumArtHeader(items: [AmbientTimelineItem]) -> some View {
+        let titles: [String] = items.compactMap { item in
+            switch item {
+            case .moment(let m): return m.record.title
+            case .meeting(let r): return r.title
+            default: return nil
+            }
+        }
+        let previews: [String] = items.compactMap { item in
+            if case .moment(let m) = item, !m.record.previewText.isEmpty {
+                return String(m.record.previewText.prefix(120))
+            }
+            return nil
+        }
+        if !titles.isEmpty {
+            let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+            let summary = titles.prefix(4).joined(separator: " · ")
+            let hash = Flux2PromptSanitizer.contentHash(parts: titles + previews.prefix(3))
+            let destURL = LocalImageGenerator.ambientDayCoverURL(dayKey: dayID, contentHash: hash)
+            let prompt = Flux2PromptSanitizer.promptForAmbientDay(
+                summary: summary,
+                topics: Array(titles.prefix(6)),
+                mood: nil
+            )
+            let seed = Flux2PromptSanitizer.stableSeed(from: ["ambient-day", dayID, hash])
+            AmbientDayAlbumHeaderCard(
+                dayTitle: AmbientFormat.monthDay.string(from: selectedDay),
+                subtitle: summary,
+                destinationURL: destURL,
+                prompt: prompt,
+                seed: seed,
+                enabled: store.config.ambientAlbumArtEnabled,
+                onPaletteResolved: { resolved in
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        activeDayPalette = resolved
+                    }
+                }
+            )
+        }
+    }
 
     // MARK: Header · left (live status + filter)
 
@@ -913,7 +980,7 @@ struct AmbientTimelineView: View {
                     .frame(maxHeight: .infinity, alignment: .top)
             } else {
                 Circle()
-                    .fill(Palette.accent)
+                    .fill(activeDayPalette?.accentColor(for: scheme) ?? Palette.accent)
                     .frame(width: Self.momentDotSize, height: Self.momentDotSize)
                     .padding(.top, 3.25)
                     .frame(maxHeight: .infinity, alignment: .top)
@@ -1059,6 +1126,22 @@ struct AmbientTimelineView: View {
                     }
                 }
             }
+            .padding(expanded && activeDayPalette != nil ? 10 : 0)
+            .background(
+                Group {
+                    if expanded, let palette = activeDayPalette {
+                        CoverPaletteBackdropWash(palette: palette, cornerRadius: 10, intensity: 0.7)
+                    }
+                }
+            )
+            .overlay(
+                Group {
+                    if expanded, let palette = activeDayPalette {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.hairlineColor(for: scheme), lineWidth: 0.75)
+                    }
+                }
+            )
             .padding(.bottom, 6)
         }
     }

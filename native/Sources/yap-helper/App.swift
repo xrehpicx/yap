@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var meetingMomentsSessionId: String?
     private let hud = HUD()
     private let meetingHUD = MeetingHUD()
+    private let speakImageController = SpeakImageController()
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
@@ -206,10 +207,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let meetingSpec = parseMeetingHotkey(config.meetingHotkey, against: specs)
         let readClipboardSpec = parseReadClipboardHotkey(
             config.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
+        let speakImageSpec = parseOptionalHotkey(config.speakImageHotkey, name: "speakImageHotkey")
         hotkey = makeHotkeyMonitor(
             specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
             meetingBookmarkSpec: parseOptionalHotkey(config.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
-            meetingNoteSpec: parseOptionalHotkey(config.meetingNoteHotkey, name: "meetingNoteHotkey"))
+            meetingNoteSpec: parseOptionalHotkey(config.meetingNoteHotkey, name: "meetingNoteHotkey"),
+            speakImageSpec: speakImageSpec)
+        if let display = speakImageSpec?.displayName {
+            speakImageController.updateShortcutDisplay(display)
+        }
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -218,6 +224,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         state.model = model.rawValue
         transcriber = Transcriber(model: model)
+        speakImageController.transcribeSamples = { [weak self] samples in
+            guard let self, let activeTranscriber = self.transcriber else { return nil }
+            return try await activeTranscriber.transcribe(samples)
+        }
+        speakImageController.playStartSound = { [weak self] in
+            self?.playSound(Click.press)
+        }
+        speakImageController.playStopSound = { [weak self] in
+            self?.playSound(Click.release)
+        }
+        speakImageController.openModelsSettings = { [weak self] in
+            guard let self else { return }
+            self.store?.selectedSettingsCategory = .models
+            self.store?.focusSettingsAnchor = "imggen"
+            self.windowController?.show(tab: .settings)
+        }
+        LocalImageGenerator.isRecordingOrDictating = { [weak self] in
+            guard let self else { return false }
+            let isDictating: Bool
+            if case .idle = self.phase { isDictating = false } else { isDictating = true }
+            return isDictating || self.meetingController.isRecording
+        }
         speaker.setPlaybackRate(Float(config.speechRate))
         speaker.narrationMusicEnabled = config.narrationMusic
         speaker.narrationMusicLevel = NarrationMusicLevel(configValue: config.narrationMusicLevel)
@@ -1029,11 +1057,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func makeHotkeyMonitor(
         specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil,
-        meetingBookmarkSpec: HotkeySpec? = nil, meetingNoteSpec: HotkeySpec? = nil
+        meetingBookmarkSpec: HotkeySpec? = nil, meetingNoteSpec: HotkeySpec? = nil,
+        speakImageSpec: HotkeySpec? = nil
     ) -> HotkeyMonitor {
         let monitor = HotkeyMonitor(
             specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
-            meetingBookmarkSpec: meetingBookmarkSpec, meetingNoteSpec: meetingNoteSpec)
+            meetingBookmarkSpec: meetingBookmarkSpec, meetingNoteSpec: meetingNoteSpec,
+            speakImageSpec: speakImageSpec)
         // Read inside the event tap (main run loop): a plain Bool, so it costs nothing.
         monitor.isMeetingActive = { [weak self] in self?.meetingController.isRecording ?? false }
         monitor.onMeetingBookmark = { [weak self] in
@@ -1041,6 +1071,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         monitor.onMeetingNote = { [weak self] in
             DispatchQueue.main.async { self?.addMeetingMoment(openComposer: true) }
+        }
+        monitor.onSpeakImageToggle = { [weak self] in
+            DispatchQueue.main.async { self?.toggleSpeakImageFromHotkey() }
         }
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
@@ -1109,18 +1142,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.readClipboardHotkey != normalized.readClipboardHotkey
             || previous.meetingBookmarkHotkey != normalized.meetingBookmarkHotkey
             || previous.meetingNoteHotkey != normalized.meetingNoteHotkey
+            || previous.speakImageHotkey != normalized.speakImageHotkey
         {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
             let meetingSpec = parseMeetingHotkey(normalized.meetingHotkey, against: specs)
             let readClipboardSpec = parseReadClipboardHotkey(
                 normalized.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
+            let speakImageSpec = parseOptionalHotkey(normalized.speakImageHotkey, name: "speakImageHotkey")
             let wasRunning = hotkey.isRunning
             hotkey.stop()
             hotkey = makeHotkeyMonitor(
                 specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
                 meetingBookmarkSpec: parseOptionalHotkey(normalized.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
-                meetingNoteSpec: parseOptionalHotkey(normalized.meetingNoteHotkey, name: "meetingNoteHotkey"))
+                meetingNoteSpec: parseOptionalHotkey(normalized.meetingNoteHotkey, name: "meetingNoteHotkey"),
+                speakImageSpec: speakImageSpec)
+            if let display = speakImageSpec?.displayName {
+                speakImageController.updateShortcutDisplay(display)
+            }
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
@@ -1637,9 +1676,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    private func toggleSpeakImageFromHotkey() {
+        guard !config.paused else { return }
+        if case .recording = phase { return }
+        speakImageController.trigger()
+    }
+
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
     /// the tap on AVAudioEngine teardown or preparation.
     private func escapePressed() -> Bool {
+        if speakImageController.isActive {
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.speakImageController.dismissIfActive()
+            }
+            return true
+        }
         if case .recording = phase {
             handsFreeLimitWork?.cancel()
             handsFreeLimitWork = nil
