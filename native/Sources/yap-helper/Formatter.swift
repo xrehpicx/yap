@@ -39,6 +39,51 @@ enum Formatter {
         return tidy(text)
     }
 
+    /// Returns `true` when `candidate` immediately after `previous` would be collapsed by
+    /// `Formatter.stutters` (sharing its exact exclusion list: `"had had"`, `"that that"`,
+    /// `"very very"`, numbers, etc.) while NEVER collapsing across sentence-ending punctuation
+    /// such as `"this. This"`.
+    static func wouldCollapseStutter(previous: String, candidate: String) -> Bool {
+        guard !previous.isEmpty, !candidate.isEmpty else { return false }
+        // Never collapse across sentence-ending punctuation or line breaks.
+        if let last = previous.last, ".!?…\n".contains(last) {
+            return false
+        }
+        // Only guard exact repeated word tokens (ignoring case and outer non-sentence punctuation).
+        let prevNorm = StablePrefixConsensus.normalizeToken(previous)
+        let candNorm = StablePrefixConsensus.normalizeToken(candidate)
+        guard !prevNorm.isEmpty, prevNorm == candNorm else { return false }
+        let pair = "\(previous) \(candidate)"
+        let collapsed = stutters.stringByReplacingMatches(in: pair, range: pair.fullRange, withTemplate: "$1")
+        return collapsed != pair
+    }
+
+    /// Lightweight deletion/repair-only pass used by Live Dictation Pause Snap (`>= 0.45 s`
+    /// trailing silence) on the currently open sentence only. Runs stutter, filler, restart, and
+    /// spoken self-correction cleanup WITHOUT digit/number, list, brand, or paragraph rewrites
+    /// (which wait cleanly until key-up).
+    static func formatLivePauseSnap(_ input: String) -> String {
+        guard !input.isEmpty else { return input }
+        let hadTrailingSpace = input.hasSuffix(" ")
+        var text = input
+        text = retractScratchThat(text)
+        text = stripFillers(text)
+        text = fragments(text)
+        text = fillerLike(text)
+        text = restarts(text)
+        text = sentenceRestarts(text)
+        text = prefixRepairs(text)
+        text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        text = cleanDoubleTo(text)
+        text = selfCorrections(text)
+        text = retractCues(text)
+        text = tidy(text)
+        if hadTrailingSpace, !text.isEmpty, !text.hasSuffix(" ") {
+            text.append(" ")
+        }
+        return text
+    }
+
     // MARK: - Spoken commands
 
     private static let scratchThat = regex(#"[,;:]?\s*\b(?:scratch|strike) that\b[.,;:!?]?\s*"#)

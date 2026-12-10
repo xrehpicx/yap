@@ -242,6 +242,187 @@ enum ScreenContext {
         return nil
     }
 
+    struct CaretSnapshot: Equatable, Sendable {
+        let selectionLength: Int
+        let textBeforeCaret: String
+        let fieldText: String?
+    }
+
+    /// Reads the exact caret selection length and trailing characters immediately before the caret
+    /// for Live Dictation's Return Safety Check (works on AppKit, Chromium/Electron, and WebKit).
+    static func caretSnapshot(
+        of element: AXUIElement,
+        pid: pid_t,
+        timeout: Float = 0.12,
+        maxBeforeChars: Int = 128
+    ) -> CaretSnapshot? {
+        if pid == getpid() {
+            let readLocal: () -> CaretSnapshot? = {
+                guard let textView = NSApp.keyWindow?.firstResponder as? NSText else { return nil }
+                if let field = (textView as? NSTextView)?.delegate as? NSView,
+                    field is NSSecureTextField
+                {
+                    return nil
+                }
+                let full = textView.string
+                let ns = full as NSString
+                let range = textView.selectedRange
+                guard range.location != NSNotFound, range.location >= 0,
+                    NSMaxRange(range) <= ns.length
+                else { return nil }
+                let bStart = max(0, range.location - maxBeforeChars)
+                let before = sanitizeInsertionSlice(
+                    ns.substring(with: NSRange(location: bStart, length: range.location - bStart)))
+                return CaretSnapshot(
+                    selectionLength: range.length,
+                    textBeforeCaret: before,
+                    fieldText: sanitizeInsertionSlice(full)
+                )
+            }
+            return Thread.isMainThread ? readLocal() : DispatchQueue.main.sync(execute: readLocal)
+        }
+
+        guard AXIsProcessTrusted() else { return nil }
+        AXUIElementSetMessagingTimeout(element, timeout)
+        if let snap = caretSnapshotFromAX(element, maxBeforeChars: maxBeforeChars) {
+            return snap
+        }
+        if let parent = self.element(element, kAXParentAttribute) {
+            AXUIElementSetMessagingTimeout(parent, timeout)
+            if let snap = caretSnapshotFromAX(parent, maxBeforeChars: maxBeforeChars) {
+                return snap
+            }
+        }
+        return nil
+    }
+
+    /// Reads a bounded snapshot of text currently inside `element` (for Detached smart clipboard
+    /// checking whether the already-typed prefix is still intact in the origin field).
+    static func readFieldText(of element: AXUIElement, pid: pid_t, timeout: Float = 0.12) -> String? {
+        if let snap = caretSnapshot(of: element, pid: pid, timeout: timeout, maxBeforeChars: 256) {
+            return snap.fieldText ?? snap.textBeforeCaret
+        }
+        guard AXIsProcessTrusted() else { return nil }
+        AXUIElementSetMessagingTimeout(element, timeout)
+        if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
+        if let val = string(element, kAXValueAttribute) {
+            return sanitizeInsertionSlice(String(val.suffix(20_000)))
+        }
+        return nil
+    }
+
+    private static func caretSnapshotFromAX(_ element: AXUIElement, maxBeforeChars: Int) -> CaretSnapshot? {
+        if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return nil }
+        let role = string(element, kAXRoleAttribute) ?? ""
+        guard isLikelyEditableTextElement(element, role: role) else { return nil }
+
+        // 1) Standard AppKit / Chromium AXSelectedTextRange path.
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+            let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID()
+        {
+            var sel = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel),
+                sel.location >= 0, sel.length >= 0
+            {
+                let totalChars: Int? = {
+                    var countRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+                        let num = countRef as? NSNumber
+                    {
+                        return max(0, num.intValue)
+                    }
+                    return nil
+                }()
+
+                let bStart = max(0, sel.location - maxBeforeChars)
+                let bLen = sel.location - bStart
+                let beforeStr: String? = bLen == 0 ? "" : stringForCFRange(element, location: bStart, length: bLen)
+                if let beforeStr {
+                    let sanitizedBefore = sanitizeInsertionSlice(beforeStr)
+                    let fullValue: String? = (totalChars ?? 0) <= 50_000
+                        ? string(element, kAXValueAttribute).map(sanitizeInsertionSlice)
+                        : nil
+                    return CaretSnapshot(
+                        selectionLength: sel.length,
+                        textBeforeCaret: sanitizedBefore,
+                        fieldText: fullValue ?? sanitizedBefore
+                    )
+                }
+
+                if (totalChars ?? 0) <= 200_000, let full = string(element, kAXValueAttribute) {
+                    let ns = full as NSString
+                    if sel.location <= ns.length {
+                        let s0 = max(0, sel.location - maxBeforeChars)
+                        let before = sanitizeInsertionSlice(
+                            ns.substring(with: NSRange(location: s0, length: sel.location - s0)))
+                        return CaretSnapshot(
+                            selectionLength: sel.length,
+                            textBeforeCaret: before,
+                            fieldText: sanitizeInsertionSlice(full)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2) WebKit / Safari / Chromium / Electron contenteditable path via AXSelectedTextMarkerRange.
+        var selMarkerRange: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &selMarkerRange) == .success,
+            let selMarkerRange
+        {
+            var fullMarkerRange: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element, "AXTextMarkerRangeForUIElement" as CFString, element, &fullMarkerRange) == .success,
+                let fullMarkerRange
+            {
+                var selStart: CFTypeRef?
+                var selEnd: CFTypeRef?
+                var fullStart: CFTypeRef?
+                var fullEnd: CFTypeRef?
+                let ok1 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStartTextMarkerForTextMarkerRange" as CFString, selMarkerRange, &selStart) == .success
+                let ok2 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXEndTextMarkerForTextMarkerRange" as CFString, selMarkerRange, &selEnd) == .success
+                let ok3 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStartTextMarkerForTextMarkerRange" as CFString, fullMarkerRange, &fullStart) == .success
+                let ok4 = AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXEndTextMarkerForTextMarkerRange" as CFString, fullMarkerRange, &fullEnd) == .success
+
+                if ok1, ok2, ok3, ok4,
+                    let selStart, let selEnd, let fullStart, let fullEnd
+                {
+                    let selLen: Int
+                    if CFEqual(selStart, selEnd) {
+                        selLen = 0
+                    } else {
+                        var selectedRef: CFTypeRef?
+                        if AXUIElementCopyParameterizedAttributeValue(
+                            element, "AXStringForTextMarkerRange" as CFString, selMarkerRange, &selectedRef) == .success,
+                            let selectedStr = selectedRef as? String
+                        {
+                            selLen = max(1, selectedStr.count)
+                        } else {
+                            selLen = 1
+                        }
+                    }
+                    if let beforeText = stringBetweenTextMarkers(element, start: fullStart, end: selStart) {
+                        let sanitizedBefore = sanitizeInsertionSlice(String(beforeText.suffix(maxBeforeChars)))
+                        let fullText = stringBetweenTextMarkers(element, start: fullStart, end: fullEnd)
+                            .map { sanitizeInsertionSlice(String($0.suffix(20_000))) }
+                        return CaretSnapshot(
+                            selectionLength: selLen,
+                            textBeforeCaret: sanitizedBefore,
+                            fieldText: fullText ?? sanitizedBefore
+                        )
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
     private static func isLikelyEditableTextElement(_ element: AXUIElement, role: String) -> Bool {
         if role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole || role == "AXSearchField" {
             return true
@@ -499,10 +680,13 @@ enum ScreenContext {
         "com.exafunction.windsurf",
     ]
 
-    private static func isElectronOrChromium(_ app: NSRunningApplication) -> Bool {
-        if let bundleID = app.bundleIdentifier,
-           chromiumOrElectronBundlePrefixes.contains(where: { bundleID.hasPrefix($0) })
-        {
+    static func isElectronOrChromium(bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return chromiumOrElectronBundlePrefixes.contains(where: { bundleID.hasPrefix($0) })
+    }
+
+    static func isElectronOrChromium(_ app: NSRunningApplication) -> Bool {
+        if isElectronOrChromium(bundleID: app.bundleIdentifier) {
             return true
         }
         guard let bundle = app.bundleURL else { return false }
@@ -517,6 +701,11 @@ enum ScreenContext {
         return frameworks.contains {
             FileManager.default.fileExists(atPath: bundle.appendingPathComponent($0).path)
         }
+    }
+
+    static func isElectronOrChromium(pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return isElectronOrChromium(app)
     }
 
     static func forgetTerminated(pid: pid_t) {
