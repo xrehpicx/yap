@@ -167,6 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// AX focus + clipboard snapshot captured at key-down (and maybe pre-armed with a speculative
     /// transcript) so key-up delivery skips the AX IPC and pasteboard snapshot.
     private var preparedDelivery: Inserter.PreparedDelivery?
+    /// Live "Type as you speak" engine (stable-prefix streaming + Style A Liquid Ink Shimmer).
+    private let liveTyper = LiveDictationTyper()
+    /// Focus snapshot captured at key-down when live typing is active (without touching clipboard).
+    private var liveTypingFocusSnapshot: Inserter.FocusSnapshot?
     /// Surrounding text before/after the caret captured asynchronously at key-down so inserted
     /// text fits naturally into an existing sentence without adding any key-up latency.
     private var capturedInsertionContext: (take: Int, pid: pid_t, context: InsertionContext)?
@@ -329,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             ScreenContext.forgetTerminated(pid: app.processIdentifier)
         }
         // Switching apps ends an edit watch: one last read of the field, then learn from it.
+        // Also immediately pauses live "Type as you speak" so text never sprays into the wrong window.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
         ) { [weak self] notification in
@@ -336,6 +341,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return
             }
             self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
+            let newPID = app.processIdentifier
+            DispatchQueue.main.async { [weak self] in
+                self?.liveTyper.handleAppSwitch(toPID: newPID)
+            }
         }
         // System sleep: rooms hand off & finalize a local snapshot; solo meetings flush/seal chunks
         // cleanly and log `.systemSleep` without preventing macOS from sleeping.
@@ -392,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        liveTyper.cancel()
         flushPendingNotesSave()
         hookEngine.flushNotes()
         // Give just-flushed hooks a moment to spawn (they lead their own process group and outlive us).
@@ -1600,11 +1610,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         refresh()
         prepareVocabulary()
-        if Transcriber.labSpeculate {
+        liveTypingFocusSnapshot = nil
+        if config.liveTypeAsYouSpeak && config.paste != .clipboard {
+            Inserter.disarm(preparedDelivery)
+            preparedDelivery = nil
+            startLiveTypingSessionIfEligible()
+        }
+        if !liveTyper.isSessionActive, Transcriber.labSpeculate {
             Inserter.disarm(preparedDelivery)
             preparedDelivery = Inserter.prepare(config: config)
         }
         captureInsertionContextForCurrentTake()
+    }
+
+    private func startLiveTypingSessionIfEligible() {
+        guard config.liveTypeAsYouSpeak, config.paste != .clipboard, let activeTranscriber = self.transcriber, state.modelReady else {
+            return
+        }
+        let snapshot = Inserter.captureFocusSnapshot()
+        let resolvedFocus = Inserter.resolveFocus(for: snapshot, config: config)
+        guard resolvedFocus != .none, let snapshot else { return }
+        liveTypingFocusSnapshot = snapshot
+
+        let useStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
+        let streamTranscriber = streamingTranscriber
+        let streamTakeID = activeStreamingTakeID
+        let screenBox = self.screenVocabBox
+        let rec = self.recorder
+        let pollTracker = LivePollWatermark()
+
+        liveTyper.startSession(
+            targetSnapshot: snapshot,
+            focus: resolvedFocus,
+            shimmer: config.typingShimmerAnimation
+        ) {
+            let timeline = rec.captureTimeline
+            guard timeline.heard, timeline.totalSeconds >= 0.35 else { return nil }
+
+            if useStreaming, let streamTranscriber, let streamTakeID {
+                if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
+                    return spec
+                }
+                return await streamTranscriber.committedStreamingText(generation: streamTakeID)
+            }
+
+            // Offline fast models (Fluid Pro / Mini / Parakeet): transcribe incremental buffer
+            // whenever at least 140 ms of new audio has arrived since the previous pass.
+            guard !activeTranscriber.model.isStreaming else { return nil }
+            let snap = rec.snapshotRaw()
+            guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.14) else {
+                return nil
+            }
+            let samples16k = Recorder.resample(snap.segments)
+            guard samples16k.count >= Int(Recorder.targetSampleRate * 0.3) else { return nil }
+            let plan = screenBox.snapshot().vocab?.plan
+            let transcript = try? await activeTranscriber.transcribe(samples16k, plan: plan)
+            return transcript?.text
+        }
     }
 
     private func captureInsertionContextForCurrentTake() {
@@ -1848,6 +1910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard !text.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard !self.liveTyper.isSessionActive else { return }
             guard case .recording(_, handsFree: false) = self.phase,
                 self.activeStreamingTakeID == takeID, let prepared = self.preparedDelivery
             else { return }
@@ -1918,6 +1981,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishCancellingRecording() {
+        liveTyper.cancel()
+        liveTypingFocusSnapshot = nil
         Inserter.disarm(preparedDelivery)
         preparedDelivery = nil
         stopLiveStreaming(cancel: true)
@@ -1946,6 +2011,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let capturedStreamTranscriber = streamingTranscriber
         let capturedStreamTakeID = activeStreamingTakeID
         let activeModelID = (usedStreaming ? capturedStreamTranscriber?.model : fallbackTranscriber.model)?.rawValue ?? state.model
+        let liveSessionActive = liveTyper.isSessionActive
+        if liveSessionActive {
+            // Immediately stop incremental ASR polling so final key-up ASR gets instant actor access.
+            liveTyper.stopPolling()
+        }
 
         // Reuse keyDown focus snapshot when the frontmost app hasn't changed, avoiding an AX IPC
         // round-trip on the key-up critical path (especially on 0 ms speculative hits).
@@ -1954,6 +2024,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == snap.pid
             {
                 return snap
+            }
+            if let liveSnap = self.liveTypingFocusSnapshot,
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == liveSnap.pid
+            {
+                return liveSnap
             }
             return Inserter.captureFocusSnapshot()
         }
@@ -1967,8 +2042,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Fast Path 1: 0 ms Instant Speculative Hit!
         // Accepts BEFORE flashing `.transcribing` HUD, logging, or tearing down audio ONLY when:
         // - sample-indexed invariant proves ASR saw every loud sample + full stop silence,
-        // - screen vocabulary & frontmost app match what the polish was computed against.
-        if Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
+        // - screen vocabulary & frontmost app match what the polish was computed against,
+        // - live "Type as you speak" is not active (which reconciles against already-typed text).
+        if !liveSessionActive, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
             if let spec = speculation.result(take: takeID),
                 spec.screenVersion == currentScreenSnap.version,
@@ -2007,6 +2083,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
             waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
                 if self.config.paused || self.take != thisTake {
+                    self.liveTyper.cancel()
+                    self.liveTypingFocusSnapshot = nil
                     Inserter.disarm(self.preparedDelivery)
                     self.preparedDelivery = nil
                     self.stopLiveStreaming(cancel: true)
@@ -2073,6 +2151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.
                         guard !self.config.paused, self.take == thisTake else {
+                            self.liveTyper.cancel()
+                            self.liveTypingFocusSnapshot = nil
                             Inserter.disarm(self.preparedDelivery)
                             self.preparedDelivery = nil
                             self.phase = .idle
@@ -2112,6 +2192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
                         guard !self.config.paused, self.take == thisTake else {
+                            self.liveTyper.cancel()
+                            self.liveTypingFocusSnapshot = nil
                             Inserter.disarm(self.preparedDelivery)
                             self.preparedDelivery = nil
                             self.phase = .idle
@@ -2125,20 +2207,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         }
                         let telemetry = HistoryTelemetry(
                             model: activeModelID,
-                            path: usedStreaming ? "streaming" : "offline",
+                            path: liveSessionActive ? "live_typing" : (usedStreaming ? "streaming" : "offline"),
                             tailMs: tailMs,
                             asrMs: asrMs,
                             formatMs: formatMs,
                             silenceAtKeyUpMs: silenceAtKeyUpMs,
                             handsFree: wasHandsFree,
                             lowLatencyAudio: lowLatencyAudio)
+
+                        var preDeliveredLive: (delivery: Inserter.Delivery, sent: Bool)? = nil
+                        if liveSessionActive && self.liveTyper.isSessionActive {
+                            let resolvedLive = self.resolveDeliveryPayload(
+                                formatted: text, targetFocus: targetFocus, screen: screen ?? self.screenVocabulary)
+                            if resolvedLive.text.isEmpty {
+                                self.liveTyper.cancel()
+                            } else {
+                                let finalizedLive = await self.liveTyper.finalizeOnKeyUp(
+                                    finalPasteText: resolvedLive.pasteText,
+                                    shimmer: self.config.typingShimmerAnimation)
+                                if finalizedLive {
+                                    var didRunAction = false
+                                    if let action = resolvedLive.postAction {
+                                        didRunAction = Inserter.performAction(action, expectedFocus: targetFocus)
+                                    }
+                                    preDeliveredLive = (.liveTyped, didRunAction)
+                                }
+                            }
+                        }
+                        self.liveTypingFocusSnapshot = nil
+
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
                             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace,
-                            screen: screen, audioForMood: moodAudioSamples)
+                            screen: screen, audioForMood: moodAudioSamples, preDelivered: preDeliveredLive)
                     } catch is CancellationError {
+                        self.liveTyper.cancel()
+                        self.liveTypingFocusSnapshot = nil
                         Log.info("transcription cancelled")
                     } catch {
+                        self.liveTyper.cancel()
+                        self.liveTypingFocusSnapshot = nil
                         Log.info("transcription failed: \(error.localizedDescription)")
                         self.hud.flash(symbol: "exclamationmark.triangle.fill", "Couldn’t transcribe")
                     }
@@ -2149,7 +2257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
-        if Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
+        if !liveSessionActive, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
             // Fast Path 2: Fine-grained join / evidence wait.
             // If an ASR+polish pass is already in flight OR already finished waiting only for the
@@ -2305,7 +2413,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         targetFocus: Inserter.FocusSnapshot?, telemetry: HistoryTelemetry, trace: DictationTrace = .none,
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
-        lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil
+        lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
+        preDelivered: (delivery: Inserter.Delivery, sent: Bool)? = nil
     ) {
         let resolved = resolveDeliveryPayload(formatted: formatted, targetFocus: targetFocus, screen: screen ?? screenVocabulary)
         let text = resolved.text
@@ -2357,33 +2466,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
         let deliveryTake = self.take
         let insertStart = CFAbsoluteTimeGetCurrent()
-        let result = Inserter.deliver(
-            text,
-            config: config,
-            postPasteAction: postAction,
-            preformattedPasteText: pasteText,
-            targetSnapshot: targetFocus,
-            prepared: prepared
-        ) { [weak self] resolvedDelivery in
-            guard let self else { return }
-            if self.pendingDeliveryProbeTake == deliveryTake {
-                self.pendingDeliveryProbeTake = nil
-            }
-            Log.info("delivery probe resolved → \(resolvedDelivery.rawValue)")
-            guard self.take == deliveryTake, self.phase.isIdle else { return }
-            switch resolvedDelivery {
-            case .copied:
-                if self.config.hud {
-                    self.hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 2.2)
+        let result: (delivery: Inserter.Delivery, sent: Bool)
+        if let preDelivered {
+            Inserter.disarm(prepared)
+            result = preDelivered
+        } else {
+            result = Inserter.deliver(
+                text,
+                config: config,
+                postPasteAction: postAction,
+                preformattedPasteText: pasteText,
+                targetSnapshot: targetFocus,
+                prepared: prepared
+            ) { [weak self] resolvedDelivery in
+                guard let self else { return }
+                if self.pendingDeliveryProbeTake == deliveryTake {
+                    self.pendingDeliveryProbeTake = nil
                 }
-            case .notInserted:
-                if self.config.hud {
-                    self.hud.showCopyPrompt(text: text)
-                }
-            case .pasted, .pastedAndCopied, .probing:
-                self.hud.hide()
-                if postAction == nil {
-                    self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+                Log.info("delivery probe resolved → \(resolvedDelivery.rawValue)")
+                guard self.take == deliveryTake, self.phase.isIdle else { return }
+                switch resolvedDelivery {
+                case .copied:
+                    if self.config.hud {
+                        self.hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 2.2)
+                    }
+                case .notInserted:
+                    if self.config.hud {
+                        self.hud.showCopyPrompt(text: text)
+                    }
+                case .pasted, .pastedAndCopied, .probing, .liveTyped:
+                    self.hud.hide()
+                    if postAction == nil {
+                        self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+                    }
                 }
             }
         }
@@ -2471,7 +2586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         case .probing:
             pendingDeliveryProbeTake = deliveryTake
-        case .pasted, .pastedAndCopied:
+        case .pasted, .pastedAndCopied, .liveTyped:
             pendingDeliveryProbeTake = nil
             hud.hide()
             if !sent {
@@ -2482,7 +2597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if let matchedRule, matchedRule.action == .hook {
             emitVoiceCommand(
                 rule: matchedRule, remainingText: text, appBundleID: sendBundleID,
-                delivered: delivery == .pasted || delivery == .pastedAndCopied || delivery == .probing)
+                delivered: delivery == .pasted || delivery == .pastedAndCopied || delivery == .probing || delivery == .liveTyped)
         }
         // One cached Bool on the hot path; the payload is built off-main after the paste.
         if hookEngine.hasApprovedDictationHooks {

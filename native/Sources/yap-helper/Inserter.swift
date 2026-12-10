@@ -24,6 +24,8 @@ enum Inserter {
         case notInserted = "not_inserted"
         /// Focus was ambiguous: posted Cmd+V with a promised pasteboard to see whether an app reads it.
         case probing
+        /// Streamed directly into the focused input via "Type as you speak" (clipboard untouched).
+        case liveTyped = "live_typed"
     }
 
     private static let textRoles: Set<String> = [
@@ -75,6 +77,17 @@ enum Inserter {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let element = AXIsProcessTrusted() ? focusedElement() : nil
         return FocusSnapshot(pid: app.processIdentifier, bundleID: app.bundleIdentifier, element: element)
+    }
+
+    /// Resolves `Focus` for a captured `FocusSnapshot` without touching the clipboard.
+    static func resolveFocus(for snapshot: FocusSnapshot?, config: Config) -> Focus {
+        switch config.paste {
+        case .clipboard: return .none
+        case .always: return .text
+        case .auto:
+            guard AXIsProcessTrusted() else { return .none }
+            return focus(for: snapshot?.element, bundleID: snapshot?.bundleID)
+        }
     }
 
     static func matchesFocusSnapshot(_ snapshot: FocusSnapshot) -> Bool {

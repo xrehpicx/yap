@@ -4152,6 +4152,7 @@ private struct SettingsView: View {
         SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
+        SearchEntry(id: "dictation-live-typing", sectionID: "text", title: "Type as you speak & liquid ink shimmer", keywords: "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor", category: .dictation),
         SearchEntry(id: "dictation-format", sectionID: "text", title: "Tidy up & local AI polish", keywords: "format filler words scratch that local ai polish lfm2.5 screen context learn edits corrections numbers digits dates currency dollars percent itn inverse text normalization", category: .dictation),
         SearchEntry(id: "dictation-voice-commands", sectionID: "voicecommands", title: "Voice commands", keywords: "voice command trigger phrase send message submit return shortcut undo clear", category: .dictation),
         SearchEntry(id: "dictation-autosend", sectionID: "autosend", title: "Auto-Send apps", keywords: "auto send return enter chat slack discord messages", category: .dictation),
@@ -5008,6 +5009,19 @@ private struct SettingsView: View {
                 Toggle(isOn: binding(\.autoCopyWhenNoField)) {
                     Text("Auto-copy when no text field is focused")
                     Text("When off, leaves your clipboard untouched and shows a Copy button on the pill.")
+                }
+            }
+
+            Toggle(isOn: binding(\.liveTypeAsYouSpeak)) {
+                Text("Type as you speak")
+                Text("Streams stabilized words live into the focused field while you hold the hotkey without touching your clipboard.")
+            }
+            .disabled(store.config.paste == .clipboard)
+
+            if store.config.liveTypeAsYouSpeak && store.config.paste != .clipboard {
+                Toggle(isOn: binding(\.typingShimmerAnimation)) {
+                    Text("Liquid ink shimmer while typing")
+                    Text("Sweeps a warm golden-amber light wave across each newly typed word with a soft glowing caret aura.")
                 }
             }
 
