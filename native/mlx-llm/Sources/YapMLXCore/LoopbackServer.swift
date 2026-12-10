@@ -269,12 +269,18 @@ public final class ActivityTracker: @unchecked Sendable {
 /// Minimal loopback-only HTTP/1.1 server (one request per connection) built on `NWListener`.
 public final class LoopbackServer: @unchecked Sendable {
     private let engine: any ChatEngine
+    private let musicEngine: (any MusicEngine)?
     private let activity: ActivityTracker
     private let queue = DispatchQueue(label: "yap-mlx.server")
     private var listener: NWListener?
 
-    public init(engine: any ChatEngine, activity: ActivityTracker = ActivityTracker()) {
+    public init(
+        engine: any ChatEngine,
+        musicEngine: (any MusicEngine)? = nil,
+        activity: ActivityTracker = ActivityTracker()
+    ) {
         self.engine = engine
+        self.musicEngine = musicEngine
         self.activity = activity
     }
 
@@ -340,7 +346,7 @@ public final class LoopbackServer: @unchecked Sendable {
                 }
                 // Arm an EOF read so a client closing its socket mid-generation cancels the GPU task
                 // even on non-streaming requests where no SSE chunks are being written.
-                if request.path == "/v1/chat/completions" {
+                if request.path == "/v1/chat/completions" || request.path == "/v1/audio/music" {
                     connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isDone, err in
                         if isDone || err != nil {
                             writer.markClosed()
@@ -383,10 +389,61 @@ public final class LoopbackServer: @unchecked Sendable {
             await warmPrefix(request, writer: writer)
         case ("POST", "/v1/chat/completions"):
             await chatCompletions(request, writer: writer)
-        case (_, "/health"), (_, "/v1/load"), (_, "/v1/unload"), (_, "/v1/warm-prefix"), (_, "/v1/chat/completions"):
+        case ("GET", "/v1/audio/music"):
+            await musicStatus(writer: writer)
+        case ("POST", "/v1/audio/music"):
+            await audioMusic(request, writer: writer)
+        case (_, "/health"), (_, "/v1/load"), (_, "/v1/unload"), (_, "/v1/warm-prefix"), (_, "/v1/chat/completions"),
+            (_, "/v1/audio/music"):
             writer.sendJSON(status: 405, body: ChatAPI.error("method not allowed"))
         default:
             writer.sendJSON(status: 404, body: ChatAPI.error("not found"))
+        }
+    }
+
+    private func musicStatus(writer: ResponseWriter) async {
+        guard let musicEngine else {
+            writer.sendJSON(status: 503, body: ChatAPI.error("music generation is not configured", type: "music_unavailable"))
+            return
+        }
+        let status = await musicEngine.status()
+        writer.sendJSON(status: 200, body: status.jsonData)
+    }
+
+    private func audioMusic(_ http: HTTPRequest, writer: ResponseWriter) async {
+        guard let musicEngine else {
+            writer.sendJSON(status: 503, body: ChatAPI.error("music generation is not configured", type: "music_unavailable"))
+            return
+        }
+        let request: MusicGenerationRequest
+        do {
+            request = try MusicGenerationRequest.decode(http.body)
+        } catch {
+            writer.sendJSON(status: 400, body: ChatAPI.error(String(describing: error)))
+            return
+        }
+        if request.statusOnly {
+            let status = await musicEngine.status()
+            writer.sendJSON(status: 200, body: status.jsonData)
+            return
+        }
+        do {
+            let result = try await musicEngine.generate(request)
+            if writer.isClosed || Task.isCancelled {
+                writer.finish()
+                return
+            }
+            let headers: [(String, String)] = [
+                ("X-Audio-Duration", String(format: "%.3f", result.durationSeconds)),
+                ("X-Audio-RMS-DB", String(format: "%.2f", result.rmsDB)),
+                ("X-Gen-Seconds", String(format: "%.3f", result.generationSeconds)),
+                ("X-Audio-Seed", "\(result.seed)"),
+            ]
+            writer.sendBinary(status: 200, contentType: "audio/wav", headers: headers, body: result.wavData)
+        } catch is CancellationError {
+            writer.finish()
+        } catch {
+            writer.sendJSON(status: 503, body: ChatAPI.error(error.localizedDescription, type: "music_generation_failed"))
         }
     }
 
@@ -525,13 +582,16 @@ final class ResponseWriter: @unchecked Sendable {
         }
     }
 
-    func sendHead(status: Int, contentType: String, contentLength: Int?) {
+    func sendHead(status: Int, contentType: String, contentLength: Int?, extraHeaders: [(String, String)] = []) {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
         head += "Content-Type: \(contentType)\r\n"
         if let contentLength {
             head += "Content-Length: \(contentLength)\r\n"
         } else {
             head += "Cache-Control: no-cache\r\n"
+        }
+        for (name, value) in extraHeaders {
+            head += "\(name): \(value)\r\n"
         }
         head += "Connection: close\r\n\r\n"
         sendBody(Data(head.utf8))
@@ -546,6 +606,12 @@ final class ResponseWriter: @unchecked Sendable {
 
     func sendJSON(status: Int, body: Data) {
         sendHead(status: status, contentType: "application/json", contentLength: body.count)
+        sendBody(body)
+        finish()
+    }
+
+    func sendBinary(status: Int, contentType: String, headers: [(String, String)] = [], body: Data) {
+        sendHead(status: status, contentType: contentType, contentLength: body.count, extraHeaders: headers)
         sendBody(body)
         finish()
     }

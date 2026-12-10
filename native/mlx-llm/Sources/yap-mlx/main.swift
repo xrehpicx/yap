@@ -62,6 +62,45 @@ func metallibAvailable() -> Bool {
     return candidates.contains { fm.fileExists(atPath: $0.path) }
 }
 
+if options.musicStatus {
+    let status = SA3Downloader(cacheDir: options.musicCacheDir).status
+    emit(String(decoding: status.jsonData, as: UTF8.self))
+    exit(0)
+}
+
+if options.deleteMusic {
+    let downloader = SA3Downloader(cacheDir: options.musicCacheDir)
+    do {
+        try downloader.deleteCache()
+        emit(String(decoding: downloader.status.jsonData, as: UTF8.self))
+        exit(0)
+    } catch {
+        fail("failed to delete music cache: \(error.localizedDescription)", code: 1)
+    }
+}
+
+if options.downloadMusic {
+    let cacheDir = options.musicCacheDir
+    Task {
+        let downloader = SA3Downloader(cacheDir: cacheDir)
+        let throttle = Throttle(interval: 0.25)
+        let modelID = SA3BundlePaths.defaultRepoID
+        do {
+            let paths = try await downloader.ensureDownloaded { done, total in
+                if throttle.shouldEmit(final: done >= total) {
+                    emit(DownloadEvent.progress(model: modelID, completedBytes: done, totalBytes: total).jsonLine)
+                }
+            }
+            emit(DownloadEvent.done(model: modelID, path: paths.root.path).jsonLine)
+            exit(0)
+        } catch {
+            emit(DownloadEvent.failed(model: modelID, message: error.localizedDescription).jsonLine)
+            exit(1)
+        }
+    }
+    dispatchMain()
+}
+
 if options.downloadOnly {
     let model = options.model
     Task {
@@ -91,9 +130,50 @@ guard metallibAvailable() else {
     fail("mlx.metallib not found next to the executable; rebuild with scripts/build-native.mjs", code: 3)
 }
 
+if let prompt = options.generateMusicPrompt {
+    let outputURL = options.outputPath ?? URL(fileURLWithPath: "/tmp/sa3-output.wav")
+    let request = MusicGenerationRequest(
+        prompt: prompt,
+        seconds: options.musicSeconds,
+        seed: options.musicSeed,
+        steps: options.musicSteps,
+        cfgScale: options.musicCFGScale)
+    let musicCacheDir = options.musicCacheDir
+    Task {
+        let engine = SA3MusicEngine(cacheDir: musicCacheDir)
+        do {
+            let result = try await engine.generate(request)
+            let parent = outputURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try result.wavData.write(to: outputURL, options: .atomic)
+            let durationRounded = (result.durationSeconds * 1000.0).rounded() / 1000.0
+            let rmsRounded = (result.rmsDB * 100.0).rounded() / 100.0
+            let peakRounded = (result.peakLinear * 10000.0).rounded() / 10000.0
+            let genRounded = (result.generationSeconds * 1000.0).rounded() / 1000.0
+            let payload: [String: Any] = [
+                "status": "ok",
+                "output": outputURL.path,
+                "duration_seconds": durationRounded,
+                "rms_db": rmsRounded,
+                "peak_linear": peakRounded,
+                "gen_seconds": genRounded,
+                "seed": result.seed,
+                "bytes": result.wavData.count,
+            ]
+            let summary = ChatAPI.json(payload)
+            emit(String(decoding: summary, as: UTF8.self))
+            exit(0)
+        } catch {
+            fail("music generation failed: \(error.localizedDescription)", code: 1)
+        }
+    }
+    dispatchMain()
+}
+
 let activity = ActivityTracker()
 let engine = MLXEngine(modelID: options.model, cacheDir: options.cacheDir)
-let server = LoopbackServer(engine: engine, activity: activity)
+let musicEngine = SA3MusicEngine(cacheDir: options.musicCacheDir)
+let server = LoopbackServer(engine: engine, musicEngine: musicEngine, activity: activity)
 
 signal(SIGPIPE, SIG_IGN)
 for sig in [SIGTERM, SIGINT] {
