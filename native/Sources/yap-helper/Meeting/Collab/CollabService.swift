@@ -159,6 +159,7 @@ final class CollabService: @unchecked Sendable {
     private let stateLock = NSLock()
     private var identity: CollabIdentity?
     private var trustedPeers: TrustedPeerStore?
+    private var alwaysMuteStore: AmbientAlwaysMuteStore?
     private var loading = false
 
     private var config = Config()
@@ -166,6 +167,28 @@ final class CollabService: @unchecked Sendable {
     private var discoveryRunning = false
     private var peerToPeerDemands: Set<String> = []
     private var rawNearbySnapshot = NearbySnapshot.empty
+
+    // Nearby Ambient presence & self-mute state
+    private let ambientPrivacyRateLimiter = AmbientPrivacyRateLimiter()
+    private var ambientListening = false
+    private var ambientSessionToken: String? = nil
+    /// Listener-side inbound `.ambientPrivacy` callbacks (wired by `AppDelegate` to `AmbientRecordingController`).
+    var onInboundAmbientMuteRequest: ((_ request: AmbientMuteRequest, _ sessionToken: String?) async -> AmbientMuteAck)?
+    var onInboundAmbientVadSpan: ((_ span: AmbientVadSpan, _ clockOffsetSeconds: Double) -> Void)?
+    var onAmbientListeningSessionEnded: ((_ previousToken: String?) -> Void)?
+
+    private struct PeerAmbientMuteState: Equatable {
+        var isMuted: Bool = false
+        var scope: AmbientMuteScope? = nil
+        var expiresAt: Date? = nil
+        var sessionToken: String? = nil
+        var listenerDeviceId: String? = nil
+        var eraseAckAt: Date? = nil
+        var lastErasedSegmentsCount: Int? = nil
+        var lastAutoSentKey: String? = nil
+    }
+    private var peerAmbientMuteStates: [String: PeerAmbientMuteState] = [:]
+    private var listenerDeviceIdByPeerId: [String: String] = [:]
 
     // Host side (main thread)
     private var inboundCount = 0
@@ -230,9 +253,11 @@ final class CollabService: @unchecked Sendable {
         let directory = directory
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let trusted = TrustedPeerStore(directory: directory)
+            let alwaysMute = AmbientAlwaysMuteStore(directory: directory)
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.trustedPeers == nil { self.trustedPeers = trusted }
+                if self.alwaysMuteStore == nil { self.alwaysMuteStore = alwaysMute }
                 self.publishTrustedPeers()
             }
         }
@@ -267,7 +292,9 @@ final class CollabService: @unchecked Sendable {
         status: NearbyStatus,
         staticPublicKey: Data? = nil,
         displayName: String? = nil,
-        freezeToken: Bool = false
+        freezeToken: Bool = false,
+        ambientListening: Bool = false,
+        ambientSessionToken: String? = nil
     ) -> CollabDiscovery.Settings {
         CollabDiscovery.Settings(
             visible: visible,
@@ -276,9 +303,28 @@ final class CollabService: @unchecked Sendable {
             status: status,
             staticPublicKey: staticPublicKey,
             displayName: displayName,
-            freezeToken: freezeToken
+            freezeToken: freezeToken,
+            ambientListening: ambientListening,
+            ambientSessionToken: ambientListening ? ambientSessionToken : nil
         )
     }
+
+    /// Updates this Mac's Ambient presence advertisement (`amb=1` + ephemeral `ambSession` token).
+    /// Clears immediately when Ambient is stopped, muted, snoozed, paused, or sleeping.
+    func setAmbientListening(_ listening: Bool) {
+        guard ambientListening != listening else { return }
+        ambientListening = listening
+        if listening {
+            ambientSessionToken = CollabDiscovery.makeAmbientSessionToken()
+        } else {
+            let previous = ambientSessionToken
+            ambientSessionToken = nil
+            onAmbientListeningSessionEnded?(previous)
+        }
+        reconcileStatus()
+    }
+
+    var currentAmbientSessionToken: String? { ambientSessionToken }
 
     private var discoverySettings: CollabDiscovery.Settings {
         let status: NearbyStatus
@@ -291,13 +337,16 @@ final class CollabService: @unchecked Sendable {
         } else {
             status = .idle
         }
+        let advertiseAmbient = ambientListening && config.broadcastAmbientPresence
         return Self.makeDiscoverySettings(
             visible: config.collabVisible,
             hasPeerToPeerBrowseDemand: !peerToPeerDemands.isEmpty,
             status: status,
             staticPublicKey: identity?.staticPublicKey,
             displayName: config.resolvedCollabDisplayName,
-            freezeToken: roomSnapshot.isInLiveRoom)
+            freezeToken: roomSnapshot.isInLiveRoom,
+            ambientListening: advertiseAmbient,
+            ambientSessionToken: advertiseAmbient ? ambientSessionToken : nil)
     }
 
     private func reconcileDiscovery() {
@@ -323,6 +372,7 @@ final class CollabService: @unchecked Sendable {
             for id in Array(pendingApprovals.keys) { resolveApproval(id: id, with: .deny) }
             rawNearbySnapshot = .empty
             store?.nearbySnapshot = .empty
+            store?.nearbyAmbientListeners = []
             Log.info("collab: nearby discovery off")
         }
     }
@@ -345,11 +395,13 @@ final class CollabService: @unchecked Sendable {
                 identity = nil
             }
             let trusted = TrustedPeerStore(directory: directory)
+            let alwaysMute = AmbientAlwaysMuteStore(directory: directory)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.loading = false
                 self.identity = identity
                 if self.trustedPeers == nil { self.trustedPeers = trusted }
+                if self.alwaysMuteStore == nil { self.alwaysMuteStore = alwaysMute }
                 self.publishTrustedPeers()
                 if identity != nil { then() }
             }
@@ -421,6 +473,8 @@ final class CollabService: @unchecked Sendable {
                 isHostingRoom: peer.status == .room))
         }
         if store.nearbyRooms != rooms { store.nearbyRooms = rooms }
+
+        publishNearbyAmbientListeners(snapshot: snapshot, trusted: trusted, keys: keys, now: Date())
 
         let now = Date()
         let ownToken = discovery.currentToken
@@ -655,6 +709,251 @@ final class CollabService: @unchecked Sendable {
         publishTrustedPeers()
     }
 
+    // MARK: Nearby Ambient Presence & Self-Mute (Peer side)
+
+    private func publishNearbyAmbientListeners(
+        snapshot: NearbySnapshot,
+        trusted: [TrustedPeer],
+        keys: [String: Data],
+        now: Date = Date()
+    ) {
+        guard let store else { return }
+        var listeners: [NearbyAmbientListener] = []
+        var autoMuteTargets: [(peerId: String, scope: AmbientMuteScope, sessionKey: String)] = []
+
+        for peer in snapshot.peers where peer.isCompatible && peer.isAmbientListening {
+            let recognizedId = CollabDiscovery.recognize(peer, among: keys)
+            let deviceId = recognizedId ?? listenerDeviceIdByPeerId[peer.id]
+            let isTrusted = recognizedId.map { id in trusted.contains { $0.deviceId == id } } ?? false
+            let name = recognizedId
+                .flatMap { id in trusted.first { $0.deviceId == id }?.displayName }
+                ?? peer.displayName
+                ?? "Nearby Mac"
+            let sessionToken = peer.ambientSessionToken ?? peer.id
+            let sessionKey = "\(peer.id):\(sessionToken)"
+
+            var state = peerAmbientMuteStates[peer.id] ?? PeerAmbientMuteState()
+            if state.listenerDeviceId == nil { state.listenerDeviceId = deviceId }
+
+            // Expire local view of timed mutes if past expiry.
+            if let exp = state.expiresAt, exp <= now {
+                state.isMuted = false
+                state.scope = nil
+                state.expiresAt = nil
+            }
+            // Clear session-scoped mute if the listener rotated to a brand-new Ambient session.
+            if state.scope == .session, let prevToken = state.sessionToken, prevToken != sessionToken {
+                state.isMuted = false
+                state.scope = nil
+                state.sessionToken = nil
+            }
+
+            let alwaysPref = alwaysMuteStore?.matches(deviceId: deviceId, peerId: peer.id)
+            if alwaysPref != nil {
+                if state.lastAutoSentKey != sessionKey {
+                    state.lastAutoSentKey = sessionKey
+                    autoMuteTargets.append((peerId: peer.id, scope: .always, sessionKey: sessionKey))
+                }
+            } else if state.isMuted,
+                      (state.scope == .oneHour || state.scope == .today),
+                      let prevToken = state.sessionToken,
+                      prevToken != sessionToken,
+                      state.lastAutoSentKey != sessionKey
+            {
+                state.lastAutoSentKey = sessionKey
+                autoMuteTargets.append((peerId: peer.id, scope: state.scope ?? .oneHour, sessionKey: sessionKey))
+            }
+
+            peerAmbientMuteStates[peer.id] = state
+            listeners.append(NearbyAmbientListener(
+                peerId: peer.id,
+                listenerDeviceId: state.listenerDeviceId ?? deviceId,
+                displayName: name,
+                sessionToken: sessionToken,
+                lastSeenAt: now,
+                isMutedByMe: state.isMuted || alwaysPref != nil,
+                muteScope: state.scope ?? (alwaysPref != nil ? .always : nil),
+                muteExpiresAt: state.expiresAt,
+                eraseAckAt: state.eraseAckAt,
+                lastErasedSegmentsCount: state.lastErasedSegmentsCount,
+                isTrusted: isTrusted
+            ))
+        }
+
+        if store.nearbyAmbientListeners != listeners {
+            store.nearbyAmbientListeners = listeners
+        }
+        for target in autoMuteTargets {
+            muteSelfFromAmbient(peerId: target.peerId, scope: target.scope, eraseLastSeconds: nil)
+        }
+    }
+
+    private func republishNearbyAmbientListeners() {
+        let trusted = trustedPeers?.all ?? []
+        var keys: [String: Data] = [:]
+        for t in trusted { keys[t.deviceId] = t.staticPublicKey }
+        if let counterparts = roomManager?.ledger.counterpartKeys {
+            keys.merge(counterparts) { a, _ in a }
+        }
+        publishNearbyAmbientListeners(snapshot: rawNearbySnapshot, trusted: trusted, keys: keys)
+    }
+
+    /// Sends a frictionless (no pairing required) self-mute request to a nearby Ambient listener.
+    func muteSelfFromAmbient(peerId: String, scope: AmbientMuteScope, eraseLastSeconds: Double? = nil) {
+        guard discoveryRunning, let identity, let transport = dial(peerId: peerId) else { return }
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        let existing = store?.nearbyAmbientListeners.first { $0.peerId == peerId }
+        let listenerName = existing?.displayName ?? "Nearby Mac"
+        let knownDeviceId = existing?.listenerDeviceId ?? listenerDeviceIdByPeerId[peerId]
+        let clampedErase = eraseLastSeconds.map { min(AmbientMuteRequest.maxEraseLastSeconds, max(0, $0)) }
+        let now = Date()
+        let expiresAt = scope.resolvedExpiry(requested: nil, now: now)
+
+        if scope == .always {
+            alwaysMuteStore?.setAlwaysMute(
+                listenerId: knownDeviceId ?? peerId,
+                displayName: listenerName,
+                peerId: peerId,
+                now: now
+            )
+        }
+
+        // Optimistically reflect state in the store; confirmed/updated on ack.
+        var state = peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+        state.isMuted = true
+        state.scope = scope
+        state.expiresAt = expiresAt
+        state.sessionToken = existing?.sessionToken
+        state.listenerDeviceId = knownDeviceId
+        peerAmbientMuteStates[peerId] = state
+        republishNearbyAmbientListeners()
+
+        Task { [self] in
+            // Load self Voice ID embedding off the main thread so the listener can match us at 0.50 recall.
+            let selfEntry = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load())
+            let emb = selfEntry.flatMap { $0.hasVoiceprint ? SpeakerVoiceprintStore.normalize($0.centroid) : nil }
+            let request = AmbientMuteRequest(
+                peerId: identity.deviceId,
+                displayName: displayName,
+                active: true,
+                scope: scope,
+                expiresAt: expiresAt,
+                voiceprintEmbedding: emb,
+                voiceprintDim: emb?.count,
+                eraseLastSeconds: clampedErase
+            )
+            do {
+                try await transport.start()
+                let channel = try await CollabSecureChannel.establish(
+                    role: .initiator, transport: transport, staticKey: identity.staticKey)
+                _ = try await channel.exchangeHello(
+                    identity: identity, displayName: displayName, intent: .ambientPrivacy, appVersion: appVersion)
+                let ack = try await AmbientPrivacyEngine.sendMuteRequest(request, channel: channel)
+                await MainActor.run {
+                    if !ack.listenerPeerId.isEmpty {
+                        self.listenerDeviceIdByPeerId[peerId] = ack.listenerPeerId
+                        if scope == .always {
+                            self.alwaysMuteStore?.setAlwaysMute(
+                                listenerId: ack.listenerPeerId,
+                                displayName: listenerName,
+                                peerId: peerId
+                            )
+                        }
+                    }
+                    var updated = self.peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+                    updated.isMuted = ack.active
+                    updated.scope = ack.active ? scope : nil
+                    updated.expiresAt = ack.expiresAt
+                    updated.sessionToken = ack.sessionToken.isEmpty ? existing?.sessionToken : ack.sessionToken
+                    updated.listenerDeviceId = ack.listenerPeerId.isEmpty ? knownDeviceId : ack.listenerPeerId
+                    if let erased = ack.erasedSegmentsCount {
+                        updated.eraseAckAt = Date()
+                        updated.lastErasedSegmentsCount = erased
+                    }
+                    self.peerAmbientMuteStates[peerId] = updated
+                    self.republishNearbyAmbientListeners()
+                }
+            } catch {
+                transport.close()
+                Log.info("collab: ambient self-mute request failed (\(error.localizedDescription))")
+            }
+        }
+    }
+
+    /// Cancels self-mute (and removes any persisted `"Always"` preference) for a nearby Ambient listener.
+    func unmuteSelfFromAmbient(peerId: String) {
+        let existing = store?.nearbyAmbientListeners.first { $0.peerId == peerId }
+        let knownDeviceId = existing?.listenerDeviceId ?? listenerDeviceIdByPeerId[peerId]
+        alwaysMuteStore?.remove(deviceId: knownDeviceId, peerId: peerId)
+
+        var state = peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+        state.isMuted = false
+        state.scope = nil
+        state.expiresAt = nil
+        state.lastAutoSentKey = nil
+        peerAmbientMuteStates[peerId] = state
+        republishNearbyAmbientListeners()
+
+        guard discoveryRunning, let identity, let transport = dial(peerId: peerId) else { return }
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        Task {
+            let request = AmbientMuteRequest(
+                peerId: identity.deviceId,
+                displayName: displayName,
+                active: false,
+                scope: .session
+            )
+            do {
+                try await transport.start()
+                let channel = try await CollabSecureChannel.establish(
+                    role: .initiator, transport: transport, staticKey: identity.staticKey)
+                _ = try await channel.exchangeHello(
+                    identity: identity, displayName: displayName, intent: .ambientPrivacy, appVersion: appVersion)
+                _ = try await AmbientPrivacyEngine.sendMuteRequest(request, channel: channel)
+            } catch {
+                transport.close()
+                Log.info("collab: ambient self-unmute request failed (\(error.localizedDescription))")
+            }
+        }
+    }
+
+    /// Requests retroactive erasure of the last `minutes` (clamped to 15 min) of this user's speech
+    /// on `peerId`, preserving their current mute scope (or muting for `.session` if not yet muted).
+    func eraseLastAmbientMinutes(peerId: String, minutes: Double) {
+        let seconds = min(AmbientMuteRequest.maxEraseLastSeconds, max(0, minutes * 60.0))
+        guard seconds > 0 else { return }
+        let scope = peerAmbientMuteStates[peerId]?.scope ?? .session
+        muteSelfFromAmbient(peerId: peerId, scope: scope, eraseLastSeconds: seconds)
+    }
+
+    /// Fallback when this Mac has no enrolled Voice ID: broadcasts a real-time speech window to
+    /// any nearby Ambient listener where we are currently self-muted.
+    func broadcastAmbientVadSpan(startWallClock: Double, endWallClock: Double) {
+        guard discoveryRunning, let identity, endWallClock >= startWallClock else { return }
+        let targets = (store?.nearbyAmbientListeners ?? []).filter(\.isMutedByMe).map(\.peerId)
+        guard !targets.isEmpty else { return }
+        let displayName = config.resolvedCollabDisplayName
+        let appVersion = appVersion
+        let span = AmbientVadSpan(peerId: identity.deviceId, startWallClock: startWallClock, endWallClock: endWallClock)
+        for peerId in targets {
+            guard let transport = dial(peerId: peerId) else { continue }
+            Task {
+                do {
+                    try await transport.start()
+                    let channel = try await CollabSecureChannel.establish(
+                        role: .initiator, transport: transport, staticKey: identity.staticKey)
+                    _ = try await channel.exchangeHello(
+                        identity: identity, displayName: displayName, intent: .ambientPrivacy, appVersion: appVersion)
+                    try await AmbientPrivacyEngine.sendVadSpans([span], channel: channel)
+                } catch {
+                    transport.close()
+                }
+            }
+        }
+    }
+
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     }
@@ -682,6 +981,32 @@ final class CollabService: @unchecked Sendable {
                 await MainActor.run { self.hostChannels[requestId] = channel }
                 let peer = try await channel.exchangeHello(
                     identity: identity, displayName: displayName, intent: .voiceprintSync, appVersion: appVersion)
+                if peer.intent == .ambientPrivacy {
+                    let tokenSnapshot = await MainActor.run { self.ambientSessionToken ?? "" }
+                    await AmbientPrivacyEngine.serve(
+                        channel: channel,
+                        peer: peer,
+                        listenerDeviceId: identity.deviceId,
+                        sessionTokenProvider: { tokenSnapshot },
+                        rateLimiter: self.ambientPrivacyRateLimiter,
+                        onMuteRequest: { [weak self] request, token in
+                            guard let self, let handler = self.onInboundAmbientMuteRequest else {
+                                return AmbientMuteAck(
+                                    listenerPeerId: identity.deviceId,
+                                    sessionToken: token,
+                                    active: false,
+                                    expiresAt: nil,
+                                    erasedSegmentsCount: nil
+                                )
+                            }
+                            return await handler(request, token.isEmpty ? nil : token)
+                        },
+                        onVadSpan: { [weak self] span, offset in
+                            self?.onInboundAmbientVadSpan?(span, offset)
+                        }
+                    )
+                    return
+                }
                 guard peer.intent == .voiceprintSync else {
                     try await self.serveRoomInbound(
                         channel: channel, peer: peer, requestId: requestId, identity: identity, trustedPeers: trustedPeers,

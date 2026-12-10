@@ -462,6 +462,10 @@ final class AppStore: ObservableObject {
     // Live collaborative rooms
     /// Nearby Yappers recording or hosting a room (drives the Meetings banner).
     @Published var nearbyRooms: [NearbyRoomAnnouncement] = []
+    /// Nearby Yappers currently advertising Always-On Ambient listening (`amb=1`).
+    @Published var nearbyAmbientListeners: [NearbyAmbientListener] = []
+    /// Display names of nearby Yappers currently self-muted on this Mac's Ambient listener.
+    @Published var activeAmbientMutedPeers: [String] = []
     @Published var roomJoinPhase: RoomJoinPhase = .idle
     /// Banner ids the user chose "Record Solo" for (hidden until that Yapper stops).
     @Published var dismissedNearbyRoomIds: Set<String> = []
@@ -579,6 +583,10 @@ final class AppStore: ObservableObject {
     var collabLevelsProvider: (() -> [String: AudioLevelTelemetry])?
     var onJoinNearbyRoom: ((_ peerId: String) -> Void)?
     var onCancelRoomJoin: (() -> Void)?
+    /// Nearby Ambient self-mute hooks (wired by `AppDelegate` to `CollabService`).
+    var onMuteSelfFromAmbient: ((_ peerId: String, _ scope: AmbientMuteScope, _ eraseLastSeconds: Double?) -> Void)?
+    var onUnmuteSelfFromAmbient: ((_ peerId: String) -> Void)?
+    var onEraseLastAmbientMinutes: ((_ peerId: String, _ minutes: Double) -> Void)?
     var onToggleCollabMute: (() -> Void)?
     var onRespondToRoomMerge: ((_ accept: Bool) -> Void)?
     var onSaveRoomVoiceIDs: ((_ meetingId: String) -> Void)?

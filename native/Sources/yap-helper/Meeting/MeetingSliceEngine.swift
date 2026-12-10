@@ -215,8 +215,31 @@ struct SealedAudioSlice: Sendable {
     var endSample: Int64 = 0
     /// Leading samples already committed by the previous rolling slice (the 25 s overlap tail).
     var overlapPrefixSamples: Int64 = 0
+    /// Optional explicit wall-clock UNIX timestamp (seconds) corresponding to sample 0 of this slice
+    /// (used for deterministic VAD-span alignment in tests; nil falls back to episode clock).
+    var wallClockStart: Double? = nil
 
     static let sampleRate: Double = 16_000
+
+    /// Returns a copy of this slice with replaced PCM sample buffers (e.g. after muted-peer audio scrubbing).
+    func withAudio(primary: [Float], secondary: [Float]?) -> SealedAudioSlice {
+        SealedAudioSlice(
+            index: index,
+            episodeIndex: episodeIndex,
+            startSeconds: startSeconds,
+            endSeconds: endSeconds,
+            overlapPrefixSeconds: overlapPrefixSeconds,
+            trigger: trigger,
+            confirmedSpeechSeconds: confirmedSpeechSeconds,
+            primarySamples: primary,
+            secondaryMicSamples: secondary,
+            episodeStartSeconds: episodeStartSeconds,
+            startSample: startSample,
+            endSample: endSample,
+            overlapPrefixSamples: overlapPrefixSamples,
+            wallClockStart: wallClockStart
+        )
+    }
 
     private var hasSampleClock: Bool { startSample != 0 || endSample != 0 }
 
@@ -1213,6 +1236,96 @@ final class CrossSliceSpeakerStitcher {
         }
         mergeLog.append((drop, keep))
         return true
+    }
+
+    struct RetroactiveScrubResult: Sendable {
+        var removedSegments: Int
+        var scrubbedSpans: [(start: Double, end: Double)]
+        var removedSpeakerIds: Set<String>
+        var isNowEmpty: Bool
+    }
+
+    /// Retroactively removes segments (and words) belonging to `matchingSpeakerIds` or overlapping
+    /// `vadSpansEpisodeRelative` whose end falls at or after `cutoff` on the episode clock.
+    /// Earlier segments (`seg.end < cutoff`) and other speakers' turns are preserved intact.
+    func scrubSegments(
+        matchingSpeakerIds: Set<String>,
+        vadSpansEpisodeRelative: [(start: Double, end: Double)],
+        fromEpisodeSeconds cutoff: Double
+    ) -> RetroactiveScrubResult {
+        guard !matchingSpeakerIds.isEmpty || !vadSpansEpisodeRelative.isEmpty else {
+            return RetroactiveScrubResult(
+                removedSegments: 0,
+                scrubbedSpans: [],
+                removedSpeakerIds: [],
+                isNowEmpty: committedSegments.isEmpty
+            )
+        }
+
+        func overlapsVad(_ start: Double, _ end: Double) -> Bool {
+            for span in vadSpansEpisodeRelative {
+                if end >= span.start && start <= span.end { return true }
+            }
+            return false
+        }
+
+        var keptSegments: [MeetingSegment] = []
+        keptSegments.reserveCapacity(committedSegments.count)
+        var removedCount = 0
+        var spans: [(start: Double, end: Double)] = []
+        var removedRangesBySpeaker: [(speakerId: String, start: Double, end: Double)] = []
+
+        for seg in committedSegments {
+            guard seg.end >= cutoff else {
+                keptSegments.append(seg)
+                continue
+            }
+            let bySpeaker = matchingSpeakerIds.contains(seg.speakerId)
+            let byVad = seg.speakerId != "YOU" && !(canonical[seg.speakerId]?.isYou ?? false) && overlapsVad(seg.start, seg.end)
+            if bySpeaker || byVad {
+                removedCount += 1
+                spans.append((max(0, seg.start), max(seg.start, seg.end)))
+                removedRangesBySpeaker.append((seg.speakerId, seg.start, seg.end))
+            } else {
+                keptSegments.append(seg)
+            }
+        }
+
+        guard removedCount > 0 else {
+            return RetroactiveScrubResult(
+                removedSegments: 0,
+                scrubbedSpans: [],
+                removedSpeakerIds: [],
+                isNowEmpty: committedSegments.isEmpty
+            )
+        }
+
+        committedSegments = keptSegments
+        committedWords.removeAll { w in
+            let mid = 0.5 * (w.start + w.end)
+            guard w.end >= cutoff else { return false }
+            if matchingSpeakerIds.contains(w.speakerId) { return true }
+            return removedRangesBySpeaker.contains { $0.speakerId == w.speakerId && mid >= $0.start && mid <= $0.end }
+        }
+        prevSliceSegments.removeAll { seg in
+            guard seg.end >= cutoff else { return false }
+            if matchingSpeakerIds.contains(seg.speakerId) { return true }
+            return seg.speakerId != "YOU" && !(canonical[seg.speakerId]?.isYou ?? false) && overlapsVad(seg.start, seg.end)
+        }
+
+        let remainingSpeakerIds = Set(committedSegments.map(\.speakerId))
+        var droppedSpeakers: Set<String> = []
+        for gid in Array(canonical.keys) where !remainingSpeakerIds.contains(gid) {
+            canonical.removeValue(forKey: gid)
+            droppedSpeakers.insert(gid)
+        }
+
+        return RetroactiveScrubResult(
+            removedSegments: removedCount,
+            scrubbedSpans: AmbientSliceScrubber.mergeSpans(spans),
+            removedSpeakerIds: droppedSpeakers,
+            isNowEmpty: committedSegments.isEmpty
+        )
     }
 
     private func segmentOverlapSeconds(_ idA: String, _ idB: String) -> Double {

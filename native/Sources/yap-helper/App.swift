@@ -741,6 +741,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onNearbyIntroSeen = { [weak self] in self?.applyCollabConfig() }
         store.onJoinNearbyRoom = { [weak self] peerId in self?.collab.joinRoom(peerId: peerId) }
         store.onCancelRoomJoin = { [weak self] in self?.collab.cancelRoomJoin() }
+        store.onMuteSelfFromAmbient = { [weak self] peerId, scope, eraseLastSeconds in
+            self?.collab.muteSelfFromAmbient(peerId: peerId, scope: scope, eraseLastSeconds: eraseLastSeconds)
+        }
+        store.onUnmuteSelfFromAmbient = { [weak self] peerId in
+            self?.collab.unmuteSelfFromAmbient(peerId: peerId)
+        }
+        store.onEraseLastAmbientMinutes = { [weak self] peerId, minutes in
+            self?.collab.eraseLastAmbientMinutes(peerId: peerId, minutes: minutes)
+        }
         store.onToggleCollabMute = { [weak self] in
             guard let self else { return }
             self.meetingController.setCollabMuted(!self.meetingController.isCollabMuted)
@@ -880,6 +889,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if self.meetingController.isRecording { return true }
             if case .success = self.startMeetingRecording(title: nil, modeOverride: .singleMic) { return true }
             return false
+        }
+        collab.onInboundAmbientMuteRequest = { [weak self] request, sessionToken in
+            guard let self else {
+                return AmbientMuteAck(listenerPeerId: "", sessionToken: sessionToken ?? "", active: false)
+            }
+            return await self.ambientController.handleAmbientMuteRequest(request, sessionToken: sessionToken)
+        }
+        collab.onInboundAmbientVadSpan = { [weak self] span, offset in
+            self?.ambientController.handleAmbientVadSpan(span, clockOffsetSeconds: offset)
+        }
+        collab.onAmbientListeningSessionEnded = { [weak self] previousToken in
+            self?.ambientController.clearSessionScopedMutes(forSessionToken: previousToken)
         }
         self.store = store
         collab.attach(store: store)
@@ -1142,6 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.collabAutoAcceptTrusted != normalized.collabAutoAcceptTrusted
             || previous.collabShareSystemAudio != normalized.collabShareSystemAudio
             || previous.collabRequireSameRoom != normalized.collabRequireSameRoom
+            || previous.broadcastAmbientPresence != normalized.broadcastAmbientPresence
         {
             applyCollabConfig()
         }
@@ -3836,9 +3858,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 if self.store?.ambientSnapshot != snapshot {
                     self.store?.ambientSnapshot = snapshot
                 }
+                if self.store?.activeAmbientMutedPeers != snapshot.activeMutedPeerNames {
+                    self.store?.activeAmbientMutedPeers = snapshot.activeMutedPeerNames
+                }
+                self.collab.setAmbientListening(snapshot.isActivelyListening)
                 self.refresh()
                 if snapshot.phase.isEffectivelyIdleForUpdate && snapshot.pendingSlicesCount == 0 {
                     self.onUpdater { $0.notifyIdle() }
+                }
+            }
+        }
+        ambientController.onMutedPeersChanged = { [weak self] names in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.store?.activeAmbientMutedPeers != names {
+                    self.store?.activeAmbientMutedPeers = names
                 }
             }
         }
