@@ -1065,7 +1065,7 @@ struct ScreenVocabulary: Sendable {
     init(texts: [String], always: [String], supportsInlineCode: Bool = false) {
         terms = Vocabulary.terms(in: texts, always: always)
         alwaysTerms = Set(always.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-        var visible = Set(Vocabulary.terms(in: texts, always: []).map { $0.lowercased() })
+        var visible = Set(Vocabulary.terms(in: texts, always: [], includeBuiltIn: false).map { $0.lowercased() })
         for chunk in texts {
             for token in EditDiff.tokens(in: chunk) where token.key.count >= 2 {
                 visible.insert(token.key)

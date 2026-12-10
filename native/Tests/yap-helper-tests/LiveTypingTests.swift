@@ -226,9 +226,12 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(highBacklogCPS, 35.0)
         XCTAssertEqual(maxBacklogCPS, VoicePacedCadence.maxCatchUpCharsPerSecond, accuracy: 0.1)
 
-        // Word breath pauses gently only when caught up, zero when draining backlog.
-        XCTAssertGreaterThan(cadence.wordBreathNanoseconds(backlogChars: 4), 0)
+        // Instant zero-emulation emission: no artificial per-char sleep or inter-word breath pause.
+        XCTAssertEqual(cadence.charDelayNanoseconds(backlogChars: 4), 0)
+        XCTAssertEqual(cadence.charDelayNanoseconds(backlogChars: 20), 0)
+        XCTAssertEqual(cadence.wordBreathNanoseconds(backlogChars: 4), 0)
         XCTAssertEqual(cadence.wordBreathNanoseconds(backlogChars: 20), 0)
+        XCTAssertEqual(VoicePacedCadence.drainCharDelayNanoseconds(totalChars: 40), 0)
 
         // Rolling speaking-rate EMA adapts upward for fast speech and ignores long pauses (> 2.5 s).
         cadence.recordArrival(charCount: 10, now: 1.0)
@@ -865,11 +868,27 @@ final class LiveTypingTests: XCTestCase {
             )
         )
 
-        // Burst budget stays strictly < 120 ms across keystroke counts.
-        for total in [10, 48, 120, 180] {
+        // Preserves a leading boundary space from consecutive takes so Pause Snap never glues words.
+        let leadingSpaceSpan = " I um I think we should ship "
+        let leadingPlan = try XCTUnwrap(
+            PauseSnapEngine.computePlan(
+                openSpan: leadingSpaceSpan,
+                userTouched: false,
+                sentenceRepairPass: { $0 }
+            )
+        )
+        XCTAssertTrue(leadingPlan.repairedOpenSpan.hasPrefix(" "), "Pause Snap must preserve leading boundary space")
+        XCTAssertEqual(
+            String(leadingSpaceSpan.dropLast(leadingPlan.backspaceCount)) + leadingPlan.replacementText,
+            leadingPlan.repairedOpenSpan
+        )
+
+        // Instant burst budget: 0 ns for <= 8 keys and <= 30 ms for up to 120 keys.
+        XCTAssertEqual(PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: 8), 0)
+        for total in [10, 48, 60, 120] {
             let stepNs = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: total)
             let totalMs = Double(stepNs) * Double(total) / 1_000_000.0
-            XCTAssertLessThan(totalMs, 120.0, "Pause snap burst of \(total) keys must finish in < 120 ms")
+            XCTAssertLessThanOrEqual(totalMs, 30.5, "Pause snap burst of \(total) keys must finish in <= 30 ms")
         }
 
         // Syncing consensus after Pause Snap keeps anchoring locked cleanly.
@@ -1116,11 +1135,9 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertEqual(unreadablePayload.kind, .fullText)
         XCTAssertEqual(unreadablePayload.toastTitle, "Copied")
 
-        // Drain cadence caps catch-up duration within <= 450 ms for typical buffered tails.
+        // Instant drain cadence emits zero per-character artificial delay.
         for chars in [10, 40, 120, 200] {
-            let delayNs = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: chars, maxDurationSeconds: 0.45)
-            let totalMs = Double(delayNs) * Double(chars) / 1_000_000.0
-            XCTAssertLessThanOrEqual(totalMs, 460.0)
+            XCTAssertEqual(VoicePacedCadence.drainCharDelayNanoseconds(totalChars: chars, maxDurationSeconds: 0.45), 0)
         }
     }
 
@@ -1150,5 +1167,228 @@ final class LiveTypingTests: XCTestCase {
             "Typing resumed"
         )
         XCTAssertNil(HUD.accessibilityAnnouncement(for: .live, previous: .listening))
+    }
+
+    // MARK: - 9. Instant Chunked Unicode Posting, Burst Pacing, Boundary Spacing & Yap Bias
+
+    func testSyntheticUnicodeTyperUTF16ChunkingASCIIEmojiAndNewlines() {
+        // Empty input produces no chunks.
+        XCTAssertTrue(SyntheticUnicodeTyper.utf16Chunks(for: "").isEmpty)
+
+        // Single-word ASCII fits in 1 chunk (<= 16 UTF-16 units) with 0 inter-chunk delay.
+        let singleWord = SyntheticUnicodeTyper.utf16Chunks(for: "Especially ")
+        XCTAssertEqual(singleWord.count, 1)
+        XCTAssertEqual(String(utf16CodeUnits: singleWord[0], count: singleWord[0].count), "Especially ")
+        XCTAssertEqual(SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: singleWord.count), 0)
+
+        // Multi-word sentence splits cleanly at <= 16 UTF-16 units per chunk and round-trips verbatim.
+        let sentence = "The quick brown fox jumps over the lazy dog immediately."
+        let sentenceChunks = SyntheticUnicodeTyper.utf16Chunks(for: sentence)
+        XCTAssertGreaterThan(sentenceChunks.count, 1)
+        XCTAssertTrue(sentenceChunks.allSatisfy { $0.count <= SyntheticUnicodeTyper.maxUnicodeChunkUTF16Units })
+        XCTAssertEqual(
+            sentenceChunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined(),
+            sentence
+        )
+        XCTAssertLessThanOrEqual(
+            SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: sentenceChunks.count),
+            500_000
+        )
+
+        // Surrogate-pair emoji sitting right on the 16-unit boundary must NEVER split its surrogate pair!
+        let boundaryEmoji = String(repeating: "a", count: 15) + "😀" + "b"
+        let emojiChunks = SyntheticUnicodeTyper.utf16Chunks(for: boundaryEmoji, maxUnits: 16)
+        XCTAssertEqual(emojiChunks.count, 2)
+        XCTAssertEqual(emojiChunks[0].count, 15, "Emoji (2 UTF-16 units) must move whole to chunk 2")
+        XCTAssertEqual(emojiChunks[1].count, 3)
+        for chunk in emojiChunks {
+            if let last = chunk.last {
+                XCTAssertFalse((0xD800...0xDBFF).contains(last), "Chunk must never end on a lone high surrogate")
+            }
+            if let first = chunk.first {
+                XCTAssertFalse((0xDC00...0xDFFF).contains(first), "Chunk must never start on a lone low surrogate")
+            }
+            let decoded = String(utf16CodeUnits: chunk, count: chunk.count)
+            XCTAssertFalse(decoded.contains("\u{FFFD}"), "Decoded chunk must never contain replacement char")
+        }
+        XCTAssertEqual(
+            emojiChunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined(),
+            boundaryEmoji
+        )
+
+        // Multi-scalar ZWJ emoji ("👨‍👩‍👧‍👦" = 11 UTF-16 units) stays whole at default 16-unit limit,
+        // and even under a tiny maxUnits=4 still never splits any UTF-16 surrogate pair.
+        let zwj = "Hi 👨‍👩‍👧‍👦 🇺🇸!"
+        let zwjChunks = SyntheticUnicodeTyper.utf16Chunks(for: zwj, maxUnits: 16)
+        XCTAssertEqual(zwjChunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined(), zwj)
+        let tightZwjChunks = SyntheticUnicodeTyper.utf16Chunks(for: zwj, maxUnits: 4)
+        for chunk in tightZwjChunks {
+            XCTAssertLessThanOrEqual(chunk.count, 4)
+            if let last = chunk.last {
+                XCTAssertFalse((0xD800...0xDBFF).contains(last))
+            }
+            if let first = chunk.first {
+                XCTAssertFalse((0xDC00...0xDFFF).contains(first))
+            }
+        }
+        XCTAssertEqual(tightZwjChunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined(), zwj)
+
+        // Newlines (\n, \r, \r\n) and tabs (\t) isolate into standalone chunks for kVK_Return / kVK_Tab.
+        let multiline = "Line 1\nLine 2\r\n\nTab\there"
+        let multiChunks = SyntheticUnicodeTyper.utf16Chunks(for: multiline)
+        XCTAssertEqual(
+            multiChunks.map { String(utf16CodeUnits: $0, count: $0.count) },
+            ["Line 1", "\n", "Line 2", "\n", "\n", "Tab", "\t", "here"]
+        )
+    }
+
+    func testInstantBackspaceBurstPacingAndCorrectionBudget() {
+        // Small deletion bursts (<= 8 backspaces) post with 0 sleep.
+        for count in 0...8 {
+            XCTAssertEqual(SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: count), 0)
+        }
+
+        // Larger self-corrections (e.g. 60 or 120 chars) stay tight (250–300 µs/step) and finish <= 32 ms total!
+        for count in [16, 48, 60, 120] {
+            let delayNs = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: count)
+            XCTAssertGreaterThanOrEqual(delayNs, SyntheticUnicodeTyper.minBackspaceDelayNanoseconds)
+            XCTAssertLessThanOrEqual(delayNs, SyntheticUnicodeTyper.defaultBackspaceDelayNanoseconds)
+            let totalMs = Double(delayNs * UInt64(count) + SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds) / 1_000_000.0
+            XCTAssertLessThanOrEqual(totalMs, 33.0, "\(count)-char correction burst must finish in <= 33 ms")
+        }
+    }
+
+    func testConsecutiveTakeLeadingSpaceAndReconciliation() {
+        // Exact screenshot repro: Take 1 ended with "actual typing." (no trailing space), Take 2 starts with "Especially".
+        XCTAssertTrue(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "actual typing.", nextText: "Especially"))
+        XCTAssertTrue(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "word", nextText: "next"))
+        XCTAssertTrue(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "behind,", nextText: "especially"))
+
+        // Never inserts a space after whitespace, empty field, or opening brackets/quotes, or before punctuation.
+        XCTAssertFalse(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: nil, nextText: "Especially"))
+        XCTAssertFalse(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "", nextText: "Especially"))
+        XCTAssertFalse(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "actual typing. ", nextText: "Especially"))
+        XCTAssertFalse(LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "line\n", nextText: "Especially"))
+        for opener in ["(", "[", "{", "\"", "'", "“", "‘"] {
+            XCTAssertFalse(
+                LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: opener, nextText: "Especially"),
+                "Must not insert space after opening delimiter \(opener)"
+            )
+        }
+        for punct in [".", ",", "?", "!", ";", ":"] {
+            XCTAssertFalse(
+                LiveTypingBoundarySpacing.needsLeadingSpace(beforeCaret: "hello", nextText: punct),
+                "Must not insert space before punctuation \(punct)"
+            )
+        }
+
+        // Reconciling finalPasteText preserves the auto-inserted leading space so KeyUpSuffixDiff
+        // never backspaces it away or drifts, whether or not fitIntoContext already added " ".
+        let alreadyTyped = " Especially when something gets corrected"
+        let withoutSpace = LiveTypingBoundarySpacing.reconcileTargetText(
+            finalPasteText: "Especially when something gets corrected.",
+            didInsertLeadingSpace: true
+        )
+        XCTAssertEqual(withoutSpace, " Especially when something gets corrected.")
+        let patch1 = KeyUpSuffixDiff.compute(alreadyTyped: alreadyTyped, finalText: withoutSpace)
+        XCTAssertEqual(patch1.backspaceCount, 0)
+        XCTAssertEqual(patch1.textToInsert, ".")
+        XCTAssertEqual(
+            "actual typing." + String(alreadyTyped.dropLast(patch1.backspaceCount)) + patch1.textToInsert,
+            "actual typing. Especially when something gets corrected."
+        )
+
+        let withSpace = LiveTypingBoundarySpacing.reconcileTargetText(
+            finalPasteText: " Especially when something gets corrected.",
+            didInsertLeadingSpace: true
+        )
+        XCTAssertEqual(withSpace, " Especially when something gets corrected.")
+    }
+
+    func testPunctuationSpacingNeverDropsSpaceDuringReconciliation() {
+        // Exact screenshot regression: "Bob did not put a space. behind" vs "Bob did not put a space behind, especially here."
+        let alreadyNoSpace = "Bob did not put a space. behind"
+        let finalText = "Bob did not put a space behind, especially here."
+
+        let normalPatch = KeyUpSuffixDiff.compute(
+            alreadyTyped: alreadyNoSpace,
+            finalText: finalText,
+            allowBackspaces: true
+        )
+        let normalApplied = String(alreadyNoSpace.dropLast(normalPatch.backspaceCount)) + normalPatch.textToInsert
+        XCTAssertEqual(normalApplied, finalText)
+        XCTAssertFalse(normalApplied.contains("behind,especially"))
+
+        let touchedPatch = KeyUpSuffixDiff.compute(
+            alreadyTyped: alreadyNoSpace,
+            finalText: finalText,
+            allowBackspaces: false
+        )
+        XCTAssertEqual(touchedPatch.backspaceCount, 0)
+        let touchedApplied = alreadyNoSpace + touchedPatch.textToInsert
+        XCTAssertEqual(touchedApplied, "Bob did not put a space. behind, especially here.")
+        XCTAssertFalse(touchedApplied.contains("behind,especially"))
+
+        // Variant with trailing space on alreadyTyped (standard live word emission).
+        let alreadyWithSpace = "Bob did not put a space. behind "
+        let normalWithSpace = KeyUpSuffixDiff.compute(
+            alreadyTyped: alreadyWithSpace,
+            finalText: finalText,
+            allowBackspaces: true
+        )
+        XCTAssertEqual(
+            String(alreadyWithSpace.dropLast(normalWithSpace.backspaceCount)) + normalWithSpace.textToInsert,
+            finalText
+        )
+
+        let touchedWithSpace = KeyUpSuffixDiff.compute(
+            alreadyTyped: alreadyWithSpace,
+            finalText: finalText,
+            allowBackspaces: false
+        )
+        XCTAssertEqual(touchedWithSpace.backspaceCount, 0)
+        let touchedSpaceApplied = alreadyWithSpace + touchedWithSpace.textToInsert
+        XCTAssertEqual(touchedSpaceApplied, "Bob did not put a space. behind especially here.")
+        XCTAssertFalse(touchedSpaceApplied.contains("behind,especially"))
+        XCTAssertFalse(touchedSpaceApplied.contains("behindespecially"))
+
+        // Long paragraph triggering computeAnchoredTailPatch also preserves spacing after comma.
+        let longPrefixAlready = "earlier today we noticed something interesting about typing and then Bob did not put a space. behind"
+        let longPrefixFinal = "Earlier today, we noticed something interesting about typing and then Bob did not put a space behind, especially here."
+        let anchoredPatch = KeyUpSuffixDiff.compute(
+            alreadyTyped: longPrefixAlready,
+            finalText: longPrefixFinal,
+            allowBackspaces: true
+        )
+        let anchoredApplied = String(longPrefixAlready.dropLast(anchoredPatch.backspaceCount)) + anchoredPatch.textToInsert
+        XCTAssertFalse(anchoredApplied.contains("behind,especially"))
+        XCTAssertFalse(anchoredApplied.contains("behindespecially"))
+        XCTAssertTrue(anchoredApplied.hasSuffix("especially here."))
+    }
+
+    func testBuiltInYapVocabularyBiasAlwaysIncluded() {
+        // Built-in "Yap" term is included even with empty screen text and empty user vocabulary.
+        let emptyTerms = Vocabulary.terms(in: [])
+        XCTAssertTrue(emptyTerms.contains("Yap"), "Built-in 'Yap' bias term must always be included")
+
+        // User `always` terms and screen-frequency ranking stay first; "Yap" is appended without disturbing order.
+        let ranked = Vocabulary.terms(in: ["Vercel Vercel Supabase"], always: ["FluidAudio"])
+        XCTAssertEqual(Array(ranked.prefix(3)), ["FluidAudio", "Vercel", "Supabase"])
+        XCTAssertTrue(ranked.contains("Yap"))
+
+        // Case-insensitive deduplication when user already configured "yap".
+        let userConfigured = Vocabulary.terms(in: ["Vercel"], always: ["yap"])
+        XCTAssertEqual(userConfigured.filter { $0.caseInsensitiveCompare("Yap") == .orderedSame }.count, 1)
+
+        // Even on dense screens exceeding maxTerms (100), "Yap" still fits inside the cap.
+        let denseScreen = (0..<140).map { "ZorblaxTerm\($0)" }.joined(separator: " ")
+        let denseTerms = Vocabulary.terms(in: [denseScreen])
+        XCTAssertLessThanOrEqual(denseTerms.count, Vocabulary.maxTerms)
+        XCTAssertTrue(denseTerms.contains("Yap"))
+
+        // ScreenVocabulary exposes "Yap" in `.terms` for ASR biasing without falsely claiming it was visible on screen.
+        let screen = ScreenVocabulary(texts: ["Vercel deploy running"], always: [])
+        XCTAssertTrue(screen.terms.contains("Yap"))
+        XCTAssertFalse(screen.visibleTerms.contains("yap"))
     }
 }
