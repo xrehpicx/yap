@@ -47,9 +47,13 @@ final class CollabDiscovery: @unchecked Sendable {
     struct Settings: Equatable, Sendable {
         /// Advertise this Mac so others can find it (browsing works either way).
         var visible = true
-        /// Include AWDL (peer-to-peer Wi-Fi). Only while a Meetings view, sync sheet, or room is
-        /// open, so an idle Mac never hops Wi-Fi channels in the background during calls.
+        /// Include AWDL (peer-to-peer Wi-Fi) when browsing. Only while a Meetings view, sync sheet,
+        /// or room is open, so an idle Mac never hops Wi-Fi channels in the background during calls.
         var peerToPeer = false
+        /// Include AWDL (peer-to-peer Wi-Fi) on the inbound listener when `visible` is true so
+        /// nearby Macs on different Wi-Fi networks (or guest Wi-Fi with client isolation) can still
+        /// discover this Mac without opening the Meetings window on both sides.
+        var peerToPeerAdvertise = true
         var status = NearbyStatus.idle
         /// This Mac's Noise static key, for the recognizable-only-by-friends `hk` tag.
         var staticPublicKey: Data? = nil
@@ -57,6 +61,11 @@ final class CollabDiscovery: @unchecked Sendable {
         var displayName: String? = nil
         /// Keep the advertised name stable while in a room (members dial the standby by it).
         var freezeToken = false
+
+        /// Demand-gated AWDL flag for the `NWBrowser` (prevents background Wi-Fi channel-hopping).
+        var browserIncludesPeerToPeer: Bool { peerToPeer }
+        /// Listener AWDL flag: stays active whenever this Mac is visible and `peerToPeerAdvertise` is on.
+        var listenerIncludesPeerToPeer: Bool { visible && peerToPeerAdvertise }
     }
 
     static let tokenRotationInterval: TimeInterval = 15 * 60
@@ -110,12 +119,16 @@ final class CollabDiscovery: @unchecked Sendable {
             let previous = self.settings
             self.settings = settings
             guard running else { return }
-            if previous.peerToPeer != settings.peerToPeer {
-                restartLocked()
-            } else if previous.visible != settings.visible || previous.status != settings.status
+            let browserChanged = previous.browserIncludesPeerToPeer != settings.browserIncludesPeerToPeer
+            let listenerChanged = previous.visible != settings.visible
+                || previous.listenerIncludesPeerToPeer != settings.listenerIncludesPeerToPeer
+                || previous.status != settings.status
                 || previous.staticPublicKey != settings.staticPublicKey
                 || previous.displayName != settings.displayName
-            {
+            if browserChanged {
+                restartBrowserLocked()
+            }
+            if listenerChanged {
                 restartListenerLocked()
             }
         }
@@ -202,11 +215,15 @@ final class CollabDiscovery: @unchecked Sendable {
         return false
     }
 
-    // MARK: Internals (queue-confined)
-
-    private func parameters() -> NWParameters {
-        NWCollabConnection.parameters(peerToPeer: settings.peerToPeer)
+    static func browserParameters(for settings: Settings) -> NWParameters {
+        NWCollabConnection.parameters(peerToPeer: settings.browserIncludesPeerToPeer)
     }
+
+    static func listenerParameters(for settings: Settings) -> NWParameters {
+        NWCollabConnection.parameters(peerToPeer: settings.listenerIncludesPeerToPeer)
+    }
+
+    // MARK: Internals (queue-confined)
 
     private func restartLocked() {
         restartBrowserLocked()
@@ -219,7 +236,7 @@ final class CollabDiscovery: @unchecked Sendable {
         peers.removeAll()
         endpoints.removeAll()
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: CollabProtocolConstants.serviceType, domain: nil)
-        let browser = NWBrowser(for: descriptor, using: parameters())
+        let browser = NWBrowser(for: descriptor, using: Self.browserParameters(for: settings))
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             guard let self, let browser, self.browser === browser else { return }
             switch state {
@@ -273,7 +290,7 @@ final class CollabDiscovery: @unchecked Sendable {
             return
         }
         do {
-            let listener = try NWListener(using: parameters())
+            let listener = try NWListener(using: Self.listenerParameters(for: settings))
             listener.service = NWListener.Service(
                 name: token, type: CollabProtocolConstants.serviceType, domain: nil,
                 txtRecord: Self.txtRecord(

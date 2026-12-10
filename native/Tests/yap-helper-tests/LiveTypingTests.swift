@@ -333,6 +333,105 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertTrue(capPatched.hasSuffix("Can you wake me up in 20 minutes?"))
     }
 
+    func testKeyUpDiffAppendOnlyWhenUserTouchedNeverDuplicatesClause() {
+        // Exact v0.1.43 live repro: comma inserted after "Also" made normal diff ask for 30 backspaces;
+        // when userTouched == true (allowBackspaces == false), we MUST emit 0 backspaces and ONLY
+        // the untouched post-anchor tail ("changes?"), never duplicating ", what happened with the audio"!
+        let already = "Also what happened with the audio "
+        let final = "Also, what happened with the audio changes?"
+
+        let normalPatch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: final, allowBackspaces: true)
+        XCTAssertGreaterThan(normalPatch.backspaceCount, 0)
+
+        let touchedPatch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: final, allowBackspaces: false)
+        XCTAssertEqual(touchedPatch.backspaceCount, 0)
+        XCTAssertEqual(touchedPatch.textToInsert, "changes?")
+        XCTAssertTrue(touchedPatch.preservedEarlyParagraph)
+        XCTAssertEqual(already + touchedPatch.textToInsert, "Also what happened with the audio changes?")
+        XCTAssertEqual(KeyUpSuffixDiff.appendOnlyTail(alreadyTyped: already, finalText: final), "changes?")
+
+        // Without trailing space on alreadyTyped -> preserves clean leading space before next word.
+        let noSpaceAlready = "Also what happened with the audio"
+        let noSpacePatch = KeyUpSuffixDiff.compute(alreadyTyped: noSpaceAlready, finalText: final, allowBackspaces: false)
+        XCTAssertEqual(noSpacePatch.backspaceCount, 0)
+        XCTAssertEqual(noSpacePatch.textToInsert, " changes?")
+        XCTAssertEqual(noSpaceAlready + noSpacePatch.textToInsert, "Also what happened with the audio changes?")
+
+        // Exact prefix match still appends remaining tail with 0 backspaces.
+        let exactPrefix = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Make sure the download ",
+            finalText: "Make sure the download link works.",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(exactPrefix.backspaceCount, 0)
+        XCTAssertEqual(exactPrefix.textToInsert, "link works.")
+        XCTAssertFalse(exactPrefix.preservedEarlyParagraph)
+
+        // Punctuation-only tail ("?") attaches cleanly without duplicating any words.
+        let punctNoSpace = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Also what happened with the audio",
+            finalText: "Also, what happened with the audio?",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(punctNoSpace.backspaceCount, 0)
+        XCTAssertEqual(punctNoSpace.textToInsert, "?")
+
+        let punctWithSpace = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Also what happened with the audio ",
+            finalText: "Also, what happened with the audio?",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(punctWithSpace.backspaceCount, 0)
+        XCTAssertEqual(punctWithSpace.textToInsert, "?")
+
+        let punctAlreadyPresent = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Also what happened with the audio?",
+            finalText: "Also, what happened with the audio?",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(punctAlreadyPresent.backspaceCount, 0)
+        XCTAssertEqual(punctAlreadyPresent.textToInsert, "")
+        XCTAssertTrue(punctAlreadyPresent.isNoOp)
+
+        // Single-word alreadyTyped anchors on that 1 word cleanly.
+        let singleWord = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Hello ",
+            finalText: "Hello, world!",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(singleWord.backspaceCount, 0)
+        XCTAssertEqual(singleWord.textToInsert, "world!")
+
+        // Unanchored rewrite -> safe no-op (""), NEVER duplicates.
+        let unanchored = KeyUpSuffixDiff.compute(
+            alreadyTyped: "Also what happened with the audio ",
+            finalText: "Completely unrelated final transcript.",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(unanchored.backspaceCount, 0)
+        XCTAssertEqual(unanchored.textToInsert, "")
+        XCTAssertTrue(unanchored.isNoOp)
+
+        // Multi-word alreadyTyped must not falsely anchor on a single common trailing word like "the".
+        let weakSingleWord = KeyUpSuffixDiff.compute(
+            alreadyTyped: "We fixed the ",
+            finalText: "Please check the release notes.",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(weakSingleWord.backspaceCount, 0)
+        XCTAssertEqual(weakSingleWord.textToInsert, "")
+        XCTAssertTrue(weakSingleWord.isNoOp)
+
+        // Repeated phrase prefers anchor nearest to alreadyTyped word count.
+        let repeated = KeyUpSuffixDiff.compute(
+            alreadyTyped: "I went to the store ",
+            finalText: "I went to the store and then to the store yesterday.",
+            allowBackspaces: false
+        )
+        XCTAssertEqual(repeated.backspaceCount, 0)
+        XCTAssertEqual(repeated.textToInsert, "and then to the store yesterday.")
+    }
+
     // MARK: - 3. Tier 3 SIMD Pixel-Diff & Retina Coordinate Mapping Tests
 
     private func renderSyntheticScene(

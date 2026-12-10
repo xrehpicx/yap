@@ -701,6 +701,63 @@ final class CollabPhase1Tests: XCTestCase {
         XCTAssertFalse(CollabDiscovery.isPolicyDenied(.posix(.ECONNREFUSED)))
     }
 
+    func testDiscoverySettingsKeepListenerAWDLEnabledWhileBrowserIsDemandGated() {
+        // Default idle settings: visible Mac with no active browse demand advertises over AWDL
+        // (so nearby Macs on different Wi-Fi networks can find it) while keeping AWDL browse off.
+        let idle = CollabService.makeDiscoverySettings(
+            visible: true,
+            hasPeerToPeerBrowseDemand: false,
+            status: .idle
+        )
+        XCTAssertTrue(idle.visible)
+        XCTAssertFalse(idle.peerToPeer)
+        XCTAssertTrue(idle.peerToPeerAdvertise)
+        XCTAssertFalse(idle.browserIncludesPeerToPeer)
+        XCTAssertTrue(idle.listenerIncludesPeerToPeer)
+        XCTAssertFalse(CollabDiscovery.browserParameters(for: idle).includePeerToPeer)
+        XCTAssertTrue(CollabDiscovery.listenerParameters(for: idle).includePeerToPeer)
+
+        // Active browse demand (e.g. Meetings window or Sync sheet open): both browser and listener use AWDL.
+        let browsing = CollabService.makeDiscoverySettings(
+            visible: true,
+            hasPeerToPeerBrowseDemand: true,
+            status: .sync
+        )
+        XCTAssertTrue(browsing.browserIncludesPeerToPeer)
+        XCTAssertTrue(browsing.listenerIncludesPeerToPeer)
+        XCTAssertTrue(CollabDiscovery.browserParameters(for: browsing).includePeerToPeer)
+        XCTAssertTrue(CollabDiscovery.listenerParameters(for: browsing).includePeerToPeer)
+
+        // Hidden Mac (visible == false): listener AWDL is off, while browser AWDL stays independently demand-gated.
+        let hiddenIdle = CollabService.makeDiscoverySettings(
+            visible: false,
+            hasPeerToPeerBrowseDemand: false,
+            status: .idle
+        )
+        XCTAssertFalse(hiddenIdle.browserIncludesPeerToPeer)
+        XCTAssertFalse(hiddenIdle.listenerIncludesPeerToPeer)
+        XCTAssertFalse(CollabDiscovery.browserParameters(for: hiddenIdle).includePeerToPeer)
+        XCTAssertFalse(CollabDiscovery.listenerParameters(for: hiddenIdle).includePeerToPeer)
+
+        let hiddenBrowsing = CollabService.makeDiscoverySettings(
+            visible: false,
+            hasPeerToPeerBrowseDemand: true,
+            status: .sync
+        )
+        XCTAssertTrue(hiddenBrowsing.browserIncludesPeerToPeer)
+        XCTAssertFalse(hiddenBrowsing.listenerIncludesPeerToPeer)
+        XCTAssertTrue(CollabDiscovery.browserParameters(for: hiddenBrowsing).includePeerToPeer)
+        XCTAssertFalse(CollabDiscovery.listenerParameters(for: hiddenBrowsing).includePeerToPeer)
+
+        // Explicit peerToPeerAdvertise = false disables listener AWDL even when visible == true.
+        var noAdvertise = CollabDiscovery.Settings()
+        XCTAssertTrue(noAdvertise.listenerIncludesPeerToPeer)
+        XCTAssertFalse(noAdvertise.browserIncludesPeerToPeer)
+        noAdvertise.peerToPeerAdvertise = false
+        XCTAssertFalse(noAdvertise.listenerIncludesPeerToPeer)
+        XCTAssertFalse(CollabDiscovery.listenerParameters(for: noAdvertise).includePeerToPeer)
+    }
+
     // MARK: - Meeting model compatibility
 
     func testCaptureModeStaysTwoCases() {

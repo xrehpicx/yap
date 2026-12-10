@@ -1130,7 +1130,8 @@ enum KeyUpSuffixDiff {
     static func compute(
         alreadyTyped: String,
         finalText: String,
-        maxSafeBackspaces: Int = defaultMaxSafeBackspaces
+        maxSafeBackspaces: Int = defaultMaxSafeBackspaces,
+        allowBackspaces: Bool = true
     ) -> KeyUpPatch {
         if alreadyTyped == finalText {
             return KeyUpPatch(backspaceCount: 0, textToInsert: "", preservedEarlyParagraph: false)
@@ -1140,6 +1141,15 @@ enum KeyUpSuffixDiff {
         }
         if finalText.isEmpty {
             return KeyUpPatch(backspaceCount: 0, textToInsert: "", preservedEarlyParagraph: true)
+        }
+
+        if !allowBackspaces {
+            let tail = appendOnlyTail(alreadyTyped: alreadyTyped, finalText: finalText)
+            return KeyUpPatch(
+                backspaceCount: 0,
+                textToInsert: tail,
+                preservedEarlyParagraph: !finalText.hasPrefix(alreadyTyped)
+            )
         }
 
         let aChars = Array(alreadyTyped)
@@ -1243,6 +1253,118 @@ enum KeyUpSuffixDiff {
             }
         }
         return false
+    }
+
+    private static let tokenPunctuationSet = CharacterSet(charactersIn: ".,!?;:\"'()[]{}—–-…“”‘’`")
+
+    private static func trailingPunctuation(of token: Substring) -> String {
+        var idx = token.endIndex
+        while idx > token.startIndex {
+            let prev = token.index(before: idx)
+            if token[prev].unicodeScalars.allSatisfy({ tokenPunctuationSet.contains($0) }) {
+                idx = prev
+            } else {
+                break
+            }
+        }
+        if idx == token.startIndex { return "" }
+        return String(token[idx..<token.endIndex])
+    }
+
+    /// Computes a strictly append-only suffix (zero backspaces, zero duplicated pre-anchor text)
+    /// when backspacing is forbidden (e.g. `userTouched == true`).
+    ///
+    /// 1. Exact prefix match (`finalText.hasPrefix(alreadyTyped)`) returns the remaining tail.
+    /// 2. Otherwise anchors on the last 2–3 normalized words of `alreadyTyped` (or last 1 word if
+    ///    `alreadyTyped` has only 1 word) inside `finalText` and returns strictly the untouched
+    ///    suffix after that word match (handling leading spacing and trailing-punctuation-only tails).
+    /// 3. If no clean anchor exists at the end of `alreadyTyped`, returns `""` (safe no-op).
+    static func appendOnlyTail(alreadyTyped: String, finalText: String) -> String {
+        if alreadyTyped == finalText || finalText.isEmpty {
+            return ""
+        }
+        if alreadyTyped.isEmpty {
+            return finalText
+        }
+        if finalText.hasPrefix(alreadyTyped) {
+            return String(finalText.dropFirst(alreadyTyped.count))
+        }
+
+        let aSpans = wordSpans(in: alreadyTyped)
+        let fSpans = wordSpans(in: finalText)
+        guard !aSpans.isEmpty, !fSpans.isEmpty else { return "" }
+
+        let maxAnchor = min(3, aSpans.count)
+        let minAnchor = aSpans.count == 1 ? 1 : 2
+        let expectedEnd = aSpans.count
+
+        var matchedFinalLastIdx: Int?
+        for anchorLen in stride(from: maxAnchor, through: minAnchor, by: -1) {
+            guard fSpans.count >= anchorLen else { continue }
+            let aStart = aSpans.count - anchorLen
+            let needle = aSpans[aStart..<aSpans.count].map(\.normalized)
+
+            var bestEndIdx: Int?
+            var bestDistance = Int.max
+            for fStart in stride(from: fSpans.count - anchorLen, through: 0, by: -1) {
+                var matched = true
+                for k in 0..<anchorLen {
+                    if fSpans[fStart + k].normalized != needle[k] {
+                        matched = false
+                        break
+                    }
+                }
+                guard matched else { continue }
+                let endPos = fStart + anchorLen
+                let dist = abs(endPos - expectedEnd)
+                if dist < bestDistance {
+                    bestDistance = dist
+                    bestEndIdx = endPos - 1
+                }
+            }
+            if let found = bestEndIdx {
+                matchedFinalLastIdx = found
+                break
+            }
+        }
+
+        guard let fLastIdx = matchedFinalLastIdx else { return "" }
+
+        let aLastSpan = aSpans[aSpans.count - 1]
+        let fLastSpan = fSpans[fLastIdx]
+
+        let aTrailingPunct = trailingPunctuation(of: alreadyTyped[aLastSpan.startIndex..<aLastSpan.endIndex])
+        let fTrailingPunct = trailingPunctuation(of: finalText[fLastSpan.startIndex..<fLastSpan.endIndex])
+        let missingPunct: String
+        if fTrailingPunct.isEmpty {
+            missingPunct = ""
+        } else if aTrailingPunct.isEmpty {
+            missingPunct = fTrailingPunct
+        } else if fTrailingPunct.hasPrefix(aTrailingPunct) {
+            missingPunct = String(fTrailingPunct.dropFirst(aTrailingPunct.count))
+        } else {
+            missingPunct = ""
+        }
+
+        let restAfterSpan = String(finalText[fLastSpan.endIndex...])
+        let hasRemainingWords = !restAfterSpan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let alreadyEndsWithSpace = alreadyTyped.last?.isWhitespace == true
+
+        if hasRemainingWords {
+            if alreadyEndsWithSpace {
+                return String(restAfterSpan.drop(while: { $0 == " " }))
+            }
+            return missingPunct + restAfterSpan
+        }
+
+        if !missingPunct.isEmpty {
+            return missingPunct + restAfterSpan
+        }
+
+        if alreadyEndsWithSpace {
+            return ""
+        }
+        return restAfterSpan
     }
 
     struct WordSpan {
@@ -2059,16 +2181,31 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     @MainActor
     private func drainParkedPatch(_ ctx: ParkedContext, session: UInt64) async -> Bool {
-        let patch = ctx.tailPatch
-        // Never backspace if userTouched or if patch exceeds safe cap.
-        if patch.backspaceCount > 0, !userTouched {
+        var patch = ctx.tailPatch
+        // Never skip backspaces while still typing replacement text: when userTouched is true,
+        // recompute a strictly append-only tail so already-typed clauses can never duplicate.
+        if userTouched, patch.backspaceCount > 0 {
+            patch = KeyUpSuffixDiff.compute(
+                alreadyTyped: alreadyTypedText,
+                finalText: ctx.finalPasteText,
+                allowBackspaces: false
+            )
+        }
+        guard !patch.isNoOp else { return true }
+
+        if patch.backspaceCount > 0 {
             let bsDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: patch.backspaceCount)
+            var interruptedByUserTouch = false
             for _ in 0..<patch.backspaceCount {
                 guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
                     stateMachine.focusLost(bufferedWords: ctx.tailWords.count)
                     stateMachine.handleKeyUp(remainingWords: ctx.tailWords.count)
                     notifyStateChange()
                     return false
+                }
+                if userTouched {
+                    interruptedByUserTouch = true
+                    break
                 }
                 SyntheticUnicodeTyper.postBackspace()
                 if !alreadyTypedText.isEmpty {
@@ -2077,7 +2214,16 @@ final class LiveDictationTyper: @unchecked Sendable {
                 }
                 try? await Task.sleep(nanoseconds: bsDelay)
             }
-            try? await Task.sleep(nanoseconds: 8_000_000)
+            if interruptedByUserTouch {
+                patch = KeyUpSuffixDiff.compute(
+                    alreadyTyped: alreadyTypedText,
+                    finalText: ctx.finalPasteText,
+                    allowBackspaces: false
+                )
+                guard !patch.isNoOp else { return true }
+            } else {
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
         }
 
         let chars = Array(patch.textToInsert)
@@ -2087,7 +2233,11 @@ final class LiveDictationTyper: @unchecked Sendable {
         for ch in chars {
             guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
                 // Lost focus mid-parked-drain -> stay parked with remaining tail!
-                let remainingPatch = KeyUpSuffixDiff.compute(alreadyTyped: alreadyTypedText, finalText: ctx.finalPasteText)
+                let remainingPatch = KeyUpSuffixDiff.compute(
+                    alreadyTyped: alreadyTypedText,
+                    finalText: ctx.finalPasteText,
+                    allowBackspaces: !userTouched
+                )
                 let remWords = StablePrefixConsensus.tokenize(remainingPatch.textToInsert)
                 parkedContext = ParkedContext(
                     finalText: ctx.finalText,
@@ -2163,7 +2313,8 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         let patch = KeyUpSuffixDiff.compute(
             alreadyTyped: alreadyTypedText,
-            finalText: finalPasteText
+            finalText: finalPasteText,
+            allowBackspaces: !userTouched
         )
         let remainingWordCount = StablePrefixConsensus.tokenize(patch.textToInsert).count
             + (patch.textToInsert.isEmpty ? 0 : (StablePrefixConsensus.tokenize(patch.textToInsert).isEmpty ? 1 : 0))
@@ -2178,7 +2329,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         case .finalizeLive(let allowPostActions):
             if !patch.isNoOp, verifyOriginFocusLocked() {
-                await applyFinalPatch(patch, shimmer: shimmer && shimmerEnabled)
+                await applyFinalPatch(patch, finalText: finalPasteText, shimmer: shimmer && shimmerEnabled)
             }
             finishVisualsAndLocator(immediately: false)
             resetState()
@@ -2501,20 +2652,45 @@ final class LiveDictationTyper: @unchecked Sendable {
     }
 
     @MainActor
-    private func applyFinalPatch(_ patch: KeyUpPatch, shimmer: Bool) async {
+    private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, shimmer: Bool) async {
         guard verifyOriginFocusLocked() else { return }
 
-        if patch.backspaceCount > 0, !userTouched {
+        var patch = initialPatch
+        // Never skip backspaces while still typing replacement text: recompute a strictly
+        // append-only tail whenever userTouched prevents backspacing.
+        if userTouched, patch.backspaceCount > 0 {
+            patch = KeyUpSuffixDiff.compute(
+                alreadyTyped: alreadyTypedText,
+                finalText: finalText,
+                allowBackspaces: false
+            )
+        }
+        guard !patch.isNoOp else { return }
+
+        if patch.backspaceCount > 0 {
             let bsDelay: UInt64 = patch.backspaceCount > 20 ? 3_500_000 : 6_000_000
+            var interruptedByUserTouch = false
             for _ in 0..<patch.backspaceCount {
                 guard verifyOriginFocusLocked() else { return }
+                if userTouched {
+                    interruptedByUserTouch = true
+                    break
+                }
                 SyntheticUnicodeTyper.postBackspace()
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
                 }
                 try? await Task.sleep(nanoseconds: bsDelay)
             }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            if interruptedByUserTouch {
+                patch = KeyUpSuffixDiff.compute(
+                    alreadyTyped: alreadyTypedText,
+                    finalText: finalText,
+                    allowBackspaces: false
+                )
+            } else {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
         }
 
         guard !patch.textToInsert.isEmpty, verifyOriginFocusLocked() else { return }
