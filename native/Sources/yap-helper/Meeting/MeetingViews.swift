@@ -267,6 +267,8 @@ struct HomeNotetakerView: View {
     @State private var activeMeetingCoverRevision = 0
     @State private var generatingCoverMeetingId: String? = nil
     @State private var showMeetingCoverPopover = false
+    /// Viewport-aware scroll-to-generate queue + per-meeting cover revisions for `Home → Meetings` rows.
+    @StateObject private var listCoverPrefetcher = MeetingListCoverPrefetchQueue()
 
     var body: some View {
         canvasWithMeetingAlerts
@@ -361,7 +363,7 @@ struct HomeNotetakerView: View {
         librarySearchCompletedQuery = libQuery
     }
 
-    private var canvasWithMeetingAlerts: some View {
+    private var canvasWithCoverLifecycle: some View {
         activeCanvas
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
@@ -370,11 +372,41 @@ struct HomeNotetakerView: View {
                 if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
                 // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
                 store.onSetNearbyDemand?("meetings", true)
+                listCoverPrefetcher.extraBusyCheck = { [store] in
+                    store.isRecordingMeeting || store.isFinalizingMeeting || !store.finalizingMeetingIds.isEmpty
+                }
             }
             .onDisappear {
                 audioPlayer.stop()
+                listCoverPrefetcher.pauseAndClearQueue()
                 store.onSetNearbyDemand?("meetings", false)
             }
+            .onChange(of: store.config.meetingAlbumArtEnabled) { _, enabled in
+                if !enabled { listCoverPrefetcher.pauseAndClearQueue() }
+            }
+            .onChange(of: store.isFinalizingMeeting) { _, isFinalizing in
+                if !isFinalizing { listCoverPrefetcher.pumpIfNeeded() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.coverPaletteDidChangeNotification)) { note in
+                handleCoverPaletteNotification(note)
+            }
+    }
+
+    private func handleCoverPaletteNotification(_ note: Notification) {
+        guard let path = note.object as? String else { return }
+        if let matching = store.meetingSessions.first(where: { session in
+            guard !session.directoryPath.isEmpty else { return false }
+            let expected = LocalImageGenerator.meetingCoverURL(
+                meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true)
+            ).standardizedFileURL.path
+            return expected == path
+        }) {
+            listCoverPrefetcher.markCoverUpdated(meetingId: matching.id)
+        }
+    }
+
+    private var canvasWithMeetingAlerts: some View {
+        canvasWithCoverLifecycle
             .sheet(isPresented: $showVoiceprintSync) {
                 VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
@@ -409,7 +441,11 @@ struct HomeNotetakerView: View {
                 syncAudioPlayerToSelectedMeeting()
             }
             .onChange(of: store.isRecordingMeeting) { _, isRec in
-                if isRec { audioPlayer.reset() }
+                if isRec {
+                    audioPlayer.reset()
+                } else {
+                    listCoverPrefetcher.pumpIfNeeded()
+                }
             }
             .onChange(of: store.meetingMomentJump) { _, jump in
                 handleMomentJump(jump)
@@ -1178,12 +1214,15 @@ struct HomeNotetakerView: View {
         let rowCoverURL: URL? = (showArtColumn && !session.directoryPath.isEmpty)
             ? LocalImageGenerator.meetingCoverURL(meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true))
             : nil
+        let rowRevision = listCoverPrefetcher.coverRevisions[session.id] ?? 0
+        let isRowPainting = (listCoverPrefetcher.activeMeetingId == session.id)
         let rowImage: NSImage? = rowCoverURL.flatMap { LocalImageGenerator.loadCachedImage(at: $0) }
         let rowPalette: CoverColorPalette? = rowImage != nil ? rowCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) } : nil
-        let fallbackGradient = CoverFallbackGradient.colors(forMeetingTitle: session.title, id: session.id)
+        let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: session.title, id: session.id)
+        let fallbackGradient = (fallbackTriad.0, fallbackTriad.1)
         let hoverPrimary: Color = rowPalette.map {
             $0.clampedWashRGB($0.dominant, isDark: scheme == .dark).swiftUIColor
-        } ?? fallbackGradient.0
+        } ?? fallbackTriad.1
         let shouldDrawDivider = showTopDivider && !hovered && !previousHovered && !isSelectedForCombine && !prevSelectedForCombine
 
         return VStack(spacing: 0) {
@@ -1221,9 +1260,12 @@ struct HomeNotetakerView: View {
                             image: rowImage,
                             palette: rowPalette,
                             fallbackColors: fallbackGradient,
+                            thirdFallbackColor: fallbackTriad.2,
                             size: 46,
                             cornerRadius: 7,
-                            glowStyle: .crispThumb
+                            glowStyle: .crispThumb,
+                            isGenerating: isRowPainting,
+                            imageRevision: rowRevision
                         )
                     }
 
@@ -1336,6 +1378,31 @@ struct HomeNotetakerView: View {
             }
             .buttonStyle(.plain)
             .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
+        }
+        .onAppear {
+            guard showArtColumn,
+                  rowImage == nil,
+                  session.status == .completed,
+                  !session.id.hasPrefix("preview-"),
+                  !session.directoryPath.isEmpty,
+                  store.previewMeetingCoverURL == nil,
+                  store.previewAudioState == nil,
+                  store.previewTimeline == nil,
+                  store.previewTranscriptSearch == nil,
+                  LocalImageGenerator.isCached
+            else { return }
+            listCoverPrefetcher.rowAppeared(MeetingCoverPrefetchItem(
+                id: session.id,
+                title: session.title,
+                directoryPath: session.directoryPath,
+                createdAt: session.createdAt,
+                durationSeconds: session.durationSeconds,
+                speakerCount: session.speakerCount,
+                wordCount: session.wordCount
+            ))
+        }
+        .onDisappear {
+            listCoverPrefetcher.rowDisappeared(id: session.id)
         }
         .contextMenu {
             if session.status != .recording && session.status != .finalizing {
@@ -1925,7 +1992,8 @@ struct HomeNotetakerView: View {
             let resolvedCoverCaption = resolvedCover.caption
             let showDetailSleeve = store.config.meetingAlbumArtEnabled
                 && (resolvedCoverImage != nil || LocalImageGenerator.isCached || previewCoverURL != nil)
-            let meetingFallbackColors = CoverFallbackGradient.colors(forMeetingTitle: doc.title, id: doc.id)
+            let meetingFallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
+            let meetingFallbackColors = (meetingFallbackTriad.0, meetingFallbackTriad.1)
             let moodReadout = meetingMoodReadout(for: doc)
             let coverAccent = resolvedCoverPalette?.accentColor(for: scheme) ?? Palette.accent
 
@@ -1938,6 +2006,7 @@ struct HomeNotetakerView: View {
                             image: resolvedCoverImage,
                             palette: resolvedCoverPalette,
                             fallbackColors: meetingFallbackColors,
+                            thirdFallbackColor: meetingFallbackTriad.2,
                             size: 92,
                             cornerRadius: 10,
                             glowStyle: .heroMedium,
@@ -2441,11 +2510,16 @@ struct HomeNotetakerView: View {
             }
         }
         .background(alignment: .top) {
-            if store.config.meetingAlbumArtEnabled, (resolvedCover.path != nil || resolvedCover.palette != nil) {
+            let showLivingFallbackBackdrop = isGeneratingThisCover && resolvedCover.image == nil && resolvedCover.palette == nil
+            if store.config.meetingAlbumArtEnabled,
+               (resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallbackBackdrop)
+            {
+                let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
                 AppleMusicCoverBackdrop(
                     image: resolvedCover.image,
                     imagePath: resolvedCover.path,
                     palette: resolvedCover.palette,
+                    fallbackColors: showLivingFallbackBackdrop ? (fallbackTriad.0, fallbackTriad.2) : nil,
                     height: 300,
                     opacity: 0.62,
                     revision: activeMeetingCoverRevision
@@ -2632,6 +2706,9 @@ struct HomeNotetakerView: View {
                 backgroundCover: !force,
                 recordHistory: true
             )
+            // Always bump the Meetings List row revision once `cover-v2.png` is committed to disk,
+            // so returning via `< Meetings` immediately displays the newly generated/regenerated cover.
+            listCoverPrefetcher.markCoverUpdated(meetingId: doc.id)
             guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
             let loadedImg = result.nsImage ?? LocalImageGenerator.loadCachedImage(at: coverURL)
             let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: coverURL)

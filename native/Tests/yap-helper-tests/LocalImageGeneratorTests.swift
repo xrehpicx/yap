@@ -366,12 +366,12 @@ final class LocalImageGeneratorTests: XCTestCase {
         XCTAssertFalse(darkQA.passed)
         XCTAssertTrue(darkQA.failures.contains(.tooDark), "Expected tooDark, got \(darkQA.failures)")
 
-        // 5. Bordered / floating object (uniform outer 12% frame around vivid center) -> rejected (.nonFullBleedBorder)
+        // 5. Bordered / floating object (uniform pale/light outer 12% frame around vivid center) -> rejected (.nonFullBleedBorder)
         let bordered = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
             if x < 10 || x >= 54 || y < 10 || y >= 54 {
-                return (26, 28, 34) // Uniform dark border ring on all 4 sides
+                return (142, 138, 132) // Uniform pale frame ring on all 4 sides
             }
-            return (UInt8(20 + (x * 3) % 180), UInt8(110 + (y * 2) % 110), UInt8(210))
+            return (UInt8(20 + (x * 3) % 180), UInt8(60 + (y * 2) % 90), UInt8(190))
         })
         let borderedQA = CoverImageQA.evaluate(cgImage: bordered)
         XCTAssertFalse(borderedQA.passed)
@@ -395,6 +395,267 @@ final class LocalImageGeneratorTests: XCTestCase {
         let fallbackPNG = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["sapphire", "cyan", "amber"], width: 128, height: 128))
         let fallbackQA = try XCTUnwrap(CoverImageQA.evaluate(pngData: fallbackPNG))
         XCTAssertTrue(fallbackQA.passed, "Fallback gradient PNG must pass QA; failures=\(fallbackQA.failures)")
+    }
+
+    func testCoverImageQAAcceptsDarkVignetteAndRejectsLightFramedVinylBorder() throws {
+        // 1. Dark atmospheric vignette (uniform obsidian-black outer 12% edges around luminous crimson/gold center)
+        // MUST PASS QA without false nonFullBleedBorder rejection.
+        let darkVignette = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let dx = (Double(x) - 31.5) / 31.5
+            let dy = (Double(y) - 31.5) / 31.5
+            let dist = sqrt(dx * dx + dy * dy)
+            if x < 10 || x >= 54 || y < 10 || y >= 54 || dist > 0.82 {
+                return (8, 9, 13) // Uniform obsidian edge on all 4 sides
+            }
+            let glow = max(0.0, 1.0 - dist * 1.15)
+            let r = UInt8(min(255, Int(22 + glow * 198)))
+            let g = UInt8(min(255, Int(10 + glow * 82)))
+            let b = UInt8(min(255, Int(18 + glow * 54)))
+            return (r, g, b)
+        })
+        let vignetteQA = CoverImageQA.evaluate(cgImage: darkVignette)
+        XCTAssertGreaterThanOrEqual(vignetteQA.uniformBorderSides, 3, "Vignette intentionally has uniform dark edges")
+        XCTAssertFalse(
+            vignetteQA.failures.contains(.nonFullBleedBorder),
+            "Dark atmospheric vignette must NOT fail nonFullBleedBorder; failures=\(vignetteQA.failures)"
+        )
+        XCTAssertTrue(vignetteQA.passed, "Dark atmospheric vignette should pass CoverImageQA; failures=\(vignetteQA.failures)")
+
+        // 2. White Polaroid / pale vinyl-sleeve border around dark moody interior -> MUST FAIL nonFullBleedBorder.
+        let whiteFramed = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            if x < 10 || x >= 54 || y < 10 || y >= 54 {
+                return (226, 224, 218) // Crisp pale Polaroid / vinyl-sleeve frame
+            }
+            let wave = (sin(Double(x) * 0.25) + 1.0) * 0.5
+            return (UInt8(24 + wave * 60), UInt8(40 + wave * 90), UInt8(110 + wave * 100))
+        })
+        let framedQA = CoverImageQA.evaluate(cgImage: whiteFramed)
+        XCTAssertFalse(framedQA.passed)
+        XCTAssertTrue(framedQA.failures.contains(.nonFullBleedBorder), "White-framed vinyl sleeve must fail nonFullBleedBorder; failures=\(framedQA.failures)")
+    }
+
+    func testWarmImageWorkerProtocolIdleShutdownCrashRecoveryAndImmediateHotkeyKill() async throws {
+        // 1. JSON-line protocol encode/decode verification.
+        let ready = try XCTUnwrap(WarmImageWorkerProtocol.decodeReady(#"{"ready":true,"load_seconds":2.345}"#))
+        XCTAssertTrue(ready.ready)
+        XCTAssertEqual(ready.loadSeconds, 2.345, accuracy: 1e-6)
+
+        let req = WarmImageWorkerProtocol.RenderRequest(
+            prompt: "obsidian gold macro",
+            output: "/tmp/test-cover.png",
+            width: 512,
+            height: 512,
+            steps: 2,
+            seed: 42
+        )
+        let encodedReq = try WarmImageWorkerProtocol.encodeLine(req)
+        XCTAssertEqual(encodedReq.last, 0x0A)
+        let decodedReq = try JSONDecoder().decode(WarmImageWorkerProtocol.RenderRequest.self, from: encodedReq)
+        XCTAssertEqual(decodedReq, req)
+
+        let okResp = try XCTUnwrap(WarmImageWorkerProtocol.decodeResponse(
+            #"{"ok":true,"seconds":1.42,"peak_gb":3.81,"seed":42}"#
+        ))
+        XCTAssertTrue(okResp.ok)
+        XCTAssertEqual(okResp.seconds ?? 0, 1.42, accuracy: 1e-6)
+        XCTAssertEqual(okResp.peakGB ?? 0, 3.81, accuracy: 1e-6)
+
+        let errResp = try XCTUnwrap(WarmImageWorkerProtocol.decodeResponse(
+            #"{"ok":false,"error":"bad prompt"}"#
+        ))
+        XCTAssertFalse(errResp.ok)
+        XCTAssertEqual(errResp.error, "bad prompt")
+
+        // 2. Lifecycle: session reuse, automatic idle shutdown, crash restart once, and immediate hotkey termination.
+        final class FakeWarmSession: WarmImageWorkerSessionProtocol, @unchecked Sendable {
+            let modelPath: String
+            private let lock = NSLock()
+            private var running = true
+            var renderCount = 0
+            var gracefulShutdowns = 0
+            var immediateTerminations = 0
+            var crashOnNextRender = false
+
+            init(modelPath: String) {
+                self.modelPath = modelPath
+            }
+
+            var isRunning: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return running
+            }
+
+            func render(_ request: WarmImageWorkerProtocol.RenderRequest) async throws -> WarmImageWorkerProtocol.RenderResponse {
+                lock.lock()
+                if crashOnNextRender {
+                    crashOnNextRender = false
+                    running = false
+                    lock.unlock()
+                    throw WarmImageWorkerError.processExited(11, "simulated crash")
+                }
+                renderCount += 1
+                lock.unlock()
+                return WarmImageWorkerProtocol.RenderResponse(
+                    ok: true,
+                    seconds: 1.45,
+                    peakGB: 3.75,
+                    seed: request.seed,
+                    sanitizedPrompt: request.prompt,
+                    error: nil
+                )
+            }
+
+            func shutdownGracefully() {
+                lock.lock()
+                if running {
+                    running = false
+                    gracefulShutdowns += 1
+                }
+                lock.unlock()
+            }
+
+            func terminateImmediately() {
+                lock.lock()
+                if running {
+                    running = false
+                    immediateTerminations += 1
+                }
+                lock.unlock()
+            }
+        }
+
+        final class SessionRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var sessions: [FakeWarmSession] = []
+            func append(_ s: FakeWarmSession) {
+                lock.lock()
+                sessions.append(s)
+                lock.unlock()
+            }
+            var snapshot: [FakeWarmSession] {
+                lock.lock()
+                defer { lock.unlock() }
+                return sessions
+            }
+        }
+
+        let recorder = SessionRecorder()
+        let manager = WarmImageWorkerManager(idleTimeoutSeconds: 0.12) { _, modelDir in
+            let s = FakeWarmSession(modelPath: modelDir.standardizedFileURL.path)
+            recorder.append(s)
+            return s
+        }
+
+        let fakeBin = URL(fileURLWithPath: "/tmp/yap-mlx")
+        let fakeModel = URL(fileURLWithPath: "/tmp/flux2-model", isDirectory: true)
+
+        // Two back-to-back renders reuse the same warm worker.
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertEqual(recorder.snapshot.count, 1)
+        XCTAssertEqual(recorder.snapshot[0].renderCount, 2)
+        XCTAssertTrue(manager.hasActiveSession)
+
+        // Idle timeout automatically shuts down the warm worker -> 0 MB idle RAM.
+        try await Task.sleep(nanoseconds: 240_000_000)
+        XCTAssertFalse(manager.hasActiveSession)
+        XCTAssertEqual(recorder.snapshot[0].gracefulShutdowns, 1)
+
+        // Crash mid-render restarts once transparently and succeeds.
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertEqual(recorder.snapshot.count, 2)
+        recorder.snapshot[1].crashOnNextRender = true
+        let recovered = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertTrue(recovered.ok)
+        XCTAssertEqual(recorder.snapshot.count, 3)
+        XCTAssertEqual(recorder.snapshot[2].renderCount, 1)
+
+        // Dictation hotkey kill immediately terminates the active warm worker synchronously.
+        let didKill = manager.terminateImmediatelyNow()
+        XCTAssertTrue(didKill)
+        XCTAssertFalse(manager.hasActiveSession)
+        XCTAssertEqual(recorder.snapshot[2].immediateTerminations, 1)
+    }
+
+    @MainActor
+    func testMeetingsListCoverPrefetchQueueVisibleFirstDedupOffscreenCancelAndRevisionBump() async throws {
+        var idle = false
+        var renderedOrder: [String] = []
+        var existingIds: Set<String> = ["already-cached"]
+
+        let queue = MeetingListCoverPrefetchQueue(
+            isSystemIdle: { idle },
+            coverExistsOnDisk: { item in existingIds.contains(item.id) },
+            renderCover: { item in
+                renderedOrder.append(item.id)
+                existingIds.insert(item.id)
+                try await Task.sleep(nanoseconds: 15_000_000)
+            },
+            busyRetryDelaySeconds: 0.05
+        )
+
+        func makeItem(_ id: String) -> MeetingCoverPrefetchItem {
+            MeetingCoverPrefetchItem(
+                id: id,
+                title: "Meeting \(id)",
+                directoryPath: "/tmp/meetings/\(id)",
+                createdAt: "2026-12-10T12:00:00Z",
+                durationSeconds: 600,
+                speakerCount: 2,
+                wordCount: 400
+            )
+        }
+
+        // Skips preview IDs and already-cached meetings.
+        queue.rowAppeared(makeItem("preview-1"))
+        queue.rowAppeared(makeItem("already-cached"))
+        XCTAssertTrue(queue.queuedMeetingIds.isEmpty)
+
+        // While busy (dictating), rows enqueue in visible-first LIFO order without starting.
+        queue.rowAppeared(makeItem("A"))
+        queue.rowAppeared(makeItem("B"))
+        queue.rowAppeared(makeItem("C"))
+        XCTAssertEqual(queue.queuedMeetingIds, ["A", "B", "C"])
+
+        // Re-appearing deduplicates and promotes to most-recently-visible (top of stack).
+        queue.rowAppeared(makeItem("A"))
+        XCTAssertEqual(queue.queuedMeetingIds, ["B", "C", "A"])
+
+        // Scrolling Row C off-screen drops it from the queue before it ever renders.
+        queue.rowDisappeared(id: "C")
+        XCTAssertEqual(queue.queuedMeetingIds, ["B", "A"])
+
+        // Become idle -> queue paints A (LIFO visible-first), then B, never C.
+        idle = true
+        queue.pumpIfNeeded()
+
+        for _ in 0..<40 {
+            if renderedOrder.count == 2 && !queue.isRunningWorker { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(renderedOrder, ["A", "B"])
+        XCTAssertEqual(queue.coverRevisions["A"], 1)
+        XCTAssertEqual(queue.coverRevisions["B"], 1)
+        XCTAssertNil(queue.coverRevisions["C"])
+
+        // Regenerating inside Meeting Detail bumps the row's revision immediately for `< Meetings` return.
+        queue.markCoverUpdated(meetingId: "A")
+        XCTAssertEqual(queue.coverRevisions["A"], 2)
+    }
+
+    func testCoverFallbackGradientDispersesAdjacentMeetingsAcrossCuratedAesthetics() {
+        let indices = (0..<12).map { CoverFallbackGradient.paletteIndex(forId: "mtg-\($0)") }
+        XCTAssertGreaterThanOrEqual(
+            Set(indices).count, 6,
+            "Sequential meeting IDs should disperse across curated dark aesthetics; got \(indices)"
+        )
+        // Deterministic for identical ID.
+        XCTAssertEqual(
+            CoverFallbackGradient.paletteIndex(forId: "mtg-42"),
+            CoverFallbackGradient.paletteIndex(forId: "mtg-42")
+        )
     }
 
     // MARK: - >=40° Neighbour Hue Separation & Last-6 Motif Avoidance

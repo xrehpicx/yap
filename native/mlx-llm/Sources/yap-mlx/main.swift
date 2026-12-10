@@ -209,6 +209,72 @@ if let prompt = options.generateMusicPrompt {
     dispatchMain()
 }
 
+if options.serveImage {
+    signal(SIGPIPE, SIG_IGN)
+    for sig in [SIGTERM, SIGINT] {
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        source.setEventHandler { exit(0) }
+        source.resume()
+        ServeImageSignals.all.append(source)
+    }
+
+    let downloader = Flux2Downloader(cacheDir: options.imageCacheDir)
+    guard let resolvedModelDir = downloader.resolveExistingModelDir(overridePath: options.imageModelPath?.path) else {
+        fail("FLUX.2-Klein-4B-4bit model directory not found", code: 1)
+    }
+
+    Task {
+        let pipeline: Flux2WarmPipeline
+        do {
+            pipeline = try await Flux2WarmPipeline.load(modelDir: resolvedModelDir)
+        } catch {
+            fail("failed to load FLUX.2-Klein-4B-4bit: \(error.localizedDescription)", code: 1)
+        }
+
+        let loadRounded = (pipeline.loadSeconds * 1000.0).rounded() / 1000.0
+        emit(String(decoding: ChatAPI.json([
+            "ready": true,
+            "load_seconds": loadRounded,
+        ]), as: UTF8.self))
+
+        await Task.detached(priority: .userInitiated) {
+            while let rawLine = readLine(strippingNewline: true) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                do {
+                    let req = try ImageServeRequest.decodeLine(line)
+                    if req.quit {
+                        exit(0)
+                    }
+                    let result = try pipeline.render(req)
+                    let payload: [String: Any] = [
+                        "ok": true,
+                        "seconds": (result.generationSeconds * 1000.0).rounded() / 1000.0,
+                        "peak_gb": (result.peakMemoryGB * 100.0).rounded() / 100.0,
+                        "seed": result.seed,
+                        "sanitized_prompt": result.sanitizedPrompt,
+                        "output": result.savedPath ?? req.output,
+                    ]
+                    emit(String(decoding: ChatAPI.json(payload), as: UTF8.self))
+                } catch {
+                    let payload: [String: Any] = [
+                        "ok": false,
+                        "error": error.localizedDescription,
+                    ]
+                    emit(String(decoding: ChatAPI.json(payload), as: UTF8.self))
+                }
+            }
+            exit(0)
+        }.value
+    }
+    dispatchMain()
+}
+
+enum ServeImageSignals {
+    nonisolated(unsafe) static var all: [DispatchSourceSignal] = []
+}
+
 if options.generateImage, let prompt = options.imagePrompt {
     let outputURL = options.outputPath ?? URL(fileURLWithPath: "/tmp/flux2-output.png")
     let request = ImageGenerationRequest(

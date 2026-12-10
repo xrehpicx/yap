@@ -163,6 +163,8 @@ struct AppleMusicCoverBackdrop: View {
     let image: NSImage?
     let imagePath: String?
     let palette: CoverColorPalette?
+    /// Optional fallback colors rendered as a soft atmospheric wash while a cover is actively generating.
+    var fallbackColors: (Color, Color)? = nil
     var height: CGFloat = 176
     var opacity: Double = 0.52
     var revision: Int = 0
@@ -191,8 +193,8 @@ struct AppleMusicCoverBackdrop: View {
             case .horizon: return opacity * 0.5
             }
         }()
-        let crossfadeDuration = reduceMotion ? 0.2 : 1.2
-        let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? "none")|\(revision)"
+        let crossfadeDuration = reduceMotion ? 0.2 : 0.65
+        let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? (fallbackColors != nil ? "fallback" : "none"))|\(revision)"
 
         ZStack {
             if let blurred = blurredImage {
@@ -219,10 +221,34 @@ struct AppleMusicCoverBackdrop: View {
                 )
                 .id(transitionKey)
                 .transition(.opacity)
+            } else if let fallback = fallbackColors {
+                // Living fallback wash while Meeting Detail is painting its cover (crossfades smoothly when PNG lands).
+                ZStack {
+                    LinearGradient(
+                        colors: [
+                            fallback.1.opacity(effectiveOpacity * (isDark ? 0.85 : 0.52)),
+                            fallback.0.opacity(effectiveOpacity * (isDark ? 0.50 : 0.30)),
+                            Color.clear,
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    RadialGradient(
+                        colors: [
+                            fallback.1.opacity(effectiveOpacity * (isDark ? 0.48 : 0.28)),
+                            Color.clear,
+                        ],
+                        center: UnitPoint(x: 0.24, y: 0.22),
+                        startRadius: 10,
+                        endRadius: 320
+                    )
+                }
+                .id(transitionKey)
+                .transition(.opacity)
             }
 
             // Scrim preserving chrome/text legibility across top nav bar + header.
-            if blurredImage != nil || palette != nil {
+            if blurredImage != nil || palette != nil || fallbackColors != nil {
                 if isDark {
                     switch scrimStyle {
                     case .standard:
@@ -356,6 +382,7 @@ struct FramelessAlbumSleeve: View {
     let image: NSImage?
     let palette: CoverColorPalette?
     let fallbackColors: (Color, Color)
+    var thirdFallbackColor: Color? = nil
     let size: CGFloat
     let cornerRadius: CGFloat
     var glowStyle: GlowStyle = .crispThumb
@@ -376,14 +403,88 @@ struct FramelessAlbumSleeve: View {
         let crossfade = reduceMotion ? 0.2 : 0.6
         let dominantColor = palette?.dominant.swiftUIColor ?? fallbackColors.0
         let secondaryColor = palette?.accent.swiftUIColor ?? fallbackColors.1
+        let accentColor = thirdFallbackColor ?? fallbackColors.1
 
         ZStack(alignment: .bottomTrailing) {
-            // 1. Rich two-stop fallback gradient tile (never a grey placeholder or shared default icon).
-            LinearGradient(
-                colors: [fallbackColors.0, fallbackColors.1],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            // 1. Rich dark-grounded fallback gradient (or fluid liquid-pigment painting animation while generating).
+            if isGenerating && image == nil {
+                if reduceMotion {
+                    ZStack {
+                        LinearGradient(
+                            colors: [fallbackColors.0, fallbackColors.1],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        RadialGradient(
+                            colors: [accentColor.opacity(0.62), Color.clear],
+                            center: UnitPoint(x: 0.72, y: 0.28),
+                            startRadius: 2,
+                            endRadius: size * 0.85
+                        )
+                    }
+                } else {
+                    // Strictly mounted only while generating with no image -> 0% idle CPU/GPU once cached.
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                        let t = context.date.timeIntervalSinceReferenceDate
+                        let x1 = 0.5 + 0.34 * cos(t * 0.95)
+                        let y1 = 0.5 + 0.34 * sin(t * 0.75)
+                        let x2 = 0.5 + 0.36 * sin(t * 0.80 + 2.1)
+                        let y2 = 0.5 + 0.32 * cos(t * 0.65 + 1.3)
+                        let x3 = 0.5 + 0.28 * cos(t * 0.55 - 1.1)
+                        let y3 = 0.5 + 0.36 * sin(t * 0.90 + 0.6)
+                        let sweepAngle = Angle(radians: (t * 0.7).truncatingRemainder(dividingBy: .pi * 2))
+
+                        ZStack {
+                            fallbackColors.0
+                            RadialGradient(
+                                colors: [fallbackColors.1.opacity(0.92), Color.clear],
+                                center: UnitPoint(x: x1, y: y1),
+                                startRadius: 1,
+                                endRadius: size * 0.92
+                            )
+                            RadialGradient(
+                                colors: [accentColor.opacity(0.84), Color.clear],
+                                center: UnitPoint(x: x2, y: y2),
+                                startRadius: 1,
+                                endRadius: size * 0.78
+                            )
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.24), Color.clear],
+                                center: UnitPoint(x: x3, y: y3),
+                                startRadius: 0,
+                                endRadius: size * 0.56
+                            )
+                            AngularGradient(
+                                colors: [
+                                    Color.white.opacity(0.0),
+                                    Color.white.opacity(0.14),
+                                    Color.white.opacity(0.0),
+                                    accentColor.opacity(0.16),
+                                    Color.white.opacity(0.0),
+                                ],
+                                center: .center,
+                                angle: sweepAngle
+                            )
+                        }
+                    }
+                }
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [fallbackColors.0, fallbackColors.1],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    if let thirdFallbackColor {
+                        RadialGradient(
+                            colors: [thirdFallbackColor.opacity(0.46), Color.clear],
+                            center: UnitPoint(x: 0.78, y: 0.24),
+                            startRadius: 1,
+                            endRadius: size * 0.88
+                        )
+                    }
+                }
+            }
 
             // 2. Generated cover PNG with smooth crossfade.
             if let image {
@@ -412,16 +513,7 @@ struct FramelessAlbumSleeve: View {
             }
             .allowsHitTesting(false)
 
-            // 4. Subtle activity indicator while actively generating a fresh cover.
-            if isGenerating && image == nil {
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(size < 54 ? 0.62 : 0.78)
-                    .frame(width: size, height: size)
-                    .background(Color.black.opacity(0.22))
-            }
-
-            // 5. Optional hover-to-regenerate button (Meeting Detail).
+            // 4. Optional hover-to-regenerate button (Meeting Detail).
             if showHoverRegenerate && isHovered && !isGenerating && LocalImageGenerator.isCached, let onRegenerate {
                 Button(action: onRegenerate) {
                     Image(systemName: "arrow.clockwise")
@@ -808,6 +900,48 @@ struct CoverArtPopover: View {
 // MARK: - Fallback Gradient Helper
 
 enum CoverFallbackGradient {
+    /// 10 curated dark-grounded 3-stop palettes matching the 10 Spotify-grounded aesthetics so adjacent
+    /// uncached meetings display distinct rich moods (never identical flat blue squares).
+    private static let curatedTriads: [(CoverColorPalette.RGBColor, CoverColorPalette.RGBColor, CoverColorPalette.RGBColor)] = [
+        // 1. Obsidian Kintsugi (obsidian-gold)
+        (.init(r: 0.08, g: 0.08, b: 0.10), .init(r: 0.30, g: 0.21, b: 0.12), .init(r: 0.78, g: 0.55, b: 0.23)),
+        // 2. Solarized Heat Haze (ember-amber)
+        (.init(r: 0.11, g: 0.06, b: 0.08), .init(r: 0.49, g: 0.18, b: 0.12), .init(r: 0.84, g: 0.48, b: 0.18)),
+        // 3. Violet Cobalt (violet-cobalt)
+        (.init(r: 0.08, g: 0.07, b: 0.16), .init(r: 0.31, g: 0.17, b: 0.53), .init(r: 0.17, g: 0.38, b: 0.78)),
+        // 4. Nocturnal Sodium Glass (sodium-teal)
+        (.init(r: 0.05, g: 0.11, b: 0.13), .init(r: 0.10, g: 0.29, b: 0.35), .init(r: 0.77, g: 0.51, b: 0.19)),
+        // 5. Marsh Emerald (marsh-emerald)
+        (.init(r: 0.05, g: 0.12, b: 0.10), .init(r: 0.11, g: 0.37, b: 0.29), .init(r: 0.31, g: 0.63, b: 0.49)),
+        // 6. Lunar Eclipse Chrome (cyan-eclipse)
+        (.init(r: 0.05, g: 0.09, b: 0.14), .init(r: 0.09, g: 0.32, b: 0.45), .init(r: 0.30, g: 0.66, b: 0.79)),
+        // 7. Venetian Clay Darkroom (terracotta-sienna)
+        (.init(r: 0.13, g: 0.07, b: 0.07), .init(r: 0.48, g: 0.20, b: 0.15), .init(r: 0.79, g: 0.46, b: 0.27)),
+        // 8. Velvet Crimson Lacquer (oxblood-gold)
+        (.init(r: 0.12, g: 0.04, b: 0.08), .init(r: 0.49, g: 0.11, b: 0.23), .init(r: 0.76, g: 0.51, b: 0.24)),
+        // 9. Melodic Blue Tide (melodic-teal)
+        (.init(r: 0.04, g: 0.09, b: 0.16), .init(r: 0.11, g: 0.31, b: 0.54), .init(r: 0.18, g: 0.58, b: 0.66)),
+        // 10. Silver Halide Noir (silver-slate)
+        (.init(r: 0.07, g: 0.09, b: 0.11), .init(r: 0.20, g: 0.25, b: 0.33), .init(r: 0.45, g: 0.52, b: 0.62)),
+    ]
+
+    /// Strong FNV-1a + splitmix64 avalanche hash so sequential or UUID meeting IDs disperse cleanly across all 10 palettes.
+    static func paletteIndex(forId id: String, title: String = "") -> Int {
+        let seedText = id.isEmpty ? title : id
+        var h: UInt64 = 14_695_981_039_346_656_037
+        for byte in seedText.utf8 {
+            h ^= UInt64(byte)
+            h &*= 1_099_511_628_211
+        }
+        // splitmix64 finalizer for strong bit avalanche across adjacent IDs
+        h ^= h >> 30
+        h &*= 0xbf58_476d_1ce4_e5b9
+        h ^= h >> 27
+        h &*= 0x94d0_49bb_1331_11eb
+        h ^= h >> 31
+        return Int(h % UInt64(curatedTriads.count))
+    }
+
     /// Deterministic rich dark 2-stop gradient colors for a cover before its PNG is generated.
     static func colors(forBrief brief: CoverArtBrief) -> (Color, Color) {
         let p = CoverArtDirector.rgb(forColorName: brief.palette.first ?? "sapphire")
@@ -819,21 +953,17 @@ enum CoverFallbackGradient {
         return (c1, c2)
     }
 
+    /// Rich dark-grounded 3-stop palette for a meeting row/detail before its PNG is generated.
+    static func triad(forMeetingTitle title: String, id: String, mood: String? = nil) -> (Color, Color, Color) {
+        let idx = paletteIndex(forId: id, title: title)
+        let t = curatedTriads[idx]
+        return (t.0.swiftUIColor, t.1.swiftUIColor, t.2.swiftUIColor)
+    }
+
     /// Deterministic rich dark 2-stop gradient colors for a meeting row with no cover PNG yet.
     static func colors(forMeetingTitle title: String, id: String, mood: String? = nil) -> (Color, Color) {
-        let input = CoverArtInput(
-            kind: .meeting,
-            id: id,
-            title: title,
-            localTime: "12:00",
-            durationSeconds: 300,
-            speakers: 2,
-            words: 200,
-            mood: mood.map { [$0.lowercased(): 1.0] } ?? ["focused": 1.0],
-            topics: [title],
-            recent: []
-        )
-        return colors(forBrief: CoverArtDirector.fallbackBrief(for: input))
+        let t = triad(forMeetingTitle: title, id: id, mood: mood)
+        return (t.0, t.1)
     }
 }
 
@@ -911,5 +1041,215 @@ enum MeetingCoverStateResolver {
         let diskPalette = diskImage != nil ? loadPalette(diskCoverURL) : nil
         let diskCaption = diskImage != nil ? loadCaption(diskCoverURL) : nil
         return ResolvedMeetingCover(image: diskImage, path: diskPath, palette: diskPalette, caption: diskCaption)
+    }
+}
+
+// MARK: - Viewport-Aware Meetings List Scroll-to-Generate Queue
+
+struct MeetingCoverPrefetchItem: Equatable, Sendable {
+    let id: String
+    let title: String
+    let directoryPath: String
+    let createdAt: String
+    let durationSeconds: Double
+    let speakerCount: Int
+    let wordCount: Int
+}
+
+/// Lightweight visible-first (LIFO) background cover generator for `Home → Meetings` rows.
+/// - Prioritizes rows currently in the viewport and drops off-screen queued rows on `.onDisappear`.
+/// - Uses instant deterministic `CoverArtDirector.fallbackBrief` (10 Spotify-grounded aesthetics, zero LLM wait)
+///   rendered on the warm `yap-mlx --serve-image` worker (~1.5 s per cover).
+/// - Pauses cleanly during dictation/recording/meeting-finalization and resumes automatically when idle.
+@MainActor
+final class MeetingListCoverPrefetchQueue: ObservableObject {
+    @Published private(set) var activeMeetingId: String? = nil
+    @Published private(set) var coverRevisions: [String: Int] = [:]
+
+    private var visibleOrder: [String] = []
+    private var itemsById: [String: MeetingCoverPrefetchItem] = [:]
+    private var currentlyVisibleIds: Set<String> = []
+    private var completedIds: Set<String> = []
+    private var workerTask: Task<Void, Never>? = nil
+    private var retryTask: Task<Void, Never>? = nil
+
+    private let isSystemIdle: () -> Bool
+    private let coverExistsOnDisk: (MeetingCoverPrefetchItem) -> Bool
+    private let renderCover: (MeetingCoverPrefetchItem) async throws -> Void
+    private let busyRetryDelaySeconds: TimeInterval
+    var extraBusyCheck: () -> Bool = { false }
+
+    var queuedMeetingIds: [String] { visibleOrder }
+    var isRunningWorker: Bool { workerTask != nil }
+
+    init(
+        isSystemIdle: @escaping () -> Bool = {
+            !LocalImageGenerator.isRecordingOrDictating()
+                && !LocalImageGenerator.isDictationHotkeyCurrentlyHeld
+                && LocalImageGenerator.secondsSinceLastDictationHotkey() >= AmbientDayCoverEvolution.dictationHotkeyCooldownSeconds
+        },
+        coverExistsOnDisk: @escaping (MeetingCoverPrefetchItem) -> Bool = { item in
+            let url = LocalImageGenerator.meetingCoverURL(
+                meetingDirectory: URL(fileURLWithPath: item.directoryPath, isDirectory: true)
+            )
+            return FileManager.default.fileExists(atPath: url.path)
+        },
+        renderCover: @escaping (MeetingCoverPrefetchItem) async throws -> Void = { item in
+            try await MeetingListCoverPrefetchQueue.defaultRender(item)
+        },
+        busyRetryDelaySeconds: TimeInterval = 2.0
+    ) {
+        self.isSystemIdle = isSystemIdle
+        self.coverExistsOnDisk = coverExistsOnDisk
+        self.renderCover = renderCover
+        self.busyRetryDelaySeconds = max(0.02, busyRetryDelaySeconds)
+    }
+
+    func rowAppeared(_ item: MeetingCoverPrefetchItem) {
+        guard !item.id.hasPrefix("preview-"), !item.directoryPath.isEmpty else { return }
+        currentlyVisibleIds.insert(item.id)
+        guard activeMeetingId != item.id, !completedIds.contains(item.id) else { return }
+        if coverExistsOnDisk(item) {
+            completedIds.insert(item.id)
+            return
+        }
+        visibleOrder.removeAll { $0 == item.id }
+        visibleOrder.append(item.id)
+        itemsById[item.id] = item
+        pumpIfNeeded()
+    }
+
+    func rowDisappeared(id: String) {
+        currentlyVisibleIds.remove(id)
+        if activeMeetingId != id {
+            visibleOrder.removeAll { $0 == id }
+            itemsById.removeValue(forKey: id)
+        }
+        if visibleOrder.isEmpty {
+            retryTask?.cancel()
+            retryTask = nil
+        }
+    }
+
+    /// Bumps the per-meeting cover revision so returning from Meeting Detail via `< Meetings`
+    /// or finishing a background paint immediately crossfades the fresh `cover-v2.png` on that row.
+    func markCoverUpdated(meetingId: String) {
+        visibleOrder.removeAll { $0 == meetingId }
+        itemsById.removeValue(forKey: meetingId)
+        completedIds.insert(meetingId)
+        coverRevisions[meetingId, default: 0] &+= 1
+    }
+
+    func pauseAndClearQueue() {
+        visibleOrder.removeAll()
+        itemsById.removeAll()
+        currentlyVisibleIds.removeAll()
+        retryTask?.cancel()
+        retryTask = nil
+    }
+
+    func pumpIfNeeded() {
+        guard workerTask == nil, !visibleOrder.isEmpty else { return }
+
+        if !isSystemIdle() || extraBusyCheck() {
+            scheduleDeferredRetry()
+            return
+        }
+
+        retryTask?.cancel()
+        retryTask = nil
+
+        while let nextId = visibleOrder.popLast() {
+            guard let item = itemsById.removeValue(forKey: nextId) else { continue }
+            if coverExistsOnDisk(item) {
+                completedIds.insert(item.id)
+                coverRevisions[item.id, default: 0] &+= 1
+                continue
+            }
+
+            activeMeetingId = item.id
+            let renderFn = renderCover
+            workerTask = Task { @MainActor [weak self] in
+                do {
+                    try await renderFn(item)
+                    guard let self else { return }
+                    self.completedIds.insert(item.id)
+                    self.coverRevisions[item.id, default: 0] &+= 1
+                    self.activeMeetingId = nil
+                    self.workerTask = nil
+                    self.pumpIfNeeded()
+                } catch LocalImageGenerationError.busyRecording,
+                        LocalImageGenerationError.resourceConstrained,
+                        LocalImageGenerationError.cancelled,
+                        is CancellationError {
+                    guard let self else { return }
+                    self.activeMeetingId = nil
+                    self.workerTask = nil
+                    if self.currentlyVisibleIds.contains(item.id), !self.coverExistsOnDisk(item) {
+                        self.visibleOrder.removeAll { $0 == item.id }
+                        self.visibleOrder.insert(item.id, at: 0)
+                        self.itemsById[item.id] = item
+                    }
+                    if !self.visibleOrder.isEmpty {
+                        self.scheduleDeferredRetry()
+                    }
+                } catch LocalImageGenerationError.modelNotDownloaded,
+                        LocalImageGenerationError.binaryUnavailable {
+                    guard let self else { return }
+                    self.activeMeetingId = nil
+                    self.workerTask = nil
+                    self.pauseAndClearQueue()
+                } catch {
+                    guard let self else { return }
+                    self.activeMeetingId = nil
+                    self.workerTask = nil
+                    self.pumpIfNeeded()
+                }
+            }
+            return
+        }
+    }
+
+    private func scheduleDeferredRetry() {
+        guard retryTask == nil, !visibleOrder.isEmpty else { return }
+        let delayNanos = UInt64(busyRetryDelaySeconds * 1_000_000_000.0)
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.retryTask = nil
+            self.pumpIfNeeded()
+        }
+    }
+
+    private static func defaultRender(_ item: MeetingCoverPrefetchItem) async throws {
+        let dir = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
+        let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
+        let iso = ISO8601DateFormatter()
+        let created = iso.date(from: item.createdAt) ?? Date()
+        let input = CoverArtInput(
+            kind: .meeting,
+            id: item.id,
+            title: item.title,
+            localTime: CoverArtInput.localTimeString(from: created),
+            durationSeconds: item.durationSeconds,
+            speakers: max(1, item.speakerCount),
+            words: max(0, item.wordCount),
+            mood: ["focused": 0.65, "calm": 0.35],
+            topics: [item.title].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            recent: RecentCoverHistory.shared.recent()
+        )
+        // Instant deterministic 10 Spotify-grounded aesthetics (zero 5s LLM wait per list row).
+        let brief = CoverArtDirector.fallbackBrief(for: input)
+        let seed = Flux2PromptSanitizer.stableSeed(
+            from: ["meeting", LocalImageGenerator.coverCacheVersion, item.id, item.title]
+        )
+        _ = try await LocalImageGenerator.shared.generateCoverWithQA(
+            brief: brief,
+            destinationURL: coverURL,
+            seed: seed,
+            forceRegenerate: false,
+            backgroundCover: true,
+            recordHistory: true
+        )
     }
 }

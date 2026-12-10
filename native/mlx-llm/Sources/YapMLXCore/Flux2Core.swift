@@ -583,3 +583,79 @@ public protocol ImageEngine: Sendable {
     func status() async -> ImageModelStatus
     func generate(_ request: ImageGenerationRequest) async throws -> ImageGenerationResult
 }
+
+// MARK: - Warm Worker JSON-Line Protocol (`yap-mlx --serve-image`)
+
+public struct ImageServeRequest: Equatable, Sendable {
+    public let quit: Bool
+    public let prompt: String
+    public let output: String
+    public let width: Int
+    public let height: Int
+    public let steps: Int
+    public let seed: UInt64?
+
+    public init(
+        quit: Bool = false,
+        prompt: String = "",
+        output: String = "",
+        width: Int = Flux2ImageDefaults.defaultWidth,
+        height: Int = Flux2ImageDefaults.defaultHeight,
+        steps: Int = Flux2ImageDefaults.defaultSteps,
+        seed: UInt64? = nil
+    ) {
+        self.quit = quit
+        self.prompt = prompt
+        self.output = output
+        self.width = Flux2ImageDefaults.sanitizeDimension(width)
+        self.height = Flux2ImageDefaults.sanitizeDimension(height)
+        self.steps = Flux2ImageDefaults.sanitizeSteps(steps)
+        self.seed = seed
+    }
+
+    public static func decodeLine(_ line: String) throws -> ImageServeRequest {
+        guard let data = line.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let obj = raw as? [String: Any]
+        else {
+            throw ImageGenerationRequest.DecodeError.invalidJSON
+        }
+
+        if let quit = obj["quit"] as? Bool, quit {
+            return ImageServeRequest(quit: true)
+        }
+
+        guard let prompt = (obj["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty
+        else {
+            throw ImageGenerationRequest.DecodeError.missingPrompt
+        }
+
+        let outputRaw = (obj["output"] as? String) ?? (obj["output_path"] as? String) ?? ""
+        let output = outputRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !output.isEmpty else {
+            throw ImageGenerationRequest.DecodeError.invalidField("output must be a non-empty file path")
+        }
+
+        let width = (obj["width"] as? NSNumber)?.intValue ?? Flux2ImageDefaults.defaultWidth
+        let height = (obj["height"] as? NSNumber)?.intValue ?? Flux2ImageDefaults.defaultHeight
+        let steps = (obj["steps"] as? NSNumber)?.intValue ?? Flux2ImageDefaults.defaultSteps
+        var seed: UInt64?
+        if let rawSeed = obj["seed"], !(rawSeed is NSNull) {
+            guard let n = rawSeed as? NSNumber, n.int64Value >= 0 else {
+                throw ImageGenerationRequest.DecodeError.invalidField("seed must be a non-negative integer")
+            }
+            seed = n.uint64Value
+        }
+
+        return ImageServeRequest(
+            quit: false,
+            prompt: prompt,
+            output: output,
+            width: width,
+            height: height,
+            steps: steps,
+            seed: seed
+        )
+    }
+}
