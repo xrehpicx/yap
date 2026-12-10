@@ -58,6 +58,8 @@ final class Speaker: @unchecked Sendable {
 
     /// Called on the main thread when playback begins, pauses/resumes, changes speed, or ends.
     var onStateChange: ((Bool) -> Void)?
+    /// Called on the main thread the moment the first synthesized audio frame begins playing.
+    var onFirstAudio: (() -> Void)?
     /// Called on the main thread when background music activates, progresses its fade-in, mutes/unmutes, or stops.
     var onMusicStateChange: ((MusicState) -> Void)?
     var onStatusMessage: ((String, String, String?) -> Void)?
@@ -65,6 +67,7 @@ final class Speaker: @unchecked Sendable {
     private let lock = NSLock()
     private var _isSpeaking = false
     private var _isPaused = false
+    private var _hasStartedAudio = false
     private var _playbackRate: Float = 1.0
     private var _narrationMusicEnabled = false
     private var _narrationMusicLevel: NarrationMusicLevel = .default
@@ -162,6 +165,12 @@ final class Speaker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _isSpeaking
+    }
+
+    var hasStartedAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isSpeaking && _hasStartedAudio
     }
 
     var isPaused: Bool {
@@ -602,6 +611,7 @@ final class Speaker: @unchecked Sendable {
                     guard self.isCurrent(myGen) else { break }
                     if !loggedFirstAudio {
                         loggedFirstAudio = true
+                        self.markFirstAudioStarted(generation: myGen)
                         let ttfaMs = Int((Date().timeIntervalSince(tSpeechStart) * 1000).rounded())
                         let path = rewriterReady ? "LFM2.5+Phonon" : "fast-rules+Phonon"
                         Log.info("speak: \(path) first audio in \(ttfaMs) ms (\(text.count) chars)")
@@ -738,6 +748,7 @@ final class Speaker: @unchecked Sendable {
                 guard let self, self.isCurrent(myGen) else { return false }
                 self.schedulePCM(chunk.samples, bakedSpeed: chunk.bakedSpeed, generation: myGen)
                 if firstAudio.claim() {
+                    self.markFirstAudioStarted(generation: myGen)
                     let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
                     Log.info("speak: \(voice.engine.rawValue) first audio in \(ms) ms (\(spokenCharCount) chars)")
                     self.maybeStartNarrationMusic(for: finalSpokenText, generation: myGen)
@@ -1388,6 +1399,7 @@ final class Speaker: @unchecked Sendable {
         gen = generation
         _isSpeaking = speaking
         _isPaused = false
+        _hasStartedAudio = false
         _didFinishNaturally = false
         _isMusicActive = false
         _musicFadeProgress = 0
@@ -1425,6 +1437,7 @@ final class Speaker: @unchecked Sendable {
         generation &+= 1
         _isSpeaking = false
         _isPaused = false
+        _hasStartedAudio = false
         _didFinishNaturally = finishedNaturally
         _isMusicActive = false
         _musicFadeProgress = 0
@@ -1444,6 +1457,21 @@ final class Speaker: @unchecked Sendable {
             }
         }
         return was
+    }
+
+    private func markFirstAudioStarted(generation myGen: UInt64) {
+        let shouldNotify: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == myGen, _isSpeaking, !_hasStartedAudio else { return false }
+            _hasStartedAudio = true
+            return true
+        }()
+        if shouldNotify {
+            DispatchQueue.main.async { [weak self] in
+                self?.onFirstAudio?()
+            }
+        }
     }
 
     private func setLevel(_ value: Float) {

@@ -267,4 +267,111 @@ final class DictationRewriterTests: XCTestCase {
                 output: "Where this kind of bugs need to be fixed."),
             .reject("dropped_meaningful_i_mean"))
     }
+
+    // MARK: - Spoken Self-Correction Retractions
+
+    func testValidateAllowsRetractedNumbersInSpokenSelfCorrections() {
+        // Exact regression caught in yap.log:
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Can you wake me up in 10 minutes? No, 20 minutes.",
+                output: "Can you wake me up in 20 minutes?"
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Meet at 3 pm, actually 4 pm.",
+                output: "Meet at 4 pm."
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Send 50, sorry 60 dollars.",
+                output: "Send 60 dollars."
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "ten — scratch that, fifteen minutes",
+                output: "fifteen minutes",
+                formattingRaw: true
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "ten — scratch that, fifteen minutes",
+                output: "15 minutes",
+                formattingRaw: true
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Can you wake me up in 10 minutes, make that 20 minutes?",
+                output: "Can you wake me up in 20 minutes?"
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Wake me up in 10 minutes — 20 minutes instead.",
+                output: "Wake me up in 20 minutes."
+            ),
+            .accept
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Meet at 3:30, actually 4:30.",
+                output: "Meet at 4:30."
+            ),
+            .accept
+        )
+    }
+
+    func testValidateStillRejectsAccidentalDroppedNumbersAndRealNegationFlips() {
+        // Genuine accidental number drop with NO self-correction cue MUST still be rejected.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I have 10 apples",
+                output: "I have apples"
+            ),
+            .reject("dropped_number:10")
+        )
+        // Filler "actually" without a replacement number MUST NOT permit dropping a number.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I actually have 10 apples",
+                output: "I have apples"
+            ),
+            .reject("dropped_number:10")
+        )
+        // Unconsumed "not" contrasting nouns MUST NOT permit dropping a number.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I have 10 apples, not oranges.",
+                output: "I have apples, not oranges."
+            ),
+            .reject("dropped_number:10")
+        )
+        // Genuine clause negation "no" (not a self-correction cue) MUST still be rejected.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "There are no 10-minute slots left.",
+                output: "There are 10-minute slots left."
+            ),
+            .reject("negation_flip")
+        )
+        // Real clause negation ("don't") dropped alongside a self-correction MUST still be rejected.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "Don't wake me up in 10 minutes? No, 20 minutes.",
+                output: "Wake me up in 20 minutes?"
+            ),
+            .reject("negation_flip")
+        )
+    }
 }

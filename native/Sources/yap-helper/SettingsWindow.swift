@@ -5021,7 +5021,7 @@ private struct SettingsView: View {
             if store.config.liveTypeAsYouSpeak && store.config.paste != .clipboard {
                 Toggle(isOn: binding(\.typingShimmerAnimation)) {
                     Text("Liquid ink shimmer while typing")
-                    Text("Sweeps a warm golden-amber light wave across each newly typed word with a soft glowing caret aura.")
+                    Text("Sweeps a subtle golden-amber light wave across each newly typed word.")
                 }
             }
 

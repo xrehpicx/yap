@@ -89,6 +89,156 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertEqual(consensus.emittedWords, [])
     }
 
+    func testConsensusPauseFlushEmitsTrailingWordsAfterSilence() {
+        var consensus = StablePrefixConsensus(stabilityLag: 2, pauseFlushSilenceSeconds: 0.45)
+
+        // Actively speaking: keeps 2-word stability lag and holds back "as well".
+        XCTAssertEqual(consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.20),
+            ["I", "think", "we", "should", "add", "that"]
+        )
+        XCTAssertFalse(consensus.didPauseFlush)
+
+        // Pause hits >= 0.45 s with 2 consecutive passes agreeing on trailing words -> flushes "as well" immediately!
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.45),
+            ["as", "well"]
+        )
+        XCTAssertTrue(consensus.didPauseFlush)
+        XCTAssertEqual(consensus.emittedWords, ["I", "think", "we", "should", "add", "that", "as", "well"])
+
+        // Continued silence produces zero duplicate emissions.
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.90),
+            []
+        )
+    }
+
+    func testConsensusPauseFlushWaitsForTwoIdenticalTrailingPasses() {
+        var consensus = StablePrefixConsensus(stabilityLag: 2, pauseFlushSilenceSeconds: 0.45)
+
+        XCTAssertEqual(consensus.ingest(hypothesis: "I think we should add that as wheel", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as wheel", trailingSilenceSeconds: 0.20),
+            ["I", "think", "we", "should", "add", "that"]
+        )
+
+        // ASR revises "wheel" -> "well" on the first paused pass: must wait 1 pass for confirmation!
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.50),
+            []
+        )
+        XCTAssertFalse(consensus.emittedWords.contains("wheel"))
+
+        // Second consecutive identical pass while paused -> flushes "as well" cleanly!
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.70),
+            ["as", "well"]
+        )
+        XCTAssertEqual(consensus.emittedWords, ["I", "think", "we", "should", "add", "that", "as", "well"])
+    }
+
+    func testConsensusResumeSecondSentenceAfterPauseFlushKeepsSpacingAndZeroDuplicates() {
+        var consensus = StablePrefixConsensus(stabilityLag: 2, pauseFlushSilenceSeconds: 0.45)
+        var typedStream = ""
+        func appendTyped(_ words: [String]) {
+            for w in words {
+                typedStream += w + " "
+            }
+        }
+
+        // Sentence 1 + pause-flush
+        appendTyped(consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.0))
+        appendTyped(consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.15))
+        appendTyped(consensus.ingest(hypothesis: "I think we should add that as well", trailingSilenceSeconds: 0.50))
+        XCTAssertEqual(typedStream, "I think we should add that as well ")
+        XCTAssertTrue(consensus.didPauseFlush)
+
+        // User resumes speaking Sentence 2 (silence resets to 0.0 -> back to 2-word stability lag!)
+        let resumePass1 = consensus.ingest(
+            hypothesis: "I think we should add that as well. Let's ship",
+            trailingSilenceSeconds: 0.0
+        )
+        XCTAssertEqual(resumePass1, [], "Must restore stability lag when resuming next sentence")
+        XCTAssertFalse(consensus.didPauseFlush)
+
+        let resumePass2 = consensus.ingest(
+            hypothesis: "I think we should add that as well. Let's ship it tomorrow",
+            trailingSilenceSeconds: 0.0
+        )
+        XCTAssertEqual(resumePass2, ["Let's", "ship"])
+        appendTyped(resumePass2)
+
+        // Pause at end of Sentence 2 flushes trailing "it tomorrow"
+        let resumePass3 = consensus.ingest(
+            hypothesis: "I think we should add that as well. Let's ship it tomorrow",
+            trailingSilenceSeconds: 0.48
+        )
+        XCTAssertEqual(resumePass3, ["it", "tomorrow"])
+        appendTyped(resumePass3)
+
+        XCTAssertEqual(typedStream, "I think we should add that as well Let's ship it tomorrow ")
+        XCTAssertEqual(
+            consensus.emittedWords,
+            ["I", "think", "we", "should", "add", "that", "as", "well", "Let's", "ship", "it", "tomorrow"]
+        )
+
+        // Key-up reconciliation patches cleanly with zero duplicated words.
+        let finalText = "I think we should add that as well. Let's ship it tomorrow."
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: typedStream, finalText: finalText)
+        let reconciled = String(typedStream.dropLast(patch.backspaceCount)) + patch.textToInsert
+        XCTAssertEqual(reconciled, finalText)
+    }
+
+    func testConsensusShortTwoWordUtterancePauseFlushesAndDefaultOneWordLag() {
+        // Short 2-word utterance flushes on pause even with stabilityLag=2.
+        var shortConsensus = StablePrefixConsensus(stabilityLag: 2, pauseFlushSilenceSeconds: 0.45)
+        XCTAssertEqual(shortConsensus.ingest(hypothesis: "as well", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(shortConsensus.ingest(hypothesis: "as well", trailingSilenceSeconds: 0.20), [])
+        XCTAssertEqual(shortConsensus.ingest(hypothesis: "as well", trailingSilenceSeconds: 0.50), ["as", "well"])
+
+        // Default consensus uses active-speech stabilityLag=1 for low-latency voice tracking.
+        var defaultConsensus = StablePrefixConsensus()
+        XCTAssertEqual(defaultConsensus.stabilityLag, 1)
+        XCTAssertEqual(defaultConsensus.ingest(hypothesis: "Hello world", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(defaultConsensus.ingest(hypothesis: "Hello world", trailingSilenceSeconds: 0.0), ["Hello"])
+        XCTAssertEqual(defaultConsensus.ingest(hypothesis: "Hello world", trailingSilenceSeconds: 0.45), ["world"])
+    }
+
+    // MARK: - 1b. Voice-Paced Adaptive Cadence Tests
+
+    func testVoicePacedCadenceAdaptsToSpeechRateAndBacklog() {
+        var cadence = VoicePacedCadence()
+
+        // Default speaking rate (18 chars/sec) cruises smoothly at ~1.15x (~20.7 chars/sec) for small backlog.
+        let lowBacklogCPS = cadence.targetCharsPerSecond(backlogChars: 6)
+        XCTAssertEqual(lowBacklogCPS, 18.0 * 1.15, accuracy: 0.2)
+        XCTAssertGreaterThanOrEqual(lowBacklogCPS, 18.0)
+        XCTAssertLessThanOrEqual(lowBacklogCPS, 26.0)
+
+        // Accelerates smoothly as backlog grows past 14 chars so typing never falls behind.
+        let midBacklogCPS = cadence.targetCharsPerSecond(backlogChars: 12)
+        let highBacklogCPS = cadence.targetCharsPerSecond(backlogChars: 24)
+        let maxBacklogCPS = cadence.targetCharsPerSecond(backlogChars: 50)
+        XCTAssertGreaterThan(midBacklogCPS, lowBacklogCPS)
+        XCTAssertGreaterThan(highBacklogCPS, midBacklogCPS)
+        XCTAssertGreaterThanOrEqual(highBacklogCPS, 35.0)
+        XCTAssertEqual(maxBacklogCPS, VoicePacedCadence.maxCatchUpCharsPerSecond, accuracy: 0.1)
+
+        // Word breath pauses gently only when caught up, zero when draining backlog.
+        XCTAssertGreaterThan(cadence.wordBreathNanoseconds(backlogChars: 4), 0)
+        XCTAssertEqual(cadence.wordBreathNanoseconds(backlogChars: 20), 0)
+
+        // Rolling speaking-rate EMA adapts upward for fast speech and ignores long pauses (> 2.5 s).
+        cadence.recordArrival(charCount: 10, now: 1.0)
+        cadence.recordArrival(charCount: 14, now: 1.5) // 28 chars/sec burst
+        let adaptedRate = cadence.speakingCharsPerSecond
+        XCTAssertGreaterThan(adaptedRate, 18.0)
+        cadence.recordArrival(charCount: 6, now: 6.0) // 4.5 s silence pause -> must NOT drag rate down
+        XCTAssertEqual(cadence.speakingCharsPerSecond, adaptedRate, accuracy: 0.001)
+    }
+
     // MARK: - 2. Key-Up Minimal Suffix Diff Tests
 
     func testKeyUpDiffPureAppendAndNoOp() {
@@ -158,6 +308,29 @@ final class LiveTypingTests: XCTestCase {
         let patch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: totallyDifferent)
         XCTAssertEqual(patch.backspaceCount, 0)
         XCTAssertTrue(patch.preservedEarlyParagraph)
+    }
+
+    func testKeyUpDiffRewritesActiveSentenceSelfCorrection() {
+        // Exact live-tested regression: "Can you wake me up in 10 minutes? No, 20 minutes. "
+        let already = "Can you wake me up in 10 minutes? No, 20 minutes. "
+        let final = "Can you wake me up in 20 minutes?"
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: final)
+        let patched = String(already.dropLast(patch.backspaceCount)) + patch.textToInsert
+        XCTAssertEqual(patched, final)
+
+        // Longer active-sentence self-correction (> 48 chars retracted, <= 120 chars cap).
+        let longAlready = "Please remind me to wake up in 10 minutes before the standup meeting starts, actually make that 20 minutes before the standup. "
+        let longFinal = "Please remind me to wake up in 20 minutes before the standup."
+        let longPatch = KeyUpSuffixDiff.compute(alreadyTyped: longAlready, finalText: longFinal)
+        let longPatched = String(longAlready.dropLast(longPatch.backspaceCount)) + longPatch.textToInsert
+        XCTAssertEqual(longPatched, longFinal)
+
+        // Leading capitalization difference + self-correction still patches cleanly back to the retracted span.
+        let capAlready = "good morning! Can you wake me up in 10 minutes? No, 20 minutes. "
+        let capFinal = "Good morning! Can you wake me up in 20 minutes?"
+        let capPatch = KeyUpSuffixDiff.compute(alreadyTyped: capAlready, finalText: capFinal)
+        let capPatched = String(capAlready.dropLast(capPatch.backspaceCount)) + capPatch.textToInsert
+        XCTAssertTrue(capPatched.hasSuffix("Can you wake me up in 20 minutes?"))
     }
 
     // MARK: - 3. Tier 3 SIMD Pixel-Diff & Retina Coordinate Mapping Tests
@@ -355,32 +528,40 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertFalse(TypingCoordinateMapper.isValidWordRect(CGRect(x: 200, y: 300, width: 0.5, height: 18), windowFrameQuartz: win))
         XCTAssertFalse(TypingCoordinateMapper.isValidWordRect(CGRect(x: 200, y: 300, width: 40, height: 120), windowFrameQuartz: win))
         XCTAssertFalse(TypingCoordinateMapper.isValidWordRect(CGRect(x: 1400, y: 300, width: 65, height: 18), windowFrameQuartz: win))
+
+        // Generous native line-height padding (e.g. Notes / Messages 34 pt box) tightens cleanly around glyph band
+        let padded = CGRect(x: 200, y: 300, width: 65, height: 34)
+        let sanitized = TypingCoordinateMapper.sanitizeWordRect(padded)
+        XCTAssertEqual(sanitized.height, 22, accuracy: 0.01)
+        XCTAssertEqual(sanitized.midY, padded.midY, accuracy: 0.01)
+        let normal = CGRect(x: 200, y: 300, width: 65, height: 18)
+        XCTAssertEqual(TypingCoordinateMapper.sanitizeWordRect(normal), normal)
     }
 
     // MARK: - 4. Config Backwards-Compatible Decoding Tests
 
     func testConfigBackwardsCompatibleLiveTypingDecoding() throws {
-        // Legacy JSON lacking both keys gets defaults: liveTypeAsYouSpeak=false, typingShimmerAnimation=true
+        // Legacy JSON lacking both keys gets defaults: liveTypeAsYouSpeak=false, typingShimmerAnimation=false
         let legacy = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertFalse(legacy.liveTypeAsYouSpeak)
-        XCTAssertTrue(legacy.typingShimmerAnimation)
+        XCTAssertFalse(legacy.typingShimmerAnimation)
 
         // Explicit values decode and round-trip cleanly
-        let customJSON = #"{"liveTypeAsYouSpeak": true, "typingShimmerAnimation": false}"#
+        let customJSON = #"{"liveTypeAsYouSpeak": true, "typingShimmerAnimation": true}"#
         let decoded = try JSONDecoder().decode(Config.self, from: Data(customJSON.utf8))
         XCTAssertTrue(decoded.liveTypeAsYouSpeak)
-        XCTAssertFalse(decoded.typingShimmerAnimation)
+        XCTAssertTrue(decoded.typingShimmerAnimation)
 
         let encoded = try JSONEncoder().encode(decoded)
         let roundTripped = try JSONDecoder().decode(Config.self, from: encoded)
         XCTAssertEqual(roundTripped.liveTypeAsYouSpeak, true)
-        XCTAssertEqual(roundTripped.typingShimmerAnimation, false)
+        XCTAssertEqual(roundTripped.typingShimmerAnimation, true)
 
         // Malformed values fall back gracefully without wiping sibling settings
         let malformedJSON = #"{"hotkey": "right_option", "liveTypeAsYouSpeak": "yes", "typingShimmerAnimation": 42}"#
         let resilient = try JSONDecoder().decode(Config.self, from: Data(malformedJSON.utf8))
         XCTAssertEqual(resilient.hotkey, "right_option")
         XCTAssertFalse(resilient.liveTypeAsYouSpeak)
-        XCTAssertTrue(resilient.typingShimmerAnimation)
+        XCTAssertFalse(resilient.typingShimmerAnimation)
     }
 }

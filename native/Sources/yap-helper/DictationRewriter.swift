@@ -291,6 +291,35 @@ enum DictationRewriter {
             #"`[^`]+`|[A-Za-z0-9_-]+\.[a-z]{2,6}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b|(?<!\w)/[a-zA-Z0-9_-]+|\b[A-Z]{2,}-\d+\b"#
     )
     private static let wordRegex = try! NSRegularExpression(pattern: #"[a-z0-9']+"#)
+    private static let repairTokenRegex = try! NSRegularExpression(pattern: #"\d+(?:[.,:/-]\d+)*|[a-z0-9']+"#)
+
+    private static let spokenNumberToDigit: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+        "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+        "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19",
+        "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+        "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
+        "hundred": "100", "thousand": "1000",
+    ]
+
+    private static let selfCorrectionSingleCues: Set<String> = [
+        "no", "actually", "wait", "sorry", "instead", "not", "nevermind",
+    ]
+
+    private static let selfCorrectionPairCues: [(String, String)] = [
+        ("i", "mean"), ("scratch", "that"), ("never", "mind"), ("make", "that"), ("make", "it"),
+    ]
+
+    private static let explicitRetractionSingles: Set<String> = ["nevermind"]
+    private static let explicitRetractionPairs: [(String, String)] = [("scratch", "that"), ("never", "mind")]
+
+    private struct SelfCorrectionAnalysis {
+        let hasConsumedSelfCorrection: Bool
+        let consumedNegationCueWords: [String: Int]
+        let retractedNumbers: Set<String>
+        let retractedContentWords: Set<String>
+    }
 
     static func stripDelimiters(_ response: String, original: String) -> String {
         var out = response.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -357,22 +386,26 @@ enum DictationRewriter {
             return .reject("invented_closer:\(lastOut)")
         }
 
+        let repair = analyzeSelfCorrection(lowIn: lowIn, lowOut: lowOut)
+
         let ratio = Double(outWords.count) / Double(inWords.count)
         if inWords.count >= minimumPolishWords {
-            let minRatio = formattingRaw ? 0.55 : 0.60
+            let minRatio = repair.hasConsumedSelfCorrection ? 0.35 : (formattingRaw ? 0.55 : 0.60)
             let maxRatio = formattingRaw ? 1.30 : 1.25
             if ratio < minRatio || ratio > maxRatio {
                 return .reject(String(format: "len_ratio:%.2f", ratio))
             }
         } else {
-            if ratio < 0.50 || outWords.count > inWords.count + 2 {
+            let minShortRatio = repair.hasConsumedSelfCorrection ? 0.35 : 0.50
+            if ratio < minShortRatio || outWords.count > inWords.count + 2 {
                 return .reject(String(format: "short_len_ratio:%.2f", ratio))
             }
         }
 
-        // Preserve every digit sequence from the input.
+        // Preserve every digit sequence from the input, EXCEPT numbers explicitly retracted by
+        // a spoken self-correction cue (e.g. "in 10 minutes? No, 20 minutes." -> "in 20 minutes?").
         for number in matches(of: numberRegex, in: trimmedIn) {
-            if !trimmedOut.contains(number) {
+            if !trimmedOut.contains(number) && !repair.retractedNumbers.contains(number.lowercased()) {
                 return .reject("dropped_number:\(number)")
             }
         }
@@ -385,8 +418,23 @@ enum DictationRewriter {
             }
         }
 
-        // Never silently flip negation polarity.
-        let inNeg = inWords.contains { negations.contains($0) }
+        // Never silently flip negation polarity (ignoring negation words like "no"/"not"/"never"
+        // that were consumed specifically as a spoken self-correction cue).
+        var inNegCounts: [String: Int] = [:]
+        for w in inWords where negations.contains(w) {
+            inNegCounts[w, default: 0] += 1
+        }
+        for (cueWord, consumed) in repair.consumedNegationCueWords {
+            if let current = inNegCounts[cueWord] {
+                let remaining = current - consumed
+                if remaining <= 0 {
+                    inNegCounts.removeValue(forKey: cueWord)
+                } else {
+                    inNegCounts[cueWord] = remaining
+                }
+            }
+        }
+        let inNeg = !inNegCounts.isEmpty
         let outNeg = outWords.contains { negations.contains($0) }
         if inNeg != outNeg {
             return .reject("negation_flip")
@@ -423,6 +471,7 @@ enum DictationRewriter {
         // Keep paraphrasing strictly bounded: avoid hallucinating novel content words or dropping core words.
         let inContent = Set(inWords.filter { $0.count > 2 && !stopwords.contains($0) })
             .subtracting(hintedHeard)
+            .subtracting(repair.retractedContentWords)
         let outContent = Set(outWords.filter { $0.count > 2 && !stopwords.contains($0) })
             .subtracting(hintedIntended)
 
@@ -449,7 +498,13 @@ enum DictationRewriter {
         if inContent.count >= 4 {
             let kept = inContent.filter { iw in
                 let prefix = iw.prefix(4)
-                return outContent.contains { $0.prefix(4) == prefix }
+                if outContent.contains(where: { $0.prefix(4) == prefix }) {
+                    return true
+                }
+                if let digitForm = spokenNumberToDigit[iw], outWords.contains(digitForm) {
+                    return true
+                }
+                return false
             }
             if Double(kept.count) / Double(inContent.count) < 0.72 {
                 return .reject("dropped_content:\(kept.count)/\(inContent.count)")
@@ -457,6 +512,218 @@ enum DictationRewriter {
         }
 
         return .accept
+    }
+
+    private static func isNumberToken(_ token: String) -> Bool {
+        token.contains(where: \.isNumber) || spokenNumberToDigit[token] != nil
+    }
+
+    private static func numberTokenPresentInOutput(_ token: String, outCounts: [String: Int]) -> Bool {
+        if outCounts[token, default: 0] > 0 { return true }
+        if let digit = spokenNumberToDigit[token], outCounts[digit, default: 0] > 0 { return true }
+        if let spoken = spokenNumberToDigit.first(where: { $0.value == token })?.key,
+           outCounts[spoken, default: 0] > 0
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func analyzeSelfCorrection(lowIn: String, lowOut: String) -> SelfCorrectionAnalysis {
+        let inToks = matches(of: repairTokenRegex, in: lowIn)
+        let outToks = matches(of: repairTokenRegex, in: lowOut)
+        guard !inToks.isEmpty else {
+            return SelfCorrectionAnalysis(
+                hasConsumedSelfCorrection: false,
+                consumedNegationCueWords: [:],
+                retractedNumbers: [],
+                retractedContentWords: []
+            )
+        }
+
+        var inCounts: [String: Int] = [:]
+        for t in inToks { inCounts[t, default: 0] += 1 }
+        var outCounts: [String: Int] = [:]
+        for t in outToks { outCounts[t, default: 0] += 1 }
+
+        var inPairs: [String: Int] = [:]
+        if inToks.count >= 2 {
+            for i in 0..<(inToks.count - 1) {
+                inPairs["\(inToks[i]) \(inToks[i + 1])", default: 0] += 1
+            }
+        }
+        var outPairs: [String: Int] = [:]
+        if outToks.count >= 2 {
+            for i in 0..<(outToks.count - 1) {
+                outPairs["\(outToks[i]) \(outToks[i + 1])", default: 0] += 1
+            }
+        }
+
+        var hasSelfCorrection = false
+        var consumedCueIndices = Set<Int>()
+        var retractedNumbers = Set<String>()
+        var retractedContentWords = Set<String>()
+
+        func markCue(_ range: ClosedRange<Int>) {
+            for idx in range {
+                consumedCueIndices.insert(idx)
+                retractedContentWords.insert(inToks[idx])
+            }
+        }
+
+        func markRetractedNumber(_ token: String) {
+            retractedNumbers.insert(token)
+            retractedContentWords.insert(token)
+        }
+
+        var i = 0
+        while i < inToks.count {
+            var cueRange: ClosedRange<Int>?
+            var isExplicitRetraction = false
+
+            // Prefer 2-word self-correction cues when consumed.
+            if i + 1 < inToks.count {
+                let a = inToks[i], b = inToks[i + 1]
+                if selfCorrectionPairCues.contains(where: { $0.0 == a && $0.1 == b }) {
+                    let pairKey = "\(a) \(b)"
+                    let isLeadingMeaningfulIMean = (i == 0 && a == "i" && b == "mean"
+                        && i + 2 < inToks.count && meaningfulIMeanFollowers.contains(inToks[i + 2]))
+                    if !isLeadingMeaningfulIMean && outPairs[pairKey, default: 0] < inPairs[pairKey, default: 0] {
+                        cueRange = i...(i + 1)
+                        isExplicitRetraction = explicitRetractionPairs.contains(where: { $0.0 == a && $0.1 == b })
+                    }
+                }
+            }
+
+            // Otherwise check single-word self-correction cues when consumed.
+            if cueRange == nil {
+                let w = inToks[i]
+                if selfCorrectionSingleCues.contains(w), outCounts[w, default: 0] < inCounts[w, default: 0] {
+                    cueRange = i...i
+                    isExplicitRetraction = explicitRetractionSingles.contains(w)
+                }
+            }
+
+            guard let span = cueRange else {
+                i += 1
+                continue
+            }
+
+            let cueStart = span.lowerBound
+            let cueEnd = span.upperBound
+            let cueWord = inToks[cueStart]
+
+            var matched = false
+
+            // Pattern 1: Retracted number BEFORE cue, replacement number AFTER cue
+            // (e.g. "10 minutes? No, 20 minutes.", "3 pm, actually 4 pm.", "50, sorry 60 dollars.",
+            //  "ten — scratch that, fifteen minutes").
+            let backStart = max(0, cueStart - 5)
+            let fwdEnd = min(inToks.count - 1, cueEnd + 6)
+            var droppedBefore: [String] = []
+            if backStart < cueStart {
+                for j in backStart..<cueStart {
+                    let tok = inToks[j]
+                    if isNumberToken(tok), !numberTokenPresentInOutput(tok, outCounts: outCounts) {
+                        droppedBefore.append(tok)
+                    }
+                }
+            }
+            var keptAfter: [String] = []
+            if cueEnd + 1 <= fwdEnd {
+                for j in (cueEnd + 1)...fwdEnd {
+                    let tok = inToks[j]
+                    if isNumberToken(tok), numberTokenPresentInOutput(tok, outCounts: outCounts) {
+                        keptAfter.append(tok)
+                    }
+                }
+            }
+
+            if !droppedBefore.isEmpty && !keptAfter.isEmpty {
+                hasSelfCorrection = true
+                matched = true
+                markCue(span)
+                for n in droppedBefore { markRetractedNumber(n) }
+            }
+
+            // Pattern 2: Trailing "instead" after replacement number
+            // (e.g. "Wake me in 10 minutes — 20 minutes instead.").
+            if !matched && cueWord == "instead" && cueStart >= 2 {
+                let winStart = max(0, cueStart - 6)
+                var droppedInWin: [String] = []
+                var keptInWin: [String] = []
+                for j in winStart..<cueStart {
+                    let tok = inToks[j]
+                    guard isNumberToken(tok) else { continue }
+                    if numberTokenPresentInOutput(tok, outCounts: outCounts) {
+                        keptInWin.append(tok)
+                    } else {
+                        droppedInWin.append(tok)
+                    }
+                }
+                if !droppedInWin.isEmpty && !keptInWin.isEmpty {
+                    hasSelfCorrection = true
+                    matched = true
+                    markCue(span)
+                    for n in droppedInWin { markRetractedNumber(n) }
+                }
+            }
+
+            // Pattern 3: "not <N>, <M>" where "not" immediately precedes the retracted number.
+            if !matched && cueWord == "not" && cueEnd + 1 < inToks.count {
+                let candidate = inToks[cueEnd + 1]
+                if isNumberToken(candidate), !numberTokenPresentInOutput(candidate, outCounts: outCounts) {
+                    let repEnd = min(inToks.count - 1, cueEnd + 6)
+                    let hasReplacement = (cueEnd + 2 <= repEnd) && ((cueEnd + 2)...repEnd).contains { idx in
+                        isNumberToken(inToks[idx]) && numberTokenPresentInOutput(inToks[idx], outCounts: outCounts)
+                    }
+                    if hasReplacement {
+                        hasSelfCorrection = true
+                        matched = true
+                        markCue(span)
+                        markRetractedNumber(candidate)
+                    }
+                }
+            }
+
+            // Pattern 4: Explicit retraction commands ("scratch that", "never mind", "nevermind")
+            // may retract preceding words/numbers even without a replacement number.
+            if !matched && isExplicitRetraction {
+                hasSelfCorrection = true
+                matched = true
+                markCue(span)
+                let retractStart = max(0, cueStart - 6)
+                if retractStart < cueStart {
+                    for j in retractStart..<cueStart {
+                        let tok = inToks[j]
+                        if outCounts[tok, default: 0] == 0 {
+                            retractedContentWords.insert(tok)
+                            if isNumberToken(tok) {
+                                retractedNumbers.insert(tok)
+                            }
+                        }
+                    }
+                }
+            }
+
+            i = matched ? (cueEnd + 1) : (i + 1)
+        }
+
+        // Count consumed negation words specifically at verified self-correction cue indices.
+        var consumedNegs: [String: Int] = [:]
+        for idx in consumedCueIndices {
+            let w = inToks[idx]
+            if negations.contains(w) {
+                consumedNegs[w, default: 0] += 1
+            }
+        }
+
+        return SelfCorrectionAnalysis(
+            hasConsumedSelfCorrection: hasSelfCorrection,
+            consumedNegationCueWords: consumedNegs,
+            retractedNumbers: retractedNumbers,
+            retractedContentWords: retractedContentWords
+        )
     }
 
     /// Whole-word, case-insensitive occurrences of `phrase` in already-lowercased `text`.

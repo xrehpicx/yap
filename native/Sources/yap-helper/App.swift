@@ -229,10 +229,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if !self.phase.isIdle { return self.recorder.waveformLevels }
             return self.speaker.isSpeaking ? self.speaker.waveformLevels : self.recorder.waveformLevels
         }
-        hud.resourcePressureProvider = { [weak self] in
-            guard let self else { return nil }
+        hud.resourcePressureStateProvider = { [weak self] in
+            guard let self else { return .normal }
             let isMigrating = self.speakerCollapseMigrationRunner.isActivelyRefinalizing
-            return SystemResourcePressureMonitor.currentState(isMigratingMeetings: isMigrating).reason
+            return SystemResourcePressureMonitor.currentState(isMigratingMeetings: isMigrating)
+        }
+        hud.speakerHasStartedAudioProvider = { [weak self] in
+            self?.speaker.hasStartedAudio ?? false
+        }
+        speaker.onFirstAudio = { [weak self] in
+            self?.hud.notifyReadAloudAudioStarted()
         }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
@@ -1647,10 +1653,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         liveTyper.startSession(
             targetSnapshot: snapshot,
             focus: resolvedFocus,
-            shimmer: config.typingShimmerAnimation
+            shimmer: config.typingShimmerAnimation,
+            trailingSilenceProvider: {
+                let timeline = rec.captureTimeline
+                guard timeline.heard else { return 0 }
+                if timeline.noiseFloorReady {
+                    return max(0, timeline.totalSeconds - timeline.loudEndSeconds)
+                }
+                return rec.silenceDuration ?? 0
+            }
         ) {
             let timeline = rec.captureTimeline
-            guard timeline.heard, timeline.totalSeconds >= 0.35 else { return nil }
+            guard timeline.heard, timeline.totalSeconds >= 0.25 else { return nil }
 
             if useStreaming, let streamTranscriber, let streamTakeID {
                 if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
@@ -1660,14 +1674,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
 
             // Offline fast models (Fluid Pro / Mini / Parakeet): transcribe incremental buffer
-            // whenever at least 140 ms of new audio has arrived since the previous pass.
+            // whenever at least 100 ms of new audio has arrived since the previous pass.
             guard !activeTranscriber.model.isStreaming else { return nil }
             let snap = rec.snapshotRaw()
-            guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.14) else {
+            guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.10) else {
                 return nil
             }
             let samples16k = Recorder.resample(snap.segments)
-            guard samples16k.count >= Int(Recorder.targetSampleRate * 0.3) else { return nil }
+            guard samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
             let plan = screenBox.snapshot().vocab?.plan
             let transcript = try? await activeTranscriber.transcribe(samples16k, plan: plan)
             return transcript?.text
