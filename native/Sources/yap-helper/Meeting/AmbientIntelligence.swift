@@ -25,6 +25,10 @@ struct AmbientAlertEvent: Equatable, Sendable {
     var snippet: String? = nil
     /// The ambient episode it was heard in, when one was open.
     var sessionId: String? = nil
+    /// Transcript-clock start time (seconds) inside the session, when known at detection time.
+    var timestampSeconds: Double? = nil
+    /// Transcript-clock end time (seconds) inside the session, when known at detection time.
+    var endSeconds: Double? = nil
 }
 
 /// Watches live ambient mic audio for high-signal room alerts (door knocks, phone rings, alarms,
@@ -397,7 +401,9 @@ final class AmbientRoomAwareness: @unchecked Sendable {
                 detail: "“\(clipped)”",
                 at: now,
                 caller: caller,
-                snippet: clipped
+                snippet: clipped,
+                timestampSeconds: seg.start,
+                endSeconds: seg.end
             )
         }
         return nil

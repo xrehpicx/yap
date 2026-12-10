@@ -14,6 +14,34 @@ struct AmbientTimelineCue: Codable, Identifiable, Equatable, Sendable {
     /// Ambient session that was open when the cue was heard, if one had materialized.
     let sessionId: String?
     let confidence: Double?
+    /// Transcript-clock start time (seconds) inside `sessionId`, when known at capture time.
+    let timestampSeconds: Double?
+    /// Transcript-clock end time (seconds) inside `sessionId`, when known at capture time.
+    let endSeconds: Double?
+
+    init(
+        id: String,
+        kind: String,
+        symbol: String,
+        title: String,
+        detail: String,
+        at: Date,
+        sessionId: String?,
+        confidence: Double?,
+        timestampSeconds: Double? = nil,
+        endSeconds: Double? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.symbol = symbol
+        self.title = title
+        self.detail = detail
+        self.at = at
+        self.sessionId = sessionId
+        self.confidence = confidence
+        self.timestampSeconds = timestampSeconds
+        self.endSeconds = endSeconds
+    }
 
     var isNameCall: Bool { kind == AmbientAlertEvent.Kind.nameCall.rawValue }
 }
@@ -148,7 +176,9 @@ enum AmbientTimelineStore {
             detail: event.detail,
             at: at,
             sessionId: sessionId,
-            confidence: event.confidence
+            confidence: event.confidence,
+            timestampSeconds: event.timestampSeconds,
+            endSeconds: event.endSeconds
         )
         cues.insert(cue, at: 0)
         let cutoff = now.addingTimeInterval(-Double(cueRetentionDays) * 86_400)
@@ -754,5 +784,300 @@ extension AmbientTimelineStore {
               abs(closest.start - timestampSeconds) <= chapterSnapSeconds
         else { return nil }
         return closest.id
+    }
+}
+
+// MARK: - Bounded section-only clip windows for Ambient cues & events
+
+/// Computes bounded `[start, end]` audio clip windows and resolves transcript/audio targets
+/// for `AmbientTimelineCue` rows so inline Play plays ONLY that specific section and stops cleanly.
+enum AmbientCueClip {
+    /// Natural lead-in context before the cue starts (seconds).
+    static let leadInSeconds: Double = 1.5
+    /// Natural tail context after the cue / segment ends (seconds).
+    static let tailSeconds: Double = 2.0
+    /// Fallback span after the cue timestamp when neither `endSeconds` nor a segment bound is known.
+    static let defaultPostSeconds: Double = 8.0
+    /// Minimum clip length (seconds), unless the entire recording is shorter.
+    static let minDurationSeconds: Double = 4.0
+    /// Maximum clip length (seconds) so inline playback stays tightly scoped to the event.
+    static let maxDurationSeconds: Double = 15.0
+
+    struct Target: Equatable, Sendable {
+        /// Transcript-clock anchor time (used to jump/focus into the conversation).
+        let transcriptTimestamp: Double
+        /// Bounded audio-clock playback range, or `nil` when audio was not kept for this section.
+        let audioRange: ClosedRange<Double>?
+    }
+
+    /// Pure bounded clip window computation in audio-clock seconds.
+    ///
+    /// - Parameters:
+    ///   - timestampSeconds: Anchor start time of the cue in audio seconds.
+    ///   - endSeconds: Optional explicit end time of the cue in audio seconds.
+    ///   - segmentBounds: Optional surrounding transcript segment `start...end` in audio seconds.
+    ///   - sessionDuration: Optional total duration of the session's audio file for upper clamping.
+    static func clipRange(
+        for timestampSeconds: Double,
+        endSeconds: Double? = nil,
+        segmentBounds: ClosedRange<Double>? = nil,
+        sessionDuration: Double? = nil
+    ) -> ClosedRange<Double> {
+        let maxBound = sessionDuration.map { max(0, $0) }
+        if let maxBound, maxBound <= 0 {
+            return 0...0
+        }
+
+        let safeTimestamp: Double = {
+            let nonNeg = max(0, timestampSeconds)
+            if let maxBound { return min(nonNeg, maxBound) }
+            return nonNeg
+        }()
+
+        // Use the surrounding transcript segment when its length fits inside the max clip window;
+        // otherwise anchor directly on `safeTimestamp` so a long monologue never shifts the clip
+        // away from the event itself.
+        let anchorStart: Double
+        let rawEnd: Double
+        if let seg = segmentBounds {
+            let segStart = max(0, seg.lowerBound)
+            let segEnd = max(segStart, seg.upperBound)
+            let segLength = segEnd - segStart
+            if segLength <= (maxDurationSeconds - leadInSeconds) {
+                anchorStart = min(safeTimestamp, segStart)
+                let combinedEnd = max(endSeconds ?? segEnd, segEnd)
+                rawEnd = combinedEnd + tailSeconds
+            } else {
+                anchorStart = safeTimestamp
+                let candidateEnd = endSeconds ?? min(segEnd, safeTimestamp + defaultPostSeconds)
+                rawEnd = max(safeTimestamp, candidateEnd) + tailSeconds
+            }
+        } else if let explicitEnd = endSeconds {
+            anchorStart = safeTimestamp
+            rawEnd = max(safeTimestamp, explicitEnd) + tailSeconds
+        } else {
+            anchorStart = safeTimestamp
+            rawEnd = safeTimestamp + defaultPostSeconds
+        }
+
+        var clipStart = max(0, anchorStart - leadInSeconds)
+        var clipEnd = max(clipStart, rawEnd)
+
+        // Enforce sane [minDurationSeconds, maxDurationSeconds] bounds.
+        let duration = clipEnd - clipStart
+        if duration < minDurationSeconds {
+            clipEnd = clipStart + minDurationSeconds
+        } else if duration > maxDurationSeconds {
+            clipEnd = clipStart + maxDurationSeconds
+        }
+
+        // Clamp to [0, sessionDuration] when total duration is known.
+        if let maxBound {
+            if clipEnd > maxBound {
+                clipEnd = maxBound
+                if clipEnd - clipStart < minDurationSeconds {
+                    clipStart = max(0, clipEnd - minDurationSeconds)
+                }
+            }
+            clipStart = min(clipStart, clipEnd)
+        }
+
+        return clipStart...clipEnd
+    }
+
+    /// Finds the ambient moment owning `cue`: prefers an exact `sessionId` match, else the moment
+    /// whose wall-clock span contains `cue.at`.
+    static func matchingMoment(
+        for cue: AmbientTimelineCue,
+        in moments: [AmbientTimelineMoment]
+    ) -> AmbientTimelineMoment? {
+        if let sid = cue.sessionId, let exact = moments.first(where: { $0.id == sid }) {
+            return exact
+        }
+        return moments.first { ($0.start...$0.end).contains(cue.at) }
+    }
+
+    /// Resolves a cue to its transcript timestamp and bounded audio clip range, using explicit
+    /// cue timestamps when present and falling back to snippet/segment/sound matching in `doc`
+    /// or wall-clock offset from `sessionStart`.
+    static func resolveTarget(
+        for cue: AmbientTimelineCue,
+        sessionStart: Date,
+        doc: MeetingTranscriptDocument?,
+        sessionDuration: Double?
+    ) -> Target {
+        let clock = doc.map { AmbientMomentClock(doc: $0, fallbackDuration: sessionDuration ?? 0) }
+        let wallTranscriptTime = (clock?.base ?? 0) + max(0, cue.at.timeIntervalSince(sessionStart))
+
+        let matchedSegment = doc.flatMap { matchingSegment(for: cue, in: $0, wallTime: wallTranscriptTime) }
+        let matchedSound: MeetingSoundEvent? = (matchedSegment == nil && !cue.isNameCall)
+            ? doc.flatMap { matchingSoundEvent(for: cue, in: $0, wallTime: wallTranscriptTime) }
+            : nil
+
+        let transcriptStart: Double
+        let transcriptEnd: Double?
+        let transcriptSegBounds: ClosedRange<Double>?
+
+        if let explicitStart = cue.timestampSeconds {
+            transcriptStart = explicitStart
+            transcriptEnd = cue.endSeconds ?? matchedSegment?.end
+            transcriptSegBounds = matchedSegment.map { $0.start...max($0.start, $0.end) }
+        } else if let seg = matchedSegment {
+            transcriptStart = seg.start
+            transcriptEnd = seg.end
+            transcriptSegBounds = seg.start...max(seg.start, seg.end)
+        } else if let ev = matchedSound {
+            transcriptStart = ev.start
+            transcriptEnd = ev.end
+            transcriptSegBounds = nil
+        } else {
+            transcriptStart = wallTranscriptTime
+            transcriptEnd = cue.endSeconds
+            transcriptSegBounds = nil
+        }
+
+        let audioStart: Double?
+        let audioEnd: Double?
+        let audioSegBounds: ClosedRange<Double>?
+        if let clock {
+            audioStart = clock.audioTime(for: transcriptStart)
+            audioEnd = transcriptEnd.flatMap { clock.audioTime(for: $0) }
+            if let bounds = transcriptSegBounds,
+               let lo = clock.audioTime(for: bounds.lowerBound),
+               let hi = clock.audioTime(for: bounds.upperBound)
+            {
+                audioSegBounds = lo...max(lo, hi)
+            } else {
+                audioSegBounds = nil
+            }
+        } else {
+            audioStart = max(0, transcriptStart)
+            audioEnd = transcriptEnd.map { max(0, $0) }
+            audioSegBounds = transcriptSegBounds
+        }
+
+        guard let audioStart else {
+            return Target(transcriptTimestamp: transcriptStart, audioRange: nil)
+        }
+        let range = clipRange(
+            for: audioStart,
+            endSeconds: audioEnd,
+            segmentBounds: audioSegBounds,
+            sessionDuration: sessionDuration
+        )
+        return Target(transcriptTimestamp: transcriptStart, audioRange: range.upperBound > range.lowerBound ? range : nil)
+    }
+
+    /// True when `sessionDir` contains playable audio on disk (`audio.m4a`, `audio.wav`,
+    /// `mic.m4a`/`sys.m4a`, or raw chunks in `mic/*.wav` / `sys/*.wav`).
+    static func hasPlayableAudio(in sessionDir: URL) -> Bool {
+        let fm = FileManager.default
+        let m4aFiles = ["audio.m4a", "mic.m4a", "sys.m4a"]
+        for name in m4aFiles {
+            let url = sessionDir.appendingPathComponent(name)
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 256
+            {
+                return true
+            }
+        }
+        let wavFiles = ["audio.wav", "mic.wav", "sys.wav"]
+        for name in wavFiles {
+            let url = sessionDir.appendingPathComponent(name)
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 44
+            {
+                return true
+            }
+        }
+        for sub in ["mic", "sys"] {
+            let dir = sessionDir.appendingPathComponent(sub, isDirectory: true)
+            if let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+            {
+                for item in items where item.pathExtension.lowercased() == "wav" {
+                    let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if size > 44 { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchingSegment(
+        for cue: AmbientTimelineCue,
+        in doc: MeetingTranscriptDocument,
+        wallTime: Double
+    ) -> MeetingSegment? {
+        let turns = doc.segments.filter {
+            !$0.isProvisional && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !turns.isEmpty else { return nil }
+
+        if let explicitStart = cue.timestampSeconds {
+            if let hit = turns.first(where: { explicitStart >= $0.start - 0.15 && explicitStart <= $0.end + 0.15 }) {
+                return hit
+            }
+            if let nearest = turns.min(by: { abs($0.start - explicitStart) < abs($1.start - explicitStart) }),
+               abs(nearest.start - explicitStart) <= 5.0
+            {
+                return nearest
+            }
+        }
+
+        if cue.isNameCall {
+            let snippet = normalizedSnippet(cue.detail)
+            if snippet.count >= 4 {
+                let prefix = String(snippet.prefix(40))
+                let matches = turns.filter { seg in
+                    let norm = normalizedSnippet(seg.text)
+                    return norm.contains(snippet) || (prefix.count >= 12 && norm.contains(prefix))
+                }
+                if let best = matches.min(by: { abs($0.start - wallTime) < abs($1.start - wallTime) }) {
+                    return best
+                }
+            }
+        }
+
+        if let hit = turns.first(where: { wallTime >= $0.start - 0.5 && wallTime <= $0.end + 0.5 }) {
+            return hit
+        }
+        if let nearest = turns.min(by: { abs($0.start - wallTime) < abs($1.start - wallTime) }),
+           abs(nearest.start - wallTime) <= 3.0
+        {
+            return nearest
+        }
+        return nil
+    }
+
+    private static func matchingSoundEvent(
+        for cue: AmbientTimelineCue,
+        in doc: MeetingTranscriptDocument,
+        wallTime: Double
+    ) -> MeetingSoundEvent? {
+        let title = cue.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return doc.soundEvents
+            .filter { ev in
+                let label = ev.label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { return false }
+                let sameKind = title.contains(label) || label.contains(title)
+                return sameKind && abs(ev.start - wallTime) <= 10.0
+            }
+            .min { abs($0.start - wallTime) < abs($1.start - wallTime) }
+    }
+
+    private static func normalizedSnippet(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimChars = CharacterSet(charactersIn: "“”\"'…")
+        s = s.trimmingCharacters(in: trimChars)
+        while s.hasSuffix("...") { s = String(s.dropLast(3)) }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
     }
 }

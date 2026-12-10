@@ -1186,3 +1186,118 @@ struct AmbientFilterToggle: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
+
+/// Compact trailing Play / Stop button for an Ambient event / cue row.
+/// Observes `player` (not the 30 Hz clock directly) so idle rows never redraw during playback;
+/// only the single actively playing row mounts `AmbientClipProgressRing` on `player.clock`.
+struct AmbientCuePlayButton: View {
+    let clipId: String
+    let title: String
+    let isEnabled: Bool
+    let disabledTooltip: String
+    @ObservedObject var player: MeetingAudioPlayer
+    let onToggle: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    private var isPlayingThis: Bool {
+        player.activeClipId == clipId && player.isPlaying
+    }
+
+    private var isLoadingThis: Bool {
+        player.loadingClipId == clipId
+    }
+
+    var body: some View {
+        Button(action: onToggle) {
+            ZStack {
+                Circle()
+                    .fill(circleFill)
+                    .overlay {
+                        if isPlayingThis, let range = player.activeClipRange {
+                            AmbientClipProgressRing(playhead: player.clock, range: range)
+                        } else if isEnabled {
+                            Circle()
+                                .strokeBorder(
+                                    hovering ? Palette.accent.opacity(0.45) : Surface.hairline(scheme),
+                                    lineWidth: 0.75
+                                )
+                        }
+                    }
+
+                if isLoadingThis {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.55)
+                } else {
+                    Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
+                        .font(.system(size: isPlayingThis ? 6.5 : 7.5, weight: .semibold))
+                        .foregroundStyle(iconColor)
+                        .offset(x: isPlayingThis ? 0 : 0.6)
+                }
+            }
+            .frame(width: 20, height: 20)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled && !isPlayingThis && !isLoadingThis)
+        .onHover { hovering = $0 }
+        .help(helpText)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var circleFill: Color {
+        if isPlayingThis {
+            return Palette.accent.opacity(scheme == .dark ? 0.18 : 0.12)
+        }
+        if !isEnabled {
+            return Color.clear
+        }
+        if hovering {
+            return Palette.accent.opacity(scheme == .dark ? 0.14 : 0.10)
+        }
+        return Surface.wash(scheme).opacity(scheme == .dark ? 0.9 : 0.85)
+    }
+
+    private var iconColor: Color {
+        if isPlayingThis { return Palette.accent }
+        if !isEnabled { return Palette.ink(scheme).opacity(0.22) }
+        if hovering { return Palette.accent }
+        return Palette.ink(scheme).opacity(scheme == .dark ? 0.65 : 0.56)
+    }
+
+    private var helpText: String {
+        if isPlayingThis || isLoadingThis { return "Stop" }
+        return isEnabled ? "Play this clip" : disabledTooltip
+    }
+
+    private var accessibilityText: String {
+        if isPlayingThis || isLoadingThis { return "Stop \(title)" }
+        return isEnabled ? "Play clip: \(title)" : "\(title), \(disabledTooltip)"
+    }
+}
+
+/// Thin circular progress arc rendered ONLY on the single cue button currently playing.
+private struct AmbientClipProgressRing: View {
+    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
+    let range: ClosedRange<Double>
+
+    private var progress: Double {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0.01 else { return 0 }
+        return min(1, max(0, (playhead.currentTime - range.lowerBound) / span))
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .strokeBorder(Palette.accent.opacity(0.24), lineWidth: 1.5)
+            Circle()
+                .trim(from: 0, to: progress)
+                .stroke(Palette.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .padding(0.75)
+        }
+    }
+}

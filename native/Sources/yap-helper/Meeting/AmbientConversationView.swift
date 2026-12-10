@@ -681,7 +681,18 @@ struct AmbientConversationView: View {
                     symbol: AmbientFormat.soundSymbol(run.symbolName),
                     text: Self.soundText(run),
                     hasAudio: clock.hasAudio(at: run.start),
-                    onPlay: { play(fromTranscript: run.start, clock: clock) }
+                    onPlay: { play(fromTranscript: run.start, clock: clock) },
+                    clipId: "sound-\(moment.id)-\(run.id)",
+                    player: player,
+                    onToggleClip: {
+                        toggleClip(id: "sound-\(moment.id)-\(run.id)") { actualDuration in
+                            guard let aStart = clock.audioTime(for: run.start) else { return nil }
+                            let aEnd = clock.audioTime(for: run.end)
+                            let r = AmbientCueClip.clipRange(
+                                for: aStart, endSeconds: aEnd, sessionDuration: actualDuration)
+                            return r.upperBound > r.lowerBound ? r : nil
+                        }
+                    }
                 )
                 .padding(.leading, 10)
             case .cue(let cue, let time):
@@ -690,7 +701,19 @@ struct AmbientConversationView: View {
                     symbol: cue.symbol,
                     text: cue.isNameCall ? (cue.detail.isEmpty ? cue.title : "\(cue.title) · \(cue.detail)") : cue.title,
                     hasAudio: clock.hasAudio(at: time),
-                    onPlay: { play(fromTranscript: time, clock: clock) }
+                    onPlay: { play(fromTranscript: time, clock: clock) },
+                    clipId: cue.id,
+                    player: player,
+                    onToggleClip: {
+                        toggleClip(id: cue.id) { actualDuration in
+                            AmbientCueClip.resolveTarget(
+                                for: cue,
+                                sessionStart: moment.start,
+                                doc: doc,
+                                sessionDuration: actualDuration
+                            ).audioRange
+                        }
+                    }
                 )
                 .padding(.leading, 10)
             }
@@ -779,6 +802,35 @@ struct AmbientConversationView: View {
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil
             player.play(from: audio)
+        }
+    }
+
+    private func toggleClip(id clipId: String, resolveRange: @escaping (Double) -> ClosedRange<Double>?) {
+        if player.activeClipId == clipId || player.loadingClipId == clipId {
+            player.stopClip()
+            return
+        }
+        triedLoading = true
+        pendingAudioTime = nil
+        if let unlockedSession {
+            player.playClipDecrypted(
+                id: clipId,
+                sessionId: moment.id,
+                audioData: unlockedSession.decryptAudioData(),
+                waveform: unlockedSession.waveform,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
+        } else {
+            player.playClip(
+                id: clipId,
+                sessionId: moment.id,
+                directory: directory,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
         }
     }
 

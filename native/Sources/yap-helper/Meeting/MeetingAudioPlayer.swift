@@ -46,6 +46,16 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var voiceIsolationStatus: String? = nil
     @Published private(set) var hasCachedIsolatedVoices: Bool = false
 
+    // Bounded section-only clip playback (e.g. inline Play / Stop on Ambient Cue rows)
+    @Published private(set) var activeClipId: String? = nil
+    @Published private(set) var activeClipRange: ClosedRange<Double>? = nil
+    @Published private(set) var loadingClipId: String? = nil
+
+    private struct PendingClip {
+        let clipId: String
+        let resolveRange: (Double) -> ClosedRange<Double>?
+    }
+
     private static let supportedRates: [Float] = [1.0, 1.25, 1.5, 2.0]
     static let defaultWaveformBinCount = 320
 
@@ -58,6 +68,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var originalAudioURL: URL?
     private var isolatedVoicesURL: URL?
     private var isolationTask: Task<Void, Never>?
+    private var pendingClip: PendingClip?
     private var mixerSegments: [MeetingSegment] = []
     private var soloSpeakerId: String? = nil
     private var mixerPlan: MeetingAudioMixerPlan = .passThrough
@@ -173,6 +184,13 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                     self.duration = p.duration > 0 ? p.duration : max(0, fallbackDuration)
                     self.isAvailable = true
                     self.applyMixerGain(at: self.currentTime)
+                    if let pending = self.pendingClip {
+                        self.pendingClip = nil
+                        self.loadingClipId = nil
+                        if let range = pending.resolveRange(self.duration) {
+                            self.startBoundedPlayback(clipId: pending.clipId, range: range)
+                        }
+                    }
                 } else {
                     self.player = nil
                     self.audioURL = nil
@@ -183,6 +201,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                     self.micWaveformBins = micBins
                     self.sysWaveformBins = sysBins
                     self.isAvailable = false
+                    self.clearClipMetadata()
                 }
             }
         }
@@ -264,6 +283,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     func togglePlayPause() {
         guard let player, isAvailable else { return }
+        clearClipMetadata()
         if isPlaying {
             player.pause()
             currentTime = player.currentTime
@@ -285,6 +305,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     func play(from seconds: Double) {
         guard let player, isAvailable else { return }
+        clearClipMetadata()
         let clamped = min(max(0, seconds), max(0, duration))
         player.currentTime = clamped
         currentTime = clamped
@@ -298,9 +319,153 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     func seek(to seconds: Double) {
         let clamped = min(max(0, seconds), max(0, duration))
+        if let activeClipRange, !(activeClipRange.lowerBound...activeClipRange.upperBound).contains(clamped) {
+            clearClipMetadata()
+        }
         currentTime = clamped
         player?.currentTime = clamped
         applyMixerGain(at: clamped)
+    }
+
+    // MARK: - Bounded Section-Only Clip Playback
+
+    /// Loads `sessionId` if needed and plays ONLY the bounded audio range returned by `resolveRange(duration)`,
+    /// automatically stopping cleanly at the clip's upper bound. Clicking another clip immediately stops
+    /// any previously playing clip so two clips never overlap.
+    func playClip(
+        id clipId: String,
+        sessionId: String,
+        directory: URL,
+        fallbackDuration: Double,
+        revision: String = "",
+        resolveRange: @escaping (Double) -> ClosedRange<Double>?
+    ) {
+        let key = "\(sessionId)|\(revision)"
+        if self.sessionId == sessionId && self.loadedRevisionKey == key && isAvailable && !isLoading {
+            stopClip()
+            if isPlaying {
+                player?.pause()
+                stopTimer()
+                isPlaying = false
+            }
+            guard let range = resolveRange(duration) else { return }
+            startBoundedPlayback(clipId: clipId, range: range)
+            return
+        }
+
+        stopClip()
+        load(sessionId: sessionId, directory: directory, fallbackDuration: fallbackDuration, revision: revision)
+        pendingClip = PendingClip(clipId: clipId, resolveRange: resolveRange)
+        loadingClipId = clipId
+    }
+
+    /// Plays a bounded clip from an already-decrypted Secure Enclave Ambient session in RAM.
+    func playClipDecrypted(
+        id clipId: String,
+        sessionId: String,
+        audioData: Data?,
+        waveform: WaveformCache?,
+        fallbackDuration: Double,
+        revision: String = "",
+        resolveRange: @escaping (Double) -> ClosedRange<Double>?
+    ) {
+        let key = "\(sessionId)|decrypted|\(revision)"
+        if self.sessionId != sessionId || self.loadedRevisionKey != key || !isAvailable {
+            loadDecrypted(
+                sessionId: sessionId,
+                audioData: audioData,
+                waveform: waveform,
+                fallbackDuration: fallbackDuration,
+                revision: revision
+            )
+        } else {
+            stopClip()
+            if isPlaying {
+                player?.pause()
+                stopTimer()
+                isPlaying = false
+            }
+        }
+        guard isAvailable, let range = resolveRange(duration) else { return }
+        startBoundedPlayback(clipId: clipId, range: range)
+    }
+
+    /// Stops any active or pending bounded clip cleanly while keeping the session audio loaded
+    /// for instant replay of another clip in the same session.
+    func stopClip() {
+        let wasBounded = activeClipId != nil || activeClipRange != nil
+        clearClipMetadata()
+        guard wasBounded else { return }
+        stopTimer()
+        player?.pause()
+        isPlaying = false
+    }
+
+    /// Evaluates whether bounded clip playback has reached its end at `time` and auto-stops cleanly.
+    /// Exposed internally for deterministic unit testing of bounded auto-stop state transitions.
+    @discardableResult
+    func handleBoundedPlaybackTick(at time: Double) -> Bool {
+        guard isPlaying, let clipRange = activeClipRange else { return false }
+        if time >= clipRange.upperBound - 0.015 {
+            finishBoundedClip(at: clipRange.upperBound)
+            return true
+        }
+        return false
+    }
+
+    /// Deterministic test seam to enter active bounded-clip playback state without audio hardware.
+    func beginBoundedClipForTesting(clipId: String, range: ClosedRange<Double>) {
+        guard isAvailable else { return }
+        let maxBound = max(0, duration)
+        let start = min(max(0, range.lowerBound), maxBound)
+        let end = min(max(start, range.upperBound), maxBound)
+        guard end > start + 0.01 else { return }
+        clearClipMetadata()
+        activeClipId = clipId
+        activeClipRange = start...end
+        currentTime = start
+        isPlaying = true
+    }
+
+    private func startBoundedPlayback(clipId: String, range: ClosedRange<Double>) {
+        guard let player, isAvailable else {
+            clearClipMetadata()
+            return
+        }
+        let maxBound = max(0, duration)
+        let start = min(max(0, range.lowerBound), maxBound)
+        let end = min(max(start, range.upperBound), maxBound)
+        guard end > start + 0.01 else {
+            clearClipMetadata()
+            return
+        }
+        clearClipMetadata()
+        player.currentTime = start
+        currentTime = start
+        player.rate = playbackRate
+        applyMixerGain(at: start)
+        if player.play() {
+            activeClipId = clipId
+            activeClipRange = start...end
+            isPlaying = true
+            startTimer()
+        }
+    }
+
+    private func finishBoundedClip(at endTime: Double) {
+        stopTimer()
+        player?.pause()
+        player?.currentTime = endTime
+        currentTime = endTime
+        isPlaying = false
+        clearClipMetadata()
+    }
+
+    private func clearClipMetadata() {
+        pendingClip = nil
+        loadingClipId = nil
+        activeClipId = nil
+        activeClipRange = nil
     }
 
     // MARK: - Per-Speaker Mute / Solo & On-Device Voice Isolation (LocalVQE)
@@ -476,6 +641,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         stopTimer()
         player?.stop()
         player = nil
+        clearClipMetadata()
         isLoading = false
         isPlaying = false
         isAvailable = false
@@ -564,6 +730,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             self.stopTimer()
             self.isPlaying = false
             self.currentTime = self.duration
+            self.clearClipMetadata()
         }
     }
 
@@ -626,6 +793,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self, let player = self.player, self.isPlaying else { return }
             let t = player.currentTime
+            if self.handleBoundedPlaybackTick(at: t) {
+                return
+            }
             self.applyMixerGain(at: t)
             self.tickCounter &+= 1
             if !highFreq || (self.tickCounter % 2 == 0) {

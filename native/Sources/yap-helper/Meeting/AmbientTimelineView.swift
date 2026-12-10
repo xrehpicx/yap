@@ -25,6 +25,8 @@ struct AmbientTimelineView: View {
     @FocusState private var searchFocused: Bool
     @State private var docs: [String: MeetingTranscriptDocument]
     @State private var missingDocs: Set<String> = []
+    /// Session IDs verified off-main-thread to have playable audio on disk (`audio.m4a`/`.wav`/`mic/*.wav`).
+    @State private var sessionsWithAudio: Set<String> = []
     /// Bumped on every transcript reload, so an open drawer recomputes what it derives from them.
     @State private var docsGeneration = 0
     @State private var savedItems: [AmbientSavedItem]
@@ -163,7 +165,7 @@ struct AmbientTimelineView: View {
     /// turn bookmark (`meetingsRevision`) changes.
     private var docsLoadKey: String {
         visibleMoments.map { "\($0.id)@\($0.record.endedAt ?? "")#\($0.record.momentCount)" }.joined(separator: "|")
-            + "|\(expandedId ?? "")|\(focus?.sessionId ?? "")|\(store.meetingsRevision)|\(filter == .saved ? "saved" : "day")"
+            + "|\(expandedId ?? "")|\(focus?.sessionId ?? "")|\(store.meetingsRevision)|\(store.ambientCues.count)|\(isSearching ? trimmedQuery : "")|\(filter == .saved ? "saved" : "day")"
     }
 
     private var expandedMoment: AmbientTimelineMoment? {
@@ -196,6 +198,9 @@ struct AmbientTimelineView: View {
         .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
             if let old, old != new, player.sessionId == old { player.stop() }
+            if old != new, player.activeClipId != nil || player.loadingClipId != nil {
+                player.stopClip()
+            }
             // Single-access auto-relock: collapsing or switching away from an unlocked moment
             // immediately wipes its decrypted transcript, audio buffer, and DEK from memory.
             if let unlocked = unlockedSession, new != unlocked.sessionId, focus?.sessionId != unlocked.sessionId {
@@ -203,11 +208,18 @@ struct AmbientTimelineView: View {
             }
         }
         .onChange(of: focus) { old, new in
+            if new != nil { player.stopClip() }
             if let unlocked = unlockedSession, old?.sessionId == unlocked.sessionId, new == nil,
                expandedId != unlocked.sessionId
             {
                 lockActiveUnlockedSession()
             }
+        }
+        .onChange(of: selectedDay) { _, _ in
+            player.stopClip()
+        }
+        .onChange(of: filter) { _, _ in
+            player.stopClip()
         }
         .onAppear { consumeJump() }
         // A voice sample in a speaker popover never plays over the moment.
@@ -1107,6 +1119,7 @@ struct AmbientTimelineView: View {
                             playRequest: $playRequest,
                             previewPlayback: store.ambientPreview?.playback,
                             unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
+                            hasAudioOnDisk: unlockedSession?.sessionId == m.id || store.ambientPreview != nil || sessionsWithAudio.contains(m.id),
                             onLockNow: {
                                 withAnimation(.snappy(duration: 0.22)) {
                                     expandedId = nil
@@ -1225,29 +1238,146 @@ struct AmbientTimelineView: View {
     // MARK: Cue, quiet and meeting rows
 
     private func cueRow(_ c: AmbientTimelineCue) -> some View {
-        railRow(time: AmbientFormat.time.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3) {
+        let moment = AmbientCueClip.matchingMoment(for: c, in: allMoments)
+        let isLocked = moment.map { $0.record.isEncrypted && unlockedSession?.sessionId != $0.id } ?? false
+        let hasAudio = cueCanPlayAudio(c, moment: moment, isLocked: isLocked)
+        let disabledTooltip: String = {
+            if isLocked { return "Unlock this moment with Touch ID to play audio" }
+            if moment == nil { return "No recorded audio for this event" }
+            return "No audio kept for this event"
+        }()
+
+        return railRow(time: AmbientFormat.time.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3) {
             Image(systemName: c.symbol)
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(VibePalette.mood(.neutral, scheme))
                 .frame(width: Self.cueGlyphSize, height: Self.cueGlyphSize)
                 .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.001)))
         } content: {
-            HStack(spacing: 6) {
-                Text(c.isNameCall ? c.title : "\(c.title) detected")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                if let conf = c.confidence {
-                    Text("\(Int((conf * 100).rounded()))%")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                } else if c.isNameCall {
-                    Text(c.detail)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .truncationMode(.tail)
+            HStack(alignment: .center, spacing: 8) {
+                cueRowLabel(c, moment: moment)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                AmbientCuePlayButton(
+                    clipId: c.id,
+                    title: c.isNameCall ? c.title : "\(c.title) detected",
+                    isEnabled: hasAudio,
+                    disabledTooltip: disabledTooltip,
+                    player: player
+                ) {
+                    toggleCueClip(c, moment: moment)
                 }
             }
-            .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func cueRowLabel(_ c: AmbientTimelineCue, moment: AmbientTimelineMoment?) -> some View {
+        let textRow = HStack(spacing: 6) {
+            Text(c.isNameCall ? c.title : "\(c.title) detected")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            if let conf = c.confidence {
+                Text("\(Int((conf * 100).rounded()))%")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            } else if c.isNameCall {
+                Text(c.detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .lineLimit(1)
+        .contentShape(Rectangle())
+
+        if let moment {
+            Button { openCueConversation(c, in: moment) } label: { textRow }
+                .buttonStyle(.plain)
+                .help("Open conversation at this moment")
+        } else {
+            textRow
+        }
+    }
+
+    private func cueCanPlayAudio(_ c: AmbientTimelineCue, moment: AmbientTimelineMoment?, isLocked: Bool) -> Bool {
+        guard let moment, !isLocked else { return false }
+        let audioExists: Bool
+        if let unlocked = unlockedSession, unlocked.sessionId == moment.id {
+            audioExists = true
+        } else if let preview = store.ambientPreview {
+            audioExists = preview.docs[moment.id] != nil || preview.playback?.sessionId == moment.id
+        } else {
+            audioExists = sessionsWithAudio.contains(moment.id)
+        }
+        guard audioExists else { return false }
+        if let doc = docs[moment.id] {
+            let target = AmbientCueClip.resolveTarget(
+                for: c,
+                sessionStart: moment.start,
+                doc: doc,
+                sessionDuration: max(moment.durationSeconds, doc.metrics.durationSeconds)
+            )
+            return target.audioRange != nil
+        }
+        return true
+    }
+
+    private func openCueConversation(_ c: AmbientTimelineCue, in m: AmbientTimelineMoment) {
+        player.stopClip()
+        let doc = docs[m.id]
+        let target = AmbientCueClip.resolveTarget(
+            for: c,
+            sessionStart: m.start,
+            doc: doc,
+            sessionDuration: max(m.durationSeconds, doc?.metrics.durationSeconds ?? 0)
+        )
+        if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
+            unlockMoment(m, openFocusedAt: target.transcriptTimestamp)
+        } else {
+            openFocus(m, at: target.transcriptTimestamp)
+        }
+    }
+
+    private func toggleCueClip(_ c: AmbientTimelineCue, moment: AmbientTimelineMoment?) {
+        if player.activeClipId == c.id || player.loadingClipId == c.id {
+            player.stopClip()
+            return
+        }
+        guard let moment else { return }
+        if moment.record.isEncrypted, unlockedSession?.sessionId != moment.id {
+            return
+        }
+        let doc = docs[moment.id]
+        let dir = URL(fileURLWithPath: moment.record.directoryPath, isDirectory: true)
+        let resolveRange: (Double) -> ClosedRange<Double>? = { actualAudioDuration in
+            AmbientCueClip.resolveTarget(
+                for: c,
+                sessionStart: moment.start,
+                doc: doc,
+                sessionDuration: actualAudioDuration
+            ).audioRange
+        }
+        if let unlocked = unlockedSession, unlocked.sessionId == moment.id {
+            player.playClipDecrypted(
+                id: c.id,
+                sessionId: moment.id,
+                audioData: unlocked.decryptAudioData(),
+                waveform: unlocked.waveform,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
+        } else {
+            player.playClip(
+                id: c.id,
+                sessionId: moment.id,
+                directory: dir,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
         }
     }
 
@@ -1403,34 +1533,58 @@ struct AmbientTimelineView: View {
     }
 
     /// Loads transcripts for the visible moments and the cross-day saved items (the same listing
-    /// `AppStore.ambientSavedItems()` returns), off the main thread.
+    /// `AppStore.ambientSavedItems()` returns), plus playable audio availability for cue rows,
+    /// off the main thread.
     private func loadDocs() async {
         if let preview = store.ambientPreview {
             docs = preview.docs
             savedItems = preview.savedItems
+            sessionsWithAudio = Set(preview.docs.keys)
             return
         }
-        var wanted = visibleMoments.filter { !$0.record.isEncrypted }.map { ($0.id, $0.record.directoryPath) }
-        if let m = focusedMoment, !m.record.isEncrypted, !wanted.contains(where: { $0.0 == m.id }) {
-            wanted.append((m.id, m.record.directoryPath))
+        var wantedById: [String: String] = [:]
+        for m in visibleMoments where !m.record.isEncrypted {
+            wantedById[m.id] = m.record.directoryPath
         }
+        if let m = focusedMoment, !m.record.isEncrypted {
+            wantedById[m.id] = m.record.directoryPath
+        }
+        let visibleCues: [AmbientTimelineCue] = isSearching
+            ? searchGroups.flatMap(\.items).compactMap { if case .cue(let c) = $0 { return c } else { return nil } }
+            : dayItems.compactMap { if case .cue(let c) = $0 { return c } else { return nil } }
+        let moments = allMoments
+        for cue in visibleCues {
+            if let m = AmbientCueClip.matchingMoment(for: cue, in: moments), !m.record.isEncrypted {
+                wantedById[m.id] = m.record.directoryPath
+            }
+        }
+        let wanted = wantedById.map { ($0.key, $0.value) }
         let sessions = store.meetingSessions
         let loaded = await Task.detached(priority: .utility) {
-            () -> (docs: [String: MeetingTranscriptDocument], missing: Set<String>, saved: [AmbientSavedItem]) in
+            () -> (docs: [String: MeetingTranscriptDocument], missing: Set<String>, audio: Set<String>, saved: [AmbientSavedItem]) in
             var out: [String: MeetingTranscriptDocument] = [:]
             var missing: Set<String> = []
+            var audio: Set<String> = []
             for (id, path) in wanted {
-                if let doc = MeetingStore.loadTranscript(in: URL(fileURLWithPath: path, isDirectory: true)) {
+                let dir = URL(fileURLWithPath: path, isDirectory: true)
+                if let doc = MeetingStore.loadTranscript(in: dir) {
                     out[id] = doc
                 } else {
                     missing.insert(id)
                 }
+                if AmbientCueClip.hasPlayableAudio(in: dir) {
+                    audio.insert(id)
+                }
             }
-            return (out, missing, AmbientTimelineStore.savedItems(from: sessions))
+            return (out, missing, audio, AmbientTimelineStore.savedItems(from: sessions))
         }.value
         guard !Task.isCancelled else { return }
         docs.merge(loaded.docs) { _, new in new }
         missingDocs = loaded.missing
+        sessionsWithAudio.formUnion(loaded.audio)
+        for (id, _) in wanted where !loaded.audio.contains(id) {
+            sessionsWithAudio.remove(id)
+        }
         savedItems = loaded.saved
         docsGeneration &+= 1
     }
