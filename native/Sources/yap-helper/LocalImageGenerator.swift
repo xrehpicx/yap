@@ -724,8 +724,18 @@ actor LocalImageGenerator {
         activeProcess = proc
         defer { activeProcess = nil }
 
+        let activityToken = ResourceUsageMonitor.shared.beginActivity(.imageGen)
         let start = CFAbsoluteTimeGetCurrent()
         try proc.run()
+        let peakProbe = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, proc.isRunning else { return }
+            ResourceUsageMonitor.shared.recordBurst(.imageGen)
+        }
+        defer {
+            peakProbe.cancel()
+            ResourceUsageMonitor.shared.endActivity(activityToken, capturePeak: true)
+        }
 
         try await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in

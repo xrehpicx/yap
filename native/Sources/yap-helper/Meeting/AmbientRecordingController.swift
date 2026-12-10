@@ -2369,6 +2369,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func sendToAmbientWorker(_ request: AmbientFinalizeWorker.Request) -> AmbientFinalizeWorker.Response? {
         requestLock.lock()
         defer { requestLock.unlock() }
+        let activityToken = ResourceUsageMonitor.shared.beginActivity(.ambient)
+        defer { ResourceUsageMonitor.shared.endActivity(activityToken, capturePeak: true) }
         guard var data = try? JSONEncoder().encode(request) else { return nil }
         data.append(0x0A)
         for attempt in 0..<2 {

@@ -271,6 +271,9 @@ actor SpeechRewriter {
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         request.httpBody = httpBody
 
+        let activityToken = ResourceUsageMonitor.shared.beginActivity(.mlxLLM)
+        defer { ResourceUsageMonitor.shared.endActivity(activityToken) }
+
         do {
             let (data, response) = try await Self.loopbackSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
@@ -634,6 +637,9 @@ actor SpeechRewriter {
                             userInfo: [NSLocalizedDescriptionKey: "Rewriter not ready"]))
                     return
                 }
+
+                let activityToken = ResourceUsageMonitor.shared.beginActivity(.mlxLLM)
+                defer { ResourceUsageMonitor.shared.endActivity(activityToken) }
 
                 do {
                     let chunks = Self.splitIntoChunks(input)
