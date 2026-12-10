@@ -787,9 +787,35 @@ final class AppStore: ObservableObject {
                         !$0.isProvisional && $0.parsedEmotion == nil && ($0.end - max($0.start, audioOffset)) >= 0.8
                     }
                 guard !segmentsToScan.isEmpty else { continue }
-                // Off-ANE so a background rescan never contends with hold-to-talk dictation.
-                let annotated = await MeetingEmotionAnalyzer.offANE.annotate(
-                    segments: segmentsToScan, mic: mic, sys: sys, audioStartOffset: audioOffset)
+                // Never share the GPU with FLUX or an Ambient finalize (28× slowdown); use the
+                // Neural Engine when the Mac is idle and off-ANE only while dictation / a live
+                // meeting needs it. Re-decided every few turns.
+                var annotated: [MeetingSegment] = []
+                var gaveUp = false
+                var start = 0
+                while start < segmentsToScan.count {
+                    var decision = MoodScanScheduler.currentDecision()
+                    let yieldStarted = Date()
+                    while decision == .yield {
+                        if Date().timeIntervalSince(yieldStarted) > MoodScanScheduler.maxYieldSeconds {
+                            gaveUp = true
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        decision = MoodScanScheduler.currentDecision()
+                    }
+                    if gaveUp { break }
+                    let end = min(segmentsToScan.count, start + MoodScanScheduler.turnsPerChunk)
+                    let chunk = Array(segmentsToScan[start..<end])
+                    let analyzer = decision == .neuralEngine ? MeetingEmotionAnalyzer.shared : MeetingEmotionAnalyzer.offANE
+                    annotated += await analyzer.annotate(
+                        segments: chunk, mic: mic, sys: sys, audioStartOffset: audioOffset)
+                    start = end
+                }
+                if gaveUp {
+                    Log.info("mood-scan: GPU / Ambient worker stayed busy; resuming on the next scan")
+                    break
+                }
                 guard !MeetingStore.isSessionLocked(item.dir),
                       let latest = MeetingStore.loadTranscript(in: item.dir)
                 else { continue }
@@ -803,6 +829,7 @@ final class AppStore: ObservableObject {
                 }
             }
             await MeetingEmotionAnalyzer.offANE.evictNow()
+            await MeetingEmotionAnalyzer.shared.evictNow()
             await MainActor.run { [weak self] in
                 self?.vibeScanInProgress = false
                 self?.vibeScanStatus = nil

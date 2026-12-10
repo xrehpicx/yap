@@ -3335,6 +3335,12 @@ enum MeetingFinalizer {
             manifestCollab = info
         }
         let priorDoc = MeetingStore.loadTranscript(in: sessionDir)
+        // Read before this run overwrites `speaker_embeddings.json` with the new clustering.
+        let priorEmbeddings = MeetingStore.loadSpeakerEmbeddings(in: sessionDir)
+        // Re-diarizing a finished transcript (retranscribe / speaker-collapse migration): the new
+        // diarizer's `SPEAKER_02` is not the old one's, so names keyed by raw ID would land on
+        // the wrong people. Those are remapped below once the new speakers exist.
+        let isRediarization = priorDoc.map { !$0.segments.isEmpty && !$0.speakers.isEmpty } ?? false
         let generatedTitle = MeetingStore.loadGeneratedTitle(in: sessionDir)
         let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir)
         var resolvedTitleSource: MeetingTitleSource? = priorDoc?.titleSource
@@ -3347,7 +3353,7 @@ enum MeetingFinalizer {
         } else if let prior = priorDoc, !prior.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             title = prior.title
         }
-        if let prior = priorDoc {
+        if let prior = priorDoc, !isRediarization {
             for (spk, name) in prior.speakerRenames where speakerRenames[spk] == nil && !unknownSpeakerIds.contains(spk) {
                 speakerRenames[spk] = name
             }
@@ -3444,6 +3450,27 @@ enum MeetingFinalizer {
             MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
         }
 
+        if isRediarization, let prior = priorDoc {
+            // The prior transcript already carries every manifest rename / unknown decision (and
+            // later edits), all keyed by the OLD speaker IDs: carry them over only where the new
+            // speaker is provably the same person.
+            var newEmbeddings: [String: [Float]] = [:]
+            for spk in doc.speakers {
+                if let e = spk.embedding, !e.isEmpty { newEmbeddings[spk.id] = e }
+            }
+            let idMap = remapPriorSpeakerIds(
+                priorDoc: prior, priorEmbeddings: priorEmbeddings,
+                newSpeakers: doc.speakers, newSegments: doc.segments, newEmbeddings: newEmbeddings)
+            let priorUnknown = unknownSpeakerIds.union(
+                (prior.speakerMatchDecisions ?? [:]).filter { $0.value == .unknown }.keys)
+            speakerRenames = remapPriorSpeakerRenames(
+                priorDoc: prior, priorEmbeddings: priorEmbeddings,
+                newSpeakers: doc.speakers, newSegments: doc.segments, newEmbeddings: newEmbeddings,
+                idMap: idMap)
+            unknownSpeakerIds = Set(priorUnknown.compactMap { idMap[$0] }).subtracting(speakerRenames.keys)
+            Log.info("meeting re-diarization: carried \(speakerRenames.count)/\(prior.speakerRenames.count) speaker name(s) onto new speakers")
+        }
+
         // Auto-match speakers against voiceprints enrolled from earlier meetings (never overriding
         // "You", explicit per-meeting renames, or "mark as unknown" decisions from manifest.jsonl).
         // Clear matches are labeled; unsure ones carry the assumed name plus a `?` suggestion.
@@ -3454,12 +3481,14 @@ enum MeetingFinalizer {
             }
         }
         var suggestions: [String: SpeakerMatchSuggestion] = [:]
+        let presentIdsForMatch = Set(doc.speakers.map(\.id))
         if !embBySpeaker.isEmpty {
             MeetingStore.saveSpeakerEmbeddings(embBySpeaker, in: sessionDir)
             let enrolled = SpeakerVoiceprintStore.load(root: sessionDir.deletingLastPathComponent())
             let guessable = embBySpeaker.filter { speakerRenames[$0.key] == nil && !unknownSpeakerIds.contains($0.key) }
             let matches = SpeakerVoiceprintStore.matchDetailed(
-                embeddings: guessable, against: enrolled, sensitivity: resolvedOpts.speakerMatchSensitivity)
+                embeddings: guessable, against: enrolled, sensitivity: resolvedOpts.speakerMatchSensitivity,
+                claimedNames: Set(speakerRenames.filter { presentIdsForMatch.contains($0.key) }.values))
             MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),
@@ -3733,5 +3762,120 @@ enum MeetingFinalizer {
             return pcm
         }
         return (try? AudioConverter().resampleAudioFile(playbackURL)) ?? []
+    }
+}
+
+// MARK: - Re-diarization rename remapping
+
+extension MeetingFinalizer {
+    /// Embedding cosine that proves an old and a new speaker are the same voice (mutual best).
+    static let renameRemapCosine: Float = 0.65
+    /// Temporal IoU of their turns that proves it on its own.
+    static let renameRemapIoU: Double = 0.5
+
+    /// One-to-one `oldSpeakerId -> newSpeakerId` for a re-diarized transcript, linking only pairs
+    /// proven to be the same person: turns that line up in time (IoU `>= 0.5`), or voices that
+    /// agree (`>= 0.65` cosine) as each other's best match. `YOU` (a channel, not a cluster)
+    /// maps to itself. Everything unproven is left out.
+    static func remapPriorSpeakerIds(
+        priorDoc: MeetingTranscriptDocument,
+        priorEmbeddings: [String: [Float]],
+        newSpeakers: [MeetingSpeaker],
+        newSegments: [MeetingSegment],
+        newEmbeddings: [String: [Float]]
+    ) -> [String: String] {
+        var map: [String: String] = [:]
+        let newIds = Set(newSpeakers.map(\.id)).union(newSegments.map(\.speakerId))
+        let oldIds = Set(priorDoc.speakers.map(\.id)).union(priorDoc.segments.map(\.speakerId))
+        if oldIds.contains("YOU") && newIds.contains("YOU") { map["YOU"] = "YOU" }
+
+        let olds = oldIds.subtracting(["YOU"]).sorted()
+        let news = newIds.subtracting(["YOU"]).sorted()
+        guard !olds.isEmpty, !news.isEmpty else { return map }
+
+        func spans(_ id: String, _ segs: [MeetingSegment]) -> [(Double, Double)] {
+            segs.filter { $0.speakerId == id && $0.end > $0.start }.map { ($0.start, $0.end) }
+        }
+        func total(_ s: [(Double, Double)]) -> Double { s.reduce(0) { $0 + ($1.1 - $1.0) } }
+        func intersection(_ a: [(Double, Double)], _ b: [(Double, Double)]) -> Double {
+            var t = 0.0
+            for x in a { for y in b { let d = min(x.1, y.1) - max(x.0, y.0); if d > 0 { t += d } } }
+            return t
+        }
+        func embedding(old id: String) -> [Float]? {
+            let raw = priorEmbeddings[id] ?? priorDoc.speakers.first(where: { $0.id == id })?.embedding
+            return raw.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+        }
+        func embedding(new id: String) -> [Float]? {
+            let raw = newEmbeddings[id] ?? newSpeakers.first(where: { $0.id == id })?.embedding
+            return raw.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+        }
+
+        var iou: [String: [String: Double]] = [:]
+        var cos: [String: [String: Float]] = [:]
+        let newSpans = Dictionary(uniqueKeysWithValues: news.map { ($0, spans($0, newSegments)) })
+        let newEmb = Dictionary(uniqueKeysWithValues: news.map { ($0, embedding(new: $0)) })
+        for o in olds {
+            let oSpans = spans(o, priorDoc.segments)
+            let oEmb = embedding(old: o)
+            for n in news {
+                let inter = intersection(oSpans, newSpans[n] ?? [])
+                let union = total(oSpans) + total(newSpans[n] ?? []) - inter
+                iou[o, default: [:]][n] = union > 0 ? inter / union : 0
+                if let a = oEmb, let b = newEmb[n] ?? nil, a.count == b.count {
+                    cos[o, default: [:]][n] = SpeakerVoiceprintStore.cosine(a, b)
+                }
+            }
+        }
+
+        // Candidate links, strongest evidence first: temporal IoU, then mutual-best voice match.
+        var candidates: [(old: String, new: String, strength: Double)] = []
+        for o in olds {
+            for n in news {
+                let i = iou[o]?[n] ?? 0
+                if i >= renameRemapIoU { candidates.append((o, n, 1.0 + i)) }
+            }
+            guard let (bestNew, bestCos) = cos[o]?.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }),
+                  bestCos >= renameRemapCosine
+            else { continue }
+            let bestOldForNew = olds
+                .compactMap { other in cos[other]?[bestNew].map { (other, $0) } }
+                .max(by: { $0.1 != $1.1 ? $0.1 < $1.1 : $0.0 > $1.0 })
+            guard bestOldForNew?.0 == o else { continue }
+            candidates.append((o, bestNew, Double(bestCos)))
+        }
+        candidates.sort { $0.strength != $1.strength ? $0.strength > $1.strength : ($0.old, $0.new) < ($1.old, $1.new) }
+        var usedNew: Set<String> = []
+        for c in candidates where map[c.old] == nil && !usedNew.contains(c.new) {
+            map[c.old] = c.new
+            usedNew.insert(c.new)
+        }
+        return map
+    }
+
+    /// Prior speaker names re-keyed onto the re-diarized speakers (`newSpeakerId -> name`). Only
+    /// confirmed names move (a prior `?` guess is dropped so fresh Voice ID matching decides), only
+    /// through a proven `remapPriorSpeakerIds` link, and never onto two speakers.
+    static func remapPriorSpeakerRenames(
+        priorDoc: MeetingTranscriptDocument,
+        priorEmbeddings: [String: [Float]],
+        newSpeakers: [MeetingSpeaker],
+        newSegments: [MeetingSegment],
+        newEmbeddings: [String: [Float]],
+        idMap: [String: String]? = nil
+    ) -> [String: String] {
+        let map = idMap ?? remapPriorSpeakerIds(
+            priorDoc: priorDoc, priorEmbeddings: priorEmbeddings,
+            newSpeakers: newSpeakers, newSegments: newSegments, newEmbeddings: newEmbeddings)
+        let guesses = priorDoc.speakerSuggestions ?? [:]
+        var out: [String: String] = [:]
+        var usedNames: Set<String> = []
+        for (oldId, name) in priorDoc.speakerRenames.sorted(by: { $0.key < $1.key }) {
+            guard guesses[oldId] == nil, let newId = map[oldId], out[newId] == nil else { continue }
+            let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, usedNames.insert(clean.lowercased()).inserted else { continue }
+            out[newId] = clean
+        }
+        return out
     }
 }

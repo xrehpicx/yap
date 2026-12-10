@@ -614,10 +614,56 @@ final class CrossSliceSpeakerStitcher {
 
     /// Same-label sound events closer than this across a cut are merged into one span.
     static let soundEventMergeGapSeconds: Double = 1.0
-    /// Tier 2 guard: a local speaker with less clean speech than this needs a stronger match
-    /// (`shortSpeakerMergeThreshold`) — short clips give noisy embeddings.
+    /// Tier 2: a local speaker with less clean speech than this is "short". A short clip with a
+    /// clear best match (lead `>= shortSpeakerClearMargin` over the runner-up) attaches at the
+    /// normal `embedMergeThreshold`; only an ambiguous short clip needs `shortSpeakerMergeThreshold`.
+    /// (Demanding 0.62 from every noisy far-field clip minted orphan `SPEAKER_08`-style IDs.)
     static let shortSpeakerSeconds: Double = 4.0
     static let shortSpeakerMergeThreshold: Float = 0.62
+    static let shortSpeakerClearMargin: Float = 0.08
+    /// Embedding-less micro-fragments (no WeSpeaker or CAM++ vector, under
+    /// `orphanFragmentMaxSeconds` of speech) attach to the one existing speaker whose turns sit
+    /// within `orphanFragmentAttachGapSeconds` of theirs instead of stranding a new `SPEAKER_XX`.
+    static let orphanFragmentMaxSeconds: Double = 1.5
+    static let orphanFragmentAttachGapSeconds: Double = 2.5
+    /// Consolidation never merges two speakers who talk over each other for more than this
+    /// fraction of the quieter speaker's time (protects genuine multi-speaker separation).
+    static let consolidationOverlapGuardRatio: Double = 0.15
+
+    /// Tier 2 acceptance bar for one local speaker. `margin` is the lead of its best canonical
+    /// match over the runner-up (nil when there is only one candidate).
+    static func tier2RequiredScore(
+        localSeconds: Double, margin: Float?, embedMergeThreshold: Float
+    ) -> Float {
+        guard localSeconds < shortSpeakerSeconds else { return embedMergeThreshold }
+        if let margin, margin < shortSpeakerClearMargin {
+            return max(embedMergeThreshold, shortSpeakerMergeThreshold)
+        }
+        return embedMergeThreshold
+    }
+
+    /// The speaker an embedding-less fragment should join: the only speaker with a turn within
+    /// `orphanFragmentAttachGapSeconds` of the fragment, or, when several qualify, the nearest one
+    /// if it is at least 1 s closer than the next. Nil when there is no obvious neighbor.
+    static func nearestFragmentNeighbor(
+        fragment: [(start: Double, end: Double)],
+        neighbors: [(start: Double, end: Double, gid: String)],
+        maxGapSeconds: Double = orphanFragmentAttachGapSeconds
+    ) -> String? {
+        guard !fragment.isEmpty else { return nil }
+        var bestGap: [String: Double] = [:]
+        for f in fragment {
+            for n in neighbors {
+                let gap = max(0, max(n.start - f.end, f.start - n.end))
+                guard gap <= maxGapSeconds else { continue }
+                bestGap[n.gid] = min(bestGap[n.gid] ?? .greatestFiniteMagnitude, gap)
+            }
+        }
+        let ranked = bestGap.sorted { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key }
+        guard let first = ranked.first else { return nil }
+        if ranked.count == 1 { return first.key }
+        return ranked[1].value - first.value >= 1.0 ? first.key : nil
+    }
 
     init(embedMergeThreshold: Float = 0.56, overlapGuardCosine: Float = 0.45, stableSpeakerLabels: Bool = false) {
         self.embedMergeThreshold = embedMergeThreshold
@@ -853,8 +899,15 @@ final class CrossSliceSpeakerStitcher {
                 guard c < availGlobal.count else { continue }
                 let score = sim[r * n + c]
                 let sid = unmatchedLocal[r]
-                let isShort = (localSpks[sid]?.sec ?? 0) < Self.shortSpeakerSeconds
-                let required = isShort ? max(embedMergeThreshold, Self.shortSpeakerMergeThreshold) : embedMergeThreshold
+                var runnerUp: Float? = nil
+                for j in 0..<availGlobal.count where j != c {
+                    let s = sim[r * n + j]
+                    if s > -1, s > (runnerUp ?? -1) { runnerUp = s }
+                }
+                let required = Self.tier2RequiredScore(
+                    localSeconds: localSpks[sid]?.sec ?? 0,
+                    margin: runnerUp.map { score - $0 },
+                    embedMergeThreshold: embedMergeThreshold)
                 guard score >= required else { continue }
                 let gid = availGlobal[c]
                 localToGlobal[sid] = gid
@@ -866,9 +919,44 @@ final class CrossSliceSpeakerStitcher {
             }
         }
 
+        // Embedding-less micro-fragments (no vector to match on) are held back from minting: they
+        // first try to join the single speaker whose turns sit right next to theirs.
+        func isOrphanFragment(_ sid: String) -> Bool {
+            guard let info = localSpks[sid], !info.isYou, info.emb == nil,
+                  (auxEmbeddings[sid] ?? []).isEmpty
+            else { return false }
+            let spoken = doc.segments.filter { $0.speakerId == sid }.reduce(0.0) { $0 + max(0, $1.end - $1.start) }
+            return max(spoken, doc.speakers.first { $0.id == sid }?.totalSpeakingSeconds ?? 0)
+                < Self.orphanFragmentMaxSeconds
+        }
+
         // Mint fresh global IDs for genuinely new speakers.
         var minted: [(gid: String, sid: String)] = []
+        for sid in localSpks.keys.sorted() where localToGlobal[sid] == nil && !isOrphanFragment(sid) {
+            let info = localSpks[sid]!
+            let gid = newSpeaker(
+                embedding: info.emb, aux: auxEmbeddings[sid], seconds: info.sec, sliceIndex: sliceIndex, isYou: info.isYou)
+            localToGlobal[sid] = gid
+            usedGlobals.insert(gid)
+            if !info.isYou { minted.append((gid, sid)) }
+        }
         for sid in localSpks.keys.sorted() where localToGlobal[sid] == nil {
+            let fragSegs = currAbsSegs.filter { $0.speakerId == sid }
+            var neighbors: [(start: Double, end: Double, gid: String)] = []
+            for seg in currAbsSegs where seg.speakerId != sid {
+                if let gid = localToGlobal[seg.speakerId] { neighbors.append((seg.start, seg.end, gid)) }
+            }
+            for seg in committedSegments {
+                neighbors.append((seg.start, seg.end, seg.speakerId))
+            }
+            if let gid = Self.nearestFragmentNeighbor(
+                fragment: fragSegs.map { ($0.start, $0.end) },
+                neighbors: neighbors.filter { $0.gid != "YOU" && canonical[$0.gid]?.isYou != true })
+            {
+                localToGlobal[sid] = gid
+                updateCentroid(globalId: gid, embedding: nil, seconds: localSpks[sid]?.sec ?? 0.5, sliceIndex: sliceIndex)
+                continue
+            }
             let info = localSpks[sid]!
             let gid = newSpeaker(
                 embedding: info.emb, aux: auxEmbeddings[sid], seconds: info.sec, sliceIndex: sliceIndex, isYou: info.isYou)
@@ -1015,11 +1103,17 @@ final class CrossSliceSpeakerStitcher {
     /// Lightweight episode-close consolidation: merges any pair of non-You canonical speakers whose
     /// `seenSlices` are completely disjoint (never co-occurred in any slice) and whose episode-wide
     /// centroids exceed `mergeCosine` (0.68), healing transient early-slice over-splits.
+    /// `maxCleanSeconds` (when set) skips pairs where both speakers already have that much clean
+    /// speech, unless their cosine reaches `capLiftCosine` (disjoint slices) or
+    /// `sameSliceCapLiftCosine` (same slice): a pair that similar is one voice split in two no
+    /// matter how long each half talked. Pairs that genuinely talk over each other are never merged.
     @discardableResult
     func retroactiveConsolidate(
         mergeCosine: Float = 0.68,
         sameSliceMergeCosine: Float = 0.75,
         maxCleanSeconds: Double? = nil,
+        capLiftCosine: Float? = nil,
+        sameSliceCapLiftCosine: Float? = nil,
         canMerge: ((_ a: String, _ b: String) -> Bool)? = nil
     ) -> Int {
         var merges = 0
@@ -1034,14 +1128,16 @@ final class CrossSliceSpeakerStitcher {
                     let sim = SpeakerVoiceprintStore.cosine(embA, embB)
                     let threshold = disjointSlices ? mergeCosine : sameSliceMergeCosine
                     guard sim >= threshold, sim > (bestPair?.sim ?? 0) else { continue }
-                    if let maxCleanSeconds, min(a.cleanSeconds, b.cleanSeconds) >= maxCleanSeconds { continue }
-                    if let canMerge, !canMerge(ids[i], ids[j]) { continue }
-                    if !disjointSlices {
-                        // Only merge same-slice over-splits when they don't genuinely speak simultaneously.
-                        let overlapSec = segmentOverlapSeconds(ids[i], ids[j])
-                        let minSpeak = max(1.0, min(a.cleanSeconds, b.cleanSeconds))
-                        guard overlapSec < minSpeak * 0.15 else { continue }
+                    if let maxCleanSeconds, min(a.cleanSeconds, b.cleanSeconds) >= maxCleanSeconds {
+                        let lift = disjointSlices ? capLiftCosine : sameSliceCapLiftCosine
+                        guard let lift, sim >= lift else { continue }
                     }
+                    if let canMerge, !canMerge(ids[i], ids[j]) { continue }
+                    // Never merge two speakers who genuinely talk at the same time (disjoint-slice
+                    // pairs can still share time inside a rolling overlap).
+                    let overlapSec = segmentOverlapSeconds(ids[i], ids[j])
+                    let minSpeak = max(1.0, min(a.cleanSeconds, b.cleanSeconds))
+                    guard overlapSec < minSpeak * Self.consolidationOverlapGuardRatio else { continue }
                     // Keep the speaker with more accumulated clean speech (tie-break by ID).
                     if a.cleanSeconds >= b.cleanSeconds {
                         bestPair = (ids[i], ids[j], sim)
@@ -1058,14 +1154,22 @@ final class CrossSliceSpeakerStitcher {
         return merges
     }
 
-    /// Light post-commit consolidation for open episodes: only folds a still-small speaker
-    /// (`< 15 s` clean speech) into another, with stricter thresholds (`0.72` disjoint / `0.80`
-    /// same-slice) than the episode-close pass so live labels rarely churn.
+    /// Light post-commit consolidation for open episodes, stricter than the episode-close pass
+    /// (`0.72` across disjoint slices, `0.75` within a slice) so live labels rarely churn.
+    /// The old `< 15 s` size cap is lifted at exactly those cosines: a pair that similar is one
+    /// voice split in two however long each half talked (e.g. `0.815` at 52 s / 65 s). Pairs that
+    /// talk over each other are still never merged.
     @discardableResult
     func lightConsolidate(canMerge: ((_ a: String, _ b: String) -> Bool)? = nil) -> Int {
         retroactiveConsolidate(
-            mergeCosine: 0.72, sameSliceMergeCosine: 0.80, maxCleanSeconds: 15, canMerge: canMerge)
+            mergeCosine: Self.lightMergeCosine, sameSliceMergeCosine: Self.lightSameSliceMergeCosine,
+            maxCleanSeconds: 15,
+            capLiftCosine: Self.lightMergeCosine, sameSliceCapLiftCosine: Self.lightSameSliceMergeCosine,
+            canMerge: canMerge)
     }
+
+    static let lightMergeCosine: Float = 0.72
+    static let lightSameSliceMergeCosine: Float = 0.75
 
     /// Folds canonical speaker `drop` into `keep`: unions slices, seconds-weights the centroid,
     /// and relabels every committed word / segment (and the overlap matcher's previous slice).
@@ -1759,6 +1863,8 @@ enum AmbientFinalizeWorker {
         if req.emotionTagging, !out.segments.isEmpty, MeetingEmotionAnalyzer.isModelCached {
             await yieldCheckpoint()
             out.segments = await MeetingEmotionAnalyzer.offANE.annotate(segments: out.segments, mic: mic, sys: sys)
+            // Stamped so the background mood scan never re-reads this already-tagged slice.
+            out.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
         }
         return out
     }

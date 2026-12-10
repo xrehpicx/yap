@@ -289,6 +289,21 @@ actor LocalImageGenerator {
     /// generation never competes with live dictation or meeting recording.
     nonisolated(unsafe) static var isRecordingOrDictating: @Sendable () -> Bool = { false }
 
+    /// Number of FLUX generations holding the GPU right now (readable from any thread), so other
+    /// background GPU work (the mood scan) can step aside instead of contending.
+    private static let activityLock = NSLock()
+    nonisolated(unsafe) private static var activeGenerations = 0
+    nonisolated static var isGeneratingNow: Bool {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        return activeGenerations > 0
+    }
+    nonisolated private static func markGenerating(_ delta: Int) {
+        activityLock.lock()
+        activeGenerations = max(0, activeGenerations + delta)
+        activityLock.unlock()
+    }
+
     // MARK: - Static Model Cache Discovery (Safe from Any Thread)
 
     nonisolated static func isDirectoryComplete(_ directory: URL, fileManager: FileManager = .default) -> Bool {
@@ -613,7 +628,11 @@ actor LocalImageGenerator {
 
         let task = Task<GeneratedImageResult, Error> {
             try await self.acquireGPUSlot()
-            defer { self.releaseGPUSlot() }
+            Self.markGenerating(1)
+            defer {
+                Self.markGenerating(-1)
+                self.releaseGPUSlot()
+            }
 
             // Re-check recording gate right after waiting in queue for background covers.
             if backgroundCover && Self.isRecordingOrDictating() {
