@@ -3251,6 +3251,7 @@ enum MeetingFinalizer {
     static func finalizeSession(
         at sessionDir: URL,
         options: Options = Options(),
+        allowMultiMicRouting: Bool = true,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
@@ -3269,6 +3270,8 @@ enum MeetingFinalizer {
         var rawPauseEvents: [MeetingPauseEvent] = []
         var speakerRenames: [String: String] = [:]
         var unknownSpeakerIds: Set<String> = []
+        var manifestCollab: MeetingCollabInfo?
+        var manifestJoined: [String: CollabParticipantInfo] = [:]
 
         for ev in events {
             switch ev {
@@ -3297,11 +3300,39 @@ enum MeetingFinalizer {
                 rawPauseEvents.append(ev)
             case .gap, .systemSleep, .systemWake:
                 break
-            case .collabStarted, .peerJoined, .peerLeft, .hostHandoff, .peerMuteSpan,
+            case .collabStarted(let info):
+                manifestCollab = info
+            case .peerJoined(let peer, let t):
+                var p = peer
+                p.deviceId = peer.deviceId.lowercased()
+                if p.joinedAtSessionSeconds == nil { p.joinedAtSessionSeconds = t }
+                manifestJoined[p.deviceId] = p
+            case .peerLeft, .hostHandoff, .peerMuteSpan,
                  .dictationMutedSpan, .clockSyncAnchor, .peerChunk:
-                // Collaborative-room events are handled by `processMultiMicSession`.
+                // Detailed collaborative-room events are handled by `processMultiMicSession`.
                 break
             }
+        }
+        if var info = manifestCollab {
+            var participants = info.participants.map { p -> CollabParticipantInfo in
+                var c = p
+                c.deviceId = p.deviceId.lowercased()
+                return c
+            }
+            for (id, p) in manifestJoined {
+                if let i = participants.firstIndex(where: { $0.deviceId == id }) {
+                    if participants[i].joinedAtSessionSeconds == nil {
+                        participants[i].joinedAtSessionSeconds = p.joinedAtSessionSeconds
+                    }
+                    if participants[i].displayName.isEmpty {
+                        participants[i].displayName = p.displayName
+                    }
+                } else {
+                    participants.append(p)
+                }
+            }
+            info.participants = participants
+            manifestCollab = info
         }
         let priorDoc = MeetingStore.loadTranscript(in: sessionDir)
         let generatedTitle = MeetingStore.loadGeneratedTitle(in: sessionDir)
@@ -3325,9 +3356,10 @@ enum MeetingFinalizer {
         var resolvedOpts = options
         resolvedOpts.languageMode = languageMode
 
-        // Collaborative multi-Mac rooms with peer audio on disk take the multi-mic fusion path;
-        // solo single-mic and dual-channel sessions continue below, untouched.
-        if MeetingCollabSessionLayout.isMultiMicSession(sessionDir, events: events) {
+        // Collaborative multi-Mac rooms with readable raw WAV audio on disk take the multi-mic
+        // fusion path; solo, plain dual-channel, and already-archived collab sessions (compacted
+        // to `audio.m4a`) continue below to the archived/bounded path.
+        if allowMultiMicRouting && MeetingCollabSessionLayout.isMultiMicSession(sessionDir, events: events) {
             return try await processMultiMicSession(at: sessionDir, options: resolvedOpts, progress: progress)
         }
 
@@ -3381,6 +3413,13 @@ enum MeetingFinalizer {
                 id: sessionID, title: title, samples: procSys, audioSourceURL: sysDir,
                 excludedSpans: dictationSpans, options: resolvedOpts, progress: progress)
         } else {
+            if let prior = priorDoc, !prior.segments.isEmpty {
+                throw NSError(
+                    domain: "Yap",
+                    code: 42,
+                    userInfo: [NSLocalizedDescriptionKey: "No audio found on disk for re-transcription; keeping existing transcript intact."]
+                )
+            }
             doc = MeetingTranscriptDocument(
                 id: sessionID, title: title, createdAt: createdAt, endedAt: endedAt,
                 status: .completed, captureMode: captureMode, languageMode: languageMode)
@@ -3397,6 +3436,9 @@ enum MeetingFinalizer {
             doc.ambientClockVersion = prior.ambientClockVersion
             doc.audioStartOffsetSeconds = prior.audioStartOffsetSeconds
             if doc.collab == nil { doc.collab = prior.collab }
+        }
+        if doc.collab == nil {
+            doc.collab = manifestCollab
         }
         if let vocabCtx = resolvedOpts.vocabularyContext, !vocabCtx.isEmpty {
             MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
@@ -3500,12 +3542,14 @@ enum MeetingFinalizer {
         }
         if !MeetingStore.isEmptySession(doc, in: sessionDir) {
             let fm = FileManager.default
-            let hasPlaybackM4A = fm.fileExists(atPath: sessionDir.appendingPathComponent("audio.m4a").path)
+            let hasPlaybackM4A = MeetingStorageTier.hasUsablePlaybackAudio(in: sessionDir)
+            let isPackageImported = CollabSessionState.load(in: sessionDir)?.phase == .packageImported
+            let preserveImportedPlayback = isPackageImported && hasPlaybackM4A
             let hasRawMicWAVs = ((try? fm.contentsOfDirectory(atPath: micDir.path)) ?? [])
                 .contains { $0.lowercased().hasSuffix(".wav") }
             let hasRawSysWAVs = ((try? fm.contentsOfDirectory(atPath: sysDir.path)) ?? [])
                 .contains { $0.lowercased().hasSuffix(".wav") }
-            if hasRawMicWAVs || hasRawSysWAVs || !hasPlaybackM4A {
+            if !preserveImportedPlayback && (hasRawMicWAVs || hasRawSysWAVs || !hasPlaybackM4A) {
                 progress?("Compressing & archiving meeting audio…")
                 MeetingStorageTier.archiveToCompactTier(
                     in: sessionDir,

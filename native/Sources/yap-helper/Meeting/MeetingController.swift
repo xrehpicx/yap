@@ -1409,6 +1409,10 @@ final class MeetingController: @unchecked Sendable {
         guard let manager = collabManager, let state = CollabSessionState.load(in: sessionDir),
               state.role == .host, state.phase == .live || state.phase == .hostFinal
         else { return }
+        guard CollabFinalPackage.isSafeToPublish(sessionDir: sessionDir) else {
+            Log.info("collab room: refusing to publish empty transcript package for session \(sessionDir.lastPathComponent) while audio.m4a has substantial duration")
+            return
+        }
         manager.publishFinalPackage(sessionId: sessionDir.lastPathComponent)
     }
 

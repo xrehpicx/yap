@@ -283,9 +283,28 @@ struct CollabSessionState: Codable, Equatable, Sendable {
         try? data.write(to: sessionDir.appendingPathComponent(Self.fileName), options: .atomic)
     }
 
-    /// Sessions that must never be re-finalized from local audio (that would clobber the room).
+    /// Sessions that must not be locally re-finalized because this Mac still holds only partial
+    /// local WAV chunks and already has a non-empty host transcript.
+    ///
+    /// Allows local re-transcription on `.packageImported` sessions when:
+    /// - `transcript.json` is missing or has `segments.isEmpty` (broken/empty host package), OR
+    /// - no local partial WAV chunks remain in `mic/`/`sys/` AND `audio.m4a` (the full imported
+    ///   room mix) is present on disk.
     static func blocksLocalFinalize(_ sessionDir: URL) -> Bool {
-        load(in: sessionDir)?.phase == .packageImported
+        guard load(in: sessionDir)?.phase == .packageImported else { return false }
+        guard let doc = MeetingStore.loadTranscript(in: sessionDir), !doc.segments.isEmpty else {
+            return false
+        }
+        let hasLocalPartialWAVs = MeetingCollabSessionLayout.hasReadableWAV(
+            in: sessionDir.appendingPathComponent("mic", isDirectory: true)
+        ) || MeetingCollabSessionLayout.hasReadableWAV(
+            in: sessionDir.appendingPathComponent("sys", isDirectory: true)
+        )
+        let hasImportedRoomAudio = MeetingStorageTier.hasUsablePlaybackAudio(in: sessionDir)
+        if !hasLocalPartialWAVs && hasImportedRoomAudio {
+            return false
+        }
+        return true
     }
 }
 
@@ -508,6 +527,26 @@ final class CollabCatchUpLedger: @unchecked Sendable {
 enum CollabFinalPackage {
     static let fileNames = ["transcript.json", "embeddings.json", "audio.m4a"]
 
+    /// Minimum `audio.m4a` duration (seconds) above which a 0-segment transcript is considered
+    /// degenerate and must never be published over peers' copies of a room meeting.
+    static let emptyTranscriptGuardMinAudioSeconds: Double = 10.0
+
+    /// Returns `true` when `sessionDir` has a transcript + `audio.m4a` safe to publish to peers.
+    /// Refuses to publish a 0-segment empty transcript when `audio.m4a` has substantial duration
+    /// (`> 10 s`), preventing a failed re-transcription from wiping peers.
+    static func isSafeToPublish(sessionDir: URL) -> Bool {
+        guard let doc = MeetingStore.loadTranscript(in: sessionDir) else { return false }
+        let audio = sessionDir.appendingPathComponent("audio.m4a")
+        guard FileManager.default.fileExists(atPath: audio.path) else { return false }
+        if doc.segments.isEmpty,
+           let duration = MeetingStorageTier.audioDurationSeconds(of: audio),
+           duration > emptyTranscriptGuardMinAudioSeconds
+        {
+            return false
+        }
+        return true
+    }
+
     /// Freezes the host's finished room into `outgoingDir`: a privacy-scrubbed transcript (no host
     /// title, no host-local speaker renames), the speaker embeddings and the crossfaded room mix.
     static func prepare(
@@ -519,6 +558,12 @@ enum CollabFinalPackage {
         let audio = sessionDir.appendingPathComponent("audio.m4a")
         guard FileManager.default.fileExists(atPath: audio.path) else {
             throw CollabError.storage("The room has no audio mix yet.")
+        }
+        if doc.segments.isEmpty,
+           let duration = MeetingStorageTier.audioDurationSeconds(of: audio),
+           duration > emptyTranscriptGuardMinAudioSeconds
+        {
+            throw CollabError.storage("Refusing to publish an empty transcript for a room recording with \(Int(duration)) s of audio.")
         }
         // Host-local renames (e.g. a guest named from the host's contacts) never leave the host.
         let participantNames = Dictionary(

@@ -20,20 +20,60 @@ struct MeetingCollabSessionLayout {
 
     var localDeviceId: String { collab.localDeviceId.lowercased() }
 
-    /// A collab session with at least one peer's audio on disk. Solo and plain dual-channel
-    /// sessions (and collab sessions where no peer audio arrived) keep the original pipeline.
+    /// A collab session with peer participation AND readable raw WAV audio still on disk.
+    /// Solo, plain dual-channel, peer-imported room packages (whose `audio.m4a` is the full mix),
+    /// and already-archived collab sessions (where raw WAVs were deleted after compacting to
+    /// `audio.m4a`) return `false` so finalization takes the archived single/bounded path.
     static func isMultiMicSession(_ sessionDir: URL, events: [MeetingManifestEvent]? = nil) -> Bool {
         let events = events ?? MeetingStore.readManifest(in: sessionDir)
         guard events.contains(where: { if case .collabStarted = $0 { return true } else { return false } }) else {
             return false
         }
+        // Peer-imported room packages hold the host's full `audio.m4a`; never fuse partial local WAVs.
+        if CollabSessionState.load(in: sessionDir)?.phase == .packageImported,
+           MeetingStorageTier.hasUsablePlaybackAudio(in: sessionDir)
+        {
+            return false
+        }
+        if !peerDirectories(in: sessionDir).isEmpty {
+            return true
+        }
         if events.contains(where: { if case .peerChunk(let r) = $0 { return r.validatedPeerId != nil } else { return false } }) {
+            return hasAnyRawWAVAudio(in: sessionDir)
+        }
+        return false
+    }
+
+    /// True when at least one readable raw `.wav` chunk with at least one audio frame exists in
+    /// `mic/`, `sys/`, or `peers/<uuid>/(sys/)`.
+    static func hasAnyRawWAVAudio(in sessionDir: URL) -> Bool {
+        if hasReadableWAV(in: sessionDir.appendingPathComponent("mic", isDirectory: true)) {
+            return true
+        }
+        if hasReadableWAV(in: sessionDir.appendingPathComponent("sys", isDirectory: true)) {
             return true
         }
         return !peerDirectories(in: sessionDir).isEmpty
     }
 
-    /// `peers/<uuid>/` directories that actually hold WAV audio (non-UUID names are ignored).
+    /// True when `dir` holds at least one readable `.wav` file containing at least one PCM16 frame.
+    static func hasReadableWAV(in dir: URL) -> Bool {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+        else { return false }
+        let minBytes = Int64(PCM16WAVFile.headerSize + PCM16WAVFile.bytesPerSample)
+        return entries.contains { url in
+            guard url.pathExtension.lowercased() == "wav",
+                  fm.isReadableFile(atPath: url.path),
+                  let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value
+            else { return false }
+            return size >= minBytes
+        }
+    }
+
+    /// `peers/<uuid>/` directories that actually hold readable WAV audio (non-UUID names are ignored).
     static func peerDirectories(in sessionDir: URL) -> [(peerId: String, url: URL)] {
         let root = sessionDir.appendingPathComponent("peers", isDirectory: true)
         let fm = FileManager.default
@@ -43,14 +83,10 @@ struct MeetingCollabSessionLayout {
             let name = url.lastPathComponent
             guard UUID(uuidString: name) != nil,
                   let dir = MeetingStore.peerDirectory(sessionDirectory: sessionDir, peerId: name),
-                  hasWAV(in: dir) || hasWAV(in: dir.appendingPathComponent("sys", isDirectory: true))
+                  hasReadableWAV(in: dir) || hasReadableWAV(in: dir.appendingPathComponent("sys", isDirectory: true))
             else { return nil }
             return (name.lowercased(), dir)
         }.sorted { $0.0 < $1.0 }
-    }
-
-    private static func hasWAV(in dir: URL) -> Bool {
-        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0.lowercased().hasSuffix(".wav") }
     }
 
     /// Only `NNNNNN.wav`-style names are accepted from records (never paths from the wire).
@@ -463,6 +499,87 @@ extension MeetingFinalizer {
         }
 
         guard let grid = MeetingMultiMicFusion.makeGrid(tracks: roomTracks + systemTracks, config: fusionConfig) else {
+            // Raw WAV tracks are gone or empty (e.g. already compacted into Tier 2 `audio.m4a`).
+            // Fall back to transcribing from archived audio instead of wiping the transcript to 0 words.
+            if MeetingStorageTier.hasArchivedAudio(in: sessionDir) {
+                if asr == nil && embedder == nil && diarizer == nil && useDefaultProviders {
+                    Log.info("meeting collab: raw WAV tracks empty but archived audio exists; delegating to archived single/bounded finalizer")
+                    return try await finalizeSession(
+                        at: sessionDir,
+                        options: options,
+                        allowMultiMicRouting: false,
+                        progress: progress
+                    )
+                }
+                let archivedMic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+                let archivedSys = archivedMic.isEmpty
+                    ? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
+                    : []
+                let archivedSamples = !archivedMic.isEmpty ? archivedMic : archivedSys
+                if !archivedSamples.isEmpty {
+                    let durationSeconds = Double(archivedSamples.count) / Double(fusionConfig.sampleRate)
+                    let defaultSpeakerId = "SPEAKER_00"
+                    let request = MeetingASRRequest(
+                        trackId: "archived:\(layout.localDeviceId)",
+                        audio: archivedSamples,
+                        startSeconds: 0,
+                        channel: archivedMic.isEmpty ? .system : .mic,
+                        speakerId: defaultSpeakerId
+                    )
+                    var words = try await asrProvider.transcribe(request)
+                    var speakerEmbeddings: [String: [Float]] = [:]
+                    if let diarizeProvider {
+                        let diar = try await diarizeProvider.diarize(audio: archivedSamples)
+                        speakerEmbeddings = diar.speakerEmbeddings
+                        if !diar.segments.isEmpty {
+                            for i in words.indices {
+                                let mid = 0.5 * (words[i].start + words[i].end)
+                                if let turn = diar.segments.first(where: { mid >= $0.start && mid <= $0.end }) {
+                                    words[i].speakerId = turn.speakerId
+                                }
+                            }
+                        }
+                    }
+                    var (segments, speakers) = MeetingSpeakerAttribution.buildSegmentsAndSpeakers(
+                        from: words,
+                        speakerLabels: [:],
+                        speakerEmbeddings: speakerEmbeddings,
+                        youSpeakerId: nil,
+                        config: options.attributionConfig
+                    )
+                    var renames = layout.speakerRenames
+                    if let prior = priorDoc {
+                        for (spk, name) in prior.speakerRenames where renames[spk] == nil {
+                            renames[spk] = name
+                        }
+                    }
+                    doc.speakerRenames = renames
+                    for i in speakers.indices { if let r = renames[speakers[i].id] { speakers[i].displayName = r } }
+                    for i in segments.indices { if let r = renames[segments[i].speakerId] { segments[i].speakerLabel = r } }
+                    doc.speakers = speakers
+                    doc.segments = segments
+                    var metrics = MeetingQualityMetadata()
+                    metrics.durationSeconds = durationSeconds
+                    metrics.processingSeconds = Date().timeIntervalSince(totalStart)
+                    metrics.wordCount = words.count
+                    metrics.speakerCount = speakers.count
+                    metrics.captureMode = doc.captureMode
+                    doc.metrics = metrics
+                    try MeetingStore.saveTranscript(doc, in: sessionDir)
+                    if !speakerEmbeddings.isEmpty {
+                        MeetingStore.saveSpeakerEmbeddings(speakerEmbeddings, in: sessionDir)
+                    }
+                    progress?(MeetingFinalizeProgressProtocol.transcriptReadyMarker)
+                    return doc
+                }
+            }
+            if let prior = priorDoc, !prior.segments.isEmpty {
+                throw NSError(
+                    domain: "Yap",
+                    code: 42,
+                    userInfo: [NSLocalizedDescriptionKey: "No audio tracks found on disk for re-transcription; keeping existing transcript intact."]
+                )
+            }
             try MeetingStore.saveTranscript(doc, in: sessionDir)
             return doc
         }
