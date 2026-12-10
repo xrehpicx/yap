@@ -188,6 +188,128 @@ final class AppStore: ObservableObject {
     @Published var meetingsRevision: Int = 0
     @Published var vibeScanInProgress: Bool = false
     @Published var vibeScanStatus: String? = nil
+    /// Active full-bleed Apple Music cover backdrops for top-bar surfaces (Home Horizon, Ambient & Voice Vibes).
+    @Published var homeCoverBackdrop: WindowCoverBackdrop? = nil
+    @Published var homeCoverManifest: HomeDayCoverManifest? = nil
+    @Published var homeCoverImage: NSImage? = nil
+    @Published var homeCoverRevision: Int = 0
+    @Published var isGeneratingHomeCover: Bool = false
+    @Published var ambientCoverBackdrop: WindowCoverBackdrop? = nil
+    @Published var vibesCoverBackdrop: WindowCoverBackdrop? = nil
+
+    /// Test/preview hooks so off-screen WindowPreviewTests never trigger disk/GPU cover generation.
+    var previewHomeCoverURL: URL? = nil
+    var previewHomeCoverManifest: HomeDayCoverManifest? = nil
+    var previewHistoryDayCovers: [String: URL] = [:]
+
+    var onRegenerateHomeCover: (() -> Void)?
+    var onStepHomeCoverAesthetic: ((Int) -> Void)?
+    var onSelectHomeCoverVersion: ((HomeDayCoverVersion) -> Void)?
+
+    var hasActiveHomeCover: Bool {
+        selectedTab == .home
+            && !showOnboarding
+            && !isInMeetingFocusWorkspace
+            && !showingSpeakerProfiles
+            && !needsPermission
+            && homeCoverBackdrop != nil
+    }
+
+    var activeWindowCoverBackdrop: WindowCoverBackdrop? {
+        switch selectedTab {
+        case .home:
+            return (!showingSpeakerProfiles && !needsPermission) ? homeCoverBackdrop : nil
+        case .ambient:
+            return config.ambientAlbumArtEnabled ? ambientCoverBackdrop : nil
+        case .vibes:
+            return config.vibeAlbumArtEnabled ? vibesCoverBackdrop : nil
+        default:
+            return nil
+        }
+    }
+
+    /// Reads ONLY an already-cached Home cover from disk (or preview override) — zero GPU work.
+    /// Before 150 words / when no cover exists for today, clears the backdrop so Home stays 100% clean.
+    func refreshCachedHomeCover(now: Date = Date(), calendar: Calendar = .current) {
+        if let previewURL = previewHomeCoverURL,
+           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
+        {
+            let palette = CoverColorPalette.loadOrExtract(forImageAt: previewURL)
+            homeCoverManifest = previewHomeCoverManifest
+            homeCoverImage = img
+            homeCoverBackdrop = WindowCoverBackdrop(
+                imagePath: previewURL.path,
+                palette: palette,
+                height: 214,
+                opacity: 0.70,
+                revision: homeCoverRevision,
+                maskOpaqueStop: 0.40,
+                scrimStyle: .horizon
+            )
+            return
+        }
+
+        let dayKey = HomeDayCoverEvolution.dayKey(for: now, calendar: calendar)
+        if let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
+           let img = LocalImageGenerator.loadCachedImage(at: cached.url)
+        {
+            let palette = CoverColorPalette.loadOrExtract(forImageAt: cached.url)
+            homeCoverManifest = cached.manifest
+            homeCoverImage = img
+            homeCoverBackdrop = WindowCoverBackdrop(
+                imagePath: cached.url.path,
+                palette: palette,
+                height: 214,
+                opacity: 0.70,
+                revision: homeCoverRevision,
+                maskOpaqueStop: 0.40,
+                scrimStyle: .horizon
+            )
+        } else {
+            homeCoverManifest = nil
+            homeCoverImage = nil
+            homeCoverBackdrop = nil
+        }
+    }
+
+    /// Read-only lookup for subtle History day chapter sleeves — strictly checks disk cache (or preview hook),
+    /// never triggers GPU generation.
+    func cachedHistoryDayCover(forDayKey dayKey: String?) -> (image: NSImage, url: URL, manifest: HomeDayCoverManifest?)? {
+        guard let dayKey, !dayKey.isEmpty else { return nil }
+        if let previewURL = previewHistoryDayCovers[dayKey],
+           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
+        {
+            return (img, previewURL, nil)
+        }
+        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
+              let img = LocalImageGenerator.loadCachedImage(at: cached.url)
+        else { return nil }
+        return (img, cached.url, cached.manifest)
+    }
+
+    /// Computes today's dictation word volume, last-60-minute pace, and peak hour for Home cover prompts & captions.
+    func todayDictationMetrics(now: Date = Date(), calendar: Calendar = .current) -> (wordsToday: Int, lastHourWords: Int, peakHour: Int?) {
+        let startOfToday = calendar.startOfDay(for: now)
+        let hourCutoff = now.addingTimeInterval(-3600)
+        var wordsToday = 0
+        var lastHourWords = 0
+        var wordsByHour: [Int: Int] = [:]
+
+        for entry in historyEntries {
+            guard let date = entry.date, date >= startOfToday else { continue }
+            let count = entry.text.split(whereSeparator: \.isWhitespace).count
+            guard count > 0 else { continue }
+            wordsToday += count
+            if date >= hourCutoff {
+                lastHourWords += count
+            }
+            let hour = calendar.component(.hour, from: date)
+            wordsByHour[hour, default: 0] += count
+        }
+
+        let peakHour = wordsByHour.max(by: { $0.value < $1.value })?.key
+        return (wordsToday, lastHourWords, peakHour)
+    }
     var onTestTTSVoice: (() -> Void)?
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
@@ -417,6 +539,10 @@ final class AppStore: ObservableObject {
     var previewTimeline: MeetingTimelinePreviewState? = nil
     /// Optional transcript search query applied when a preview meeting opens.
     var previewTranscriptSearch: String? = nil
+    /// Optional deterministic cover art URLs for off-screen preview tests (never set in production).
+    var previewMeetingCoverURL: URL? = nil
+    var previewVibesCoverURL: URL? = nil
+    var previewVibesReport: VibeAnalytics.Report? = nil
 
     // AI Coding-Agent Skill installer state
     @Published private(set) var agentSkillStatuses: [AgentSkillManager.AgentStatus] = []
@@ -1565,6 +1691,7 @@ struct HistoryItem: Identifiable, Equatable {
 struct HistoryDay: Identifiable, Equatable {
     let title: String
     var items: [HistoryItem]
+    var dayKey: String? = nil
 
     var id: String { title }
 
@@ -1574,13 +1701,14 @@ struct HistoryDay: Identifiable, Equatable {
         for entry in entries {
             let date = entry.date
             let title = date.map { Self.title(for: $0, now: now, calendar: calendar) } ?? "Earlier"
+            let dayKey = date.map { HomeDayCoverEvolution.dayKey(for: $0, calendar: calendar) }
             let time = date?.formatted(date: .omitted, time: .shortened) ?? ""
             let stamp = title == "Today" ? time : date?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
             let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp)
             if days.last?.title == title {
                 days[days.count - 1].items.append(item)
             } else {
-                days.append(HistoryDay(title: title, items: [item]))
+                days.append(HistoryDay(title: title, items: [item], dayKey: dayKey))
             }
         }
         return days
@@ -2076,6 +2204,24 @@ struct MainWindowView: View {
             )
             .allowsHitTesting(false)
 
+            // Full-bleed Apple Music blurred cover atmosphere behind titlebar + header (Home Horizon, Ambient & Vibes).
+            if !store.showOnboarding, !store.isInMeetingFocusWorkspace, let backdrop = store.activeWindowCoverBackdrop {
+                VStack(spacing: 0) {
+                    AppleMusicCoverBackdrop(
+                        image: nil,
+                        imagePath: backdrop.imagePath,
+                        palette: backdrop.palette,
+                        height: backdrop.height,
+                        opacity: backdrop.opacity,
+                        revision: backdrop.revision,
+                        maskOpaqueStop: backdrop.maskOpaqueStop,
+                        scrimStyle: backdrop.scrimStyle
+                    )
+                    Spacer(minLength: 0)
+                }
+                .allowsHitTesting(false)
+            }
+
             if store.showOnboarding {
                 OnboardingView(store: store)
                     .transition(.opacity)
@@ -2122,6 +2268,8 @@ private struct TopBar: View {
     @ObservedObject var store: AppStore
     let chrome: WindowChrome
     @Environment(\.colorScheme) private var scheme
+    @State private var showHomeCoverPopover = false
+    @State private var hoveringHomeCoverTrigger = false
 
     private var showsTransientStatus: Bool {
         store.isRecordingDictation || store.isTranscribing || store.config.paused
@@ -2158,6 +2306,9 @@ private struct TopBar: View {
                     StatusLabel(store: store)
                         .frame(maxWidth: 140, alignment: .trailing)
                 }
+                if store.hasActiveHomeCover {
+                    homeCoverTriggerButton
+                }
             }
             .padding(.trailing, 14)
 
@@ -2177,12 +2328,97 @@ private struct TopBar: View {
         .frame(height: chrome.barHeight)
         .zIndex(10)
         .overlay(alignment: .bottom) {
-            // Only the scrolling tabs need an edge to scroll under.
+            // Only the scrolling tabs without a full-bleed cover backdrop need an edge to scroll under.
             Rectangle()
                 .fill(Surface.faintHairline(scheme))
                 .frame(height: 0.5)
-                .opacity(store.selectedTab == .home ? 0 : 1)
+                .opacity((store.selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
                 .animation(.easeOut(duration: 0.14), value: store.selectedTab)
+                .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
+        }
+    }
+
+    /// Quiet `24×24` photo/art trigger in the empty right titlebar corner when Home has today's cover.
+    private var homeCoverTriggerButton: some View {
+        let manifest = store.homeCoverManifest
+        let activeVer = manifest?.currentEntry
+        let versionNumber = activeVer?.version ?? 1
+        let activeAesthetic = store.config.homeCoverAesthetic
+        let metrics = store.todayDictationMetrics()
+        let hour = Calendar.current.component(.hour, from: Date())
+        let caption: String = {
+            if let existing = activeVer?.captionLine, !existing.isEmpty {
+                return existing
+            }
+            return HomeDayCoverEvolution.captionLine(
+                wordsToday: max(metrics.wordsToday, activeVer?.wordsThen ?? 0),
+                peakHour: metrics.peakHour,
+                lastHourWords: metrics.lastHourWords,
+                hour: hour
+            )
+        }()
+        let versions: [CoverVersionEntry] = (manifest?.versions ?? []).map(\.asCoverVersionEntry)
+        let eyebrow = "Today’s cover · version \(versionNumber) of the day"
+        let saveName = "yap-home-\(manifest?.dayKey ?? HomeDayCoverEvolution.dayKey(for: Date()))-v\(versionNumber)"
+        let fallbackColors: (Color, Color) = (
+            Color(red: 0.11, green: 0.12, blue: 0.16),
+            Color(red: 0.26, green: 0.18, blue: 0.22)
+        )
+
+        return Button {
+            showHomeCoverPopover.toggle()
+        } label: {
+            Image(systemName: "photo")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(
+                    Color.primary.opacity(
+                        (hoveringHomeCoverTrigger || showHomeCoverPopover)
+                            ? (scheme == .dark ? 0.88 : 0.82)
+                            : (scheme == .dark ? 0.56 : 0.48)
+                    )
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            (hoveringHomeCoverTrigger || showHomeCoverPopover)
+                                ? Color.primary.opacity(scheme == .dark ? 0.10 : 0.07)
+                                : Color.clear
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringHomeCoverTrigger = $0 }
+        .help("Today’s cover · \(activeAesthetic.displayName)")
+        .popover(isPresented: $showHomeCoverPopover, arrowEdge: .bottom) {
+            CoverArtPopover(
+                image: store.homeCoverImage,
+                fallbackColors: fallbackColors,
+                captionLine: caption,
+                accentColor: Palette.accent,
+                suggestedSaveName: saveName,
+                eyebrowLabel: eyebrow,
+                versions: versions,
+                activeVersion: activeVer?.version,
+                versionDirectory: LocalImageGenerator.homeCoversDirectory,
+                versionCountUnit: "words",
+                aestheticLabel: activeAesthetic.displayName,
+                onStepAesthetic: { delta in
+                    store.onStepHomeCoverAesthetic?(delta)
+                },
+                isRegenerating: store.isGeneratingHomeCover,
+                showRegenerateButton: true,
+                canRegenerate: LocalImageGenerator.isCached,
+                onSelectVersion: { entry in
+                    if let match = manifest?.versions.first(where: { $0.version == entry.version }) {
+                        store.onSelectHomeCoverVersion?(match)
+                    }
+                },
+                onRegenerate: {
+                    store.onRegenerateHomeCover?()
+                }
+            )
         }
     }
 }
@@ -3034,6 +3270,12 @@ private struct HomeView: View {
         }
         .animation(.snappy(duration: 0.24), value: store.homeStatsStyle)
         .animation(.snappy(duration: 0.2), value: store.showsHomeStats)
+        .onAppear {
+            store.refreshCachedHomeCover()
+        }
+        .onChange(of: store.historyRevision) { _, _ in
+            store.refreshCachedHomeCover()
+        }
     }
 
     @ViewBuilder private var action: some View {
@@ -3859,7 +4101,7 @@ private struct HistoryView: View {
                 }
                 return true
             }
-            return items.isEmpty ? nil : HistoryDay(title: day.title, items: items)
+            return items.isEmpty ? nil : HistoryDay(title: day.title, items: items, dayKey: day.dayKey)
         }
     }
 
@@ -3898,14 +4140,11 @@ private struct HistoryView: View {
                                     )
                                 }
                             } header: {
-                                Text(day.title)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.leading, 10)
-                                    .padding(.top, day.id == days.first?.id ? 2 : 12)
-                                    .padding(.bottom, 4)
-                                    .background(Surface.windowTint(scheme))
+                                HistoryDaySectionHeader(
+                                    day: day,
+                                    isFirst: day.id == days.first?.id,
+                                    store: store
+                                )
                             }
                         }
                     }
@@ -4088,6 +4327,109 @@ private struct HistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 30)
+    }
+}
+
+private struct HistoryDaySectionHeader: View {
+    let day: HistoryDay
+    let isFirst: Bool
+    @ObservedObject var store: AppStore
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var showCoverPopover = false
+    @State private var selectedVersion: Int? = nil
+
+    var body: some View {
+        let cached = store.cachedHistoryDayCover(forDayKey: day.dayKey)
+        HStack(spacing: 7) {
+            if let cached {
+                let manifest = cached.manifest
+                let activeEntry: HomeDayCoverVersion? = {
+                    if let selectedVersion, let found = manifest?.versions.first(where: { $0.version == selectedVersion }) {
+                        return found
+                    }
+                    return manifest?.currentEntry
+                }()
+                let displayedImage: NSImage = {
+                    if let activeEntry,
+                       let img = LocalImageGenerator.loadCachedImage(
+                           at: LocalImageGenerator.homeCoversDirectory.appendingPathComponent(activeEntry.fileName)
+                       )
+                    {
+                        return img
+                    }
+                    return cached.image
+                }()
+                let dayWords = day.items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+                let aesthetic = activeEntry?.aesthetic ?? manifest?.aesthetic ?? store.config.homeCoverAesthetic
+                let caption: String = {
+                    if let existing = activeEntry?.captionLine, !existing.isEmpty {
+                        return existing
+                    }
+                    return HomeDayCoverEvolution.captionLine(
+                        wordsToday: max(dayWords, activeEntry?.wordsThen ?? 0),
+                        peakHour: nil,
+                        lastHourWords: 0,
+                        hour: 15
+                    )
+                }()
+                let versions: [CoverVersionEntry] = (manifest?.versions ?? []).map(\.asCoverVersionEntry)
+                let eyebrow: String = {
+                    if let activeEntry, (manifest?.versions.count ?? 0) > 1 {
+                        return "\(day.title) · version \(activeEntry.version) · \(aesthetic.displayName)"
+                    }
+                    return "\(day.title) · \(aesthetic.displayName)"
+                }()
+
+                Button {
+                    showCoverPopover.toggle()
+                } label: {
+                    FramelessAlbumSleeve(
+                        image: cached.image,
+                        palette: CoverColorPalette.loadOrExtract(forImageAt: cached.url),
+                        fallbackColors: (
+                            Color(red: 0.11, green: 0.12, blue: 0.16),
+                            Color(red: 0.24, green: 0.18, blue: 0.22)
+                        ),
+                        size: 22,
+                        cornerRadius: 5,
+                        glowStyle: .crispThumb
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("\(day.title) cover · click to inspect or save")
+                .popover(isPresented: $showCoverPopover, arrowEdge: .trailing) {
+                    CoverArtPopover(
+                        image: displayedImage,
+                        fallbackColors: (
+                            Color(red: 0.11, green: 0.12, blue: 0.16),
+                            Color(red: 0.24, green: 0.18, blue: 0.22)
+                        ),
+                        captionLine: caption,
+                        accentColor: Palette.accent,
+                        suggestedSaveName: "yap-day-\(day.dayKey ?? "cover")",
+                        eyebrowLabel: eyebrow,
+                        versions: versions,
+                        activeVersion: activeEntry?.version,
+                        versionDirectory: manifest != nil ? LocalImageGenerator.homeCoversDirectory : nil,
+                        versionCountUnit: "words",
+                        showRegenerateButton: false,
+                        onSelectVersion: { entry in
+                            selectedVersion = entry.version
+                        }
+                    )
+                }
+            }
+
+            Text(day.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 10)
+        .padding(.top, isFirst ? 2 : 12)
+        .padding(.bottom, 4)
+        .background(Surface.windowTint(scheme))
     }
 }
 

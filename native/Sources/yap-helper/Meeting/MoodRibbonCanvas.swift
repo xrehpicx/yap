@@ -30,6 +30,9 @@ struct MoodRibbonCanvas: View, Equatable {
     var tint: Tint = .meeting
     /// Calm (neutral) turns are painted faintly. Off leaves them to the track underneath.
     var paintsCalm = true
+    /// Optional cover palette: when present on Meeting Detail, tints the mood ribbon using the
+    /// cover's two main hues (primary → accent) so the audio deck harmonizes with the album art.
+    var coverPalette: CoverColorPalette? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.contentKey == rhs.contentKey
@@ -39,6 +42,7 @@ struct MoodRibbonCanvas: View, Equatable {
             && lhs.trackHeight == rhs.trackHeight
             && lhs.tint == rhs.tint
             && lhs.paintsCalm == rhs.paintsCalm
+            && lhs.coverPalette == rhs.coverPalette
     }
 
     var body: some View {
@@ -52,9 +56,25 @@ struct MoodRibbonCanvas: View, Equatable {
             let binWidth = size.width / CGFloat(binCount)
             ctx.clip(to: trackPath)
             func opacity(_ bin: MeetingMoodBin) -> Double {
-                bin.emotion.isExpressive
+                if coverPalette != nil {
+                    return bin.emotion.isExpressive
+                        ? 0.45 + 0.45 * bin.intensity
+                        : (scheme == .dark ? 0.56 : 0.44) + 0.16 * bin.intensity
+                }
+                return bin.emotion.isExpressive
                     ? 0.22 + 0.73 * bin.intensity
                     : (scheme == .dark ? 0.08 : 0.06) + 0.06 * bin.intensity
+            }
+            let coverStartRGB: CoverColorPalette.RGBColor? = coverPalette.map { pal in
+                let (h, s, l) = pal.dominant.hsl
+                return CoverColorPalette.RGBColor.fromHSL(
+                    h: h,
+                    s: max(0.45, min(0.80, s)),
+                    l: scheme == .dark ? max(0.42, min(0.58, l)) : max(0.36, min(0.52, l))
+                )
+            }
+            let coverEndRGB: CoverColorPalette.RGBColor? = coverPalette.map {
+                $0.clampedAccentRGB(isDark: scheme == .dark)
             }
             // Merge neighbouring columns of the same mood and (quantized) strength into one rect,
             // so a turn reads as one smooth band instead of hairline-seamed columns.
@@ -68,7 +88,13 @@ struct MoodRibbonCanvas: View, Equatable {
                 }
                 let rect = CGRect(
                     x: CGFloat(i) * binWidth, y: track.minY, width: CGFloat(j - i) * binWidth, height: trackHeight)
-                ctx.fill(Path(rect), with: .color(tint.color(bin.emotion, scheme).opacity(level / 20)))
+                if let startRGB = coverStartRGB, let endRGB = coverEndRGB {
+                    let frac = Double(i + j) / Double(max(2, bins.count * 2))
+                    let blended = startRGB.blended(with: endRGB, fraction: frac).swiftUIColor
+                    ctx.fill(Path(rect), with: .color(blended.opacity(level / 20)))
+                } else {
+                    ctx.fill(Path(rect), with: .color(tint.color(bin.emotion, scheme).opacity(level / 20)))
+                }
                 i = j
             }
         }

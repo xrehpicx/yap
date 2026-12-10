@@ -11,39 +11,56 @@ import SwiftUI
 /// non-human framing.
 enum Flux2PromptSanitizer {
     static let nonHumanSuffix =
-        "strictly uninhabited still life, no people, no humans, no faces, no hands, no silhouettes, no figures, no text, no watermark"
+        "full-bleed edge-to-edge dark composition, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
 
     private static let replacements: [(pattern: String, replacement: String)] = [
-        (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural still life"),
-        (#"\b(human|humans|humanoid|people|persons|person|folks|crowd|crowds|audience|spectators|pedestrians)\b"#, "uninhabited architectural space"),
-        (#"\b(man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|baby|babies|toddler|infant)\b"#, "sculptural monolith"),
-        (#"\b(face|faces|facial|eyes|lips|mouth|nose|smile|smiling|grinning|frowning|cheek|chin|forehead|eyebrow|eyelash)\b"#, "carved stone surface"),
-        (#"\b(hand|hands|finger|fingers|palm|fist|wrist|arm|arms|shoulder|shoulders|torso|chest|body|bodies|skin|leg|legs|foot|feet)\b"#, "brushed metal form"),
-        (#"\b(silhouette|silhouettes|figure|figures|figurine|mannequin|statue|bust|character|characters|avatar|avatars)\b"#, "minimalist geometric monolith"),
-        (#"\b(ceo|founder|engineer|developer|designer|speaker|speakers|attendee|attendees|team|teammate|teammates|coworker|coworkers|colleague|colleagues|friend|friends|family|couple|lover|musician|singer|dancer|actor|model|worker|pilot|astronaut|samurai|knight|warrior|wizard|angel|girlfriend|boyfriend|husband|wife|mother|father|parent)\b"#, "minimalist architectural object"),
-        (#"\b(wearing|dressed in|holding|standing|sitting|walking|running|smiling|laughing|talking|speaking|looking at camera|posing)\b"#, "resting calmly in studio light"),
+        (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural close-up"),
+        (#"\b(human|humans|humanoid|people|persons|person|folks|crowd|crowds|audience|spectators|pedestrians)\b"#, "uninhabited dark space"),
+        (#"\b(man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|baby|babies|toddler|infant)\b"#, "sculptural prism"),
+        (#"\b(face|faces|facial|eyes|lips|mouth|nose|smile|smiling|grinning|frowning|cheek|chin|forehead|eyebrow|eyelash)\b"#, "carved dark obsidian"),
+        (#"\b(hand|hands|finger|fingers|palm|fist|wrist|arm|arms|shoulder|shoulders|torso|chest|body|bodies|skin|leg|legs|foot|feet)\b"#, "brushed brass form"),
+        (#"\b(silhouette|silhouettes|figure|figures|figurine|mannequin|statue|bust|character|characters|avatar|avatars)\b"#, "geometric glass lens"),
+        (#"\b(ceo|founder|engineer|developer|designer|speaker|speakers|attendee|attendees|team|teammate|teammates|coworker|coworkers|colleague|colleagues|friend|friends|family|couple|lover|musician|singer|dancer|actor|model|worker|pilot|astronaut|samurai|knight|warrior|wizard|angel|girlfriend|boyfriend|husband|wife|mother|father|parent|performer|performers)\b"#, "optical glass element"),
+        (#"\b(wearing|dressed in|holding|standing|sitting|walking|running|smiling|laughing|talking|speaking|looking at camera|posing)\b"#, "glowing softly in dark shadow"),
+    ]
+
+    /// Framing & scene terms proved to produce borders, isolated studio cutouts, or pedestrians in FLUX.2-Klein.
+    private static let bannedFramingReplacements: [(pattern: String, replacement: String)] = [
+        (#"\b(vinyl\s+album\s+cover|album\s+cover|vinyl\s+cover|record\s+sleeve)\b"#, ""),
+        (#"\b(still[\s-]+life)\b"#, "close-up"),
+        (#"\b(studio\s+lighting|studio\s+light|studio\s+plinth|studio\s+backdrop|recording\s+studio|studio)\b"#, "dark chamber"),
+        (#"\b(room\s+with\s+furniture|stage\s+with\s+performers)\b"#, "dark atmospheric interior"),
+        (#"\b(street|streets|sidewalk|market|marketplace|bazaar)\b"#, "rain-streaked dark glass"),
     ]
 
     private static let alreadyNegatedPattern =
-        #"(?i)\b(?:no|without|zero|never)\s+(?:people|humans?|faces?|hands?|silhouettes?|figures?|portraits?|persons?)\b"#
+        #"(?i)\b(?:no|without|zero|never)\s+(?:people|humans?|faces?|hands?|silhouettes?|figures?|portraits?|persons?|performers?|pedestrians?)\b"#
 
-    /// Sanitizes any raw prompt into a guaranteed non-human FLUX.2-Klein prompt.
-    static func sanitize(_ rawPrompt: String) -> String {
-        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return "Minimal matte travertine stone monolith in warm studio sunlight, square album cover composition, \(nonHumanSuffix)"
+    /// Strips banned framing phrases (`"album cover"`, `"vinyl cover"`, `"still life"`, `"studio"`, `"street"`, etc.)
+    /// and any human references from an art-direction clause.
+    static func stripBannedFraming(_ raw: String) -> String {
+        var working = replacingRegex(raw.trimmingCharacters(in: .whitespacesAndNewlines), pattern: alreadyNegatedPattern, with: "")
+        for (pattern, replacement) in bannedFramingReplacements {
+            working = replacingRegex(working, pattern: "(?i)\(pattern)", with: replacement)
         }
-
-        var working = replacingRegex(trimmed, pattern: alreadyNegatedPattern, with: "")
         for (pattern, replacement) in replacements {
             working = replacingRegex(working, pattern: "(?i)\(pattern)", with: replacement)
         }
         working = replacingRegex(working, pattern: #"\s{2,}"#, with: " ")
         working = replacingRegex(working, pattern: #",\s*,+"#, with: ",")
-        working = working.trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:\n\t"))
+        return working.trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:\n\t"))
+    }
 
+    /// Sanitizes any raw prompt into a guaranteed non-human, full-bleed FLUX.2-Klein prompt.
+    static func sanitize(_ rawPrompt: String) -> String {
+        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Extreme macro photograph of overlapping sapphire glass lens elements, one warm amber dawn ray crossing dark midnight shadow, deep saturated colour on a dark ground, \(nonHumanSuffix)"
+        }
+
+        var working = stripBannedFraming(trimmed)
         if working.isEmpty {
-            working = "Sculpted matte slate and brushed copper architectural still life in soft directional studio light"
+            working = "Extreme macro photograph of overlapping sapphire and cyan optical glass lenses catching one warm amber ray on a dark ground"
         }
 
         return "\(working), \(nonHumanSuffix)"
@@ -61,89 +78,108 @@ enum Flux2PromptSanitizer {
         return false
     }
 
+    static func containsBannedFramingTerm(_ rawPrompt: String) -> Bool {
+        for (pattern, _) in bannedFramingReplacements {
+            if let regex = try? NSRegularExpression(pattern: "(?i)\(pattern)"),
+               regex.firstMatch(in: rawPrompt, range: NSRange(rawPrompt.startIndex..., in: rawPrompt)) != nil
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func replacingRegex(_ input: String, pattern: String, with template: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
         let range = NSRange(input.startIndex..., in: input)
         return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
     }
 
-    // MARK: - Editorial Square Album Art Prompt Builders (Strictly Non-Human)
+    // MARK: - Editorial Square Album Art Prompt Builders (Strictly Non-Human, Full-Bleed Dark)
 
-    /// Ambient Timeline per-day square album art prompt (Japanese architectural minimalism & natural light).
-    static func promptForAmbientDay(summary: String, topics: [String] = [], mood: String? = nil) -> String {
-        let context = ([summary] + topics).joined(separator: " ").lowercased()
-        let motif: String
-        if containsAny(context, ["code", "build", "ship", "swift", "mlx", "api", "debug", "architecture", "system", "model"]) {
-            motif = "fluted warm travertine concrete wall and brushed anodized bronze architectural shelf in crisp diagonal morning sunlight"
-        } else if containsAny(context, ["design", "ui", "art", "color", "music", "audio", "sound", "studio", "creative"]) {
-            motif = "sculpted matte ceramic vessels and warm cedar wood blocks resting on pale limestone in golden afternoon light"
-        } else if containsAny(context, ["nature", "walk", "ocean", "rain", "evening", "quiet", "calm", "reflect"]) {
-            motif = "smooth wet basalt stones and pale cypress timber beside still dark water under misty twilight sky"
-        } else if containsAny(context, ["plan", "roadmap", "launch", "strategy", "product", "review", "sync"]) {
-            motif = "precision milled aluminum and honed travertine architectural blocks arranged in balanced geometric light"
-        } else {
-            motif = "fluted travertine concrete wall and brushed bronze shelf in warm morning sunlight slice, calm Japanese architectural minimalism"
-        }
-
-        let lightMood = moodLightingDescriptor(mood)
-        return sanitize(
-            "\(motif), \(lightMood), subtle 35mm film grain, museum-grade square vinyl album cover composition"
+    /// Ambient Timeline per-day square cover prompt via `CoverArtDirector`.
+    static func promptForAmbientDay(
+        summary: String,
+        topics: [String] = [],
+        mood: String? = nil,
+        localTime: String = CoverArtInput.localTimeString(from: Date()),
+        recent: [RecentCoverMotif] = []
+    ) -> String {
+        let moodMap = mood.map { [$0.lowercased(): 1.0] } ?? ["calm": 1.0]
+        let input = CoverArtInput(
+            kind: .day,
+            id: "day-\(summary.prefix(32))",
+            title: summary,
+            localTime: localTime,
+            durationSeconds: 1200,
+            speakers: 2,
+            words: 500,
+            mood: moodMap,
+            topics: topics.isEmpty ? [summary] : topics,
+            recent: recent
         )
+        return CoverArtDirector.fallbackBrief(for: input).buildFluxPrompt()
     }
 
-    /// Meeting cover square album art prompt (Dieter Rams / Braun / Teenage Engineering industrial object study).
-    static func promptForMeeting(title: String, summary: String, mood: String? = nil) -> String {
-        let context = "\(title) \(summary)".lowercased()
-        let material: String
-        if containsAny(context, ["sprint", "standup", "sync", "planning", "roadmap", "milestone", "release", "launch"]) {
-            material = "matte charcoal slate and brushed anodized copper interlocking geometric slabs floating above a dark studio plinth"
-        } else if containsAny(context, ["design", "ux", "brand", "review", "critique", "visual", "prototype"]) {
-            material = "precision smoked glass cube and matte anodized aluminum dial resting on brushed obsidian stone"
-        } else if containsAny(context, ["architecture", "infra", "backend", "security", "performance", "database", "engineering"]) {
-            material = "monolithic dark graphite acoustic tiles and warm brass geometric inlays arranged in stark isometric studio light"
-        } else if containsAny(context, ["finance", "budget", "metrics", "growth", "sales", "customer", "board"]) {
-            material = "honed dark travertine monolith and satin bronze architectural prism on matte slate surface"
-        } else {
-            material = "sculpted matte dark slate and anodized brushed copper interlocking geometric slabs in soft directional studio rim light"
-        }
-
-        let lightMood = moodLightingDescriptor(mood)
-        return sanitize(
-            "\(material), Braun industrial design minimalism, \(lightMood), ultra crisp architectural still life, square album cover composition"
+    /// Meeting cover square prompt via `CoverArtDirector`.
+    static func promptForMeeting(
+        title: String,
+        summary: String,
+        mood: String? = nil,
+        localTime: String = CoverArtInput.localTimeString(from: Date()),
+        durationSeconds: Double = 600,
+        speakers: Int = 2,
+        words: Int = 400,
+        recent: [RecentCoverMotif] = []
+    ) -> String {
+        let moodMap = mood.map { [$0.lowercased(): 1.0] } ?? ["focused": 1.0]
+        let topics = [title, summary].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let input = CoverArtInput(
+            kind: .meeting,
+            id: "meeting-\(title)",
+            title: title,
+            localTime: localTime,
+            durationSeconds: durationSeconds,
+            speakers: speakers,
+            words: words,
+            mood: moodMap,
+            topics: topics,
+            recent: recent
         )
+        return CoverArtDirector.fallbackBrief(for: input).buildFluxPrompt()
     }
 
-    /// Voice Vibes / Voice DNA persona square album art prompt (smoked crystal, refraction, obsidian material study).
+    /// Voice Vibes / Voice DNA persona square cover prompt via `CoverArtDirector`.
     static func promptForVibePersona(
         title: String,
         tagline: String,
         chillScore: Int,
-        dominantMood: String
+        dominantMood: String,
+        recent: [RecentCoverMotif] = []
     ) -> String {
-        let context = "\(title) \(tagline) \(dominantMood)".lowercased()
-        let centerpiece: String
-        if chillScore >= 72 || containsAny(context, ["calm", "zen", "chill", "serene", "steady", "gentle"]) {
-            centerpiece = "smoked optical crystal pyramid refracting warm amber and deep indigo light across dark obsidian velvet"
-        } else if chillScore <= 38 || containsAny(context, ["electric", "intense", "bold", "fast", "spark", "kinetic", "urgent"]) {
-            centerpiece = "faceted volcanic obsidian prism catching a razor-sharp warm copper and violet light beam on dark matte basalt"
-        } else if containsAny(context, ["warm", "curious", "playful", "bright", "creative", "upbeat"]) {
-            centerpiece = "hand-blown amber optical glass torus and brushed brass sphere glowing softly on deep charcoal velvet"
-        } else {
-            centerpiece = "smoked optical crystal prism refracting a single luminous warm amber and deep indigo ribbon of light on obsidian velvet"
-        }
-
-        return sanitize(
-            "\(centerpiece), editorial macro studio still-life photography, clean negative space, square album cover art"
+        let moodKey = chillScore <= 38 ? "intense" : (chillScore >= 72 ? "calm" : dominantMood.lowercased())
+        let input = CoverArtInput(
+            kind: .persona,
+            id: "persona-\(title)",
+            title: title,
+            localTime: "21:30",
+            durationSeconds: 600,
+            speakers: 1,
+            words: 300,
+            mood: [moodKey: 1.0],
+            topics: [title, tagline, dominantMood],
+            recent: recent
         )
+        return CoverArtDirector.fallbackBrief(for: input).buildFluxPrompt()
     }
 
     /// `⌥⇧I` Speak-an-Image spoken visual idea prompt (sanitizes human references while preserving scene intent).
     static func promptForSpokenIdea(_ spokenText: String) -> String {
         let cleaned = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            return sanitize("Misty Pacific basalt sea cliffs at twilight blue hour with tiny warm amber lighthouse beam on the horizon, A24 cinematography, square framing")
+            return sanitize("Misty Pacific basalt sea cliffs at twilight blue hour with tiny warm amber lighthouse beam on the horizon, A24 cinematography, edge-to-edge square framing")
         }
-        return sanitize("\(cleaned), cinematic editorial photography, square framing")
+        return sanitize("\(cleaned), cinematic editorial photography, edge-to-edge square framing")
     }
 
     /// Stable FNV-1a 64-bit seed derived from deterministic string parts.
@@ -166,25 +202,6 @@ enum Flux2PromptSanitizer {
         let joined = parts.joined(separator: "\u{1F}")
         let digest = SHA256.hash(data: Data(joined.utf8))
         return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
-        needles.contains { text.contains($0) }
-    }
-
-    private static func moodLightingDescriptor(_ mood: String?) -> String {
-        switch (mood ?? "").lowercased() {
-        case let m where m.contains("calm") || m.contains("neutral") || m.contains("relax"):
-            return "serene diffused studio daylight"
-        case let m where m.contains("happy") || m.contains("excited") || m.contains("warm") || m.contains("upbeat"):
-            return "warm golden hour rim lighting"
-        case let m where m.contains("tense") || m.contains("urgent") || m.contains("angry") || m.contains("focus"):
-            return "crisp high-contrast architectural rim light"
-        case let m where m.contains("sad") || m.contains("reflective"):
-            return "soft misty blue-hour ambient light"
-        default:
-            return "soft directional studio lighting"
-        }
     }
 }
 
@@ -268,6 +285,12 @@ actor LocalImageGenerator {
             .appendingPathComponent("Library/Application Support/yap/vibes/covers", isDirectory: true)
     }
 
+    /// Home `B. Horizon` daily cover PNG cache (`~/Library/Application Support/yap/home/covers/`).
+    static var homeCoversDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap/home/covers", isDirectory: true)
+    }
+
     /// Required relative paths inside a valid `FLUX.2-Klein-4B-4bit` directory.
     static let requiredRelativeFiles: [String] = [
         "tokenizer/tokenizer.json",
@@ -302,6 +325,34 @@ actor LocalImageGenerator {
         activityLock.lock()
         activeGenerations = max(0, activeGenerations + delta)
         activityLock.unlock()
+    }
+
+    /// Cover cache schema version (`v2` cleanly regenerates old `v0.1.44` beige/slab covers).
+    static let coverCacheVersion = "v2"
+
+    private static let hotkeyActivityLock = NSLock()
+    private nonisolated(unsafe) static var _lastDictationHotkeyAt: Date = .distantPast
+    private nonisolated(unsafe) static var _isDictationHotkeyHeld = false
+
+    nonisolated static func recordDictationHotkeyActivity(held: Bool, at date: Date = Date()) {
+        hotkeyActivityLock.lock()
+        _lastDictationHotkeyAt = date
+        _isDictationHotkeyHeld = held
+        hotkeyActivityLock.unlock()
+    }
+
+    nonisolated static func secondsSinceLastDictationHotkey(now: Date = Date()) -> TimeInterval {
+        hotkeyActivityLock.lock()
+        let last = _lastDictationHotkeyAt
+        hotkeyActivityLock.unlock()
+        return max(0, now.timeIntervalSince(last))
+    }
+
+    nonisolated static var isDictationHotkeyCurrentlyHeld: Bool {
+        hotkeyActivityLock.lock()
+        let held = _isDictationHotkeyHeld
+        hotkeyActivityLock.unlock()
+        return held
     }
 
     // MARK: - Static Model Cache Discovery (Safe from Any Thread)
@@ -381,21 +432,21 @@ actor LocalImageGenerator {
         return total > 0 ? total : nil
     }
 
-    // MARK: - Cover Cache Path Helpers
+    // MARK: - Cover Cache Path Helpers (v2)
 
-    /// Meeting cover path: `cover.png` right beside `transcript.json`.
+    /// Meeting cover path: `cover-v2.png` right beside `transcript.json` (regenerates old `v0.1.44` covers cleanly).
     nonisolated static func meetingCoverURL(meetingDirectory: URL) -> URL {
-        meetingDirectory.appendingPathComponent("cover.png")
+        meetingDirectory.appendingPathComponent("cover-\(coverCacheVersion).png")
     }
 
     /// Ambient day cover path under `~/Library/Application Support/yap/ambient/covers/`.
     nonisolated static func ambientDayCoverURL(dayKey: String, contentHash: String) -> URL {
-        ambientCoversDirectory.appendingPathComponent("day-\(dayKey)-\(contentHash).png")
+        ambientCoversDirectory.appendingPathComponent("day-\(dayKey)-\(coverCacheVersion)-\(contentHash).png")
     }
 
     /// Voice Vibe cover path under `~/Library/Application Support/yap/vibes/covers/`.
     nonisolated static func vibeCoverURL(identifier: String, contentHash: String) -> URL {
-        vibeCoversDirectory.appendingPathComponent("vibe-\(identifier)-\(contentHash).png")
+        vibeCoversDirectory.appendingPathComponent("vibe-\(identifier)-\(coverCacheVersion)-\(contentHash).png")
     }
 
     nonisolated static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
@@ -414,6 +465,8 @@ actor LocalImageGenerator {
     // MARK: - Single-Flight & Download State
 
     private var activeProcess: Process?
+    private var activeProcessIsBackground = false
+    private var backgroundTasks: [String: Task<GeneratedImageResult, Error>] = [:]
     private var downloadProcess: Process?
     private var downloadTask: Task<Void, Error>?
     private var downloadObservers: [UUID: @Sendable (Double) -> Void] = [:]
@@ -421,6 +474,23 @@ actor LocalImageGenerator {
     private var inFlightByDestination: [String: Task<GeneratedImageResult, Error>] = [:]
     private var gpuBusy = false
     private var gpuWaiters: [CheckedContinuation<Void, Error>] = []
+
+    /// Immediately terminates any in-flight background cover `yap-mlx` render (e.g. Home/Ambient/Meeting)
+    /// when the user presses the dictation hotkey, guaranteeing 0 ms added latency to hotkey → paste.
+    @discardableResult
+    func cancelActiveBackgroundCoverRender() -> Bool {
+        var didCancel = false
+        for (_, task) in backgroundTasks {
+            task.cancel()
+            didCancel = true
+        }
+        backgroundTasks.removeAll()
+        if activeProcessIsBackground, let proc = activeProcess, proc.isRunning {
+            proc.terminate()
+            didCancel = true
+        }
+        return didCancel
+    }
 
     func isDownloading() -> Bool {
         downloadTask != nil
@@ -647,11 +717,18 @@ actor LocalImageGenerator {
                 width: width,
                 height: height,
                 steps: steps,
-                seed: resolvedSeed
+                seed: resolvedSeed,
+                isBackground: backgroundCover
             )
         }
         inFlightByDestination[destKey] = task
-        defer { inFlightByDestination.removeValue(forKey: destKey) }
+        if backgroundCover {
+            backgroundTasks[destKey] = task
+        }
+        defer {
+            inFlightByDestination.removeValue(forKey: destKey)
+            backgroundTasks.removeValue(forKey: destKey)
+        }
         return try await task.value
     }
 
@@ -690,6 +767,152 @@ actor LocalImageGenerator {
             backgroundCover: backgroundCover)
     }
 
+    /// Art-directed, QA-gated cover generation:
+    /// 1. Generates into a staging PNG so the existing cover stays visible until validation passes.
+    /// 2. Evaluates `CoverImageQA` on the 24×24 downsample (< 2 ms).
+    /// 3. On QA failure, retries up to 2× with fresh seed + corrective prompt clause.
+    /// 4. If all attempts fail QA, renders a crisp full-bleed dark gradient fallback PNG so a
+    ///    pale/beige/bordered cube is NEVER cached or shown.
+    /// 5. Atomically commits PNG + palette sidecar + metadata sidecar + recent motif history.
+    func generateCoverWithQA(
+        brief: CoverArtBrief,
+        destinationURL: URL,
+        seed: UInt64,
+        forceRegenerate: Bool = false,
+        backgroundCover: Bool = true,
+        version: Int = 1,
+        recordHistory: Bool = true,
+        minimumChromaFraction: Double? = nil,
+        promptBuilder: ((_ correctiveClause: String?) -> String)? = nil
+    ) async throws -> GeneratedImageResult {
+        if !forceRegenerate,
+           FileManager.default.fileExists(atPath: destinationURL.path),
+           let data = try? Data(contentsOf: destinationURL),
+           !data.isEmpty
+        {
+            return GeneratedImageResult(
+                pngData: data,
+                outputURL: destinationURL,
+                width: Self.defaultWidth,
+                height: Self.defaultHeight,
+                steps: Self.defaultSteps,
+                seed: seed,
+                sanitizedPrompt: promptBuilder?(nil) ?? brief.buildFluxPrompt(),
+                generationSeconds: 0,
+                peakMemoryGB: 0
+            )
+        }
+
+        if backgroundCover {
+            if Self.isDictationHotkeyCurrentlyHeld
+                || Self.secondsSinceLastDictationHotkey() < AmbientDayCoverEvolution.dictationHotkeyCooldownSeconds
+            {
+                throw LocalImageGenerationError.busyRecording
+            }
+        }
+
+        let resolvedChromaFloor: Double = {
+            if let explicit = minimumChromaFraction { return explicit }
+            if brief.motifKey == CoverArtDirector.SpotifyAesthetic.silverHalideNoir.rawValue {
+                return CoverArtDirector.SpotifyAesthetic.silverHalideNoir.qaMinimumChromaFraction
+            }
+            if brief.motifKey == HomeCoverAesthetic.obsidianContours.rawValue {
+                return HomeCoverAesthetic.obsidianContours.qaMinimumChromaFraction
+            }
+            return CoverImageQA.defaultMinimumChromaFraction
+        }()
+
+        let maxAttempts = 3 // 1 initial + up to 2 retries
+        var corrective: String? = nil
+        var acceptedData: Data? = nil
+        var acceptedPrompt = promptBuilder?(nil) ?? brief.buildFluxPrompt()
+        var acceptedSeed = seed
+        var totalGenSeconds = 0.0
+        var peakMem = 0.0
+
+        let stagingURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".staging-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
+
+        for attempt in 0..<maxAttempts {
+            let attemptSeed = seed &+ UInt64(attempt) &* 7_919
+            let attemptPrompt = promptBuilder?(corrective) ?? brief.buildFluxPrompt(correctiveClause: corrective)
+            let result = try await generate(
+                prompt: attemptPrompt,
+                outputURL: stagingURL,
+                width: Self.defaultWidth,
+                height: Self.defaultHeight,
+                steps: Self.defaultSteps,
+                seed: attemptSeed,
+                backgroundCover: backgroundCover
+            )
+            totalGenSeconds += result.generationSeconds
+            peakMem = max(peakMem, result.peakMemoryGB)
+
+            if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor), qa.passed {
+                acceptedData = result.pngData
+                acceptedPrompt = result.sanitizedPrompt
+                acceptedSeed = attemptSeed
+                break
+            } else if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor) {
+                let reasons = qa.failures.map(\.rawValue).joined(separator: ",")
+                Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [\(reasons)] -> retrying")
+                corrective = CoverImageQA.correctiveClause(for: qa.failures)
+            }
+        }
+
+        // Fallback to a lush dark gradient PNG built from the brief's palette if all 3 attempts failed QA.
+        let finalData: Data
+        if let acceptedData {
+            finalData = acceptedData
+        } else if let gradientPNG = CoverImageQA.renderFallbackGradientPNG(paletteNames: brief.palette) {
+            Log.info("flux2-klein QA fallback: committing rich gradient tile for \(destinationURL.lastPathComponent)")
+            finalData = gradientPNG
+        } else {
+            throw LocalImageGenerationError.generationFailed("All QA attempts failed and fallback gradient could not render.")
+        }
+
+        try FileManager.default.createDirectory(
+            at: destinationURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try finalData.write(to: destinationURL, options: .atomic)
+
+        let extractedPalette = CoverColorPalette.extractAndCache(forImageAt: destinationURL, pngData: finalData)
+        let resolvedHue = extractedPalette?.dominantHueDegrees ?? brief.dominantHue
+        CoverImageMetadata.save(
+            CoverImageMetadata(
+                line: brief.line,
+                motifKey: brief.motifKey,
+                dominantHue: resolvedHue,
+                paletteNames: brief.palette,
+                updatedAt: Date(),
+                version: version
+            ),
+            forImageAt: destinationURL
+        )
+        if recordHistory {
+            RecentCoverHistory.shared.record(motif: brief.motifKey, hue: resolvedHue)
+        }
+
+        let savedPath = destinationURL.standardizedFileURL.path
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.coverPaletteDidChangeNotification, object: savedPath)
+        }
+
+        return GeneratedImageResult(
+            pngData: finalData,
+            outputURL: destinationURL,
+            width: Self.defaultWidth,
+            height: Self.defaultHeight,
+            steps: Self.defaultSteps,
+            seed: acceptedSeed,
+            sanitizedPrompt: acceptedPrompt,
+            generationSeconds: totalGenSeconds,
+            peakMemoryGB: peakMem
+        )
+    }
+
     private func acquireGPUSlot() async throws {
         if !gpuBusy {
             gpuBusy = true
@@ -717,7 +940,8 @@ actor LocalImageGenerator {
         width: Int,
         height: Int,
         steps: Int,
-        seed: UInt64
+        seed: UInt64,
+        isBackground: Bool = false
     ) async throws -> GeneratedImageResult {
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
@@ -741,7 +965,11 @@ actor LocalImageGenerator {
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
         activeProcess = proc
-        defer { activeProcess = nil }
+        activeProcessIsBackground = isBackground
+        defer {
+            activeProcess = nil
+            activeProcessIsBackground = false
+        }
 
         let activityToken = ResourceUsageMonitor.shared.beginActivity(.imageGen)
         let start = CFAbsoluteTimeGetCurrent()
@@ -1003,6 +1231,89 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
     /// SwiftUI adaptive accent color guaranteed legible in dark & light mode.
     func accentColor(for scheme: ColorScheme) -> Color {
         clampedAccentRGB(isDark: scheme == .dark).swiftUIColor
+    }
+
+    /// Secondary accent color (for scrubber cue ticks and mood bar second stop), clamped for legibility.
+    func secondaryAccentColor(for scheme: ColorScheme) -> Color {
+        let isDark = scheme == .dark
+        let (h, s, l) = secondary.hsl
+        let sat = max(0.38, min(0.84, s))
+        let lig = isDark ? max(0.58, min(0.76, l)) : max(0.28, min(0.46, l))
+        return RGBColor.fromHSL(h: h, s: sat, l: lig).swiftUIColor
+    }
+
+    /// Dominant hue in degrees `[0, 360)`.
+    var dominantHueDegrees: Double {
+        let (h, s, _) = dominant.hsl
+        if s >= 0.12 { return h * 360.0 }
+        return accent.hsl.h * 360.0
+    }
+
+    /// Shortest angular distance between two hues in degrees `[0, 180]`.
+    static func hueDistanceDegrees(_ a: Double, _ b: Double) -> Double {
+        let diff = abs((a - b).truncatingRemainder(dividingBy: 360.0))
+        return min(diff, 360.0 - diff)
+    }
+
+    /// Yap caret orange hue (`#FF5A1F` ≈ `16°`). Speaker lanes for other speakers avoid being within 25° of this.
+    static let yapOrangeHueDegrees: Double = 16.0
+
+    /// Meeting multitrack speaker lane color for non-"You" speakers (`slot = 0, 1, 2, ...`):
+    /// uses cover primary, then secondary, then accent, clamped to lightness `0.42–0.60` so white waveforms
+    /// keep `>= 4.5:1`. If a hue falls within `25°` of Yap orange, rotates to the next cover hue (or offsets safely).
+    func speakerLaneColor(slot: Int, scheme: ColorScheme) -> Color {
+        let ordered = [dominant, secondary, accent]
+        let startIdx = abs(slot) % ordered.count
+
+        func isNearYapOrange(_ rgb: RGBColor) -> Bool {
+            let (h, s, _) = rgb.hsl
+            guard s >= 0.14 else { return false }
+            return Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0
+        }
+
+        var chosen = ordered[startIdx]
+        if isNearYapOrange(chosen) {
+            if let alt = (1..<ordered.count).lazy.map({ ordered[(startIdx + $0) % ordered.count] }).first(where: { !isNearYapOrange($0) }) {
+                chosen = alt
+            } else {
+                // All cover stops are orange-family: shift cool cleanly past 25° away from Yap orange.
+                let (h, s, l) = chosen.hsl
+                chosen = RGBColor.fromHSL(h: h + 0.52, s: max(0.45, s), l: l)
+            }
+        }
+
+        // For 4th+ speakers, rotate hue modestly so additional speakers remain distinct.
+        let extraGroup = slot / ordered.count
+        var (h, s, l) = chosen.hsl
+        if extraGroup > 0 {
+            h = (h + Double(extraGroup) * 0.22).truncatingRemainder(dividingBy: 1.0)
+            if Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0 {
+                h = (h + 0.18).truncatingRemainder(dividingBy: 1.0)
+            }
+        }
+        let clampedS = max(0.42, min(0.78, s < 0.12 ? 0.48 : s))
+        let clampedL = scheme == .dark ? max(0.42, min(0.56, l)) : max(0.38, min(0.52, l))
+        return RGBColor.fromHSL(h: h, s: clampedS, l: clampedL).swiftUIColor
+    }
+
+    /// Play/pause glyph color inside the cover-accent play button: accent's 12% lightness shade
+    /// (ensures crisp high contrast on bright cover accents, per Fable 5.2 spec).
+    func playGlyphColor(for scheme: ColorScheme) -> Color {
+        let accentRGB = clampedAccentRGB(isDark: scheme == .dark)
+        if scheme == .dark {
+            let (h, s, _) = accentRGB.hsl
+            return RGBColor.fromHSL(h: h, s: min(0.65, s), l: 0.12).swiftUIColor
+        } else {
+            return .white
+        }
+    }
+
+    /// Deterministic fallback palette derived from palette hue names (used before a cover PNG renders).
+    static func fromPaletteNames(_ names: [String]) -> CoverColorPalette {
+        let primary = CoverArtDirector.rgb(forColorName: names.first ?? "sapphire")
+        let secondary = CoverArtDirector.rgb(forColorName: names.dropFirst().first ?? "cyan")
+        let accent = CoverArtDirector.rgb(forColorName: names.last ?? "amber")
+        return CoverColorPalette(dominant: primary, secondary: secondary, accent: accent)
     }
 
     /// Soft 3-stop atmospheric wash colors (dominant top → secondary mid → clear fade) for Apple Music–style backdrops.

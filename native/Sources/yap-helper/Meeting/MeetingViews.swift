@@ -258,8 +258,14 @@ struct HomeNotetakerView: View {
     /// Background-computed SQLite FTS5 + transcript search matches so `body` never does synchronous DB/disk I/O.
     @State private var librarySearchResults: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = []
     @State private var librarySearchCompletedQuery: String = ""
-    /// Adaptive 3-stop palette extracted from the active meeting's `cover.png` for Apple Music–style tinting.
+    /// Adaptive 3-stop palette & cover state for the active meeting's `cover-v2.png`.
     @State private var activeMeetingCoverPalette: CoverColorPalette? = nil
+    @State private var activeMeetingCoverImage: NSImage? = nil
+    @State private var activeMeetingCoverPath: String? = nil
+    @State private var activeMeetingCoverCaption: String = ""
+    @State private var activeMeetingCoverRevision = 0
+    @State private var isGeneratingMeetingCover = false
+    @State private var showMeetingCoverPopover = false
 
     var body: some View {
         canvasWithMeetingAlerts
@@ -690,7 +696,7 @@ struct HomeNotetakerView: View {
                 .padding(.bottom, 6)
 
                 ScrollView {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: 0) {
                         if matchedSessions.isEmpty {
                             Text("No meetings match “\(libQuery)”.")
                                 .font(.system(size: 12))
@@ -700,31 +706,52 @@ struct HomeNotetakerView: View {
                             let dayGroups = groupSessionsByDay(savedSessions)
                             if dayGroups.count > 1 {
                                 ForEach(dayGroups, id: \.dayKey) { group in
-                                    HStack(spacing: 6) {
+                                    HStack(spacing: 7) {
                                         Text(group.label)
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(Color.primary.opacity(0.8))
                                         Text("\(group.sessions.count)")
-                                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                            .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundStyle(.tertiary)
                                         Spacer()
                                     }
                                     .padding(.horizontal, 10)
-                                    .padding(.top, group.dayKey == dayGroups.first?.dayKey ? 2 : 10)
-                                    .padding(.bottom, 2)
+                                    .padding(.top, group.dayKey == dayGroups.first?.dayKey ? 6 : 16)
+                                    .padding(.bottom, 6)
 
-                                    ForEach(group.sessions, id: \.id) { session in
-                                        meetingLibraryRow(session, match: nil, query: "")
+                                    ForEach(Array(group.sessions.enumerated()), id: \.element.id) { idx, session in
+                                        let prevId = idx > 0 ? group.sessions[idx - 1].id : nil
+                                        meetingLibraryRow(
+                                            session,
+                                            match: nil,
+                                            query: "",
+                                            showTopDivider: idx > 0,
+                                            previousSessionId: prevId
+                                        )
                                     }
                                 }
                             } else {
-                                ForEach(matchedSessions, id: \.session.id) { item in
-                                    meetingLibraryRow(item.session, match: item.match, query: libQuery)
+                                ForEach(Array(matchedSessions.enumerated()), id: \.element.session.id) { idx, item in
+                                    let prevId = idx > 0 ? matchedSessions[idx - 1].session.id : nil
+                                    meetingLibraryRow(
+                                        item.session,
+                                        match: item.match,
+                                        query: libQuery,
+                                        showTopDivider: idx > 0,
+                                        previousSessionId: prevId
+                                    )
                                 }
                             }
                         } else {
-                            ForEach(matchedSessions, id: \.session.id) { item in
-                                meetingLibraryRow(item.session, match: item.match, query: libQuery)
+                            ForEach(Array(matchedSessions.enumerated()), id: \.element.session.id) { idx, item in
+                                let prevId = idx > 0 ? matchedSessions[idx - 1].session.id : nil
+                                meetingLibraryRow(
+                                    item.session,
+                                    match: item.match,
+                                    query: libQuery,
+                                    showTopDivider: idx > 0,
+                                    previousSessionId: prevId
+                                )
                             }
                         }
                     }
@@ -1132,164 +1159,180 @@ struct HomeNotetakerView: View {
     private func meetingLibraryRow(
         _ session: MeetingSessionRecord,
         match: MeetingStore.SearchMatch? = nil,
-        query: String = ""
+        query: String = "",
+        showTopDivider: Bool = false,
+        previousSessionId: String? = nil
     ) -> some View {
         let hovered = hoveredMeetingId == session.id
+        let previousHovered = previousSessionId != nil && hoveredMeetingId == previousSessionId
         let isEligibleForCombine = session.status == .completed
         let isSelectedForCombine = isCombiningMeetings && selectedCombineIds.contains(session.id)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let prevSelectedForCombine = isCombiningMeetings && (previousSessionId.map { selectedCombineIds.contains($0) } ?? false)
+        let showArtColumn = store.config.meetingAlbumArtEnabled
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         let stamp = MeetingFormatting.shortDateTime(session.createdAt)
-        let rowCoverURL: URL? = (store.config.meetingAlbumArtEnabled && !session.directoryPath.isEmpty)
+        let rowCoverURL: URL? = (showArtColumn && !session.directoryPath.isEmpty)
             ? LocalImageGenerator.meetingCoverURL(meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true))
             : nil
-        let rowHasCover = rowCoverURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        let rowPalette: CoverColorPalette? = rowHasCover ? rowCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) } : nil
-        return Button {
-            if isCombiningMeetings {
-                guard isEligibleForCombine else { return }
-                if selectedCombineIds.contains(session.id) {
-                    selectedCombineIds.remove(session.id)
-                } else {
-                    selectedCombineIds.insert(session.id)
-                }
-            } else {
-                openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
+        let rowImage: NSImage? = rowCoverURL.flatMap { LocalImageGenerator.loadCachedImage(at: $0) }
+        let rowPalette: CoverColorPalette? = rowImage != nil ? rowCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) } : nil
+        let fallbackGradient = CoverFallbackGradient.colors(forMeetingTitle: session.title, id: session.id)
+        let hoverPrimary: Color = rowPalette.map {
+            $0.clampedWashRGB($0.dominant, isDark: scheme == .dark).swiftUIColor
+        } ?? fallbackGradient.0
+        let shouldDrawDivider = showTopDivider && !hovered && !previousHovered && !isSelectedForCombine && !prevSelectedForCombine
+
+        return VStack(spacing: 0) {
+            if showTopDivider {
+                Rectangle()
+                    .fill(shouldDrawDivider ? Surface.faintHairline(scheme) : Color.clear)
+                    .frame(height: 0.5)
+                    .padding(.leading, showArtColumn ? (isCombiningMeetings ? 96 : 69) : 10)
+                    .padding(.trailing, 10)
+                    .animation(.easeOut(duration: 0.15), value: shouldDrawDivider)
             }
-        } label: {
-            HStack(spacing: 10) {
+
+            Button {
                 if isCombiningMeetings {
-                    Image(systemName: isSelectedForCombine ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(isSelectedForCombine ? Palette.accent : .secondary.opacity(0.6))
-                        .frame(width: 20, height: 20)
-                }
-
-                if let coverURL = rowCoverURL, rowHasCover {
-                    SquareAlbumArtCover(
-                        destinationURL: coverURL,
-                        prompt: Flux2PromptSanitizer.promptForMeeting(title: session.title, summary: session.previewText),
-                        seed: Flux2PromptSanitizer.stableSeed(from: ["meeting", session.id]),
-                        enabled: store.config.meetingAlbumArtEnabled,
-                        size: 38,
-                        cornerRadius: 7,
-                        allowAutoGenerate: false,
-                        allowRegenerateButton: false
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 6) {
-                        if session.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(Palette.accent)
-                                .help("Pinned — audio is protected from automatic disk cleanup")
-                        }
-                        Text(session.title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if session.isAmbient {
-                            statusPill("Ambient", color: .secondary)
-                        }
-                        if session.status == .finalizing {
-                            statusPill("Finalizing", color: Palette.accent)
-                        } else if session.status == .interrupted {
-                            statusPill("Recover", color: .orange)
-                        } else if let badge = match?.badge {
-                            statusPill(badge, color: Palette.accent)
-                        }
+                    guard isEligibleForCombine else { return }
+                    if selectedCombineIds.contains(session.id) {
+                        selectedCombineIds.remove(session.id)
+                    } else {
+                        selectedCombineIds.insert(session.id)
                     }
-                    HStack(spacing: 5) {
-                        if !stamp.isEmpty {
-                            Text(stamp)
-                            Text("·")
-                        }
-                        Text(MeetingFormatting.clock(session.durationSeconds))
-                            .monospacedDigit()
-                        Text("·")
-                        if !session.speakerNames.isEmpty {
-                            Text(session.speakerNames.prefix(3).joined(separator: ", "))
-                        } else {
-                            Text("\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")")
-                        }
-                        if session.wordCount > 0 {
-                            Text("·")
-                            Text("\(session.wordCount) words")
-                        }
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                    if let snippet = match?.snippet, !snippet.isEmpty {
-                        Text(snippet)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary.opacity(0.9))
-                            .lineLimit(1)
-                    }
+                } else {
+                    openMeeting(session.id, initialSearchQuery: match?.snippet != nil ? query : "")
                 }
-
-                Spacer(minLength: 4)
-
-                if session.isCollaborative {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Palette.accent)
-                            .frame(width: 5, height: 5)
-                        Text(session.collabParticipantCount > 1
-                            ? "\(session.collabParticipantCount) Yappers"
-                            : "Room")
-                            .font(.system(size: 10, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
+            } label: {
+                HStack(spacing: 13) {
+                    if isCombiningMeetings {
+                        Image(systemName: isSelectedForCombine ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isSelectedForCombine ? Palette.accent : .secondary.opacity(0.6))
+                            .frame(width: 20, height: 20)
                     }
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(Surface.control(scheme)))
-                    .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
-                    .help("Collaborative multi-Mac room meeting")
-                }
 
-                if !isCombiningMeetings {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .opacity(hovered ? 1 : 0.45)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                ZStack {
-                    shape.fill(
-                        isSelectedForCombine
-                            ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
-                            : (hovered ? Surface.wash(scheme) : Color.clear)
-                    )
-                    if let rowPalette, !isSelectedForCombine {
-                        CoverPaletteBackdropWash(
+                    if showArtColumn {
+                        FramelessAlbumSleeve(
+                            image: rowImage,
                             palette: rowPalette,
-                            cornerRadius: 8,
-                            intensity: hovered ? 0.95 : 0.55
+                            fallbackColors: fallbackGradient,
+                            size: 46,
+                            cornerRadius: 7,
+                            glowStyle: .crispThumb
                         )
                     }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            if session.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(Palette.accent)
+                                    .help("Pinned — audio is protected from automatic disk cleanup")
+                            }
+                            Text(session.title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if session.isAmbient {
+                                statusPill("Ambient", color: .secondary)
+                            }
+                            if session.status == .finalizing {
+                                statusPill("Finalizing", color: Palette.accent)
+                            } else if session.status == .interrupted {
+                                statusPill("Recover", color: .orange)
+                            } else if let badge = match?.badge {
+                                statusPill(badge, color: Palette.accent)
+                            }
+                        }
+                        let speakerMeta = !session.speakerNames.isEmpty
+                            ? session.speakerNames.prefix(3).joined(separator: ", ")
+                            : "\(session.speakerCount) \(session.speakerCount == 1 ? "speaker" : "speakers")"
+                        let metaParts: [String] = [
+                            stamp.isEmpty ? nil : stamp,
+                            MeetingFormatting.clock(session.durationSeconds),
+                            speakerMeta,
+                            session.wordCount > 0 ? "\(session.wordCount) words" : nil,
+                        ].compactMap { $0 }
+                        Text(metaParts.joined(separator: " · "))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if let snippet = match?.snippet, !snippet.isEmpty {
+                            Text(snippet)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary.opacity(0.9))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if session.isCollaborative {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Palette.accent)
+                                .frame(width: 5, height: 5)
+                            Text(session.collabParticipantCount > 1
+                                ? "\(session.collabParticipantCount) Yappers"
+                                : "Room")
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.primary.opacity(0.85))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 20)
+                        .background(Capsule().fill(Surface.control(scheme)))
+                        .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+                        .help("Collaborative multi-Mac room meeting")
+                    }
+
+                    if !isCombiningMeetings {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.primary.opacity(hovered ? 0.55 : 0.22))
+                    }
                 }
-            )
-            .overlay(
-                shape.strokeBorder(
-                    isSelectedForCombine
-                        ? Palette.accent.opacity(0.45)
-                        : (rowPalette != nil
-                            ? rowPalette!.hairlineColor(for: scheme).opacity(hovered ? 1.0 : 0.6)
-                            : (hovered ? Surface.faintHairline(scheme) : Color.clear)),
-                    lineWidth: isSelectedForCombine ? 0.75 : 0.6
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: 58)
+                .background {
+                    if isSelectedForCombine {
+                        shape.fill(Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08))
+                    } else if hovered {
+                        ZStack {
+                            shape.fill(scheme == .dark ? Color.white.opacity(0.032) : Color.black.opacity(0.024))
+                            shape.fill(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: hoverPrimary.opacity(scheme == .dark ? 0.12 : 0.09), location: 0.0),
+                                        .init(color: hoverPrimary.opacity(scheme == .dark ? 0.04 : 0.025), location: 0.34),
+                                        .init(color: Color.clear, location: 0.55),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                        }
+                    }
+                }
+                .overlay(
+                    shape.strokeBorder(
+                        isSelectedForCombine
+                            ? Palette.accent.opacity(0.45)
+                            : (hovered ? Surface.hairline(scheme).opacity(0.75) : Color.clear),
+                        lineWidth: isSelectedForCombine ? 0.75 : 0.5
+                    )
                 )
-            )
-            .opacity(isCombiningMeetings && !isEligibleForCombine ? 0.45 : 1)
-            .contentShape(shape)
+                .animation(.easeOut(duration: 0.15), value: hovered)
+                .opacity(isCombiningMeetings && !isEligibleForCombine ? 0.45 : 1)
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         }
-        .buttonStyle(.plain)
-        .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         .contextMenu {
             if session.status != .recording && session.status != .finalizing {
                 Button(session.isPinned ? "Unpin Meeting" : "Pin Meeting (Keep Audio Forever)") {
@@ -1719,10 +1762,16 @@ struct HomeNotetakerView: View {
 
     private func meetingDetailCanvas(_ doc: MeetingTranscriptDocument) -> some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(doc.speakerSuggestions?.count ?? 0)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")"
+        let previewCoverURL = store.previewMeetingCoverURL
+        let resolvedDetailPalette: CoverColorPalette? = activeMeetingCoverPalette
+            ?? previewCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) }
+            ?? (store.config.meetingAlbumArtEnabled
+                ? CoverColorPalette.loadOrExtract(forImageAt: LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)))
+                : nil)
+        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(doc.speakerSuggestions?.count ?? 0)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")|\(resolvedDetailPalette?.dominant.hex ?? "")"
         let layout = transcriptCache.key == layoutKey
             ? transcriptCache
-            : buildTranscriptLayout(doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: layoutKey)
+            : buildTranscriptLayout(doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: layoutKey, palette: resolvedDetailPalette)
         let filteredSegments = layout.filteredSegments
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -1855,56 +1904,82 @@ struct HomeNotetakerView: View {
             .padding(.top, windowChrome == nil ? 12 : 0)
             .padding(.bottom, windowChrome == nil ? 6 : 2)
 
-            // Title (click text to rename inline) + Date & Metadata (+ optional 512×512 square cover art)
-            HStack(alignment: .center, spacing: 12) {
-                if store.config.meetingAlbumArtEnabled && LocalImageGenerator.isCached {
-                    let meetingDir = MeetingStore.sessionDirectory(id: doc.id)
-                    let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: meetingDir)
-                    let sampleSummary = doc.segments.prefix(6).map(\.text).joined(separator: " ")
-                    let emotions = doc.segments.compactMap(\.emotion)
-                    let dominantMood = Dictionary(grouping: emotions, by: { $0 })
-                        .max(by: { $0.value.count < $1.value.count })?.key
-                    let artPrompt = Flux2PromptSanitizer.promptForMeeting(
-                        title: doc.title,
-                        summary: String(sampleSummary.prefix(240)),
-                        mood: dominantMood
-                    )
-                    let artSeed = Flux2PromptSanitizer.stableSeed(from: ["meeting", doc.id, doc.title])
-                    SquareAlbumArtCover(
-                        destinationURL: coverURL,
-                        prompt: artPrompt,
-                        seed: artSeed,
-                        enabled: store.config.meetingAlbumArtEnabled,
-                        size: 56,
-                        cornerRadius: 9,
-                        allowAutoGenerate: true,
-                        allowRegenerateButton: true,
-                        onPaletteResolved: { resolved in
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                activeMeetingCoverPalette = resolved
+            // Hero: 92×92 frameless sleeve + 22 pt title + metadata + speaker & mood readout
+            let previewCoverURL = store.previewMeetingCoverURL
+            let meetingCoverURL = previewCoverURL ?? LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: doc.id))
+            let syncPreviewImg: NSImage? = previewCoverURL.flatMap { LocalImageGenerator.loadCachedImage(at: $0) }
+            let syncPreviewPalette: CoverColorPalette? = previewCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) }
+            let resolvedCoverImage = activeMeetingCoverImage ?? syncPreviewImg ?? (
+                store.config.meetingAlbumArtEnabled ? LocalImageGenerator.loadCachedImage(at: meetingCoverURL) : nil
+            )
+            let resolvedCoverPalette = activeMeetingCoverPalette ?? syncPreviewPalette ?? (
+                resolvedCoverImage != nil ? CoverColorPalette.loadOrExtract(forImageAt: meetingCoverURL) : nil
+            )
+            let showDetailSleeve = store.config.meetingAlbumArtEnabled
+                && (resolvedCoverImage != nil || LocalImageGenerator.isCached || previewCoverURL != nil)
+            let meetingFallbackColors = CoverFallbackGradient.colors(forMeetingTitle: doc.title, id: doc.id)
+            let moodReadout = meetingMoodReadout(for: doc)
+            let coverAccent = resolvedCoverPalette?.accentColor(for: scheme) ?? Palette.accent
+
+            HStack(alignment: .center, spacing: 18) {
+                if showDetailSleeve {
+                    Button {
+                        showMeetingCoverPopover.toggle()
+                    } label: {
+                        FramelessAlbumSleeve(
+                            image: resolvedCoverImage,
+                            palette: resolvedCoverPalette,
+                            fallbackColors: meetingFallbackColors,
+                            size: 92,
+                            cornerRadius: 10,
+                            glowStyle: .heroMedium,
+                            isGenerating: isGeneratingMeetingCover,
+                            showHoverRegenerate: previewCoverURL == nil,
+                            imageRevision: activeMeetingCoverRevision,
+                            onRegenerate: {
+                                Task { await loadOrGenerateMeetingCover(for: doc, force: true) }
                             }
-                        }
-                    )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to inspect or save cover art")
+                    .accessibilityLabel("Meeting cover art for \(doc.title)")
+                    .popover(isPresented: $showMeetingCoverPopover, arrowEdge: .bottom) {
+                        CoverArtPopover(
+                            image: resolvedCoverImage,
+                            fallbackColors: meetingFallbackColors,
+                            captionLine: activeMeetingCoverCaption.isEmpty
+                                ? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+                                : activeMeetingCoverCaption,
+                            accentColor: coverAccent,
+                            suggestedSaveName: "yap-meeting-\(doc.id).png",
+                            isRegenerating: isGeneratingMeetingCover,
+                            canRegenerate: LocalImageGenerator.isCached && previewCoverURL == nil,
+                            onRegenerate: {
+                                Task { await loadOrGenerateMeetingCover(for: doc, force: true) }
+                            }
+                        )
+                    }
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 0) {
                     if editingTitle {
                         HStack(spacing: 6) {
                             TextField("Meeting title", text: $draftTitle)
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 14.5, weight: .semibold))
+                                .font(.system(size: 20, weight: .semibold))
                                 .focused($titleFieldFocused)
                                 .onSubmit { commitTitleRename(docId: doc.id) }
                                 .onExitCommand { editingTitle = false }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .fill(Surface.control(scheme))
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder((activeMeetingCoverPalette?.accentColor(for: scheme) ?? Palette.accent).opacity(0.6), lineWidth: 0.75)
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(coverAccent.opacity(0.6), lineWidth: 0.75)
                                 )
                             Button("Save") { commitTitleRename(docId: doc.id) }
                                 .buttonStyle(ChipButtonStyle(selected: true))
@@ -1917,13 +1992,14 @@ struct HomeNotetakerView: View {
                             editingTitle = true
                             titleFieldFocused = true
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 8) {
                                 Text(doc.title)
-                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .tracking(-0.44)
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Image(systemName: "pencil")
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(.tertiary)
                             }
                             .contentShape(Rectangle())
@@ -1939,38 +2015,59 @@ struct HomeNotetakerView: View {
                             + "\(doc.speakers.count) \(doc.speakers.count == 1 ? "speaker" : "speakers") · "
                             + "\(doc.metrics.wordCount) words"
                     )
-                    .font(.system(size: 10.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(Color.primary.opacity(0.74))
                     .lineLimit(1)
+                    .padding(.top, 7)
+
+                    // Speaker legend (matching exact multitrack lane colors) + mood readout
+                    if !doc.speakers.isEmpty || !moodReadout.isEmpty {
+                        HStack(spacing: 12) {
+                            ForEach(Array(doc.speakers.prefix(4).enumerated()), id: \.element.id) { idx, spk in
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(meetingDetailSpeakerColor(
+                                            for: doc,
+                                            speaker: spk,
+                                            index: idx,
+                                            palette: resolvedCoverPalette
+                                        ))
+                                        .frame(width: 6, height: 6)
+                                    Text(doc.resolvedLabel(for: spk.id))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.primary.opacity(0.92))
+                                        .lineLimit(1)
+                                }
+                            }
+                            if doc.speakers.count > 4 {
+                                Text("+\(doc.speakers.count - 4)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !moodReadout.isEmpty {
+                                if !doc.speakers.isEmpty {
+                                    Rectangle()
+                                        .fill(Surface.hairline(scheme))
+                                        .frame(width: 1, height: 11)
+                                }
+                                Text(moodReadout)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(coverAccent)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.top, 11)
+                    }
                 }
 
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
+            .padding(.top, 6)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 18)
             }
-            .background(
-                CoverPaletteBackdropWash(palette: activeMeetingCoverPalette)
-            )
-            .overlay(alignment: .bottom) {
-                if let palette = activeMeetingCoverPalette {
-                    Rectangle()
-                        .fill(palette.hairlineColor(for: scheme))
-                        .frame(height: 0.75)
-                        .transition(.opacity)
-                }
-            }
-            .animation(.easeInOut(duration: 0.35), value: activeMeetingCoverPalette)
-            .onChange(of: doc.id, initial: true) { _, newId in
-                guard store.config.meetingAlbumArtEnabled else {
-                    activeMeetingCoverPalette = nil
-                    return
-                }
-                let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: newId))
-                let loaded = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    activeMeetingCoverPalette = loaded
-                }
+            .task(id: "\(doc.id)|\(doc.title)|\(store.config.meetingAlbumArtEnabled)") {
+                await loadOrGenerateMeetingCover(for: doc, force: false)
             }
 
             if store.finalizingMeetingIds.contains(doc.id) {
@@ -2007,6 +2104,15 @@ struct HomeNotetakerView: View {
             }
 
             if sideBySideNotesActive || detailPane == .transcript {
+                let effectivePaletteForDeck: CoverColorPalette? = {
+                    if let pal = activeMeetingCoverPalette { return pal }
+                    if let pURL = store.previewMeetingCoverURL {
+                        return CoverColorPalette.loadOrExtract(forImageAt: pURL)
+                    }
+                    guard store.config.meetingAlbumArtEnabled else { return nil }
+                    let cURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: doc.id))
+                    return CoverColorPalette.loadOrExtract(forImageAt: cURL)
+                }()
                 // Native SwiftUI Multitrack Timeline with real audio RMS waveforms, interactive
                 // playhead scrubbing, and per-speaker Solo (S) & rename/profile controls.
                 MeetingMultitrackTimeline(
@@ -2025,7 +2131,7 @@ struct HomeNotetakerView: View {
                         revealTranscriptTurn(at: time, in: layout.timelineIndex)
                     },
                     colorForSpeaker: { spk, idx in
-                        speakerColor(forLabel: doc.resolvedLabel(for: spk.id), fallbackIndex: idx, isYou: spk.isYou)
+                        meetingDetailSpeakerColor(for: doc, speaker: spk, index: idx, palette: effectivePaletteForDeck)
                     },
                     onRenameSpeaker: { speakerId, label in
                         editingSpeakerId = speakerId
@@ -2041,10 +2147,11 @@ struct HomeNotetakerView: View {
                     onOpenSpeakerProfile: { profile in
                         openSpeakerProfile(profile, returnToMeetingId: doc.id)
                     },
-                    accentOverride: activeMeetingCoverPalette?.accentColor(for: scheme),
-                    paletteBorderOverride: activeMeetingCoverPalette?.hairlineColor(for: scheme)
+                    coverPalette: effectivePaletteForDeck,
+                    accentOverride: effectivePaletteForDeck?.accentColor(for: scheme),
+                    paletteBorderOverride: effectivePaletteForDeck?.hairlineColor(for: scheme)
                 )
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 13)
                 .padding(.bottom, 8)
 
                 // Inline speaker rename + saved-speaker autocomplete dropdown when editing a speaker.
@@ -2333,6 +2440,198 @@ struct HomeNotetakerView: View {
                     placeholder: "Add notes, decisions, or action items for this meeting…"
                 )
             }
+        }
+        .background(alignment: .top) {
+            let previewURL = store.previewMeetingCoverURL
+            let diskURL = store.config.meetingAlbumArtEnabled
+                ? LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: doc.id))
+                : nil
+            let resolvedPath: String? = activeMeetingCoverPath
+                ?? previewURL?.standardizedFileURL.path
+                ?? (diskURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.standardizedFileURL.path : nil })
+            let resolvedPalette: CoverColorPalette? = activeMeetingCoverPalette
+                ?? resolvedPath.flatMap { CoverColorPalette.loadOrExtract(forImageAt: URL(fileURLWithPath: $0)) }
+            if store.config.meetingAlbumArtEnabled, (resolvedPath != nil || resolvedPalette != nil) {
+                AppleMusicCoverBackdrop(
+                    image: activeMeetingCoverImage,
+                    imagePath: resolvedPath,
+                    palette: resolvedPalette,
+                    height: 300,
+                    opacity: 0.62,
+                    revision: activeMeetingCoverRevision
+                )
+            }
+        }
+    }
+
+    // MARK: - Meeting Cover Art Direction & Speaker Lane Tinting
+
+    private func meetingMoodReadout(for doc: MeetingTranscriptDocument) -> String {
+        let emotions = doc.segments.compactMap(\.emotion).map { $0.lowercased() }.filter { !$0.isEmpty }
+        guard !emotions.isEmpty else { return "" }
+        var counts: [String: Int] = [:]
+        for e in emotions {
+            let mapped: String
+            switch e {
+            case "neutral": mapped = "calm"
+            case "happy": mapped = "upbeat"
+            case "angry": mapped = "intense"
+            case "sad": mapped = "reflective"
+            case "surprised": mapped = "curious"
+            default: mapped = e
+            }
+            counts[mapped, default: 0] += 1
+        }
+        let sorted = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        let top = sorted.prefix(2).map(\.key)
+        return top.joined(separator: " · ")
+    }
+
+    /// Resolves speaker lane color in Meeting Detail:
+    /// - `You` ALWAYS stays `Palette.accent` (Yap orange).
+    /// - Other speakers inherit the meeting cover's primary → secondary → accent (clamped to lightness 0.42–0.60,
+    ///   rotating past any hue within 25° of Yap orange), unless the user explicitly saved a custom profile hex.
+    private func meetingDetailSpeakerColor(
+        for doc: MeetingTranscriptDocument,
+        speaker: MeetingSpeaker,
+        index: Int,
+        palette: CoverColorPalette?
+    ) -> Color {
+        if speaker.isYou { return Palette.accent }
+        let label = doc.resolvedLabel(for: speaker.id).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty,
+           let configured = store.speakerProfiles.first(where: { $0.name.caseInsensitiveCompare(label) == .orderedSame })?.colorHex,
+           let custom = MeetingSpeakerPalette.color(fromHex: configured)
+        {
+            return custom
+        }
+        if let palette {
+            let nonYouSlot = doc.speakers.prefix(index).filter { !$0.isYou }.count
+            return palette.speakerLaneColor(slot: nonYouSlot, scheme: scheme)
+        }
+        return speakerColor(forLabel: label, fallbackIndex: index, isYou: false)
+    }
+
+    private func meetingCoverArtInput(for doc: MeetingTranscriptDocument) -> CoverArtInput {
+        let iso = ISO8601DateFormatter()
+        let created = iso.date(from: doc.createdAt) ?? Date()
+        var moodCounts: [String: Double] = [:]
+        for e in doc.segments.compactMap(\.emotion) {
+            let k = e == "neutral" ? "calm" : (e == "happy" ? "upbeat" : (e == "angry" ? "intense" : (e == "sad" ? "reflective" : e.lowercased())))
+            moodCounts[k, default: 0] += 1
+        }
+        if moodCounts.isEmpty {
+            moodCounts = ["focused": 0.65, "calm": 0.35]
+        } else {
+            let sum = max(1.0, moodCounts.values.reduce(0, +))
+            for k in moodCounts.keys { moodCounts[k] = (moodCounts[k] ?? 0) / sum }
+        }
+        let sampleTexts = doc.segments.prefix(6).map { String($0.text.prefix(80)) }.filter { !$0.isEmpty }
+        let topics = ([doc.title] + sampleTexts.prefix(3))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return CoverArtInput(
+            kind: .meeting,
+            id: doc.id,
+            title: doc.title,
+            localTime: CoverArtInput.localTimeString(from: created),
+            durationSeconds: doc.metrics.durationSeconds,
+            speakers: doc.speakers.count,
+            words: doc.metrics.wordCount,
+            mood: moodCounts,
+            topics: Array(topics.prefix(4)),
+            recent: RecentCoverHistory.shared.recent()
+        )
+    }
+
+    @MainActor
+    private func loadOrGenerateMeetingCover(for doc: MeetingTranscriptDocument, force: Bool) async {
+        if let previewURL = store.previewMeetingCoverURL {
+            let img = LocalImageGenerator.loadCachedImage(at: previewURL)
+            let pal = CoverColorPalette.loadOrExtract(forImageAt: previewURL)
+            activeMeetingCoverImage = img
+            activeMeetingCoverPath = img != nil ? previewURL.standardizedFileURL.path : nil
+            activeMeetingCoverPalette = pal
+            activeMeetingCoverCaption = CoverImageMetadata.load(forImageAt: previewURL)?.line
+                ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+            return
+        }
+
+        guard store.config.meetingAlbumArtEnabled else {
+            activeMeetingCoverImage = nil
+            activeMeetingCoverPath = nil
+            activeMeetingCoverPalette = nil
+            activeMeetingCoverCaption = ""
+            return
+        }
+
+        let meetingDir = MeetingStore.sessionDirectory(id: doc.id)
+        let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: meetingDir)
+
+        if !force, let cached = LocalImageGenerator.loadCachedImage(at: coverURL) {
+            let pal = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
+            let meta = CoverImageMetadata.load(forImageAt: coverURL)
+            withAnimation(.easeInOut(duration: 0.45)) {
+                activeMeetingCoverImage = cached
+                activeMeetingCoverPath = coverURL.standardizedFileURL.path
+                activeMeetingCoverPalette = pal
+                activeMeetingCoverCaption = meta?.line ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+            }
+            return
+        }
+
+        // Never trigger real GPU generation during off-screen preview renders.
+        guard !doc.id.hasPrefix("preview-"),
+              store.previewAudioState == nil,
+              store.previewTimeline == nil,
+              store.previewTranscriptSearch == nil
+        else {
+            return
+        }
+
+        guard LocalImageGenerator.isCached else {
+            if !force {
+                activeMeetingCoverImage = nil
+                activeMeetingCoverPath = nil
+                activeMeetingCoverPalette = nil
+            }
+            return
+        }
+
+        guard !isGeneratingMeetingCover else { return }
+        isGeneratingMeetingCover = true
+        defer { isGeneratingMeetingCover = false }
+
+        let input = meetingCoverArtInput(for: doc)
+        let brief = await CoverArtDirector.direct(input: input)
+        if Task.isCancelled { return }
+
+        let seed = force
+            ? UInt64.random(in: 1...UInt64(UInt32.max))
+            : Flux2PromptSanitizer.stableSeed(from: ["meeting", LocalImageGenerator.coverCacheVersion, doc.id, doc.title])
+
+        do {
+            let result = try await LocalImageGenerator.shared.generateCoverWithQA(
+                brief: brief,
+                destinationURL: coverURL,
+                seed: seed,
+                forceRegenerate: force,
+                backgroundCover: !force,
+                recordHistory: true
+            )
+            if Task.isCancelled { return }
+            let loadedImg = result.nsImage ?? LocalImageGenerator.loadCachedImage(at: coverURL)
+            let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
+                ?? CoverColorPalette.extract(fromPNGData: result.pngData)
+            withAnimation(.easeInOut(duration: 0.6)) {
+                activeMeetingCoverImage = loadedImg
+                activeMeetingCoverPath = coverURL.standardizedFileURL.path
+                activeMeetingCoverPalette = loadedPalette
+                activeMeetingCoverCaption = brief.line
+                activeMeetingCoverRevision &+= 1
+            }
+        } catch {
+            // Silently keep fallback gradient on deferral/busy; retries on next open or manual Regenerate.
         }
     }
 
@@ -3821,14 +4120,15 @@ struct HomeNotetakerView: View {
         doc: MeetingTranscriptDocument,
         query: String,
         speakerFilter: String?,
-        key: String
+        key: String,
+        palette: CoverColorPalette? = nil
     ) -> TranscriptLayoutCache {
         var metaById: [String: TranscriptSpeakerMeta] = [:]
         metaById.reserveCapacity(doc.speakers.count)
         for (idx, spk) in doc.speakers.enumerated() {
             let label = doc.resolvedLabel(for: spk.id)
             let isUnnamed = !spk.isYou && MeetingSpeaker.isUnnamedLabel(label)
-            let color = speakerColor(forLabel: label, fallbackIndex: idx, isYou: spk.isYou)
+            let color = meetingDetailSpeakerColor(for: doc, speaker: spk, index: idx, palette: palette)
             let profile = store.speakerProfiles.first {
                 $0.name.caseInsensitiveCompare(label) == .orderedSame
             }
@@ -4376,7 +4676,14 @@ struct HomeNotetakerView: View {
         let title = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         editingTitle = false
         guard !title.isEmpty else { return }
+        let oldTitle = store.selectedMeetingDocument?.title
         store.onRenameMeetingTitle?(docId, title)
+        if oldTitle != title, store.config.meetingAlbumArtEnabled, LocalImageGenerator.isCached,
+           var doc = store.selectedMeetingDocument, doc.id == docId
+        {
+            doc.title = title
+            Task { await loadOrGenerateMeetingCover(for: doc, force: true) }
+        }
     }
 
     private func commitLiveTitleRename() {

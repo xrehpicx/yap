@@ -155,6 +155,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// The last quick, clean tap of a hotkey: maybe the first half of a double tap.
     private var lastTap: (hotkey: String, at: Date)?
     private var handsFreeLimitWork: DispatchWorkItem?
+    /// Idle-debounced Home `B. Horizon` daily cover evolution timer + active render handle (cancelled immediately on hotkey press).
+    private var homeCoverEvolutionWork: DispatchWorkItem?
+    private var homeCoverRenderTask: Task<Void, Never>?
     /// Counts takes, so a vocabulary prepared for an old take is not used for a new one.
     private var take = 0
     private var screenVocabulary: ScreenVocabulary? {
@@ -702,6 +705,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onDeleteHistoryEntry = { [weak self] entry in
             History.delete(entry)
             self?.store?.reloadHistory()
+        }
+        store.onRegenerateHomeCover = { [weak self] in
+            self?.regenerateHomeDayCover(manual: true)
+        }
+        store.onStepHomeCoverAesthetic = { [weak self] delta in
+            self?.stepHomeCoverAesthetic(delta: delta)
+        }
+        store.onSelectHomeCoverVersion = { [weak self] version in
+            self?.selectHomeCoverVersion(version)
         }
         store.onEnrollSelfVoiceID = { [weak self] in self?.enrollSelfVoiceID() }
         store.onFinishSelfVoiceID = { [weak self] in
@@ -1548,6 +1560,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             cancelVoiceSampleRecording(message: "Voice sample cancelled — you started dictating.")
         }
         hotkeyDownAt = Date()
+        LocalImageGenerator.recordDictationHotkeyActivity(held: true)
+        // Zero-latency dictation guarantee: pressing the hotkey cancels any pending or in-flight
+        // background Home cover render immediately so live typing never loses a millisecond.
+        homeCoverEvolutionWork?.cancel()
+        homeCoverEvolutionWork = nil
+        homeCoverRenderTask?.cancel()
+        homeCoverRenderTask = nil
+        Task { await LocalImageGenerator.shared.cancelActiveBackgroundCoverRender() }
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free or toggle take.
         if case .recording(_, handsFree: true) = phase {
@@ -1582,6 +1602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func hotkeyUp(_ spec: HotkeySpec) {
+        LocalImageGenerator.recordDictationHotkeyActivity(held: false)
         if case .recording(_, handsFree: true) = phase {
             let shouldStop = pendingHandsFreeStop
             pendingHandsFreeStop = false
@@ -2836,6 +2857,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.lastDictation = LastDictation(text: text, at: Date())
             if config.history { store?.reloadHistory() }
         }
+        // Check Home B. Horizon daily cover evolution after dictation lands (strictly when idle).
+        scheduleHomeDayCoverCheck()
         switch delivery {
         case .copied:
             pendingDeliveryProbeTake = nil
@@ -5407,6 +5430,198 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menuItem.state = showing && store?.selectedTab == tab ? .on : .off
         }
         return true
+    }
+
+    // MARK: - Home Day Cover Evolution (`B. Horizon`)
+
+    /// Computes today's dictation volume, last-60-minute pace, and peak hour directly from `History`
+    /// so evolution works for dictation-only users (Ambient OFF, zero meetings) even when the window is closed.
+    private func computeTodayDictationMetrics(now: Date = Date(), calendar: Calendar = .current) -> (wordsToday: Int, lastHourWords: Int, peakHour: Int?) {
+        let entries = History.entries(limit: 500)
+        let startOfToday = calendar.startOfDay(for: now)
+        let hourCutoff = now.addingTimeInterval(-3600)
+        var wordsToday = 0
+        var lastHourWords = 0
+        var wordsByHour: [Int: Int] = [:]
+
+        for entry in entries {
+            guard let date = entry.date, date >= startOfToday else { continue }
+            let count = entry.text.split(whereSeparator: \.isWhitespace).count
+            guard count > 0 else { continue }
+            wordsToday += count
+            if date >= hourCutoff {
+                lastHourWords += count
+            }
+            let hour = calendar.component(.hour, from: date)
+            wordsByHour[hour, default: 0] += count
+        }
+
+        let peakHour = wordsByHour.max(by: { $0.value < $1.value })?.key
+        return (wordsToday, lastHourWords, peakHour)
+    }
+
+    /// Schedules an idle check after a dictation lands. Strictly waits for the 10 s hotkey idle window
+    /// and cancels immediately on any new hotkey press.
+    private func scheduleHomeDayCoverCheck() {
+        guard config.history, LocalImageGenerator.isCached else { return }
+        homeCoverEvolutionWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.evaluateHomeDayCoverTriggerIfIdle()
+        }
+        homeCoverEvolutionWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + HomeDayCoverEvolution.hotkeyIdleSeconds + 0.5,
+            execute: work
+        )
+    }
+
+    private func evaluateHomeDayCoverTriggerIfIdle() {
+        homeCoverEvolutionWork = nil
+        guard LocalImageGenerator.isCached else { return }
+        let now = Date()
+        let hour = Calendar.current.component(.hour, from: now)
+        let metrics = computeTodayDictationMetrics(now: now)
+        let dayKey = HomeDayCoverEvolution.dayKey(for: now)
+        let manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey)
+            ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: config.homeCoverAesthetic)
+
+        let context = HomeDayCoverEvolution.TriggerContext(
+            now: now,
+            hour: hour,
+            wordsToday: metrics.wordsToday,
+            lastHourWords: metrics.lastHourWords,
+            secondsSinceLastDictationHotkey: LocalImageGenerator.secondsSinceLastDictationHotkey(now: now),
+            isDictationHotkeyHeld: LocalImageGenerator.isDictationHotkeyCurrentlyHeld,
+            isLiveSpeechActive: !phase.isIdle,
+            isRecordingMeeting: meetingController.isRecording || (store?.isRecordingMeeting == true) || (store?.isFinalizingMeeting == true),
+            pendingTranscriptions: phase.isIdle ? 0 : 1
+        )
+        let decision = HomeDayCoverEvolution.evaluateTrigger(manifest: manifest, context: context)
+        guard case .eligible(let reason) = decision else { return }
+        regenerateHomeDayCover(manual: false, reasonLabel: reason.label, metricsOverride: metrics)
+    }
+
+    private func stepHomeCoverAesthetic(delta: Int) {
+        let next = config.homeCoverAesthetic.stepped(by: delta)
+        if let store {
+            store.updateConfig { $0.homeCoverAesthetic = next }
+        } else {
+            config.homeCoverAesthetic = next
+            Config.persist("homeCoverAesthetic", next.rawValue)
+        }
+        if LocalImageGenerator.isCached {
+            regenerateHomeDayCover(manual: true, reasonLabel: "Switched to \(next.displayName)")
+        }
+    }
+
+    private func selectHomeCoverVersion(_ version: HomeDayCoverVersion) {
+        let dayKey = HomeDayCoverEvolution.dayKey(for: Date())
+        guard var manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey) else { return }
+        manifest.activeVersion = version.version
+        HomeDayCoverEvolution.saveManifest(manifest)
+        store?.homeCoverRevision += 1
+        store?.refreshCachedHomeCover()
+    }
+
+    private func regenerateHomeDayCover(
+        manual: Bool,
+        reasonLabel: String = "Manual regenerate",
+        metricsOverride: (wordsToday: Int, lastHourWords: Int, peakHour: Int?)? = nil
+    ) {
+        guard LocalImageGenerator.isCached else { return }
+        let now = Date()
+        let hour = Calendar.current.component(.hour, from: now)
+        let metrics = metricsOverride ?? computeTodayDictationMetrics(now: now)
+        let aesthetic = config.homeCoverAesthetic
+        let dayKey = HomeDayCoverEvolution.dayKey(for: now)
+        let existingManifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey)
+        let nextVersionNumber = (existingManifest?.versions.map(\.version).max() ?? 0) + 1
+        let outputURL = HomeDayCoverEvolution.versionImageURL(dayKey: dayKey, version: nextVersionNumber)
+        let fileName = outputURL.lastPathComponent
+
+        let caption = HomeDayCoverEvolution.captionLine(
+            wordsToday: metrics.wordsToday,
+            peakHour: metrics.peakHour,
+            lastHourWords: metrics.lastHourWords,
+            hour: hour
+        )
+        let initialPrompt = HomeDayCoverEvolution.buildPrompt(
+            aesthetic: aesthetic,
+            wordsToday: metrics.wordsToday,
+            lastHourWords: metrics.lastHourWords,
+            hour: hour
+        )
+        let brief = HomeDayCoverEvolution.buildBrief(
+            aesthetic: aesthetic,
+            wordsToday: metrics.wordsToday,
+            lastHourWords: metrics.lastHourWords,
+            hour: hour,
+            peakHour: metrics.peakHour
+        )
+
+        homeCoverRenderTask?.cancel()
+        store?.isGeneratingHomeCover = true
+
+        homeCoverRenderTask = Task { [weak self] in
+            defer {
+                DispatchQueue.main.async {
+                    self?.store?.isGeneratingHomeCover = false
+                }
+            }
+            do {
+                _ = try await LocalImageGenerator.shared.generateCoverWithQA(
+                    brief: brief,
+                    destinationURL: outputURL,
+                    seed: Flux2PromptSanitizer.stableSeed(from: ["home", dayKey, "v\(nextVersionNumber)", aesthetic.rawValue]),
+                    forceRegenerate: manual,
+                    backgroundCover: true,
+                    version: nextVersionNumber,
+                    recordHistory: false,
+                    minimumChromaFraction: aesthetic.qaMinimumChromaFraction,
+                    promptBuilder: { corrective in
+                        if let corrective {
+                            return HomeDayCoverEvolution.buildPrompt(
+                                aesthetic: aesthetic,
+                                wordsToday: metrics.wordsToday,
+                                lastHourWords: metrics.lastHourWords,
+                                hour: hour,
+                                correctiveClause: corrective
+                            )
+                        }
+                        return initialPrompt
+                    }
+                )
+                guard !Task.isCancelled else { return }
+
+                var updated = existingManifest ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: aesthetic)
+                HomeDayCoverEvolution.recordVersion(
+                    version: nextVersionNumber,
+                    fileName: fileName,
+                    aesthetic: aesthetic,
+                    wordsToday: metrics.wordsToday,
+                    hour: hour,
+                    reason: reasonLabel,
+                    captionLine: caption,
+                    automatic: !manual,
+                    now: now,
+                    in: &updated
+                )
+                if updated.versions.count > HomeDayCoverEvolution.maxVersionsPerDay {
+                    updated.versions = Array(updated.versions.suffix(HomeDayCoverEvolution.maxVersionsPerDay))
+                }
+                HomeDayCoverEvolution.saveManifest(updated)
+
+                await MainActor.run {
+                    self?.store?.homeCoverRevision += 1
+                    self?.store?.refreshCachedHomeCover()
+                }
+                Log.info("Home cover rendered (\(dayKey) v\(nextVersionNumber), \(aesthetic.displayName), \(metrics.wordsToday) words, manual=\(manual))")
+            } catch is CancellationError {
+                Log.info("Home cover render cancelled cleanly (dictation priority)")
+            } catch {
+                Log.info("Home cover render skipped/failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     @objc private func quit() {

@@ -171,18 +171,18 @@ public enum Flux2Scheduler {
 /// uninhabited architectural/material imagery and appends non-human framing constraints.
 public enum Flux2PromptGuardrail {
     public static let nonHumanSuffix =
-        "strictly uninhabited still life, no people, no humans, no faces, no hands, no silhouettes, no figures, no text, no watermark"
+        "full-bleed edge-to-edge dark composition, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
 
     /// Word-boundary replacements mapping human-centric terms to uninhabited architectural/object equivalents.
     private static let replacements: [(pattern: String, replacement: String)] = [
-        (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural still life"),
-        (#"\b(human|humans|humanoid|people|persons|person|folks|crowd|crowds|audience|spectators|pedestrians)\b"#, "uninhabited architectural space"),
-        (#"\b(man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|baby|babies|toddler|infant)\b"#, "sculptural monolith"),
-        (#"\b(face|faces|facial|eyes|lips|mouth|nose|smile|smiling|grinning|frowning|cheek|chin|forehead|eyebrow|eyelash)\b"#, "carved stone surface"),
+        (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural close-up"),
+        (#"\b(human|humans|humanoid|people|persons|person|folks|crowd|crowds|audience|spectators|pedestrians)\b"#, "uninhabited dark space"),
+        (#"\b(man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|baby|babies|toddler|infant)\b"#, "sculptural prism"),
+        (#"\b(face|faces|facial|eyes|lips|mouth|nose|smile|smiling|grinning|frowning|cheek|chin|forehead|eyebrow|eyelash)\b"#, "carved obsidian surface"),
         (#"\b(hand|hands|finger|fingers|palm|fist|wrist|arm|arms|shoulder|shoulders|torso|chest|body|bodies|skin|leg|legs|foot|feet)\b"#, "brushed metal form"),
         (#"\b(silhouette|silhouettes|figure|figures|figurine|mannequin|statue|bust|character|characters|avatar|avatars)\b"#, "minimalist geometric monolith"),
         (#"\b(ceo|founder|engineer|developer|designer|speaker|speakers|attendee|attendees|team|teammate|teammates|coworker|coworkers|colleague|colleagues|friend|friends|family|couple|lover|musician|singer|dancer|actor|model|worker|pilot|astronaut|samurai|knight|warrior|wizard|angel|girlfriend|boyfriend|husband|wife|mother|father|parent)\b"#, "minimalist architectural object"),
-        (#"\b(wearing|dressed in|holding|standing|sitting|walking|running|smiling|laughing|talking|speaking|looking at camera|posing)\b"#, "resting calmly in studio light"),
+        (#"\b(wearing|dressed in|holding|standing|sitting|walking|running|smiling|laughing|talking|speaking|looking at camera|posing)\b"#, "glowing softly in dark shadow"),
     ]
 
     /// Regex patterns that explicitly negate humans (e.g. "no people", "without humans") so we don't
@@ -193,7 +193,7 @@ public enum Flux2PromptGuardrail {
     public static func sanitize(_ rawPrompt: String) -> String {
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "Minimal matte travertine stone monolith in warm studio sunlight, square album cover composition, \(nonHumanSuffix)"
+            return "Macro photograph of fractured matte black volcanic basalt inlaid with luminous brushed molten gold seams in dramatic low-key directional light, \(nonHumanSuffix)"
         }
 
         // First strip any existing "no people / no humans / ..." clauses so replacements don't mangle them;
@@ -210,7 +210,7 @@ public enum Flux2PromptGuardrail {
         working = working.trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:\n\t"))
 
         if working.isEmpty {
-            working = "Sculpted matte slate and warm bronze architectural still life in soft directional studio light"
+            working = "Macro photograph of fractured matte obsidian stone and warm brushed brass ridges in dramatic low-key directional light"
         }
 
         return "\(working), \(nonHumanSuffix)"
