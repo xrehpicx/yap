@@ -511,7 +511,7 @@ enum PauseSnapEngine {
     static let silenceThresholdSeconds: Double = 0.45
     static let maxStandardBackspaces = 48
     static let maxYapRepairBackspaces = 120
-    static let maxBurstDurationSeconds: Double = 0.12
+    static let maxBurstDurationSeconds: Double = 0.04
 
     struct Plan: Equatable, Sendable {
         let backspaceCount: Int
@@ -529,9 +529,13 @@ enum PauseSnapEngine {
         guard !userTouched else { return nil }
         guard !openSpan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
+        let hadLeadingSpace = openSpan.hasPrefix(" ")
         let hadTrailingSpace = openSpan.hasSuffix(" ")
         let afterFormatter = formatterPass(openSpan)
         var afterRepair = sentenceRepairPass(afterFormatter)
+        if hadLeadingSpace, !afterRepair.isEmpty, !afterRepair.hasPrefix(" ") {
+            afterRepair = " " + afterRepair
+        }
         if hadTrailingSpace, !afterRepair.isEmpty, !afterRepair.hasSuffix(" ") {
             afterRepair.append(" ")
         }
@@ -560,13 +564,10 @@ enum PauseSnapEngine {
         )
     }
 
-    /// Computes a per-keystroke delay (ns) so the entire Pause Snap burst finishes cleanly in `< 120 ms`.
+    /// Computes a per-backspace delay (ns) for instant Pause Snap deletion bursts (`0` for `<= 8`
+    /// backspaces, `250–300 µs` for larger counts so even 60–120 char repairs finish in `<= 30 ms`).
     static func burstStepDelayNanoseconds(totalKeystrokes: Int) -> UInt64 {
-        let count = max(1, totalKeystrokes)
-        let targetNs: Double = 90_000_000.0 // 90 ms budget (< 120 ms ceiling)
-        let perStep = targetNs / Double(count)
-        let clamped = min(3_000_000.0, max(500_000.0, perStep))
-        return UInt64(clamped.rounded())
+        SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: totalKeystrokes)
     }
 }
 
@@ -1067,24 +1068,19 @@ struct VoicePacedCadence: Sendable {
         return catchUpStart + (Self.maxCatchUpCharsPerSecond - catchUpStart) * t
     }
 
-    /// Per-character keystroke delay in nanoseconds.
+    /// Instant zero-emulation per-character delay (words post atomically via chunked Unicode events).
     func charDelayNanoseconds(backlogChars: Int) -> UInt64 {
-        let cps = targetCharsPerSecond(backlogChars: backlogChars)
-        return UInt64((1_000_000_000.0 / cps).rounded())
+        0
     }
 
-    /// Subtle inter-word breath after emitting a space (zero when catching up).
+    /// Zero artificial inter-word breath pause so words snap in immediately.
     func wordBreathNanoseconds(backlogChars: Int) -> UInt64 {
-        backlogChars <= Self.lowBacklogLimit ? 10_000_000 : 0
+        0
     }
 
-    /// Computes a smooth catch-up character delay (ns) for draining buffered words within `<= 450 ms`.
+    /// Zero artificial per-character drain delay — buffered tails snap in via chunked Unicode bursts.
     static func drainCharDelayNanoseconds(totalChars: Int, maxDurationSeconds: Double = 0.45) -> UInt64 {
-        let count = max(1, totalChars)
-        let maxTotalNs = maxDurationSeconds * 1_000_000_000.0
-        let idealNs: Double = 11_000_000.0 // ~90 chars/sec crisp catch-up
-        let capped = min(idealNs, maxTotalNs / Double(count))
-        return UInt64(max(1_500_000.0, capped).rounded())
+        0
     }
 
     mutating func reset() {
@@ -1354,7 +1350,10 @@ enum KeyUpSuffixDiff {
             if alreadyEndsWithSpace {
                 return String(restAfterSpan.drop(while: { $0 == " " }))
             }
-            return missingPunct + restAfterSpan
+            if restAfterSpan.first?.isWhitespace == true {
+                return missingPunct + restAfterSpan
+            }
+            return missingPunct + " " + restAfterSpan
         }
 
         if !missingPunct.isEmpty {
@@ -1454,38 +1453,199 @@ enum KeyUpSuffixDiff {
     }
 }
 
+// MARK: - Live Typing Boundary Spacing
+
+/// Pure boundary-spacing rules for Live Dictation so consecutive takes (e.g. `"actual typing."`
+/// followed by `"Especially..."`) and post-punctuation continuations (`"behind,"` followed by
+/// `"especially"`) never glue words together, while keeping `alreadyTypedText` and
+/// `KeyUpSuffixDiff` aligned.
+enum LiveTypingBoundarySpacing {
+    /// Characters immediately before the caret that should NOT be followed by an auto-inserted space.
+    private static let noSpaceAfterChars: Set<Character> = Set("([{\"“'‘/\\-–—@#$~`")
+    /// Leading characters of a newly emitted token that attach directly without a preceding space.
+    private static let noSpaceBeforeChars: Set<Character> = Set(".,;:!?)]}”’'\"")
+
+    /// Returns `true` when inserting `nextText` directly after `beforeCaret` requires a single
+    /// separating `" "` (matching `Formatter.fitIntoContext`'s leading-glue rule).
+    static func needsLeadingSpace(beforeCaret: String?, nextText: String) -> Bool {
+        guard let beforeCaret, let lastBefore = beforeCaret.last else { return false }
+        if lastBefore.isWhitespace { return false }
+        if noSpaceAfterChars.contains(lastBefore) { return false }
+        guard let firstNext = nextText.first else { return false }
+        if firstNext.isWhitespace || noSpaceBeforeChars.contains(firstNext) { return false }
+        return true
+    }
+
+    /// Ensures `finalPasteText` preserves the leading `" "` when Live Dictation prepended one at
+    /// take start (e.g. consecutive take after `"actual typing."`), even if `capturedInsertionContext`
+    /// was unavailable or `config.format` was off, so `KeyUpSuffixDiff` never strips it or drifts.
+    static func reconcileTargetText(finalPasteText: String, didInsertLeadingSpace: Bool) -> String {
+        guard didInsertLeadingSpace, !finalPasteText.isEmpty else { return finalPasteText }
+        if finalPasteText.first?.isWhitespace == true { return finalPasteText }
+        return " " + finalPasteText
+    }
+}
+
 // MARK: - Synthetic Unicode Keystroke Emitter (Zero Clipboard Touch)
 
-/// Emits Unicode characters and Backspaces directly via `CGEventKeyboardSetUnicodeString`, tagged
-/// with `HotkeyMonitor.syntheticEventTag` so Yap's hotkey monitor ignores its own keystrokes and
-/// the user's clipboard is NEVER modified.
+/// Emits chunked multi-character Unicode strings and tight Backspace bursts directly via
+/// `CGEventKeyboardSetUnicodeString`, tagged with `HotkeyMonitor.syntheticEventTag` so Yap's
+/// hotkey monitor ignores its own keystrokes and the user's clipboard is NEVER modified.
 enum SyntheticUnicodeTyper {
-    static func postCharacter(_ ch: Character) {
-        let source = CGEventSource(stateID: .hidSystemState)
-        if ch == "\n" || ch == "\r" {
-            postVirtualKey(CGKeyCode(kVK_Return), source: source)
-            return
+    /// Safe UTF-16 code unit limit per single `CGEvent.keyboardSetUnicodeString` call.
+    /// macOS supports up to 20 units; 16 leaves clean headroom so surrogate pairs and multi-scalar
+    /// grapheme clusters never split across chunk boundaries.
+    static let maxUnicodeChunkUTF16Units = 16
+    /// Minimal inter-chunk yield (ns) used ONLY between multi-chunk bursts so Chromium/Electron
+    /// IPC input queues preserve strict ordering while single-chunk words post with `0` sleep.
+    static let interChunkDelayNanoseconds: UInt64 = 350_000 // 350 µs
+    /// Backspace count threshold at or below which backspaces post back-to-back with `0` sleep.
+    static let instantBackspaceThreshold = 8
+    /// Tight per-backspace pacing (ns) for larger deletion bursts (`> 8` backspaces).
+    static let defaultBackspaceDelayNanoseconds: UInt64 = 300_000 // 300 µs
+    /// Lower floor (ns) for very large deletion bursts so Chromium/Cocoa never drops keystrokes.
+    static let minBackspaceDelayNanoseconds: UInt64 = 250_000     // 250 µs
+    /// Target total backspace burst budget (ns) so 60–120 char self-corrections finish in `<= 30 ms`.
+    static let maxBackspaceBurstBudgetNanoseconds: UInt64 = 30_000_000 // 30 ms
+    /// Tiny ordering barrier (ns) after a backspace burst before replacement Unicode chunks arrive.
+    static let postBackspaceBarrierNanoseconds: UInt64 = 2_000_000 // 2 ms
+
+    /// Splits `text` into `CGEvent`-safe UTF-16 chunks (`<= maxUnits`, clamped to `2...20`) without
+    /// ever splitting a UTF-16 surrogate pair or grapheme cluster (when it fits in `limit`).
+    /// Newlines (`\n`, `\r`, `\r\n` → `[0x000A]`) and tabs (`\t` → `[0x0009]`) are isolated into
+    /// standalone chunks so they are emitted via virtual keys `kVK_Return` (36) / `kVK_Tab` (48).
+    static func utf16Chunks(
+        for text: String,
+        maxUnits: Int = maxUnicodeChunkUTF16Units
+    ) -> [[UniChar]] {
+        guard !text.isEmpty else { return [] }
+        let limit = max(2, min(maxUnits, 20))
+        var chunks: [[UniChar]] = []
+        var current: [UniChar] = []
+        current.reserveCapacity(limit)
+
+        func flushCurrent() {
+            if !current.isEmpty {
+                chunks.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
         }
-        if ch == "\t" {
-            postVirtualKey(CGKeyCode(kVK_Tab), source: source)
-            return
+
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                flushCurrent()
+                chunks.append([0x000A])
+                continue
+            }
+            if ch == "\t" {
+                flushCurrent()
+                chunks.append([0x0009])
+                continue
+            }
+
+            let charUnits = Array(String(ch).utf16)
+            guard !charUnits.isEmpty else { continue }
+
+            if charUnits.count <= limit {
+                if current.count + charUnits.count > limit {
+                    flushCurrent()
+                }
+                current.append(contentsOf: charUnits)
+            } else {
+                // Pathological grapheme cluster longer than `limit`: split on Unicode.Scalar
+                // boundaries so a 2-unit UTF-16 surrogate pair is NEVER split across chunks.
+                flushCurrent()
+                for scalar in ch.unicodeScalars {
+                    let scalarUnits = Array(scalar.utf16)
+                    if current.count + scalarUnits.count > limit {
+                        flushCurrent()
+                    }
+                    current.append(contentsOf: scalarUnits)
+                }
+            }
         }
-        let utf16 = Array(String(ch).utf16)
-        guard !utf16.isEmpty else { return }
+
+        flushCurrent()
+        return chunks
+    }
+
+    /// Per-backspace delay (ns) for instant deletion bursts: `0` for `<= 8` backspaces,
+    /// `250–300 µs` for larger counts so even 60–120 char corrections finish in `<= 30 ms`.
+    static func backspaceDelayNanoseconds(count: Int) -> UInt64 {
+        guard count > instantBackspaceThreshold else { return 0 }
+        let budgetPerStep = maxBackspaceBurstBudgetNanoseconds / UInt64(count)
+        return max(minBackspaceDelayNanoseconds, min(defaultBackspaceDelayNanoseconds, budgetPerStep))
+    }
+
+    /// Inter-chunk delay (ns) for `chunkCount` chunks: `0` for single-chunk posts,
+    /// `350 µs` only between consecutive chunks of multi-chunk bursts.
+    static func interChunkDelayNanoseconds(chunkCount: Int) -> UInt64 {
+        chunkCount > 1 ? interChunkDelayNanoseconds : 0
+    }
+
+    static func postChunk(_ chunk: [UniChar], source: CGEventSource? = nil) {
+        guard !chunk.isEmpty else { return }
+        let eventSource = source ?? CGEventSource(stateID: .hidSystemState)
+        if chunk.count == 1 {
+            if chunk[0] == 0x000A || chunk[0] == 0x000D {
+                postVirtualKey(CGKeyCode(kVK_Return), source: eventSource)
+                return
+            }
+            if chunk[0] == 0x0009 {
+                postVirtualKey(CGKeyCode(kVK_Tab), source: eventSource)
+                return
+            }
+        }
         for isDown in [true, false] {
-            guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: isDown) else {
+            guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: isDown) else {
                 continue
             }
             event.flags = []
-            event.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+            event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticEventTag)
             event.post(tap: .cghidEventTap)
         }
     }
 
-    static func postBackspace() {
+    /// Posts an entire string instantaneously using multi-character UTF-16 `CGEvent` chunks
+    /// (`0` sleep for single-chunk words; `<= 350 µs` yield only between multi-chunk bursts).
+    static func postString(_ text: String) async {
+        let chunks = utf16Chunks(for: text)
+        guard !chunks.isEmpty else { return }
         let source = CGEventSource(stateID: .hidSystemState)
-        postVirtualKey(CGKeyCode(kVK_Delete), source: source)
+        let delay = interChunkDelayNanoseconds(chunkCount: chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
+            postChunk(chunk, source: source)
+            if delay > 0, idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+        }
+    }
+
+    /// Posts `count` backspaces as an instant/ultra-fast burst (`0` sleep for `<= 8`,
+    /// `250–300 µs` for larger counts).
+    static func postBackspaces(count: Int) async {
+        guard count > 0 else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        let delay = backspaceDelayNanoseconds(count: count)
+        for idx in 0..<count {
+            postBackspace(source: source)
+            if delay > 0, idx + 1 < count {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+        }
+    }
+
+    static func postCharacter(_ ch: Character) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        for chunk in utf16Chunks(for: String(ch)) {
+            postChunk(chunk, source: source)
+        }
+    }
+
+    static func postBackspace(source: CGEventSource? = nil) {
+        let eventSource = source ?? CGEventSource(stateID: .hidSystemState)
+        postVirtualKey(CGKeyCode(kVK_Delete), source: eventSource)
     }
 
     private static func postVirtualKey(_ keyCode: CGKeyCode, source: CGEventSource?) {
@@ -1577,6 +1737,14 @@ final class LiveDictationTyper: @unchecked Sendable {
     /// Character offset in `alreadyTypedText` where previously pause-snapped sentences end (frozen).
     private var frozenTypedOffset = 0
     private var didPauseSnapCurrentPause = false
+    /// Bounded text immediately before the caret captured when entering `.live` so consecutive takes
+    /// (e.g. `"actual typing."` → `"Especially..."`) auto-insert a separating `" "` before word 1.
+    private var initialTextBeforeCaret: String?
+    /// Tracks whether Live Dictation auto-inserted a leading `" "` before the first emitted word.
+    private var didInsertLeadingSpace = false
+    /// Set `true` only when pushing a mid-word remainder back to the queue after focus loss so
+    /// boundary spacing never inserts a space inside a split word.
+    private var nextQueuedWordIsContinuation = false
 
     private var pendingWordQueue: [String] = []
     private var heldBufferWords: [String] = []
@@ -1708,6 +1876,9 @@ final class LiveDictationTyper: @unchecked Sendable {
         ignoreNextReturnClickUntil = 0
         frozenTypedOffset = 0
         didPauseSnapCurrentPause = false
+        initialTextBeforeCaret = nil
+        didInsertLeadingSpace = false
+        nextQueuedWordIsContinuation = false
         alreadyTypedText = ""
         pendingWordQueue.removeAll(keepingCapacity: true)
         heldBufferWords.removeAll(keepingCapacity: true)
@@ -1770,6 +1941,17 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     private func activateLiveLockAndPolling(session: UInt64) {
         guard let pid = targetPID else { return }
+
+        if !focusProof.isOpaqueTerminal, let el = targetElement {
+            initialTextBeforeCaret = ScreenContext.caretSnapshot(
+                of: el,
+                pid: pid,
+                timeout: 0.05,
+                maxBeforeChars: 8
+            )?.textBeforeCaret
+        } else {
+            initialTextBeforeCaret = nil
+        }
 
         installAXObserver(for: pid)
         installInputMonitor()
@@ -2136,14 +2318,12 @@ final class LiveDictationTyper: @unchecked Sendable {
             return
         }
 
-        // Mid-take return from `.held` -> drain `heldBufferWords` in <= 450 ms, then back to `.live`!
+        // Mid-take return from `.held` -> snap `heldBufferWords` in via instant chunked Unicode bursts, then back to `.live`!
         let wordsToDrain = heldBufferWords
         stateMachine.applyReturnCheck(.safe, bufferedWords: wordsToDrain.count)
         notifyStateChange()
 
-        let totalChars = wordsToDrain.reduce(0) { $0 + $1.count + 1 }
-        let charDelay = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: totalChars, maxDurationSeconds: 0.45)
-
+        let eventSource = CGEventSource(stateID: .hidSystemState)
         while !heldBufferWords.isEmpty {
             guard sessionID == session, isDrainingState else { return }
             guard verifyOriginFocusLocked() else {
@@ -2151,26 +2331,58 @@ final class LiveDictationTyper: @unchecked Sendable {
                 return
             }
             let word = heldBufferWords.removeFirst()
-            for ch in word {
-                guard sessionID == session, isDrainingState else { return }
-                guard verifyOriginFocusLocked() else {
-                    transitionToHeld(reason: "focus_lost_mid_drain_char")
+            let isContinuation = nextQueuedWordIsContinuation
+            nextQueuedWordIsContinuation = false
+            let needsLeadingSpace = !isContinuation && needsLeadingSpaceBefore(word)
+
+            let combined = (needsLeadingSpace ? " " : "") + word + " "
+            let combinedChunks = SyntheticUnicodeTyper.utf16Chunks(for: combined)
+
+            if combinedChunks.count == 1 {
+                if alreadyTypedText.isEmpty && needsLeadingSpace {
+                    didInsertLeadingSpace = true
+                }
+                SyntheticUnicodeTyper.postChunk(combinedChunks[0], source: eventSource)
+                alreadyTypedText.append(combined)
+            } else {
+                if needsLeadingSpace {
+                    if alreadyTypedText.isEmpty { didInsertLeadingSpace = true }
+                    SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+                    alreadyTypedText.append(" ")
+                }
+                let wordChunks = SyntheticUnicodeTyper.utf16Chunks(for: word)
+                let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: wordChunks.count)
+                for (idx, chunk) in wordChunks.enumerated() {
+                    guard sessionID == session, isDrainingState else { return }
+                    guard verifyOriginFocusLocked() else {
+                        let remaining = wordChunks[idx...].map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+                        if !remaining.isEmpty {
+                            heldBufferWords.insert(remaining, at: 0)
+                            nextQueuedWordIsContinuation = idx > 0
+                        }
+                        transitionToHeld(reason: "focus_lost_mid_drain_char")
+                        return
+                    }
+                    SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+                    alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+                    if chunkDelay > 0, idx + 1 < wordChunks.count {
+                        try? await Task.sleep(nanoseconds: chunkDelay)
+                    }
+                }
+                guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
+                    transitionToHeld(reason: "focus_lost_mid_drain_space")
                     return
                 }
-                SyntheticUnicodeTyper.postCharacter(ch)
-                alreadyTypedText.append(ch)
-                try? await Task.sleep(nanoseconds: charDelay)
+                SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+                alreadyTypedText.append(" ")
             }
-            guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
-                transitionToHeld(reason: "focus_lost_mid_drain_space")
-                return
-            }
-            SyntheticUnicodeTyper.postCharacter(" ")
-            alreadyTypedText.append(" ")
+
             onWordLanded?()
             stateMachine.updateDrainingBuffer(remaining: heldBufferWords.count)
             notifyStateChange()
-            try? await Task.sleep(nanoseconds: charDelay)
+            if !heldBufferWords.isEmpty {
+                try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.interChunkDelayNanoseconds)
+            }
         }
 
         guard sessionID == session, isDrainingState else { return }
@@ -2193,11 +2405,13 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
         guard !patch.isNoOp else { return true }
 
+        let eventSource = CGEventSource(stateID: .hidSystemState)
         if patch.backspaceCount > 0 {
-            let bsDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: patch.backspaceCount)
+            let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: patch.backspaceCount)
             var interruptedByUserTouch = false
-            for _ in 0..<patch.backspaceCount {
-                guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
+            for idx in 0..<patch.backspaceCount {
+                let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
+                guard sessionID == session, isDrainingState, focusOK else {
                     stateMachine.focusLost(bufferedWords: ctx.tailWords.count)
                     stateMachine.handleKeyUp(remainingWords: ctx.tailWords.count)
                     notifyStateChange()
@@ -2207,12 +2421,14 @@ final class LiveDictationTyper: @unchecked Sendable {
                     interruptedByUserTouch = true
                     break
                 }
-                SyntheticUnicodeTyper.postBackspace()
+                SyntheticUnicodeTyper.postBackspace(source: eventSource)
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
                     frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
                 }
-                try? await Task.sleep(nanoseconds: bsDelay)
+                if bsDelay > 0, idx + 1 < patch.backspaceCount {
+                    try? await Task.sleep(nanoseconds: bsDelay)
+                }
             }
             if interruptedByUserTouch {
                 patch = KeyUpSuffixDiff.compute(
@@ -2221,16 +2437,16 @@ final class LiveDictationTyper: @unchecked Sendable {
                     allowBackspaces: false
                 )
                 guard !patch.isNoOp else { return true }
-            } else {
-                try? await Task.sleep(nanoseconds: 8_000_000)
+            } else if !patch.textToInsert.isEmpty {
+                try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
             }
         }
 
-        let chars = Array(patch.textToInsert)
-        let charDelay = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: chars.count, maxDurationSeconds: 0.45)
+        let chunks = SyntheticUnicodeTyper.utf16Chunks(for: patch.textToInsert)
+        let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
         var wordsRemaining = ctx.tailWords.count
 
-        for ch in chars {
+        for (idx, chunk) in chunks.enumerated() {
             guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
                 // Lost focus mid-parked-drain -> stay parked with remaining tail!
                 let remainingPatch = KeyUpSuffixDiff.compute(
@@ -2253,14 +2469,18 @@ final class LiveDictationTyper: @unchecked Sendable {
                 notifyStateChange()
                 return false
             }
-            SyntheticUnicodeTyper.postCharacter(ch)
-            alreadyTypedText.append(ch)
-            if ch == " " && wordsRemaining > 1 {
-                wordsRemaining -= 1
+            SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+            let chunkText = String(utf16CodeUnits: chunk, count: chunk.count)
+            alreadyTypedText.append(chunkText)
+            let spacesInChunk = chunkText.reduce(0) { $0 + ($1 == " " ? 1 : 0) }
+            if spacesInChunk > 0 && wordsRemaining > 1 {
+                wordsRemaining = max(1, wordsRemaining - spacesInChunk)
                 stateMachine.updateDrainingBuffer(remaining: wordsRemaining)
                 notifyStateChange()
             }
-            try? await Task.sleep(nanoseconds: charDelay)
+            if chunkDelay > 0, idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: chunkDelay)
+            }
         }
         return true
     }
@@ -2311,9 +2531,14 @@ final class LiveDictationTyper: @unchecked Sendable {
             transitionToHeld(reason: "key_up_focus_lost")
         }
 
+        let effectiveFinalPasteText = LiveTypingBoundarySpacing.reconcileTargetText(
+            finalPasteText: finalPasteText,
+            didInsertLeadingSpace: didInsertLeadingSpace
+        )
+
         let patch = KeyUpSuffixDiff.compute(
             alreadyTyped: alreadyTypedText,
-            finalText: finalPasteText,
+            finalText: effectiveFinalPasteText,
             allowBackspaces: !userTouched
         )
         let remainingWordCount = StablePrefixConsensus.tokenize(patch.textToInsert).count
@@ -2329,7 +2554,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         case .finalizeLive(let allowPostActions):
             if !patch.isNoOp, verifyOriginFocusLocked() {
-                await applyFinalPatch(patch, finalText: finalPasteText, shimmer: shimmer && shimmerEnabled)
+                await applyFinalPatch(patch, finalText: effectiveFinalPasteText, shimmer: shimmer && shimmerEnabled)
             }
             finishVisualsAndLocator(immediately: false)
             resetState()
@@ -2348,7 +2573,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
             parkedContext = ParkedContext(
                 finalText: finalText,
-                finalPasteText: finalPasteText,
+                finalPasteText: effectiveFinalPasteText,
                 tailPatch: patch,
                 tailWords: tailWords,
                 autoCopiedFullText: autoCopyWhenNoField,
@@ -2450,7 +2675,20 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
     }
 
-    // MARK: - Word Queue, 1-Word Live Replace, Pause Snap & Voice-Paced Drip
+    // MARK: - Word Queue, 1-Word Live Replace, Pause Snap & Instant Chunked Emission
+
+    private func needsLeadingSpaceBefore(_ word: String) -> Bool {
+        if alreadyTypedText.isEmpty {
+            return LiveTypingBoundarySpacing.needsLeadingSpace(
+                beforeCaret: initialTextBeforeCaret,
+                nextText: word
+            )
+        }
+        return LiveTypingBoundarySpacing.needsLeadingSpace(
+            beforeCaret: alreadyTypedText,
+            nextText: word
+        )
+    }
 
     @MainActor
     private func enqueueWords(_ words: [String], session: UInt64) {
@@ -2473,6 +2711,12 @@ final class LiveDictationTyper: @unchecked Sendable {
 
                 let word = self.pendingWordQueue.removeFirst()
                 await self.typeSingleWord(word, session: session, addTrailingSpace: true)
+                if !self.pendingWordQueue.isEmpty,
+                   self.sessionID == session,
+                   self.stateMachine.state == .live
+                {
+                    try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.interChunkDelayNanoseconds)
+                }
             }
         }
     }
@@ -2486,42 +2730,54 @@ final class LiveDictationTyper: @unchecked Sendable {
             return
         }
 
+        let isContinuation = nextQueuedWordIsContinuation
+        nextQueuedWordIsContinuation = false
+        let needsLeadingSpace = !isContinuation && needsLeadingSpaceBefore(word)
+
         let locatorRef = locator
         let shouldShimmer = shimmerEnabled
+        let eventSource = CGEventSource(stateID: .hidSystemState)
 
         if shouldShimmer {
+            if needsLeadingSpace {
+                if alreadyTypedText.isEmpty { didInsertLeadingSpace = true }
+                SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+                alreadyTypedText.append(" ")
+            }
+
             await Task.detached(priority: .userInitiated) {
                 locatorRef.prepareWordAnchor()
             }.value
-        }
 
-        guard sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
-            if stateMachine.state == .live {
-                pendingWordQueue.insert(word, at: 0)
-                transitionToHeld(reason: "post_anchor_focus_check")
-            }
-            return
-        }
-
-        let wordChars = Array(word)
-        for (idx, ch) in wordChars.enumerated() {
-            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
-            if !verifyOriginFocusLocked() {
-                let remaining = String(wordChars[idx...])
-                if !remaining.isEmpty { pendingWordQueue.insert(remaining, at: 0) }
-                transitionToHeld(reason: "mid_word_focus_check")
+            guard sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
+                if stateMachine.state == .live {
+                    pendingWordQueue.insert(word, at: 0)
+                    nextQueuedWordIsContinuation = isContinuation
+                    transitionToHeld(reason: "post_anchor_focus_check")
+                }
                 return
             }
-            SyntheticUnicodeTyper.postCharacter(ch)
-            alreadyTypedText.append(ch)
 
-            let remainingInWord = (wordChars.count - idx - 1) + (addTrailingSpace ? 1 : 0)
-            let queuedChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
-            let charDelay = cadence.charDelayNanoseconds(backlogChars: remainingInWord + queuedChars)
-            try? await Task.sleep(nanoseconds: charDelay)
-        }
+            let wordChunks = SyntheticUnicodeTyper.utf16Chunks(for: word)
+            let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: wordChunks.count)
+            for (idx, chunk) in wordChunks.enumerated() {
+                guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
+                if idx > 0, !verifyOriginFocusLocked() {
+                    let remaining = wordChunks[idx...].map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+                    if !remaining.isEmpty {
+                        pendingWordQueue.insert(remaining, at: 0)
+                        nextQueuedWordIsContinuation = true
+                    }
+                    transitionToHeld(reason: "mid_word_focus_check")
+                    return
+                }
+                SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+                alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+                if chunkDelay > 0, idx + 1 < wordChunks.count {
+                    try? await Task.sleep(nanoseconds: chunkDelay)
+                }
+            }
 
-        if shouldShimmer {
             let charCount = word.count
             let measurement = await Task.detached(priority: .userInitiated) {
                 await locatorRef.resolveWordBounds(expectedCharCount: charCount)
@@ -2532,6 +2788,58 @@ final class LiveDictationTyper: @unchecked Sendable {
             {
                 getOverlay().emitWordShimmer(rectAppKit: wordRect)
             }
+
+            if addTrailingSpace {
+                guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
+                    if stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
+                    return
+                }
+                SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+                alreadyTypedText.append(" ")
+            }
+            onWordLanded?()
+            return
+        }
+
+        // Fast zero-emulation path: post word + boundary spacing as 1 atomic Unicode CGEvent chunk
+        // whenever it fits within `maxUnicodeChunkUTF16Units` (16 UTF-16 units) — zero sleep!
+        let combined = (needsLeadingSpace ? " " : "") + word + (addTrailingSpace ? " " : "")
+        let combinedChunks = SyntheticUnicodeTyper.utf16Chunks(for: combined)
+
+        if combinedChunks.count == 1 {
+            if alreadyTypedText.isEmpty && needsLeadingSpace {
+                didInsertLeadingSpace = true
+            }
+            SyntheticUnicodeTyper.postChunk(combinedChunks[0], source: eventSource)
+            alreadyTypedText.append(combined)
+            onWordLanded?()
+            return
+        }
+
+        if needsLeadingSpace {
+            if alreadyTypedText.isEmpty { didInsertLeadingSpace = true }
+            SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+            alreadyTypedText.append(" ")
+        }
+
+        let wordChunks = SyntheticUnicodeTyper.utf16Chunks(for: word)
+        let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: wordChunks.count)
+        for (idx, chunk) in wordChunks.enumerated() {
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
+            if idx > 0, !verifyOriginFocusLocked() {
+                let remaining = wordChunks[idx...].map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+                if !remaining.isEmpty {
+                    pendingWordQueue.insert(remaining, at: 0)
+                    nextQueuedWordIsContinuation = true
+                }
+                transitionToHeld(reason: "mid_word_focus_check")
+                return
+            }
+            SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+            alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+            if chunkDelay > 0, idx + 1 < wordChunks.count {
+                try? await Task.sleep(nanoseconds: chunkDelay)
+            }
         }
 
         if addTrailingSpace {
@@ -2539,20 +2847,13 @@ final class LiveDictationTyper: @unchecked Sendable {
                 if stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
                 return
             }
-            SyntheticUnicodeTyper.postCharacter(" ")
+            SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
             alreadyTypedText.append(" ")
-            onWordLanded?()
-            let queuedChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
-            let breath = cadence.wordBreathNanoseconds(backlogChars: queuedChars)
-            if breath > 0 {
-                try? await Task.sleep(nanoseconds: breath)
-            }
-        } else {
-            onWordLanded?()
         }
+        onWordLanded?()
     }
 
-    /// Performs a single clean backspace-and-retype of the immediately preceding word (e.g. `"US"` → `"UX"`).
+    /// Performs an instant single-word backspace-and-retype burst (e.g. `"US"` → `"UX"`).
     @MainActor
     private func applySingleWordReplacement(_ replacement: WordReplacement, session: UInt64) async {
         guard !userTouched, stateMachine.state == .live else { return }
@@ -2579,26 +2880,39 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
 
         let replacementStr = replacement.newWord + (hadTrailingSpace ? " " : "")
-        let stepDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: deleteCount + replacementStr.count)
+        let eventSource = CGEventSource(stateID: .hidSystemState)
+        let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: deleteCount)
 
-        for _ in 0..<deleteCount {
-            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+        for idx in 0..<deleteCount {
+            let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
+            guard sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
                 return
             }
-            SyntheticUnicodeTyper.postBackspace()
+            SyntheticUnicodeTyper.postBackspace(source: eventSource)
             if !alreadyTypedText.isEmpty {
                 alreadyTypedText.removeLast()
                 frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
             }
-            try? await Task.sleep(nanoseconds: stepDelay)
+            if bsDelay > 0, idx + 1 < deleteCount {
+                try? await Task.sleep(nanoseconds: bsDelay)
+            }
         }
-        for ch in replacementStr {
+
+        if !replacementStr.isEmpty {
+            try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
+        }
+
+        let chunks = SyntheticUnicodeTyper.utf16Chunks(for: replacementStr)
+        let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
             guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
                 return
             }
-            SyntheticUnicodeTyper.postCharacter(ch)
-            alreadyTypedText.append(ch)
-            try? await Task.sleep(nanoseconds: stepDelay)
+            SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+            alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+            if chunkDelay > 0, idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: chunkDelay)
+            }
         }
         Log.info("live typing: 1-word live replace \"\(replacement.oldWord)\" → \"\(replacement.newWord)\"")
     }
@@ -2622,28 +2936,39 @@ final class LiveDictationTyper: @unchecked Sendable {
             return
         }
 
-        let totalKeystrokes = plan.backspaceCount + plan.replacementText.count
-        let stepDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: totalKeystrokes)
+        let eventSource = CGEventSource(stateID: .hidSystemState)
+        let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: plan.backspaceCount)
 
-        for _ in 0..<plan.backspaceCount {
-            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+        for idx in 0..<plan.backspaceCount {
+            let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
+            guard sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
                 return
             }
-            SyntheticUnicodeTyper.postBackspace()
+            SyntheticUnicodeTyper.postBackspace(source: eventSource)
             if !alreadyTypedText.isEmpty {
                 alreadyTypedText.removeLast()
                 frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
             }
-            try? await Task.sleep(nanoseconds: stepDelay)
+            if bsDelay > 0, idx + 1 < plan.backspaceCount {
+                try? await Task.sleep(nanoseconds: bsDelay)
+            }
         }
 
-        for ch in plan.replacementText {
+        if !plan.replacementText.isEmpty {
+            try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
+        }
+
+        let chunks = SyntheticUnicodeTyper.utf16Chunks(for: plan.replacementText)
+        let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
             guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
                 return
             }
-            SyntheticUnicodeTyper.postCharacter(ch)
-            alreadyTypedText.append(ch)
-            try? await Task.sleep(nanoseconds: stepDelay)
+            SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+            alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+            if chunkDelay > 0, idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: chunkDelay)
+            }
         }
 
         consensus.syncAfterOpenSpanRepair(oldOpenSpan: openSpan, newOpenSpan: plan.repairedOpenSpan)
@@ -2667,20 +2992,24 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
         guard !patch.isNoOp else { return }
 
+        let eventSource = CGEventSource(stateID: .hidSystemState)
         if patch.backspaceCount > 0 {
-            let bsDelay: UInt64 = patch.backspaceCount > 20 ? 3_500_000 : 6_000_000
+            let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: patch.backspaceCount)
             var interruptedByUserTouch = false
-            for _ in 0..<patch.backspaceCount {
-                guard verifyOriginFocusLocked() else { return }
+            for idx in 0..<patch.backspaceCount {
+                let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
+                guard focusOK else { return }
                 if userTouched {
                     interruptedByUserTouch = true
                     break
                 }
-                SyntheticUnicodeTyper.postBackspace()
+                SyntheticUnicodeTyper.postBackspace(source: eventSource)
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
                 }
-                try? await Task.sleep(nanoseconds: bsDelay)
+                if bsDelay > 0, idx + 1 < patch.backspaceCount {
+                    try? await Task.sleep(nanoseconds: bsDelay)
+                }
             }
             if interruptedByUserTouch {
                 patch = KeyUpSuffixDiff.compute(
@@ -2688,8 +3017,8 @@ final class LiveDictationTyper: @unchecked Sendable {
                     finalText: finalText,
                     allowBackspaces: false
                 )
-            } else {
-                try? await Task.sleep(nanoseconds: 10_000_000)
+            } else if !patch.textToInsert.isEmpty {
+                try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
             }
         }
 
@@ -2704,12 +3033,15 @@ final class LiveDictationTyper: @unchecked Sendable {
             }.value
         }
 
-        let finishDelay: UInt64 = patch.textToInsert.count > 36 ? 6_000_000 : 10_000_000
-        for ch in patch.textToInsert {
+        let chunks = SyntheticUnicodeTyper.utf16Chunks(for: patch.textToInsert)
+        let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
             guard verifyOriginFocusLocked() else { return }
-            SyntheticUnicodeTyper.postCharacter(ch)
-            alreadyTypedText.append(ch)
-            try? await Task.sleep(nanoseconds: finishDelay)
+            SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
+            alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
+            if chunkDelay > 0, idx + 1 < chunks.count {
+                try? await Task.sleep(nanoseconds: chunkDelay)
+            }
         }
 
         if shimmer && !trimmedForShimmer.isEmpty {
@@ -2724,6 +3056,13 @@ final class LiveDictationTyper: @unchecked Sendable {
     }
 
     // MARK: - Element-Level Focus Lock, AXObserver & Input Monitor
+
+    /// Lightweight frontmost-PID check used between periodic full `CFEqual` checks inside tight
+    /// backspace bursts so multi-character deletions stay instant without redundant AX IPC stalls.
+    private func isOriginAppFrontmost() -> Bool {
+        guard let targetPID else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+    }
 
     /// Verifies BOTH frontmost PID AND `CFEqual(currentFocusedElement, originElement)` for readable fields.
     private func verifyOriginFocusLocked() -> Bool {
@@ -2929,6 +3268,9 @@ final class LiveDictationTyper: @unchecked Sendable {
         alreadyTypedText = ""
         frozenTypedOffset = 0
         didPauseSnapCurrentPause = false
+        initialTextBeforeCaret = nil
+        didInsertLeadingSpace = false
+        nextQueuedWordIsContinuation = false
         pendingWordQueue.removeAll(keepingCapacity: false)
         heldBufferWords.removeAll(keepingCapacity: false)
         parkedContext = nil

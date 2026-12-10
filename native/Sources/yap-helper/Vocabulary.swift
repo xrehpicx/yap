@@ -18,8 +18,12 @@ enum Vocabulary {
     private static let token = try! NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9]*(?:[.+#-][A-Za-z0-9]+)*"#)
     private static let noise: Set<String> = ["http", "https", "www", "com", "org", "net", "html", "localhost"]
 
+    /// Lightweight built-in app-name bias terms always included alongside user/screen vocabulary so
+    /// ASR reliably recognizes Yap itself instead of mishearing it as e.g. "Bob".
+    static let builtInTerms: [String] = ["Yap"]
+
     /// Terms from the given text, most frequent first, after any the user always wants.
-    static func terms(in texts: [String], always: [String] = []) -> [String] {
+    static func terms(in texts: [String], always: [String] = [], includeBuiltIn: Bool = true) -> [String] {
         var counts: [String: Int] = [:]
         var firstSeen: [String: Int] = [:]
         for text in texts {
@@ -32,8 +36,23 @@ enum Vocabulary {
             }
         }
         let ranked = counts.keys.sorted { (counts[$0]!, -firstSeen[$0]!) > (counts[$1]!, -firstSeen[$1]!) }
+        let trailingBuiltIn = includeBuiltIn ? builtInTerms : []
+        let reservedForBuiltIn = trailingBuiltIn.filter { builtIn in
+            !always.contains(where: { $0.caseInsensitiveCompare(builtIn) == .orderedSame })
+        }.count
+        let rankedCap = max(0, maxTerms - reservedForBuiltIn)
+
         var result: [String] = []
-        for term in always + ranked where !result.contains(term) && result.count < maxTerms {
+        for term in always
+        where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < maxTerms {
+            result.append(term)
+        }
+        for term in ranked
+        where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < rankedCap {
+            result.append(term)
+        }
+        for term in trailingBuiltIn
+        where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < maxTerms {
             result.append(term)
         }
         return result
