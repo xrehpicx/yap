@@ -15,6 +15,8 @@ enum Paths {
     static let hooksLock = home.appendingPathComponent(".config/yap/.hooks.lock")
     /// Append-only JSONL log of hook runs (rotated at 2 MB).
     static let hookHistory = support.appendingPathComponent("hooks-history.jsonl")
+    /// Append-only daily JSONL resource usage telemetry (`YYYY-MM-DD.jsonl`, 7-day retention).
+    static let telemetry = support.appendingPathComponent("telemetry", isDirectory: true)
 
     static func ensureDirectories() {
         for url in [support, log.deletingLastPathComponent(), config.deletingLastPathComponent()] {

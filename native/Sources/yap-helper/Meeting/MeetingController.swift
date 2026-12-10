@@ -1563,8 +1563,18 @@ final class MeetingController: @unchecked Sendable {
         let waitQoS: DispatchQoS.QoSClass = isInteractive ? .userInitiated : .utility
         DispatchQueue.global(qos: waitQoS).async { [weak self] in
             guard let self else { return }
+            let activityToken = ResourceUsageMonitor.shared.beginActivity(.meeting)
+            let peakProbe = DispatchWorkItem {
+                guard proc.isRunning else { return }
+                ResourceUsageMonitor.shared.recordBurst(.meeting)
+            }
+            defer {
+                peakProbe.cancel()
+                ResourceUsageMonitor.shared.endActivity(activityToken, capturePeak: true)
+            }
             do {
                 try proc.run()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5, execute: peakProbe)
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 errPipe.fileHandleForReading.readabilityHandler = nil

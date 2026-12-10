@@ -116,9 +116,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var windowController: SettingsWindowController!
     private var hotkeySuspended = false
 
+    private var dictationActivityToken: UUID?
+    private var readAloudActivityToken: UUID?
     private var configError: String?
     private var phase = Phase.idle {
         didSet {
+            if !phase.isIdle && oldValue.isIdle {
+                dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
+            }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
                 // In a room, private dictation is zeroed at the mic source (a lock + an enqueue).
@@ -126,6 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             // A staged update waits for this, so it never cuts off a take.
             if phase.isIdle && !oldValue.isIdle {
+                if let token = dictationActivityToken {
+                    dictationActivityToken = nil
+                    ResourceUsageMonitor.shared.endActivity(token, capturePeak: true)
+                }
                 meetingController.setDictationActive(false)
                 if let start = dictationSpanStartUptime {
                     dictationSpanStartUptime = nil
@@ -186,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("Yap starting (pid \(state.pid))")
+        ResourceUsageMonitor.shared.start()
         installMainMenu()
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
@@ -392,10 +402,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.syncTTSSpan()
             self.syncAmbientDictationFlag()
             if speaking {
+                if self.readAloudActivityToken == nil {
+                    self.readAloudActivityToken = ResourceUsageMonitor.shared.beginActivity(.readAloud)
+                }
                 if self.config.hud && self.phase.isIdle {
                     self.hud.show(.speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate))
                 }
             } else {
+                if let token = self.readAloudActivityToken {
+                    self.readAloudActivityToken = nil
+                    ResourceUsageMonitor.shared.endActivity(token, capturePeak: false)
+                }
                 self.narrationInterruption.reset()
                 if self.phase.isIdle {
                     if self.config.hud && self.speaker.didFinishNaturally && self.speaker.canReplay {
@@ -528,6 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ResourceUsageMonitor.shared.stop()
         liveTyper.cancel()
         flushPendingNotesSave()
         hookEngine.flushNotes()

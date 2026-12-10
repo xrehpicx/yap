@@ -48,6 +48,7 @@ final class AppStore: ObservableObject {
         case ambient
         case vibes
         case ai
+        case resources
         case general
 
         var id: String { rawValue }
@@ -62,6 +63,7 @@ final class AppStore: ObservableObject {
             case .ambient: return "Ambient"
             case .vibes: return "Vibes"
             case .ai: return "Agents"
+            case .resources: return "Resources"
             case .general: return "General"
             }
         }
@@ -76,6 +78,7 @@ final class AppStore: ObservableObject {
             case .ambient: return "waveform.badge.mic"
             case .vibes: return "waveform.path.ecg"
             case .ai: return "sparkles"
+            case .resources: return "chart.xyaxis.line"
             case .general: return "gearshape"
             }
         }
@@ -88,6 +91,7 @@ final class AppStore: ObservableObject {
             case "ambient": return .ambient
             case "vibes", "vibesLayout", "vibesMood": return .vibes
             case "ai", "skills", "agents": return .ai
+            case "resources", "usage", "performance", "telemetry": return .resources
             case "dictation", "text", "autosend": return .dictation
             case "vocabulary", "replacements", "learned": return .vocabulary
             case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
@@ -194,6 +198,9 @@ final class AppStore: ObservableObject {
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
     /// off-screen renders never read disk. Always nil in the running app.
     var ambientPreview: AmbientTimelinePreview?
+    /// Test/preview hook: deterministic resource timeline monitor & reference clock for Settings → Resources.
+    var resourcePreviewMonitor: ResourceUsageMonitor?
+    var resourcePreviewNow: Date?
     /// Save / unsave a whole ambient moment (protects its audio from eviction). Serialized with
     /// open-episode slice commits by `AmbientRecordingController`. Bumps `meetingsRevision`.
     var onToggleAmbientSaved: ((_ sessionId: String, _ saved: Bool) -> Void)?
@@ -4252,6 +4259,7 @@ private struct SettingsView: View {
         SearchEntry(id: "ambient-agents", sectionID: "ambient", title: "Share rolling 15m context with coding agents", keywords: "agent context recent.md coding agents claude codex share rolling 15 minutes", category: .ambient),
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
+        SearchEntry(id: "resources-timeline", sectionID: "resources", title: "Today’s resource usage timeline", keywords: "resources memory ram cpu usage timeline performance activity footprint peak idle compute history midnight today clear", category: .resources),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
         SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
@@ -4320,6 +4328,7 @@ private struct SettingsView: View {
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
                                 if ids.contains("ambient") { ambientSection.id("ambient") }
                                 if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
+                                if ids.contains("resources") { resourceTimelineSection.id("resources") }
                                 if ids.contains("homeHeader") { homeSection.id("homeHeader") }
                                 if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
                                 if ids.contains("vibesMood") { vibesMoodSection.id("vibesMood") }
@@ -4358,6 +4367,8 @@ private struct SettingsView: View {
                                 vibesMoodSection.id("vibesMood")
                             case .ai:
                                 AISettingsSection(store: store).id("ai")
+                            case .resources:
+                                resourceTimelineSection.id("resources")
                             case .general:
                                 homeSection.id("homeHeader")
                                 feedbackSection.id("feedback")
@@ -5221,6 +5232,14 @@ private struct SettingsView: View {
         }
     }
 
+    private var resourceTimelineSection: some View {
+        ResourceTimelineSection(
+            monitor: store.resourcePreviewMonitor ?? ResourceUsageMonitor.shared,
+            referenceNow: store.resourcePreviewNow,
+            isPreview: store.resourcePreviewMonitor != nil
+        )
+    }
+
     private var homeSection: some View {
         Section {
             Toggle(isOn: Binding(
@@ -5780,7 +5799,7 @@ private struct SettingsSidebarRow: View {
                 }
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .padding(.vertical, 5.5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(

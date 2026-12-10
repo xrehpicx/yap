@@ -621,8 +621,18 @@ private struct ClickableSpeakerRow<Content: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        if speaker.isYou || actions.isExportSnapshot {
+        if actions.isExportSnapshot {
             content()
+        } else if speaker.isYou {
+            // Reserve the exact same trailing chevron slot as clickable rows so right-aligned
+            // metrics (e.g. `89%`) stay pixel-flush with every other speaker in Your circle.
+            HStack(spacing: 4) {
+                content()
+                if showsChevronOnHover {
+                    Color.clear
+                        .frame(width: 8, height: 1)
+                }
+            }
         } else {
             Button {
                 actions.onSelectSpeaker(speaker)
@@ -799,10 +809,11 @@ private struct AlmanacVibeLayout: View {
                             ForEach(report.speakers) { sp in
                                 ClickableSpeakerRow(speaker: sp, actions: actions) {
                                     HStack(spacing: 12) {
-                                        HStack(spacing: 7) {
+                                        HStack(spacing: 6) {
                                             Circle()
                                                 .fill(sp.isYou ? Palette.accent : Color.clear)
                                                 .frame(width: 4.5, height: 4.5)
+                                                .frame(width: 6, alignment: .center)
                                             Text(sp.displayName)
                                                 .font(.system(size: 12.5, weight: sp.isYou ? .semibold : .regular))
                                                 .foregroundStyle(VibePalette.ink(scheme))
@@ -823,6 +834,7 @@ private struct AlmanacVibeLayout: View {
                                         Text("\(sp.chillScore)%")
                                             .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
                                             .foregroundStyle(VibePalette.ink(scheme))
+                                            .frame(width: 44, alignment: .trailing)
                                     }
                                 }
                             }
@@ -1078,6 +1090,7 @@ private struct PortraitFieldVibeLayout: View {
                                     Text("Chill score")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(VibePalette.ink(scheme, opacity: 0.34))
+                                        .padding(.trailing, actions.isExportSnapshot ? 0 : 12)
                                 }
                                 ForEach(report.speakers) { sp in
                                     ClickableSpeakerRow(speaker: sp, actions: actions) {
@@ -1100,7 +1113,7 @@ private struct PortraitFieldVibeLayout: View {
                                                 .frame(width: 84)
                                             Text("\(sp.chillScore)%")
                                                 .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
-                                                .frame(width: 38, alignment: .trailing)
+                                                .frame(width: 44, alignment: .trailing)
                                         }
                                     }
                                 }
@@ -2503,11 +2516,9 @@ private struct SpotlightVibeLayout: View {
                                     .frame(width: 26, alignment: .leading)
 
                                 HStack(spacing: 7) {
-                                    if sp.isYou {
-                                        RoundedRectangle(cornerRadius: 1)
-                                            .fill(Palette.accent)
-                                            .frame(width: 2, height: 14)
-                                    }
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(sp.isYou ? Palette.accent : Color.clear)
+                                        .frame(width: 2, height: 14)
                                     Text(sp.displayName)
                                         .font(.system(size: 14, weight: sp.isYou ? .semibold : .regular))
                                         .foregroundStyle(VibePalette.ink(scheme))

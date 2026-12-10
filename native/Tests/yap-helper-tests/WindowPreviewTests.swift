@@ -457,6 +457,39 @@ final class WindowPreviewTests: XCTestCase {
                     Self.sampleAgentSkillStatuses(installed: true), canonicalState: .installed, expandAdvanced: false)
                 store.setPreviewHooks(Self.sampleHooksSnapshot())
             }),
+            ("settings-resources", CGSize(width: 680, height: 540), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .resources
+                let cal = Calendar.current
+                let todayStart = cal.startOfDay(for: Date())
+                let refNow = todayStart.addingTimeInterval(18 * 3600 + 30 * 60)
+                var previewSamples: [ResourceSample] = []
+                // Continuous 5-minute samples from 8:00 AM to 6:30 PM with realistic AI compute spikes.
+                var t = todayStart.addingTimeInterval(8 * 3600)
+                while t <= refNow {
+                    let mins = Int(t.timeIntervalSince(todayStart) / 60)
+                    let sample: ResourceSample
+                    switch mins {
+                    case 555...565: // 09:15–09:25 Dictation burst
+                        sample = ResourceSample(timestamp: t, memoryMB: 640, cpuPercent: 54, activity: .dictation)
+                    case 585...595: // 09:45–09:55 MLX Polish burst
+                        sample = ResourceSample(timestamp: t, memoryMB: 1280, cpuPercent: 92, activity: .mlxLLM)
+                    case 675...695: // 11:15–11:35 Meeting Finalize
+                        sample = ResourceSample(timestamp: t, memoryMB: 2240, cpuPercent: 168, activity: .meeting)
+                    case 860...865: // 14:20–14:25 FLUX Cover peak
+                        sample = ResourceSample(timestamp: t, memoryMB: 4680, cpuPercent: 218, activity: .imageGen)
+                    case 990...1010: // 16:30–16:50 Ambient slice processing
+                        sample = ResourceSample(timestamp: t, memoryMB: 780, cpuPercent: 58, activity: .ambient)
+                    default:
+                        let ripple = Double((mins % 25) - 12) * 1.4
+                        sample = ResourceSample(timestamp: t, memoryMB: 295 + ripple, cpuPercent: 1.8 + abs(ripple) * 0.08, activity: .idle)
+                    }
+                    previewSamples.append(sample)
+                    t = t.addingTimeInterval(300)
+                }
+                store.resourcePreviewNow = refNow
+                store.resourcePreviewMonitor = ResourceUsageMonitor.preview(samples: previewSamples, now: refNow)
+            }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
                 store.setPreviewSpeakerProfiles([
                     SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [
@@ -610,6 +643,17 @@ final class WindowPreviewTests: XCTestCase {
         XCTAssertEqual(Category.vibes.symbol, "waveform.path.ecg")
         let all = Category.allCases
         XCTAssertEqual(all.firstIndex(of: .vibes), all.firstIndex(of: .ambient).map { $0 + 1 })
+    }
+
+    @MainActor
+    func testResourcesHasItsOwnSettingsCategory() {
+        typealias Category = AppStore.SettingsCategory
+        XCTAssertEqual(Category.forAnchor("resources"), .resources)
+        XCTAssertEqual(Category.forAnchor("usage"), .resources)
+        XCTAssertEqual(Category.forAnchor("performance"), .resources)
+        XCTAssertEqual(Category.forAnchor("telemetry"), .resources)
+        XCTAssertEqual(Category.resources.title, "Resources")
+        XCTAssertEqual(Category.resources.symbol, "chart.xyaxis.line")
     }
 
     /// Zero hooks: Settings → Agents shows no hooks row at all.
