@@ -26,6 +26,8 @@ struct AmbientMomentDrawer: View {
     let previewPlayback: AmbientTimelinePreview.Playback?
     /// Present when this moment was unlocked for a single access via Touch ID / Secure Enclave.
     let unlockedSession: UnlockedAmbientSession?
+    /// Pre-checked audio-on-disk status from the parent timeline (nil = assume available until load fails).
+    var hasAudioOnDisk: Bool? = nil
     let onLockNow: (() -> Void)?
     let onLockWithTouchID: (() -> Void)?
     let onForget: () -> Void
@@ -284,20 +286,45 @@ struct AmbientMomentDrawer: View {
                     .equatable()
                     .id("turn-\(moment.id)-\(seg.id)")
                 case .sound(let run):
+                    let canPlay = (hasAudioOnDisk ?? true) && clock.hasAudio(at: run.start)
                     AmbientMarginNote(
                         timeLabel: AmbientFormat.clock(clock.display(run.start)),
                         symbol: AmbientFormat.soundSymbol(run.symbolName),
                         text: Self.soundText(run),
-                        hasAudio: clock.hasAudio(at: run.start),
-                        onPlay: { play(fromTranscript: run.start) }
+                        hasAudio: canPlay,
+                        onPlay: { play(fromTranscript: run.start) },
+                        clipId: "sound-\(moment.id)-\(run.id)",
+                        player: player,
+                        onToggleClip: {
+                            toggleClip(id: "sound-\(moment.id)-\(run.id)") { actualDuration in
+                                guard let aStart = clock.audioTime(for: run.start) else { return nil }
+                                let aEnd = clock.audioTime(for: run.end)
+                                let r = AmbientCueClip.clipRange(
+                                    for: aStart, endSeconds: aEnd, sessionDuration: actualDuration)
+                                return r.upperBound > r.lowerBound ? r : nil
+                            }
+                        }
                     )
                 case .cue(let cue, let time):
+                    let canPlay = (hasAudioOnDisk ?? true) && clock.hasAudio(at: time)
                     AmbientMarginNote(
                         timeLabel: AmbientFormat.clock(clock.display(time)),
                         symbol: cue.symbol,
                         text: Self.cueText(cue),
-                        hasAudio: clock.hasAudio(at: time),
-                        onPlay: { play(fromTranscript: time) }
+                        hasAudio: canPlay,
+                        onPlay: { play(fromTranscript: time) },
+                        clipId: cue.id,
+                        player: player,
+                        onToggleClip: {
+                            toggleClip(id: cue.id) { actualDuration in
+                                AmbientCueClip.resolveTarget(
+                                    for: cue,
+                                    sessionStart: moment.start,
+                                    doc: doc,
+                                    sessionDuration: actualDuration
+                                ).audioRange
+                            }
+                        }
                     )
                 }
             }
@@ -377,6 +404,35 @@ struct AmbientMomentDrawer: View {
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil
             player.play(from: audio)
+        }
+    }
+
+    private func toggleClip(id clipId: String, resolveRange: @escaping (Double) -> ClosedRange<Double>?) {
+        if player.activeClipId == clipId || player.loadingClipId == clipId {
+            player.stopClip()
+            return
+        }
+        triedLoading = true
+        pendingAudioTime = nil
+        if let unlockedSession {
+            player.playClipDecrypted(
+                id: clipId,
+                sessionId: moment.id,
+                audioData: unlockedSession.decryptAudioData(),
+                waveform: unlockedSession.waveform,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
+        } else {
+            player.playClip(
+                id: clipId,
+                sessionId: moment.id,
+                directory: directory,
+                fallbackDuration: moment.durationSeconds,
+                revision: moment.record.endedAt ?? "",
+                resolveRange: resolveRange
+            )
         }
     }
 
@@ -593,38 +649,55 @@ struct AmbientPlayTimeButton: View {
     }
 }
 
-/// A sound or room cue set into the transcript flow as a quiet, clickable margin note.
+/// A sound or room cue set into the transcript flow as a quiet, clickable margin note,
+/// with an optional trailing Play / Stop button for bounded section-only clip playback.
 struct AmbientMarginNote: View {
     let timeLabel: String
     let symbol: String
     let text: String
     let hasAudio: Bool
     let onPlay: () -> Void
+    var clipId: String? = nil
+    var player: MeetingAudioPlayer? = nil
+    var onToggleClip: (() -> Void)? = nil
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onPlay) {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
-                Text(timeLabel)
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
-                    .opacity(hasAudio ? 1 : 0.6)
-                Image(systemName: symbol)
-                    .font(.system(size: 9))
-                    .frame(width: AmbientTurnRow.gutterWidth + 12, alignment: .center)
-                Text(text)
-                    .font(.system(size: 10.5))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
+        HStack(alignment: .center, spacing: 6) {
+            Button(action: onPlay) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
+                    Text(timeLabel)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
+                        .opacity(hasAudio ? 1 : 0.6)
+                    Image(systemName: symbol)
+                        .font(.system(size: 9))
+                        .frame(width: AmbientTurnRow.gutterWidth + 12, alignment: .center)
+                    Text(text)
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(hovering && hasAudio ? Color.secondary : Color.secondary.opacity(0.62))
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(hovering && hasAudio ? Color.secondary : Color.secondary.opacity(0.62))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(!hasAudio)
+            .onHover { hovering = $0 }
+            .help(hasAudio ? "Play from \(timeLabel)" : "Audio not kept")
+
+            if let clipId, let player, let onToggleClip {
+                AmbientCuePlayButton(
+                    clipId: clipId,
+                    title: text,
+                    isEnabled: hasAudio,
+                    disabledTooltip: "Audio not kept",
+                    player: player,
+                    onToggle: onToggleClip
+                )
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!hasAudio)
-        .onHover { hovering = $0 }
-        .help(hasAudio ? "Play from \(timeLabel)" : "Audio not kept")
     }
 }
