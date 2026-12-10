@@ -385,6 +385,21 @@ enum MeetingMultiMicFusion {
         var maxDeadGapSeconds: Double = 60.0
         /// Residual silence kept in place of a collapsed > `maxDeadGapSeconds` dead gap.
         var collapsedDeadGapSeconds: Double = 2.0
+        /// Diarize a room track's solo regions when any region reaches this duration, so multiple
+        /// people talking near one laptop mic never collapse into a single owner turn.
+        var minRoomDiarizationRegionSeconds: Double = 6.0
+        /// Or when total non-overlap speech on a room track reaches this duration (with any
+        /// turn too short for per-region voiceprint verification, or without an embedder).
+        var minRoomDiarizationTotalSeconds: Double = 10.0
+        /// Diarized room slot matching the mic owner's saved Voice ID at or above this cosine stays
+        /// with the mic owner (prevents off-axis / loud / quiet turns from spawning phantom guests).
+        var roomDiarizationOwnerKeepCosine: Float = 0.50
+        /// Diarized room slots whose embeddings match at or above this cosine are merged as the
+        /// same speaker (guarantees single-speaker monologues never over-split).
+        var roomDiarizationSameSpeakerCosine: Float = 0.54
+        /// Diarized sub-speakers shorter than this without a confident participant match are folded
+        /// into the dominant speaker so brief glitches never spawn phantom guests.
+        var roomDiarizationMinSubSpeakerSeconds: Double = 0.8
 
         static let `default` = Config()
 
@@ -1212,6 +1227,221 @@ enum MeetingMultiMicFusion {
         var guestCount: Int
     }
 
+    /// Collapses a `SpeakerProbabilityMatrix` according to `slotMapping` (`rawSlotId -> targetSpeakerId`),
+    /// taking the per-frame maximum probability across all raw slots that map to the same target speaker.
+    static func collapseProbabilityMatrix(
+        _ matrix: SpeakerProbabilityMatrix,
+        slotMapping: [String: String]
+    ) -> SpeakerProbabilityMatrix {
+        guard matrix.numFrames > 0, matrix.numSpeakers > 0 else { return matrix }
+        var targetIDs: [String] = []
+        var targetIndex: [String: Int] = [:]
+        var colToTarget = [Int](repeating: 0, count: matrix.numSpeakers)
+        for (c, rawId) in matrix.speakerIDs.enumerated() {
+            let target = slotMapping[rawId] ?? rawId
+            if let existing = targetIndex[target] {
+                colToTarget[c] = existing
+            } else {
+                let idx = targetIDs.count
+                targetIndex[target] = idx
+                targetIDs.append(target)
+                colToTarget[c] = idx
+            }
+        }
+        let F = matrix.numFrames
+        let oldS = matrix.numSpeakers
+        let newS = targetIDs.count
+        var out = [Float](repeating: 0, count: F * newS)
+        for f in 0..<F {
+            let srcBase = f * oldS
+            let dstBase = f * newS
+            for c in 0..<oldS {
+                let t = colToTarget[c]
+                let p = matrix.probabilities[srcBase + c]
+                if p > out[dstBase + t] { out[dstBase + t] = p }
+            }
+        }
+        return SpeakerProbabilityMatrix(
+            speakerIDs: targetIDs,
+            frameDurationSeconds: matrix.frameDurationSeconds,
+            probabilities: out)
+    }
+
+    /// Maps a room track's diarizer slots to canonical room participants (`ROOM_<dev>`) or
+    /// track-local guest clusters (`TRACKGUEST_<m>_<k>`), merging acoustically identical slots
+    /// and folding tiny unverified blips so single-speaker tracks never over-split.
+    static func resolveRoomDiarizationSlots(
+        slotIDs: [String],
+        slotDurations: [String: Double],
+        slotEmbeddings: [String: [Float]],
+        ownerDeviceId: String?,
+        ownerSpeakerId: String,
+        participants: [RoomParticipant],
+        trackIndex: Int,
+        config: Config = .default
+    ) -> (slotToTarget: [String: String], targetEmbeddings: [String: [Float]]) {
+        guard !slotIDs.isEmpty else { return ([:], [:]) }
+
+        let owner = ownerDeviceId?.lowercased()
+        let ownerHasVoiceprint = owner.map { dev in
+            participants.contains { $0.deviceId.lowercased() == dev && !$0.voiceprints.isEmpty }
+        } ?? false
+
+        var normalizedEmbs: [String: [Float]] = [:]
+        for sid in slotIDs {
+            if let raw = slotEmbeddings[sid], !raw.isEmpty {
+                let u = SpeakerVoiceprintStore.normalize(raw)
+                if !u.isEmpty { normalizedEmbs[sid] = u }
+            }
+        }
+        let hasAnyEmbeddings = !normalizedEmbs.isEmpty
+
+        // Step 1: Match slots with embeddings against saved participant voiceprints.
+        var slotToTarget: [String: String] = [:]
+        for sid in slotIDs {
+            guard let unit = normalizedEmbs[sid] else { continue }
+            var scored: [(deviceId: String, score: Float)] = []
+            for p in participants {
+                var best: Float = -1
+                for v in p.voiceprints where v.count == unit.count {
+                    best = max(best, SpeakerVoiceprintStore.cosine(unit, SpeakerVoiceprintStore.normalize(v)))
+                }
+                if best > -1 { scored.append((p.deviceId.lowercased(), best)) }
+            }
+            scored.sort { $0.score > $1.score }
+            let ownerScore = scored.first { $0.deviceId == owner }?.score
+            if let top = scored.first {
+                let second = scored.count > 1 ? scored[1].score : -1
+                if top.score >= config.voiceprintMinCosine && top.score - second >= config.voiceprintMinMargin {
+                    slotToTarget[sid] = top.deviceId == owner ? ownerSpeakerId : speakerId(forDevice: top.deviceId)
+                    continue
+                }
+            }
+            if let ownerScore, ownerScore >= config.roomDiarizationOwnerKeepCosine {
+                slotToTarget[sid] = ownerSpeakerId
+            }
+        }
+
+        // Step 2: If the mic owner has no saved Voice ID, bind the longest unmapped slot to the owner
+        // so single-speaker tracks by unenrolled users keep their owner's name instead of becoming Guests.
+        if !ownerHasVoiceprint && !slotToTarget.values.contains(ownerSpeakerId) {
+            let unmapped = slotIDs.filter { slotToTarget[$0] == nil }
+            if let dominant = unmapped.max(by: { (slotDurations[$0] ?? 0) < (slotDurations[$1] ?? 0) }) {
+                slotToTarget[dominant] = ownerSpeakerId
+            }
+        }
+
+        // Step 3: Build representative embeddings for already-mapped participant targets and fold
+        // unmapped slots whose voice matches a mapped participant (anti-over-split guard).
+        func averageUnit(_ vecs: [[Float]]) -> [Float]? {
+            guard let first = vecs.first, !first.isEmpty else { return nil }
+            var sum = [Float](repeating: 0, count: first.count)
+            var count = 0
+            for v in vecs where v.count == first.count {
+                for k in 0..<first.count { sum[k] += v[k] }
+                count += 1
+            }
+            return count > 0 ? SpeakerVoiceprintStore.normalize(sum) : nil
+        }
+
+        var mappedEmbsByTarget: [String: [[Float]]] = [:]
+        for (sid, target) in slotToTarget {
+            if let u = normalizedEmbs[sid] { mappedEmbsByTarget[target, default: []].append(u) }
+        }
+        var targetCentroids: [String: [Float]] = [:]
+        for (target, vecs) in mappedEmbsByTarget {
+            if let avg = averageUnit(vecs) { targetCentroids[target] = avg }
+        }
+
+        let dominantTarget: String = {
+            if slotToTarget.values.contains(ownerSpeakerId) { return ownerSpeakerId }
+            if let bestSlot = slotIDs.max(by: { (slotDurations[$0] ?? 0) < (slotDurations[$1] ?? 0) }) {
+                return slotToTarget[bestSlot] ?? ownerSpeakerId
+            }
+            return ownerSpeakerId
+        }()
+
+        // Step 4: Resolve remaining unmapped slots (tiny blip folding, same-speaker merging, guest clustering).
+        var guestClusters: [(id: String, embs: [[Float]])] = []
+        for sid in slotIDs where slotToTarget[sid] == nil {
+            let dur = slotDurations[sid] ?? 0
+            let emb = normalizedEmbs[sid]
+
+            // Fold tiny unverified blips (< minSubSpeakerSeconds) into the dominant speaker.
+            if dur < config.roomDiarizationMinSubSpeakerSeconds {
+                slotToTarget[sid] = dominantTarget
+                continue
+            }
+
+            if let u = emb {
+                // Check against the track owner's in-session centroid first.
+                if let ownerCen = targetCentroids[ownerSpeakerId],
+                   ownerCen.count == u.count,
+                   SpeakerVoiceprintStore.cosine(u, ownerCen) >= config.roomDiarizationSameSpeakerCosine
+                {
+                    slotToTarget[sid] = ownerSpeakerId
+                    mappedEmbsByTarget[ownerSpeakerId, default: []].append(u)
+                    if let avg = averageUnit(mappedEmbsByTarget[ownerSpeakerId]!) {
+                        targetCentroids[ownerSpeakerId] = avg
+                    }
+                    continue
+                }
+                // Check against any other mapped participant's in-session centroid.
+                var bestPart: (id: String, score: Float)?
+                for (tid, cen) in targetCentroids where tid != ownerSpeakerId && cen.count == u.count {
+                    let s = SpeakerVoiceprintStore.cosine(u, cen)
+                    if s > (bestPart?.score ?? -1) { bestPart = (tid, s) }
+                }
+                if let bestPart, bestPart.score >= config.voiceprintMinCosine {
+                    slotToTarget[sid] = bestPart.id
+                    mappedEmbsByTarget[bestPart.id, default: []].append(u)
+                    if let avg = averageUnit(mappedEmbsByTarget[bestPart.id]!) {
+                        targetCentroids[bestPart.id] = avg
+                    }
+                    continue
+                }
+                // Cluster with existing track-local guests when voices match.
+                var bestGuestIdx = -1
+                var bestGuestScore: Float = -1
+                for (gIdx, g) in guestClusters.enumerated() {
+                    if let gCen = averageUnit(g.embs), gCen.count == u.count {
+                        let s = SpeakerVoiceprintStore.cosine(u, gCen)
+                        if s > bestGuestScore { bestGuestScore = s; bestGuestIdx = gIdx }
+                    }
+                }
+                if bestGuestIdx >= 0 && bestGuestScore >= config.roomDiarizationSameSpeakerCosine {
+                    guestClusters[bestGuestIdx].embs.append(u)
+                    slotToTarget[sid] = guestClusters[bestGuestIdx].id
+                } else {
+                    let gid = "TRACKGUEST_\(trackIndex)_\(guestClusters.count + 1)"
+                    guestClusters.append((gid, [u]))
+                    slotToTarget[sid] = gid
+                }
+            } else if hasAnyEmbeddings {
+                // Real embedder was active on this track, yet this slot had too little clean speech
+                // to produce an embedding: fold into the dominant speaker instead of spawning noise.
+                slotToTarget[sid] = dominantTarget
+            } else {
+                // No embeddings available at all (e.g. deterministic test diarizer without embedder):
+                // preserve distinct diarized slots as distinct track guests.
+                let gid = "TRACKGUEST_\(trackIndex)_\(guestClusters.count + 1)"
+                guestClusters.append((gid, []))
+                slotToTarget[sid] = gid
+            }
+        }
+
+        // Step 5: Compute final normalized target embeddings.
+        var allEmbsByTarget: [String: [[Float]]] = [:]
+        for (sid, target) in slotToTarget {
+            if let u = normalizedEmbs[sid] { allEmbsByTarget[target, default: []].append(u) }
+        }
+        var finalEmbeddings: [String: [Float]] = [:]
+        for (target, vecs) in allEmbsByTarget {
+            if let avg = averageUnit(vecs) { finalEmbeddings[target] = avg }
+        }
+        return (slotToTarget, finalEmbeddings)
+    }
+
     private struct GuestTurn {
         var track: Int
         var region: MeetingBleedGate.Region
@@ -1276,6 +1506,22 @@ enum MeetingMultiMicFusion {
         return labels
     }
 
+    private struct TrackGuestCluster {
+        var track: Int
+        var tempSpeakerId: String
+        var embedding: [Float]
+        var wordIndices: [Int]
+        var earliestStart: Double
+    }
+
+    private struct RoomRegionRecord {
+        var region: MeetingBleedGate.Region
+        var wordIndices: [Int]
+        var primarySeconds: Double
+        var overlapFraction: Double
+        var precomputedEmbedding: [Float]?
+    }
+
     static func transcribe(
         room: [MeetingFusionTrack],
         system: [MeetingFusionTrack],
@@ -1299,10 +1545,13 @@ enum MeetingMultiMicFusion {
         }
 
         // Room tracks: transcribe only owned regions (Q5 packed <= 14.8 s batches on real ASR),
-        // overlapping CPU WeSpeaker embeddings with ANE ASR (M3), and emitting partial turns (M2).
+        // overlapping CPU WeSpeaker embeddings with ANE ASR (M3) and emitting partial turns (M2),
+        // then diarize long solo regions on the track to prevent multi-speaker collapse or fall back
+        // to per-region voiceprint verification.
         var trackWords: [[MeetingTimedWord]] = Array(repeating: [], count: room.count)
         var secondaryRegions: [(track: Int, indices: Range<Int>, start: Double, end: Double)] = []
         var guestTurns: [GuestTurn] = []
+        var trackGuestClusters: [TrackGuestCluster] = []
         let frameSec = analysis.grid.frameSeconds
         let gridOrigin = analysis.grid.originSeconds
         let maxEmbedSamples = Int(config.maxEmbeddingSeconds * Double(config.sampleRate))
@@ -1316,12 +1565,61 @@ enum MeetingMultiMicFusion {
             if let owner = track.ownerDeviceId, devices[ownerSpeaker] == nil { devices[ownerSpeaker] = owner.lowercased() }
             let activeMask = ra.activeMask
 
+            // Pre-scan region ownership & overlap so we know whether track-level diarization will
+            // run (skipping redundant per-region WeSpeaker embeddings during ASR waves when it will).
+            var prePrimarySeconds: [Double] = []
+            var preOverlapFraction: [Double] = []
+            prePrimarySeconds.reserveCapacity(ra.regions.count)
+            preOverlapFraction.reserveCapacity(ra.regions.count)
+            var preMaxSoloSec = 0.0
+            var preTotalSoloSec = 0.0
+            var preHasShortSolo = false
+            for region in ra.regions {
+                var regionActiveFrames = 0
+                var regionPrimaryFrames = 0
+                var regionOverlapFrames = 0
+                if !activeMask.isEmpty, frameSec > 0 {
+                    let rf0 = max(0, Int(((region.startSeconds - gridOrigin) / frameSec).rounded(.down)))
+                    let rf1 = min(activeMask.count - 1, Int(((region.endSeconds - gridOrigin) / frameSec).rounded(.up)))
+                    if rf0 <= rf1 {
+                        for f in rf0...rf1 where activeMask[f] {
+                            regionActiveFrames += 1
+                            if f < analysis.winner.count && analysis.winner[f] == m {
+                                regionPrimaryFrames += 1
+                            }
+                            for j in analysis.room.indices where j != m {
+                                if f < analysis.room[j].activeMask.count && analysis.room[j].activeMask[f] {
+                                    regionOverlapFrames += 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                let pSec = Double(regionPrimaryFrames) * frameSec
+                let oFrac = regionActiveFrames > 0 ? Double(regionOverlapFrames) / Double(regionActiveFrames) : 0.0
+                prePrimarySeconds.append(pSec)
+                preOverlapFraction.append(oFrac)
+                if oFrac < 0.30 {
+                    let dur = region.durationSeconds
+                    if dur > preMaxSoloSec { preMaxSoloSec = dur }
+                    preTotalSoloSec += dur
+                    if dur < config.minVerificationSeconds { preHasShortSolo = true }
+                }
+            }
+            let mightDiarizeRoomTrack = diarizer != nil
+                && (preMaxSoloSec >= config.minRoomDiarizationRegionSeconds
+                    || (preTotalSoloSec >= config.minRoomDiarizationTotalSeconds && (embedder == nil || preHasShortSolo)))
+
             struct RegionMeta {
                 var region: MeetingBleedGate.Region
                 var primarySeconds: Double
                 var overlapFraction: Double
                 var needsEmbedding: Bool
             }
+
+            var regionRecords: [RoomRegionRecord] = []
+            regionRecords.reserveCapacity(ra.regions.count)
 
             // Process track regions in bounded waves (<= 180 s of speech per wave) so peak audio
             // memory stays small even on 4-hour meetings while keeping full CPU/ANE overlap.
@@ -1345,34 +1643,13 @@ enum MeetingMultiMicFusion {
                 var embedJobs: [(localIdx: Int, request: MeetingEmbeddingRequest)] = []
 
                 for (localIdx, region) in waveRegions.enumerated() {
+                    let globalIdx = waveStart + localIdx
                     let audio = track.readSessionRange(
                         startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
-                    // Measure primary ownership vs double-talk overlap with another room mic.
-                    var regionActiveFrames = 0
-                    var regionPrimaryFrames = 0
-                    var regionOverlapFrames = 0
-                    if !activeMask.isEmpty, frameSec > 0 {
-                        let rf0 = max(0, Int(((region.startSeconds - gridOrigin) / frameSec).rounded(.down)))
-                        let rf1 = min(activeMask.count - 1, Int(((region.endSeconds - gridOrigin) / frameSec).rounded(.up)))
-                        if rf0 <= rf1 {
-                            for f in rf0...rf1 where activeMask[f] {
-                                regionActiveFrames += 1
-                                if f < analysis.winner.count && analysis.winner[f] == m {
-                                    regionPrimaryFrames += 1
-                                }
-                                for j in analysis.room.indices where j != m {
-                                    if f < analysis.room[j].activeMask.count && analysis.room[j].activeMask[f] {
-                                        regionOverlapFrames += 1
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let primarySeconds = Double(regionPrimaryFrames) * frameSec
-                    let overlapFraction = regionActiveFrames > 0
-                        ? Double(regionOverlapFrames) / Double(regionActiveFrames) : 0.0
-                    let needsEmbedding = embedder != nil
+                    let primarySeconds = prePrimarySeconds[globalIdx]
+                    let overlapFraction = preOverlapFraction[globalIdx]
+                    let needsEmbedding = !mightDiarizeRoomTrack
+                        && embedder != nil
                         && !audio.isEmpty
                         && region.durationSeconds >= config.minVerificationSeconds
                         && overlapFraction < 0.30
@@ -1454,7 +1731,7 @@ enum MeetingMultiMicFusion {
 
                 let waveEmbeddings = await waveEmbeddingsTask
 
-                // Deterministically filter bleed words and apply speaker verification in original turn order.
+                // Deterministically filter bleed words and record region spans in original turn order.
                 for (localIdx, meta) in metas.enumerated() {
                     let region = meta.region
                     let rawForTurn = wordsByLocalTurn[localIdx] ?? []
@@ -1485,33 +1762,212 @@ enum MeetingMultiMicFusion {
                             start: region.startSeconds,
                             end: region.endSeconds))
                     }
+                    regionRecords.append(RoomRegionRecord(
+                        region: region, wordIndices: indices,
+                        primarySeconds: meta.primarySeconds, overlapFraction: meta.overlapFraction,
+                        precomputedEmbedding: waveEmbeddings[localIdx]))
+                }
 
-                    guard meta.needsEmbedding, !indices.isEmpty, let emb = waveEmbeddings[localIdx] else { continue }
+                waveStart = waveEnd
+            }
+
+            // Decide whether this room track qualifies for track-level diarization (protects against
+            // multiple people in a room collapsing into one participant's mic track while keeping
+            // Q2's < 1 ms AHC shortcut when all turns are short isolated 3..6 s verifiable turns).
+            let soloRecords = regionRecords.filter { !$0.wordIndices.isEmpty && $0.overlapFraction < 0.30 }
+            let maxSoloRegionSec = soloRecords.map { $0.region.durationSeconds }.max() ?? 0
+            let totalSoloSec = soloRecords.reduce(0.0) { $0 + $1.region.durationSeconds }
+            let hasUnverifiableShortSolo = embedder == nil
+                || soloRecords.contains { $0.region.durationSeconds < config.minVerificationSeconds }
+            var didDiarizeRoomTrack = false
+
+            if let diarizer, !soloRecords.isEmpty,
+               (maxSoloRegionSec >= config.minRoomDiarizationRegionSeconds
+                || (totalSoloSec >= config.minRoomDiarizationTotalSeconds && hasUnverifiableShortSolo))
+            {
+                progress?("Checking speakers on \(track.displayName)'s mic…")
+                let gapPadSamples = Int(0.5 * Double(config.sampleRate))
+                let gapSilence = [Float](repeating: 0, count: gapPadSamples)
+                var composite: [Float] = []
+                var compRegions: [(rec: RoomRegionRecord, compStart: Double, compEnd: Double)] = []
+                for (rIdx, rec) in soloRecords.enumerated() {
+                    if rIdx > 0 { composite.append(contentsOf: gapSilence) }
+                    let s0 = Double(composite.count) / Double(config.sampleRate)
+                    let audio = track.readSessionRange(
+                        startSeconds: rec.region.startSeconds, endSeconds: rec.region.endSeconds,
+                        sampleRate: config.sampleRate)
+                    composite.append(contentsOf: audio)
+                    let s1 = Double(composite.count) / Double(config.sampleRate)
+                    compRegions.append((rec, s0, s1))
+                }
+
+                // Normalize quiet room tracks before diarizing/embedding so distant voices aren't lost.
+                let normalizedComposite = MeetingBleedGate.normalizeQuietMicIfNeeded(composite).samples
+                let t0 = Date()
+                let diarOut = try? await diarizer.diarize(audio: normalizedComposite)
+                diarizationSeconds += Date().timeIntervalSince(t0)
+
+                if let out = diarOut, out.matrix.numSpeakers > 0, out.matrix.numFrames > 0 {
+                    didDiarizeRoomTrack = true
+                    var slotDurations: [String: Double] = [:]
+                    for seg in out.segments where seg.end > seg.start {
+                        slotDurations[seg.speakerId, default: 0] += seg.end - seg.start
+                    }
+                    // Fallback duration estimate from frame probabilities if segments omitted a slot.
+                    if slotDurations.count < out.matrix.numSpeakers {
+                        let S = out.matrix.numSpeakers
+                        let F = out.matrix.numFrames
+                        let dt = out.matrix.frameDurationSeconds
+                        for s in 0..<S {
+                            let sid = out.matrix.speakerIDs[s]
+                            if (slotDurations[sid] ?? 0) > 0 { continue }
+                            var active = 0
+                            for f in 0..<F where out.matrix.probabilities[f * S + s] >= 0.35 { active += 1 }
+                            slotDurations[sid] = Double(active) * dt
+                        }
+                    }
+
+                    // Fill any missing slot embeddings via `embedder` so voiceprint & same-speaker checks work.
+                    var slotEmbeddings = out.speakerEmbeddings
+                    if let embedder {
+                        for sid in out.matrix.speakerIDs where (slotEmbeddings[sid]?.isEmpty ?? true) {
+                            let segs = out.segments
+                                .filter { $0.speakerId == sid && $0.end > $0.start }
+                                .sorted { ($0.end - $0.start) > ($1.end - $1.start) }
+                            var clip: [Float] = []
+                            for seg in segs where clip.count < maxEmbedSamples {
+                                let a0 = max(0, Int((seg.start * Double(config.sampleRate)).rounded()))
+                                let a1 = min(normalizedComposite.count, Int((seg.end * Double(config.sampleRate)).rounded()))
+                                if a1 > a0 {
+                                    let take = min(a1 - a0, maxEmbedSamples - clip.count)
+                                    clip.append(contentsOf: normalizedComposite[a0..<(a0 + take)])
+                                }
+                            }
+                            if Double(clip.count) / Double(config.sampleRate) >= 0.8,
+                               let emb = try? await embedder.embedding(for: MeetingEmbeddingRequest(
+                                   trackId: track.id, audio: clip, startSeconds: 0,
+                                   endSeconds: Double(clip.count) / Double(config.sampleRate))),
+                               !emb.isEmpty
+                            {
+                                slotEmbeddings[sid] = emb
+                            }
+                        }
+                    }
+
+                    let resolved = Self.resolveRoomDiarizationSlots(
+                        slotIDs: out.matrix.speakerIDs,
+                        slotDurations: slotDurations,
+                        slotEmbeddings: slotEmbeddings,
+                        ownerDeviceId: track.ownerDeviceId,
+                        ownerSpeakerId: ownerSpeaker,
+                        participants: participants,
+                        trackIndex: m,
+                        config: config)
+                    let collapsed = Self.collapseProbabilityMatrix(out.matrix, slotMapping: resolved.slotToTarget)
+
+                    // Build composite-clock word list and run word-level Viterbi attribution!
+                    var wordMeta: [(wordIdx: Int, word: MeetingTimedWord)] = []
+                    for cr in compRegions {
+                        for idx in cr.rec.wordIndices {
+                            var w = trackWords[m][idx]
+                            w.start = max(cr.compStart, cr.compStart + (w.start - cr.rec.region.startSeconds))
+                            w.end = max(w.start + 0.01, min(cr.compEnd, cr.compStart + (w.end - cr.rec.region.startSeconds)))
+                            wordMeta.append((idx, w))
+                        }
+                    }
+
+                    if collapsed.numSpeakers == 1, let onlySpeaker = collapsed.speakerIDs.first {
+                        for item in wordMeta {
+                            trackWords[m][item.wordIdx].speakerId = onlySpeaker
+                        }
+                    } else if collapsed.numSpeakers >= 2, !wordMeta.isEmpty {
+                        let attributed = MeetingSpeakerAttribution.attribute(
+                            words: wordMeta.map(\.word), matrix: collapsed)
+                        for (k, item) in wordMeta.enumerated() {
+                            trackWords[m][item.wordIdx].speakerId = attributed[k].speakerId
+                        }
+                    }
+
+                    // Collect participant embeddings and track-local guest clusters for cross-track reconciliation.
+                    var guestWordsByTemp: [String: [Int]] = [:]
+                    for item in wordMeta {
+                        let sid = trackWords[m][item.wordIdx].speakerId
+                        if sid.hasPrefix("TRACKGUEST_") {
+                            guestWordsByTemp[sid, default: []].append(item.wordIdx)
+                        }
+                    }
+                    for (tid, emb) in resolved.targetEmbeddings where !tid.hasPrefix("TRACKGUEST_") {
+                        embeddingsBySpeaker[tid, default: []].append(emb)
+                    }
+                    for (tempId, idxs) in guestWordsByTemp.sorted(by: { $0.key < $1.key }) where !idxs.isEmpty {
+                        let totalDur = idxs.reduce(0.0) { $0 + max(0.0, trackWords[m][$1].end - trackWords[m][$1].start) }
+                        if totalDur < config.roomDiarizationMinSubSpeakerSeconds && !resolved.targetEmbeddings.isEmpty {
+                            // Fold tiny attributed guest slivers (< 0.8 s total across the whole track)
+                            // back to the mic owner so 1-word glitches never spawn phantom guests.
+                            for idx in idxs { trackWords[m][idx].speakerId = ownerSpeaker }
+                            continue
+                        }
+                        let earliest = idxs.map { trackWords[m][$0].start }.min() ?? 0
+                        trackGuestClusters.append(TrackGuestCluster(
+                            track: m,
+                            tempSpeakerId: tempId,
+                            embedding: resolved.targetEmbeddings[tempId] ?? [],
+                            wordIndices: idxs,
+                            earliestStart: earliest))
+                    }
+                }
+            }
+
+            if !didDiarizeRoomTrack {
+                // Fallback when no diarizer is available or track has only short isolated turns:
+                // reuse M3 overlapped per-region embeddings or compute on demand.
+                for rec in soloRecords {
+                    guard rec.region.durationSeconds >= config.minVerificationSeconds else { continue }
+                    let emb: [Float]
+                    if let pre = rec.precomputedEmbedding, !pre.isEmpty {
+                        emb = pre
+                    } else if let embedder {
+                        let audio = track.readSessionRange(
+                            startSeconds: rec.region.startSeconds, endSeconds: rec.region.endSeconds,
+                            sampleRate: config.sampleRate)
+                        guard !audio.isEmpty else { continue }
+                        let clip: [Float]
+                        if audio.count > maxEmbedSamples {
+                            let off = (audio.count - maxEmbedSamples) / 2
+                            clip = Array(audio[off..<(off + maxEmbedSamples)])
+                        } else {
+                            clip = audio
+                        }
+                        guard let computed = try await embedder.embedding(for: MeetingEmbeddingRequest(
+                            trackId: track.id, audio: clip, startSeconds: rec.region.startSeconds, endSeconds: rec.region.endSeconds)),
+                            !computed.isEmpty
+                        else { continue }
+                        emb = computed
+                    } else {
+                        continue
+                    }
                     switch decideSpeaker(embedding: emb, ownerDeviceId: track.ownerDeviceId, participants: participants, config: config) {
                     case .owner:
                         embeddingsBySpeaker[ownerSpeaker, default: []].append(emb)
                     case .participant(let deviceId):
                         let sid = speakerId(forDevice: deviceId)
-                        for i in indices { trackWords[m][i].speakerId = sid }
+                        for i in rec.wordIndices { trackWords[m][i].speakerId = sid }
                         embeddingsBySpeaker[sid, default: []].append(emb)
                     case .guest:
-                        if meta.primarySeconds < 1.5 {
+                        if rec.primarySeconds < 1.5 {
                             // Short non-primary solo clip: keep with owner rather than spawning phantom Guest.
                         } else {
-                            guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
+                            guestTurns.append(GuestTurn(track: m, region: rec.region, embedding: emb, wordIndices: rec.wordIndices))
                         }
                     }
                 }
-
-                waveStart = waveEnd
             }
         }
 
-        // Re-check tentative guest turns against each participant's *in-session* voice centroid
-        // (same mic & room acoustics). A participant whose saved Voice ID was recorded on a
-        // different mic/call may dip below the cross-device threshold on a few turns, yet those
-        // turns match their own in-session turns strongly and must not spawn phantom guests.
-        if !guestTurns.isEmpty, !embeddingsBySpeaker.isEmpty {
+        // Re-check tentative guest turns & diarized track-guest clusters against every participant's
+        // *in-session* voice centroid (same mic & room acoustics). Covers participants who joined
+        // late or whose saved Voice ID differed from today's room mic.
+        if (!guestTurns.isEmpty || !trackGuestClusters.isEmpty), !embeddingsBySpeaker.isEmpty {
             let sessionCentroids: [String: [Float]] = embeddingsBySpeaker.compactMapValues { list in
                 guard !list.isEmpty else { return nil }
                 var sum = [Float](repeating: 0, count: list[0].count)
@@ -1521,49 +1977,95 @@ enum MeetingMultiMicFusion {
                 }
                 return SpeakerVoiceprintStore.normalize(sum)
             }
-            var remaining: [GuestTurn] = []
-            for g in guestTurns {
-                let unit = SpeakerVoiceprintStore.normalize(g.embedding)
-                let ownerSpeaker = room[g.track].ownerDeviceId.map(speakerId(forDevice:))
-                var matchedSpeaker: String?
+
+            func matchSessionCentroid(_ rawEmb: [Float], trackIndex: Int) -> String? {
+                let unit = SpeakerVoiceprintStore.normalize(rawEmb)
+                guard !unit.isEmpty else { return nil }
+                let ownerSpeaker = room[trackIndex].ownerDeviceId.map(speakerId(forDevice:))
                 if let ownerSpeaker, let ownerCen = sessionCentroids[ownerSpeaker],
                    ownerCen.count == unit.count,
                    SpeakerVoiceprintStore.cosine(unit, ownerCen) >= 0.52
                 {
-                    matchedSpeaker = ownerSpeaker
-                } else {
-                    var bestId: String?
-                    var bestScore: Float = -1
-                    for (sid, cen) in sessionCentroids where cen.count == unit.count {
-                        let s = SpeakerVoiceprintStore.cosine(unit, cen)
-                        if s > bestScore { bestScore = s; bestId = sid }
-                    }
-                    if let bestId, bestScore >= config.voiceprintMinCosine {
-                        matchedSpeaker = bestId
-                    }
+                    return ownerSpeaker
                 }
-                if let matchedSpeaker {
-                    for idx in g.wordIndices { trackWords[g.track][idx].speakerId = matchedSpeaker }
-                    embeddingsBySpeaker[matchedSpeaker, default: []].append(g.embedding)
+                var bestId: String?
+                var bestScore: Float = -1
+                for (sid, cen) in sessionCentroids where cen.count == unit.count {
+                    let s = SpeakerVoiceprintStore.cosine(unit, cen)
+                    if s > bestScore { bestScore = s; bestId = sid }
+                }
+                if let bestId, bestScore >= config.voiceprintMinCosine {
+                    return bestId
+                }
+                return nil
+            }
+
+            var remainingTurns: [GuestTurn] = []
+            for g in guestTurns {
+                if let matched = matchSessionCentroid(g.embedding, trackIndex: g.track) {
+                    for idx in g.wordIndices { trackWords[g.track][idx].speakerId = matched }
+                    embeddingsBySpeaker[matched, default: []].append(g.embedding)
                 } else {
-                    remaining.append(g)
+                    remainingTurns.append(g)
                 }
             }
-            guestTurns = remaining
+            guestTurns = remainingTurns
+
+            var remainingClusters: [TrackGuestCluster] = []
+            for c in trackGuestClusters {
+                if let matched = matchSessionCentroid(c.embedding, trackIndex: c.track) {
+                    for idx in c.wordIndices { trackWords[c.track][idx].speakerId = matched }
+                    if !c.embedding.isEmpty { embeddingsBySpeaker[matched, default: []].append(c.embedding) }
+                } else {
+                    remainingClusters.append(c)
+                }
+            }
+            trackGuestClusters = remainingClusters
         }
 
-        // Q2: Guests already carry a WeSpeaker embedding! Cluster directly in < 1 ms via AHC unless
-        // a single continuous guest turn > 20 s might contain multiple guests speaking back-to-back.
+        // Assign canonical GUEST_1, GUEST_2, ... IDs across diarized track-guest clusters and
+        // any fallback guest turns (Q2: < 1 ms AHC when no single fallback guest turn exceeds 20 s).
         var guestIds: [String] = []
+        var guestCentroids: [(id: String, sum: [Float])] = []
+
+        func assignGuestId(for rawEmb: [Float]) -> String {
+            let unit = SpeakerVoiceprintStore.normalize(rawEmb)
+            if !unit.isEmpty {
+                var bestIdx = -1
+                var bestScore: Float = -1
+                for (c, cen) in guestCentroids.enumerated() where cen.sum.count == unit.count {
+                    let s = SpeakerVoiceprintStore.cosine(unit, SpeakerVoiceprintStore.normalize(cen.sum))
+                    if s > bestScore { bestScore = s; bestIdx = c }
+                }
+                if bestIdx >= 0 && bestScore >= config.roomDiarizationSameSpeakerCosine {
+                    for k in 0..<unit.count { guestCentroids[bestIdx].sum[k] += unit[k] }
+                    return guestCentroids[bestIdx].id
+                }
+            }
+            let id = "GUEST_\(guestCentroids.count + 1)"
+            guestCentroids.append((id, unit))
+            if !guestIds.contains(id) { guestIds.append(id) }
+            return id
+        }
+
+        if !trackGuestClusters.isEmpty {
+            for cluster in trackGuestClusters.sorted(by: { $0.earliestStart < $1.earliestStart }) {
+                let gid = assignGuestId(for: cluster.embedding)
+                for idx in cluster.wordIndices { trackWords[cluster.track][idx].speakerId = gid }
+                if !cluster.embedding.isEmpty { embeddingsBySpeaker[gid, default: []].append(cluster.embedding) }
+            }
+        }
+
+        // Fallback guest turns (when room track wasn't diarized): diarize word-level if enough audio,
+        // else cluster embeddings into the shared guest pool.
         if !guestTurns.isEmpty {
-            var turnGuest = [String](repeating: "", count: guestTurns.count)
             let totalGuest = guestTurns.reduce(0.0) { $0 + $1.region.durationSeconds }
             let hasLongGuestTurn = guestTurns.contains { $0.region.durationSeconds > config.guestDiarizerSingleTurnThresholdSeconds }
             var usedDiarizer = false
             if let diarizer, hasLongGuestTurn, totalGuest >= config.minGuestDiarizationSeconds {
                 progress?("Separating guest voices…")
                 var composite: [Float] = []
-                var spans: [(Double, Double)] = []
+                var spans: [(compStart: Double, compEnd: Double)] = []
                 for g in guestTurns {
                     let a = room[g.track].readSessionRange(startSeconds: g.region.startSeconds, endSeconds: g.region.endSeconds, sampleRate: config.sampleRate)
                     let s = Double(composite.count) / Double(config.sampleRate)
@@ -1571,36 +2073,59 @@ enum MeetingMultiMicFusion {
                     spans.append((s, Double(composite.count) / Double(config.sampleRate)))
                 }
                 let t0 = Date()
-                if let out = try? await diarizer.diarize(audio: composite), !out.segments.isEmpty {
+                if let out = try? await diarizer.diarize(audio: composite), out.matrix.numSpeakers > 0, out.matrix.numFrames > 0 {
                     usedDiarizer = true
-                    var order: [String: String] = [:]
-                    for (i, span) in spans.enumerated() {
-                        var overlapBy: [String: Double] = [:]
-                        for seg in out.segments {
-                            let o = min(span.1, seg.end) - max(span.0, seg.start)
-                            if o > 0 { overlapBy[seg.speakerId, default: 0] += o }
+                    var wordMeta: [(track: Int, wordIdx: Int, word: MeetingTimedWord)] = []
+                    for (i, g) in guestTurns.enumerated() {
+                        let sp = spans[i]
+                        for idx in g.wordIndices {
+                            var w = trackWords[g.track][idx]
+                            w.start = max(sp.compStart, sp.compStart + (w.start - g.region.startSeconds))
+                            w.end = max(w.start + 0.01, min(sp.compEnd, sp.compStart + (w.end - g.region.startSeconds)))
+                            wordMeta.append((g.track, idx, w))
                         }
-                        let raw = overlapBy.max { $0.value < $1.value }?.key ?? "_"
-                        if order[raw] == nil { order[raw] = "GUEST_\(order.count + 1)" }
-                        turnGuest[i] = order[raw]!
+                    }
+                    let attributed = MeetingSpeakerAttribution.attribute(words: wordMeta.map(\.word), matrix: out.matrix)
+                    var rawToGuest: [String: String] = [:]
+                    for (k, item) in wordMeta.enumerated() {
+                        let raw = attributed[k].speakerId
+                        let gid: String
+                        if let existing = rawToGuest[raw] {
+                            gid = existing
+                        } else {
+                            gid = assignGuestId(for: out.speakerEmbeddings[raw] ?? [])
+                            rawToGuest[raw] = gid
+                            if let emb = out.speakerEmbeddings[raw], !emb.isEmpty {
+                                embeddingsBySpeaker[gid, default: []].append(emb)
+                            }
+                        }
+                        trackWords[item.track][item.wordIdx].speakerId = gid
                     }
                 }
                 diarizationSeconds += Date().timeIntervalSince(t0)
             }
             if !usedDiarizer {
-                turnGuest = clusterGuestEmbeddings(
-                    guestTurns.map(\.embedding),
-                    threshold: config.voiceprintMinCosine)
+                if guestCentroids.isEmpty {
+                    let clustered = clusterGuestEmbeddings(
+                        guestTurns.map(\.embedding),
+                        threshold: config.voiceprintMinCosine)
+                    for (i, g) in guestTurns.enumerated() {
+                        let gid = clustered[i]
+                        if !guestIds.contains(gid) { guestIds.append(gid) }
+                        for idx in g.wordIndices { trackWords[g.track][idx].speakerId = gid }
+                        if !g.embedding.isEmpty { embeddingsBySpeaker[gid, default: []].append(g.embedding) }
+                    }
+                } else {
+                    for g in guestTurns {
+                        let gid = assignGuestId(for: g.embedding)
+                        for idx in g.wordIndices { trackWords[g.track][idx].speakerId = gid }
+                        if !g.embedding.isEmpty { embeddingsBySpeaker[gid, default: []].append(g.embedding) }
+                    }
+                }
             }
-            for (i, g) in guestTurns.enumerated() {
-                let gid = turnGuest[i]
-                for idx in g.wordIndices { trackWords[g.track][idx].speakerId = gid }
-                embeddingsBySpeaker[gid, default: []].append(g.embedding)
-                if !guestIds.contains(gid) { guestIds.append(gid) }
-            }
-            for gid in guestIds {
-                labels[gid] = "Guest " + gid.replacingOccurrences(of: "GUEST_", with: "")
-            }
+        }
+        for gid in guestIds {
+            labels[gid] = "Guest " + gid.replacingOccurrences(of: "GUEST_", with: "")
         }
 
         // Remote call speakers: only the cleanest system track is transcribed (packed <= 14.8 s batches

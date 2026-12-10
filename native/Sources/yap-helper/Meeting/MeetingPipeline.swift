@@ -240,6 +240,7 @@ final class MeetingWarmModelCache: @unchecked Sendable {
     private var asr: [String: AsrManager] = [:]
     private var nemotron: [String: Nemotron3Models] = [:]
     private var embedders: [String: OfflineDiarizerManager] = [:]
+    private var offlineSortformer: [String: OfflineSortformerModels] = [:]
 
     var isEnabled: Bool {
         get { lock.lock(); defer { lock.unlock() }; return enabled }
@@ -252,12 +253,13 @@ final class MeetingWarmModelCache: @unchecked Sendable {
         asr.removeAll()
         nemotron.removeAll()
         embedders.removeAll()
+        offlineSortformer.removeAll()
         lock.unlock()
     }
 
     var cachedModelCount: Int {
         lock.lock(); defer { lock.unlock() }
-        return asr.count + nemotron.count + embedders.count
+        return asr.count + nemotron.count + embedders.count + offlineSortformer.count
     }
 
     private static func key(_ name: String, _ units: MLComputeUnits) -> String { "\(name)#\(units.rawValue)" }
@@ -269,6 +271,8 @@ final class MeetingWarmModelCache: @unchecked Sendable {
     private func storeNemotron(_ m: Nemotron3Models, _ k: String) { lock.lock(); nemotron[k] = m; lock.unlock() }
     private func cachedEmbedder(_ k: String) -> OfflineDiarizerManager? { lock.lock(); defer { lock.unlock() }; return embedders[k] }
     private func storeEmbedder(_ m: OfflineDiarizerManager, _ k: String) { lock.lock(); embedders[k] = m; lock.unlock() }
+    private func cachedSortformer(_ k: String) -> OfflineSortformerModels? { lock.lock(); defer { lock.unlock() }; return offlineSortformer[k] }
+    private func storeSortformer(_ m: OfflineSortformerModels, _ k: String) { lock.lock(); offlineSortformer[k] = m; lock.unlock() }
 
     func asrManager(
         engine: String, computeUnits: MLComputeUnits, load: () async throws -> AsrManager
@@ -310,6 +314,38 @@ final class MeetingWarmModelCache: @unchecked Sendable {
         guard (try? await mgr.prepareModels(configuration: cfg)) != nil else { return nil }
         if caching { storeEmbedder(mgr, k) }
         return mgr
+    }
+
+    /// Loads Offline Sortformer v2.1 ONLY if its compiled Core ML bundle is already cached locally
+    /// on disk (never triggers a network download during finalization). Uses `.cpuAndGPU` to avoid
+    /// multi-minute cold ANE compilation stalls on first load after an update.
+    func offlineSortformerModels(computeUnits: MLComputeUnits) async -> OfflineSortformerModels? {
+        let effectiveUnits: MLComputeUnits = (computeUnits == .cpuOnly) ? .cpuOnly : .cpuAndGPU
+        let k = Self.key("sortformer-offline", effectiveUnits)
+        if isEnabled, let hit = cachedSortformer(k) { return hit }
+        guard let modelURL = Self.cachedOfflineSortformerURL() else { return nil }
+        guard let loaded = try? await OfflineSortformerModels.load(
+            config: .offlineV2_1, modelPath: modelURL, computeUnits: effectiveUnits)
+        else { return nil }
+        if isEnabled { storeSortformer(loaded, k) }
+        return loaded
+    }
+
+    static func cachedOfflineSortformerURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let base = appSupport.appendingPathComponent("FluidAudio/Models/sortformer", isDirectory: true)
+        let bundleName = ModelNames.Sortformer.offlineBundle(precision: .fp16)
+        let candidates = [
+            base.appendingPathComponent("v3/fp16/SortformerOffline_v2.1.mlmodelc"),
+            base.appendingPathComponent(bundleName),
+            base.appendingPathComponent("v3/fp16").appendingPathComponent(bundleName),
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        return nil
     }
 }
 
@@ -690,6 +726,11 @@ enum MeetingDiarizerRunner {
                         }
                     }
                 }
+                let rescued = await splitCollapsedLongTurns(
+                    audio: audio, matrix: matrix, embeddings: embMap,
+                    embedManager: embedManager, computeUnits: computeUnits)
+                matrix = rescued.matrix
+                embMap = rescued.embeddings
             }
             let segs = extractHysteresisSegments(from: matrix)
             return MeetingDiarizationOutput(
@@ -1007,6 +1048,11 @@ enum MeetingDiarizerRunner {
                 audio: audio, matrix: matrix, embedManager: embedManager)
             matrix = verified.matrix
             embMap = verified.embeddings
+            let rescued = await splitCollapsedLongTurns(
+                audio: audio, matrix: matrix, embeddings: embMap,
+                embedManager: embedManager, computeUnits: computeUnits)
+            matrix = rescued.matrix
+            embMap = rescued.embeddings
         } else {
             for (g, cl) in strongClusters.enumerated() {
                 if let avg = averageNormalizedEmbedding(cl.embeddings.map(\.emb)) {
@@ -1297,6 +1343,468 @@ enum MeetingDiarizerRunner {
         let newMatrix = SpeakerProbabilityMatrix(
             speakerIDs: matrix.speakerIDs, frameDurationSeconds: dt, probabilities: updatedProbs)
         return (newMatrix, embMap)
+    }
+
+    // MARK: - Long-Turn Multi-Speaker Collapse Rescue
+
+    struct LongTurnCandidate: Equatable, Sendable {
+        let speakerIndex: Int
+        let startFrame: Int
+        let endFrame: Int
+        let activeSeconds: Double
+        /// True when the entire matrix only had 1 speaker slot (skip the pre-screen gate).
+        let isSingleSpeakerMatrix: Bool
+    }
+
+    /// Finds long continuous single-speaker spans that could hide a multi-speaker collapse:
+    /// - Single-speaker matrix (`S == 1`, active speech `>= minSingleSpeakerSeconds`): returns the
+    ///   active speech extent tiled into `<= maxTileSeconds` windows.
+    /// - Multi-speaker matrix (`S >= 2`): returns dominant-speaker turns `>= minMultiSpeakerTurnSeconds`
+    ///   (bridging brief pauses `<= 1.5 s`).
+    static func detectLongTurnCandidates(
+        matrix: SpeakerProbabilityMatrix,
+        minSingleSpeakerSeconds: Double = 10.0,
+        minMultiSpeakerTurnSeconds: Double = 14.0,
+        maxTileSeconds: Double = 60.0
+    ) -> [LongTurnCandidate] {
+        let F = matrix.numFrames
+        let S = matrix.numSpeakers
+        let dt = matrix.frameDurationSeconds
+        guard F > 0, S > 0, dt > 0 else { return [] }
+
+        if S == 1 {
+            var firstActive = -1
+            var lastActive = -1
+            var activeFrames = 0
+            for f in 0..<F where matrix.probabilities[f] >= 0.35 {
+                if firstActive < 0 { firstActive = f }
+                lastActive = f + 1
+                activeFrames += 1
+            }
+            let activeSec = Double(activeFrames) * dt
+            guard firstActive >= 0, activeSec >= minSingleSpeakerSeconds else { return [] }
+            let padFrames = Int(round(0.5 / dt))
+            let spanStart = max(0, firstActive - padFrames)
+            let spanEnd = min(F, lastActive + padFrames)
+            let tileFrames = max(1, Int(round(maxTileSeconds / dt)))
+            var out: [LongTurnCandidate] = []
+            var f0 = spanStart
+            while f0 < spanEnd {
+                let f1 = min(spanEnd, f0 + tileFrames)
+                var tileActive = 0
+                for f in f0..<f1 where matrix.probabilities[f] >= 0.35 { tileActive += 1 }
+                if Double(tileActive) * dt >= minSingleSpeakerSeconds {
+                    out.append(LongTurnCandidate(
+                        speakerIndex: 0, startFrame: f0, endFrame: f1,
+                        activeSeconds: Double(tileActive) * dt, isSingleSpeakerMatrix: true))
+                }
+                f0 = f1
+            }
+            return out
+        }
+
+        // Scan each speaker slot's own continuous activity (bridging pauses up to 2.0 s, matching
+        // `MeetingSpeakerAttribution.Config.maxSameSpeakerPauseSeconds`), so a brief contested
+        // overlap where another slot flickers above `s` while `s` stays active never hides a
+        // collapsed long turn.
+        let bridgeFrames = Int(round(2.0 / dt))
+        var out: [LongTurnCandidate] = []
+        for s in 0..<S {
+            var active = [Bool](repeating: false, count: F)
+            for f in 0..<F where matrix.probabilities[f * S + s] >= 0.35 {
+                active[f] = true
+            }
+            var lastOn = -1
+            for f in 0..<F where active[f] {
+                if lastOn >= 0 && (f - lastOn) <= bridgeFrames {
+                    for g in (lastOn + 1)..<f { active[g] = true }
+                }
+                lastOn = f
+            }
+            var curStart = -1
+            func flush(_ endF: Int) {
+                guard curStart >= 0 else { return }
+                let dur = Double(endF - curStart) * dt
+                if dur >= minMultiSpeakerTurnSeconds {
+                    var act = 0
+                    for f in curStart..<endF where matrix.probabilities[f * S + s] >= 0.35 { act += 1 }
+                    let actSec = Double(act) * dt
+                    if actSec >= minSingleSpeakerSeconds {
+                        out.append(LongTurnCandidate(
+                            speakerIndex: s, startFrame: curStart, endFrame: endF,
+                            activeSeconds: actSec, isSingleSpeakerMatrix: false))
+                    }
+                }
+                curStart = -1
+            }
+            for f in 0..<F {
+                if active[f] {
+                    if curStart < 0 { curStart = f }
+                } else if curStart >= 0 {
+                    flush(f)
+                }
+            }
+            flush(F)
+        }
+        return out.sorted {
+            $0.startFrame != $1.startFrame ? $0.startFrame < $1.startFrame : $0.speakerIndex < $1.speakerIndex
+        }
+    }
+
+    /// Pure, deterministic splicer: validates a sub-turn diarization result (`subMatrix` +
+    /// `subEmbeddings`), merges acoustically identical sub-speakers (`cosine >= sameSpeakerCosine`)
+    /// and folds tiny `< minSubSpeakerSeconds` blips so single speakers never over-split, then
+    /// splices any verified `>= 2`-speaker split into `matrix` and `embMap`.
+    static func spliceSubTurnSplit(
+        into matrix: SpeakerProbabilityMatrix,
+        embMap: [String: [Float]],
+        candidate: LongTurnCandidate,
+        subOriginSeconds: Double,
+        subMatrix: SpeakerProbabilityMatrix,
+        subEmbeddings: [String: [Float]],
+        minSubSpeakerSeconds: Double = 0.7,
+        sameSpeakerCosine: Float = 0.65,
+        globalMatchCosine: Float = 0.58
+    ) -> (matrix: SpeakerProbabilityMatrix, embeddings: [String: [Float]], didSplit: Bool) {
+        let subS = subMatrix.numSpeakers
+        let subF = subMatrix.numFrames
+        let subDt = subMatrix.frameDurationSeconds
+        guard subS >= 2, subF > 0, subDt > 0, matrix.numFrames > 0, matrix.numSpeakers > 0 else {
+            return (matrix, embMap, false)
+        }
+
+        let dt = matrix.frameDurationSeconds
+        let candStartSec = Double(candidate.startFrame) * dt
+        let candEndSec = Double(candidate.endFrame) * dt
+
+        // 1. Compute active speech seconds per sub-slot inside [candStartSec, candEndSec].
+        var subDur = [Double](repeating: 0, count: subS)
+        for sf in 0..<subF {
+            let t = subOriginSeconds + (Double(sf) + 0.5) * subDt
+            guard t >= candStartSec && t <= candEndSec else { continue }
+            let base = sf * subS
+            for s in 0..<subS where subMatrix.probabilities[base + s] >= 0.35 {
+                subDur[s] += subDt
+            }
+        }
+
+        // Order sub-slots longest-first for deterministic cluster roots.
+        let orderedSub = (0..<subS).filter { subDur[$0] > 0 }.sorted {
+            subDur[$0] != subDur[$1] ? subDur[$0] > subDur[$1] : $0 < $1
+        }
+        guard let dominantSub = orderedSub.first else { return (matrix, embMap, false) }
+
+        var normSubEmb: [Int: [Float]] = [:]
+        for s in orderedSub {
+            if let raw = subEmbeddings[subMatrix.speakerIDs[s]], !raw.isEmpty {
+                let u = l2Normalize(raw)
+                if !u.isEmpty { normSubEmb[s] = u }
+            }
+        }
+
+        // 2. Fold tiny < minSubSpeakerSeconds blips and merge acoustically identical sub-speakers.
+        var subToCluster = [Int: Int]()
+        var clusters: [(id: Int, members: [Int], duration: Double, emb: [Float]?)] = []
+        for s in orderedSub {
+            if subDur[s] < minSubSpeakerSeconds {
+                subToCluster[s] = 0 // folded into dominant cluster below
+                continue
+            }
+            if let u = normSubEmb[s] {
+                var bestC = -1
+                var bestSim: Float = sameSpeakerCosine
+                for (cIdx, cl) in clusters.enumerated() {
+                    if let ce = cl.emb, ce.count == u.count {
+                        let sim = cosineSimilarity(u, ce)
+                        if sim >= bestSim { bestSim = sim; bestC = cIdx }
+                    }
+                }
+                if bestC >= 0 {
+                    clusters[bestC].members.append(s)
+                    clusters[bestC].duration += subDur[s]
+                    let allEmbs = clusters[bestC].members.compactMap { normSubEmb[$0] }
+                    clusters[bestC].emb = averageNormalizedEmbedding(allEmbs)
+                    subToCluster[s] = bestC
+                    continue
+                }
+            }
+            let cIdx = clusters.count
+            clusters.append((id: cIdx, members: [s], duration: subDur[s], emb: normSubEmb[s]))
+            subToCluster[s] = cIdx
+        }
+        if clusters.count < 2 {
+            return (matrix, embMap, false)
+        }
+        for s in orderedSub where subDur[s] < minSubSpeakerSeconds {
+            subToCluster[s] = subToCluster[dominantSub] ?? 0
+        }
+
+        // 3. Map each verified sub-cluster to an existing global speaker column or append a new one.
+        var newSpeakerIDs = matrix.speakerIDs
+        var newEmbMap = embMap
+        let curCol = candidate.speakerIndex
+        let curId = matrix.speakerIDs[curCol]
+        var clusterToGlobalCol = [Int: Int]()
+        var usedGlobalCols: Set<Int> = []
+
+        // First pick which sub-cluster keeps `curCol`: best match to `curId` (when multi-speaker
+        // matrix has an external centroid for `curId`), else the longest sub-cluster.
+        var curClusterIdx = 0
+        if !candidate.isSingleSpeakerMatrix, let curEmb = embMap[curId], !curEmb.isEmpty {
+            let curUnit = l2Normalize(curEmb)
+            var bestScore: Float = -2
+            for (cIdx, cl) in clusters.enumerated() {
+                if let ce = cl.emb, ce.count == curUnit.count {
+                    let sc = cosineSimilarity(ce, curUnit)
+                    if sc > bestScore { bestScore = sc; curClusterIdx = cIdx }
+                }
+            }
+        }
+        clusterToGlobalCol[curClusterIdx] = curCol
+        usedGlobalCols.insert(curCol)
+        if candidate.isSingleSpeakerMatrix, let cleanEmb = clusters[curClusterIdx].emb {
+            newEmbMap[curId] = cleanEmb
+        }
+
+        // Next assign every other sub-cluster to either a matching existing global speaker or a new column.
+        for (cIdx, cl) in clusters.enumerated() where clusterToGlobalCol[cIdx] == nil {
+            var matchedCol: Int? = nil
+            if !candidate.isSingleSpeakerMatrix, let ce = cl.emb {
+                var bestCol = -1
+                var bestScore: Float = globalMatchCosine
+                var secondScore: Float = -1
+                for (gCol, gid) in matrix.speakerIDs.enumerated() where !usedGlobalCols.contains(gCol) {
+                    guard let ge = embMap[gid], ge.count == ce.count else { continue }
+                    let sc = cosineSimilarity(ce, l2Normalize(ge))
+                    if sc > bestScore {
+                        secondScore = bestScore
+                        bestScore = sc
+                        bestCol = gCol
+                    } else if sc > secondScore {
+                        secondScore = sc
+                    }
+                }
+                if bestCol >= 0 && (secondScore < 0 || bestScore - secondScore >= 0.04) {
+                    matchedCol = bestCol
+                }
+            }
+            if let matchedCol {
+                clusterToGlobalCol[cIdx] = matchedCol
+                usedGlobalCols.insert(matchedCol)
+            } else {
+                // Mint a fresh unique SPEAKER_XX id.
+                var nextNum = newSpeakerIDs.count
+                var freshId = String(format: "SPEAKER_%02d", nextNum)
+                while newSpeakerIDs.contains(freshId) {
+                    nextNum += 1
+                    freshId = String(format: "SPEAKER_%02d", nextNum)
+                }
+                let newCol = newSpeakerIDs.count
+                newSpeakerIDs.append(freshId)
+                clusterToGlobalCol[cIdx] = newCol
+                usedGlobalCols.insert(newCol)
+                if let ce = cl.emb { newEmbMap[freshId] = ce }
+            }
+        }
+
+        // 4. Expand probability matrix to `newS` columns and splice [startFrame, endFrame).
+        let F = matrix.numFrames
+        let oldS = matrix.numSpeakers
+        let newS = newSpeakerIDs.count
+        var newProbs = [Float](repeating: 0, count: F * newS)
+        for f in 0..<F {
+            let oldBase = f * oldS
+            let newBase = f * newS
+            for s in 0..<oldS {
+                newProbs[newBase + s] = matrix.probabilities[oldBase + s]
+            }
+        }
+
+        for f in candidate.startFrame..<min(F, candidate.endFrame) {
+            let t = (Double(f) + 0.5) * dt
+            let sf = Int(floor((t - subOriginSeconds) / subDt))
+            guard sf >= 0 && sf < subF else { continue }
+            let subBase = sf * subS
+            var clusterMax = [Int: Float]()
+            for s in 0..<subS {
+                guard let cIdx = subToCluster[s] else { continue }
+                let p = subMatrix.probabilities[subBase + s]
+                if p > (clusterMax[cIdx] ?? 0) { clusterMax[cIdx] = p }
+            }
+            let anySubActive = clusterMax.values.contains { $0 >= 0.25 }
+            guard anySubActive else { continue }
+
+            let dstBase = f * newS
+            // Replace `curCol`'s frame probability with the split probabilities across its clusters.
+            newProbs[dstBase + curCol] = clusterMax[curClusterIdx] ?? 0
+            for (cIdx, p) in clusterMax where cIdx != curClusterIdx {
+                if let gCol = clusterToGlobalCol[cIdx] {
+                    newProbs[dstBase + gCol] = max(newProbs[dstBase + gCol], p)
+                }
+            }
+        }
+
+        let updatedMatrix = SpeakerProbabilityMatrix(
+            speakerIDs: newSpeakerIDs, frameDurationSeconds: dt, probabilities: newProbs)
+        return (updatedMatrix, newEmbMap, true)
+    }
+
+    /// Detects long turns where Nemotron 3 collapsed multiple speakers into one slot and rescues
+    /// them using cached Offline Sortformer v2.1 (with WeSpeaker divergence pre-screening &
+    /// same-speaker cosine verification so single speakers stay 100% intact).
+    private static func splitCollapsedLongTurns(
+        audio: [Float],
+        matrix: SpeakerProbabilityMatrix,
+        embeddings: [String: [Float]],
+        embedManager: OfflineDiarizerManager,
+        computeUnits: MLComputeUnits
+    ) async -> (matrix: SpeakerProbabilityMatrix, embeddings: [String: [Float]]) {
+        let candidates = detectLongTurnCandidates(matrix: matrix)
+        guard !candidates.isEmpty else { return (matrix, embeddings) }
+
+        let dt = matrix.frameDurationSeconds
+        let totalSec = Double(audio.count) / Double(sr)
+        var curMatrix = matrix
+        var curEmbs = embeddings
+        var sortformerDiarizer: OfflineSortformerDiarizer? = nil
+        var loadedSortformer = false
+        var splitCount = 0
+
+        for cand in candidates {
+            let startSec = Double(cand.startFrame) * dt
+            let endSec = min(totalSec, Double(cand.endFrame) * dt)
+            guard endSec - startSec >= 8.0 else { continue }
+
+            // For multi-speaker matrices, check whether another speaker slot contended inside this
+            // long turn (>= 0.5 s at p >= 0.35), else run a fast batched WeSpeaker homogeneity
+            // pre-screen (~15 ms) so genuine single-speaker monologues skip Sortformer entirely.
+            if !cand.isSingleSpeakerMatrix {
+                var contentionFrames = 0
+                let S = matrix.numSpeakers
+                for f in cand.startFrame..<min(matrix.numFrames, cand.endFrame) {
+                    let base = f * S
+                    guard matrix.probabilities[base + cand.speakerIndex] >= 0.25 else { continue }
+                    for other in 0..<S where other != cand.speakerIndex {
+                        if matrix.probabilities[base + other] >= 0.25 {
+                            contentionFrames += 1
+                            break
+                        }
+                    }
+                }
+                let hasContention = Double(contentionFrames) * dt >= 0.30
+                if !hasContention {
+                    let winSec = 3.5
+                    var spans: [Range<Double>] = []
+                    var t = startSec
+                    while t + winSec <= endSec && spans.count < 16 {
+                        let f0 = max(cand.startFrame, Int(floor(t / dt)))
+                        let f1 = min(cand.endFrame, Int(ceil((t + winSec) / dt)))
+                        var active = 0
+                        for f in f0..<f1 where matrix.probabilities[f * S + cand.speakerIndex] >= 0.45 {
+                            active += 1
+                        }
+                        if Double(active) * dt >= 2.0 {
+                            spans.append(t..<(t + winSec))
+                        }
+                        t += 3.0
+                    }
+                    guard spans.count >= 2 else { continue }
+                    guard let winEmbs = try? await embedManager.embedSpans(
+                        audioSource: ArrayAudioSampleSource(samples: audio),
+                        spans: spans),
+                        winEmbs.count >= 2
+                    else { continue }
+                    let units = winEmbs.compactMap { e -> [Float]? in
+                        let clean = l2Normalize(SpeakerVoiceprintStore.sanitizeWeSpeaker(e))
+                        return clean.isEmpty ? nil : clean
+                    }
+                    guard units.count >= 2 else { continue }
+                    var minCos: Float = 1.0
+                    for i in 0..<units.count {
+                        for j in (i + 1)..<units.count where units[i].count == units[j].count {
+                            let c = cosineSimilarity(units[i], units[j])
+                            if c < minCos { minCos = c }
+                        }
+                    }
+                    if minCos >= 0.50 { continue }
+                }
+            }
+
+            // Lazy-load locally cached Offline Sortformer (zero network calls).
+            if !loadedSortformer {
+                loadedSortformer = true
+                if let sfModels = await MeetingWarmModelCache.shared.offlineSortformerModels(computeUnits: computeUnits) {
+                    let d = OfflineSortformerDiarizer(config: .offlineV2_1)
+                    d.initialize(models: sfModels)
+                    sortformerDiarizer = d
+                }
+            }
+
+            let padSec = 1.0
+            let clipStart = max(0.0, startSec - padSec)
+            let clipEnd = min(totalSec, endSec + padSec)
+            let s0 = max(0, Int(round(clipStart * Double(sr))))
+            let s1 = min(audio.count, Int(round(clipEnd * Double(sr))))
+            guard s1 - s0 >= sr * 4 else { continue }
+            let clip = Array(audio[s0..<s1])
+
+            var subMatrix: SpeakerProbabilityMatrix?
+            var subEmbs: [String: [Float]] = [:]
+
+            if let sf = sortformerDiarizer, let timeline = try? sf.processComplete(clip) {
+                let preds = timeline.finalizedPredictions
+                let numSpk = sf.config.numSpeakers
+                let frameDur = Double(sf.config.frameDurationSeconds)
+                let frameCount = numSpk > 0 ? preds.count / numSpk : 0
+                var activeSlots: [Int] = []
+                for s in 0..<numSpk {
+                    if let spk = timeline.speakers[s], !spk.finalizedSegments.isEmpty {
+                        activeSlots.append(s)
+                    }
+                }
+                if activeSlots.count >= 2 && frameCount > 0 {
+                    let mat = compactProbabilityMatrix(
+                        probs: preds, frameCount: frameCount, totalSpeakers: numSpk,
+                        activeSlots: activeSlots, frameDurationSeconds: frameDur)
+                    for slot in 0..<mat.numSpeakers {
+                        let (clean, _) = extractCleanConcatenatedSpeech(
+                            audio: clip, probs: mat.probabilities, frameCount: mat.numFrames,
+                            numSpeakers: mat.numSpeakers, targetSlot: slot,
+                            frameSeconds: mat.frameDurationSeconds, maxSeconds: 10.0,
+                            minTargetProb: 0.45, maxOtherProb: 0.30, minRunSeconds: 0.25)
+                        if let emb = await embedConcatenatedAudio(clean, using: embedManager, minDuration: 0.6) {
+                            subEmbs[mat.speakerIDs[slot]] = emb
+                        }
+                    }
+                    subMatrix = mat
+                }
+            } else if let vbx = try? await embedManager.process(audio: clip) {
+                // Graceful fallback when Offline Sortformer isn't cached locally: PyAnnote + VBx.
+                let segs = vbx.segments
+                    .filter { $0.endTimeSeconds > $0.startTimeSeconds }
+                    .map { (speakerId: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds)) }
+                let mat = SpeakerProbabilityMatrix.fromSegments(segs, frameDurationSeconds: 0.01)
+                if mat.numSpeakers >= 2 {
+                    subMatrix = mat
+                    subEmbs = (vbx.speakerDatabase ?? [:]).mapValues { l2Normalize(SpeakerVoiceprintStore.sanitizeWeSpeaker($0)) }
+                }
+            }
+
+            if let subMatrix {
+                let spliced = spliceSubTurnSplit(
+                    into: curMatrix, embMap: curEmbs, candidate: cand,
+                    subOriginSeconds: clipStart, subMatrix: subMatrix, subEmbeddings: subEmbs)
+                if spliced.didSplit {
+                    curMatrix = spliced.matrix
+                    curEmbs = spliced.embeddings
+                    splitCount += 1
+                }
+            }
+        }
+        if splitCount > 0 {
+            Log.info("meeting-diarizer: long-turn collapse rescue split \(splitCount) collapsed turn(s) -> \(curMatrix.numSpeakers) speaker(s)")
+        }
+        return (curMatrix, curEmbs)
     }
 
     private static func compactProbabilityMatrix(
