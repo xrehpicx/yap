@@ -26,9 +26,11 @@ enum Inserter {
         case probing
         /// Streamed directly into the focused input via "Type as you speak" (clipboard untouched).
         case liveTyped = "live_typed"
+        /// Live dictation was held on focus loss and parked waiting for the user to return.
+        case parked = "parked"
     }
 
-    private static let textRoles: Set<String> = [
+    static let textRoles: Set<String> = [
         kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField",
     ]
 
@@ -405,6 +407,90 @@ enum Inserter {
         }
         if bundleID == "com.apple.finder" { return .none }
         return ambiguousRoles.contains(role) ? .unknown : .none
+    }
+
+    /// Captures the currently focused AX element for `pid` (with a bounded messaging timeout).
+    static func captureFocusedElement(for pid: pid_t, timeout: Float = 0.2) -> AXUIElement? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, timeout)
+        if let el = elementAttribute(appElement, kAXFocusedUIElementAttribute) {
+            return el
+        }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, timeout)
+        if let el = elementAttribute(systemWide, kAXFocusedUIElementAttribute) {
+            var elPID: pid_t = 0
+            if AXUIElementGetPid(el, &elPID) == .success, elPID == pid {
+                return el
+            }
+        }
+        return nil
+    }
+
+    /// Reads positive-proof accessibility signals for a focus snapshot to decide whether Live
+    /// Dictation may safely send bare keystrokes. NEVER trusts `config.paste == .always` without
+    /// positive proof, and NEVER allows `AXSecureTextField` or `.unknown` focus.
+    static func liveTypingFocusSignals(for snapshot: FocusSnapshot?, config: Config) -> LiveTypingFocusSignals {
+        let trusted = AXIsProcessTrusted()
+        guard trusted, let snapshot else {
+            return LiveTypingFocusSignals(
+                axTrusted: trusted,
+                pasteMode: config.paste,
+                bundleID: snapshot?.bundleID,
+                role: nil,
+                subrole: nil,
+                selectedTextSettable: false,
+                axEditable: false,
+                isChromiumOrElectron: false
+            )
+        }
+        let isChromium = ScreenContext.isElectronOrChromium(pid: snapshot.pid)
+            || ScreenContext.isElectronOrChromium(bundleID: snapshot.bundleID)
+
+        guard let element = snapshot.element else {
+            return LiveTypingFocusSignals(
+                axTrusted: true,
+                pasteMode: config.paste,
+                bundleID: snapshot.bundleID,
+                role: nil,
+                subrole: nil,
+                selectedTextSettable: false,
+                axEditable: false,
+                isChromiumOrElectron: isChromium
+            )
+        }
+
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        let role = stringAttribute(element, kAXRoleAttribute)
+        let subrole = stringAttribute(element, kAXSubroleAttribute)
+        var settable = DarwinBoolean(false)
+        let selectedTextSettable =
+            AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success
+            && settable.boolValue
+
+        var editableRef: CFTypeRef?
+        let axEditable: Bool
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success {
+            axEditable = (editableRef as? Bool) == true || (editableRef as? NSNumber)?.boolValue == true
+        } else {
+            axEditable = false
+        }
+
+        return LiveTypingFocusSignals(
+            axTrusted: true,
+            pasteMode: config.paste,
+            bundleID: snapshot.bundleID,
+            role: role,
+            subrole: subrole,
+            selectedTextSettable: selectedTextSettable,
+            axEditable: axEditable,
+            isChromiumOrElectron: isChromium
+        )
+    }
+
+    static func liveTypingFocusProof(for snapshot: FocusSnapshot?, config: Config) -> LiveTypingFocusProof {
+        LiveTypingFocusProof.evaluate(liveTypingFocusSignals(for: snapshot, config: config))
     }
 
     private static func focusedElement() -> AXUIElement? {
@@ -788,6 +874,14 @@ enum Inserter {
         }
     }
 
+    static func copyPlainText(_ text: String, transient: Bool = false) {
+        write(text, to: NSPasteboard.general, transient: transient)
+    }
+
+    static func capturePasteboardSnapshot() -> PasteboardSnapshot? {
+        PasteboardSnapshot(NSPasteboard.general)
+    }
+
     private static func write(_ text: String, to pasteboard: NSPasteboard, transient: Bool) {
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
@@ -801,7 +895,7 @@ enum Inserter {
         pasteboard.writeObjects([item])
     }
 
-    fileprivate struct PasteboardSnapshot {
+    struct PasteboardSnapshot {
         /// Cap snapshot size so huge images or lazy file promises never stall pasting on the main thread.
         private static let maxTotalBytes = 5 * 1024 * 1024
         private static let allowedTypes: Set<NSPasteboard.PasteboardType> = [

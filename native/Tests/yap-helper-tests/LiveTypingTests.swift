@@ -564,4 +564,492 @@ final class LiveTypingTests: XCTestCase {
         XCTAssertFalse(resilient.liveTypeAsYouSpeak)
         XCTAssertFalse(resilient.typingShimmerAnimation)
     }
+
+    // MARK: - 5. Step 1: Content Anchoring, 1-Word Live Replace, Boundary Stutter Guard & Pause Snap
+
+    func testConsensusContentAnchoringUpstreamInsertDeleteAndShiftLagHold() {
+        var consensus = StablePrefixConsensus(stabilityLag: 1)
+
+        // Seed 4 emitted words at expectedEndIndex = 4.
+        _ = consensus.ingestUpdate(hypothesis: "The quick brown fox jumps", now: 10.0)
+        let seed = consensus.ingestUpdate(hypothesis: "The quick brown fox jumps", now: 10.1)
+        XCTAssertEqual(seed.appendWords, ["The", "quick", "brown", "fox"])
+        XCTAssertFalse(seed.didIndexShift)
+        XCTAssertEqual(consensus.activeStabilityLag(at: 10.1), 1)
+
+        // Upstream insert (+1 shift): ASR inserts "very" before "quick".
+        // 2-word fallback ["brown", "fox"] anchors at +1 without duplicating any word,
+        // and raises active stabilityLag to 2 for 1.0 s (until t = 11.2)!
+        let shifted = consensus.ingestUpdate(
+            hypothesis: "The very quick brown fox jumps over",
+            now: 10.2
+        )
+        XCTAssertTrue(shifted.didIndexShift)
+        XCTAssertEqual(shifted.appendWords, [], "Raised lag=2 holds back while stabilizing after shift")
+        XCTAssertEqual(consensus.activeStabilityLag(at: 10.2), 2)
+        XCTAssertEqual(consensus.activeStabilityLag(at: 11.19), 2)
+        XCTAssertEqual(consensus.activeStabilityLag(at: 11.20), 1)
+
+        // Still inside the 1.0 s raised-lag window (t = 10.5, lag = 2): 3 words after anchor -> emits only 1 ("jumps").
+        let duringHold = consensus.ingestUpdate(
+            hypothesis: "The very quick brown fox jumps over lazy",
+            now: 10.5
+        )
+        XCTAssertEqual(duringHold.appendWords, ["jumps"])
+
+        // After 1.0 s window expires (t = 11.3, lag = 1): upstream deletion collapses "very quick" -> "quick" (-1 shift).
+        // 3-word anchor ["brown", "fox", "jumps"] matches at -1; zero words dropped!
+        let deletedUpstream = consensus.ingestUpdate(
+            hypothesis: "The quick brown fox jumps over lazy dogs",
+            now: 11.3
+        )
+        XCTAssertTrue(deletedUpstream.didIndexShift)
+        XCTAssertEqual(deletedUpstream.appendWords, ["over"])
+        XCTAssertEqual(consensus.emittedWords, ["The", "quick", "brown", "fox", "jumps", "over"])
+
+        // Out-of-window / 1-word-only coincidence must NEVER anchor or emit!
+        let unanchored1 = consensus.ingestUpdate(
+            hypothesis: "Completely new paragraph ending with over and more words here",
+            now: 13.0
+        )
+        let unanchored2 = consensus.ingestUpdate(
+            hypothesis: "Completely new paragraph ending with over and more words here today",
+            now: 13.2
+        )
+        XCTAssertEqual(unanchored1.appendWords, [])
+        XCTAssertEqual(unanchored2.appendWords, [])
+        XCTAssertEqual(consensus.emittedWords, ["The", "quick", "brown", "fox", "jumps", "over"])
+    }
+
+    func testConsensusSingleWordLiveReplaceRequiresThreePassesAndRespectsUserTouched() {
+        var consensus = StablePrefixConsensus(stabilityLag: 1)
+
+        _ = consensus.ingestUpdate(hypothesis: "Check the US design", now: 1.0)
+        let emitted = consensus.ingestUpdate(hypothesis: "Check the US design", now: 1.1)
+        XCTAssertEqual(emitted.appendWords, ["Check", "the", "US"])
+
+        // ASR revises only the single last emitted word ("US" -> "UX"):
+        // Pass 1 & 2 must NOT replace yet.
+        let r1 = consensus.ingestUpdate(hypothesis: "Check the UX design", now: 1.2, allowSingleWordReplace: true)
+        XCTAssertNil(r1.replaceLastWord)
+        XCTAssertEqual(r1.appendWords, [])
+
+        let r2 = consensus.ingestUpdate(hypothesis: "Check the UX design", now: 1.3, allowSingleWordReplace: true)
+        XCTAssertNil(r2.replaceLastWord)
+        XCTAssertEqual(r2.appendWords, [])
+
+        // Pass 3 with userTouched (allowSingleWordReplace == false) must NEVER replace!
+        let blocked = consensus.ingestUpdate(hypothesis: "Check the UX design", now: 1.4, allowSingleWordReplace: false)
+        XCTAssertNil(blocked.replaceLastWord)
+        XCTAssertEqual(consensus.emittedWords, ["Check", "the", "US"])
+
+        // Once allowed and held steady, commits single clean replacement "US" -> "UX".
+        let committed = consensus.ingestUpdate(hypothesis: "Check the UX design", now: 1.5, allowSingleWordReplace: true)
+        XCTAssertEqual(committed.replaceLastWord, WordReplacement(oldWord: "US", newWord: "UX"))
+        XCTAssertEqual(consensus.emittedWords, ["Check", "the", "UX"])
+
+        // Subsequent words anchor on ["Check", "the", "UX"] and stream cleanly without duplicating "UX"!
+        let next = consensus.ingestUpdate(hypothesis: "Check the UX design soon", now: 1.6, allowSingleWordReplace: true)
+        XCTAssertEqual(next.appendWords, ["design"])
+        XCTAssertEqual(consensus.emittedWords, ["Check", "the", "UX", "design"])
+
+        // With fewer than 2 preceding words (only 2 total emitted), 1-word replace must NEVER anchor on 1 word alone.
+        var shortConsensus = StablePrefixConsensus(stabilityLag: 1)
+        _ = shortConsensus.ingestUpdate(hypothesis: "The US design", now: 1.0)
+        _ = shortConsensus.ingestUpdate(hypothesis: "The US design", now: 1.1)
+        XCTAssertEqual(shortConsensus.emittedWords, ["The", "US"])
+        for step in 1...4 {
+            let u = shortConsensus.ingestUpdate(hypothesis: "The UX design", now: 1.1 + Double(step) * 0.1, allowSingleWordReplace: true)
+            XCTAssertNil(u.replaceLastWord, "Must never 1-word-replace with fewer than 2 preceding anchor words")
+        }
+    }
+
+    func testBoundaryStutterGuardExclusionsAndSentencePunctuation() {
+        // Accidental stutters collapse cleanly.
+        XCTAssertTrue(Formatter.wouldCollapseStutter(previous: "the", candidate: "the"))
+        XCTAssertTrue(Formatter.wouldCollapseStutter(previous: "I", candidate: "I"))
+        XCTAssertTrue(Formatter.wouldCollapseStutter(previous: "we", candidate: "we"))
+        XCTAssertTrue(Formatter.wouldCollapseStutter(previous: "check", candidate: "check"))
+
+        // Formatter.stutters exclusion list is preserved verbatim.
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "had", candidate: "had"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "that", candidate: "that"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "very", candidate: "very"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "bye", candidate: "bye"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "five", candidate: "five"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "10", candidate: "10"))
+
+        // NEVER drop across sentence-ending punctuation!
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "this.", candidate: "This"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "really?", candidate: "Really"))
+        XCTAssertFalse(Formatter.wouldCollapseStutter(previous: "wait!", candidate: "Wait"))
+
+        // End-to-end inside StablePrefixConsensus.
+        var consensus = StablePrefixConsensus(stabilityLag: 1)
+        _ = consensus.ingestUpdate(hypothesis: "I think the the cat knew that that was very very good today", now: 1.0)
+        let u = consensus.ingestUpdate(hypothesis: "I think the the cat knew that that was very very good today", now: 1.1)
+        XCTAssertEqual(u.suppressedStutters, 1)
+        XCTAssertEqual(
+            u.appendWords,
+            ["I", "think", "the", "cat", "knew", "that", "that", "was", "very", "very", "good"]
+        )
+    }
+
+    func testPauseSnapDeletionOnlyNoFlickerCapsAndSync() throws {
+        // Standard stutter/filler cleanup within <= 48 backspaces.
+        let open = "I um I think we should ship "
+        let plan = try XCTUnwrap(
+            PauseSnapEngine.computePlan(
+                openSpan: open,
+                userTouched: false,
+                sentenceRepairPass: { $0 }
+            )
+        )
+        XCTAssertFalse(plan.usedYapRepair)
+        XCTAssertLessThanOrEqual(plan.backspaceCount, PauseSnapEngine.maxStandardBackspaces)
+        let applied = String(open.dropLast(plan.backspaceCount)) + plan.replacementText
+        XCTAssertEqual(applied, plan.repairedOpenSpan)
+        XCTAssertLessThan(applied.count, open.count)
+
+        // Blocked completely when userTouched == true.
+        XCTAssertNil(
+            PauseSnapEngine.computePlan(
+                openSpan: open,
+                userTouched: true,
+                sentenceRepairPass: { $0 }
+            )
+        )
+
+        // No-flicker rule: expanding edits (e.g. digit/paragraph expansion) are rejected!
+        XCTAssertNil(
+            PauseSnapEngine.computePlan(
+                openSpan: "meet at 5 ",
+                userTouched: false,
+                formatterPass: { _ in "meet at five o'clock " },
+                sentenceRepairPass: { $0 }
+            )
+        )
+
+        // Standard formatter cap: > 48 backspaces skipped when YapRepair didn't change the sentence.
+        let longStandard = "aa " + String(repeating: "x", count: 55) + " "
+        XCTAssertNil(
+            PauseSnapEngine.computePlan(
+                openSpan: longStandard,
+                userTouched: false,
+                formatterPass: { _ in "bb " + String(repeating: "x", count: 50) + " " },
+                sentenceRepairPass: { $0 }
+            )
+        )
+
+        // YapRepair cap: sentence drop between 49 and 120 backspaces IS allowed!
+        let retractedSpan = "Let's meet tomorrow morning at nine thirty in the conference room actually make that ten thirty "
+        let yapPlan = try XCTUnwrap(
+            PauseSnapEngine.computePlan(
+                openSpan: retractedSpan,
+                userTouched: false,
+                formatterPass: { $0 },
+                sentenceRepairPass: { _ in "Let's meet tomorrow morning at ten thirty " }
+            )
+        )
+        XCTAssertTrue(yapPlan.usedYapRepair)
+        XCTAssertGreaterThan(yapPlan.backspaceCount, PauseSnapEngine.maxStandardBackspaces)
+        XCTAssertLessThanOrEqual(yapPlan.backspaceCount, PauseSnapEngine.maxYapRepairBackspaces)
+
+        // Above 120 backspaces is skipped even for YapRepair.
+        let over120 = "Start " + String(repeating: "word ", count: 30)
+        XCTAssertNil(
+            PauseSnapEngine.computePlan(
+                openSpan: over120,
+                userTouched: false,
+                formatterPass: { $0 },
+                sentenceRepairPass: { _ in "Start done " }
+            )
+        )
+
+        // Burst budget stays strictly < 120 ms across keystroke counts.
+        for total in [10, 48, 120, 180] {
+            let stepNs = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: total)
+            let totalMs = Double(stepNs) * Double(total) / 1_000_000.0
+            XCTAssertLessThan(totalMs, 120.0, "Pause snap burst of \(total) keys must finish in < 120 ms")
+        }
+
+        // Syncing consensus after Pause Snap keeps anchoring locked cleanly.
+        var consensus = StablePrefixConsensus(stabilityLag: 1)
+        _ = consensus.ingestUpdate(hypothesis: "I um think we should ship it", now: 1.0)
+        _ = consensus.ingestUpdate(hypothesis: "I um think we should ship it", now: 1.1)
+        XCTAssertEqual(consensus.emittedWords, ["I", "um", "think", "we", "should", "ship"])
+        consensus.syncAfterOpenSpanRepair(
+            oldOpenSpan: "I um think we should ship ",
+            newOpenSpan: "I think we should ship "
+        )
+        XCTAssertEqual(consensus.emittedWords, ["I", "think", "we", "should", "ship"])
+    }
+
+    // MARK: - 6. Step 2: Positive-Proof Focus Gate & User Touch Classifier
+
+    func testPositiveProofFocusGateBlocksUnknownSecureAndPasteAlwaysUnproven() {
+        // 1. Native editable roles prove focus.
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            let proof = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+                axTrusted: true, pasteMode: .auto, bundleID: "com.apple.Notes",
+                role: role, subrole: nil, selectedTextSettable: false, axEditable: false, isChromiumOrElectron: false
+            ))
+            XCTAssertEqual(proof, .nativeTextInput)
+            XCTAssertTrue(proof.isProven)
+        }
+
+        // 2. Settable AXSelectedText proves focus.
+        let settableProof = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+            axTrusted: true, pasteMode: .auto, bundleID: "com.apple.Safari",
+            role: "AXGroup", subrole: nil, selectedTextSettable: true, axEditable: false, isChromiumOrElectron: false
+        ))
+        XCTAssertEqual(settableProof, .nativeTextInput)
+
+        // 3. Chromium/Electron AXEditable == true proves focus.
+        let electronProof = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+            axTrusted: true, pasteMode: .auto, bundleID: "com.tinyspeck.slackmacgap",
+            role: "AXWebArea", subrole: nil, selectedTextSettable: false, axEditable: true, isChromiumOrElectron: true
+        ))
+        XCTAssertEqual(electronProof, .chromiumEditable)
+
+        // 4. GPU terminal allowlist proves opaque terminal focus.
+        for bundle in TypingCaretLocator.gpuTerminalBundleIDs {
+            let termProof = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+                axTrusted: true, pasteMode: .auto, bundleID: bundle,
+                role: "AXWindow", subrole: nil, selectedTextSettable: false, axEditable: false, isChromiumOrElectron: false
+            ))
+            XCTAssertEqual(termProof, .opaqueTerminal(bundleID: bundle))
+            XCTAssertTrue(termProof.isProven)
+            XCTAssertTrue(termProof.isOpaqueTerminal)
+        }
+
+        // 5. CRITICAL: Unproven roles NEVER prove focus — even when pasteMode == .always!
+        for unprovenRole in [nil, "AXWebArea", "AXGroup", "AXWindow", "AXButton", "AXList", "AXOutline"] {
+            let proof = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+                axTrusted: true, pasteMode: .always, bundleID: "com.google.Chrome",
+                role: unprovenRole, subrole: nil, selectedTextSettable: false, axEditable: false, isChromiumOrElectron: true
+            ))
+            XCTAssertFalse(proof.isProven, "pasteMode=.always must NEVER grant live typing on unproven role \(String(describing: unprovenRole))")
+        }
+
+        // 6. CRITICAL: AXSecureTextField NEVER proves focus even with AXTextField role & settable text & paste=.always!
+        let secureSubrole = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+            axTrusted: true, pasteMode: .always, bundleID: "com.apple.Safari",
+            role: "AXTextField", subrole: "AXSecureTextField", selectedTextSettable: true, axEditable: true, isChromiumOrElectron: false
+        ))
+        XCTAssertFalse(secureSubrole.isProven)
+
+        // 7. Clipboard-only mode or missing AX trust stays unproven.
+        let clipboardOnly = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+            axTrusted: true, pasteMode: .clipboard, bundleID: "com.apple.Notes",
+            role: "AXTextArea", subrole: nil, selectedTextSettable: true, axEditable: true, isChromiumOrElectron: false
+        ))
+        XCTAssertFalse(clipboardOnly.isProven)
+
+        let untrusted = LiveTypingFocusProof.evaluate(LiveTypingFocusSignals(
+            axTrusted: false, pasteMode: .always, bundleID: "com.mitchellh.ghostty",
+            role: "AXTextArea", subrole: nil, selectedTextSettable: true, axEditable: true, isChromiumOrElectron: false
+        ))
+        XCTAssertFalse(untrusted.isProven)
+    }
+
+    func testUserTouchClassifierFiltersSyntheticCommandNavAndReturnClicks() {
+        // Synthetic Yap keystrokes never mark userTouched.
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: HotkeyMonitor.syntheticEventTag, keyCode: 0, flags: [], originAppIsFrontmost: true
+        ))
+        // Escape key never marks userTouched.
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 53, flags: [], originAppIsFrontmost: true
+        ))
+        // ⌘Tab, ⌘Space, ⌘L, ⌘K app/tab switchers never mark userTouched.
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 48, flags: .maskCommand, originAppIsFrontmost: true
+        ))
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 49, flags: .maskCommand, originAppIsFrontmost: true
+        ))
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 37, flags: .maskCommand, originAppIsFrontmost: true
+        ))
+        // Typing in another app never marks origin userTouched.
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 0, flags: [], originAppIsFrontmost: false
+        ))
+        // Real user typing in origin app DOES mark userTouched.
+        XCTAssertTrue(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 0, flags: [], originAppIsFrontmost: true
+        ))
+        XCTAssertTrue(UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+            userData: 0, keyCode: 9, flags: .maskCommand, originAppIsFrontmost: true // ⌘V paste edits field
+        ))
+
+        // Mouse clicks: ignore activating return click & clicks on other apps' windows.
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForMouseDown(
+            originAppIsFrontmost: true, isActivatingReturnClick: true, clickedInsideOriginApp: true
+        ))
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForMouseDown(
+            originAppIsFrontmost: true, isActivatingReturnClick: false, clickedInsideOriginApp: false
+        ))
+        XCTAssertFalse(UserTouchClassifier.shouldMarkUserTouchedForMouseDown(
+            originAppIsFrontmost: false, isActivatingReturnClick: false, clickedInsideOriginApp: true
+        ))
+        XCTAssertTrue(UserTouchClassifier.shouldMarkUserTouchedForMouseDown(
+            originAppIsFrontmost: true, isActivatingReturnClick: false, clickedInsideOriginApp: true
+        ))
+    }
+
+    // MARK: - 7. Step 3: Focus-Handoff State Machine, Return Safety Check & Smart Detached Clipboard
+
+    func testFocusHandoffStateMachineTransitionsAndPostActionSuppression() {
+        var sm = LiveTypingFocusStateMachine()
+
+        // 1. Unproven start stays in .listening and falls through to Inserter on key-up.
+        XCTAssertEqual(sm.begin(proof: .unproven(reason: "AXWebArea")), .listening)
+        XCTAssertEqual(sm.handleKeyUp(remainingWords: 4), .fallthroughToInserter)
+
+        // 2. Cold Electron promotion from .listening -> .live keeps allowPostActions = true.
+        XCTAssertEqual(sm.begin(proof: .unproven(reason: "AXGroup")), .listening)
+        XCTAssertEqual(sm.promoteFromListening(proof: .chromiumEditable), .live)
+        XCTAssertTrue(sm.allowPostActions)
+        XCTAssertEqual(sm.handleKeyUp(remainingWords: 1), .finalizeLive(allowPostActions: true))
+
+        // 3. Live -> Held -> Safe Return -> Draining -> Live: auto-send & voice commands NEVER fire afterward!
+        XCTAssertEqual(sm.begin(proof: .nativeTextInput), .live)
+        XCTAssertEqual(sm.focusLost(bufferedWords: 2), .held(bufferedWords: 2))
+        XCTAssertTrue(sm.everLeftLive)
+        XCTAssertFalse(sm.allowPostActions)
+        XCTAssertEqual(sm.applyReturnCheck(.safe, bufferedWords: 2), .draining(bufferedWords: 2))
+        XCTAssertEqual(sm.finishDraining(wasParked: false), .live)
+        XCTAssertTrue(sm.everLeftLive)
+        XCTAssertEqual(sm.handleKeyUp(remainingWords: 1), .finalizeLive(allowPostActions: false))
+
+        // 4. Live -> Held -> Key-Up -> Parked -> Safe Return -> Draining -> Landed.
+        XCTAssertEqual(sm.begin(proof: .nativeTextInput), .live)
+        _ = sm.focusLost(bufferedWords: 3)
+        XCTAssertEqual(sm.handleKeyUp(remainingWords: 3), .park(bufferedWords: 3))
+        XCTAssertEqual(sm.state, .parked(bufferedWords: 3))
+        XCTAssertEqual(sm.applyReturnCheck(.safe, bufferedWords: 3), .draining(bufferedWords: 3))
+        XCTAssertEqual(sm.finishDraining(wasParked: true), .landed)
+
+        // 5. Live -> Held -> Unsafe Return -> Detached -> Key-Up copies smart payload (NEVER duplicate paste!).
+        XCTAssertEqual(sm.begin(proof: .nativeTextInput), .live)
+        _ = sm.focusLost(bufferedWords: 2)
+        XCTAssertEqual(sm.applyReturnCheck(.unsafe(reason: "caret_suffix_mismatch"), bufferedWords: 2), .detached)
+        XCTAssertEqual(sm.handleKeyUp(remainingWords: 2), .detachedSmartCopy)
+    }
+
+    func testReturnSafetyCheckReadableAndOpaqueTerminalRules() {
+        let typed = "Here is the exact prefix of more than thirty two characters that was typed "
+        let last32 = String(typed.suffix(32))
+
+        // Readable field passes ONLY when all 3 conditions hold (including NBSP normalization).
+        let ok = ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false, userTouched: false, sameElement: true,
+            selectionLength: 0, textBeforeCaret: "Earlier text. " + last32.replacingOccurrences(of: " ", with: "\u{00A0}"),
+            alreadyTypedText: typed
+        ))
+        XCTAssertEqual(ok, .safe)
+
+        // Fails on different element.
+        XCTAssertFalse(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false, userTouched: false, sameElement: false,
+            selectionLength: 0, textBeforeCaret: typed, alreadyTypedText: typed
+        )).isSafe)
+
+        // Fails on non-zero selection.
+        XCTAssertFalse(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false, userTouched: false, sameElement: true,
+            selectionLength: 5, textBeforeCaret: typed, alreadyTypedText: typed
+        )).isSafe)
+
+        // Fails when caret moved (suffix mismatch).
+        XCTAssertFalse(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false, userTouched: false, sameElement: true,
+            selectionLength: 0, textBeforeCaret: "Here is the exact ", alreadyTypedText: typed
+        )).isSafe)
+
+        // Short prefix (< 32 chars) checks full typed prefix.
+        XCTAssertTrue(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false, userTouched: false, sameElement: true,
+            selectionLength: 0, textBeforeCaret: "Hello world ", alreadyTypedText: "Hello world "
+        )).isSafe)
+
+        // Opaque terminal resumes iff !userTouched.
+        XCTAssertEqual(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: true, userTouched: false, sameElement: false,
+            selectionLength: nil, textBeforeCaret: nil, alreadyTypedText: typed
+        )), .safe)
+        XCTAssertFalse(ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: true, userTouched: true, sameElement: true,
+            selectionLength: nil, textBeforeCaret: nil, alreadyTypedText: typed
+        )).isSafe)
+    }
+
+    func testSmartDetachedClipboardRestOnlyVsFullAndDrainCap() {
+        // Prefix intact in origin field -> rest-only with "Rest copied" / "⌘V to finish".
+        let restPayload = SmartDetachedClipboard.resolve(
+            alreadyTypedText: "Let's ship the release ",
+            finalText: "Let's ship the release tomorrow morning.",
+            originFieldText: "Notes: Let's ship the release "
+        )
+        XCTAssertEqual(restPayload.kind, .restOnly)
+        XCTAssertEqual(restPayload.text, "tomorrow morning.")
+        XCTAssertEqual(restPayload.toastTitle, "Rest copied")
+        XCTAssertEqual(restPayload.toastDetail, "⌘V to finish")
+
+        // Prefix gone or field unreadable -> full text with "Copied" / "⌘V to paste".
+        let gonePayload = SmartDetachedClipboard.resolve(
+            alreadyTypedText: "Let's ship the release ",
+            finalText: "Let's ship the release tomorrow morning.",
+            originFieldText: "Completely cleared field"
+        )
+        XCTAssertEqual(gonePayload.kind, .fullText)
+        XCTAssertEqual(gonePayload.text, "Let's ship the release tomorrow morning.")
+        XCTAssertEqual(gonePayload.toastTitle, "Copied")
+        XCTAssertEqual(gonePayload.toastDetail, "⌘V to paste")
+
+        let unreadablePayload = SmartDetachedClipboard.resolve(
+            alreadyTypedText: "Let's ship the release ",
+            finalText: "Let's ship the release tomorrow morning.",
+            originFieldText: nil
+        )
+        XCTAssertEqual(unreadablePayload.kind, .fullText)
+        XCTAssertEqual(unreadablePayload.toastTitle, "Copied")
+
+        // Drain cadence caps catch-up duration within <= 450 ms for typical buffered tails.
+        for chars in [10, 40, 120, 200] {
+            let delayNs = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: chars, maxDurationSeconds: 0.45)
+            let totalMs = Double(delayNs) * Double(chars) / 1_000_000.0
+            XCTAssertLessThanOrEqual(totalMs, 460.0)
+        }
+    }
+
+    // MARK: - 8. Step 4: HUD Ink Beads Layout & Accessibility Announcements
+
+    func testHUDInkBeadsLayoutAndAccessibilityAnnouncements() {
+        XCTAssertEqual(InkBeadsLayout.compute(bufferedWords: 0), .init(beadCount: 0, showOverflowBar: false))
+        XCTAssertEqual(InkBeadsLayout.compute(bufferedWords: 1), .init(beadCount: 1, showOverflowBar: false))
+        XCTAssertEqual(InkBeadsLayout.compute(bufferedWords: 5), .init(beadCount: 5, showOverflowBar: false))
+        XCTAssertEqual(InkBeadsLayout.compute(bufferedWords: 6), .init(beadCount: 5, showOverflowBar: true))
+        XCTAssertEqual(InkBeadsLayout.compute(bufferedWords: 20), .init(beadCount: 5, showOverflowBar: true))
+
+        XCTAssertEqual(
+            HUD.accessibilityAnnouncement(for: .held(bufferedWords: 1), previous: .live),
+            "Typing paused, holding 1 word"
+        )
+        XCTAssertEqual(
+            HUD.accessibilityAnnouncement(for: .held(bufferedWords: 4), previous: .live),
+            "Typing paused, holding 4 words"
+        )
+        XCTAssertEqual(
+            HUD.accessibilityAnnouncement(for: .draining(bufferedWords: 4), previous: .held(bufferedWords: 4)),
+            "Typing resumed"
+        )
+        XCTAssertEqual(
+            HUD.accessibilityAnnouncement(for: .draining(bufferedWords: 3), previous: .parked(bufferedWords: 3)),
+            "Typing resumed"
+        )
+        XCTAssertNil(HUD.accessibilityAnnouncement(for: .live, previous: .listening))
+    }
 }

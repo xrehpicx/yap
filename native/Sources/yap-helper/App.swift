@@ -167,8 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// AX focus + clipboard snapshot captured at key-down (and maybe pre-armed with a speculative
     /// transcript) so key-up delivery skips the AX IPC and pasteboard snapshot.
     private var preparedDelivery: Inserter.PreparedDelivery?
-    /// Live "Type as you speak" engine (stable-prefix streaming + Style A Liquid Ink Shimmer).
+    /// Live "Type as you speak" engine (content-anchored focus-safe live dictation).
     private let liveTyper = LiveDictationTyper()
+    /// Last live-typing state observed for HUD & VoiceOver transition announcements.
+    private var lastLiveTypingState: LiveTypingState = .idle
     /// Focus snapshot captured at key-down when live typing is active (without touching clipboard).
     private var liveTypingFocusSnapshot: Inserter.FocusSnapshot?
     /// Surrounding text before/after the caret captured asynchronously at key-down so inserted
@@ -257,6 +259,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onDismissCopyPrompt = { [weak self] in
             self?.hud.hide()
         }
+        hud.onActivateParkedOrigin = { [weak self] in
+            MainActor.assumeIsolated { self?.liveTyper.activateParkedOriginApp() }
+        }
+        hud.onCopyParkedAll = { [weak self] in
+            guard let self else { return }
+            let copied = MainActor.assumeIsolated { self.liveTyper.copyAndDismissParked() }
+            if copied != nil, self.config.hud {
+                self.hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 1.5)
+            }
+        }
+        hud.onDismissParked = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.liveTyper.dismissParked() }
+            self.hud.hide()
+        }
+        liveTyper.onStateChange = { [weak self] nextState, originAppName, originBundleID in
+            guard let self else { return }
+            if let announcement = HUD.accessibilityAnnouncement(for: nextState, previous: self.lastLiveTypingState) {
+                HUD.announceAccessibility(announcement)
+            }
+            self.lastLiveTypingState = nextState
+            let hudState: HUD.LiveTypingHUDState
+            switch nextState {
+            case .idle, .listening, .detached, .landed:
+                hudState = .listening
+            case .live:
+                hudState = .live
+            case .held(let count):
+                hudState = .held(
+                    bufferedWords: count,
+                    originAppName: originAppName ?? "App",
+                    originBundleID: originBundleID
+                )
+            case .draining(let count):
+                hudState = .draining(
+                    bufferedWords: count,
+                    originAppName: originAppName ?? "App",
+                    originBundleID: originBundleID
+                )
+            case .parked(let count):
+                hudState = .held(
+                    bufferedWords: count,
+                    originAppName: originAppName ?? "App",
+                    originBundleID: originBundleID
+                )
+            }
+            self.hud.updateLiveTypingState(hudState)
+        }
+        liveTyper.onWordLanded = { [weak self] in
+            self?.hud.pulseLiveTypedWord()
+        }
+        liveTyper.onPromotedToLive = { [weak self] in
+            guard let self else { return }
+            Inserter.disarm(self.preparedDelivery)
+            self.preparedDelivery = nil
+        }
+        liveTyper.onParkedLanded = { [weak self] in
+            guard let self, self.config.hud, self.phase.isIdle else { return }
+            self.hud.showLanded()
+        }
+        liveTyper.onParkedExpiredOrCleared = { [weak self] in
+            guard let self, self.phase.isIdle, self.hud.isShowingParked else { return }
+            self.hud.hide()
+        }
+        liveTyper.onDetachedToast = { [weak self] payload in
+            guard let self, self.config.hud, self.phase.isIdle else { return }
+            self.hud.flash(
+                symbol: "doc.on.clipboard.fill",
+                payload.toastTitle,
+                detail: payload.toastDetail,
+                for: 2.2
+            )
+        }
         hud.idleFallback = { [weak self] in
             guard let self, self.config.hud, self.phase.isIdle, self.speaker.isSpeaking else { return nil }
             return .speaking(paused: self.speaker.isPaused, rate: self.speaker.playbackRate)
@@ -337,14 +412,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // while enabling AXManualAccessibility lazily only when the user actually dictates.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil
-        ) { notification in
+        ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
                 return
             }
-            ScreenContext.forgetTerminated(pid: app.processIdentifier)
+            let pid = app.processIdentifier
+            ScreenContext.forgetTerminated(pid: pid)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.liveTyper.handleAppTerminated(pid: pid)
+                }
+            }
         }
         // Switching apps ends an edit watch: one last read of the field, then learn from it.
-        // Also immediately pauses live "Type as you speak" so text never sprays into the wrong window.
+        // Also wakes Chromium/Electron AX trees on activation and drives Live Typing Held/Return transitions.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
         ) { [weak self] notification in
@@ -353,8 +434,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
             let newPID = app.processIdentifier
+            if AXIsProcessTrusted(), ScreenContext.isElectronOrChromium(app) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    ScreenContext.enableElectronAccessibility(pid: newPID)
+                }
+            }
             DispatchQueue.main.async { [weak self] in
-                self?.liveTyper.handleAppSwitch(toPID: newPID)
+                MainActor.assumeIsolated {
+                    self?.liveTyper.handleAppSwitch(toPID: newPID)
+                }
             }
         }
         // System sleep: rooms hand off & finalize a local snapshot; solo meetings flush/seal chunks
@@ -1617,15 +1705,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if handsFree { scheduleHandsFreeLimit() }
         if click { playSound(Click.press) }
         if config.hud {
+            hud.updateLiveTypingState(.listening)
             hud.show(.listening(handsFree: handsFree, canSwitchToMeeting: handsFree && !meetingController.isRecording))
         }
         refresh()
         prepareVocabulary()
+        lastLiveTypingState = .idle
         liveTypingFocusSnapshot = nil
         if config.liveTypeAsYouSpeak && config.paste != .clipboard {
-            Inserter.disarm(preparedDelivery)
-            preparedDelivery = nil
             startLiveTypingSessionIfEligible()
+            if liveTyper.isSessionActive {
+                Inserter.disarm(preparedDelivery)
+                preparedDelivery = nil
+            }
+        } else if liveTyper.isParked || liveTyper.isListeningOrActive {
+            // Starting a new dictation anywhere clears any earlier Parked tail.
+            liveTyper.cancel()
         }
         if !liveTyper.isSessionActive, Transcriber.labSpeculate {
             Inserter.disarm(preparedDelivery)
@@ -1636,11 +1731,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func startLiveTypingSessionIfEligible() {
         guard config.liveTypeAsYouSpeak, config.paste != .clipboard, let activeTranscriber = self.transcriber, state.modelReady else {
+            liveTyper.cancel()
             return
         }
         let snapshot = Inserter.captureFocusSnapshot()
-        let resolvedFocus = Inserter.resolveFocus(for: snapshot, config: config)
-        guard resolvedFocus != .none, let snapshot else { return }
+        guard let snapshot else {
+            liveTyper.cancel()
+            return
+        }
         liveTypingFocusSnapshot = snapshot
 
         let useStreaming = streamingTakeActive && streamingTranscriber != nil && activeStreamingTakeID != nil
@@ -1650,41 +1748,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let rec = self.recorder
         let pollTracker = LivePollWatermark()
 
-        liveTyper.startSession(
-            targetSnapshot: snapshot,
-            focus: resolvedFocus,
-            shimmer: config.typingShimmerAnimation,
-            trailingSilenceProvider: {
+        MainActor.assumeIsolated {
+            liveTyper.startSession(
+                targetSnapshot: snapshot,
+                config: config,
+                shimmer: config.typingShimmerAnimation,
+                trailingSilenceProvider: {
+                    let timeline = rec.captureTimeline
+                    guard timeline.heard else { return 0 }
+                    if timeline.noiseFloorReady {
+                        return max(0, timeline.totalSeconds - timeline.loudEndSeconds)
+                    }
+                    return rec.silenceDuration ?? 0
+                }
+            ) {
                 let timeline = rec.captureTimeline
-                guard timeline.heard else { return 0 }
-                if timeline.noiseFloorReady {
-                    return max(0, timeline.totalSeconds - timeline.loudEndSeconds)
-                }
-                return rec.silenceDuration ?? 0
-            }
-        ) {
-            let timeline = rec.captureTimeline
-            guard timeline.heard, timeline.totalSeconds >= 0.25 else { return nil }
+                guard timeline.heard, timeline.totalSeconds >= 0.25 else { return nil }
 
-            if useStreaming, let streamTranscriber, let streamTakeID {
-                if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
-                    return spec
+                if useStreaming, let streamTranscriber, let streamTakeID {
+                    if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
+                        return spec
+                    }
+                    return await streamTranscriber.committedStreamingText(generation: streamTakeID)
                 }
-                return await streamTranscriber.committedStreamingText(generation: streamTakeID)
-            }
 
-            // Offline fast models (Fluid Pro / Mini / Parakeet): transcribe incremental buffer
-            // whenever at least 100 ms of new audio has arrived since the previous pass.
-            guard !activeTranscriber.model.isStreaming else { return nil }
-            let snap = rec.snapshotRaw()
-            guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.10) else {
-                return nil
+                // Offline fast models (Fluid Pro / Mini / Parakeet): transcribe incremental buffer
+                // whenever at least 100 ms of new audio has arrived since the previous pass.
+                guard !activeTranscriber.model.isStreaming else { return nil }
+                let snap = rec.snapshotRaw()
+                guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.10) else {
+                    return nil
+                }
+                let samples16k = Recorder.resample(snap.segments)
+                guard samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
+                let plan = screenBox.snapshot().vocab?.plan
+                let transcript = try? await activeTranscriber.transcribe(samples16k, plan: plan)
+                return transcript?.text
             }
-            let samples16k = Recorder.resample(snap.segments)
-            guard samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
-            let plan = screenBox.snapshot().vocab?.plan
-            let transcript = try? await activeTranscriber.transcribe(samples16k, plan: plan)
-            return transcript?.text
         }
     }
 
@@ -2031,9 +2131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let capturedStreamTakeID = activeStreamingTakeID
         let activeModelID = (usedStreaming ? capturedStreamTranscriber?.model : fallbackTranscriber.model)?.rawValue ?? state.model
         let liveSessionActive = liveTyper.isSessionActive
-        if liveSessionActive {
-            // Immediately stop incremental ASR polling so final key-up ASR gets instant actor access.
-            liveTyper.stopPolling()
+        if liveTyper.isListeningOrActive {
+            // Immediately stop incremental ASR polling & cold focus re-probes so final key-up ASR gets instant actor access.
+            MainActor.assumeIsolated { liveTyper.stopPolling() }
         }
 
         // Reuse keyDown focus snapshot when the frontmost app hasn't changed, avoiding an AX IPC
@@ -2234,24 +2334,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             handsFree: wasHandsFree,
                             lowLatencyAudio: lowLatencyAudio)
 
-                        var preDeliveredLive: (delivery: Inserter.Delivery, sent: Bool)? = nil
+                        var preDeliveredLive: PreDeliveredLive? = nil
                         if liveSessionActive && self.liveTyper.isSessionActive {
+                            let suppressBeforeFinalize = self.liveTyper.everLeftLive || self.liveTyper.state != .live
                             let resolvedLive = self.resolveDeliveryPayload(
-                                formatted: text, targetFocus: targetFocus, screen: screen ?? self.screenVocabulary)
+                                formatted: text,
+                                targetFocus: targetFocus,
+                                screen: screen ?? self.screenVocabulary,
+                                suppressPostActions: suppressBeforeFinalize
+                            )
                             if resolvedLive.text.isEmpty {
                                 self.liveTyper.cancel()
                             } else {
-                                let finalizedLive = await self.liveTyper.finalizeOnKeyUp(
+                                let outcome = await self.liveTyper.finalizeOnKeyUp(
+                                    finalText: resolvedLive.text,
                                     finalPasteText: resolvedLive.pasteText,
-                                    shimmer: self.config.typingShimmerAnimation)
-                                if finalizedLive {
+                                    autoCopyWhenNoField: self.config.autoCopyWhenNoField,
+                                    shimmer: self.config.typingShimmerAnimation
+                                )
+                                switch outcome {
+                                case .fallthroughToInserter:
+                                    preDeliveredLive = nil
+                                case .liveFinalized(let allowPostActions):
                                     var didRunAction = false
-                                    if let action = resolvedLive.postAction {
+                                    if allowPostActions, !suppressBeforeFinalize, let action = resolvedLive.postAction {
                                         didRunAction = Inserter.performAction(action, expectedFocus: targetFocus)
                                     }
-                                    preDeliveredLive = (.liveTyped, didRunAction)
+                                    preDeliveredLive = PreDeliveredLive(
+                                        delivery: .liveTyped,
+                                        sent: didRunAction,
+                                        suppressPostActions: !allowPostActions || suppressBeforeFinalize,
+                                        parked: nil,
+                                        detachedToast: nil
+                                    )
+                                case .parked(let originAppName, let originBundleID, let bufferedWordCount, let fullText, let autoCopiedFullText):
+                                    preDeliveredLive = PreDeliveredLive(
+                                        delivery: .parked,
+                                        sent: false,
+                                        suppressPostActions: true,
+                                        parked: PreDeliveredLive.ParkedPayload(
+                                            originAppName: originAppName,
+                                            originBundleID: originBundleID,
+                                            bufferedWordCount: bufferedWordCount,
+                                            fullText: fullText,
+                                            autoCopiedFullText: autoCopiedFullText
+                                        ),
+                                        detachedToast: nil
+                                    )
+                                case .detachedCopied(let payload):
+                                    preDeliveredLive = PreDeliveredLive(
+                                        delivery: .copied,
+                                        sent: false,
+                                        suppressPostActions: true,
+                                        parked: nil,
+                                        detachedToast: payload
+                                    )
                                 }
                             }
+                        } else if self.liveTyper.isListeningOrActive {
+                            // Unproven focus stayed in `.listening` (0 keys sent) -> clear and fall through to Inserter.
+                            self.liveTyper.cancel()
                         }
                         self.liveTypingFocusSnapshot = nil
 
@@ -2336,6 +2478,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         streamTranscriber: Transcriber?, joined: Bool, modelID: String,
         silenceAtKeyUpMs: Double?, handsFree: Bool, lowLatencyAudio: Bool
     ) {
+        if liveTyper.isListeningOrActive {
+            liveTyper.cancel()
+        }
+        liveTypingFocusSnapshot = nil
         let audioSeconds = recorder.recordedSeconds
         let capturedScreen = screenVocabulary
         screenVocabulary = nil
@@ -2375,16 +2521,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
     }
 
+    private struct PreDeliveredLive {
+        struct ParkedPayload {
+            let originAppName: String
+            let originBundleID: String?
+            let bufferedWordCount: Int
+            let fullText: String
+            let autoCopiedFullText: Bool
+        }
+
+        let delivery: Inserter.Delivery
+        let sent: Bool
+        let suppressPostActions: Bool
+        let parked: ParkedPayload?
+        let detachedToast: SmartClipboardPayload?
+    }
+
     private func resolveDeliveryPayload(
         formatted: String,
         targetFocus: Inserter.FocusSnapshot?,
-        screen: ScreenVocabulary?
+        screen: ScreenVocabulary?,
+        suppressPostActions: Bool = false
     ) -> (text: String, pasteText: String, postAction: PostPasteAction?, matchedRule: VoiceCommandRule?) {
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
 
         // 1) Check configurable trailing voice commands (e.g. "send message" → Return).
-        let matched = config.voiceCommandsEnabled
+        //    NEVER fire voice commands or auto-send after Live Typing entered Held, Parked, or Detached.
+        let matched = (!suppressPostActions && config.voiceCommandsEnabled)
             ? VoiceCommandMatcher.match(in: formatted, rules: config.voiceCommands)
             : nil
         let body = matched?.remainingText ?? formatted
@@ -2395,7 +2559,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             $0.rule.action == .hook
                 ? nil : PostPasteAction(action: $0.rule.action, shortcut: $0.rule.shortcut, phrase: $0.rule.phrase)
         }
-        let effectiveAction: PostPasteAction? = voiceAction ?? (config.sendsReturn(in: sendBundleID) ? .pressReturn : nil)
+        let effectiveAction: PostPasteAction? = suppressPostActions
+            ? nil
+            : (voiceAction ?? (config.sendsReturn(in: sendBundleID) ? .pressReturn : nil))
         let suppressesTrailing = effectiveAction?.action.suppressesTrailingSpace ?? false
 
         guard !replaced.isEmpty else {
@@ -2433,9 +2599,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
-        preDelivered: (delivery: Inserter.Delivery, sent: Bool)? = nil
+        preDelivered: PreDeliveredLive? = nil
     ) {
-        let resolved = resolveDeliveryPayload(formatted: formatted, targetFocus: targetFocus, screen: screen ?? screenVocabulary)
+        let resolved = resolveDeliveryPayload(
+            formatted: formatted,
+            targetFocus: targetFocus,
+            screen: screen ?? screenVocabulary,
+            suppressPostActions: preDelivered?.suppressPostActions ?? false
+        )
         let text = resolved.text
         let pasteText = resolved.pasteText
         let postAction = resolved.postAction
@@ -2488,7 +2659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let result: (delivery: Inserter.Delivery, sent: Bool)
         if let preDelivered {
             Inserter.disarm(prepared)
-            result = preDelivered
+            result = (preDelivered.delivery, preDelivered.sent)
         } else {
             result = Inserter.deliver(
                 text,
@@ -2513,7 +2684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     if self.config.hud {
                         self.hud.showCopyPrompt(text: text)
                     }
-                case .pasted, .pastedAndCopied, .probing, .liveTyped:
+                case .pasted, .pastedAndCopied, .probing, .liveTyped, .parked:
                     self.hud.hide()
                     if postAction == nil {
                         self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
@@ -2596,7 +2767,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .copied:
             pendingDeliveryProbeTake = nil
             if config.hud {
-                hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste", for: 2.2)
+                let toastTitle = preDelivered?.detachedToast?.toastTitle ?? "Copied"
+                let toastDetail = preDelivered?.detachedToast?.toastDetail ?? "⌘V to paste"
+                hud.flash(symbol: "doc.on.clipboard.fill", toastTitle, detail: toastDetail, for: 2.2)
             }
         case .notInserted:
             pendingDeliveryProbeTake = nil
@@ -2605,7 +2778,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         case .probing:
             pendingDeliveryProbeTake = deliveryTake
-        case .pasted, .pastedAndCopied, .liveTyped:
+        case .parked:
+            pendingDeliveryProbeTake = nil
+            if config.hud, let parked = preDelivered?.parked {
+                hud.showParked(
+                    originAppName: parked.originAppName,
+                    originBundleID: parked.originBundleID,
+                    bufferedWords: parked.bufferedWordCount,
+                    fullText: parked.fullText,
+                    showCopyAllButton: !parked.autoCopiedFullText
+                )
+            }
+        case .liveTyped:
+            pendingDeliveryProbeTake = nil
+            if config.hud {
+                hud.showLanded()
+            } else {
+                hud.hide()
+            }
+            if !sent {
+                startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+            }
+        case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
             hud.hide()
             if !sent {

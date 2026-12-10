@@ -14,7 +14,24 @@ final class HUD {
         case speaking(paused: Bool = false, rate: Float = 1.0, finished: Bool = false)
         /// No text input was focused and auto-copy is off; lets the user copy with one click.
         case copyPrompt(text: String)
+        /// Live dictation was held on focus loss and released — tail is parked waiting for return.
+        case parked(
+            originAppName: String,
+            originBundleID: String?,
+            bufferedWords: Int,
+            fullText: String,
+            showCopyAllButton: Bool
+        )
+        /// Parked tail or live take just landed cleanly — one soft pulse, then hides after 0.6 s.
+        case landed
         case message(symbol: String, title: String, detail: String? = nil)
+    }
+
+    enum LiveTypingHUDState: Equatable, Sendable {
+        case listening
+        case live
+        case held(bufferedWords: Int, originAppName: String, originBundleID: String?)
+        case draining(bufferedWords: Int, originAppName: String, originBundleID: String?)
     }
 
     /// Supplies the live input level (0...1) while recording.
@@ -130,6 +147,88 @@ final class HUD {
         set { model.onDismissCopyPrompt = newValue }
     }
 
+    /// Called when the user clicks the Parked pill to return to the origin app.
+    var onActivateParkedOrigin: (() -> Void)? {
+        get { model.onActivateParkedOrigin }
+        set { model.onActivateParkedOrigin = newValue }
+    }
+
+    /// Called when the user clicks "Copy all" on the Parked pill.
+    var onCopyParkedAll: (() -> Void)? {
+        get { model.onCopyParkedAll }
+        set { model.onCopyParkedAll = newValue }
+    }
+
+    /// Called when the user dismisses the Parked pill.
+    var onDismissParked: (() -> Void)? {
+        get { model.onDismissParked }
+        set { model.onDismissParked = newValue }
+    }
+
+    /// Updates the live-typing caret & ink-bead state displayed on the recording pill.
+    func updateLiveTypingState(_ state: LiveTypingHUDState) {
+        guard model.liveTypingState != state else { return }
+        model.liveTypingState = state
+    }
+
+    /// Triggers a tiny 1.5 pt horizontal caret micro-nudge when a word lands in `.live` mode.
+    func pulseLiveTypedWord() {
+        model.liveWordNudgeToken &+= 1
+    }
+
+    /// Shows the interactive Parked pill (hollow static caret + origin app icon + beads + Copy).
+    func showParked(
+        originAppName: String,
+        originBundleID: String?,
+        bufferedWords: Int,
+        fullText: String,
+        showCopyAllButton: Bool
+    ) {
+        show(.parked(
+            originAppName: originAppName,
+            originBundleID: originBundleID,
+            bufferedWords: bufferedWords,
+            fullText: fullText,
+            showCopyAllButton: showCopyAllButton
+        ))
+    }
+
+    /// Shows the soft Landed pulse and hides automatically after 0.6 s.
+    func showLanded() {
+        model.liveTypingState = .listening
+        show(.landed)
+        hide(after: 0.6)
+    }
+
+    /// Computes crisp VoiceOver accessibility announcement copy for Live Typing state transitions.
+    static func accessibilityAnnouncement(
+        for next: LiveTypingState,
+        previous: LiveTypingState
+    ) -> String? {
+        switch (previous, next) {
+        case (.live, .held(let count)), (.draining, .held(let count)):
+            let noun = count == 1 ? "word" : "words"
+            return "Typing paused, holding \(count) \(noun)"
+        case (.held, .draining), (.parked, .draining):
+            return "Typing resumed"
+        default:
+            return nil
+        }
+    }
+
+    /// Posts a VoiceOver accessibility announcement without stealing focus.
+    static func announceAccessibility(_ message: String) {
+        guard let app = NSApp else { return }
+        NSAccessibility.post(
+            element: app,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
     /// Optional content to restore instead of hiding when idle (e.g. an active or paused narration).
     var idleFallback: (() -> Content?)?
 
@@ -140,9 +239,14 @@ final class HUD {
 
     var isShowingOverlay: Bool {
         switch model.content {
-        case .message, .copyPrompt: return true
+        case .message, .copyPrompt, .parked, .landed: return true
         default: return false
         }
+    }
+
+    var isShowingParked: Bool {
+        if case .parked = model.content { return true }
+        return false
     }
 
     var isShowingSpeakerReplay: Bool {
@@ -197,9 +301,9 @@ final class HUD {
         // Clicks pass through the pill except when it has interactive buttons.
         let isInteractive: Bool
         switch content {
-        case .listening(handsFree: true, _), .speaking, .copyPrompt:
+        case .listening(handsFree: true, _), .speaking, .copyPrompt, .parked:
             isInteractive = true
-        case .listening(handsFree: false, _), .transcribing, .message:
+        case .listening(handsFree: false, _), .transcribing, .message, .landed:
             isInteractive = false
         }
         panel.ignoresMouseEvents = !isInteractive
@@ -261,7 +365,7 @@ final class HUD {
             scheduleLatencyChecks(after: [
                 SystemResourcePressureMonitor.readAloudStartupDelaySeconds,
             ])
-        case .listening, .speaking(_, _, finished: true), .copyPrompt, .message, .none:
+        case .listening, .speaking(_, _, finished: true), .copyPrompt, .parked, .landed, .message, .none:
             // NEVER show the warning icon during normal recording or idle/finished/status pills.
             clearLatencyWarning()
         }
@@ -319,6 +423,8 @@ final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     @Published var speakerMusicState: Speaker.MusicState = .inactive
     @Published var resourcePressureReason: String?
+    @Published var liveTypingState: HUD.LiveTypingHUDState = .listening
+    @Published var liveWordNudgeToken: UInt64 = 0
     var levelProvider: (() -> Float)?
     var waveformProvider: (() -> [Float])?
     var onStop: (() -> Void)?
@@ -329,6 +435,9 @@ final class HUDModel: ObservableObject {
     var onSwitchToMeeting: (() -> Void)?
     var onCopyPromptText: ((String) -> Void)?
     var onDismissCopyPrompt: (() -> Void)?
+    var onActivateParkedOrigin: (() -> Void)?
+    var onCopyParkedAll: (() -> Void)?
+    var onDismissParked: (() -> Void)?
     /// Pins the animation clock, for rendering frames of the docs GIF.
     var frozenTime: TimeInterval?
 }
@@ -369,12 +478,17 @@ private struct Pill: View {
     let content: HUD.Content
     let model: HUDModel
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let ink = Palette.ink(scheme)
         HStack(spacing: 8) {
             switch content {
             case .listening, .transcribing, .speaking:
+                let isListening: Bool = {
+                    if case .listening = content { return true }
+                    return false
+                }()
                 let isHandsFree: Bool = {
                     if case .listening(let hf, _) = content { return hf }
                     return false
@@ -386,6 +500,17 @@ private struct Pill: View {
                 let speakingState: (paused: Bool, rate: Float, finished: Bool)? = {
                     if case .speaking(let paused, let rate, let finished) = content { return (paused, rate, finished) }
                     return nil
+                }()
+                let activeLiveState: HUD.LiveTypingHUDState = isListening ? model.liveTypingState : .listening
+                let heldOrDrainingInfo: (buffered: Int, appName: String, bundleID: String?, draining: Bool)? = {
+                    switch activeLiveState {
+                    case .held(let count, let appName, let bundleID):
+                        return (count, appName, bundleID, false)
+                    case .draining(let count, let appName, let bundleID):
+                        return (count, appName, bundleID, true)
+                    case .listening, .live:
+                        return nil
+                    }
                 }()
                 if let speaking = speakingState {
                     SpeakerMusicIndicatorButton(
@@ -407,14 +532,31 @@ private struct Pill: View {
                         .padding(.trailing, 2)
                         .transition(.scale(scale: 0.3).combined(with: .opacity))
                 }
+                if let info = heldOrDrainingInfo {
+                    OriginAppIconView(bundleID: info.bundleID, ink: ink)
+                        .padding(.leading, isHandsFree ? 0 : -4)
+                        .transition(.opacity)
+                }
                 Waveform(
                     model: model,
                     busy: content == .transcribing,
                     paused: (speakingState?.paused ?? false) || (speakingState?.finished ?? false),
+                    liveState: activeLiveState,
+                    wordNudgeToken: model.liveWordNudgeToken,
+                    reduceMotion: reduceMotion,
                     ink: ink
                 )
-                    .frame(width: Waveform.width, height: 18)
+                    .frame(width: Waveform.width + (activeLiveState == .listening ? 0 : 2.5), height: 18)
                     .transition(.opacity)
+                if let info = heldOrDrainingInfo, info.buffered > 0 {
+                    InkBeadsView(
+                        bufferedWords: info.buffered,
+                        draining: info.draining,
+                        reduceMotion: reduceMotion
+                    )
+                    .padding(.leading, -4)
+                    .transition(.opacity)
+                }
                 if !(speakingState?.finished ?? false), let pressureReason = model.resourcePressureReason {
                     ResourcePressureIndicator(reason: pressureReason, scheme: scheme)
                         .transition(.opacity)
@@ -462,6 +604,61 @@ private struct Pill: View {
                     }
                 }
                 .padding(.horizontal, -8)
+            case .parked(let originAppName, let originBundleID, let bufferedWords, _, let showCopyAllButton):
+                let drainingParkedWords: Int? = {
+                    if case .draining(let rem, _, _) = model.liveTypingState { return rem }
+                    return nil
+                }()
+                let isDrainingParked = drainingParkedWords != nil
+                let shownBufferedWords = drainingParkedWords ?? bufferedWords
+                HStack(spacing: 7) {
+                    Button {
+                        model.onActivateParkedOrigin?()
+                    } label: {
+                        HStack(spacing: 6) {
+                            OriginAppIconView(bundleID: originBundleID, ink: ink)
+                            ZStack {
+                                if isDrainingParked {
+                                    Capsule()
+                                        .fill(Palette.accent.opacity(0.85))
+                                        .frame(width: 3.2, height: 16)
+                                }
+                                Capsule()
+                                    .strokeBorder(Palette.accent, lineWidth: 1.25)
+                                    .frame(width: 3.2, height: 16)
+                            }
+                            .animation(reduceMotion ? .easeInOut(duration: 0.14) : .easeOut(duration: 0.18), value: isDrainingParked)
+                            .accessibilityHidden(true)
+                            if shownBufferedWords > 0 {
+                                InkBeadsView(
+                                    bufferedWords: shownBufferedWords,
+                                    draining: isDrainingParked,
+                                    reduceMotion: reduceMotion
+                                )
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Return to \(originAppName) to finish")
+                    .accessibilityLabel("Return to \(originAppName) to finish typing \(shownBufferedWords) held \(shownBufferedWords == 1 ? "word" : "words")")
+
+                    if showCopyAllButton && !isDrainingParked {
+                        ParkedCopyAllButton {
+                            model.onCopyParkedAll?()
+                        }
+                    }
+                    if !isDrainingParked {
+                        CopyPromptDismissButton(ink: ink) {
+                            model.onDismissParked?()
+                        }
+                    }
+                }
+                .padding(.leading, -4)
+                .padding(.trailing, isDrainingParked ? -2 : -8)
+                .help("Return to \(originAppName) to finish")
+            case .landed:
+                LandedCaretPulseView(reduceMotion: reduceMotion)
             case .message(let symbol, let title, let detail):
                 if symbol == HUD.caretSymbol {
                     Capsule()
@@ -499,6 +696,150 @@ private struct Pill: View {
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.16), radius: 12, y: 5)
         .padding(.horizontal, 10)
         .animation(.easeInOut(duration: 0.22), value: model.resourcePressureReason)
+        .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.24, dampingFraction: 0.82), value: model.liveTypingState)
+    }
+}
+
+// MARK: - Live Typing HUD Ink Beads, Origin Icon & Parked/Landed Views
+
+/// Pure layout calculator for Live Typing ink beads (max 5 dots, then a subtle overflow bar).
+enum InkBeadsLayout {
+    static let maxIndividualBeads = 5
+
+    struct Spec: Equatable, Sendable {
+        let beadCount: Int
+        let showOverflowBar: Bool
+    }
+
+    static func compute(bufferedWords: Int) -> Spec {
+        let clamped = max(0, bufferedWords)
+        return Spec(
+            beadCount: min(clamped, maxIndividualBeads),
+            showOverflowBar: clamped > maxIndividualBeads
+        )
+    }
+}
+
+private enum OriginAppIconCache {
+    @MainActor private static var icons: [String: NSImage] = [:]
+
+    @MainActor
+    static func icon(for bundleID: String?) -> NSImage? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        if let cached = icons[bundleID] { return cached }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return nil
+        }
+        let img = NSWorkspace.shared.icon(forFile: url.path)
+        img.size = NSSize(width: 14, height: 14)
+        icons[bundleID] = img
+        return img
+    }
+}
+
+private struct OriginAppIconView: View {
+    let bundleID: String?
+    let ink: Color
+
+    var body: some View {
+        Group {
+            if let nsImage = OriginAppIconCache.icon(for: bundleID) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 14, height: 14)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            } else {
+                Image(systemName: "app.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ink.opacity(0.65))
+                    .frame(width: 14, height: 14)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct InkBeadsView: View {
+    let bufferedWords: Int
+    let draining: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let spec = InkBeadsLayout.compute(bufferedWords: bufferedWords)
+        HStack(spacing: 2.5) {
+            ForEach(0..<spec.beadCount, id: \.self) { _ in
+                Circle()
+                    .fill(Palette.accent)
+                    .frame(width: 3.5, height: 3.5)
+            }
+            if spec.showOverflowBar {
+                Capsule()
+                    .fill(Palette.accent.opacity(0.68))
+                    .frame(width: 9, height: 2.5)
+            }
+        }
+        .offset(x: draining && !reduceMotion ? -2.5 : 0)
+        .opacity(draining ? 0.85 : 1.0)
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.14) : .spring(response: 0.22, dampingFraction: 0.8),
+            value: bufferedWords
+        )
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.14) : .easeOut(duration: 0.18),
+            value: draining
+        )
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ParkedCopyAllButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("Copy all")
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .frame(height: 20)
+                .background(Capsule().fill(Palette.accent.opacity(hovering ? 0.90 : 1.0)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Copy all text to clipboard")
+        .accessibilityLabel("Copy all")
+    }
+}
+
+private struct LandedCaretPulseView: View {
+    let reduceMotion: Bool
+    @State private var pulsed = false
+
+    var body: some View {
+        ZStack {
+            if !reduceMotion {
+                Capsule()
+                    .fill(Palette.accent.opacity(pulsed ? 0.0 : 0.35))
+                    .frame(width: 3.0, height: 16)
+                    .scaleEffect(pulsed ? 2.1 : 1.0)
+            }
+            Capsule()
+                .fill(Palette.accent.opacity(pulsed ? 0.88 : 1.0))
+                .frame(width: 2.5, height: 16)
+                .scaleEffect(reduceMotion ? 1.0 : (pulsed ? 1.08 : 1.0))
+        }
+        .padding(.horizontal, 4)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.42)) {
+                pulsed = true
+            }
+        }
+        .accessibilityLabel("Typing finished")
     }
 }
 
@@ -873,6 +1214,9 @@ private struct Waveform: View {
     let model: HUDModel
     let busy: Bool
     var paused: Bool = false
+    var liveState: HUD.LiveTypingHUDState = .listening
+    var wordNudgeToken: UInt64 = 0
+    var reduceMotion: Bool = false
     let ink: Color
     @State private var motion = Motion()
 
@@ -881,7 +1225,14 @@ private struct Waveform: View {
             Canvas { context, size in
                 let time = model.frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
                 let targets = (busy || paused) ? Self.zeroBars : sampleBars()
-                motion.advance(to: time, targets: targets, busy: busy)
+                motion.advance(
+                    to: time,
+                    targets: targets,
+                    busy: busy,
+                    liveState: liveState,
+                    wordNudgeToken: wordNudgeToken,
+                    reduceMotion: reduceMotion
+                )
                 draw(in: &context, size: size, time: time)
             }
         }
@@ -931,12 +1282,43 @@ private struct Waveform: View {
             x += dot + Waveform.spacing
         }
 
-        // The caret blinks like a real one while listening, holds steady while transcribing,
-        // and dims calmly while narration is paused.
-        let blink = 0.5 + 0.5 * CGFloat(cos(time * 2 * .pi / 1.1))
-        let caretOpacity = paused ? 0.35 : ((0.3 + 0.7 * blink) * (1 - motion.busy) + motion.busy)
-        let caret = CGRect(x: x - Waveform.spacing + Waveform.caretGap, y: 0, width: dot, height: size.height)
-        context.fill(Capsule().path(in: caret), with: .color(Palette.accent.opacity(caretOpacity)))
+        // Caret shape adapts to Live Typing state:
+        // - Listening: blinking solid orange caret (existing).
+        // - Live: steady solid orange caret with a tiny 1.5 pt micro-nudge per landed word.
+        // - Held: hollow outline caret (stroke only).
+        // - Draining: outline caret filling back in smoothly.
+        let caretBaseX = x - Waveform.spacing + Waveform.caretGap
+        switch liveState {
+        case .listening:
+            let blink = 0.5 + 0.5 * CGFloat(cos(time * 2 * .pi / 1.1))
+            let caretOpacity = paused ? 0.35 : ((0.3 + 0.7 * blink) * (1 - motion.busy) + motion.busy)
+            let caret = CGRect(x: caretBaseX, y: 0, width: dot, height: size.height)
+            context.fill(Capsule().path(in: caret), with: .color(Palette.accent.opacity(caretOpacity)))
+
+        case .live:
+            let caret = CGRect(x: caretBaseX + motion.wordNudgeOffset, y: 0, width: dot, height: size.height)
+            context.fill(Capsule().path(in: caret), with: .color(Palette.accent))
+
+        case .held:
+            let hollowWidth: CGFloat = 3.2
+            let caret = CGRect(x: caretBaseX, y: 0.5, width: hollowWidth, height: size.height - 1.0)
+            context.stroke(
+                Capsule().path(in: caret),
+                with: .color(Palette.accent),
+                style: StrokeStyle(lineWidth: 1.2)
+            )
+
+        case .draining:
+            let hollowWidth: CGFloat = 3.2
+            let caret = CGRect(x: caretBaseX, y: 0.5, width: hollowWidth, height: size.height - 1.0)
+            let fillOpacity = min(1.0, max(0.35, motion.drainFill))
+            context.fill(Capsule().path(in: caret), with: .color(Palette.accent.opacity(fillOpacity)))
+            context.stroke(
+                Capsule().path(in: caret),
+                with: .color(Palette.accent),
+                style: StrokeStyle(lineWidth: 1.1)
+            )
+        }
     }
 
     /// Eases each bar independently with a snappy attack and smooth release so real audio
@@ -944,14 +1326,37 @@ private struct Waveform: View {
     private final class Motion {
         private(set) var bars: [CGFloat] = Array(repeating: 0, count: Waveform.barCount)
         private(set) var busy: CGFloat = 0
+        private(set) var wordNudgeOffset: CGFloat = 0
+        private(set) var drainFill: CGFloat = 0
+        private var lastWordNudgeToken: UInt64 = 0
         private var last: TimeInterval?
 
-        func advance(to time: TimeInterval, targets: [CGFloat], busy isBusy: Bool) {
+        func advance(
+            to time: TimeInterval,
+            targets: [CGFloat],
+            busy isBusy: Bool,
+            liveState: HUD.LiveTypingHUDState,
+            wordNudgeToken: UInt64,
+            reduceMotion: Bool
+        ) {
+            if wordNudgeToken != lastWordNudgeToken {
+                lastWordNudgeToken = wordNudgeToken
+                if !reduceMotion {
+                    wordNudgeOffset = 1.5
+                }
+            }
+
+            let targetDrainFill: CGFloat = {
+                if case .draining = liveState { return 1.0 }
+                return 0.0
+            }()
+
             guard let last else {
                 for i in 0..<Waveform.barCount {
                     bars[i] = i < targets.count ? targets[i] : 0
                 }
                 busy = isBusy ? 1 : 0
+                drainFill = targetDrainFill
                 self.last = time
                 return
             }
@@ -963,6 +1368,13 @@ private struct Waveform: View {
                 bars[i] += (target - bars[i]) * (1 - exp(-delta / tau))
             }
             busy += ((isBusy ? 1 : 0) - busy) * (1 - exp(-delta / 0.12))
+            if wordNudgeOffset > 0.01 {
+                wordNudgeOffset *= exp(-delta / 0.07)
+            } else {
+                wordNudgeOffset = 0
+            }
+            let fillTau: CGFloat = reduceMotion ? 0.06 : 0.16
+            drainFill += (targetDrainFill - drainFill) * (1 - exp(-delta / fillTau))
         }
     }
 }

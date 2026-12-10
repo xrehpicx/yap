@@ -412,22 +412,28 @@ struct WordBoundsMeasurement: Equatable, Sendable {
 ///   for GPU terminals, canvas editors, and Monaco/hidden-textarea surfaces (strictly gated on
 ///   `CGPreflightScreenCaptureAccess()` and torn down immediately on session end).
 final class TypingCaretLocator: @unchecked Sendable {
-    /// Known GPU terminals, canvas apps, and Monaco-based editors where AX bounds are unavailable
-    /// or stuck on a hidden `<textarea>`, so Tier 3 starts proactively when Screen Recording is granted.
-    static let proactiveTier3BundleIDs: Set<String> = [
+    /// Allowlisted GPU terminals / canvas-backed terminal editors that do not expose standard AX
+    /// text areas (`Terminal.app` and `iTerm2` expose `AXTextArea` natively). Reused by both Tier 3
+    /// bounds tracking and Live Dictation positive-proof focus gating.
+    static let gpuTerminalBundleIDs: Set<String> = [
         "com.mitchellh.ghostty",
         "net.kovidgoyal.kitty",
         "org.alacritty",
         "dev.warp.Warp-Stable",
+        "com.github.wez.wezterm",
         "dev.zed.Zed",
         "dev.zed.Zed-Preview",
+    ]
+
+    /// Known GPU terminals, canvas apps, and Monaco-based editors where AX bounds are unavailable
+    /// or stuck on a hidden `<textarea>`, so Tier 3 starts proactively when Screen Recording is granted.
+    static let proactiveTier3BundleIDs: Set<String> = gpuTerminalBundleIDs.union([
         "com.figma.Desktop",
-        "com.github.wez.wezterm",
         "com.microsoft.VSCode",
         "com.microsoft.VSCodeInsiders",
         "com.todesktop.230313mzl4w4u92", // Cursor
         "com.exafunction.windsurf",
-    ]
+    ])
 
     private struct WordAnchor {
         let tier1Location: Int?

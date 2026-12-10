@@ -3,25 +3,77 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 
-// MARK: - Stable-Prefix Consensus Algorithm
+// MARK: - Content-Anchored Stable-Prefix Consensus
 
-/// Append-only stable-prefix consensus extractor for incremental ASR passes.
+/// Single-word mid-speech replacement emitted when ASR revises only the immediately preceding
+/// emitted word (e.g. `"US"` → `"UX"`) and holds that revision steady across 3 consecutive passes.
+struct WordReplacement: Equatable, Sendable {
+    let oldWord: String
+    let newWord: String
+}
+
+/// Structured output of a single incremental ASR consensus pass.
+struct ConsensusUpdate: Equatable, Sendable {
+    let appendWords: [String]
+    let replaceLastWord: WordReplacement?
+    let didIndexShift: Bool
+    let didPauseFlush: Bool
+    let suppressedStutters: Int
+
+    static let empty = ConsensusUpdate(
+        appendWords: [],
+        replaceLastWord: nil,
+        didIndexShift: false,
+        didPauseFlush: false,
+        suppressedStutters: 0
+    )
+}
+
+/// Content-anchored stable-prefix consensus extractor for incremental ASR passes.
 ///
-/// Requires each word to remain stable across **2 consecutive passes** while maintaining an
-/// active-speech `stabilityLag` (default 1 word so only the single in-progress word is held back
-/// for zero jitter/flicker). When the speaker pauses (`trailingSilenceSeconds >= pauseFlushSilenceSeconds`)
-/// and 2 consecutive passes agree on the exact trailing words, the effective lag drops to `0` so
-/// the final 1–2 words flush immediately without waiting for key-up or a second sentence.
+/// Key invariants:
+/// - **Content-anchored (NOT index-indexed):** locates the last 3 emitted words within `±3`
+///   positions of the expected index (nearest match first), falling back to the last 2 emitted
+///   words within `±2` positions — NEVER anchoring on 1 word alone. Emits strictly AFTER the
+///   anchor so upstream ASR inserts (`"in to"` → `"into"` / `"ha"` insert) never duplicate words
+///   and upstream deletions never drop words.
+/// - **Post-shift stabilization:** after any index shift, temporarily raises active `stabilityLag`
+///   to `2` words for `1.0 s` before returning to the configured lag (default `1`).
+/// - **1-word live replace:** if the preceding 2+ words anchor cleanly, only the single last
+///   emitted word changed, and that revised word holds steady across 3 consecutive passes (and
+///   `!userTouched`), emits a single clean 1-word replacement (`"US"` → `"UX"`).
+/// - **Boundary stutter guard:** suppresses accidental immediate repeats that `Formatter.stutters`
+///   would collapse (sharing its exact exclusion list: `"had had"`, `"that that"`, `"very very"`,
+///   numbers, and never dropping across sentence punctuation like `"this. This"`).
+/// - **Pause flush:** on `trailingSilenceSeconds >= 0.45 s` with 2 identical consecutive trailing
+///   passes, drops effective lag to `0` so the sentence tail flushes immediately.
 struct StablePrefixConsensus: Sendable {
     /// Minimum trailing silence (seconds) before dropping effective lag to `0` to flush the tail.
     static let defaultPauseFlushSilenceSeconds: Double = 0.45
+    /// Duration (seconds) to hold raised `stabilityLag = 2` after an upstream index shift.
+    static let shiftLagHoldSeconds: TimeInterval = 1.0
+    /// Number of consecutive identical passes required before applying a 1-word live replace.
+    static let singleWordReplaceRequiredPasses = 3
 
     let stabilityLag: Int
     let pauseFlushSilenceSeconds: Double
     private(set) var emittedWords: [String] = []
     private(set) var didPauseFlush = false
+    /// Normalized hypothesis tokens consumed so far (including boundary-suppressed stutters) so
+    /// anchoring stays locked whether ASR retains or later collapses a duplicate token.
+    private var consumedNormalized: [String] = []
+    private var expectedEndIndex: Int = 0
+    private var shiftLagUntil: TimeInterval?
+
     private var previousWords: [String] = []
     private var previousNormalized: [String] = []
+
+    private struct PendingReplacement: Equatable, Sendable {
+        let normalized: String
+        let raw: String
+        var streak: Int
+    }
+    private var pendingReplacement: PendingReplacement?
 
     init(
         stabilityLag: Int = 1,
@@ -31,10 +83,36 @@ struct StablePrefixConsensus: Sendable {
         self.pauseFlushSilenceSeconds = max(0, pauseFlushSilenceSeconds)
     }
 
-    /// Feeds the latest full partial hypothesis string from incremental ASR along with the current
-    /// trailing silence duration (seconds) and returns ONLY the newly confirmed words to append
-    /// right now. Never mutates or re-emits previously confirmed words.
-    mutating func ingest(hypothesis: String, trailingSilenceSeconds: Double = 0) -> [String] {
+    /// Currently active stability lag (raised to at least `2` for `1.0 s` after any index shift).
+    func activeStabilityLag(at now: TimeInterval) -> Int {
+        if let until = shiftLagUntil, now < until {
+            return max(stabilityLag, 2)
+        }
+        return stabilityLag
+    }
+
+    /// Convenience wrapper returning only newly confirmed words to append.
+    mutating func ingest(
+        hypothesis: String,
+        trailingSilenceSeconds: Double = 0,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> [String] {
+        ingestUpdate(
+            hypothesis: hypothesis,
+            trailingSilenceSeconds: trailingSilenceSeconds,
+            now: now,
+            allowSingleWordReplace: false
+        ).appendWords
+    }
+
+    /// Feeds the latest cumulative partial hypothesis from incremental ASR and returns newly
+    /// confirmed words and/or a 3-pass-confirmed 1-word live replacement.
+    mutating func ingestUpdate(
+        hypothesis: String,
+        trailingSilenceSeconds: Double = 0,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        allowSingleWordReplace: Bool = true
+    ) -> ConsensusUpdate {
         let words = Self.tokenize(hypothesis)
         let norm = words.map(Self.normalizeToken)
 
@@ -46,79 +124,371 @@ struct StablePrefixConsensus: Sendable {
         // Need at least 2 consecutive passes to confirm anything.
         guard !previousNormalized.isEmpty, !words.isEmpty else {
             didPauseFlush = false
-            return []
+            return .empty
         }
 
-        let emittedCount = emittedWords.count
-
-        // 1. Standard longest common normalized prefix between previous and current passes.
-        let commonPrefix = Self.longestCommonPrefixCount(previousNormalized, norm)
-
-        let stableEnd: Int
-        if commonPrefix >= emittedCount {
-            stableEnd = commonPrefix
-        } else {
-            // 2. Resilient tail-anchor check: if an early already-emitted word was tweaked by ASR
-            //    (e.g., "to" -> "two" at index 1 while we already emitted 6 words), verify that the
-            //    trailing 2 emitted words still anchor at `emittedCount` in both passes before
-            //    advancing — never duplicating earlier words!
-            let anchorLen = min(2, emittedCount)
-            guard anchorLen > 0,
-                  previousNormalized.count >= emittedCount,
-                  norm.count >= emittedCount
-            else {
-                didPauseFlush = false
-                return []
-            }
-
-            let emittedNormTail = emittedWords[(emittedCount - anchorLen)..<emittedCount].map(Self.normalizeToken)
-            let prevTail = Array(previousNormalized[(emittedCount - anchorLen)..<emittedCount])
-            let currTail = Array(norm[(emittedCount - anchorLen)..<emittedCount])
-            guard prevTail == emittedNormTail, currTail == emittedNormTail else {
-                didPauseFlush = false
-                return []
-            }
-
-            var end = emittedCount
-            let limit = min(previousNormalized.count, norm.count)
-            while end < limit, previousNormalized[end] == norm[end] {
-                end += 1
-            }
-            stableEnd = end
-        }
-
-        // Actively speaking mid-sentence -> keep full `stabilityLag` (zero jitter/flicker).
-        // Paused (`trailingSilenceSeconds >= pauseFlushSilenceSeconds`) AND 2 consecutive ASR
-        // passes produced the exact same trailing words -> drop effective lag to 0 and flush!
         let isSilentPause = trailingSilenceSeconds >= pauseFlushSilenceSeconds
-        let trailingWordsStable = (previousNormalized.count == norm.count) && (stableEnd == words.count)
-        let effectiveLag = (isSilentPause && trailingWordsStable) ? 0 : stabilityLag
-
         if !isSilentPause {
             didPauseFlush = false
         }
 
-        guard words.count > effectiveLag else {
-            return []
+        // 1. Locate content anchor in `norm`.
+        let currAnchor: Int?
+        let prevAnchor: Int?
+
+        if emittedWords.isEmpty {
+            currAnchor = 0
+            prevAnchor = 0
+            pendingReplacement = nil
+        } else if emittedWords.count == 1 {
+            // NEVER search/anchor on a floating 1-word match. Only advance from exact start-of-utterance
+            // prefix (index 0) when only 1 word has been emitted so far.
+            let target0 = Self.normalizeToken(emittedWords[0])
+            if norm.first == target0, previousNormalized.first == target0 {
+                currAnchor = 1
+                prevAnchor = 1
+            } else {
+                currAnchor = nil
+                prevAnchor = nil
+            }
+            pendingReplacement = nil
+        } else {
+            let emittedNorm = emittedWords.map(Self.normalizeToken)
+            currAnchor = Self.locateContentAnchor(
+                in: norm,
+                consumedNormalized: consumedNormalized,
+                emittedNormalized: emittedNorm,
+                expectedEndIndex: expectedEndIndex
+            )
+
+            if let foundCurr = currAnchor {
+                pendingReplacement = nil
+                // Locate the corresponding anchor in `previousNormalized` around `expectedEndIndex`
+                // (or `foundCurr` if `previousNormalized` already had the shifted layout).
+                prevAnchor = Self.locateContentAnchor(
+                    in: previousNormalized,
+                    consumedNormalized: consumedNormalized,
+                    emittedNormalized: emittedNorm,
+                    expectedEndIndex: expectedEndIndex
+                ) ?? Self.locateContentAnchor(
+                    in: previousNormalized,
+                    consumedNormalized: consumedNormalized,
+                    emittedNormalized: emittedNorm,
+                    expectedEndIndex: foundCurr
+                )
+            } else {
+                // 2. Normal tail anchor failed: check 1-Word Live Replace candidate ("US" -> "UX")!
+                //    Requires >= 2 preceding emitted words anchoring cleanly + only the single last
+                //    emitted word changed + 3 consecutive stable passes + !userTouched.
+                if let replaceUpdate = evaluateSingleWordReplacement(
+                    words: words,
+                    norm: norm,
+                    now: now,
+                    allowSingleWordReplace: allowSingleWordReplace
+                ) {
+                    return replaceUpdate
+                }
+                didPauseFlush = false
+                return .empty
+            }
         }
 
-        let maxConfirmable = words.count - effectiveLag
-        let confirmedEnd = min(stableEnd, maxConfirmable)
-        guard confirmedEnd > emittedCount else { return [] }
+        guard let currAnchorEnd = currAnchor else {
+            didPauseFlush = false
+            return .empty
+        }
 
-        let newlyConfirmed = Array(words[emittedCount..<confirmedEnd])
-        emittedWords.append(contentsOf: newlyConfirmed)
-        if effectiveLag == 0 {
+        let didShift = !emittedWords.isEmpty && (currAnchorEnd != expectedEndIndex)
+        if didShift {
+            shiftLagUntil = now + Self.shiftLagHoldSeconds
+            expectedEndIndex = currAnchorEnd
+        }
+
+        guard let prevAnchorEnd = prevAnchor else {
+            // Re-anchored on this pass after an unanchored pass; wait 1 more pass for 2-pass agreement.
+            didPauseFlush = false
+            return ConsensusUpdate(
+                appendWords: [],
+                replaceLastWord: nil,
+                didIndexShift: didShift,
+                didPauseFlush: false,
+                suppressedStutters: 0
+            )
+        }
+
+        // Count consecutive identical normalized words AFTER the anchor across both passes.
+        let prevRemaining = previousNormalized.count - prevAnchorEnd
+        let currRemaining = norm.count - currAnchorEnd
+        guard currRemaining > 0 else {
+            return ConsensusUpdate(
+                appendWords: [],
+                replaceLastWord: nil,
+                didIndexShift: didShift,
+                didPauseFlush: didPauseFlush,
+                suppressedStutters: 0
+            )
+        }
+
+        let maxCompare = min(prevRemaining, currRemaining)
+        var stableAfterAnchor = 0
+        while stableAfterAnchor < maxCompare,
+              previousNormalized[prevAnchorEnd + stableAfterAnchor] == norm[currAnchorEnd + stableAfterAnchor]
+        {
+            stableAfterAnchor += 1
+        }
+
+        let baseLag = activeStabilityLag(at: now)
+        let trailingWordsStable = (prevRemaining == currRemaining) && (stableAfterAnchor == currRemaining)
+        let effectiveLag = (isSilentPause && trailingWordsStable) ? 0 : baseLag
+
+        guard currRemaining > effectiveLag else {
+            return ConsensusUpdate(
+                appendWords: [],
+                replaceLastWord: nil,
+                didIndexShift: didShift,
+                didPauseFlush: false,
+                suppressedStutters: 0
+            )
+        }
+
+        let maxConfirmable = currRemaining - effectiveLag
+        let confirmedCount = min(stableAfterAnchor, maxConfirmable)
+        guard confirmedCount > 0 else {
+            return ConsensusUpdate(
+                appendWords: [],
+                replaceLastWord: nil,
+                didIndexShift: didShift,
+                didPauseFlush: false,
+                suppressedStutters: 0
+            )
+        }
+
+        // Emit strictly AFTER `currAnchorEnd`, passing every word through the Boundary Stutter Guard.
+        var newlyConfirmed: [String] = []
+        newlyConfirmed.reserveCapacity(confirmedCount)
+        var suppressed = 0
+
+        for offset in 0..<confirmedCount {
+            let candidate = words[currAnchorEnd + offset]
+            let candidateNorm = norm[currAnchorEnd + offset]
+            consumedNormalized.append(candidateNorm)
+
+            if let prevEmitted = emittedWords.last,
+               Formatter.wouldCollapseStutter(previous: prevEmitted, candidate: candidate)
+            {
+                suppressed += 1
+                continue
+            }
+
+            emittedWords.append(candidate)
+            newlyConfirmed.append(candidate)
+        }
+
+        expectedEndIndex = currAnchorEnd + confirmedCount
+        if effectiveLag == 0, !newlyConfirmed.isEmpty {
             didPauseFlush = true
         }
-        return newlyConfirmed
+
+        return ConsensusUpdate(
+            appendWords: newlyConfirmed,
+            replaceLastWord: nil,
+            didIndexShift: didShift,
+            didPauseFlush: didPauseFlush,
+            suppressedStutters: suppressed
+        )
+    }
+
+    /// Syncs the trailing emitted words after Pause Snap shortens/repairs the open sentence so
+    /// subsequent ASR hypotheses keep anchoring cleanly without shifting or duplicating.
+    mutating func syncAfterOpenSpanRepair(oldOpenSpan: String, newOpenSpan: String) {
+        let oldTokens = Self.tokenize(oldOpenSpan)
+        let newTokens = Self.tokenize(newOpenSpan)
+        guard !oldTokens.isEmpty, oldTokens.count <= emittedWords.count else { return }
+        let start = emittedWords.count - oldTokens.count
+        let tailMatches = zip(emittedWords[start...], oldTokens).allSatisfy {
+            Self.normalizeToken($0) == Self.normalizeToken($1)
+        }
+        guard tailMatches else { return }
+        emittedWords.replaceSubrange(start..<emittedWords.count, with: newTokens)
+        consumedNormalized = emittedWords.map(Self.normalizeToken)
+        pendingReplacement = nil
     }
 
     mutating func reset() {
         emittedWords.removeAll(keepingCapacity: false)
+        consumedNormalized.removeAll(keepingCapacity: false)
         previousWords.removeAll(keepingCapacity: false)
         previousNormalized.removeAll(keepingCapacity: false)
+        expectedEndIndex = 0
+        shiftLagUntil = nil
+        pendingReplacement = nil
         didPauseFlush = false
+    }
+
+    // MARK: - Anchor Search & 1-Word Live Replace
+
+    private mutating func evaluateSingleWordReplacement(
+        words: [String],
+        norm: [String],
+        now: TimeInterval,
+        allowSingleWordReplace: Bool
+    ) -> ConsensusUpdate? {
+        // Must have >= 2 preceding emitted words before the single last emitted word.
+        guard emittedWords.count >= 3 else {
+            pendingReplacement = nil
+            return nil
+        }
+
+        let precedingEmitted = Array(emittedWords.dropLast()).map(Self.normalizeToken)
+        let precedingConsumed = consumedNormalized.count >= 3
+            ? Array(consumedNormalized.dropLast())
+            : precedingEmitted
+        let preExpectedEnd = max(0, expectedEndIndex - 1)
+
+        guard let preAnchorEnd = Self.locateContentAnchor(
+            in: norm,
+            consumedNormalized: precedingConsumed,
+            emittedNormalized: precedingEmitted,
+            expectedEndIndex: preExpectedEnd
+        ), preAnchorEnd < words.count else {
+            pendingReplacement = nil
+            return nil
+        }
+
+        let oldWord = emittedWords[emittedWords.count - 1]
+        let oldNorm = Self.normalizeToken(oldWord)
+        let candidateRaw = words[preAnchorEnd]
+        let candidateNorm = norm[preAnchorEnd]
+
+        guard !candidateNorm.isEmpty,
+              candidateNorm != oldNorm,
+              !Formatter.wouldCollapseStutter(previous: emittedWords[emittedWords.count - 2], candidate: candidateRaw)
+        else {
+            pendingReplacement = nil
+            return nil
+        }
+
+        let nextStreak: Int
+        if let existing = pendingReplacement, existing.normalized == candidateNorm {
+            nextStreak = existing.streak + 1
+        } else {
+            nextStreak = 1
+        }
+        pendingReplacement = PendingReplacement(normalized: candidateNorm, raw: candidateRaw, streak: nextStreak)
+
+        guard nextStreak >= Self.singleWordReplaceRequiredPasses, allowSingleWordReplace else {
+            return nil
+        }
+
+        // Confirmed across 3 consecutive passes! Commit the single-word replacement.
+        let replacement = WordReplacement(oldWord: oldWord, newWord: candidateRaw)
+        emittedWords[emittedWords.count - 1] = candidateRaw
+        if !consumedNormalized.isEmpty {
+            consumedNormalized[consumedNormalized.count - 1] = candidateNorm
+        } else {
+            consumedNormalized = emittedWords.map(Self.normalizeToken)
+        }
+        let newEnd = preAnchorEnd + 1
+        let shifted = newEnd != expectedEndIndex
+        if shifted {
+            shiftLagUntil = now + Self.shiftLagHoldSeconds
+        }
+        expectedEndIndex = newEnd
+        pendingReplacement = nil
+
+        return ConsensusUpdate(
+            appendWords: [],
+            replaceLastWord: replacement,
+            didIndexShift: shifted,
+            didPauseFlush: false,
+            suppressedStutters: 0
+        )
+    }
+
+    /// Locates the last 3 words within `±3` of `expectedEndIndex` (nearest match first), falling
+    /// back to the last 2 words within `±2` of `expectedEndIndex`. NEVER anchors on 1 word alone.
+    private static func locateContentAnchor(
+        in haystack: [String],
+        consumedNormalized: [String],
+        emittedNormalized: [String],
+        expectedEndIndex: Int
+    ) -> Int? {
+        // 1. Try 3-word anchor within ±3 positions (preferring consumed history, then emitted).
+        if consumedNormalized.count >= 3,
+           let end = searchAnchor(
+               needle: Array(consumedNormalized.suffix(3)),
+               in: haystack,
+               expectedEndIndex: expectedEndIndex,
+               maxDelta: 3
+           )
+        {
+            return end
+        }
+        if emittedNormalized.count >= 3, emittedNormalized != consumedNormalized,
+           let end = searchAnchor(
+               needle: Array(emittedNormalized.suffix(3)),
+               in: haystack,
+               expectedEndIndex: expectedEndIndex,
+               maxDelta: 3
+           )
+        {
+            return end
+        }
+
+        // 2. Fallback to 2-word anchor within ±2 positions. NEVER fall back to 1 word!
+        if consumedNormalized.count >= 2,
+           let end = searchAnchor(
+               needle: Array(consumedNormalized.suffix(2)),
+               in: haystack,
+               expectedEndIndex: expectedEndIndex,
+               maxDelta: 2
+           )
+        {
+            return end
+        }
+        if emittedNormalized.count >= 2, emittedNormalized != consumedNormalized,
+           let end = searchAnchor(
+               needle: Array(emittedNormalized.suffix(2)),
+               in: haystack,
+               expectedEndIndex: expectedEndIndex,
+               maxDelta: 2
+           )
+        {
+            return end
+        }
+
+        return nil
+    }
+
+    private static func searchAnchor(
+        needle: [String],
+        in haystack: [String],
+        expectedEndIndex: Int,
+        maxDelta: Int
+    ) -> Int? {
+        let k = needle.count
+        guard k >= 2, haystack.count >= k else { return nil }
+        let expectedStart = expectedEndIndex - k
+
+        // Nearest match first: 0, -1, +1, -2, +2, ...
+        for dist in 0...maxDelta {
+            let candidates = dist == 0 ? [0] : [-dist, dist]
+            for delta in candidates {
+                let start = expectedStart + delta
+                guard start >= 0, start + k <= haystack.count else { continue }
+                var matches = true
+                for i in 0..<k {
+                    if haystack[start + i] != needle[i] {
+                        matches = false
+                        break
+                    }
+                }
+                if matches {
+                    return start + k
+                }
+            }
+        }
+        return nil
     }
 
     static func tokenize(_ text: String) -> [String] {
@@ -130,14 +500,506 @@ struct StablePrefixConsensus: Sendable {
         let stripped = token.trimmingCharacters(in: trimSet).lowercased()
         return stripped.isEmpty ? token.lowercased() : stripped
     }
+}
 
-    private static func longestCommonPrefixCount(_ a: [String], _ b: [String]) -> Int {
-        let limit = min(a.count, b.count)
-        var i = 0
-        while i < limit, a[i] == b[i] {
-            i += 1
+// MARK: - Pause Snap Engine
+
+/// Computes a deletion/repair-only Pause Snap edit for the currently open sentence after
+/// `>= 0.45 s` of trailing silence, applying Yap's lightweight stutter/repair rules plus
+/// `YapRepair-22M` with strict no-flicker caps (`48` standard / `120` YapRepair sentence drop).
+enum PauseSnapEngine {
+    static let silenceThresholdSeconds: Double = 0.45
+    static let maxStandardBackspaces = 48
+    static let maxYapRepairBackspaces = 120
+    static let maxBurstDurationSeconds: Double = 0.12
+
+    struct Plan: Equatable, Sendable {
+        let backspaceCount: Int
+        let replacementText: String
+        let repairedOpenSpan: String
+        let usedYapRepair: Bool
+    }
+
+    static func computePlan(
+        openSpan: String,
+        userTouched: Bool,
+        formatterPass: (String) -> String = Formatter.formatLivePauseSnap,
+        sentenceRepairPass: (String) -> String = { SentenceRepairer.shared.repair($0) }
+    ) -> Plan? {
+        guard !userTouched else { return nil }
+        guard !openSpan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+
+        let hadTrailingSpace = openSpan.hasSuffix(" ")
+        let afterFormatter = formatterPass(openSpan)
+        var afterRepair = sentenceRepairPass(afterFormatter)
+        if hadTrailingSpace, !afterRepair.isEmpty, !afterRepair.hasSuffix(" ") {
+            afterRepair.append(" ")
         }
-        return i
+
+        let usedYapRepair = (afterRepair != afterFormatter)
+        guard afterRepair != openSpan else { return nil }
+        // No-flicker rule: deletion/repair only (never expand with digit/paragraph rewrites mid-take).
+        guard afterRepair.count <= openSpan.count else { return nil }
+
+        let origChars = Array(openSpan)
+        let repChars = Array(afterRepair)
+        let minLen = min(origChars.count, repChars.count)
+        var common = 0
+        while common < minLen, origChars[common] == repChars[common] {
+            common += 1
+        }
+        let backspaces = origChars.count - common
+        let cap = usedYapRepair ? maxYapRepairBackspaces : maxStandardBackspaces
+        guard backspaces > 0, backspaces <= cap else { return nil }
+
+        return Plan(
+            backspaceCount: backspaces,
+            replacementText: String(repChars[common...]),
+            repairedOpenSpan: afterRepair,
+            usedYapRepair: usedYapRepair
+        )
+    }
+
+    /// Computes a per-keystroke delay (ns) so the entire Pause Snap burst finishes cleanly in `< 120 ms`.
+    static func burstStepDelayNanoseconds(totalKeystrokes: Int) -> UInt64 {
+        let count = max(1, totalKeystrokes)
+        let targetNs: Double = 90_000_000.0 // 90 ms budget (< 120 ms ceiling)
+        let perStep = targetNs / Double(count)
+        let clamped = min(3_000_000.0, max(500_000.0, perStep))
+        return UInt64(clamped.rounded())
+    }
+}
+
+// MARK: - Positive-Proof Focus Gate
+
+/// Raw accessibility signals gathered for positive-proof live-typing eligibility.
+struct LiveTypingFocusSignals: Equatable, Sendable {
+    let axTrusted: Bool
+    let pasteMode: Config.Paste
+    let bundleID: String?
+    let role: String?
+    let subrole: String?
+    let selectedTextSettable: Bool
+    let axEditable: Bool
+    let isChromiumOrElectron: Bool
+}
+
+/// Positive proof required before Live Dictation may emit bare keystrokes.
+///
+/// Guarantees:
+/// - NEVER allows `.unknown` focus (web page body, groups, windows, Desktop, Finder non-text,
+///   buttons, lists) or `AXSecureTextField`.
+/// - `pasteMode == .always` means `"always ⌘V"` and NEVER grants live typing on unproven focus.
+enum LiveTypingFocusProof: Equatable, Sendable {
+    case nativeTextInput
+    case chromiumEditable
+    case opaqueTerminal(bundleID: String)
+    case unproven(reason: String)
+
+    var isProven: Bool {
+        switch self {
+        case .nativeTextInput, .chromiumEditable, .opaqueTerminal:
+            return true
+        case .unproven:
+            return false
+        }
+    }
+
+    var isOpaqueTerminal: Bool {
+        if case .opaqueTerminal = self { return true }
+        return false
+    }
+
+    static func evaluate(_ signals: LiveTypingFocusSignals) -> LiveTypingFocusProof {
+        guard signals.axTrusted else {
+            return .unproven(reason: "ax_not_trusted")
+        }
+        guard signals.pasteMode != .clipboard else {
+            return .unproven(reason: "clipboard_only")
+        }
+        // Privacy & safety: NEVER stream bare letters into a password/secure field.
+        if signals.subrole == "AXSecureTextField" || signals.role == "AXSecureTextField" {
+            return .unproven(reason: "secure_text_field")
+        }
+
+        // 1. Native editable text role (`AXTextField`, `AXTextArea`, `AXComboBox`, `AXSearchField`)
+        //    or settable `AXSelectedText` (also covers Terminal.app and iTerm2 which expose AXTextArea).
+        if let role = signals.role, Inserter.textRoles.contains(role) {
+            return signals.isChromiumOrElectron ? .chromiumEditable : .nativeTextInput
+        }
+        if signals.selectedTextSettable {
+            return signals.isChromiumOrElectron ? .chromiumEditable : .nativeTextInput
+        }
+
+        // 2. Chromium / Electron editable input (`AXEditable == true`, e.g. contenteditable composers).
+        if signals.axEditable {
+            return .chromiumEditable
+        }
+
+        // 3. Allowlisted GPU terminals (Ghostty, Warp, Kitty, Alacritty, WezTerm, Zed).
+        if let bundleID = signals.bundleID, TypingCaretLocator.gpuTerminalBundleIDs.contains(bundleID) {
+            return .opaqueTerminal(bundleID: bundleID)
+        }
+
+        // Everything else (`.unknown`, Finder desktop/list, AXWebArea without AXEditable, AXGroup,
+        // AXWindow, buttons, lists — even when `pasteMode == .always`!) stays unproven in `Listening`.
+        return .unproven(reason: signals.role ?? "no_focused_element")
+    }
+}
+
+// MARK: - User Touch Classifier
+
+/// Classifies real user HID events while the origin app is frontmost to maintain `userTouched`.
+enum UserTouchClassifier {
+    /// Virtual key codes for `⌘`-modified app/window/tab navigation shortcuts that switch focus
+    /// without editing the origin text field.
+    private static let commandNavigationKeyCodes: Set<Int64> = [
+        Int64(kVK_Tab),       // ⌘Tab (app switch)
+        Int64(kVK_ANSI_Grave),// ⌘` (window switch)
+        Int64(kVK_Space),     // ⌘Space (Spotlight / launcher)
+        Int64(kVK_ANSI_H),    // ⌘H (hide)
+        Int64(kVK_ANSI_M),    // ⌘M (minimize)
+        Int64(kVK_ANSI_Q),    // ⌘Q (quit)
+        Int64(kVK_ANSI_W),    // ⌘W (close tab/window)
+        Int64(kVK_ANSI_T),    // ⌘T (new tab)
+        Int64(kVK_ANSI_N),    // ⌘N (new window)
+        Int64(kVK_ANSI_L),    // ⌘L (address bar)
+        Int64(kVK_ANSI_K),    // ⌘K (command palette / channel switcher)
+        Int64(kVK_ANSI_1), Int64(kVK_ANSI_2), Int64(kVK_ANSI_3),
+        Int64(kVK_ANSI_4), Int64(kVK_ANSI_5), Int64(kVK_ANSI_6),
+        Int64(kVK_ANSI_7), Int64(kVK_ANSI_8), Int64(kVK_ANSI_9),
+        Int64(kVK_ANSI_LeftBracket), Int64(kVK_ANSI_RightBracket),
+        Int64(kVK_LeftArrow), Int64(kVK_RightArrow),
+    ]
+
+    static func shouldMarkUserTouchedForKeyDown(
+        userData: Int64,
+        keyCode: Int64,
+        flags: CGEventFlags,
+        originAppIsFrontmost: Bool
+    ) -> Bool {
+        guard originAppIsFrontmost else { return false }
+        guard userData != HotkeyMonitor.syntheticEventTag else { return false }
+        if keyCode == Int64(kVK_Escape) { return false }
+        // Ignore ⌘-modified app/tab/window switching keys so switching away doesn't poison resume.
+        if flags.contains(.maskCommand), commandNavigationKeyCodes.contains(keyCode) {
+            return false
+        }
+        return true
+    }
+
+    static func shouldMarkUserTouchedForMouseDown(
+        originAppIsFrontmost: Bool,
+        isActivatingReturnClick: Bool,
+        clickedInsideOriginApp: Bool = true
+    ) -> Bool {
+        guard originAppIsFrontmost else { return false }
+        guard !isActivatingReturnClick else { return false }
+        guard clickedInsideOriginApp else { return false }
+        return true
+    }
+}
+
+// MARK: - Return Safety Check & Smart Detached Clipboard
+
+struct ReturnSafetyInput: Equatable, Sendable {
+    let isOpaqueTerminal: Bool
+    let userTouched: Bool
+    let sameElement: Bool
+    let selectionLength: Int?
+    let textBeforeCaret: String?
+    let alreadyTypedText: String
+}
+
+enum ReturnSafetyResult: Equatable, Sendable {
+    case safe
+    case unsafe(reason: String)
+
+    var isSafe: Bool {
+        if case .safe = self { return true }
+        return false
+    }
+}
+
+/// Evaluates whether it is 100% safe to resume typing / drain buffered words into the origin field.
+/// - Readable fields must pass ALL 3: (1) `CFEqual` same element, (2) zero-length selection
+///   (`selectedRange.length == 0`), (3) text before caret ends with the last `32` typed characters
+///   (or the full typed prefix if `< 32` chars).
+/// - Opaque GPU terminals resume only if `!userTouched`.
+enum ReturnSafetyCheck {
+    static let suffixMatchCharacterCount = 32
+
+    static func evaluate(_ input: ReturnSafetyInput) -> ReturnSafetyResult {
+        if input.isOpaqueTerminal {
+            return input.userTouched ? .unsafe(reason: "opaque_terminal_user_touched") : .safe
+        }
+
+        // 1. Same AX element (`CFEqual`).
+        guard input.sameElement else {
+            return .unsafe(reason: "element_changed")
+        }
+        // 2. Zero-length selection (caret, not a highlighted range).
+        guard let selLen = input.selectionLength, selLen == 0 else {
+            return .unsafe(reason: "selection_nonzero_or_unreadable")
+        }
+        // 3. Text immediately before caret ends with the last 32 typed characters (or full prefix if < 32).
+        guard let rawBefore = input.textBeforeCaret else {
+            return .unsafe(reason: "text_before_caret_unreadable")
+        }
+        let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
+        let expected = String(input.alreadyTypedText.suffix(suffixMatchCharacterCount))
+        guard expected.isEmpty || before.hasSuffix(expected) else {
+            return .unsafe(reason: "caret_suffix_mismatch")
+        }
+        return .safe
+    }
+}
+
+struct SmartClipboardPayload: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case restOnly
+        case fullText
+    }
+
+    let text: String
+    let kind: Kind
+    let toastTitle: String
+    let toastDetail: String
+}
+
+/// Resolves what to copy to the clipboard when a live-typing take ends in `Detached`:
+/// - Rest-only (`"Rest copied"` / `"⌘V to finish"`) if the already-typed prefix is still intact in
+///   the origin field and there is remaining untyped text.
+/// - Full text (`"Copied"` / `"⌘V to paste"`) if the typed prefix is gone, unreadable, or empty.
+enum SmartDetachedClipboard {
+    static func resolve(
+        alreadyTypedText: String,
+        finalText: String,
+        originFieldText: String?
+    ) -> SmartClipboardPayload {
+        let fullPayload = SmartClipboardPayload(
+            text: finalText,
+            kind: .fullText,
+            toastTitle: "Copied",
+            toastDetail: "⌘V to paste"
+        )
+
+        guard !alreadyTypedText.isEmpty,
+              let rawFieldText = originFieldText,
+              !rawFieldText.isEmpty
+        else {
+            return fullPayload
+        }
+
+        let fieldText = rawFieldText.replacingOccurrences(of: "\u{00A0}", with: " ")
+        let trimmedTyped = alreadyTypedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTyped.isEmpty else { return fullPayload }
+
+        // Check whether the already-typed prefix is still intact in the origin field.
+        let checkSnippet = String(trimmedTyped.suffix(ReturnSafetyCheck.suffixMatchCharacterCount))
+        let prefixIntact = fieldText.contains(alreadyTypedText)
+            || fieldText.contains(trimmedTyped)
+            || fieldText.contains(checkSnippet)
+        guard prefixIntact else { return fullPayload }
+
+        guard let rest = extractUntypedRest(alreadyTyped: alreadyTypedText, finalText: finalText),
+              !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return fullPayload
+        }
+
+        return SmartClipboardPayload(
+            text: rest,
+            kind: .restOnly,
+            toastTitle: "Rest copied",
+            toastDetail: "⌘V to finish"
+        )
+    }
+
+    /// Computes only the untyped tail of `finalText` that follows `alreadyTyped`, never duplicating
+    /// already-typed words.
+    static func extractUntypedRest(alreadyTyped: String, finalText: String) -> String? {
+        guard !alreadyTyped.isEmpty, !finalText.isEmpty else { return nil }
+
+        // 1. Exact suffix patch with zero backspaces (most common case).
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: alreadyTyped, finalText: finalText)
+        if patch.backspaceCount == 0, !patch.textToInsert.isEmpty {
+            return patch.textToInsert
+        }
+
+        // 2. Case-insensitive prefix match (e.g. "hello world " vs "Hello world how are you?").
+        let trimmedAlready = alreadyTyped.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAlready.isEmpty,
+           finalText.count > trimmedAlready.count,
+           finalText.prefix(trimmedAlready.count).lowercased() == trimmedAlready.lowercased()
+        {
+            var rest = String(finalText.dropFirst(trimmedAlready.count))
+            if alreadyTyped.hasSuffix(" "), rest.hasPrefix(" ") {
+                rest.removeFirst()
+            }
+            return rest
+        }
+
+        // 3. Word-level tail anchor in `finalText` (e.g. early punctuation changed before detaching).
+        let typedWords = StablePrefixConsensus.tokenize(alreadyTyped).map(StablePrefixConsensus.normalizeToken)
+        let finalSpans = KeyUpSuffixDiff.wordSpans(in: finalText)
+        guard !typedWords.isEmpty, !finalSpans.isEmpty else { return nil }
+
+        let maxAnchor = min(3, typedWords.count)
+        for anchorLen in stride(from: maxAnchor, through: min(2, maxAnchor), by: -1) {
+            let needle = Array(typedWords.suffix(anchorLen))
+            guard finalSpans.count >= anchorLen else { continue }
+            for idx in stride(from: finalSpans.count - anchorLen, through: 0, by: -1) {
+                var ok = true
+                for k in 0..<anchorLen {
+                    if finalSpans[idx + k].normalized != needle[k] {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    let endIdx = finalSpans[idx + anchorLen - 1].endIndex
+                    var rest = String(finalText[endIdx...])
+                    if alreadyTyped.hasSuffix(" "), rest.hasPrefix(" ") {
+                        rest.removeFirst()
+                    }
+                    return rest
+                }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Focus-Handoff State Machine
+
+enum LiveTypingState: Equatable, Sendable {
+    case idle
+    case listening
+    case live
+    case held(bufferedWords: Int)
+    case draining(bufferedWords: Int)
+    case detached
+    case parked(bufferedWords: Int)
+    case landed
+}
+
+enum LiveTypingKeyUpDecision: Equatable, Sendable {
+    case fallthroughToInserter
+    case finalizeLive(allowPostActions: Bool)
+    case park(bufferedWords: Int)
+    case detachedSmartCopy
+}
+
+/// Pure, deterministic state machine governing `Listening → Live → Held → Draining → Detached / Parked`.
+struct LiveTypingFocusStateMachine: Equatable, Sendable {
+    private(set) var state: LiveTypingState = .idle
+    /// Set to `true` the moment a session ever leaves `.live` (enters `.held`, `.parked`, or
+    /// `.detached`). Guarantees auto-send and voice commands NEVER fire afterward.
+    private(set) var everLeftLive: Bool = false
+
+    var allowPostActions: Bool {
+        !everLeftLive && state == .live
+    }
+
+    @discardableResult
+    mutating func begin(proof: LiveTypingFocusProof) -> LiveTypingState {
+        everLeftLive = false
+        state = proof.isProven ? .live : .listening
+        return state
+    }
+
+    @discardableResult
+    mutating func promoteFromListening(proof: LiveTypingFocusProof) -> LiveTypingState {
+        guard state == .listening, proof.isProven else { return state }
+        state = .live
+        return state
+    }
+
+    @discardableResult
+    mutating func focusLost(bufferedWords: Int = 0) -> LiveTypingState {
+        switch state {
+        case .live, .draining:
+            everLeftLive = true
+            state = .held(bufferedWords: max(0, bufferedWords))
+        case .held:
+            state = .held(bufferedWords: max(0, bufferedWords))
+        default:
+            break
+        }
+        return state
+    }
+
+    @discardableResult
+    mutating func updateHeldBuffer(count: Int) -> LiveTypingState {
+        if case .held = state {
+            state = .held(bufferedWords: max(0, count))
+        }
+        return state
+    }
+
+    @discardableResult
+    mutating func applyReturnCheck(_ result: ReturnSafetyResult, bufferedWords: Int) -> LiveTypingState {
+        switch state {
+        case .held, .parked:
+            if result.isSafe {
+                state = .draining(bufferedWords: max(0, bufferedWords))
+            } else {
+                everLeftLive = true
+                state = .detached
+            }
+        default:
+            break
+        }
+        return state
+    }
+
+    @discardableResult
+    mutating func updateDrainingBuffer(remaining: Int) -> LiveTypingState {
+        if case .draining = state {
+            state = .draining(bufferedWords: max(0, remaining))
+        }
+        return state
+    }
+
+    @discardableResult
+    mutating func finishDraining(wasParked: Bool) -> LiveTypingState {
+        guard case .draining = state else { return state }
+        state = wasParked ? .landed : .live
+        return state
+    }
+
+    @discardableResult
+    mutating func handleKeyUp(remainingWords: Int) -> LiveTypingKeyUpDecision {
+        switch state {
+        case .idle, .listening, .landed:
+            return .fallthroughToInserter
+        case .live:
+            return .finalizeLive(allowPostActions: !everLeftLive)
+        case .draining:
+            return .finalizeLive(allowPostActions: false)
+        case .held:
+            everLeftLive = true
+            if remainingWords > 0 {
+                state = .parked(bufferedWords: remainingWords)
+                return .park(bufferedWords: remainingWords)
+            }
+            return .finalizeLive(allowPostActions: false)
+        case .parked(let count):
+            return .park(bufferedWords: count)
+        case .detached:
+            everLeftLive = true
+            return .detachedSmartCopy
+        }
+    }
+
+    mutating func markLanded() {
+        state = .landed
+    }
+
+    mutating func reset() {
+        state = .idle
+        everLeftLive = false
     }
 }
 
@@ -214,6 +1076,15 @@ struct VoicePacedCadence: Sendable {
     /// Subtle inter-word breath after emitting a space (zero when catching up).
     func wordBreathNanoseconds(backlogChars: Int) -> UInt64 {
         backlogChars <= Self.lowBacklogLimit ? 10_000_000 : 0
+    }
+
+    /// Computes a smooth catch-up character delay (ns) for draining buffered words within `<= 450 ms`.
+    static func drainCharDelayNanoseconds(totalChars: Int, maxDurationSeconds: Double = 0.45) -> UInt64 {
+        let count = max(1, totalChars)
+        let maxTotalNs = maxDurationSeconds * 1_000_000_000.0
+        let idealNs: Double = 11_000_000.0 // ~90 chars/sec crisp catch-up
+        let capped = min(idealNs, maxTotalNs / Double(count))
+        return UInt64(max(1_500_000.0, capped).rounded())
     }
 
     mutating func reset() {
@@ -374,13 +1245,13 @@ enum KeyUpSuffixDiff {
         return false
     }
 
-    private struct WordSpan {
+    struct WordSpan {
         let normalized: String
         let startIndex: String.Index
         let endIndex: String.Index
     }
 
-    private static func wordSpans(in text: String) -> [WordSpan] {
+    static func wordSpans(in text: String) -> [WordSpan] {
         var spans: [WordSpan] = []
         var idx = text.startIndex
         while idx < text.endIndex {
@@ -509,44 +1380,71 @@ enum SyntheticUnicodeTyper {
 
 // MARK: - Live Dictation Typer Controller
 
-/// Coordinates **"Type as you speak" (Stable-Prefix Live Dictation)** while the user holds the
-/// dictation hotkey:
-/// 1. Polls incremental ASR every ~160 ms and confirms words via `StablePrefixConsensus` (2-pass
-///    agreement + 1-word active-speech lag, dropping to 0-word lag on a >= 0.45 s pause to flush
-///    the sentence tail immediately).
-/// 2. Streams confirmed words into the focused input via `CGEventKeyboardSetUnicodeString` with an
-///    adaptive `VoicePacedCadence` matching the speaker's natural voice pace (zero clipboard touch!).
-/// 3. When the optional word-only shimmer is opted in (`Config.typingShimmerAnimation == true`),
-///    measures each landed word's exact screen `CGRect` via `TypingCaretLocator` and sweeps Style A
-///    Liquid Ink Shimmer across the word (NEVER draws a fake caret — always uses the native caret).
-/// 4. Enforces strict focus-lock safety (pauses immediately if the frontmost app changes).
-/// 5. Finalizes cleanly on key-up via `KeyUpSuffixDiff` minimal suffix patch (including active-
-///    sentence spoken self-corrections).
+/// Coordinates **"Type as you speak" (Content-Anchored, Focus-Safe Live Dictation)** across its
+/// full focus-handoff lifecycle: `Listening → Live → Held → Draining → Detached / Parked → Landed`.
 final class LiveDictationTyper: @unchecked Sendable {
-    struct SessionSummary: Sendable {
-        let wasActive: Bool
-        let focusLost: Bool
-        let alreadyTypedText: String
-        let targetPID: pid_t?
+    enum KeyUpOutcome: Equatable, Sendable {
+        /// Inactive or stayed in `.listening` (unproven focus, 0 keys sent) — fall through to `Inserter`.
+        case fallthroughToInserter
+        /// Cleanly finalized live into the origin field (post-actions allowed ONLY if session never left `.live`).
+        case liveFinalized(allowPostActions: Bool)
+        /// Released hotkey while in `.held` — buffered tail parked for up to `60 s` (NO duplicate paste!).
+        case parked(
+            originAppName: String,
+            originBundleID: String?,
+            bufferedWordCount: Int,
+            fullText: String,
+            autoCopiedFullText: Bool
+        )
+        /// Session was `.detached` — copied smart payload (`Rest copied` or `Copied`), NEVER duplicate-pastes!
+        case detachedCopied(payload: SmartClipboardPayload)
     }
 
-    /// Incremental ASR poll cadence (~160 ms so confirmed words arrive continuously without bursts).
+    struct ParkedInfo: Equatable, Sendable {
+        let originPID: pid_t
+        let originAppName: String
+        let originBundleID: String?
+        let bufferedWordCount: Int
+        let fullText: String
+        let autoCopiedFullText: Bool
+    }
+
+    /// Incremental ASR poll cadence in `.live` (~160 ms).
     static let pollIntervalNs: UInt64 = 160_000_000
+    /// Slowed ASR poll cadence while in `.held` (`1 Hz`).
+    static let heldPollIntervalNs: UInt64 = 1_000_000_000
     /// Initial speech accumulation wait before the first incremental pass (~220 ms).
     static let initialPollDelayNs: UInt64 = 220_000_000
+    /// Maximum duration a Parked tail waits for the user to return to the origin app/field.
+    static let parkedTimeoutSeconds: TimeInterval = 60.0
+    /// Return safety check retry schedule (150 ms initial wait, 3× total within 400 ms).
+    static let returnCheckRetryDelaysNs: [UInt64] = [
+        150_000_000, // +150 ms
+        125_000_000, // +275 ms
+        125_000_000, // +400 ms
+    ]
+
+    // Callbacks to App / HUD (invoked on MainActor).
+    var onStateChange: (@MainActor (LiveTypingState, String?, String?) -> Void)?
+    var onWordLanded: (@MainActor () -> Void)?
+    var onPromotedToLive: (@MainActor () -> Void)?
+    var onParkedLanded: (@MainActor () -> Void)?
+    var onParkedExpiredOrCleared: (@MainActor () -> Void)?
+    var onDetachedToast: (@MainActor (SmartClipboardPayload) -> Void)?
 
     private let locator = TypingCaretLocator()
     private var _overlay: TypingShimmerOverlay?
 
     private var sessionID: UInt64 = 0
-    private var isActive = false
-    private var focusLost = false
+    private var stateMachine = LiveTypingFocusStateMachine()
+    private var focusProof: LiveTypingFocusProof = .unproven(reason: "idle")
     private var targetPID: pid_t?
     private var targetBundleID: String?
+    private var targetAppName: String?
     private var targetElement: AXUIElement?
     private var shimmerEnabled = false
     private var locatorSessionActive = false
-    private var hasLeadingContextWhitespace = true
+    private var activeConfig: Config?
 
     private var consensus = StablePrefixConsensus(
         stabilityLag: 1,
@@ -554,14 +1452,71 @@ final class LiveDictationTyper: @unchecked Sendable {
     )
     private var cadence = VoicePacedCadence()
     private var alreadyTypedText = ""
+    /// Character offset in `alreadyTypedText` where previously pause-snapped sentences end (frozen).
+    private var frozenTypedOffset = 0
+    private var didPauseSnapCurrentPause = false
+
     private var pendingWordQueue: [String] = []
+    private var heldBufferWords: [String] = []
+    private var userTouched = false
+    private var ignoreNextReturnClickUntil: TimeInterval = 0
+
+    // Parked session state (post-key-up).
+    private struct ParkedContext {
+        let finalText: String
+        let finalPasteText: String
+        let tailPatch: KeyUpPatch
+        let tailWords: [String]
+        let autoCopiedFullText: Bool
+        let previousClipboardSnapshot: Inserter.PasteboardSnapshot?
+        let autoCopyChangeCount: Int?
+    }
+    private var parkedContext: ParkedContext?
+    private var parkedTimeoutTask: Task<Void, Never>?
+
+    // Async tasks & OS monitors.
     private var pollTask: Task<Void, Never>?
     private var typingTask: Task<Void, Never>?
-    private var inFlightWordTask: Task<Void, Never>?
+    private var reProbeTask: Task<Void, Never>?
+    private var returnCheckTask: Task<Void, Never>?
+    private var fetchPartialClosure: (@Sendable () async -> String?)?
+    private var trailingSilenceClosure: (@Sendable () -> Double)?
 
-    var isSessionActive: Bool { isActive }
+    private var axObserver: AXObserver?
+    private var axObservedAppElement: AXUIElement?
+    private var inputMonitorTap: CFMachPort?
+    private var inputMonitorSource: CFRunLoopSource?
+
+    deinit {
+        teardownAXObserver()
+        teardownInputMonitor()
+    }
+
+    var state: LiveTypingState { stateMachine.state }
+    var everLeftLive: Bool { stateMachine.everLeftLive }
+    var isSessionActive: Bool {
+        switch stateMachine.state {
+        case .live, .held, .draining, .detached:
+            return true
+        case .idle, .listening, .parked, .landed:
+            return false
+        }
+    }
+    var isListeningOrActive: Bool {
+        switch stateMachine.state {
+        case .listening, .live, .held, .draining, .detached:
+            return true
+        case .idle, .parked, .landed:
+            return false
+        }
+    }
+    var isParked: Bool {
+        if case .parked = stateMachine.state { return true }
+        return false
+    }
     var didEmitText: Bool { !alreadyTypedText.isEmpty }
-    var didLoseFocus: Bool { focusLost }
+    var didLoseFocus: Bool { stateMachine.everLeftLive }
+    var originPID: pid_t? { targetPID }
 
     @MainActor
     private func getOverlay() -> TypingShimmerOverlay {
@@ -588,160 +1543,763 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
     }
 
-    /// Starts a live typing session on `keyDown` if a text target is focused and Accessibility is trusted.
+    /// Begins a live dictation session on `keyDown`.
     ///
-    /// - Parameters:
-    ///   - targetSnapshot: Captured focus snapshot at `keyDown`.
-    ///   - focus: Resolved `Inserter.Focus` (refuses to start if `.none`).
-    ///   - shimmer: Whether optional word-only Liquid Ink Shimmer is enabled (defaults to `false`).
-    ///   - trailingSilenceProvider: Returns current trailing audio silence in seconds for pause tail-flush.
-    ///   - fetchPartialHypothesis: Async closure returning the latest cumulative partial transcript
-    ///     (or `nil` if not enough audio yet / unchanged).
+    /// - If focus has positive proof (`LiveTypingFocusProof.isProven`), enters `.live` immediately,
+    ///   locks onto `originElement` (`AXObserver` + per-word `CFEqual`), and starts streaming.
+    /// - If focus is unproven (`.unknown`, `AXWebArea`, Finder, `AXSecureTextField`, etc.), stays
+    ///   safely in `.listening` (0 keys sent, caller keeps `preparedDelivery` for safe key-up ⌘V
+    ///   probe / copy), wakes Chromium/Electron AX tree, and re-probes at `+150 ms` and `+400 ms`
+    ///   so cold Electron inputs can promote cleanly into `.live` once proven.
+    @MainActor
     func startSession(
         targetSnapshot: Inserter.FocusSnapshot?,
-        focus: Inserter.Focus,
+        config: Config,
         shimmer: Bool,
         trailingSilenceProvider: (@Sendable () -> Double)? = nil,
         fetchPartialHypothesis: @escaping @Sendable () async -> String?
     ) {
         cancel()
 
-        guard AXIsProcessTrusted(), focus != .none, let snapshot = targetSnapshot else {
+        guard AXIsProcessTrusted(), config.paste != .clipboard, let snapshot = targetSnapshot else {
             return
         }
 
+        // Proactively wake Chromium/Electron AX tree if not already awake.
+        let pid = snapshot.pid
+        if ScreenContext.isElectronOrChromium(pid: pid) || ScreenContext.isElectronOrChromium(bundleID: snapshot.bundleID) {
+            ScreenContext.enableElectronAccessibility(pid: pid)
+        }
+
+        let proof = Inserter.liveTypingFocusProof(for: snapshot, config: config)
+
         sessionID &+= 1
         let activeSession = sessionID
-        isActive = true
-        focusLost = false
+        activeConfig = config
         targetPID = snapshot.pid
         targetBundleID = snapshot.bundleID
+        targetAppName = NSRunningApplication(processIdentifier: snapshot.pid)?.localizedName ?? "App"
         targetElement = snapshot.element
         shimmerEnabled = shimmer
-        locatorSessionActive = shimmer
-        hasLeadingContextWhitespace = true
-        consensus.reset()
-        cadence.reset()
+        focusProof = proof
+        userTouched = false
+        ignoreNextReturnClickUntil = 0
+        frozenTypedOffset = 0
+        didPauseSnapCurrentPause = false
         alreadyTypedText = ""
         pendingWordQueue.removeAll(keepingCapacity: true)
+        heldBufferWords.removeAll(keepingCapacity: true)
+        parkedContext = nil
+        consensus.reset()
+        cadence.reset()
+        fetchPartialClosure = fetchPartialHypothesis
+        trailingSilenceClosure = trailingSilenceProvider
 
-        // Only start the 3-tier bounds locator / SCStream when the optional word-only shimmer is
-        // explicitly enabled — zero overlay and zero capture overhead in default live typing mode.
-        if shimmer {
+        let initialState = stateMachine.begin(proof: proof)
+        notifyStateChange()
+
+        if initialState == .live {
+            activateLiveLockAndPolling(session: activeSession)
+        } else {
+            // Stay safely in `.listening` (0 keys sent). Re-probe at +150 ms and +400 ms so cold
+            // Chromium/Electron inputs whose AX tree just woke up can promote cleanly to `.live`.
+            scheduleColdFocusReProbes(session: activeSession, originPID: snapshot.pid, bundleID: snapshot.bundleID, config: config)
+        }
+    }
+
+    @MainActor
+    private func scheduleColdFocusReProbes(
+        session: UInt64,
+        originPID: pid_t,
+        bundleID: String?,
+        config: Config
+    ) {
+        reProbeTask?.cancel()
+        reProbeTask = Task { @MainActor [weak self] in
+            let delaysNs: [UInt64] = [150_000_000, 250_000_000] // +150 ms, +400 ms
+            for delayNs in delaysNs {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled,
+                      let self,
+                      self.sessionID == session,
+                      self.stateMachine.state == .listening
+                else { return }
+
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == originPID else {
+                    return
+                }
+                let freshElement = Inserter.captureFocusedElement(for: originPID)
+                let freshSnapshot = Inserter.FocusSnapshot(pid: originPID, bundleID: bundleID, element: freshElement)
+                let freshProof = Inserter.liveTypingFocusProof(for: freshSnapshot, config: config)
+                if freshProof.isProven {
+                    self.targetElement = freshElement
+                    self.focusProof = freshProof
+                    self.stateMachine.promoteFromListening(proof: freshProof)
+                    self.notifyStateChange()
+                    self.onPromotedToLive?()
+                    Log.info("live typing: cold focus promoted to Live (\(bundleID ?? "unknown"))")
+                    self.activateLiveLockAndPolling(session: session)
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func activateLiveLockAndPolling(session: UInt64) {
+        guard let pid = targetPID else { return }
+
+        installAXObserver(for: pid)
+        installInputMonitor()
+
+        if shimmerEnabled {
+            locatorSessionActive = true
             let locatorRef = locator
-            let pid = snapshot.pid
-            let bundleID = snapshot.bundleID
-            let focusedEl = snapshot.element
+            let bundleID = targetBundleID
+            let focusedEl = targetElement
             Task.detached(priority: .userInitiated) {
                 locatorRef.beginSession(pid: pid, bundleID: bundleID, focusedElement: focusedEl)
             }
         }
 
-        // Start incremental ~160 ms ASR poll loop with silence-aware tail flush.
+        startPollLoop(session: session)
+    }
+
+    @MainActor
+    private func startPollLoop(session: UInt64) {
+        pollTask?.cancel()
+        guard let fetchPartialHypothesis = fetchPartialClosure else { return }
+        let trailingSilenceProvider = trailingSilenceClosure
+
         pollTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.initialPollDelayNs)
             while !Task.isCancelled {
-                guard let self, self.sessionID == activeSession, self.isActive, !self.focusLost else { break }
-                if !self.verifyFocusLocked() {
-                    self.handleFocusLost()
-                    break
-                }
+                guard let self, self.sessionID == session else { break }
+                let currentState = self.stateMachine.state
 
-                if let hypothesis = await fetchPartialHypothesis(), !hypothesis.isEmpty {
-                    guard self.sessionID == activeSession, self.isActive, !self.focusLost else { break }
-                    if !self.verifyFocusLocked() {
-                        self.handleFocusLost()
-                        break
+                switch currentState {
+                case .live:
+                    if !self.verifyOriginFocusLocked() {
+                        self.transitionToHeld(reason: "poll_focus_check")
+                    } else if let hypothesis = await fetchPartialHypothesis(), !hypothesis.isEmpty {
+                        guard self.sessionID == session else { break }
+                        if self.stateMachine.state == .live {
+                            if !self.verifyOriginFocusLocked() {
+                                self.transitionToHeld(reason: "post_asr_focus_check")
+                            } else {
+                                await self.processLiveHypothesis(
+                                    hypothesis,
+                                    trailingSilence: trailingSilenceProvider?() ?? 0,
+                                    session: session
+                                )
+                            }
+                        } else if case .held = self.stateMachine.state {
+                            self.bufferHeldHypothesis(
+                                hypothesis,
+                                trailingSilence: trailingSilenceProvider?() ?? 0
+                            )
+                        }
                     }
-                    let trailingSilence = trailingSilenceProvider?() ?? 0
-                    let newWords = self.consensus.ingest(
-                        hypothesis: hypothesis,
-                        trailingSilenceSeconds: trailingSilence
-                    )
-                    if !newWords.isEmpty {
-                        self.enqueueWords(newWords, session: activeSession)
-                    }
-                }
+                    try? await Task.sleep(nanoseconds: Self.pollIntervalNs)
 
-                try? await Task.sleep(nanoseconds: Self.pollIntervalNs)
+                case .held:
+                    // Slowed 1 Hz poll while held — buffers newly spoken words cleanly in memory.
+                    if let hypothesis = await fetchPartialHypothesis(), !hypothesis.isEmpty {
+                        guard self.sessionID == session else { break }
+                        if case .held = self.stateMachine.state {
+                            self.bufferHeldHypothesis(
+                                hypothesis,
+                                trailingSilence: trailingSilenceProvider?() ?? 0
+                            )
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: Self.heldPollIntervalNs)
+
+                case .draining:
+                    // Wait briefly for draining to complete before resuming 160 ms polling.
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+
+                case .detached, .idle, .listening, .parked, .landed:
+                    return
+                }
             }
         }
     }
 
-    /// Immediately pauses live typing if the user switches to a different app mid-dictation so
-    /// keystrokes NEVER spray into the wrong window.
-    func handleAppSwitch(toPID newPID: pid_t) {
-        guard isActive, let targetPID, newPID != targetPID else { return }
-        handleFocusLost()
-    }
-
-    /// Synchronously halts the incremental ASR poll loop right at `keyUp` so the `Transcriber`
-    /// actor is immediately free for final transcription.
-    func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
-        pendingWordQueue.removeAll(keepingCapacity: false)
-    }
-
-    /// Stops incremental polling on `keyUp` and awaits completion of any single word currently
-    /// mid-type so `alreadyTypedText` is exact before key-up finalization runs.
-    func stopPollingAndDrain() async -> SessionSummary {
-        stopPolling()
-        if let activeTyping = typingTask {
-            await activeTyping.value
-        }
-        return SessionSummary(
-            wasActive: isActive,
-            focusLost: focusLost,
-            alreadyTypedText: alreadyTypedText,
-            targetPID: targetPID
-        )
-    }
-
-    /// Reconciles `alreadyTypedText` with `finalPasteText` on key-up using `KeyUpSuffixDiff`
-    /// without touching the clipboard, optionally firing one closing word shimmer if enabled,
-    /// then tearing down any active locator session.
-    ///
-    /// Returns `true` if text was cleanly finalized live into the focused field, or `false` if
-    /// focus was lost / live session wasn't active (caller should fall back to normal `Inserter`).
     @MainActor
-    func finalizeOnKeyUp(finalPasteText: String, shimmer: Bool) async -> Bool {
-        let summary = await stopPollingAndDrain()
-        guard summary.wasActive, !summary.focusLost, verifyFocusLocked() else {
-            finishVisualsAndLocator(immediately: false)
-            resetState()
-            return false
-        }
-
-        let patch = KeyUpSuffixDiff.compute(
-            alreadyTyped: summary.alreadyTypedText,
-            finalText: finalPasteText
+    private func processLiveHypothesis(_ hypothesis: String, trailingSilence: Double, session: UInt64) async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let update = consensus.ingestUpdate(
+            hypothesis: hypothesis,
+            trailingSilenceSeconds: trailingSilence,
+            now: now,
+            allowSingleWordReplace: !userTouched
         )
 
-        if !patch.isNoOp {
-            await applyFinalPatch(patch, shimmer: shimmer && shimmerEnabled)
+        if let replacement = update.replaceLastWord, !userTouched {
+            await applySingleWordReplacement(replacement, session: session)
         }
 
-        finishVisualsAndLocator(immediately: false)
-        resetState()
+        if !update.appendWords.isEmpty {
+            didPauseSnapCurrentPause = false
+            enqueueWords(update.appendWords, session: session)
+        }
+
+        // Pause Snap (`>= 0.45 s` trailing silence): once per open sentence, then freeze!
+        let isPaused = trailingSilence >= PauseSnapEngine.silenceThresholdSeconds
+        if !isPaused {
+            didPauseSnapCurrentPause = false
+        } else if !didPauseSnapCurrentPause,
+                  update.appendWords.isEmpty,
+                  pendingWordQueue.isEmpty,
+                  typingTask == nil,
+                  !userTouched,
+                  stateMachine.state == .live
+        {
+            didPauseSnapCurrentPause = true
+            await runPauseSnapIfEligible(session: session)
+        }
+    }
+
+    @MainActor
+    private func bufferHeldHypothesis(_ hypothesis: String, trailingSilence: Double) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let update = consensus.ingestUpdate(
+            hypothesis: hypothesis,
+            trailingSilenceSeconds: trailingSilence,
+            now: now,
+            allowSingleWordReplace: false
+        )
+        if !update.appendWords.isEmpty {
+            heldBufferWords.append(contentsOf: update.appendWords)
+            stateMachine.updateHeldBuffer(count: heldBufferWords.count)
+            notifyStateChange()
+        }
+    }
+
+    // MARK: - App Switch, Element Focus Change & Return Handling
+
+    /// Called by `App` on `NSWorkspace.didActivateApplicationNotification`.
+    @MainActor
+    func handleAppSwitch(toPID newPID: pid_t) {
+        guard let targetPID else { return }
+
+        if newPID != targetPID {
+            switch stateMachine.state {
+            case .live, .draining:
+                transitionToHeld(reason: "app_switched_to_\(newPID)")
+            case .listening:
+                // User switched away before focus was ever proven — stop cold re-probing.
+                reProbeTask?.cancel()
+                reProbeTask = nil
+            default:
+                break
+            }
+            return
+        }
+
+        // Returned to origin app!
+        switch stateMachine.state {
+        case .held, .parked:
+            // Ignore the single activating click used to bring the origin window back to front.
+            ignoreNextReturnClickUntil = ProcessInfo.processInfo.systemUptime + 0.30
+            scheduleReturnSafetyCheck(session: sessionID)
+        default:
+            break
+        }
+    }
+
+    /// Called by `App` on `NSWorkspace.didTerminateApplicationNotification`.
+    @MainActor
+    func handleAppTerminated(pid: pid_t) {
+        guard let targetPID, targetPID == pid else { return }
+        if isParked {
+            Log.info("live typing: origin app quit while Parked; clearing parked tail")
+            clearParkedState(notifyClear: true)
+        } else if isListeningOrActive {
+            transitionToHeld(reason: "origin_app_terminated")
+        }
+    }
+
+    /// Activates the origin app when the user clicks the Parked HUD pill.
+    @MainActor
+    func activateParkedOriginApp() {
+        guard isParked, let pid = targetPID else { return }
+        ignoreNextReturnClickUntil = ProcessInfo.processInfo.systemUptime + 0.45
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+
+    /// Copies the full text of a Parked take on user click (`"Copy all"`) and clears Parked state.
+    @MainActor
+    func copyAndDismissParked() -> String? {
+        guard isParked, let ctx = parkedContext else { return nil }
+        Inserter.copyPlainText(ctx.finalText, transient: false)
+        clearParkedState(notifyClear: true)
+        return ctx.finalText
+    }
+
+    @MainActor
+    func dismissParked() {
+        guard isParked else { return }
+        clearParkedState(notifyClear: true)
+    }
+
+    @MainActor
+    private func handleFocusedElementNotification() {
+        guard let targetPID else { return }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
+
+        switch stateMachine.state {
+        case .live, .draining:
+            if !verifyOriginFocusLocked() {
+                transitionToHeld(reason: "ax_focused_element_changed")
+            }
+        case .held, .parked:
+            if verifyOriginFocusLocked() {
+                scheduleReturnSafetyCheck(session: sessionID)
+            }
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    private func transitionToHeld(reason: String) {
+        guard stateMachine.state == .live || isDrainingState else { return }
+        returnCheckTask?.cancel()
+        returnCheckTask = nil
+        typingTask?.cancel()
+        typingTask = nil
+
+        // Preserve any queued words in memory so nothing is lost on focus loss!
+        if !pendingWordQueue.isEmpty {
+            heldBufferWords.append(contentsOf: pendingWordQueue)
+            pendingWordQueue.removeAll(keepingCapacity: false)
+        }
+
+        stateMachine.focusLost(bufferedWords: heldBufferWords.count)
+        withOverlayIfCreated { $0.endSession() }
+        if locatorSessionActive {
+            locatorSessionActive = false
+            locator.endSession()
+        }
+        Log.info("live typing: Held (\(reason), holding \(heldBufferWords.count) buffered word(s))")
+        notifyStateChange()
+    }
+
+    private var isDrainingState: Bool {
+        if case .draining = stateMachine.state { return true }
+        return false
+    }
+
+    /// Waits `150 ms` (retrying up to 3× within `400 ms`) and evaluates `ReturnSafetyCheck` before
+    /// draining buffered words or detaching safely.
+    @MainActor
+    private func scheduleReturnSafetyCheck(session: UInt64) {
+        returnCheckTask?.cancel()
+        returnCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let wasParked = self.isParked
+            var lastResult: ReturnSafetyResult = .unsafe(reason: "not_checked")
+
+            for delayNs in Self.returnCheckRetryDelaysNs {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, self.sessionID == session else { return }
+                guard let pid = self.targetPID,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                else {
+                    // User switched away again before check completed — stay Held/Parked.
+                    return
+                }
+
+                let result = self.evaluateLiveReturnSafety()
+                lastResult = result
+                if result.isSafe {
+                    await self.beginDrainingAfterSafeReturn(session: session, wasParked: wasParked)
+                    return
+                }
+            }
+
+            // All retries within 400 ms failed — transition to Detached (NEVER type at moved caret!).
+            guard !Task.isCancelled, self.sessionID == session else { return }
+            guard let pid = self.targetPID,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            else { return }
+
+            Log.info("live typing: Return Safety Check failed (\(lastResult)) → Detached")
+            self.stateMachine.applyReturnCheck(lastResult, bufferedWords: 0)
+            self.notifyStateChange()
+
+            if wasParked, let ctx = self.parkedContext {
+                let fieldText = self.readCurrentOriginFieldText()
+                let payload = SmartDetachedClipboard.resolve(
+                    alreadyTypedText: self.alreadyTypedText,
+                    finalText: ctx.finalText,
+                    originFieldText: fieldText
+                )
+                Inserter.copyPlainText(payload.text, transient: false)
+                self.clearParkedState(notifyClear: false)
+                self.onDetachedToast?(payload)
+            }
+        }
+    }
+
+    @MainActor
+    private func evaluateLiveReturnSafety() -> ReturnSafetyResult {
+        guard let pid = targetPID,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        else {
+            return .unsafe(reason: "not_frontmost")
+        }
+
+        if focusProof.isOpaqueTerminal {
+            return ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+                isOpaqueTerminal: true,
+                userTouched: userTouched,
+                sameElement: true,
+                selectionLength: nil,
+                textBeforeCaret: nil,
+                alreadyTypedText: alreadyTypedText
+            ))
+        }
+
+        guard let originEl = targetElement else {
+            return .unsafe(reason: "missing_origin_element")
+        }
+        guard let currentEl = Inserter.captureFocusedElement(for: pid, timeout: 0.12) else {
+            return .unsafe(reason: "missing_current_element")
+        }
+        let sameEl = CFEqual(originEl, currentEl)
+        guard sameEl else {
+            return .unsafe(reason: "element_changed")
+        }
+        let caret = ScreenContext.caretSnapshot(of: currentEl, pid: pid, timeout: 0.12, maxBeforeChars: 128)
+        return ReturnSafetyCheck.evaluate(ReturnSafetyInput(
+            isOpaqueTerminal: false,
+            userTouched: userTouched,
+            sameElement: true,
+            selectionLength: caret?.selectionLength,
+            textBeforeCaret: caret?.textBeforeCaret,
+            alreadyTypedText: alreadyTypedText
+        ))
+    }
+
+    @MainActor
+    private func beginDrainingAfterSafeReturn(session: UInt64, wasParked: Bool) async {
+        if wasParked {
+            guard let ctx = parkedContext else { return }
+            let wordCount = max(1, ctx.tailWords.count)
+            stateMachine.applyReturnCheck(.safe, bufferedWords: wordCount)
+            notifyStateChange()
+
+            let landed = await drainParkedPatch(ctx, session: session)
+            guard sessionID == session else { return }
+            if landed {
+                // Restore previous clipboard if we auto-copied full text on key-up and nothing else wrote to it.
+                if ctx.autoCopiedFullText,
+                   let snap = ctx.previousClipboardSnapshot,
+                   let expectedCount = ctx.autoCopyChangeCount,
+                   NSPasteboard.general.changeCount == expectedCount
+                {
+                    snap.restore(to: NSPasteboard.general)
+                }
+                stateMachine.finishDraining(wasParked: true)
+                notifyStateChange()
+                clearParkedState(notifyClear: false, preserveLandedState: true)
+                onParkedLanded?()
+                Log.info("live typing: Parked tail landed cleanly in \(targetAppName ?? "origin app")")
+            }
+            return
+        }
+
+        // Mid-take return from `.held` -> drain `heldBufferWords` in <= 450 ms, then back to `.live`!
+        let wordsToDrain = heldBufferWords
+        stateMachine.applyReturnCheck(.safe, bufferedWords: wordsToDrain.count)
+        notifyStateChange()
+
+        let totalChars = wordsToDrain.reduce(0) { $0 + $1.count + 1 }
+        let charDelay = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: totalChars, maxDurationSeconds: 0.45)
+
+        while !heldBufferWords.isEmpty {
+            guard sessionID == session, isDrainingState else { return }
+            guard verifyOriginFocusLocked() else {
+                transitionToHeld(reason: "focus_lost_mid_drain")
+                return
+            }
+            let word = heldBufferWords.removeFirst()
+            for ch in word {
+                guard sessionID == session, isDrainingState else { return }
+                guard verifyOriginFocusLocked() else {
+                    transitionToHeld(reason: "focus_lost_mid_drain_char")
+                    return
+                }
+                SyntheticUnicodeTyper.postCharacter(ch)
+                alreadyTypedText.append(ch)
+                try? await Task.sleep(nanoseconds: charDelay)
+            }
+            guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
+                transitionToHeld(reason: "focus_lost_mid_drain_space")
+                return
+            }
+            SyntheticUnicodeTyper.postCharacter(" ")
+            alreadyTypedText.append(" ")
+            onWordLanded?()
+            stateMachine.updateDrainingBuffer(remaining: heldBufferWords.count)
+            notifyStateChange()
+            try? await Task.sleep(nanoseconds: charDelay)
+        }
+
+        guard sessionID == session, isDrainingState else { return }
+        stateMachine.finishDraining(wasParked: false)
+        notifyStateChange()
+        Log.info("live typing: drained buffered words and resumed Live")
+    }
+
+    @MainActor
+    private func drainParkedPatch(_ ctx: ParkedContext, session: UInt64) async -> Bool {
+        let patch = ctx.tailPatch
+        // Never backspace if userTouched or if patch exceeds safe cap.
+        if patch.backspaceCount > 0, !userTouched {
+            let bsDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: patch.backspaceCount)
+            for _ in 0..<patch.backspaceCount {
+                guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
+                    stateMachine.focusLost(bufferedWords: ctx.tailWords.count)
+                    stateMachine.handleKeyUp(remainingWords: ctx.tailWords.count)
+                    notifyStateChange()
+                    return false
+                }
+                SyntheticUnicodeTyper.postBackspace()
+                if !alreadyTypedText.isEmpty {
+                    alreadyTypedText.removeLast()
+                    frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
+                }
+                try? await Task.sleep(nanoseconds: bsDelay)
+            }
+            try? await Task.sleep(nanoseconds: 8_000_000)
+        }
+
+        let chars = Array(patch.textToInsert)
+        let charDelay = VoicePacedCadence.drainCharDelayNanoseconds(totalChars: chars.count, maxDurationSeconds: 0.45)
+        var wordsRemaining = ctx.tailWords.count
+
+        for ch in chars {
+            guard sessionID == session, isDrainingState, verifyOriginFocusLocked() else {
+                // Lost focus mid-parked-drain -> stay parked with remaining tail!
+                let remainingPatch = KeyUpSuffixDiff.compute(alreadyTyped: alreadyTypedText, finalText: ctx.finalPasteText)
+                let remWords = StablePrefixConsensus.tokenize(remainingPatch.textToInsert)
+                parkedContext = ParkedContext(
+                    finalText: ctx.finalText,
+                    finalPasteText: ctx.finalPasteText,
+                    tailPatch: remainingPatch,
+                    tailWords: remWords,
+                    autoCopiedFullText: ctx.autoCopiedFullText,
+                    previousClipboardSnapshot: ctx.previousClipboardSnapshot,
+                    autoCopyChangeCount: ctx.autoCopyChangeCount
+                )
+                stateMachine.focusLost(bufferedWords: max(1, remWords.count))
+                _ = stateMachine.handleKeyUp(remainingWords: max(1, remWords.count))
+                notifyStateChange()
+                return false
+            }
+            SyntheticUnicodeTyper.postCharacter(ch)
+            alreadyTypedText.append(ch)
+            if ch == " " && wordsRemaining > 1 {
+                wordsRemaining -= 1
+                stateMachine.updateDrainingBuffer(remaining: wordsRemaining)
+                notifyStateChange()
+            }
+            try? await Task.sleep(nanoseconds: charDelay)
+        }
         return true
     }
 
-    /// Cancels an active live typing session immediately (e.g. Escape key or pause).
-    func cancel() {
-        sessionID &+= 1
+    // MARK: - Key-Up Finalization & Cancellation
+
+    /// Synchronously halts the incremental ASR poll loop right at `keyUp` so the `Transcriber`
+    /// actor is immediately free for final transcription. Preserves `heldBufferWords` and
+    /// `alreadyTypedText` for key-up finalization / Parking / Detached smart clipboard.
+    @MainActor
+    func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
-        typingTask?.cancel()
-        typingTask = nil
-        inFlightWordTask?.cancel()
-        inFlightWordTask = nil
-        pendingWordQueue.removeAll(keepingCapacity: false)
-        finishVisualsAndLocator(immediately: true)
-        resetState()
+        reProbeTask?.cancel()
+        reProbeTask = nil
     }
 
-    // MARK: - Word Queue & Voice-Paced Adaptive Cadence
+    @MainActor
+    private func drainInFlightTyping() async {
+        stopPolling()
+        pendingWordQueue.removeAll(keepingCapacity: false)
+        if let activeTyping = typingTask {
+            await activeTyping.value
+        }
+        if let activeReturn = returnCheckTask {
+            activeReturn.cancel()
+            returnCheckTask = nil
+        }
+    }
+
+    /// Reconciles `alreadyTypedText` with the final formatted text on key-up across all states:
+    /// - `.listening` → `.fallthroughToInserter` (safe ⌘V probe / copy)
+    /// - `.live` → minimal suffix diff (`KeyUpSuffixDiff`), post-actions allowed only if `!everLeftLive`
+    /// - `.held` → transitions to `.parked` (up to `60 s`, optional auto-copy with clipboard restore)
+    /// - `.detached` → copies smart payload (`Rest copied` vs `Copied`), NEVER falls through to duplicate paste!
+    @MainActor
+    func finalizeOnKeyUp(
+        finalText: String,
+        finalPasteText: String,
+        autoCopyWhenNoField: Bool,
+        shimmer: Bool
+    ) async -> KeyUpOutcome {
+        await drainInFlightTyping()
+
+        // If we thought we were in `.live` but focus slipped away before key-up finished transcribing,
+        // move cleanly into `.held` instead of typing into the wrong window!
+        if stateMachine.state == .live, !verifyOriginFocusLocked() {
+            transitionToHeld(reason: "key_up_focus_lost")
+        }
+
+        let patch = KeyUpSuffixDiff.compute(
+            alreadyTyped: alreadyTypedText,
+            finalText: finalPasteText
+        )
+        let remainingWordCount = StablePrefixConsensus.tokenize(patch.textToInsert).count
+            + (patch.textToInsert.isEmpty ? 0 : (StablePrefixConsensus.tokenize(patch.textToInsert).isEmpty ? 1 : 0))
+
+        let decision = stateMachine.handleKeyUp(remainingWords: remainingWordCount)
+
+        switch decision {
+        case .fallthroughToInserter:
+            finishVisualsAndLocator(immediately: false)
+            resetState()
+            return .fallthroughToInserter
+
+        case .finalizeLive(let allowPostActions):
+            if !patch.isNoOp, verifyOriginFocusLocked() {
+                await applyFinalPatch(patch, shimmer: shimmer && shimmerEnabled)
+            }
+            finishVisualsAndLocator(immediately: false)
+            resetState()
+            return .liveFinalized(allowPostActions: allowPostActions)
+
+        case .park(let count):
+            let appName = targetAppName ?? "App"
+            let bundleID = targetBundleID
+            let tailWords = StablePrefixConsensus.tokenize(patch.textToInsert)
+            var prevSnapshot: Inserter.PasteboardSnapshot?
+            var copyChangeCount: Int?
+            if autoCopyWhenNoField {
+                prevSnapshot = Inserter.capturePasteboardSnapshot()
+                Inserter.copyPlainText(finalText, transient: false)
+                copyChangeCount = NSPasteboard.general.changeCount
+            }
+            parkedContext = ParkedContext(
+                finalText: finalText,
+                finalPasteText: finalPasteText,
+                tailPatch: patch,
+                tailWords: tailWords,
+                autoCopiedFullText: autoCopyWhenNoField,
+                previousClipboardSnapshot: prevSnapshot,
+                autoCopyChangeCount: copyChangeCount
+            )
+            finishVisualsAndLocator(immediately: false)
+            startParkedTimeout(session: sessionID)
+            notifyStateChange()
+            Log.info("live typing: Parked \(count) word(s) for \(appName) (autoCopy=\(autoCopyWhenNoField))")
+            return .parked(
+                originAppName: appName,
+                originBundleID: bundleID,
+                bufferedWordCount: count,
+                fullText: finalText,
+                autoCopiedFullText: autoCopyWhenNoField
+            )
+
+        case .detachedSmartCopy:
+            let fieldText = readCurrentOriginFieldText()
+            let payload = SmartDetachedClipboard.resolve(
+                alreadyTypedText: alreadyTypedText,
+                finalText: finalText,
+                originFieldText: fieldText
+            )
+            Inserter.copyPlainText(payload.text, transient: false)
+            finishVisualsAndLocator(immediately: false)
+            resetState()
+            Log.info("live typing: Detached smart copy (\(payload.kind)) → \(payload.toastTitle)")
+            return .detachedCopied(payload: payload)
+        }
+    }
+
+    /// Cancels an active or parked live typing session immediately (e.g. Escape key or new take).
+    /// Already-typed prefix stays untouched in the field.
+    func cancel() {
+        let doCancel: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let wasParked = self.isParked
+            self.sessionID &+= 1
+            self.pollTask?.cancel()
+            self.pollTask = nil
+            self.typingTask?.cancel()
+            self.typingTask = nil
+            self.reProbeTask?.cancel()
+            self.reProbeTask = nil
+            self.returnCheckTask?.cancel()
+            self.returnCheckTask = nil
+            self.parkedTimeoutTask?.cancel()
+            self.parkedTimeoutTask = nil
+            self.finishVisualsAndLocator(immediately: true)
+            self.resetState()
+            if wasParked {
+                self.onParkedExpiredOrCleared?()
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { doCancel() }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated { doCancel() }
+            }
+        }
+    }
+
+    @MainActor
+    private func startParkedTimeout(session: UInt64) {
+        parkedTimeoutTask?.cancel()
+        parkedTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.parkedTimeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.sessionID == session, self.isParked else { return }
+            Log.info("live typing: Parked timeout (60 s) reached; clearing parked state")
+            self.clearParkedState(notifyClear: true)
+        }
+    }
+
+    @MainActor
+    private func clearParkedState(notifyClear: Bool, preserveLandedState: Bool = false) {
+        parkedTimeoutTask?.cancel()
+        parkedTimeoutTask = nil
+        returnCheckTask?.cancel()
+        returnCheckTask = nil
+        parkedContext = nil
+        teardownAXObserver()
+        teardownInputMonitor()
+        if !preserveLandedState {
+            resetState()
+        } else {
+            // Reset internal data after `.landed` while leaving `.landed` for HUD's 0.6s hide.
+            let prevSession = sessionID
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                guard let self, self.sessionID == prevSession, self.stateMachine.state == .landed else { return }
+                self.resetState()
+            }
+        }
+        if notifyClear {
+            onParkedExpiredOrCleared?()
+        }
+    }
+
+    // MARK: - Word Queue, 1-Word Live Replace, Pause Snap & Voice-Paced Drip
 
     @MainActor
     private func enqueueWords(_ words: [String], session: UInt64) {
@@ -759,7 +2317,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
 
             while !Task.isCancelled {
-                guard self.sessionID == session, self.isActive, !self.focusLost else { break }
+                guard self.sessionID == session, self.stateMachine.state == .live else { break }
                 guard !self.pendingWordQueue.isEmpty else { break }
 
                 let word = self.pendingWordQueue.removeFirst()
@@ -771,33 +2329,36 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     private func typeSingleWord(_ word: String, session: UInt64, addTrailingSpace: Bool) async {
         guard !word.isEmpty else { return }
-        guard verifyFocusLocked() else {
-            handleFocusLost()
+        guard verifyOriginFocusLocked() else {
+            pendingWordQueue.insert(word, at: 0)
+            transitionToHeld(reason: "pre_word_focus_check")
             return
         }
 
         let locatorRef = locator
         let shouldShimmer = shimmerEnabled
 
-        // 1. Capture pre-word bounds anchor only when optional word shimmer is enabled.
         if shouldShimmer {
             await Task.detached(priority: .userInitiated) {
                 locatorRef.prepareWordAnchor()
             }.value
         }
 
-        guard sessionID == session, isActive, !focusLost, verifyFocusLocked() else {
-            if !verifyFocusLocked() { handleFocusLost() }
+        guard sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
+            if stateMachine.state == .live {
+                pendingWordQueue.insert(word, at: 0)
+                transitionToHeld(reason: "post_anchor_focus_check")
+            }
             return
         }
 
-        // 2. Drip word characters smoothly at adaptive voice-following cadence, dynamically
-        //    recomputing per-character delay as the queue drains so typing never bursts & stalls.
         let wordChars = Array(word)
         for (idx, ch) in wordChars.enumerated() {
-            guard !Task.isCancelled, sessionID == session, isActive, !focusLost else { return }
-            if !verifyFocusLocked() {
-                handleFocusLost()
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
+            if !verifyOriginFocusLocked() {
+                let remaining = String(wordChars[idx...])
+                if !remaining.isEmpty { pendingWordQueue.insert(remaining, at: 0) }
+                transitionToHeld(reason: "mid_word_focus_check")
                 return
             }
             SyntheticUnicodeTyper.postCharacter(ch)
@@ -809,58 +2370,155 @@ final class LiveDictationTyper: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: charDelay)
         }
 
-        // 3. Optional word-only shimmer (never draws a synthetic caret).
         if shouldShimmer {
             let charCount = word.count
             let measurement = await Task.detached(priority: .userInitiated) {
                 await locatorRef.resolveWordBounds(expectedCharCount: charCount)
             }.value
 
-            if sessionID == session, isActive, !focusLost,
+            if sessionID == session, stateMachine.state == .live,
                !measurement.scrolled, let wordRect = measurement.wordRectAppKit
             {
                 getOverlay().emitWordShimmer(rectAppKit: wordRect)
             }
         }
 
-        // 4. Emit trailing space cleanly.
         if addTrailingSpace {
-            guard !Task.isCancelled, sessionID == session, isActive, !focusLost, verifyFocusLocked() else {
-                if !verifyFocusLocked() { handleFocusLost() }
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
+                if stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
                 return
             }
             SyntheticUnicodeTyper.postCharacter(" ")
             alreadyTypedText.append(" ")
+            onWordLanded?()
             let queuedChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
             let breath = cadence.wordBreathNanoseconds(backlogChars: queuedChars)
             if breath > 0 {
                 try? await Task.sleep(nanoseconds: breath)
             }
+        } else {
+            onWordLanded?()
         }
+    }
+
+    /// Performs a single clean backspace-and-retype of the immediately preceding word (e.g. `"US"` → `"UX"`).
+    @MainActor
+    private func applySingleWordReplacement(_ replacement: WordReplacement, session: UInt64) async {
+        guard !userTouched, stateMachine.state == .live else { return }
+        // If the old word is still sitting untyped at the tail of `pendingWordQueue`, swap in-place!
+        if let lastQueued = pendingWordQueue.last,
+           StablePrefixConsensus.normalizeToken(lastQueued) == StablePrefixConsensus.normalizeToken(replacement.oldWord)
+        {
+            pendingWordQueue[pendingWordQueue.count - 1] = replacement.newWord
+            return
+        }
+        guard pendingWordQueue.isEmpty, typingTask == nil, verifyOriginFocusLocked() else { return }
+
+        let oldWithSpace = replacement.oldWord + " "
+        let hadTrailingSpace: Bool
+        let deleteCount: Int
+        if alreadyTypedText.hasSuffix(oldWithSpace) {
+            hadTrailingSpace = true
+            deleteCount = oldWithSpace.count
+        } else if alreadyTypedText.hasSuffix(replacement.oldWord) {
+            hadTrailingSpace = false
+            deleteCount = replacement.oldWord.count
+        } else {
+            return
+        }
+
+        let replacementStr = replacement.newWord + (hadTrailingSpace ? " " : "")
+        let stepDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: deleteCount + replacementStr.count)
+
+        for _ in 0..<deleteCount {
+            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+                return
+            }
+            SyntheticUnicodeTyper.postBackspace()
+            if !alreadyTypedText.isEmpty {
+                alreadyTypedText.removeLast()
+                frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
+            }
+            try? await Task.sleep(nanoseconds: stepDelay)
+        }
+        for ch in replacementStr {
+            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+                return
+            }
+            SyntheticUnicodeTyper.postCharacter(ch)
+            alreadyTypedText.append(ch)
+            try? await Task.sleep(nanoseconds: stepDelay)
+        }
+        Log.info("live typing: 1-word live replace \"\(replacement.oldWord)\" → \"\(replacement.newWord)\"")
+    }
+
+    /// Runs Pause Snap once per open sentence after `>= 0.45 s` silence, then freezes that sentence
+    /// for the rest of the take so earlier sentences never flicker.
+    @MainActor
+    private func runPauseSnapIfEligible(session: UInt64) async {
+        guard !userTouched, stateMachine.state == .live, pendingWordQueue.isEmpty, typingTask == nil else {
+            return
+        }
+        let totalLen = alreadyTypedText.count
+        guard totalLen > frozenTypedOffset else { return }
+
+        let openStartIdx = alreadyTypedText.index(alreadyTypedText.startIndex, offsetBy: frozenTypedOffset)
+        let openSpan = String(alreadyTypedText[openStartIdx...])
+
+        guard let plan = PauseSnapEngine.computePlan(openSpan: openSpan, userTouched: userTouched) else {
+            // Sentence is already clean — freeze it for the rest of the take!
+            frozenTypedOffset = alreadyTypedText.count
+            return
+        }
+
+        let totalKeystrokes = plan.backspaceCount + plan.replacementText.count
+        let stepDelay = PauseSnapEngine.burstStepDelayNanoseconds(totalKeystrokes: totalKeystrokes)
+
+        for _ in 0..<plan.backspaceCount {
+            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+                return
+            }
+            SyntheticUnicodeTyper.postBackspace()
+            if !alreadyTypedText.isEmpty {
+                alreadyTypedText.removeLast()
+                frozenTypedOffset = min(frozenTypedOffset, alreadyTypedText.count)
+            }
+            try? await Task.sleep(nanoseconds: stepDelay)
+        }
+
+        for ch in plan.replacementText {
+            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+                return
+            }
+            SyntheticUnicodeTyper.postCharacter(ch)
+            alreadyTypedText.append(ch)
+            try? await Task.sleep(nanoseconds: stepDelay)
+        }
+
+        consensus.syncAfterOpenSpanRepair(oldOpenSpan: openSpan, newOpenSpan: plan.repairedOpenSpan)
+        frozenTypedOffset = alreadyTypedText.count
+        Log.info("live typing: Pause Snap applied (\(plan.backspaceCount) bs, yapRepair=\(plan.usedYapRepair))")
     }
 
     @MainActor
     private func applyFinalPatch(_ patch: KeyUpPatch, shimmer: Bool) async {
-        guard verifyFocusLocked() else { return }
+        guard verifyOriginFocusLocked() else { return }
 
-        // 1. Minimal trailing Backspaces (punctuation, last-word cleanup, or spoken self-correction).
-        if patch.backspaceCount > 0 {
+        if patch.backspaceCount > 0, !userTouched {
             let bsDelay: UInt64 = patch.backspaceCount > 20 ? 3_500_000 : 6_000_000
             for _ in 0..<patch.backspaceCount {
-                guard verifyFocusLocked() else { return }
+                guard verifyOriginFocusLocked() else { return }
                 SyntheticUnicodeTyper.postBackspace()
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
                 }
                 try? await Task.sleep(nanoseconds: bsDelay)
             }
-            // Brief settle before typing replacement suffix.
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        guard !patch.textToInsert.isEmpty, verifyFocusLocked() else { return }
+        guard !patch.textToInsert.isEmpty, verifyOriginFocusLocked() else { return }
 
-        // 2. Type trailing suffix cleanly and fire one closing word shimmer if opted in.
         let locatorRef = locator
         let trimmedForShimmer = patch.textToInsert.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -870,10 +2528,9 @@ final class LiveDictationTyper: @unchecked Sendable {
             }.value
         }
 
-        // Brisk finish cadence (~10 ms/char) so key-up feels instant and effortless.
         let finishDelay: UInt64 = patch.textToInsert.count > 36 ? 6_000_000 : 10_000_000
         for ch in patch.textToInsert {
-            guard verifyFocusLocked() else { return }
+            guard verifyOriginFocusLocked() else { return }
             SyntheticUnicodeTyper.postCharacter(ch)
             alreadyTypedText.append(ch)
             try? await Task.sleep(nanoseconds: finishDelay)
@@ -890,25 +2547,181 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
     }
 
-    // MARK: - Focus Lock & Cleanup
+    // MARK: - Element-Level Focus Lock, AXObserver & Input Monitor
 
-    private func verifyFocusLocked() -> Bool {
+    /// Verifies BOTH frontmost PID AND `CFEqual(currentFocusedElement, originElement)` for readable fields.
+    private func verifyOriginFocusLocked() -> Bool {
         guard let targetPID else { return false }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+            return false
+        }
+        if focusProof.isOpaqueTerminal {
+            return true
+        }
+        guard let originEl = targetElement else { return false }
+        guard let currentEl = Inserter.captureFocusedElement(for: targetPID, timeout: 0.12) else {
+            return false
+        }
+        return CFEqual(originEl, currentEl)
     }
 
-    private func handleFocusLost() {
-        guard !focusLost else { return }
-        focusLost = true
-        pendingWordQueue.removeAll(keepingCapacity: false)
-        pollTask?.cancel()
-        pollTask = nil
-        withOverlayIfCreated { $0.endSession() }
-        if locatorSessionActive {
-            locatorSessionActive = false
-            locator.endSession()
+    private func readCurrentOriginFieldText() -> String? {
+        guard !focusProof.isOpaqueTerminal, let originEl = targetElement, let pid = targetPID else {
+            return nil
         }
-        Log.info("live typing: paused safely (focus changed away from pid \(targetPID ?? 0))")
+        return ScreenContext.readFieldText(of: originEl, pid: pid, timeout: 0.12)
+    }
+
+    private func installAXObserver(for pid: pid_t) {
+        teardownAXObserver()
+        guard AXIsProcessTrusted() else { return }
+
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let typer = Unmanaged<LiveDictationTyper>.fromOpaque(refcon).takeUnretainedValue()
+            DispatchQueue.main.async {
+                typer.handleFocusedElementNotification()
+            }
+        }
+        guard AXObserverCreate(pid, callback, &obs) == .success, let observer = obs else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let added = AXObserverAddNotification(
+            observer,
+            appElement,
+            kAXFocusedUIElementChangedNotification as CFString,
+            refcon
+        )
+        guard added == .success || added == .notificationAlreadyRegistered else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        axObserver = observer
+        axObservedAppElement = appElement
+    }
+
+    private func teardownAXObserver() {
+        if let observer = axObserver {
+            if let appEl = axObservedAppElement {
+                AXObserverRemoveNotification(observer, appEl, kAXFocusedUIElementChangedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        axObserver = nil
+        axObservedAppElement = nil
+    }
+
+    private func installInputMonitor() {
+        guard inputMonitorTap == nil, AXIsProcessTrusted() else { return }
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.leftMouseDown.rawValue)
+            | (1 << CGEventType.rightMouseDown.rawValue)
+
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon else { return Unmanaged.passUnretained(event) }
+            let typer = Unmanaged<LiveDictationTyper>.fromOpaque(refcon).takeUnretainedValue()
+            typer.handleObservedInputEvent(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        let created =
+            CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .tailAppendEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            )
+        guard let tap = created else { return }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        inputMonitorTap = tap
+        inputMonitorSource = source
+    }
+
+    private func teardownInputMonitor() {
+        if let tap = inputMonitorTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let source = inputMonitorSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+        }
+        inputMonitorTap = nil
+        inputMonitorSource = nil
+    }
+
+    private func handleObservedInputEvent(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = inputMonitorTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        guard let targetPID else { return }
+        let originFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+
+        switch type {
+        case .keyDown:
+            let userData = event.getIntegerValueField(.eventSourceUserData)
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if UserTouchClassifier.shouldMarkUserTouchedForKeyDown(
+                userData: userData,
+                keyCode: keyCode,
+                flags: event.flags,
+                originAppIsFrontmost: originFrontmost
+            ) {
+                userTouched = true
+            }
+        case .leftMouseDown, .rightMouseDown:
+            let now = ProcessInfo.processInfo.systemUptime
+            let isReturnClick = now <= ignoreNextReturnClickUntil
+            if isReturnClick {
+                // Consume the single activating click on return; subsequent clicks DO mark userTouched.
+                ignoreNextReturnClickUntil = 0
+                return
+            }
+            let clickedInsideOrigin = originFrontmost && Self.isPointInAppWindow(event.location, pid: targetPID)
+            if UserTouchClassifier.shouldMarkUserTouchedForMouseDown(
+                originAppIsFrontmost: originFrontmost,
+                isActivatingReturnClick: false,
+                clickedInsideOriginApp: clickedInsideOrigin
+            ) {
+                userTouched = true
+            }
+        default:
+            break
+        }
+    }
+
+    /// Returns `true` when the topmost on-screen normal window at Quartz point `point` belongs to `pid`,
+    /// so clicking a different app's window to switch away doesn't falsely mark `userTouched = true`.
+    private static func isPointInAppWindow(_ point: CGPoint, pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return true
+        }
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.contains(point)
+            else {
+                continue
+            }
+            if let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t {
+                return ownerPID == pid
+            }
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    private func notifyStateChange() {
+        onStateChange?(stateMachine.state, targetAppName, targetBundleID)
     }
 
     private func finishVisualsAndLocator(immediately: Bool) {
@@ -924,15 +2737,27 @@ final class LiveDictationTyper: @unchecked Sendable {
     }
 
     private func resetState() {
-        isActive = false
-        focusLost = false
+        teardownAXObserver()
+        teardownInputMonitor()
+        stateMachine.reset()
+        focusProof = .unproven(reason: "idle")
         targetPID = nil
         targetBundleID = nil
+        targetAppName = nil
         targetElement = nil
+        activeConfig = nil
         shimmerEnabled = false
         locatorSessionActive = false
+        userTouched = false
+        ignoreNextReturnClickUntil = 0
         alreadyTypedText = ""
+        frozenTypedOffset = 0
+        didPauseSnapCurrentPause = false
         pendingWordQueue.removeAll(keepingCapacity: false)
+        heldBufferWords.removeAll(keepingCapacity: false)
+        parkedContext = nil
+        fetchPartialClosure = nil
+        trailingSilenceClosure = nil
         consensus.reset()
         cadence.reset()
     }
