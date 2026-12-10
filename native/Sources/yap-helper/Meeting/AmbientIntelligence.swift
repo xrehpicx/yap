@@ -440,6 +440,13 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
         let isMatch: Bool
     }
 
+    /// How a completed loop was marked done. Legacy completed loops saved before this field
+    /// existed decode with `nil` and remain hidden from the open-loops strip.
+    enum CompletionSource: String, Codable, Equatable, Sendable {
+        case manual
+        case autoSuggested
+    }
+
     let id: String
     /// The commitment as a crisp imperative (`Send this to my manager`).
     var text: String
@@ -456,6 +463,41 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
     /// The extractor's wording, kept when the on-device model rewrote `text` into a
     /// self-contained action, so re-extraction still recognises (and dismissals still cover) it.
     var originalText: String? = nil
+    /// `.manual` when ticked off by the user, `.autoSuggested` when detected from a later transcript.
+    var completionSource: CompletionSource? = nil
+    /// ISO-8601 timestamp when a later conversation resolved this loop.
+    var suggestedDoneAt: String? = nil
+    /// Session ID of the conversation/meeting that resolved this loop.
+    var suggestedDoneSessionId: String? = nil
+    /// Offset in seconds inside `suggestedDoneSessionId` where it was resolved.
+    var suggestedDoneTimestampSeconds: Double? = nil
+    /// Short excerpt of the turn that resolved this loop.
+    var suggestedDoneQuote: String? = nil
+    /// Sessions where the user reopened a false-positive auto-done suggestion so future slice
+    /// commits of those sessions never re-suggest it.
+    var rejectedDoneSessionIds: [String]? = nil
+
+    /// True when this loop was auto-suggested done from a later conversation.
+    var isAutoSuggestedDone: Bool { completed && completionSource == .autoSuggested }
+
+    /// Visible on the Home open-loops strip: all open loops plus any loop marked done in this
+    /// model (`.manual` or `.autoSuggested`) until the user explicitly dismisses it.
+    /// Legacy `completed == true && completionSource == nil` history stays hidden.
+    var isVisibleOnStrip: Bool { !completed || completionSource != nil }
+
+    var suggestedDoneDate: Date? {
+        suggestedDoneAt.flatMap { Self.iso.date(from: $0) }
+    }
+
+    /// `11:24a`: compact wall-clock time of the resolving moment.
+    var suggestedDoneCompactTimeLabel: String? {
+        suggestedDoneDate.map { Self.compactTime($0) }
+    }
+
+    /// `11:24 AM`: full wall-clock time of the resolving moment, for the popover.
+    var suggestedDoneTimeLabel: String? {
+        suggestedDoneDate.map { AmbientFormat.time.string(from: $0) }
+    }
 
     /// The wording re-extraction produces for this loop.
     var extractedText: String { originalText ?? text }
@@ -638,12 +680,12 @@ enum AmbientOpenLoopStore {
         options: [.caseInsensitive])
 
     /// Words that add nothing to a task.
-    private static let fillerWords: Set<String> = [
+    static let fillerWords: Set<String> = [
         "um", "uh", "er", "hmm", "like", "just", "actually", "basically", "literally", "okay", "ok", "please",
         "yeah", "yep", "well", "really", "maybe", "probably", "kinda", "sorta", "anyway", "anyways",
     ]
     /// Words that point at something without naming it: pronouns, glue words, and vague time.
-    private static let vagueWords: Set<String> = [
+    static let vagueWords: Set<String> = [
         "it", "that", "this", "these", "those", "them", "they", "he", "she", "him", "her", "you", "me", "us", "we",
         "i", "my", "your", "our", "their", "his", "its", "one", "ones", "something", "anything", "everything",
         "stuff", "thing", "things", "some", "any", "all", "more", "bit", "lot",
@@ -660,7 +702,7 @@ enum AmbientOpenLoopStore {
         "something", "so", "then", "too", "also", "i", "guess", "think", "you", "know", "whatever",
     ]
 
-    private static func words(in text: String) -> [String] {
+    static func words(in text: String) -> [String] {
         text.lowercased()
             .split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'" || $0 == "’") })
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'’")) }
@@ -979,13 +1021,100 @@ enum AmbientOpenLoopStore {
     }
 
     @discardableResult
-    static func setCompleted(id: String, completed: Bool, in url: URL = defaultURL) -> [AmbientOpenLoop] {
+    static func setCompleted(
+        id: String,
+        completed: Bool,
+        source: AmbientOpenLoop.CompletionSource = .manual,
+        in url: URL = defaultURL
+    ) -> [AmbientOpenLoop] {
         lock.lock(); defer { lock.unlock() }
         var existing = load(from: url)
         if let idx = existing.firstIndex(where: { $0.id == id }) {
-            existing[idx].completed = completed
+            if completed {
+                existing[idx].completed = true
+                existing[idx].completionSource = source
+                if source == .manual {
+                    existing[idx].suggestedDoneAt = nil
+                    existing[idx].suggestedDoneSessionId = nil
+                    existing[idx].suggestedDoneTimestampSeconds = nil
+                    existing[idx].suggestedDoneQuote = nil
+                }
+            } else {
+                if let rejectedSession = existing[idx].suggestedDoneSessionId, !rejectedSession.isEmpty {
+                    var rejected = existing[idx].rejectedDoneSessionIds ?? []
+                    if !rejected.contains(rejectedSession) {
+                        rejected.append(rejectedSession)
+                    }
+                    existing[idx].rejectedDoneSessionIds = rejected
+                }
+                existing[idx].completed = false
+                existing[idx].completionSource = nil
+                existing[idx].suggestedDoneAt = nil
+                existing[idx].suggestedDoneSessionId = nil
+                existing[idx].suggestedDoneTimestampSeconds = nil
+                existing[idx].suggestedDoneQuote = nil
+            }
             save(existing, to: url)
         }
+        return existing
+    }
+
+    /// Marks an open loop as auto-suggested done from a later transcript. Returns the updated
+    /// list on change, or nil when the loop is missing, already completed, or the user reopened
+    /// a prior suggestion from `sessionId`.
+    @discardableResult
+    static func markSuggestedDone(
+        id: String,
+        sessionId: String,
+        timestampSeconds: Double,
+        quote: String?,
+        at date: Date = Date(),
+        in url: URL = defaultURL
+    ) -> [AmbientOpenLoop]? {
+        lock.lock(); defer { lock.unlock() }
+        var existing = load(from: url)
+        guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
+        guard !existing[idx].completed else { return nil }
+        if (existing[idx].rejectedDoneSessionIds ?? []).contains(sessionId) { return nil }
+
+        let cleanQuote: String? = quote.flatMap { raw in
+            let trimmed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”"))
+            guard !trimmed.isEmpty else { return nil }
+            return trimmed.count > 120
+                ? String(trimmed.prefix(119)).trimmingCharacters(in: .whitespaces) + "…"
+                : trimmed
+        }
+
+        existing[idx].completed = true
+        existing[idx].completionSource = .autoSuggested
+        existing[idx].suggestedDoneAt = ISO8601DateFormatter().string(from: date)
+        existing[idx].suggestedDoneSessionId = sessionId
+        existing[idx].suggestedDoneTimestampSeconds = max(0, timestampSeconds)
+        existing[idx].suggestedDoneQuote = cleanQuote
+        save(existing, to: url)
+        return existing
+    }
+
+    /// Removes every completed loop from the store and records their canonical keys in
+    /// `open-loops.dismissed.json` so re-ingesting earlier sessions never resurrects them.
+    @discardableResult
+    static func dismissAllCompleted(in url: URL = defaultURL) -> [AmbientOpenLoop] {
+        lock.lock(); defer { lock.unlock() }
+        var existing = load(from: url)
+        let removed = existing.filter(\.completed)
+        guard !removed.isEmpty else { return existing }
+        existing.removeAll(where: \.completed)
+        save(existing, to: url)
+        var dismissed = loadDismissedKeys(for: url)
+        for item in removed {
+            dismissed.insert(canonicalKey(sessionId: item.sessionId, text: item.text))
+            if let original = item.originalText {
+                dismissed.insert(canonicalKey(sessionId: item.sessionId, text: original))
+            }
+        }
+        saveDismissedKeys(dismissed, for: url)
         return existing
     }
 
@@ -1185,6 +1314,9 @@ extension AmbientOpenLoopStore {
         groups.reserveCapacity(order.count)
         for sid in order {
             let items = (buckets[sid] ?? []).sorted { a, b in
+                if a.completed != b.completed {
+                    return !a.completed
+                }
                 if a.timestampSeconds != b.timestampSeconds {
                     return a.timestampSeconds < b.timestampSeconds
                 }
@@ -1232,17 +1364,17 @@ extension AmbientOpenLoopStore {
 /// Open loops grouped by the conversation or meeting they came from: each group shows a quiet,
 /// clickable source header above its compact capsule pills. Clicking a pill opens the conversation
 /// context popover; clicking the group header jumps straight to that conversation or meeting.
+/// Done items (manual or auto-suggested) stay visible as Done until the user explicitly clicks
+/// `Dismiss all done` or dismisses an individual pill.
 struct HomeOpenLoopsStrip: View {
     @ObservedObject var store: AppStore
-    /// Opens the loop's session at the moment the loop was said.
+    /// Opens a session at a specific moment (either the commitment or its resolving moment).
     let onOpenSession: (_ sessionId: String, _ timestampSeconds: Double) -> Void
 
     /// Pills shown across groups before the rest fold into `+N more`.
     static let collapsedLimit = 6
 
     @State private var expanded = false
-    /// Loops just ticked off: struck through for a beat before they leave.
-    @State private var completing: Set<String> = []
 
     init(
         store: AppStore,
@@ -1254,12 +1386,12 @@ struct HomeOpenLoopsStrip: View {
         self.onOpenSession = onOpenSession
     }
 
-    private var openItems: [AmbientOpenLoop] {
-        store.openLoops.filter { !$0.completed || completing.contains($0.id) }
+    private var stripItems: [AmbientOpenLoop] {
+        store.openLoops.filter(\.isVisibleOnStrip)
     }
 
     private var groups: [AmbientOpenLoopGroup] {
-        AmbientOpenLoopStore.grouped(loops: openItems, sessions: store.meetingSessions)
+        AmbientOpenLoopStore.grouped(loops: stripItems, sessions: store.meetingSessions)
     }
 
     /// Slices grouped loops to `collapsedLimit` total pills when collapsed, keeping group headers intact.
@@ -1290,11 +1422,14 @@ struct HomeOpenLoopsStrip: View {
     }
 
     var body: some View {
-        let items = openItems
+        let items = stripItems
         if !items.isEmpty {
+            let doneCount = items.filter(\.completed).count
+            let openCount = items.count - doneCount
             let allGroups = groups
             let sliced = visibleGroups(from: allGroups)
             let hidden = sliced.hiddenCount
+            let hasOverflowControl = hidden > 0 || (expanded && items.count > Self.collapsedLimit)
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(sliced.groups) { group in
                     VStack(alignment: .leading, spacing: 5) {
@@ -1308,10 +1443,10 @@ struct HomeOpenLoopsStrip: View {
                                 OpenLoopPill(
                                     loop: loop,
                                     includeSessionTitle: false,
-                                    isCompleting: completing.contains(loop.id),
-                                    onComplete: { complete(loop) },
+                                    onToggleComplete: { toggleComplete(loop) },
                                     onDismiss: { dismiss(loop) },
-                                    onJump: { jump(to: loop) }
+                                    onJump: { jump(to: loop) },
+                                    onJumpToResolution: { sid, ts in onOpenSession(sid, ts) }
                                 )
                                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                             }
@@ -1319,9 +1454,18 @@ struct HomeOpenLoopsStrip: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if hidden > 0 || (expanded && items.count > Self.collapsedLimit) {
-                    OpenLoopOverflowPill(label: hidden > 0 ? "+\(hidden) more" : "Show less") {
-                        withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                if hasOverflowControl || doneCount > 0 {
+                    HStack(spacing: 6) {
+                        if hasOverflowControl {
+                            OpenLoopOverflowPill(label: hidden > 0 ? "+\(hidden) more" : "Show less") {
+                                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                            }
+                        }
+                        if doneCount > 0 {
+                            OpenLoopDismissDonePill(label: OpenLoopPillText.dismissAllDoneLabel(count: doneCount)) {
+                                dismissAllDone()
+                            }
+                        }
                     }
                 }
             }
@@ -1330,21 +1474,24 @@ struct HomeOpenLoopsStrip: View {
             .padding(.bottom, 10)
             .transition(.opacity)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Open loops, \(items.count) pending across \(allGroups.count) conversations")
+            .accessibilityLabel(
+                doneCount > 0
+                    ? "Open loops, \(openCount) open, \(doneCount) done across \(allGroups.count) conversations"
+                    : "Open loops, \(openCount) pending across \(allGroups.count) conversations"
+            )
         }
     }
 
-    private func complete(_ loop: AmbientOpenLoop) {
-        guard !completing.contains(loop.id) else { return }
-        withAnimation(.easeOut(duration: 0.16)) { _ = completing.insert(loop.id) }
-        store.toggleOpenLoop(id: loop.id)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            withAnimation(.easeOut(duration: 0.22)) { _ = completing.remove(loop.id) }
-        }
+    private func toggleComplete(_ loop: AmbientOpenLoop) {
+        withAnimation(.easeOut(duration: 0.16)) { store.toggleOpenLoop(id: loop.id) }
     }
 
     private func dismiss(_ loop: AmbientOpenLoop) {
         withAnimation(.easeOut(duration: 0.18)) { store.deleteOpenLoop(id: loop.id) }
+    }
+
+    private func dismissAllDone() {
+        withAnimation(.easeOut(duration: 0.2)) { store.dismissAllDoneOpenLoops() }
     }
 
     private func jump(to loop: AmbientOpenLoop) {
@@ -1413,7 +1560,31 @@ enum OpenLoopPillText {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    /// Compact suffix tag shown on completed pills (`Auto-done · 11:24a` or `Done`).
+    static func doneTag(for loop: AmbientOpenLoop) -> String? {
+        guard loop.completed else { return nil }
+        if loop.isAutoSuggestedDone {
+            if let time = loop.suggestedDoneCompactTimeLabel {
+                return "Auto-done · \(time)"
+            }
+            return "Auto-done"
+        }
+        return "Done"
+    }
+
+    static func dismissAllDoneLabel(count: Int) -> String {
+        count > 1 ? "Dismiss done (\(count))" : "Dismiss all done"
+    }
+
     static func tooltip(for loop: AmbientOpenLoop) -> String {
+        if loop.isAutoSuggestedDone {
+            var line = "Auto-suggested done"
+            if let time = loop.suggestedDoneCompactTimeLabel { line += " · \(time)" }
+            return line + " — click to review or keep open"
+        }
+        if loop.completed {
+            return "Marked done — click for the conversation or tap check to reopen"
+        }
         var line = "Said at \(loop.wallClockLabel)"
         if let hint = loop.displayContextHint { line += " · \(hint)" }
         return line + " — click for the conversation"
@@ -1423,52 +1594,71 @@ enum OpenLoopPillText {
 private struct OpenLoopPill: View {
     let loop: AmbientOpenLoop
     var includeSessionTitle: Bool = true
-    let isCompleting: Bool
-    let onComplete: () -> Void
+    let onToggleComplete: () -> Void
     let onDismiss: () -> Void
     let onJump: () -> Void
+    let onJumpToResolution: (_ sessionId: String, _ timestampSeconds: Double) -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
     @State private var showingContext = false
 
+    private var isDone: Bool { loop.completed }
+
+    private var doneGreen: Color {
+        Color.green.opacity(scheme == .dark ? 0.78 : 0.72)
+    }
+
     /// An opaque fill, so the hover `×` can fade the tag out underneath it.
     private var fill: Color {
-        scheme == .dark
+        if isDone {
+            return scheme == .dark
+                ? Color(white: hovering ? 0.195 : 0.165)
+                : Color(white: hovering ? 0.975 : 0.955)
+        }
+        return scheme == .dark
             ? Color(white: hovering ? 0.215 : 0.185)
             : Color(white: hovering ? 1.0 : 0.985)
     }
 
     /// The pill's 1 pt edge, as an opaque tone of the paper it sits on.
     private var border: Color {
-        scheme == .dark ? Color(white: 0.275) : Color(white: 0.885)
+        if isDone {
+            return scheme == .dark ? Color(white: 0.245) : Color(white: 0.87)
+        }
+        return scheme == .dark ? Color(white: 0.275) : Color(white: 0.885)
     }
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: onComplete) {
-                Image(systemName: isCompleting ? "checkmark.circle.fill" : "circle")
+            Button(action: onToggleComplete) {
+                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(isCompleting ? Palette.accent : Color.secondary)
+                    .foregroundStyle(isDone ? doneGreen : Color.secondary)
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Mark done")
-            .accessibilityLabel("Mark done: \(loop.text)")
+            .help(isDone ? "Reopen loop" : "Mark done")
+            .accessibilityLabel(isDone ? "Reopen: \(loop.text)" : "Mark done: \(loop.text)")
 
             Button { showingContext = true } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text(OpenLoopPillText.clipped(loop.text, to: OpenLoopPillText.actionLimit))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.88))
-                        .strikethrough(isCompleting, color: .secondary)
-                    if let tag = OpenLoopPillText.contextTag(for: loop, includeSessionTitle: includeSessionTitle) {
+                        .strikethrough(isDone, color: .secondary)
+                    if let doneTag = OpenLoopPillText.doneTag(for: loop) {
+                        Text(doneTag)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(loop.isAutoSuggestedDone ? doneGreen : Color.secondary.opacity(0.85))
+                    } else if let tag = OpenLoopPillText.contextTag(for: loop, includeSessionTitle: includeSessionTitle) {
                         Text(tag)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary.opacity(0.85))
                     }
                 }
+                .opacity(isDone ? 0.62 : 1)
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.trailing, 11)
@@ -1477,13 +1667,12 @@ private struct OpenLoopPill: View {
             }
             .buttonStyle(.plain)
             .help(OpenLoopPillText.tooltip(for: loop))
-            .accessibilityLabel(loop.text)
+            .accessibilityLabel(isDone ? "\(loop.text), done" : loop.text)
             .accessibilityHint("Shows the conversation around this")
         }
-        .opacity(isCompleting ? 0.45 : 1)
         .background(Capsule().inset(by: 1).fill(fill))
         .overlay(alignment: .trailing) {
-            if hovering && !isCompleting {
+            if hovering {
                 HStack(spacing: 0) {
                     LinearGradient(colors: [fill.opacity(0), fill], startPoint: .leading, endPoint: .trailing)
                         .frame(width: 16)
@@ -1518,11 +1707,15 @@ private struct OpenLoopPill: View {
                 },
                 onDone: {
                     showingContext = false
-                    onComplete()
+                    onToggleComplete()
                 },
                 onDismiss: {
                     showingContext = false
                     onDismiss()
+                },
+                onJumpToResolution: { sid, ts in
+                    showingContext = false
+                    onJumpToResolution(sid, ts)
                 }
             )
         }
@@ -1548,8 +1741,49 @@ private struct OpenLoopOverflowPill: View {
     }
 }
 
+private struct OpenLoopDismissDonePill: View {
+    let label: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10.5, design: .monospaced))
+            }
+            .foregroundStyle(hovering ? Color.primary : Color.secondary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(
+                        hovering
+                            ? (scheme == .dark ? Color(white: 0.22) : Color(white: 0.92))
+                            : (scheme == .dark ? Color(white: 0.175) : Color(white: 0.955))
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        scheme == .dark ? Color(white: 0.27) : Color(white: 0.87),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Clear all completed loops from the strip")
+        .accessibilityLabel(label)
+    }
+}
+
 /// The conversation around one open loop: where and when it was said, the turns before and
-/// after with the commitment itself marked, and what to do about it.
+/// after with the commitment itself marked, any auto-detected resolution, and what to do about it.
 struct OpenLoopContextPopover: View {
     let loop: AmbientOpenLoop
     /// Preview/test override: skips the lazy transcript read for loops saved without context.
@@ -1557,6 +1791,7 @@ struct OpenLoopContextPopover: View {
     let onJump: () -> Void
     let onDone: () -> Void
     let onDismiss: () -> Void
+    var onJumpToResolution: ((_ sessionId: String, _ timestampSeconds: Double) -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
     /// Context read from the transcript for a loop that was saved without any.
@@ -1568,6 +1803,10 @@ struct OpenLoopContextPopover: View {
         return loadedLines
     }
 
+    private var doneGreen: Color {
+        Color.green.opacity(scheme == .dark ? 0.82 : 0.74)
+    }
+
     /// `Sync with Bishal · 11:42 AM · with Bishal`
     private var headline: String {
         var parts = [loop.meaningfulSessionTitle ?? "Ambient moment", loop.spokenTimeLabel]
@@ -1577,6 +1816,13 @@ struct OpenLoopContextPopover: View {
             parts.append("with \(speaker)")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var resolutionHeadline: String {
+        if let time = loop.suggestedDoneTimeLabel {
+            return "Looks done · \(time)"
+        }
+        return "Looks done"
     }
 
     var body: some View {
@@ -1608,17 +1854,73 @@ struct OpenLoopContextPopover: View {
                     .foregroundStyle(.tertiary)
             }
 
+            if loop.isAutoSuggestedDone {
+                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(doneGreen)
+                        Text(resolutionHeadline)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let resSessionId = loop.suggestedDoneSessionId,
+                           let onJumpToResolution
+                        {
+                            Button {
+                                onJumpToResolution(resSessionId, loop.suggestedDoneTimestampSeconds ?? 0)
+                            } label: {
+                                Label("Jump", systemImage: "play.fill")
+                            }
+                            .buttonStyle(TimelineActionStyle(emphasized: true))
+                            .help("Jump to the conversation that resolved this loop")
+                        }
+                    }
+
+                    if let quote = loop.suggestedDoneQuote, !quote.isEmpty {
+                        Text("“\(quote)”")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 5)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 6)
+                            .background(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.green.opacity(scheme == .dark ? 0.13 : 0.09))
+                                    .overlay(alignment: .leading) {
+                                        Rectangle().fill(doneGreen).frame(width: 2)
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                    }
+                }
+            }
+
             Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
 
             HStack(spacing: 14) {
                 Button(action: onJump) {
                     Label("Jump to moment", systemImage: "play.fill")
                 }
-                .buttonStyle(TimelineActionStyle(emphasized: true))
+                .buttonStyle(TimelineActionStyle(emphasized: !loop.isAutoSuggestedDone))
                 .help("Open this conversation and play from \(loop.spokenTimeLabel)")
                 Spacer(minLength: 4)
-                Button("Done", action: onDone)
-                    .buttonStyle(TimelineActionStyle())
+                if loop.isAutoSuggestedDone {
+                    Button("Keep open", action: onDone)
+                        .buttonStyle(TimelineActionStyle())
+                        .help("Reopen this loop and ignore future suggestions from that conversation")
+                } else if loop.completed {
+                    Button("Reopen", action: onDone)
+                        .buttonStyle(TimelineActionStyle())
+                } else {
+                    Button("Done", action: onDone)
+                        .buttonStyle(TimelineActionStyle())
+                }
                 Button("Dismiss", action: onDismiss)
                     .buttonStyle(TimelineActionStyle(destructive: true))
                     .help("Remove this loop. It won’t come back.")

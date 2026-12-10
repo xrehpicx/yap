@@ -3774,6 +3774,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.openLoopsDidUpdate(loops)
             }
         }
+        ambientController.onOpenLoopsDocumentIngested = { [weak self] doc in
+            DispatchQueue.main.async {
+                self?.checkOpenLoopCompletions(in: doc)
+            }
+        }
         ambientController.onForgotten = { [weak self] receipt in
             guard let self, self.hookEngine.hasActiveSubscriber(for: .privacyForgotten) else { return }
             self.hookEngine.emit(
@@ -4744,6 +4749,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    /// Runs the two-stage local auto-completion detector against open loops whenever a new
+    /// ambient slice or meeting finishes ingesting. Stage 1 is pure Swift (< 1 ms, 0 LLM calls
+    /// on unrelated chatter); Stage 2 only runs on matches and fails closed without a local LLM.
+    private func checkOpenLoopCompletions(in doc: MeetingTranscriptDocument) {
+        guard config.ambientExtractOpenLoops else { return }
+        let openLoops = (store?.openLoops ?? AmbientOpenLoopStore.load()).filter { !$0.completed }
+        guard !openLoops.isEmpty else { return }
+        OpenLoopCompletionDetector.shared.enqueue(document: doc, openLoops: openLoops) { [weak self] updated, newlySuggested in
+            guard let self else { return }
+            self.store?.openLoops = updated
+            self.knownOpenLoopIds = Set(updated.map(\.id))
+            if !newlySuggested.isEmpty {
+                self.emitOpenLoopChanges(newlySuggested.map { ($0, .completed) })
+            }
+        }
+    }
+
     private func emitOpenLoopChanges(_ changes: [(AmbientOpenLoop, OpenLoopChange)], depth: Int = 0) {
         guard !changes.isEmpty, hookEngine.hasActiveSubscriber(for: .openLoopChanged) else { return }
         let engine = hookEngine
@@ -4828,6 +4850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let updated = AmbientOpenLoopStore.ingest(document: docCopy, youAliases: selfAliases)
                 DispatchQueue.main.async {
                     self?.openLoopsDidUpdate(updated)
+                    self?.checkOpenLoopCompletions(in: docCopy)
                 }
             }
         }

@@ -305,6 +305,14 @@ final class AppStore: ObservableObject {
         openLoops = AmbientOpenLoopStore.delete(id: id)
         if let removed { onOpenLoopChanged?(removed, .dismissed) }
     }
+
+    func dismissAllDoneOpenLoops() {
+        let removed = openLoops.filter { $0.isVisibleOnStrip && $0.completed }
+        openLoops = AmbientOpenLoopStore.dismissAllCompleted()
+        for item in removed {
+            onOpenLoopChanged?(item, .dismissed)
+        }
+    }
     @Published var meetingStorageStats = MeetingRetentionManager.StorageStats()
     @Published private(set) var speakerProfiles: [SpeakerVoiceprintStore.Entry] = []
     @Published private(set) var speakerMeetingCounts: [String: Int] = [:]

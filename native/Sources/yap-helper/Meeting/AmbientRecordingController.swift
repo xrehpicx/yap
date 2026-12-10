@@ -406,6 +406,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// After a Forget (window or single moment) finishes: what was erased, as identifiers only.
     var onForgotten: ((ForgetReceipt) -> Void)?
     var onOpenLoopsUpdated: (([AmbientOpenLoop]) -> Void)?
+    /// Fired alongside `onOpenLoopsUpdated` after an ambient slice commits, so the local
+    /// completion detector can check if newly spoken turns resolved any earlier open loops.
+    var onOpenLoopsDocumentIngested: ((MeetingTranscriptDocument) -> Void)?
     var onCuesUpdated: (([AmbientTimelineCue]) -> Void)?
 
     private let snapshotLock = NSLock()
@@ -2200,7 +2203,11 @@ final class AmbientRecordingController: @unchecked Sendable {
         if plan.extractOpenLoops {
             let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases, in: storage.loopsURL)
             let loopsCb = onOpenLoopsUpdated
-            DispatchQueue.main.async { loopsCb?(updatedLoops) }
+            let docCb = onOpenLoopsDocumentIngested
+            DispatchQueue.main.async {
+                loopsCb?(updatedLoops)
+                docCb?(doc)
+            }
         }
         if plan.agentContext {
             AmbientAgentContextBridge.updateRecentContext(from: doc, shouldWrite: { [self] in !isForgotten(token) })

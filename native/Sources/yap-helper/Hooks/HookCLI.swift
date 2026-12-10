@@ -388,6 +388,11 @@ enum LoopsCLI {
         if let v = loop.spokenAt { out["spokenAt"] = HookClock.string(from: v) }
         if let v = loop.contextSummary { out["contextSummary"] = v }
         if let v = loop.originalText { out["originalText"] = v }
+        if let v = loop.completionSource { out["completionSource"] = v.rawValue }
+        if let v = loop.suggestedDoneAt { out["suggestedDoneAt"] = v }
+        if let v = loop.suggestedDoneSessionId { out["suggestedDoneSessionId"] = v }
+        if let v = loop.suggestedDoneTimestampSeconds { out["suggestedDoneTimestampSeconds"] = v }
+        if let v = loop.suggestedDoneQuote { out["suggestedDoneQuote"] = v }
         return out
     }
 }
