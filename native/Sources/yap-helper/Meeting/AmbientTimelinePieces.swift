@@ -777,6 +777,7 @@ struct AmbientDayScrubber: View {
     let items: [AmbientTimelineItem]
     let isLive: Bool
     let scheme: ColorScheme
+    var accentColor: Color = Palette.accent
     let onSelectMoment: (String) -> Void
     let onSelectMeeting: (String) -> Void
 
@@ -876,7 +877,7 @@ struct AmbientDayScrubber: View {
             let w = max(3, x(m.end) - x0)
             Button { onSelectMoment(m.id) } label: {
                 Capsule(style: .continuous)
-                    .fill(Palette.accent)
+                    .fill(accentColor)
                     .frame(width: w, height: 3)
                     .frame(width: w + 6, height: Self.hitHeight)
                     .contentShape(Rectangle())
@@ -926,14 +927,14 @@ struct AmbientDayScrubber: View {
         let px = min(max(0, nx - pillWidth / 2), max(0, width - pillWidth))
         return ZStack(alignment: .topLeading) {
             Rectangle()
-                .fill(Palette.accent)
+                .fill(accentColor)
                 .frame(width: 1, height: Self.baselineY - 13)
                 .offset(x: min(max(0, nx - 0.5), width - 1), y: 15)
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.white)
                 .frame(width: pillWidth, height: 15)
-                .background(Capsule(style: .continuous).fill(Palette.accent))
+                .background(Capsule(style: .continuous).fill(accentColor))
                 .offset(x: px, y: 0)
         }
         .allowsHitTesting(false)

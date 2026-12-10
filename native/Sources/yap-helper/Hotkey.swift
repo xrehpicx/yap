@@ -253,6 +253,8 @@ final class HotkeyMonitor {
     /// Optional hotkey that drops a bookmark and opens the Quick-Note composer. Only active
     /// while `isMeetingActive()`.
     let meetingNoteSpec: HotkeySpec?
+    /// Optional global shortcut for Speak-an-Image (`⌥⇧I` by default).
+    let speakImageSpec: HotkeySpec?
     /// Called with the hotkey that was pressed, and later with the same one when it is released.
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
@@ -264,6 +266,8 @@ final class HotkeyMonitor {
     var onMeetingBookmark: (() -> Void)?
     /// Called when `meetingNoteSpec` is pressed during a meeting.
     var onMeetingNote: (() -> Void)?
+    /// Called when `speakImageSpec` is pressed to start/stop Speak-an-Image.
+    var onSpeakImageToggle: (() -> Void)?
     /// Gates the two meeting-moment shortcuts. Runs inside the event tap, so it must be a cheap
     /// read. When nil or false, those keys pass straight through to other apps.
     var isMeetingActive: (() -> Bool)?
@@ -311,7 +315,7 @@ final class HotkeyMonitor {
 
     /// The single-action shortcuts that live beside dictation.
     private enum AuxAction {
-        case meetingToggle, readClipboard, meetingBookmark, meetingNote
+        case meetingToggle, readClipboard, meetingBookmark, meetingNote, speakImage
 
         var needsLiveMeeting: Bool { self == .meetingBookmark || self == .meetingNote }
     }
@@ -364,7 +368,8 @@ final class HotkeyMonitor {
         meetingSpec: HotkeySpec? = nil,
         readClipboardSpec: HotkeySpec? = nil,
         meetingBookmarkSpec: HotkeySpec? = nil,
-        meetingNoteSpec: HotkeySpec? = nil
+        meetingNoteSpec: HotkeySpec? = nil,
+        speakImageSpec: HotkeySpec? = nil
     ) {
         precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
         self.specs = specs
@@ -380,11 +385,13 @@ final class HotkeyMonitor {
         self.readClipboardSpec = accept(readClipboardSpec)
         self.meetingBookmarkSpec = accept(meetingBookmarkSpec)
         self.meetingNoteSpec = accept(meetingNoteSpec)
+        self.speakImageSpec = accept(speakImageSpec)
         let pairs: [(AuxAction, HotkeySpec?)] = [
             (.meetingToggle, self.meetingSpec),
             (.readClipboard, self.readClipboardSpec),
             (.meetingBookmark, self.meetingBookmarkSpec),
             (.meetingNote, self.meetingNoteSpec),
+            (.speakImage, self.speakImageSpec),
         ]
         slots = pairs
             .compactMap { action, spec in spec.map { AuxSlot(action: action, spec: $0) } }
@@ -471,6 +478,7 @@ final class HotkeyMonitor {
         case .readClipboard: onReadClipboardToggle?()
         case .meetingBookmark: onMeetingBookmark?()
         case .meetingNote: onMeetingNote?()
+        case .speakImage: onSpeakImageToggle?()
         }
     }
 

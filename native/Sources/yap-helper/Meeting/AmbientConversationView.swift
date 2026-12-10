@@ -34,6 +34,7 @@ struct AmbientConversationView: View {
     let focus: AmbientConversationFocus
     let previewPlayback: AmbientTimelinePreview.Playback?
     let unlockedSession: UnlockedAmbientSession?
+    var dayPalette: CoverColorPalette? = nil
     let onBack: () -> Void
     let onForget: () -> Void
 
@@ -172,27 +173,35 @@ struct AmbientConversationView: View {
 
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                topBar(scope: scope, derived: derived)
-                    .padding(.horizontal, Self.horizontalPadding - 4)
-                    .padding(.top, 14)
-                    .padding(.bottom, 12)
+                VStack(alignment: .leading, spacing: 0) {
+                    topBar(scope: scope, derived: derived)
+                        .padding(.horizontal, Self.horizontalPadding - 4)
+                        .padding(.top, 14)
+                        .padding(.bottom, 12)
 
-                VStack(alignment: .leading, spacing: 12) {
-                    titleRow
-                    if derived.chapters.count >= 2 {
-                        chapterBar(derived: derived)
+                    VStack(alignment: .leading, spacing: 12) {
+                        titleRow
+                        if derived.chapters.count >= 2 {
+                            chapterBar(derived: derived)
+                        }
+                        if doc != nil {
+                            audioBar(derived: derived, scope: scope, playhead: playhead)
+                        }
+                        if doc != nil {
+                            speakerAndSearchRow(derived: derived, scope: scope)
+                        }
                     }
-                    if doc != nil {
-                        audioBar(derived: derived, scope: scope, playhead: playhead)
-                    }
-                    if doc != nil {
-                        speakerAndSearchRow(derived: derived, scope: scope)
-                    }
+                    .padding(.horizontal, Self.horizontalPadding)
+                    .padding(.bottom, 10)
                 }
-                .padding(.horizontal, Self.horizontalPadding)
-                .padding(.bottom, 10)
+                .background(
+                    CoverPaletteBackdropWash(palette: dayPalette, intensity: 0.9)
+                )
+                .animation(.easeInOut(duration: 0.35), value: dayPalette)
 
-                Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                Rectangle()
+                    .fill(dayPalette?.hairlineColor(for: scheme) ?? Surface.faintHairline(scheme))
+                    .frame(height: dayPalette != nil ? 0.75 : 0.5)
 
                 content(derived: derived, scope: scope, playhead: playhead)
             }

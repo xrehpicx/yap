@@ -270,6 +270,7 @@ public final class ActivityTracker: @unchecked Sendable {
 public final class LoopbackServer: @unchecked Sendable {
     private let engine: any ChatEngine
     private let musicEngine: (any MusicEngine)?
+    private let imageEngine: (any ImageEngine)?
     private let activity: ActivityTracker
     private let queue = DispatchQueue(label: "yap-mlx.server")
     private var listener: NWListener?
@@ -277,10 +278,12 @@ public final class LoopbackServer: @unchecked Sendable {
     public init(
         engine: any ChatEngine,
         musicEngine: (any MusicEngine)? = nil,
+        imageEngine: (any ImageEngine)? = nil,
         activity: ActivityTracker = ActivityTracker()
     ) {
         self.engine = engine
         self.musicEngine = musicEngine
+        self.imageEngine = imageEngine
         self.activity = activity
     }
 
@@ -346,7 +349,10 @@ public final class LoopbackServer: @unchecked Sendable {
                 }
                 // Arm an EOF read so a client closing its socket mid-generation cancels the GPU task
                 // even on non-streaming requests where no SSE chunks are being written.
-                if request.path == "/v1/chat/completions" || request.path == "/v1/audio/music" {
+                if request.path == "/v1/chat/completions"
+                    || request.path == "/v1/audio/music"
+                    || request.path == "/v1/images/generations"
+                {
                     connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isDone, err in
                         if isDone || err != nil {
                             writer.markClosed()
@@ -393,8 +399,12 @@ public final class LoopbackServer: @unchecked Sendable {
             await musicStatus(writer: writer)
         case ("POST", "/v1/audio/music"):
             await audioMusic(request, writer: writer)
+        case ("GET", "/v1/images/status"):
+            await imageStatus(writer: writer)
+        case ("POST", "/v1/images/generations"):
+            await imageGenerations(request, writer: writer)
         case (_, "/health"), (_, "/v1/load"), (_, "/v1/unload"), (_, "/v1/warm-prefix"), (_, "/v1/chat/completions"),
-            (_, "/v1/audio/music"):
+            (_, "/v1/audio/music"), (_, "/v1/images/status"), (_, "/v1/images/generations"):
             writer.sendJSON(status: 405, body: ChatAPI.error("method not allowed"))
         default:
             writer.sendJSON(status: 404, body: ChatAPI.error("not found"))
@@ -444,6 +454,75 @@ public final class LoopbackServer: @unchecked Sendable {
             writer.finish()
         } catch {
             writer.sendJSON(status: 503, body: ChatAPI.error(error.localizedDescription, type: "music_generation_failed"))
+        }
+    }
+
+    private func imageStatus(writer: ResponseWriter) async {
+        guard let imageEngine else {
+            writer.sendJSON(status: 503, body: ChatAPI.error("image generation is not configured", type: "image_unavailable"))
+            return
+        }
+        let status = await imageEngine.status()
+        writer.sendJSON(status: 200, body: status.jsonData)
+    }
+
+    private func imageGenerations(_ http: HTTPRequest, writer: ResponseWriter) async {
+        guard let imageEngine else {
+            writer.sendJSON(status: 503, body: ChatAPI.error("image generation is not configured", type: "image_unavailable"))
+            return
+        }
+        let request: ImageGenerationRequest
+        do {
+            request = try ImageGenerationRequest.decode(http.body)
+        } catch {
+            writer.sendJSON(status: 400, body: ChatAPI.error(String(describing: error)))
+            return
+        }
+        if request.statusOnly {
+            let status = await imageEngine.status()
+            writer.sendJSON(status: 200, body: status.jsonData)
+            return
+        }
+        do {
+            let result = try await imageEngine.generate(request)
+            if writer.isClosed || Task.isCancelled {
+                writer.finish()
+                return
+            }
+            if request.responseFormat == "path" {
+                var payload: [String: Any] = [
+                    "status": "ok",
+                    "width": result.width,
+                    "height": result.height,
+                    "steps": result.steps,
+                    "seed": result.seed,
+                    "gen_seconds": (result.generationSeconds * 1000.0).rounded() / 1000.0,
+                    "peak_mem_gb": (result.peakMemoryGB * 100.0).rounded() / 100.0,
+                    "bytes": result.pngData.count,
+                    "sanitized_prompt": result.sanitizedPrompt,
+                ]
+                if let savedPath = result.savedPath {
+                    payload["path"] = savedPath
+                }
+                writer.sendJSON(status: 200, body: ChatAPI.json(payload))
+            } else {
+                var headers: [(String, String)] = [
+                    ("X-Image-Width", "\(result.width)"),
+                    ("X-Image-Height", "\(result.height)"),
+                    ("X-Image-Steps", "\(result.steps)"),
+                    ("X-Image-Seed", "\(result.seed)"),
+                    ("X-Gen-Seconds", String(format: "%.3f", result.generationSeconds)),
+                    ("X-Peak-Mem-GB", String(format: "%.2f", result.peakMemoryGB)),
+                ]
+                if let savedPath = result.savedPath {
+                    headers.append(("X-Image-Path", savedPath))
+                }
+                writer.sendBinary(status: 200, contentType: "image/png", headers: headers, body: result.pngData)
+            }
+        } catch is CancellationError {
+            writer.finish()
+        } catch {
+            writer.sendJSON(status: 503, body: ChatAPI.error(error.localizedDescription, type: "image_generation_failed"))
         }
     }
 

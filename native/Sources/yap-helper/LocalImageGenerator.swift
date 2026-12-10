@@ -1,0 +1,1268 @@
+import AppKit
+import CryptoKit
+import Foundation
+import SwiftUI
+
+// MARK: - Strict Non-Human Prompt Guardrail & Surface Prompt Builders
+
+/// Enforces Yap's strict non-human visual rule across every surface (Ambient Day, Meetings, Voice Vibes,
+/// and `⌥⇧I` Speak-an-Image). Zero exceptions: strips/replaces any human, face, portrait, hand,
+/// silhouette, or figure phrasing with uninhabited architectural/material imagery and appends canonical
+/// non-human framing.
+enum Flux2PromptSanitizer {
+    static let nonHumanSuffix =
+        "strictly uninhabited still life, no people, no humans, no faces, no hands, no silhouettes, no figures, no text, no watermark"
+
+    private static let replacements: [(pattern: String, replacement: String)] = [
+        (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural still life"),
+        (#"\b(human|humans|humanoid|people|persons|person|folks|crowd|crowds|audience|spectators|pedestrians)\b"#, "uninhabited architectural space"),
+        (#"\b(man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|baby|babies|toddler|infant)\b"#, "sculptural monolith"),
+        (#"\b(face|faces|facial|eyes|lips|mouth|nose|smile|smiling|grinning|frowning|cheek|chin|forehead|eyebrow|eyelash)\b"#, "carved stone surface"),
+        (#"\b(hand|hands|finger|fingers|palm|fist|wrist|arm|arms|shoulder|shoulders|torso|chest|body|bodies|skin|leg|legs|foot|feet)\b"#, "brushed metal form"),
+        (#"\b(silhouette|silhouettes|figure|figures|figurine|mannequin|statue|bust|character|characters|avatar|avatars)\b"#, "minimalist geometric monolith"),
+        (#"\b(ceo|founder|engineer|developer|designer|speaker|speakers|attendee|attendees|team|teammate|teammates|coworker|coworkers|colleague|colleagues|friend|friends|family|couple|lover|musician|singer|dancer|actor|model|worker|pilot|astronaut|samurai|knight|warrior|wizard|angel|girlfriend|boyfriend|husband|wife|mother|father|parent)\b"#, "minimalist architectural object"),
+        (#"\b(wearing|dressed in|holding|standing|sitting|walking|running|smiling|laughing|talking|speaking|looking at camera|posing)\b"#, "resting calmly in studio light"),
+    ]
+
+    private static let alreadyNegatedPattern =
+        #"(?i)\b(?:no|without|zero|never)\s+(?:people|humans?|faces?|hands?|silhouettes?|figures?|portraits?|persons?)\b"#
+
+    /// Sanitizes any raw prompt into a guaranteed non-human FLUX.2-Klein prompt.
+    static func sanitize(_ rawPrompt: String) -> String {
+        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Minimal matte travertine stone monolith in warm studio sunlight, square album cover composition, \(nonHumanSuffix)"
+        }
+
+        var working = replacingRegex(trimmed, pattern: alreadyNegatedPattern, with: "")
+        for (pattern, replacement) in replacements {
+            working = replacingRegex(working, pattern: "(?i)\(pattern)", with: replacement)
+        }
+        working = replacingRegex(working, pattern: #"\s{2,}"#, with: " ")
+        working = replacingRegex(working, pattern: #",\s*,+"#, with: ",")
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:\n\t"))
+
+        if working.isEmpty {
+            working = "Sculpted matte slate and brushed copper architectural still life in soft directional studio light"
+        }
+
+        return "\(working), \(nonHumanSuffix)"
+    }
+
+    static func containsHumanReference(_ rawPrompt: String) -> Bool {
+        let strippedNegations = replacingRegex(rawPrompt, pattern: alreadyNegatedPattern, with: "")
+        for (pattern, _) in replacements {
+            if let regex = try? NSRegularExpression(pattern: "(?i)\(pattern)"),
+               regex.firstMatch(in: strippedNegations, range: NSRange(strippedNegations.startIndex..., in: strippedNegations)) != nil
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func replacingRegex(_ input: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
+    }
+
+    // MARK: - Editorial Square Album Art Prompt Builders (Strictly Non-Human)
+
+    /// Ambient Timeline per-day square album art prompt (Japanese architectural minimalism & natural light).
+    static func promptForAmbientDay(summary: String, topics: [String] = [], mood: String? = nil) -> String {
+        let context = ([summary] + topics).joined(separator: " ").lowercased()
+        let motif: String
+        if containsAny(context, ["code", "build", "ship", "swift", "mlx", "api", "debug", "architecture", "system", "model"]) {
+            motif = "fluted warm travertine concrete wall and brushed anodized bronze architectural shelf in crisp diagonal morning sunlight"
+        } else if containsAny(context, ["design", "ui", "art", "color", "music", "audio", "sound", "studio", "creative"]) {
+            motif = "sculpted matte ceramic vessels and warm cedar wood blocks resting on pale limestone in golden afternoon light"
+        } else if containsAny(context, ["nature", "walk", "ocean", "rain", "evening", "quiet", "calm", "reflect"]) {
+            motif = "smooth wet basalt stones and pale cypress timber beside still dark water under misty twilight sky"
+        } else if containsAny(context, ["plan", "roadmap", "launch", "strategy", "product", "review", "sync"]) {
+            motif = "precision milled aluminum and honed travertine architectural blocks arranged in balanced geometric light"
+        } else {
+            motif = "fluted travertine concrete wall and brushed bronze shelf in warm morning sunlight slice, calm Japanese architectural minimalism"
+        }
+
+        let lightMood = moodLightingDescriptor(mood)
+        return sanitize(
+            "\(motif), \(lightMood), subtle 35mm film grain, museum-grade square vinyl album cover composition"
+        )
+    }
+
+    /// Meeting cover square album art prompt (Dieter Rams / Braun / Teenage Engineering industrial object study).
+    static func promptForMeeting(title: String, summary: String, mood: String? = nil) -> String {
+        let context = "\(title) \(summary)".lowercased()
+        let material: String
+        if containsAny(context, ["sprint", "standup", "sync", "planning", "roadmap", "milestone", "release", "launch"]) {
+            material = "matte charcoal slate and brushed anodized copper interlocking geometric slabs floating above a dark studio plinth"
+        } else if containsAny(context, ["design", "ux", "brand", "review", "critique", "visual", "prototype"]) {
+            material = "precision smoked glass cube and matte anodized aluminum dial resting on brushed obsidian stone"
+        } else if containsAny(context, ["architecture", "infra", "backend", "security", "performance", "database", "engineering"]) {
+            material = "monolithic dark graphite acoustic tiles and warm brass geometric inlays arranged in stark isometric studio light"
+        } else if containsAny(context, ["finance", "budget", "metrics", "growth", "sales", "customer", "board"]) {
+            material = "honed dark travertine monolith and satin bronze architectural prism on matte slate surface"
+        } else {
+            material = "sculpted matte dark slate and anodized brushed copper interlocking geometric slabs in soft directional studio rim light"
+        }
+
+        let lightMood = moodLightingDescriptor(mood)
+        return sanitize(
+            "\(material), Braun industrial design minimalism, \(lightMood), ultra crisp architectural still life, square album cover composition"
+        )
+    }
+
+    /// Voice Vibes / Voice DNA persona square album art prompt (smoked crystal, refraction, obsidian material study).
+    static func promptForVibePersona(
+        title: String,
+        tagline: String,
+        chillScore: Int,
+        dominantMood: String
+    ) -> String {
+        let context = "\(title) \(tagline) \(dominantMood)".lowercased()
+        let centerpiece: String
+        if chillScore >= 72 || containsAny(context, ["calm", "zen", "chill", "serene", "steady", "gentle"]) {
+            centerpiece = "smoked optical crystal pyramid refracting warm amber and deep indigo light across dark obsidian velvet"
+        } else if chillScore <= 38 || containsAny(context, ["electric", "intense", "bold", "fast", "spark", "kinetic", "urgent"]) {
+            centerpiece = "faceted volcanic obsidian prism catching a razor-sharp warm copper and violet light beam on dark matte basalt"
+        } else if containsAny(context, ["warm", "curious", "playful", "bright", "creative", "upbeat"]) {
+            centerpiece = "hand-blown amber optical glass torus and brushed brass sphere glowing softly on deep charcoal velvet"
+        } else {
+            centerpiece = "smoked optical crystal prism refracting a single luminous warm amber and deep indigo ribbon of light on obsidian velvet"
+        }
+
+        return sanitize(
+            "\(centerpiece), editorial macro studio still-life photography, clean negative space, square album cover art"
+        )
+    }
+
+    /// `⌥⇧I` Speak-an-Image spoken visual idea prompt (sanitizes human references while preserving scene intent).
+    static func promptForSpokenIdea(_ spokenText: String) -> String {
+        let cleaned = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return sanitize("Misty Pacific basalt sea cliffs at twilight blue hour with tiny warm amber lighthouse beam on the horizon, A24 cinematography, square framing")
+        }
+        return sanitize("\(cleaned), cinematic editorial photography, square framing")
+    }
+
+    /// Stable FNV-1a 64-bit seed derived from deterministic string parts.
+    static func stableSeed(from parts: [String]) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for part in parts {
+            for byte in part.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            hash ^= 0xFF
+            hash &*= 1_099_511_628_211
+        }
+        // Keep within UInt32 range for uniform MLX key behavior.
+        return max(1, hash % UInt64(UInt32.max))
+    }
+
+    /// Short deterministic hex hash for cache file naming.
+    static func contentHash(parts: [String]) -> String {
+        let joined = parts.joined(separator: "\u{1F}")
+        let digest = SHA256.hash(data: Data(joined.utf8))
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
+        needles.contains { text.contains($0) }
+    }
+
+    private static func moodLightingDescriptor(_ mood: String?) -> String {
+        switch (mood ?? "").lowercased() {
+        case let m where m.contains("calm") || m.contains("neutral") || m.contains("relax"):
+            return "serene diffused studio daylight"
+        case let m where m.contains("happy") || m.contains("excited") || m.contains("warm") || m.contains("upbeat"):
+            return "warm golden hour rim lighting"
+        case let m where m.contains("tense") || m.contains("urgent") || m.contains("angry") || m.contains("focus"):
+            return "crisp high-contrast architectural rim light"
+        case let m where m.contains("sad") || m.contains("reflective"):
+            return "soft misty blue-hour ambient light"
+        default:
+            return "soft directional studio lighting"
+        }
+    }
+}
+
+// MARK: - Image Generation Errors & Result
+
+enum LocalImageGenerationError: LocalizedError, Sendable {
+    case binaryUnavailable
+    case modelNotDownloaded
+    case busyRecording
+    case resourceConstrained(String)
+    case generationFailed(String)
+    case unreadableImage(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .binaryUnavailable:
+            return "The MLX helper (`yap-mlx`) is not available in this build."
+        case .modelNotDownloaded:
+            return "FLUX.2-Klein-4B-4bit is not downloaded yet. Download it in Settings → Models."
+        case .busyRecording:
+            return "Paused while recording or dictating."
+        case .resourceConstrained(let reason):
+            return "Deferred due to system load: \(reason)"
+        case .generationFailed(let detail):
+            return "Image generation failed: \(detail)"
+        case .unreadableImage(let detail):
+            return "Could not read generated PNG: \(detail)"
+        case .cancelled:
+            return "Cancelled."
+        }
+    }
+}
+
+struct GeneratedImageResult: Sendable {
+    let pngData: Data
+    let outputURL: URL
+    let width: Int
+    let height: Int
+    let steps: Int
+    let seed: UInt64
+    let sanitizedPrompt: String
+    let generationSeconds: Double
+    let peakMemoryGB: Double
+
+    var nsImage: NSImage? {
+        NSImage(data: pngData)
+    }
+}
+
+// MARK: - LocalImageGenerator (Pure-Swift MLX FLUX.2-Klein-4B-4bit via yap-mlx)
+
+/// On-device `FLUX.2-Klein-4B-4bit` (`512×512`, 2-step, Apache 2.0, strictly non-human) image generator
+/// backed natively by `yap-mlx` (0 idle RAM: loads on demand and exits cleanly after writing the PNG).
+actor LocalImageGenerator {
+    static let shared = LocalImageGenerator()
+
+    static let repoID = "mlx-community/FLUX.2-Klein-4B-4bit"
+    static let license = "Apache-2.0"
+    static let modelDisplayName = "FLUX.2-Klein-4B (512×512 Album Art)"
+    static let approximateDownloadSizeLabel = "4.6 GB"
+    static let defaultWidth = 512
+    static let defaultHeight = 512
+    static let defaultSteps = 2
+
+    /// Primary Yap-managed model cache directory.
+    static var modelCacheDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap/models/flux2-klein-4b-4bit", isDirectory: true)
+    }
+
+    /// Ambient day cover PNG cache (`~/Library/Application Support/yap/ambient/covers/`).
+    static var ambientCoversDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap/ambient/covers", isDirectory: true)
+    }
+
+    /// Voice Vibes cover PNG cache (`~/Library/Application Support/yap/vibes/covers/`).
+    static var vibeCoversDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap/vibes/covers", isDirectory: true)
+    }
+
+    /// Required relative paths inside a valid `FLUX.2-Klein-4B-4bit` directory.
+    static let requiredRelativeFiles: [String] = [
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "text_encoder/0.safetensors",
+        "text_encoder/1.safetensors",
+        "transformer/0.safetensors",
+        "transformer/1.safetensors",
+        "vae/0.safetensors",
+    ]
+
+    /// Notification posted whenever the model cache state changes (downloaded / deleted / cancelled).
+    static let modelStatusDidChangeNotification = Notification.Name("YapFlux2ModelStatusDidChange")
+
+    /// Notification posted whenever a cover PNG is generated or regenerated (object = file path string).
+    static let coverPaletteDidChangeNotification = Notification.Name("YapCoverPaletteDidChange")
+
+    /// Optional recording/dictation activity guard wired by `AppDelegate` so background cover
+    /// generation never competes with live dictation or meeting recording.
+    nonisolated(unsafe) static var isRecordingOrDictating: @Sendable () -> Bool = { false }
+
+    // MARK: - Static Model Cache Discovery (Safe from Any Thread)
+
+    nonisolated static func isDirectoryComplete(_ directory: URL, fileManager: FileManager = .default) -> Bool {
+        for rel in requiredRelativeFiles {
+            let resolved = directory.appendingPathComponent(rel).resolvingSymlinksInPath()
+            guard let attrs = try? fileManager.attributesOfItem(atPath: resolved.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else { return false }
+            if rel.hasSuffix(".safetensors") && size.int64Value < 1_000_000 {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Checks whether the user already has a complete HuggingFace Hub snapshot of `FLUX.2-Klein-4B-4bit`.
+    nonisolated static func existingHuggingFaceSnapshot(fileManager: FileManager = .default) -> URL? {
+        let snapshotsRoot = fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub/models--mlx-community--FLUX.2-Klein-4B-4bit/snapshots", isDirectory: true)
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: snapshotsRoot,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        return entries.first { isDirectoryComplete($0, fileManager: fileManager) }
+    }
+
+    /// Resolves the active model directory (Yap's model folder first, then seamless HF Hub cache fallback).
+    nonisolated static func resolvedModelDirectory(
+        cacheDir: URL = modelCacheDirectory,
+        allowHuggingFaceFallback: Bool = true,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if isDirectoryComplete(cacheDir, fileManager: fileManager) {
+            return cacheDir
+        }
+        if allowHuggingFaceFallback, let hf = existingHuggingFaceSnapshot(fileManager: fileManager) {
+            return hf
+        }
+        return nil
+    }
+
+    nonisolated static var isCached: Bool {
+        resolvedModelDirectory() != nil
+    }
+
+    nonisolated static var isCachedInYapDirectory: Bool {
+        isDirectoryComplete(modelCacheDirectory)
+    }
+
+    nonisolated static var isUsingHuggingFaceCache: Bool {
+        !isCachedInYapDirectory && existingHuggingFaceSnapshot() != nil
+    }
+
+    nonisolated static func cachedSizeBytes(
+        cacheDir: URL = modelCacheDirectory,
+        allowHuggingFaceFallback: Bool = true,
+        fileManager: FileManager = .default
+    ) -> Int64? {
+        guard let dir = resolvedModelDirectory(
+            cacheDir: cacheDir,
+            allowHuggingFaceFallback: allowHuggingFaceFallback,
+            fileManager: fileManager
+        ) else { return nil }
+        var total: Int64 = 0
+        for rel in requiredRelativeFiles {
+            let resolved = dir.appendingPathComponent(rel).resolvingSymlinksInPath()
+            if let attrs = try? fileManager.attributesOfItem(atPath: resolved.path),
+               let size = attrs[.size] as? NSNumber
+            {
+                total += size.int64Value
+            }
+        }
+        return total > 0 ? total : nil
+    }
+
+    // MARK: - Cover Cache Path Helpers
+
+    /// Meeting cover path: `cover.png` right beside `transcript.json`.
+    nonisolated static func meetingCoverURL(meetingDirectory: URL) -> URL {
+        meetingDirectory.appendingPathComponent("cover.png")
+    }
+
+    /// Ambient day cover path under `~/Library/Application Support/yap/ambient/covers/`.
+    nonisolated static func ambientDayCoverURL(dayKey: String, contentHash: String) -> URL {
+        ambientCoversDirectory.appendingPathComponent("day-\(dayKey)-\(contentHash).png")
+    }
+
+    /// Voice Vibe cover path under `~/Library/Application Support/yap/vibes/covers/`.
+    nonisolated static func vibeCoverURL(identifier: String, contentHash: String) -> URL {
+        vibeCoversDirectory.appendingPathComponent("vibe-\(identifier)-\(contentHash).png")
+    }
+
+    nonisolated static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    nonisolated static func loadCachedImage(at url: URL) -> NSImage? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let img = NSImage(data: data)
+        else { return nil }
+        return img
+    }
+
+    // MARK: - Single-Flight & Download State
+
+    private var activeProcess: Process?
+    private var downloadProcess: Process?
+    private var downloadTask: Task<Void, Error>?
+    private var downloadObservers: [UUID: @Sendable (Double) -> Void] = [:]
+    private var lastDownloadFraction: Double = 0
+    private var inFlightByDestination: [String: Task<GeneratedImageResult, Error>] = [:]
+    private var gpuBusy = false
+    private var gpuWaiters: [CheckedContinuation<Void, Error>] = []
+
+    func isDownloading() -> Bool {
+        downloadTask != nil
+    }
+
+    func currentDownloadProgress() -> Double? {
+        downloadTask != nil ? lastDownloadFraction : nil
+    }
+
+    // MARK: - Model Download / Cancel / Delete
+
+    func downloadModel(
+        cacheDir: URL = LocalImageGenerator.modelCacheDirectory,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        if Self.resolvedModelDirectory(cacheDir: cacheDir) != nil {
+            progressHandler?(1.0)
+            return
+        }
+
+        let observerID = UUID()
+        if let progressHandler {
+            downloadObservers[observerID] = progressHandler
+            if downloadTask != nil {
+                progressHandler(lastDownloadFraction)
+            }
+        }
+        defer { downloadObservers.removeValue(forKey: observerID) }
+
+        if let existing = downloadTask {
+            try await existing.value
+            return
+        }
+
+        guard let binary = LocalLLMPaths.mlxBinary() else {
+            throw LocalImageGenerationError.binaryUnavailable
+        }
+
+        lastDownloadFraction = 0.01
+        broadcastDownloadProgress(0.01)
+
+        let task = Task<Void, Error> {
+            try await self.runDownloadProcess(binary: binary, cacheDir: cacheDir)
+        }
+        downloadTask = task
+        do {
+            try await task.value
+            downloadTask = nil
+            downloadProcess = nil
+            lastDownloadFraction = 1.0
+            broadcastDownloadProgress(1.0)
+            postModelStatusChanged()
+        } catch {
+            downloadTask = nil
+            downloadProcess = nil
+            lastDownloadFraction = 0
+            postModelStatusChanged()
+            throw error
+        }
+    }
+
+    func cancelDownload() {
+        downloadProcess?.terminate()
+        downloadProcess = nil
+        downloadTask?.cancel()
+        downloadTask = nil
+        lastDownloadFraction = 0
+        postModelStatusChanged()
+    }
+
+    func deleteModel(cacheDir: URL = LocalImageGenerator.modelCacheDirectory) throws {
+        cancelDownload()
+        if FileManager.default.fileExists(atPath: cacheDir.path) {
+            try FileManager.default.removeItem(at: cacheDir)
+        }
+        postModelStatusChanged()
+    }
+
+    private func broadcastDownloadProgress(_ fraction: Double) {
+        let clamped = max(0, min(1, fraction))
+        lastDownloadFraction = clamped
+        for handler in downloadObservers.values {
+            handler(clamped)
+        }
+    }
+
+    private func postModelStatusChanged() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.modelStatusDidChangeNotification, object: nil)
+        }
+    }
+
+    private func runDownloadProcess(binary: URL, cacheDir: URL) async throws {
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = [
+            "--download-image",
+            "--image-cache-dir", cacheDir.path,
+            "--parent-pid", "\(ProcessInfo.processInfo.processIdentifier)",
+        ]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        downloadProcess = proc
+
+        try proc.run()
+
+        var lastError: String?
+        let handle = stdoutPipe.fileHandleForReading
+        let readTask = Task.detached(priority: .utility) { () -> String? in
+            var buffer = Data()
+            var errMsg: String?
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer[..<nl]
+                    buffer.removeSubrange(...nl)
+                    guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                          let event = obj["event"] as? String
+                    else { continue }
+                    if event == "progress",
+                       let done = (obj["completed_bytes"] as? NSNumber)?.doubleValue,
+                       let total = (obj["total_bytes"] as? NSNumber)?.doubleValue,
+                       total > 0
+                    {
+                        let frac = min(0.99, max(0.01, done / total))
+                        await self.broadcastDownloadProgress(frac)
+                    } else if event == "failed", let msg = obj["message"] as? String {
+                        errMsg = msg
+                    }
+                }
+            }
+            return errMsg
+        }
+
+        try await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                proc.terminationHandler = { _ in cont.resume() }
+            }
+        } onCancel: {
+            proc.terminate()
+        }
+
+        lastError = await readTask.value
+        if Task.isCancelled {
+            throw LocalImageGenerationError.cancelled
+        }
+        guard proc.terminationStatus == 0 else {
+            let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw LocalImageGenerationError.generationFailed(lastError ?? (errText.isEmpty ? "exit \(proc.terminationStatus)" : errText))
+        }
+    }
+
+    // MARK: - Single-Flight GPU Generation (0 Idle RAM via yap-mlx CLI)
+
+    /// Generates a crisp `512×512` 2-step strictly non-human PNG via `yap-mlx`.
+    /// When `backgroundCover` is true, defers cleanly if the user is recording/dictating or the Mac is constrained.
+    func generate(
+        prompt: String,
+        outputURL: URL? = nil,
+        width: Int = LocalImageGenerator.defaultWidth,
+        height: Int = LocalImageGenerator.defaultHeight,
+        steps: Int = LocalImageGenerator.defaultSteps,
+        seed: UInt64? = nil,
+        backgroundCover: Bool = false
+    ) async throws -> GeneratedImageResult {
+        if backgroundCover {
+            if Self.isRecordingOrDictating() {
+                throw LocalImageGenerationError.busyRecording
+            }
+            let pressure = SystemResourcePressureMonitor.evaluate(
+                thermalState: ProcessInfo.processInfo.thermalState,
+                isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                load1m: SystemResourcePressureMonitor.currentLoadAverage1m(),
+                coreCount: ProcessInfo.processInfo.activeProcessorCount,
+                isMigratingMeetings: false
+            )
+            if let reason = pressure.reason {
+                throw LocalImageGenerationError.resourceConstrained(reason)
+            }
+        }
+
+        guard let modelDir = Self.resolvedModelDirectory() else {
+            throw LocalImageGenerationError.modelNotDownloaded
+        }
+        guard let binary = LocalLLMPaths.mlxBinary() else {
+            throw LocalImageGenerationError.binaryUnavailable
+        }
+
+        let destination = outputURL ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-speak-\(UUID().uuidString).png")
+        let destKey = destination.standardizedFileURL.path
+
+        // Coalesce duplicate concurrent requests for the exact same destination file.
+        if let existing = inFlightByDestination[destKey] {
+            return try await existing.value
+        }
+
+        let sanitized = Flux2PromptSanitizer.sanitize(prompt)
+        let resolvedSeed = seed ?? UInt64.random(in: 1...UInt64(UInt32.max))
+
+        let task = Task<GeneratedImageResult, Error> {
+            try await self.acquireGPUSlot()
+            defer { self.releaseGPUSlot() }
+
+            // Re-check recording gate right after waiting in queue for background covers.
+            if backgroundCover && Self.isRecordingOrDictating() {
+                throw LocalImageGenerationError.busyRecording
+            }
+
+            return try await self.runGenerateProcess(
+                binary: binary,
+                modelDir: modelDir,
+                prompt: sanitized,
+                outputURL: destination,
+                width: width,
+                height: height,
+                steps: steps,
+                seed: resolvedSeed
+            )
+        }
+        inFlightByDestination[destKey] = task
+        defer { inFlightByDestination.removeValue(forKey: destKey) }
+        return try await task.value
+    }
+
+    /// Loads an existing cached PNG at `destinationURL`, or generates and caches it if missing.
+    func generateOrLoadCached(
+        prompt: String,
+        destinationURL: URL,
+        seed: UInt64? = nil,
+        forceRegenerate: Bool = false,
+        backgroundCover: Bool = true
+    ) async throws -> GeneratedImageResult {
+        if !forceRegenerate,
+           FileManager.default.fileExists(atPath: destinationURL.path),
+           let data = try? Data(contentsOf: destinationURL),
+           !data.isEmpty
+        {
+            return GeneratedImageResult(
+                pngData: data,
+                outputURL: destinationURL,
+                width: Self.defaultWidth,
+                height: Self.defaultHeight,
+                steps: Self.defaultSteps,
+                seed: seed ?? 0,
+                sanitizedPrompt: Flux2PromptSanitizer.sanitize(prompt),
+                generationSeconds: 0,
+                peakMemoryGB: 0)
+        }
+
+        return try await generate(
+            prompt: prompt,
+            outputURL: destinationURL,
+            width: Self.defaultWidth,
+            height: Self.defaultHeight,
+            steps: Self.defaultSteps,
+            seed: seed,
+            backgroundCover: backgroundCover)
+    }
+
+    private func acquireGPUSlot() async throws {
+        if !gpuBusy {
+            gpuBusy = true
+            return
+        }
+        try await withCheckedThrowingContinuation { cont in
+            gpuWaiters.append(cont)
+        }
+    }
+
+    private func releaseGPUSlot() {
+        while !gpuWaiters.isEmpty {
+            let next = gpuWaiters.removeFirst()
+            next.resume()
+            return
+        }
+        gpuBusy = false
+    }
+
+    private func runGenerateProcess(
+        binary: URL,
+        modelDir: URL,
+        prompt: String,
+        outputURL: URL,
+        width: Int,
+        height: Int,
+        steps: Int,
+        seed: UInt64
+    ) async throws -> GeneratedImageResult {
+        try FileManager.default.createDirectory(
+            at: outputURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = [
+            "--generate-image",
+            "--model", modelDir.path,
+            "--prompt", prompt,
+            "--output", outputURL.path,
+            "--width", "\(width)",
+            "--height", "\(height)",
+            "--steps", "\(steps)",
+            "--seed", "\(seed)",
+            "--parent-pid", "\(ProcessInfo.processInfo.processIdentifier)",
+        ]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        activeProcess = proc
+        defer { activeProcess = nil }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        try proc.run()
+
+        try await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                proc.terminationHandler = { _ in cont.resume() }
+            }
+        } onCancel: {
+            proc.terminate()
+        }
+
+        if Task.isCancelled {
+            throw LocalImageGenerationError.cancelled
+        }
+
+        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        guard proc.terminationStatus == 0 else {
+            let errText = String(data: stderrData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+            throw LocalImageGenerationError.generationFailed(errText)
+        }
+
+        guard let pngData = try? Data(contentsOf: outputURL), !pngData.isEmpty else {
+            throw LocalImageGenerationError.unreadableImage(outputURL.path)
+        }
+
+        var genSeconds = elapsed
+        var peakMemGB = 0.0
+        var sanitized = prompt
+        if let line = String(data: stdoutData, encoding: .utf8)?
+            .split(separator: "\n")
+            .last,
+           let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        {
+            if let s = (json["gen_seconds"] as? NSNumber)?.doubleValue { genSeconds = s }
+            if let p = (json["peak_mem_gb"] as? NSNumber)?.doubleValue { peakMemGB = p }
+            if let sp = json["sanitized_prompt"] as? String { sanitized = sp }
+        }
+
+        // Extract & persist Apple Music–style 3-stop palette sidecar (< 2 ms) so UI tinting updates immediately.
+        _ = CoverColorPalette.extractAndCache(forImageAt: outputURL, pngData: pngData)
+        let savedPath = outputURL.standardizedFileURL.path
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.coverPaletteDidChangeNotification, object: savedPath)
+        }
+
+        Log.info(String(
+            format: "flux2-klein: rendered %dx%d (%d-step) PNG in %.2fs (peak %.2f GB) -> %@",
+            width, height, steps, genSeconds, peakMemGB, outputURL.lastPathComponent
+        ))
+
+        return GeneratedImageResult(
+            pngData: pngData,
+            outputURL: outputURL,
+            width: width,
+            height: height,
+            steps: steps,
+            seed: seed,
+            sanitizedPrompt: sanitized,
+            generationSeconds: genSeconds,
+            peakMemoryGB: peakMemGB)
+    }
+}
+
+// MARK: - Apple Music–Style Album Art Color Extraction & Adaptive UI Tinting
+
+/// Fast (< 2 ms) 3-stop sRGB palette extracted from any `512×512` cover PNG via `24×24` `CGContext`
+/// downsampling and saturation/luminance-weighted clustering, with dark/light legibility clamping
+/// and WCAG AA contrast guarantees for accents.
+struct CoverColorPalette: Codable, Equatable, Sendable {
+    struct RGBColor: Codable, Equatable, Sendable {
+        let r: Double
+        let g: Double
+        let b: Double
+
+        init(r: Double, g: Double, b: Double) {
+            self.r = Self.clamp01(r)
+            self.g = Self.clamp01(g)
+            self.b = Self.clamp01(b)
+        }
+
+        init?(hex: String) {
+            let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "#", with: "")
+            guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else { return nil }
+            self.r = Double((val >> 16) & 0xFF) / 255.0
+            self.g = Double((val >> 8) & 0xFF) / 255.0
+            self.b = Double(val & 0xFF) / 255.0
+        }
+
+        var hex: String {
+            let ri = Int((r * 255.0).rounded())
+            let gi = Int((g * 255.0).rounded())
+            let bi = Int((b * 255.0).rounded())
+            return String(format: "#%02X%02X%02X", max(0, min(255, ri)), max(0, min(255, gi)), max(0, min(255, bi)))
+        }
+
+        var swiftUIColor: Color {
+            Color(.sRGB, red: r, green: g, blue: b, opacity: 1.0)
+        }
+
+        /// WCAG 2.1 relative luminance in `[0, 1]`.
+        var relativeLuminance: Double {
+            func linearize(_ c: Double) -> Double {
+                c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+
+        /// WCAG 2.1 contrast ratio in `[1, 21]`.
+        func contrastRatio(against other: RGBColor) -> Double {
+            let l1 = max(relativeLuminance, other.relativeLuminance)
+            let l2 = min(relativeLuminance, other.relativeLuminance)
+            return (l1 + 0.05) / (l2 + 0.05)
+        }
+
+        /// Converts sRGB to `(h, s, l)` in `[0, 1]`.
+        var hsl: (h: Double, s: Double, l: Double) {
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let delta = maxC - minC
+            let l = (maxC + minC) * 0.5
+            guard delta > 1e-6 else { return (0, 0, l) }
+            let s = delta / (1.0 - abs(2.0 * l - 1.0))
+            var h: Double
+            if maxC == r {
+                h = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0)
+            } else if maxC == g {
+                h = (b - r) / delta + 2.0
+            } else {
+                h = (r - g) / delta + 4.0
+            }
+            h /= 6.0
+            if h < 0 { h += 1.0 }
+            return (h, Self.clamp01(s), Self.clamp01(l))
+        }
+
+        static func fromHSL(h: Double, s: Double, l: Double) -> RGBColor {
+            let hh = ((h.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0)
+            let ss = clamp01(s)
+            let ll = clamp01(l)
+            let c = (1.0 - abs(2.0 * ll - 1.0)) * ss
+            let x = c * (1.0 - abs((hh * 6.0).truncatingRemainder(dividingBy: 2.0) - 1.0))
+            let m = ll - c * 0.5
+            let (r1, g1, b1): (Double, Double, Double)
+            switch hh * 6.0 {
+            case 0..<1: (r1, g1, b1) = (c, x, 0)
+            case 1..<2: (r1, g1, b1) = (x, c, 0)
+            case 2..<3: (r1, g1, b1) = (0, c, x)
+            case 3..<4: (r1, g1, b1) = (0, x, c)
+            case 4..<5: (r1, g1, b1) = (x, 0, c)
+            default: (r1, g1, b1) = (c, 0, x)
+            }
+            return RGBColor(r: r1 + m, g: g1 + m, b: b1 + m)
+        }
+
+        func distance(to other: RGBColor) -> Double {
+            let dr = r - other.r
+            let dg = g - other.g
+            let db = b - other.b
+            return sqrt(dr * dr + dg * dg + db * db)
+        }
+
+        func blended(with other: RGBColor, fraction: Double) -> RGBColor {
+            let f = Self.clamp01(fraction)
+            return RGBColor(
+                r: r + (other.r - r) * f,
+                g: g + (other.g - g) * f,
+                b: b + (other.b - b) * f
+            )
+        }
+
+        private static func clamp01(_ v: Double) -> Double {
+            v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+        }
+    }
+
+    let dominant: RGBColor
+    let secondary: RGBColor
+    let accent: RGBColor
+
+    /// Canonical matte dark & light canvas references used for WCAG contrast clamping.
+    static let darkCanvasReference = RGBColor(r: 0.085, g: 0.088, b: 0.098)   // ~#161619
+    static let lightCanvasReference = RGBColor(r: 0.965, g: 0.965, b: 0.972)  // ~#F6F6F8
+
+    // MARK: - Legibility Clamping & Adaptive Surface Tokens
+
+    /// Clamps the wash stop RGB so dark backdrops stay deep/atmospheric and light backdrops stay airy.
+    func clampedWashRGB(_ color: RGBColor, isDark: Bool) -> RGBColor {
+        let (h, s, l) = color.hsl
+        if isDark {
+            let clampedL = max(0.14, min(0.42, l))
+            let clampedS = min(0.72, s < 0.06 ? s : max(0.20, s))
+            return RGBColor.fromHSL(h: h, s: clampedS, l: clampedL)
+        } else {
+            let clampedL = max(0.42, min(0.76, l))
+            let clampedS = min(0.62, s < 0.06 ? s : max(0.18, s))
+            return RGBColor.fromHSL(h: h, s: clampedS, l: clampedL)
+        }
+    }
+
+    /// Background wash opacity strictly clamped to `[0.12, 0.18]` in dark mode and `[0.08, 0.12]` in light mode.
+    func washOpacity(isDark: Bool, prominence: Double = 1.0) -> Double {
+        let p = max(0.0, min(1.0, prominence))
+        if isDark {
+            return 0.12 + 0.06 * p // 12%..18%
+        } else {
+            return 0.08 + 0.04 * p // 8%..12%
+        }
+    }
+
+    /// Clamps the accent color so it meets WCAG AA contrast (`>= 4.5:1`) on both dark and light surfaces.
+    func clampedAccentRGB(isDark: Bool, minimumContrast: Double = 4.5) -> RGBColor {
+        let surface = isDark ? Self.darkCanvasReference : Self.lightCanvasReference
+        let (h, s, l) = accent.hsl
+        // Give very desaturated/neutral covers a subtle warm-slate readability lift while keeping chromatic ones vivid.
+        let targetSat = s < 0.08 ? s : max(0.32, min(0.84, s))
+        let initialL = isDark ? max(0.56, min(0.84, l)) : max(0.22, min(0.46, l))
+        var candidate = RGBColor.fromHSL(h: h, s: targetSat, l: initialL)
+
+        if candidate.contrastRatio(against: surface) >= minimumContrast {
+            return candidate
+        }
+
+        // Binary-search luminance toward maximum contrast (lighter in dark mode, darker in light mode).
+        var lo = isDark ? initialL : 0.04
+        var hi = isDark ? 0.96 : initialL
+        for _ in 0..<14 {
+            let mid = (lo + hi) * 0.5
+            let probe = RGBColor.fromHSL(h: h, s: targetSat, l: mid)
+            if probe.contrastRatio(against: surface) >= minimumContrast {
+                candidate = probe
+                if isDark { hi = mid } else { lo = mid }
+            } else {
+                if isDark { lo = mid } else { hi = mid }
+            }
+        }
+        if candidate.contrastRatio(against: surface) < minimumContrast {
+            // Final fallback guaranteeing WCAG contrast even on extreme hues (e.g. pure yellow/blue).
+            candidate = RGBColor.fromHSL(h: h, s: min(targetSat, 0.45), l: isDark ? 0.86 : 0.24)
+        }
+        return candidate
+    }
+
+    /// SwiftUI adaptive accent color guaranteed legible in dark & light mode.
+    func accentColor(for scheme: ColorScheme) -> Color {
+        clampedAccentRGB(isDark: scheme == .dark).swiftUIColor
+    }
+
+    /// Soft 3-stop atmospheric wash colors (dominant top → secondary mid → clear fade) for Apple Music–style backdrops.
+    func washGradientColors(for scheme: ColorScheme) -> [Color] {
+        let isDark = scheme == .dark
+        let topRGB = clampedWashRGB(dominant, isDark: isDark)
+        let midRGB = clampedWashRGB(secondary, isDark: isDark)
+        let topOp = washOpacity(isDark: isDark, prominence: 1.0)
+        let midOp = washOpacity(isDark: isDark, prominence: 0.25)
+        return [
+            topRGB.swiftUIColor.opacity(topOp),
+            midRGB.swiftUIColor.opacity(midOp),
+            Color.clear,
+        ]
+    }
+
+    /// Subtle tinted hairline border color derived from the cover's accent & dominant tones.
+    func hairlineColor(for scheme: ColorScheme) -> Color {
+        let isDark = scheme == .dark
+        let accentRGB = clampedAccentRGB(isDark: isDark)
+        return accentRGB.swiftUIColor.opacity(isDark ? 0.24 : 0.20)
+    }
+
+    /// Soft edge halo color for floating overlays (e.g. `⌥⇧I` Speak-an-Image).
+    func haloColor(for scheme: ColorScheme) -> Color {
+        let isDark = scheme == .dark
+        let accentRGB = clampedAccentRGB(isDark: isDark)
+        return accentRGB.swiftUIColor.opacity(isDark ? 0.28 : 0.16)
+    }
+
+    // MARK: - Fast < 2 ms CGContext 24×24 Extractor
+
+    private static let sampleDimension = 24
+
+    /// Extracts a 3-stop `CoverColorPalette` from a `CGImage` in `< 2 ms`.
+    static func extract(from cgImage: CGImage) -> CoverColorPalette? {
+        let dim = sampleDimension
+        let bytesPerPixel = 4
+        let bytesPerRow = dim * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: dim * dim * bytesPerPixel)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: dim,
+                  height: dim,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else { return nil }
+
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        // Quantize into a 6×6×6 RGB color cube (216 buckets) with saturation & mid-luminance weighting.
+        struct Bucket {
+            var sumR: Double = 0
+            var sumG: Double = 0
+            var sumB: Double = 0
+            var count: Double = 0
+            var dominantWeight: Double = 0
+            var accentWeight: Double = 0
+        }
+
+        var buckets = [Bucket](repeating: Bucket(), count: 216)
+        var nonEmptyIndices: [Int] = []
+        nonEmptyIndices.reserveCapacity(64)
+
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255.0
+            if a < 0.25 { continue }
+            let invA = a < 0.999 ? (1.0 / a) : 1.0
+            let r = min(1.0, (Double(pixels[i]) / 255.0) * invA)
+            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) * invA)
+            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) * invA)
+
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let delta = maxC - minC
+            let sat = maxC > 1e-5 ? (delta / maxC) : 0.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+            // Dominant weight favors coverage + modest preference for non-clipped midtones & saturation.
+            let midToneFactor = 1.0 - abs(luma - 0.45) * 0.45
+            let domW = a * (0.65 + 0.35 * midToneFactor) * (1.0 + 0.45 * sat)
+
+            // Accent weight strongly rewards chromatic saturation + usable luminance.
+            let accentLumaFactor = max(0.12, 1.0 - abs(luma - 0.52) * 1.35)
+            let accW = a * (0.05 + sat * sat * 3.5) * accentLumaFactor
+
+            let ri = min(5, Int(r * 5.999))
+            let gi = min(5, Int(g * 5.999))
+            let bi = min(5, Int(b * 5.999))
+            let idx = (ri * 6 + gi) * 6 + bi
+
+            if buckets[idx].count == 0 {
+                nonEmptyIndices.append(idx)
+            }
+            buckets[idx].sumR += r
+            buckets[idx].sumG += g
+            buckets[idx].sumB += b
+            buckets[idx].count += 1
+            buckets[idx].dominantWeight += domW
+            buckets[idx].accentWeight += accW
+        }
+
+        guard !nonEmptyIndices.isEmpty else { return nil }
+
+        struct Candidate {
+            let color: RGBColor
+            let count: Double
+            let dominantWeight: Double
+            let accentWeight: Double
+            let sat: Double
+        }
+
+        var candidates: [Candidate] = nonEmptyIndices.map { idx in
+            let bk = buckets[idx]
+            let inv = 1.0 / max(1.0, bk.count)
+            let col = RGBColor(r: bk.sumR * inv, g: bk.sumG * inv, b: bk.sumB * inv)
+            return Candidate(
+                color: col,
+                count: bk.count,
+                dominantWeight: bk.dominantWeight,
+                accentWeight: bk.accentWeight,
+                sat: col.hsl.s
+            )
+        }
+
+        // Merge nearby buckets (distance < 0.14) into the heavier neighbor for clean cluster centroids.
+        candidates.sort { $0.dominantWeight > $1.dominantWeight }
+        var clusters: [Candidate] = []
+        for cand in candidates {
+            if let existingIdx = clusters.firstIndex(where: { $0.color.distance(to: cand.color) < 0.14 }) {
+                let ex = clusters[existingIdx]
+                let totalCount = ex.count + cand.count
+                let mergedColor = RGBColor(
+                    r: (ex.color.r * ex.count + cand.color.r * cand.count) / totalCount,
+                    g: (ex.color.g * ex.count + cand.color.g * cand.count) / totalCount,
+                    b: (ex.color.b * ex.count + cand.color.b * cand.count) / totalCount
+                )
+                clusters[existingIdx] = Candidate(
+                    color: mergedColor,
+                    count: totalCount,
+                    dominantWeight: ex.dominantWeight + cand.dominantWeight,
+                    accentWeight: ex.accentWeight + cand.accentWeight,
+                    sat: mergedColor.hsl.s
+                )
+            } else {
+                clusters.append(cand)
+            }
+        }
+
+        clusters.sort { $0.dominantWeight > $1.dominantWeight }
+        let dominant = clusters[0].color
+
+        // Secondary: highest dominantWeight cluster meaningfully separated from dominant (distance >= 0.18).
+        let secondary: RGBColor
+        if let distinct = clusters.dropFirst().first(where: { $0.color.distance(to: dominant) >= 0.18 }) {
+            secondary = distinct.color
+        } else if clusters.count > 1 {
+            secondary = clusters[1].color
+        } else {
+            // Solid/monochrome cover: build a subtle analogous/tonal harmonic stop.
+            let (h, s, l) = dominant.hsl
+            let shiftedL = l < 0.5 ? min(0.82, l + 0.14) : max(0.18, l - 0.14)
+            secondary = RGBColor.fromHSL(h: h + 0.04, s: max(0.0, s * 0.88), l: shiftedL)
+        }
+
+        // Accent: highest saturation-weighted cluster (preferring separation from dominant when available).
+        let byAccent = clusters.sorted { $0.accentWeight > $1.accentWeight }
+        let accent: RGBColor
+        if let vividDistinct = byAccent.first(where: { $0.sat >= 0.16 && $0.color.distance(to: dominant) >= 0.18 }) {
+            accent = vividDistinct.color
+        } else if let bestChromatic = byAccent.first(where: { $0.sat >= 0.12 }) {
+            accent = bestChromatic.color
+        } else if secondary.distance(to: dominant) >= 0.18 {
+            accent = secondary
+        } else {
+            // Pure monochrome/achromatic cover: lift/tint subtly from dominant.
+            let (h, s, l) = dominant.hsl
+            accent = RGBColor.fromHSL(h: h, s: max(s, 0.06), l: l < 0.5 ? min(0.78, l + 0.26) : max(0.28, l - 0.24))
+        }
+
+        return CoverColorPalette(dominant: dominant, secondary: secondary, accent: accent)
+    }
+
+    static func extract(from nsImage: NSImage) -> CoverColorPalette? {
+        var rect = CGRect(origin: .zero, size: nsImage.size)
+        guard let cgImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            return nil
+        }
+        return extract(from: cgImage)
+    }
+
+    static func extract(fromPNGData data: Data) -> CoverColorPalette? {
+        guard let provider = CGDataProvider(data: data as CFData),
+              let cgImage = CGImage(
+                  pngDataProviderSource: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              )
+        else {
+            if let nsImage = NSImage(data: data) {
+                return extract(from: nsImage)
+            }
+            return nil
+        }
+        return extract(from: cgImage)
+    }
+
+    // MARK: - Memory + Sidecar (`cover-palette.json`) Cache
+
+    private struct CacheEntry {
+        let mtime: TimeInterval
+        let palette: CoverColorPalette
+    }
+
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var memoryCache: [String: CacheEntry] = [:]
+
+    /// Returns `cover-palette.json` right beside `cover.png`, or `<stem>-palette.json` for shared cover folders.
+    static func sidecarURL(for imageURL: URL) -> URL {
+        if imageURL.lastPathComponent == "cover.png" {
+            return imageURL.deletingLastPathComponent().appendingPathComponent("cover-palette.json")
+        }
+        let stem = imageURL.deletingPathExtension().lastPathComponent
+        return imageURL.deletingLastPathComponent().appendingPathComponent("\(stem)-palette.json")
+    }
+
+    /// Loads the cached palette for an image on disk (memory -> `cover-palette.json` -> fast < 2 ms extraction + save).
+    static func loadOrExtract(forImageAt imageURL: URL) -> CoverColorPalette? {
+        let key = imageURL.standardizedFileURL.path
+        let fm = FileManager.default
+        guard let imgAttrs = try? fm.attributesOfItem(atPath: key),
+              let imgMod = (imgAttrs[.modificationDate] as? Date)?.timeIntervalSince1970
+        else { return nil }
+
+        // 1. In-memory cache hit (validates mtime so regenerated covers immediately update).
+        cacheLock.lock()
+        let memHit = memoryCache[key]
+        cacheLock.unlock()
+        if let memHit, abs(memHit.mtime - imgMod) < 0.5 {
+            return memHit.palette
+        }
+
+        // 2. Persistent sidecar (`cover-palette.json`) hit if newer than or equal to the PNG.
+        let sidecar = sidecarURL(for: imageURL)
+        if let scAttrs = try? fm.attributesOfItem(atPath: sidecar.path),
+           let scMod = (scAttrs[.modificationDate] as? Date)?.timeIntervalSince1970,
+           scMod + 0.5 >= imgMod,
+           let scData = try? Data(contentsOf: sidecar),
+           let decoded = try? JSONDecoder().decode(CoverColorPalette.self, from: scData)
+        {
+            cacheLock.lock()
+            memoryCache[key] = CacheEntry(mtime: imgMod, palette: decoded)
+            cacheLock.unlock()
+            return decoded
+        }
+
+        // 3. Extract from PNG (< 2 ms), write sidecar atomically, cache in memory.
+        guard let pngData = try? Data(contentsOf: imageURL) else { return nil }
+        return extractAndCache(forImageAt: imageURL, pngData: pngData)
+    }
+
+    /// Extracts and writes both memory cache and `cover-palette.json` sidecar for freshly generated PNG data.
+    @discardableResult
+    static func extractAndCache(forImageAt imageURL: URL, pngData: Data) -> CoverColorPalette? {
+        guard let palette = extract(fromPNGData: pngData) else { return nil }
+        let key = imageURL.standardizedFileURL.path
+        let fm = FileManager.default
+        let mtime = ((try? fm.attributesOfItem(atPath: key)[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+
+        if let encoded = try? JSONEncoder().encode(palette) {
+            try? encoded.write(to: sidecarURL(for: imageURL), options: .atomic)
+        }
+        cacheLock.lock()
+        memoryCache[key] = CacheEntry(mtime: mtime, palette: palette)
+        cacheLock.unlock()
+        return palette
+    }
+
+    static func invalidateCache(forImageAt imageURL: URL) {
+        let key = imageURL.standardizedFileURL.path
+        cacheLock.lock()
+        memoryCache.removeValue(forKey: key)
+        cacheLock.unlock()
+    }
+}
