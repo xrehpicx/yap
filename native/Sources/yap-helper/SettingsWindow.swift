@@ -936,6 +936,28 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// M2 & M1: Merges streaming partial turns (during finalization) or host live-transcript catch-up
+    /// segments into `selectedMeetingLiveSegments` in chronological order without duplicates.
+    func appendFinalizingLiveSegments(_ segments: [MeetingSegment], for sessionId: String) {
+        guard !segments.isEmpty, selectedMeetingId == sessionId, selectedMeetingDocument == nil else { return }
+        var byId = Dictionary(selectedMeetingLiveSegments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for seg in segments {
+            byId[seg.id] = seg
+        }
+        selectedMeetingLiveSegments = byId.values.sorted { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            return a.id < b.id
+        }
+    }
+
+    /// Q6: Immediately renders a freshly-saved finalized transcript while secondary post-processing
+    /// (CED-Tiny, SenseVoice emotion tags, AAC archival) finishes in the background.
+    func applyEarlyFinalizedTranscript(_ doc: MeetingTranscriptDocument) {
+        guard selectedMeetingId == doc.id else { return }
+        selectedMeetingDocument = doc
+        selectedMeetingLiveSegments = []
+    }
+
     // MARK: Agent panels
 
     private func resetAgentPanelsForSelection(pendingDecision: Bool) {

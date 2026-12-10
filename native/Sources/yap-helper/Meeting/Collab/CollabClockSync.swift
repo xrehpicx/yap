@@ -682,6 +682,12 @@ struct CollabEpochTimeline: Sendable {
             let e0 = $0.trackEpoch ?? Int.min
             let e1 = $1.trackEpoch ?? Int.min
             if e0 != e1 { return e0 < e1 }
+            // M5: Newest-first backfill writes earlier sample ranges with higher chunk indices
+            // inside the same explicit `trackEpoch`. Sorting by `startSampleIndex` reassembles
+            // them into one contiguous epoch while keeping legacy (`trackEpoch == nil`) index order.
+            if $0.trackEpoch != nil && $1.trackEpoch != nil && $0.startSampleIndex != $1.startSampleIndex {
+                return $0.startSampleIndex < $1.startSampleIndex
+            }
             return $0.index < $1.index
         }
         var groups: [[MeetingChunkRecord]] = []

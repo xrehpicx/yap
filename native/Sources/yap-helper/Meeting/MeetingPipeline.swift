@@ -3,6 +3,218 @@ import CoreML
 import FluidAudio
 import Foundation
 
+// MARK: - Finalizer Progress Signaling Protocol (Q6 + M2)
+
+/// Lightweight line-based markers emitted through the `meeting-finalize` stderr progress stream so
+/// `MeetingController` can display streaming partial turns (`M2`) during ASR and publish the full
+/// speaker-labeled transcript immediately (`Q6`) before CED-Tiny / SenseVoice / AAC archival run.
+enum MeetingFinalizeProgressProtocol {
+    static let transcriptReadyMarker = "[TranscriptReady]"
+    static let partialSegmentsPrefix = "[PartialSegments] "
+
+    static func encodePartialSegments(_ segments: [MeetingSegment]) -> String? {
+        guard !segments.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(segments),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return partialSegmentsPrefix + json
+    }
+
+    static func decodePartialSegments(from line: String) -> [MeetingSegment]? {
+        guard line.hasPrefix(partialSegmentsPrefix) else { return nil }
+        let payload = line.dropFirst(partialSegmentsPrefix.count)
+        guard let data = payload.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode([MeetingSegment].self, from: data)
+    }
+
+    /// Groups words from a completed ASR batch/chunk into compact provisional segments suitable for
+    /// progressive UI streaming during finalization.
+    static func makePartialSegments(
+        from words: [MeetingWord],
+        speakerId: String,
+        speakerLabel: String,
+        channel: MeetingChannel,
+        maxSegmentSeconds: Double = 18.0,
+        pauseSplitSeconds: Double = 1.6
+    ) -> [MeetingSegment] {
+        guard !words.isEmpty else { return [] }
+        let sorted = words.sorted { $0.start < $1.start }
+        var segments: [MeetingSegment] = []
+        var bucket: [MeetingWord] = []
+
+        func flush() {
+            guard let first = bucket.first, let last = bucket.last else { return }
+            let text = bucket.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { bucket.removeAll(keepingCapacity: true); return }
+            let stableId = "fin-\(speakerId)-\(Int((first.start * 100.0).rounded()))"
+            segments.append(MeetingSegment(
+                id: stableId,
+                speakerId: speakerId,
+                speakerLabel: speakerLabel,
+                start: max(0, first.start),
+                end: max(first.start, last.end),
+                text: text,
+                channel: channel,
+                isProvisional: true
+            ))
+            bucket.removeAll(keepingCapacity: true)
+        }
+
+        for w in sorted {
+            if let prev = bucket.last, let first = bucket.first,
+               (w.start - prev.end >= pauseSplitSeconds || w.end - first.start >= maxSegmentSeconds)
+            {
+                flush()
+            }
+            bucket.append(w)
+        }
+        flush()
+        return segments
+    }
+}
+
+// MARK: - Packed <= 14.8 s CoreML ASR Batcher (Q5)
+
+/// Packs consecutive short same-speaker turns into `<= 14.8 s` Core ML ASR buffers separated by
+/// `0.35 s` (`5600` zero samples @ 16 kHz) of digital silence, then remaps every returned word
+/// timestamp accurately back to its original turn and session timeline.
+enum MeetingASRBatchPacker {
+    static let defaultMaxBatchSeconds: Double = 14.8
+    static let defaultGapSeconds: Double = 0.35
+    static let defaultSampleRate: Int = 16_000
+
+    struct Turn: Sendable {
+        var turnIndex: Int
+        var origStart: Double
+        var audio: [Float]
+    }
+
+    struct Entry: Equatable, Sendable {
+        var packedStart: Double
+        var packedEnd: Double
+        var origStart: Double
+        var origDuration: Double
+        var turnIndex: Int
+    }
+
+    struct Batch: Sendable {
+        var audio: [Float]
+        var entries: [Entry]
+    }
+
+    /// Packs consecutive short turns (`<= maxBatchSeconds`) into combined buffers with `gapSeconds`
+    /// digital silence separators. Any single turn longer than `maxBatchSeconds` stays on the direct
+    /// single-turn path without extra padding.
+    static func pack(
+        turns: [Turn],
+        sampleRate: Int = defaultSampleRate,
+        maxBatchSeconds: Double = defaultMaxBatchSeconds,
+        gapSeconds: Double = defaultGapSeconds
+    ) -> [Batch] {
+        guard !turns.isEmpty, sampleRate > 0 else { return [] }
+        let sr = Double(sampleRate)
+        let maxBatchSamples = max(sampleRate, Int((maxBatchSeconds * sr).rounded(.down)))
+        let gapSamples = max(0, Int((gapSeconds * sr).rounded()))
+        let silence = gapSamples > 0 ? [Float](repeating: 0, count: gapSamples) : []
+
+        var batches: [Batch] = []
+        var curAudio: [Float] = []
+        var curEntries: [Entry] = []
+
+        func flushCurrent() {
+            guard !curEntries.isEmpty else { return }
+            batches.append(Batch(audio: curAudio, entries: curEntries))
+            curAudio = []
+            curEntries = []
+        }
+
+        for turn in turns where !turn.audio.isEmpty {
+            let dur = Double(turn.audio.count) / sr
+            // Direct path for turns longer than the Core ML 14.8 s window.
+            if turn.audio.count > maxBatchSamples {
+                flushCurrent()
+                let entry = Entry(
+                    packedStart: 0.0,
+                    packedEnd: dur,
+                    origStart: turn.origStart,
+                    origDuration: dur,
+                    turnIndex: turn.turnIndex
+                )
+                batches.append(Batch(audio: turn.audio, entries: [entry]))
+                continue
+            }
+
+            let needed = (curAudio.isEmpty ? 0 : gapSamples) + turn.audio.count
+            if !curEntries.isEmpty && curAudio.count + needed > maxBatchSamples {
+                flushCurrent()
+            }
+
+            if !curAudio.isEmpty && gapSamples > 0 {
+                curAudio.append(contentsOf: silence)
+            }
+            let packedStart = Double(curAudio.count) / sr
+            curAudio.append(contentsOf: turn.audio)
+            let packedEnd = Double(curAudio.count) / sr
+            curEntries.append(Entry(
+                packedStart: packedStart,
+                packedEnd: packedEnd,
+                origStart: turn.origStart,
+                origDuration: dur,
+                turnIndex: turn.turnIndex
+            ))
+        }
+        flushCurrent()
+        return batches
+    }
+
+    /// Remaps words transcribed from a packed batch back to each word's original turn index and
+    /// exact session-time `[start, end]` coordinates.
+    static func remapWords(
+        _ rawWords: [MeetingWord],
+        entries: [Entry]
+    ) -> [(turnIndex: Int, word: MeetingWord)] {
+        guard !rawWords.isEmpty, !entries.isEmpty else { return [] }
+        if entries.count == 1 {
+            let e = entries[0]
+            return rawWords.map { w in
+                var copy = w
+                copy.start = e.origStart + max(0.0, w.start)
+                copy.end = e.origStart + max(max(0.0, w.start), w.end)
+                return (e.turnIndex, copy)
+            }
+        }
+
+        var mapped: [(turnIndex: Int, word: MeetingWord)] = []
+        mapped.reserveCapacity(rawWords.count)
+        for w in rawWords {
+            let mid = 0.5 * (w.start + w.end)
+            var chosen = entries[0]
+            var bestDist = Double.greatestFiniteMagnitude
+            for e in entries {
+                if mid >= e.packedStart && mid <= e.packedEnd {
+                    chosen = e
+                    bestDist = 0
+                    break
+                }
+                let dist = mid < e.packedStart ? (e.packedStart - mid) : (mid - e.packedEnd)
+                if dist < bestDist {
+                    bestDist = dist
+                    chosen = e
+                }
+            }
+            let relStart = max(0.0, min(chosen.origDuration, w.start - chosen.packedStart))
+            let relEnd = max(relStart, min(chosen.origDuration, w.end - chosen.packedStart))
+            var copy = w
+            copy.start = chosen.origStart + relStart
+            copy.end = chosen.origStart + relEnd
+            mapped.append((chosen.turnIndex, copy))
+        }
+        return mapped
+    }
+}
+
 // MARK: - Diarization Output
 
 struct MeetingDiarizationOutput: Sendable {
@@ -106,6 +318,62 @@ final class MeetingWarmModelCache: @unchecked Sendable {
 enum MeetingDiarizerRunner {
     private static let sr = 16_000
 
+    /// `Nemotron3Config.offline` (`chunkLen: 340`) is a GPU batch profile that hits Core ML's ANE
+    /// compiler cliff (`> 192`), triggering a ~71 s `ANECompilerService` stall if loaded with
+    /// `.cpuAndNeuralEngine`. Always route `.offline` to `.cpuAndGPU` (or `.cpuOnly` if requested).
+    static func effectiveNemotronOfflineComputeUnits(for requested: MLComputeUnits) -> MLComputeUnits {
+        requested == .cpuOnly ? .cpuOnly : .cpuAndGPU
+    }
+
+    /// Computes a fast 10 ms-frame (`160` samples @ 16 kHz) energy speech mask padded by `±padSeconds`
+    /// (default ±1.0 s) using `vDSP_rmsqv`, matching `Nemotron3SilenceGatedStream`. Passing this to
+    /// `Nemotron3Diarizer.processComplete(_:speechMask:)` skips neural inference on silent chunks.
+    static func buildNemotronSpeechMask(
+        _ audio: [Float],
+        thresholdRMS: Float = 0.0045,
+        padSeconds: Double = 1.0,
+        frameSamples: Int = 160
+    ) -> [Bool] {
+        guard !audio.isEmpty, frameSamples > 0 else { return [] }
+        let frameCount = (audio.count + frameSamples - 1) / frameSamples
+        var raw = [Bool](repeating: false, count: frameCount)
+        audio.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for f in 0..<frameCount {
+                let offset = f * frameSamples
+                let len = min(frameSamples, audio.count - offset)
+                guard len > 0 else { continue }
+                var rms: Float = 0
+                vDSP_rmsqv(base.advanced(by: offset), 1, &rms, vDSP_Length(len))
+                if rms >= thresholdRMS {
+                    raw[f] = true
+                }
+            }
+        }
+        let padFrames = max(0, Int((padSeconds * Double(sr) / Double(frameSamples)).rounded()))
+        guard padFrames > 0 else { return raw }
+
+        // O(N) forward + backward dilation so ±1 s padding takes < 1 ms even on multi-hour audio.
+        var padded = raw
+        var rem = -1
+        for f in 0..<frameCount {
+            if raw[f] { rem = padFrames }
+            if rem >= 0 {
+                padded[f] = true
+                rem -= 1
+            }
+        }
+        rem = -1
+        for f in stride(from: frameCount - 1, through: 0, by: -1) {
+            if raw[f] { rem = padFrames }
+            if rem >= 0 {
+                padded[f] = true
+                rem -= 1
+            }
+        }
+        return padded
+    }
+
     static func run(
         engine: MeetingDiarizerID,
         audio: [Float],
@@ -147,12 +415,14 @@ enum MeetingDiarizerRunner {
         case .nemotron3Offline:
             progress?("Loading NVIDIA Nemotron 3 Diarizer…")
             let cfg = Nemotron3Config.offline
-            let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: computeUnits) {
-                try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+            let offlineUnits = effectiveNemotronOfflineComputeUnits(for: computeUnits)
+            let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: offlineUnits) {
+                try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: offlineUnits)
             }
             let diarizer = Nemotron3Diarizer(config: cfg, models: models)
             progress?("Diarizing speakers (Nemotron 3)…")
-            let (probs, frameCount) = try diarizer.processComplete(audio)
+            let speechMask = buildNemotronSpeechMask(audio)
+            let (probs, frameCount) = try diarizer.processComplete(audio, speechMask: speechMask)
             let dt = Double(cfg.outputFrameSeconds)
             let rawSegs = hysteresisSegments(
                 probabilities: probs, frameCount: frameCount, numSpeakers: cfg.numSpeakers,
@@ -367,15 +637,17 @@ enum MeetingDiarizerRunner {
 
         progress?("Loading NVIDIA Nemotron 3 + WeSpeaker diarizer…")
         let cfg = Nemotron3Config.offline
-        let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: computeUnits) {
-            try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: computeUnits)
+        let offlineUnits = effectiveNemotronOfflineComputeUnits(for: computeUnits)
+        let models = try await MeetingWarmModelCache.shared.nemotronModels(computeUnits: offlineUnits) {
+            try await Nemotron3Models.loadFromHuggingFace(config: cfg, computeUnits: offlineUnits)
         }
         let dt = Double(cfg.outputFrameSeconds)
 
         // Step 0: Fast single-pass offline probe (retains global speaker cache for <= 6 speakers).
         progress?("Diarizing speakers (Nemotron 3)…")
         let offlineDiarizer = Nemotron3Diarizer(config: cfg, models: models)
-        let (offProbs, offFrames) = try offlineDiarizer.processComplete(audio)
+        let speechMask = buildNemotronSpeechMask(audio)
+        let (offProbs, offFrames) = try offlineDiarizer.processComplete(audio, speechMask: speechMask)
         let offRaw = hysteresisSegments(
             probabilities: offProbs, frameCount: offFrames, numSpeakers: cfg.numSpeakers,
             frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.05)
@@ -456,7 +728,8 @@ enum MeetingDiarizerRunner {
 
             progress?("Diarizing window \(winIdx + 1) (\(MeetingFormatting.clock(coreStart))–\(MeetingFormatting.clock(coreEnd)))…")
             let diarizer = Nemotron3Diarizer(config: cfg, models: models)
-            let (probs, frames) = try diarizer.processComplete(slice)
+            let sliceMask = buildNemotronSpeechMask(slice)
+            let (probs, frames) = try diarizer.processComplete(slice, speechMask: sliceMask)
             let rawSegs = hysteresisSegments(
                 probabilities: probs, frameCount: frames, numSpeakers: cfg.numSpeakers,
                 frameSeconds: dt, onset: 0.35, offset: 0.22, minOn: 0.15, minOff: 0.25, pad: 0.0)
@@ -1672,7 +1945,8 @@ enum MeetingASRRunner {
         channel: MeetingChannel = .mixed,
         speakerId: String = "SPEAKER_00",
         computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        progress: (@Sendable (String) -> Void)? = nil
+        progress: (@Sendable (String) -> Void)? = nil,
+        onChunkWords: (@Sendable ([MeetingWord]) -> Void)? = nil
     ) async throws -> (words: [MeetingWord], processingSeconds: Double) {
         let t0 = Date()
         guard !audio.isEmpty else { return ([], 0) }
@@ -1681,7 +1955,8 @@ enum MeetingASRRunner {
         case .fluidPro, .parakeetV3, .parakeetUltra, .parakeetV2:
             let manager = try await loadTDTManager(engine: engine, computeUnits: computeUnits, progress: progress)
             let allWords = try await transcribeTDT(
-                audio: audio, manager: manager, channel: channel, speakerId: speakerId, progress: progress)
+                audio: audio, manager: manager, channel: channel, speakerId: speakerId,
+                progress: progress, onChunkWords: onChunkWords)
             return (allWords, Date().timeIntervalSince(t0))
 
         case .nemotronLite:
@@ -1834,7 +2109,8 @@ enum MeetingASRRunner {
         manager: AsrManager,
         channel: MeetingChannel,
         speakerId: String,
-        progress: (@Sendable (String) -> Void)? = nil
+        progress: (@Sendable (String) -> Void)? = nil,
+        onChunkWords: (@Sendable ([MeetingWord]) -> Void)? = nil
     ) async throws -> [MeetingWord] {
         guard !audio.isEmpty else { return [] }
         let chunks = splitAtQuietValleys(audio, maxChunkSeconds: 28.0, searchSeconds: 6.0)
@@ -1855,6 +2131,9 @@ enum MeetingASRRunner {
                 chunkDuration: Double(chunk.samples.count) / Double(sr),
                 channel: channel, speakerId: speakerId)
             allWords.append(contentsOf: chunkWords)
+            if !chunkWords.isEmpty {
+                onChunkWords?(chunkWords)
+            }
         }
         return allWords
     }
@@ -2052,47 +2331,79 @@ enum MeetingFinalizer {
         }
         let duration = Double(samples.count) / 16_000.0
 
-        let diarization = try await MeetingDiarizerRunner.run(
-            engine: options.diarizerEngine, audio: samples, audioFileURL: audioSourceURL,
-            computeUnits: options.computeUnits, progress: progress)
-
-        let attrStart = Date()
+        let diarization: MeetingDiarizationOutput
+        let attrStart: Date
         var actualEngine = options.asrEngine
         let asrSeconds: Double
         let rawAttributedWords: [MeetingWord]
 
-        if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual {
-            let units = MeetingASRRunner.buildMultilingualSpeechUnits(audio: samples, matrix: diarization.matrix)
-            if let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
-                audioURL: audioSourceURL, units: units, matrix: diarization.matrix,
-                channel: .mixed, attributionConfig: options.attributionConfig, progress: progress)
-            {
-                actualEngine = .mlxQwen3ASR
-                asrSeconds = mlxRes.processingSeconds
-                rawAttributedWords = mlxRes.words
+        let canOverlapASRAndDiarization =
+            options.asrEngine != .mlxQwen3ASR
+            && options.languageMode != .multilingual
+            && options.strategy != "turn-transcribe"
+            && options.asrEngine.isNativeCoreML
+
+        if canOverlapASRAndDiarization {
+            // M3: Overlap GPU Nemotron3 diarization with ANE FluidPro ASR concurrently.
+            let chunkProgress = progress
+            async let diarTask = MeetingDiarizerRunner.run(
+                engine: options.diarizerEngine, audio: samples, audioFileURL: audioSourceURL,
+                computeUnits: options.computeUnits, progress: progress)
+            async let asrTask = MeetingASRRunner.transcribeLongForm(
+                engine: options.asrEngine, audio: samples, channel: .mixed,
+                computeUnits: options.computeUnits, progress: progress,
+                onChunkWords: { words in
+                    let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
+                        from: words, speakerId: "SPEAKER_00", speakerLabel: "Speaker", channel: .mixed)
+                    if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
+                        chunkProgress?(line)
+                    }
+                })
+            let (diarRes, asrRes) = try await (diarTask, asrTask)
+            diarization = diarRes
+            attrStart = Date()
+            asrSeconds = asrRes.processingSeconds
+            rawAttributedWords = MeetingSpeakerAttribution.attribute(
+                words: asrRes.words, matrix: diarization.matrix, config: options.attributionConfig)
+        } else {
+            diarization = try await MeetingDiarizerRunner.run(
+                engine: options.diarizerEngine, audio: samples, audioFileURL: audioSourceURL,
+                computeUnits: options.computeUnits, progress: progress)
+            attrStart = Date()
+
+            if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual {
+                let units = MeetingASRRunner.buildMultilingualSpeechUnits(audio: samples, matrix: diarization.matrix)
+                if let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
+                    audioURL: audioSourceURL, units: units, matrix: diarization.matrix,
+                    channel: .mixed, attributionConfig: options.attributionConfig, progress: progress)
+                {
+                    actualEngine = .mlxQwen3ASR
+                    asrSeconds = mlxRes.processingSeconds
+                    rawAttributedWords = mlxRes.words
+                } else {
+                    Log.info("meeting: MLX multilingual worker unavailable; falling back to \(MeetingASREngineID.fluidPro.rawValue)")
+                    actualEngine = .fluidPro
+                    let res = try await MeetingASRRunner.transcribeLongForm(
+                        engine: .fluidPro, audio: samples, channel: .mixed,
+                        computeUnits: options.computeUnits, progress: progress)
+                    asrSeconds = res.processingSeconds
+                    rawAttributedWords = MeetingSpeakerAttribution.attribute(
+                        words: res.words, matrix: diarization.matrix, config: options.attributionConfig)
+                }
+            } else if options.strategy == "turn-transcribe" {
+                let res = try await MeetingASRRunner.transcribeByDiarizedTurns(
+                    engine: options.asrEngine, audio: samples, turns: diarization.segments,
+                    computeUnits: options.computeUnits, progress: progress)
+                asrSeconds = res.processingSeconds
+                rawAttributedWords = res.words
             } else {
-                Log.info("meeting: MLX multilingual worker unavailable; falling back to \(MeetingASREngineID.fluidPro.rawValue)")
-                actualEngine = .fluidPro
                 let res = try await MeetingASRRunner.transcribeLongForm(
-                    engine: .fluidPro, audio: samples, channel: .mixed,
+                    engine: options.asrEngine, audio: samples, channel: .mixed,
                     computeUnits: options.computeUnits, progress: progress)
                 asrSeconds = res.processingSeconds
                 rawAttributedWords = MeetingSpeakerAttribution.attribute(
                     words: res.words, matrix: diarization.matrix, config: options.attributionConfig)
             }
-        } else if options.strategy == "turn-transcribe" {
-            let res = try await MeetingASRRunner.transcribeByDiarizedTurns(
-                engine: options.asrEngine, audio: samples, turns: diarization.segments,
-                computeUnits: options.computeUnits, progress: progress)
-            asrSeconds = res.processingSeconds
-            rawAttributedWords = res.words
-        } else {
-            let res = try await MeetingASRRunner.transcribeLongForm(
-                engine: options.asrEngine, audio: samples, channel: .mixed,
-                computeUnits: options.computeUnits, progress: progress)
-            asrSeconds = res.processingSeconds
-            rawAttributedWords = MeetingSpeakerAttribution.attribute(
-                words: res.words, matrix: diarization.matrix, config: options.attributionConfig)
         }
 
         // Exclude private hold-to-talk dictation / TTS spans in room mode as well as dual-channel.
@@ -2211,31 +2522,67 @@ enum MeetingFinalizer {
         var actualEngine = options.asrEngine
 
         if MeetingASRRunner.hasSpeechEnergy(sysSamples) {
-            diarization = try await MeetingDiarizerRunner.run(
-                engine: options.diarizerEngine, audio: sysSamples, audioFileURL: sysSourceURL,
-                computeUnits: options.computeUnits, progress: progress)
+            if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual {
+                diarization = try await MeetingDiarizerRunner.run(
+                    engine: options.diarizerEngine, audio: sysSamples, audioFileURL: sysSourceURL,
+                    computeUnits: options.computeUnits, progress: progress)
 
-            if options.asrEngine == .mlxQwen3ASR || options.languageMode == .multilingual,
-               let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
-                audioURL: sysSourceURL,
-                units: MeetingASRRunner.buildMultilingualSpeechUnits(audio: sysSamples, matrix: diarization.matrix),
-                matrix: diarization.matrix, channel: .system,
-                attributionConfig: options.attributionConfig, progress: progress)
-            {
-                actualEngine = .mlxQwen3ASR
-                remoteASRSec = mlxRes.processingSeconds
-                remoteAttributed = mlxRes.words.map { w in
-                    var copy = w
-                    copy.start = sysMapper.sessionTime(forNominalSeconds: w.start)
-                    copy.end = sysMapper.sessionTime(forNominalSeconds: w.end)
-                    return copy
+                if let mlxRes = try? MeetingASRRunner.transcribeWithMLXWorker(
+                    audioURL: sysSourceURL,
+                    units: MeetingASRRunner.buildMultilingualSpeechUnits(audio: sysSamples, matrix: diarization.matrix),
+                    matrix: diarization.matrix, channel: .system,
+                    attributionConfig: options.attributionConfig, progress: progress)
+                {
+                    actualEngine = .mlxQwen3ASR
+                    remoteASRSec = mlxRes.processingSeconds
+                    remoteAttributed = mlxRes.words.map { w in
+                        var copy = w
+                        copy.start = sysMapper.sessionTime(forNominalSeconds: w.start)
+                        copy.end = sysMapper.sessionTime(forNominalSeconds: w.end)
+                        return copy
+                    }
+                } else {
+                    let coreEngine: MeetingASREngineID = .fluidPro
+                    actualEngine = coreEngine
+                    let res = try await MeetingASRRunner.transcribeLongForm(
+                        engine: coreEngine, audio: sysSamples, channel: .system,
+                        computeUnits: options.computeUnits, progress: progress)
+                    remoteASRSec = res.processingSeconds
+                    let mapped = res.words.map { w -> MeetingWord in
+                        var copy = w
+                        copy.start = sysMapper.sessionTime(forNominalSeconds: w.start)
+                        copy.end = sysMapper.sessionTime(forNominalSeconds: w.end)
+                        return copy
+                    }
+                    remoteAttributed = MeetingSpeakerAttribution.attribute(
+                        words: mapped, matrix: diarization.matrix, config: options.attributionConfig)
                 }
             } else {
+                // M3: Overlap GPU Nemotron3 diarization with ANE FluidPro ASR concurrently on the system track.
                 let coreEngine: MeetingASREngineID = options.asrEngine.isNativeCoreML ? options.asrEngine : .fluidPro
                 actualEngine = coreEngine
-                let res = try await MeetingASRRunner.transcribeLongForm(
-                    engine: coreEngine, audio: sysSamples, channel: .system,
+                let chunkProgress = progress
+                async let diarTask = MeetingDiarizerRunner.run(
+                    engine: options.diarizerEngine, audio: sysSamples, audioFileURL: sysSourceURL,
                     computeUnits: options.computeUnits, progress: progress)
+                async let asrTask = MeetingASRRunner.transcribeLongForm(
+                    engine: coreEngine, audio: sysSamples, channel: .system,
+                    computeUnits: options.computeUnits, progress: progress,
+                    onChunkWords: { words in
+                        let mappedChunk = words.map { w -> MeetingWord in
+                            var c = w
+                            c.start = sysMapper.sessionTime(forNominalSeconds: w.start)
+                            c.end = sysMapper.sessionTime(forNominalSeconds: w.end)
+                            return c
+                        }
+                        let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
+                            from: mappedChunk, speakerId: "SPEAKER_00", speakerLabel: "Remote speaker", channel: .system)
+                        if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
+                            chunkProgress?(line)
+                        }
+                    })
+                let (diarRes, res) = try await (diarTask, asrTask)
+                diarization = diarRes
                 remoteASRSec = res.processingSeconds
                 let mapped = res.words.map { w -> MeetingWord in
                     var copy = w
@@ -2297,28 +2644,51 @@ enum MeetingFinalizer {
                     ? try await MeetingASRRunner.loadTDTManager(engine: coreEngine, computeUnits: options.computeUnits, progress: progress)
                     : nil
                 let tMicStart = Date()
-                for region in gate.localSpeechRegions {
+                // Q5: Pack consecutive short local turns into <= 14.8 s Core ML ASR batches separated
+                // by 0.35 s digital silence instead of running dozens of individually padded 15 s passes.
+                var turns: [MeetingASRBatchPacker.Turn] = []
+                turns.reserveCapacity(gate.localSpeechRegions.count)
+                for (idx, region) in gate.localSpeechRegions.enumerated() {
                     let s0 = max(0, Int(region.startSeconds * 16_000.0))
                     let s1 = min(micSamples.count, Int(region.endSeconds * 16_000.0))
                     guard s1 > s0 else { continue }
-                    let slice = Array(micSamples[s0..<s1])
-                    let regionWords: [MeetingWord]
+                    turns.append(MeetingASRBatchPacker.Turn(
+                        turnIndex: idx,
+                        origStart: region.startSeconds,
+                        audio: Array(micSamples[s0..<s1])
+                    ))
+                }
+                let packedBatches = MeetingASRBatchPacker.pack(turns: turns)
+                for batch in packedBatches {
+                    let batchWords: [MeetingWord]
                     if let sharedTDTManager {
-                        regionWords = try await MeetingASRRunner.transcribeTDT(
-                            audio: slice, manager: sharedTDTManager, channel: .mic, speakerId: "YOU")
+                        batchWords = try await MeetingASRRunner.transcribeTDT(
+                            audio: batch.audio, manager: sharedTDTManager, channel: .mic, speakerId: "YOU")
                     } else {
                         let res = try await MeetingASRRunner.transcribeLongForm(
-                            engine: coreEngine, audio: slice, channel: .mic, speakerId: "YOU",
+                            engine: coreEngine, audio: batch.audio, channel: .mic, speakerId: "YOU",
                             computeUnits: options.computeUnits)
-                        regionWords = res.words
+                        batchWords = res.words
                     }
-                    for w in regionWords {
+                    let remapped = MeetingASRBatchPacker.remapWords(batchWords, entries: batch.entries)
+                    var emittedBatchWords: [MeetingWord] = []
+                    emittedBatchWords.reserveCapacity(remapped.count)
+                    for (_, w) in remapped {
                         var copy = w
-                        copy.start = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.start)
-                        copy.end = micMapper.sessionTime(forNominalSeconds: region.startSeconds + w.end)
+                        copy.start = micMapper.sessionTime(forNominalSeconds: w.start)
+                        copy.end = micMapper.sessionTime(forNominalSeconds: w.end)
                         copy.speakerId = "YOU"
                         copy.channel = .mic
                         micWords.append(copy)
+                        emittedBatchWords.append(copy)
+                    }
+                    // M2: Stream completed local turns into the finalizing view immediately.
+                    if !emittedBatchWords.isEmpty {
+                        let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
+                            from: emittedBatchWords, speakerId: "YOU", speakerLabel: "You", channel: .mic)
+                        if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
+                            progress?(line)
+                        }
                     }
                 }
                 micASRSec += Date().timeIntervalSince(tMicStart)
@@ -2501,48 +2871,6 @@ enum MeetingFinalizer {
             MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
         }
 
-        // Detect non-voice background/reaction sound events via local Core ML CED-Tiny (AudioSet-527).
-        if MeetingSoundEventDetector.shared.isAvailable {
-            progress?("Tagging background sounds & audio events…")
-            let micMapper = MeetingTimelineMapper(anchors: micAnchors)
-            let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
-            if doc.captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
-                doc.soundEvents = MeetingSoundEventDetector.shared.detectDualChannel(
-                    micSamples: micSamples,
-                    sysSamples: sysSamples,
-                    micMapper: micMapper,
-                    sysMapper: sysMapper,
-                    excludedSpans: dictationSpans
-                )
-            } else if !micSamples.isEmpty {
-                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
-                    samples16k: micSamples,
-                    channel: .mic,
-                    mapper: micMapper,
-                    excludedSpans: dictationSpans
-                )
-            } else if !sysSamples.isEmpty {
-                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
-                    samples16k: sysSamples,
-                    channel: .system,
-                    mapper: sysMapper
-                )
-            }
-        }
-
-        // Optional SenseVoice mood tags for the timeline's Mood ribbon (after the transcript exists,
-        // so a missing or failing model can never cost the user their transcript).
-        if resolvedOpts.emotionTagging && !doc.segments.isEmpty {
-            if MeetingEmotionAnalyzer.isModelCached {
-                progress?("Reading the room…")
-                doc.segments = await MeetingEmotionAnalyzer.shared.annotate(
-                    segments: doc.segments, mic: procMic, sys: procSys, progress: progress)
-                doc.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
-            } else {
-                Log.info("meeting-emotion: SenseVoice model not downloaded; skipping mood tags")
-            }
-        }
-
         // Auto-match speakers against voiceprints enrolled from earlier meetings (never overriding
         // "You", explicit per-meeting renames, or "mark as unknown" decisions from manifest.jsonl).
         // Clear matches are labeled; unsure ones carry the assumed name plus a `?` suggestion.
@@ -2585,7 +2913,60 @@ enum MeetingFinalizer {
             if let r = speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
 
+        // Q6: Publish the full speaker-labeled transcript immediately before secondary post-processing
+        // (CED-Tiny sound tagging, SenseVoice emotion tagging, and compact AAC archival) so the UI
+        // renders the complete transcript with minimal TTFT.
         try MeetingStore.saveTranscript(doc, in: sessionDir)
+        progress?(MeetingFinalizeProgressProtocol.transcriptReadyMarker)
+
+        var enriched = false
+        // Detect non-voice background/reaction sound events via local Core ML CED-Tiny (AudioSet-527).
+        if MeetingSoundEventDetector.shared.isAvailable {
+            progress?("Tagging background sounds & audio events…")
+            let micMapper = MeetingTimelineMapper(anchors: micAnchors)
+            let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
+            if doc.captureMode == .dualChannel && !micSamples.isEmpty && sysHasSpeech {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detectDualChannel(
+                    micSamples: micSamples,
+                    sysSamples: sysSamples,
+                    micMapper: micMapper,
+                    sysMapper: sysMapper,
+                    excludedSpans: dictationSpans
+                )
+            } else if !micSamples.isEmpty {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
+                    samples16k: micSamples,
+                    channel: .mic,
+                    mapper: micMapper,
+                    excludedSpans: dictationSpans
+                )
+            } else if !sysSamples.isEmpty {
+                doc.soundEvents = MeetingSoundEventDetector.shared.detect(
+                    samples16k: sysSamples,
+                    channel: .system,
+                    mapper: sysMapper
+                )
+            }
+            if !doc.soundEvents.isEmpty { enriched = true }
+        }
+
+        // Optional SenseVoice mood tags for the timeline's Mood ribbon (after the transcript exists,
+        // so a missing or failing model can never cost the user their transcript).
+        if resolvedOpts.emotionTagging && !doc.segments.isEmpty {
+            if MeetingEmotionAnalyzer.isModelCached {
+                progress?("Reading the room…")
+                doc.segments = await MeetingEmotionAnalyzer.shared.annotate(
+                    segments: doc.segments, mic: procMic, sys: procSys, progress: progress)
+                doc.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
+                enriched = true
+            } else {
+                Log.info("meeting-emotion: SenseVoice model not downloaded; skipping mood tags")
+            }
+        }
+
+        if enriched {
+            try MeetingStore.saveTranscript(doc, in: sessionDir)
+        }
         if !MeetingStore.isEmptySession(doc, in: sessionDir) {
             progress?("Compressing & archiving meeting audio…")
             MeetingStorageTier.archiveToCompactTier(
@@ -2604,7 +2985,7 @@ enum MeetingFinalizer {
         if !MeetingModelsSetup.isNemotronDiarizerCached {
             progress?("Downloading NVIDIA Nemotron 3 diarizer…")
             _ = try await Nemotron3Models.loadFromHuggingFace(
-                config: .offline, computeUnits: .cpuAndNeuralEngine)
+                config: .offline, computeUnits: .cpuAndGPU)
         }
         if !MeetingModelsSetup.isWeSpeakerCached {
             progress?("Downloading WeSpeaker voiceprint embedder…")

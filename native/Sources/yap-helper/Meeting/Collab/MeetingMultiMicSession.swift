@@ -344,11 +344,14 @@ extension MeetingMultiMicFusion {
     static func writePlaybackAudio(in sessionDir: URL, config: Config = .default) -> URL? {
         guard var layout = MeetingCollabSessionLayout.load(sessionDir: sessionDir) else { return nil }
         layout.refineDeviceLags()
-        guard let grid = makeGrid(tracks: layout.roomTracks + layout.systemTracks, config: config) else { return nil }
+        let compacted = compactDeadGaps(
+            room: layout.roomTracks, system: layout.systemTracks,
+            exclusions: layout.exclusions, pauseEvents: layout.pauseEvents, config: config)
+        guard let grid = makeGrid(tracks: compacted.room + compacted.system, config: config) else { return nil }
         let analysis = analyze(
-            room: layout.roomTracks, system: layout.systemTracks, grid: grid,
-            exclusions: layout.exclusions, config: config)
-        return writePlaybackAudio(in: sessionDir, room: layout.roomTracks, system: layout.systemTracks, analysis: analysis, config: config)
+            room: compacted.room, system: compacted.system, grid: grid,
+            exclusions: compacted.exclusions, config: config)
+        return writePlaybackAudio(in: sessionDir, room: compacted.room, system: compacted.system, analysis: analysis, config: config)
     }
 
     @discardableResult
@@ -359,7 +362,9 @@ extension MeetingMultiMicFusion {
         analysis: Analysis,
         config: Config = .default
     ) -> URL? {
-        guard let writer = MeetingPlaybackAudioWriter(sessionDir: sessionDir, sampleRate: config.sampleRate) else { return nil }
+        guard let writer = MeetingPlaybackAudioWriter(
+            sessionDir: sessionDir, sampleRate: config.sampleRate, expectedTotalFrames: analysis.grid.totalSamples
+        ) else { return nil }
         do {
             try renderPlaybackMix(room: room, system: system, analysis: analysis, config: config) { block in
                 try writer.append(block)
@@ -401,49 +406,61 @@ extension MeetingFinalizer {
         let asrProvider: MeetingASRProvider = asr ?? MeetingASRRunnerProvider(engine: options.asrEngine, computeUnits: options.computeUnits)
         let embedProvider: MeetingEmbeddingProvider? = embedder ?? (useDefaultProviders ? MeetingWeSpeakerEmbeddingProvider() : nil)
         let diarizeProvider: MeetingDiarizationProvider? = diarizer
-            ?? (useDefaultProviders ? MeetingDiarizerRunnerProvider(engine: options.diarizerEngine, computeUnits: options.computeUnits) : nil)
+            ?? (useDefaultProviders ? MeetingDiarizerRunnerProvider(engine: options.diarizerEngine, computeUnits: options.computeUnits, progress: progress) : nil)
 
         let voiceRoot = voiceprintRoot ?? sessionDir.deletingLastPathComponent()
         let entries = SpeakerVoiceprintStore.load(root: voiceRoot)
         let participants = layout.participants(voiceprintEntries: entries)
 
+        // Q4: Collapse > 60 s dead gaps where zero tracks captured audio so joining a 4-hour room
+        // briefly with partial backfill never allocates a 4-hour empty master grid.
+        let compacted = MeetingMultiMicFusion.compactDeadGaps(
+            room: layout.roomTracks, system: layout.systemTracks,
+            exclusions: layout.exclusions, pauseEvents: layout.pauseEvents, config: fusionConfig)
+        let roomTracks = compacted.room
+        let systemTracks = compacted.system
+        if compacted.collapsedSeconds > 0 {
+            Log.info(String(format: "meeting collab: collapsed %.1f s of empty dead gap(s) across all tracks", compacted.collapsedSeconds))
+        }
+
         var doc = MeetingTranscriptDocument(
             id: layout.sessionID, title: layout.title, createdAt: layout.createdAt, endedAt: layout.endedAt,
-            status: .completed, captureMode: layout.systemTracks.isEmpty ? .singleMic : .dualChannel,
-            languageMode: layout.languageMode, pauseEvents: layout.pauseEvents, collab: layout.collab)
+            status: .completed, captureMode: systemTracks.isEmpty ? .singleMic : .dualChannel,
+            languageMode: layout.languageMode, pauseEvents: compacted.pauseEvents, collab: layout.collab)
 
-        guard let grid = MeetingMultiMicFusion.makeGrid(tracks: layout.roomTracks + layout.systemTracks, config: fusionConfig) else {
+        guard let grid = MeetingMultiMicFusion.makeGrid(tracks: roomTracks + systemTracks, config: fusionConfig) else {
             try MeetingStore.saveTranscript(doc, in: sessionDir)
             return doc
         }
         // Any pause still open when recording ended excludes audio through the end of the grid.
-        var allExclusions = layout.exclusions
+        var allExclusions = compacted.exclusions
         let gridEnd = grid.originSeconds + grid.durationSeconds
-        for ev in layout.pauseEvents where ev.resumedAtSessionSeconds == nil {
+        for ev in compacted.pauseEvents where ev.resumedAtSessionSeconds == nil {
             if gridEnd > ev.pausedAtSessionSeconds {
                 allExclusions.append(.init(trackIds: nil, startSeconds: ev.pausedAtSessionSeconds, endSeconds: gridEnd))
             }
         }
         progress?("Analyzing room mics & call audio…")
         let analysis = MeetingMultiMicFusion.analyze(
-            room: layout.roomTracks, system: layout.systemTracks, grid: grid,
+            room: roomTracks, system: systemTracks, grid: grid,
             exclusions: allExclusions, config: fusionConfig)
         let result = try await MeetingMultiMicFusion.transcribe(
-            room: layout.roomTracks, system: layout.systemTracks, analysis: analysis,
+            room: roomTracks, system: systemTracks, analysis: analysis,
             participants: participants, exclusions: allExclusions,
             asr: asrProvider, embedder: embedProvider, diarizer: diarizeProvider,
             config: fusionConfig, progress: progress)
 
-        // Transcript time 0 = earliest audio captured anywhere in the room, so the playback file
-        // and the words share one clock (pre-origin peer audio is shifted, never dropped).
-        let shift = min(0, grid.originSeconds)
+        // Transcript time 0 = start of playback file (`grid.originSeconds`), so playback and words
+        // share one clock (pre-origin peer audio is shifted, and trimmed > 60 s leading dead silence
+        // shifts cleanly to 0 as well).
+        let shift = grid.originSeconds
         let words = result.words.map { w -> MeetingTimedWord in
             var c = w
             c.start -= shift
             c.end -= shift
             return c
         }
-        doc.pauseEvents = layout.pauseEvents.map { ev in
+        doc.pauseEvents = compacted.pauseEvents.map { ev in
             var c = ev
             c.pausedAtSessionSeconds = max(0, ev.pausedAtSessionSeconds - shift)
             if let endSec = ev.resumedAtSessionSeconds {
@@ -499,10 +516,13 @@ extension MeetingFinalizer {
 
         try MeetingStore.saveTranscript(doc, in: sessionDir)
         MeetingStore.saveSpeakerEmbeddings(result.speakerEmbeddings, in: sessionDir)
+        // Q6: Notify UI immediately that the full speaker-labeled transcript is on disk while
+        // the room audio mix (`audio.m4a` + `waveform.json`) and WAV cleanup complete.
+        progress?(MeetingFinalizeProgressProtocol.transcriptReadyMarker)
         if !doc.segments.isEmpty || analysis.room.contains(where: { !$0.regions.isEmpty }) {
             progress?("Saving room audio mix…")
             MeetingMultiMicFusion.writePlaybackAudio(
-                in: sessionDir, room: layout.roomTracks, system: layout.systemTracks,
+                in: sessionDir, room: roomTracks, system: systemTracks,
                 analysis: analysis, config: fusionConfig)
             MeetingStorageTier.archiveCollabToCompactTier(
                 in: sessionDir,

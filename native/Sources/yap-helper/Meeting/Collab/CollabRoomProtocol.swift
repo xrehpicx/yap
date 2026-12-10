@@ -224,6 +224,16 @@ struct LiveSegmentBroadcast: Codable, Equatable, Sendable {
     var segment: MeetingSegment
 }
 
+/// M1: Host → newcomer catch-up snapshot of accumulated `live.jsonl` segments sent immediately
+/// on join so a late joiner sees full meeting context in < 0.5 s instead of a blank spinner.
+/// Additive: older Macs without this case ignore it cleanly (`CollabRoomWire.decode` drops it).
+struct LiveTranscriptCatchUp: Codable, Equatable, Sendable {
+    var roomId: String
+    /// Host session seconds when this catch-up snapshot was emitted.
+    var hostSessionSeconds: Double
+    var segments: [MeetingSegment]
+}
+
 struct CollabChunkAck: Codable, Equatable, Sendable {
     /// Whose track this acknowledges (the sender of the PCM).
     var deviceId: String
@@ -347,6 +357,8 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
     case relayTelemetry(Data)
     case activeMic(deviceId: String?)
     case liveSegment(LiveSegmentBroadcast)
+    /// M1: Instant host live-transcript catch-up snapshot on join. Additive & backwards-compatible.
+    case liveTranscriptCatchUp(LiveTranscriptCatchUp)
     case voiceCard(deviceId: String, card: VoiceprintSyncCard)
     case roomPause(CollabRoomPauseState)
     case hostVisibilityQuery(hostDeviceId: String, hostEpoch: UInt64)
@@ -380,6 +392,7 @@ enum CollabRoomMessage: Codable, Equatable, Sendable {
         case .relayTelemetry: return "relayTelemetry"
         case .activeMic: return "activeMic"
         case .liveSegment: return "liveSegment"
+        case .liveTranscriptCatchUp: return "liveTranscriptCatchUp"
         case .voiceCard: return "voiceCard"
         case .roomPause: return "roomPause"
         case .hostVisibilityQuery: return "hostVisibilityQuery"

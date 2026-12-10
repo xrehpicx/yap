@@ -659,6 +659,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.refresh()
         }
         collab.onRoomLiveSegment = { [weak self] segment in self?.meetingController.appendRoomCaption(segment) }
+        collab.onRoomLiveTranscriptCatchUp = { [weak self] segments in
+            guard let self else { return }
+            self.meetingController.mergeRoomCatchUpSegments(segments)
+            if let activeId = self.meetingController.activeSessionID,
+               self.store?.selectedMeetingId == activeId
+            {
+                self.store?.appendFinalizingLiveSegments(segments, for: activeId)
+            }
+        }
         collab.onRoomSpeakersSynced = { [weak self] _ in self?.store?.reloadMeetings() }
         collab.onRoomEnded = { [weak self] _ in
             guard let self, self.meetingController.isRecording else { return }
@@ -3286,6 +3295,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self.updateStatusItems()
             self.restoreMeetingHUDIfNeeded()
+        }
+        meetingController.onTranscriptReady = { [weak self] sessionId, doc in
+            guard let self else { return }
+            if self.store?.selectedMeetingId == sessionId {
+                self.store?.applyEarlyFinalizedTranscript(doc)
+            }
+            self.store?.reloadMeetings()
+        }
+        meetingController.onFinalizationPartialSegments = { [weak self] sessionId, segments in
+            guard let self else { return }
+            self.store?.appendFinalizingLiveSegments(segments, for: sessionId)
         }
         meetingController.onSessionFinalized = { [weak self] doc, reason in
             guard let self else { return }
