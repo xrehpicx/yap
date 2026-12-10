@@ -31,6 +31,27 @@ actor SpeechRewriter {
         + "Never output markdown, backticks, bullets, raw URLs, or code blocks—translate code, paths, or links briefly into plain speech. "
         + "Spell out arrows, units, and versions naturally. Output ONLY the spoken sentences."
 
+    /// Optional expressive markup instructions for TTS engines that understand inline tags or
+    /// per-sentence emotions.
+    enum ExpressiveStyle: Equatable, Sendable {
+        case none
+        /// Chatterbox Nano: sprinkle tasteful inline paralinguistic tags (`[chuckle]`, `[sigh]`, `[laugh]`).
+        case paralinguisticTags
+        /// NeuTTS-2E: prefix sentences whose tone clearly shifts with `[happy]`, `[surprised]`, `[sad]`, `[angry]`, or `[neutral]`.
+        case sentenceEmotions
+
+        var promptSuffix: String {
+            switch self {
+            case .none:
+                return ""
+            case .paralinguisticTags:
+                return " Where genuinely natural for conversational delivery, you may sparingly include inline sound tags like [chuckle], [sigh], or [laugh] (at most once every few sentences; never overuse them)."
+            case .sentenceEmotions:
+                return " Prefix each sentence with an emotion tag in brackets choosing from [neutral], [happy], [surprised], [sad], or [angry] to match the tone naturally."
+            }
+        }
+    }
+
     /// Which engine process serves requests.
     enum Backend: Equatable, Sendable {
         case mlx(model: LocalLLMModelChoice, binary: URL)
@@ -484,10 +505,14 @@ actor SpeechRewriter {
 
     /// Streams rewritten spoken text tokens over SSE, chunking longer text into independent sections so
     /// playback starts immediately on section 1 without summarizing away later details.
-    func streamRewrite(_ input: String) -> AsyncThrowingStream<String, Error> {
+    func streamRewrite(
+        _ input: String,
+        expressiveStyle: ExpressiveStyle = .none
+    ) -> AsyncThrowingStream<String, Error> {
         let ready = serverReady
         let port = serverPort
         let backend = runningBackend
+        let prompt = Self.systemPrompt + expressiveStyle.promptSuffix
         return AsyncThrowingStream { continuation in
             let task = Task {
                 guard ready, port != 0,
@@ -513,7 +538,7 @@ actor SpeechRewriter {
                         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                         let body = Self.requestBody(
                             messages: [
-                                ["role": "system", "content": Self.systemPrompt],
+                                ["role": "system", "content": prompt],
                                 ["role": "user", "content": chunk],
                             ],
                             maxTokens: maxTokens, temperature: 0.1, stream: true, backend: backend)

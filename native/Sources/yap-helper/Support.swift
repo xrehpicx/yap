@@ -238,6 +238,10 @@ struct Config: Codable, Equatable {
     var meetingNoteHotkey: String? = "double:right_command"
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
+    /// Opt-in mood-tuned background music for long Read Aloud narrations (>20 s). Off by default.
+    var narrationMusic = false
+    /// Perceived background music loudness relative to voice: "subtle" (-17.5 dB), "balanced" (-13.5 dB), or "present" (-10.5 dB).
+    var narrationMusicLevel: String = NarrationMusicLevel.balanced.rawValue
     /// Read-aloud TTS engine: "phonon" (default, ~10 ms first audio), "neutts", "supertonic3", or "chatterbox".
     var ttsEngine = TTSEngineID.default.rawValue
     /// NeuTTS-2E emotion ("neutral", "happy", "sad", "angry", "surprised", "fearful", "disgusted").
@@ -360,6 +364,10 @@ struct Config: Codable, Equatable {
         meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
+        narrationMusic = decode(Bool.self, forKey: .narrationMusic, default: narrationMusic)
+        narrationMusicLevel = NarrationMusicLevel(
+            configValue: decode(String.self, forKey: .narrationMusicLevel, default: narrationMusicLevel)
+        ).rawValue
         ttsEngine = decode(String.self, forKey: .ttsEngine, default: ttsEngine)
         ttsEmotion = decode(String?.self, forKey: .ttsEmotion, default: nil)
         ttsSpeaker = decode(String?.self, forKey: .ttsSpeaker, default: nil)

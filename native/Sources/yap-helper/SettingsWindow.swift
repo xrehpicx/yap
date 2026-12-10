@@ -4854,10 +4854,12 @@ private struct SettingsView: View {
                     store.updateConfig { cfg in
                         cfg.ttsEngine = engine.rawValue
                         if !engine.supportsEmotion { cfg.ttsEmotion = nil }
-                        if let spk = cfg.ttsSpeaker, !engine.speakers.isEmpty, !engine.speakers.contains(spk.lowercased()) {
-                            cfg.ttsSpeaker = engine.defaultSpeaker
-                        } else if engine.speakers.isEmpty {
+                        if engine.speakers.isEmpty {
                             cfg.ttsSpeaker = nil
+                        } else if let canonical = engine.canonicalSpeaker(cfg.ttsSpeaker) {
+                            cfg.ttsSpeaker = canonical
+                        } else if cfg.ttsSpeaker != nil {
+                            cfg.ttsSpeaker = engine.defaultSpeaker
                         }
                         if let lang = cfg.ttsLanguage, !engine.languages.contains(lang.lowercased()) {
                             cfg.ttsLanguage = engine.languages.first
@@ -4893,13 +4895,17 @@ private struct SettingsView: View {
 
             if !activeEngine.speakers.isEmpty {
                 Picker(selection: Binding(
-                    get: { store.config.ttsSpeaker?.lowercased() ?? activeEngine.defaultSpeaker ?? activeEngine.speakers[0] },
+                    get: {
+                        activeEngine.canonicalSpeaker(store.config.ttsSpeaker)
+                            ?? activeEngine.defaultSpeaker
+                            ?? activeEngine.speakers[0]
+                    },
                     set: { spk in
-                        store.updateConfig { $0.ttsSpeaker = spk }
+                        store.updateConfig { $0.ttsSpeaker = activeEngine.canonicalSpeaker(spk) ?? spk }
                     }
                 )) {
                     ForEach(activeEngine.speakers, id: \.self) { spk in
-                        Text(spk.capitalized).tag(spk)
+                        Text(activeEngine.speakerDisplayName(spk)).tag(spk)
                     }
                 } label: {
                     Text("Voice")
@@ -4931,6 +4937,29 @@ private struct SettingsView: View {
             } label: {
                 Text("Preview")
                 Text("Reads a short sample using the selected local voice.")
+            }
+
+            Toggle(isOn: binding(\.narrationMusic)) {
+                Text("Background music for long narration")
+                Text("Gently fades in around 8–10 s on narrations over 20 s. Runs on GPU so voice stays instant.")
+            }
+
+            if store.config.narrationMusic {
+                Picker(selection: Binding(
+                    get: { NarrationMusicLevel(configValue: store.config.narrationMusicLevel) },
+                    set: { level in
+                        store.updateConfig { $0.narrationMusicLevel = level.rawValue }
+                    }
+                )) {
+                    ForEach(NarrationMusicLevel.allCases) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                } label: {
+                    Text("Music level")
+                    Text("Calibrated for speech clarity and gentle ducking while speaking.")
+                }
+
+                NarrationMusicModelRow()
             }
         } header: {
             Text("Read Aloud Voice")
@@ -6378,6 +6407,123 @@ private struct AmbientVaultSettingsRow: View {
                     statusMessage = msg
                 }
             }
+        }
+    }
+}
+
+@MainActor
+private final class NarrationMusicModelState: ObservableObject {
+    @Published var isCached: Bool = false
+    @Published var bytesOnDisk: Int64? = nil
+    @Published var downloadProgress: Double? = nil
+    @Published var errorMessage: String? = nil
+
+    func refresh() {
+        Task.detached(priority: .utility) {
+            let cached = NarrationMusicClient.isModelCached()
+            let bytes = NarrationMusicClient.cachedModelBytes()
+            let downloading = await NarrationMusicClient.shared.isDownloading()
+            await MainActor.run {
+                self.isCached = cached
+                self.bytesOnDisk = bytes
+                if !downloading && self.downloadProgress != nil && cached {
+                    self.downloadProgress = nil
+                }
+            }
+        }
+    }
+
+    func download() {
+        guard downloadProgress == nil else { return }
+        downloadProgress = 0
+        errorMessage = nil
+        Task { [weak self] in
+            let stateRef = self
+            let ok = await NarrationMusicClient.shared.downloadModel { fraction in
+                Task { @MainActor in
+                    guard let stateRef, let current = stateRef.downloadProgress else { return }
+                    stateRef.downloadProgress = max(current, fraction)
+                }
+            }
+            guard let self else { return }
+            self.downloadProgress = nil
+            if !ok {
+                self.errorMessage = !NarrationMusicClient.isBinaryAvailable()
+                    ? "The MLX helper isn't in this build."
+                    : "Download didn't finish. Try again."
+            }
+            self.refresh()
+        }
+    }
+
+    func delete() {
+        errorMessage = nil
+        Task { [weak self] in
+            do {
+                try await NarrationMusicClient.shared.deleteModel()
+            } catch {
+                await MainActor.run {
+                    self?.errorMessage = "Couldn't delete: \(error.localizedDescription)"
+                }
+            }
+            self?.refresh()
+        }
+    }
+}
+
+private struct NarrationMusicModelRow: View {
+    @StateObject private var state = NarrationMusicModelState()
+
+    private var formattedSize: String {
+        guard let bytes = state.bytesOnDisk else {
+            return NarrationMusicClient.approximateModelSizeLabel
+        }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var body: some View {
+        LabeledContent {
+            trailingControl
+        } label: {
+            Text("Music generator model")
+            if let error = state.errorMessage {
+                Text(error)
+                    .foregroundStyle(.red)
+            } else if state.downloadProgress != nil {
+                Text("Downloading Stable Audio 3 Small (\(NarrationMusicClient.approximateModelSizeLabel))…")
+            } else if state.isCached {
+                Text("Cached · \(formattedSize) · On-device MLX, zero idle memory.")
+            } else {
+                Text("Requires one-time \(NarrationMusicClient.approximateModelSizeLabel) download for on-device underscore generation.")
+            }
+        }
+        .onAppear { state.refresh() }
+    }
+
+    @ViewBuilder
+    private var trailingControl: some View {
+        if let progress = state.downloadProgress {
+            HStack(spacing: 6) {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .tint(Palette.accent)
+                    .frame(width: 68)
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, alignment: .trailing)
+            }
+        } else if state.isCached {
+            Button("Delete") {
+                state.delete()
+            }
+            .buttonStyle(MatteButtonStyle())
+            .help("Remove the downloaded music model. You can download it again anytime.")
+        } else {
+            Button("Download (\(NarrationMusicClient.approximateModelSizeLabel))") {
+                state.download()
+            }
+            .buttonStyle(MatteButtonStyle())
         }
     }
 }

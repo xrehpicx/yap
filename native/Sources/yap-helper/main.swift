@@ -855,8 +855,9 @@ case "models":
     printJSON(ModelID.allCases.map { ["id": $0.rawValue, "summary": $0.summary, "experimental": $0.isExperimental] })
 
 case "speak":
-    // speak [text...] [--tts-engine phonon|neutts|supertonic3|chatterbox] [--emotion e] [--speaker s]
-    //       [--lang code] [--output file.wav] [--no-play]      (text from stdin when none is given)
+    // speak [text...] [--tts-engine phonon|kokoro|neutts|supertonic3|chatterbox-nano|chatterbox]
+    //       [--emotion e] [--speaker s] [--lang code] [--speed 0.5..2.0] [--output file.wav] [--no-play]
+    //       (text from stdin when none is given)
     let rest = Array(arguments.dropFirst())
     let speakOptions: SpeakOptions
     do {
@@ -884,7 +885,11 @@ case "speak":
         let synthStarted = Date()
         let firstAudio = OnceFlag()
         let firstAudioMs = LockedValue<Double?>(nil)
-        let audio = try await tts.synthesize(speakText, options: speakOptions) { chunk in
+        let audio = try await tts.synthesize(
+            speakText,
+            options: speakOptions,
+            speedProvider: { speakOptions.speed ?? 1.0 }
+        ) { chunk in
             if firstAudio.claim() {
                 firstAudioMs.set((Date().timeIntervalSince(synthStarted) * 1000).rounded())
             }
@@ -901,6 +906,7 @@ case "speak":
             "firstAudioMs": firstAudioMs.get() ?? synthMs,
             "played": speakOptions.play,
         ]
+        if let speed = speakOptions.speed { output["speed"] = (Double(speed) * 100).rounded() / 100 }
         if speakOptions.engine.supportsEmotion { output["emotion"] = speakOptions.resolvedEmotion }
         if let speaker = speakOptions.resolvedSpeaker { output["speaker"] = speaker }
         if speakOptions.engine.supportsLanguageChoice { output["language"] = speakOptions.resolvedLanguage }

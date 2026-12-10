@@ -212,6 +212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.model = model.rawValue
         transcriber = Transcriber(model: model)
         speaker.setPlaybackRate(Float(config.speechRate))
+        speaker.narrationMusicEnabled = config.narrationMusic
+        speaker.narrationMusicLevel = NarrationMusicLevel(configValue: config.narrationMusicLevel)
         hud.levelProvider = { [weak self] in
             guard let self else { return 0 }
             if !self.phase.isIdle { return self.recorder.level }
@@ -226,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
         hud.onReplaySpeaker = { [weak self] in self?.replayLastNarration() }
+        hud.onToggleSpeakerMusicMute = { [weak self] in self?.toggleSpeakerMusicMute() }
         hud.onSwitchToMeeting = { [weak self] in self?.switchHandsFreeToMeeting() }
         hud.onCopyPromptText = { [weak self] text in
             guard let self else { return }
@@ -284,6 +287,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 }
             }
+        }
+        speaker.onMusicStateChange = { [weak self] state in
+            self?.hud.updateSpeakerMusicState(state)
         }
         speaker.onStatusMessage = { [weak self] symbol, title, detail in
             guard let self, self.config.hud, self.phase.isIdle else { return }
@@ -1007,6 +1013,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         if abs(previous.speechRate - normalized.speechRate) > 0.001 {
             speaker.setPlaybackRate(Float(normalized.speechRate))
+        }
+        if previous.narrationMusic != normalized.narrationMusic {
+            speaker.narrationMusicEnabled = normalized.narrationMusic
+        }
+        if previous.narrationMusicLevel != normalized.narrationMusicLevel {
+            speaker.narrationMusicLevel = NarrationMusicLevel(configValue: normalized.narrationMusicLevel)
         }
 
         if previous.model != normalized.model, let model = ModelID(rawValue: normalized.model) {
@@ -3095,6 +3107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func toggleSpeakerPause() {
         guard speaker.isSpeaking else { return }
         speaker.togglePause()
+    }
+
+    private func toggleSpeakerMusicMute() {
+        guard speaker.isSpeaking, speaker.isMusicActive else { return }
+        speaker.toggleMusicMute()
     }
 
     private func cycleSpeakerRate() {

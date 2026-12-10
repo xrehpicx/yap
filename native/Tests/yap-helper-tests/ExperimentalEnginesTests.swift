@@ -172,6 +172,44 @@ final class ExperimentalEnginesTests: XCTestCase {
         XCTAssertEqual(ExpressiveTTS.chunks(for: "   ", engine: .chatterbox, language: "en"), [])
     }
 
+    func testChunkingPreservesExpressiveTagsWhileCleaningEnglish() {
+        let nano = ExpressiveTTS.chunks(
+            for: "Build **passed** -> ship it [chuckle]. [sigh] All 120ms checks green [clear throat].",
+            engine: .chatterboxNano,
+            language: "en")
+        let nanoJoined = nano.joined(separator: " ")
+        XCTAssertFalse(nanoJoined.contains("**"))
+        XCTAssertTrue(nanoJoined.contains("to ship it [chuckle]"))
+        XCTAssertTrue(nanoJoined.contains("[sigh]"))
+        XCTAssertTrue(nanoJoined.contains("120 milliseconds"))
+        XCTAssertTrue(nanoJoined.contains("[clear throat]"))
+
+        let neutts = ExpressiveTTS.chunks(
+            for: "[surprised] Wait, **that** -> worked! [happy] All 4 refactors shipped cleanly. [neutral] Next up, fade-in.",
+            engine: .neutts,
+            language: "en")
+        XCTAssertEqual(neutts.count, 3)
+        XCTAssertTrue(neutts[0].hasPrefix("[surprised] "))
+        XCTAssertFalse(neutts[0].contains("**"))
+        XCTAssertTrue(neutts[0].contains("to worked!"))
+        XCTAssertTrue(neutts[1].hasPrefix("[happy] "))
+        XCTAssertTrue(neutts[2].hasPrefix("[neutral] "))
+    }
+
+    func testSpeakSpeedFlagParsesClampsAndValidates() throws {
+        XCTAssertNil(try SpeakOptions.parse(["--tts-engine", "kokoro", "hi"]).speed)
+        XCTAssertEqual(try SpeakOptions.parse(["--tts-engine", "kokoro", "--speed", "1.5", "hi"]).speed, 1.5)
+        XCTAssertEqual(try SpeakOptions.parse(["--tts-engine", "kokoro", "--speed", "0.2", "hi"]).speed, 0.5)
+        XCTAssertEqual(try SpeakOptions.parse(["--tts-engine", "supertonic3", "--speed", "3.0", "hi"]).speed, 2.0)
+        XCTAssertThrowsError(try SpeakOptions.parse(["--tts-engine", "kokoro", "--speed", "fast", "hi"])) {
+            XCTAssertEqual($0 as? SpeakError, .invalidSpeed("fast"))
+        }
+        XCTAssertEqual(TTSEngineID.phonon.canonicalSpeaker("en_us_everly"), "en_us_Everly")
+        XCTAssertEqual(
+            TTSEngineID.phonon.canonicalSpeaker("characters_morwenna of the deep"),
+            "characters_Morwenna of the Deep")
+    }
+
     func testWAVHeaderCarriesTheEngineSampleRate() {
         let data = WAVFile.data(samples: [0, 0.5, -0.5, 2.0], sampleRate: 44_100)
         XCTAssertEqual(data.count, 44 + 4 * 2)

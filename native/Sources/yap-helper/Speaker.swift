@@ -25,6 +25,14 @@ final class Speaker: @unchecked Sendable {
         min(max(rate, 0.5), 2.5)
     }
 
+    /// Computes the residual `AVAudioUnitTimePitch.rate` needed on top of a chunk whose speech
+    /// speed was already baked natively into the TTS model (`bakedSpeed`). When `bakedSpeed == targetRate`,
+    /// returns `1.0` (zero time-stretch artifacts!).
+    static func effectiveTimePitchRate(targetRate: Float, bakedSpeed: Float) -> Float {
+        let safeBaked = max(0.5, bakedSpeed)
+        return clampedRate(targetRate / safeBaked)
+    }
+
     static func formatRate(_ rate: Float) -> String {
         let rounded = (rate * 100).rounded() / 100
         if abs(rounded - rounded.rounded()) < 0.005 {
@@ -37,21 +45,118 @@ final class Speaker: @unchecked Sendable {
         return String(format: "%.2f×", rounded)
     }
 
+    struct MusicState: Equatable, Sendable {
+        let isActive: Bool
+        let fadeProgress: Float
+        let isMuted: Bool
+
+        static let inactive = MusicState(isActive: false, fadeProgress: 0, isMuted: false)
+    }
+
+    static let musicMuteRampDuration: TimeInterval = 0.15
+    static let musicUnmuteRampDuration: TimeInterval = 0.20
+
     /// Called on the main thread when playback begins, pauses/resumes, changes speed, or ends.
     var onStateChange: ((Bool) -> Void)?
+    /// Called on the main thread when background music activates, progresses its fade-in, mutes/unmutes, or stops.
+    var onMusicStateChange: ((MusicState) -> Void)?
     var onStatusMessage: ((String, String, String?) -> Void)?
 
     private let lock = NSLock()
     private var _isSpeaking = false
     private var _isPaused = false
     private var _playbackRate: Float = 1.0
+    private var _narrationMusicEnabled = false
+    private var _narrationMusicLevel: NarrationMusicLevel = .balanced
+    private var _isMusicActive = false
+    private var _musicFadeProgress: Float = 0
+    private var _isMusicMuted = false
+    private var _lastNotifiedMusicState = MusicState.inactive
     private var _level: Float = 0
+    private var _voiceActiveSumSq: Double = 0
+    private var _voiceActiveFrames: Int = 0
     private var _didFinishNaturally = false
     private var _lastSpokenText: String?
     private var _lastSpokenMode: Mode = .smart
     private var _lastSpokenVoice: SpeakOptions?
     private var waveformBuffer = AudioWaveformBuffer()
     private var generation: UInt64 = 0
+
+    var narrationMusicEnabled: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _narrationMusicEnabled
+        }
+        set {
+            let changed: Bool = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard _narrationMusicEnabled != newValue else { return false }
+                _narrationMusicEnabled = newValue
+                return true
+            }()
+            if changed && !newValue {
+                updateMusicState(isActive: false, fadeProgress: 0, isMuted: false)
+                audioQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.musicGenerationTask?.cancel()
+                    self.musicGenerationTask = nil
+                    if self.musicBranchAttached && self.musicCurrentVolume > 0.0005 {
+                        self.startMusicFadeOutLocked(duration: 0.25, action: .stop)
+                    } else {
+                        self.teardownMusicBranchLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    var narrationMusicLevel: NarrationMusicLevel {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _narrationMusicLevel
+        }
+        set {
+            let changed: Bool = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard _narrationMusicLevel != newValue else { return false }
+                _narrationMusicLevel = newValue
+                return true
+            }()
+            if changed {
+                audioQueue.async { [weak self] in
+                    self?.refreshMusicBaseGainLocked()
+                }
+            }
+        }
+    }
+
+    var isMusicActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isMusicActive
+    }
+
+    var musicFadeProgress: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return _musicFadeProgress
+    }
+
+    var isMusicMuted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isMusicMuted
+    }
+
+    var musicState: MusicState {
+        lock.lock()
+        defer { lock.unlock() }
+        return MusicState(isActive: _isMusicActive, fadeProgress: _musicFadeProgress, isMuted: _isMusicMuted)
+    }
 
     var isSpeaking: Bool {
         lock.lock()
@@ -115,20 +220,75 @@ final class Speaker: @unchecked Sendable {
     private var playbackFormat: AVAudioFormat?
     private var tapInstalled = false
     private var scheduledBuffers = 0
+    private var scheduledChunkSpeeds: [Float] = []
+    private var currentChunkBakedSpeed: Float = 1.0
     private var streamFinished = false
     /// Delayed engine stop scheduled on `audioQueue` once playback goes idle so `coreaudiod`
     /// never keeps firing a 1024-frame tap while Read Aloud is silent.
     private var idleStopWorkItem: DispatchWorkItem?
 
+    // Lazy secondary AVAudioEngine branch for >20 s background music (audioQueue-serialized).
+    // Connects `musicPlayerNode → musicEQNode → musicMixerNode → engine.mainMixerNode`, completely
+    // bypassing `timePitchNode` so 1.25×–2× playback speed never warps music pitch or tempo.
+    private enum MusicFadeOutAction {
+        case none
+        case pause
+        case stop
+        case tailEnd
+    }
+
+    struct MusicScalarRamp: Sendable {
+        let startUptime: TimeInterval
+        let duration: TimeInterval
+        let from: Float
+        let to: Float
+
+        func evaluate(at now: TimeInterval) -> (value: Float, finished: Bool) {
+            guard duration > 0 else { return (to, true) }
+            let t = min(1.0, max(0.0, (now - startUptime) / duration))
+            if t >= 1.0 - 1e-9 {
+                return (to, true)
+            }
+            let s = Float(0.5 - 0.5 * cos(Double.pi * t))
+            return (from + (to - from) * s, false)
+        }
+    }
+
+    private var musicPlayerNode: AVAudioPlayerNode?
+    private var musicEQNode: AVAudioUnitEQ?
+    private var musicMixerNode: AVAudioMixerNode?
+    private var musicBranchAttached = false
+    private var musicEnvelopeTimer: DispatchSourceTimer?
+    private var musicGenerationTask: Task<Void, Never>?
+    private var musicActiveGen: UInt64 = 0
+    private var musicNarrationStartUptime: TimeInterval = 0
+    private var musicPausedAccumulatedSeconds: TimeInterval = 0
+    private var musicPauseStartedUptime: TimeInterval?
+    private var musicResumeRampStartUptime: TimeInterval?
+    private var musicFadeAnchorSeconds: TimeInterval?
+    private var musicBedPostEQPerceptualRMS: Float = 0
+    private var musicBaseGain: Float = 0
+    private var musicDuckEnvelope: Float = 1.0
+    private var musicMuteGain: Float = 1.0
+    private var musicMuteRamp: MusicScalarRamp?
+    private var musicCurrentVolume: Float = 0
+    private var musicIsFadingOut = false
+    private var musicFadeOutStartUptime: TimeInterval = 0
+    private var musicFadeOutDuration: TimeInterval = 0
+    private var musicFadeOutStartVolume: Float = 0
+    private var musicFadeOutAction: MusicFadeOutAction = .none
+    private var musicStartedPlaying = false
+    private var musicActiveGenre: NarrationMusicGenre?
+
     // Held via AnyObject so this class builds cleanly under macOS 14 deployment target while
     // running Phonon 31M (`PocketTtsSmallManager`) on macOS 15+.
     private var phononStorage: AnyObject?
     private var phononReady = false
-    private var voiceWarmed = false
+    private var warmedPhononVoice: String?
 
     /// Begins reading `text` aloud. Stops any currently playing speech first.
-    /// `voice` selects a non-default engine (NeuTTS-2E, Supertonic-3, Chatterbox); nil or Phonon
-    /// keeps the streaming Phonon fast path exactly as before.
+    /// `voice` selects a non-default engine (Kokoro-ANE, NeuTTS-2E, Supertonic-3, Chatterbox Nano/Multilingual)
+    /// or a specific Phonon voice (e.g. `en_us_Everly`, `characters_Morwenna of the Deep`).
     func speak(_ text: String, mode: Mode = .smart, voice: SpeakOptions? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -150,10 +310,12 @@ final class Speaker: @unchecked Sendable {
             return
         }
 
+        let phononVoice = voice?.resolvedSpeaker ?? TTSEngineID.phonon.defaultSpeaker ?? "en_us_Everly"
+
         lock.lock()
         _lastSpokenText = trimmed
         _lastSpokenMode = mode
-        _lastSpokenVoice = nil
+        _lastSpokenVoice = voice
         lock.unlock()
 
         stop(notify: false)
@@ -162,7 +324,7 @@ final class Speaker: @unchecked Sendable {
 
         activeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runSpeakPipeline(text: trimmed, mode: mode, generation: myGen)
+            await self.runSpeakPipeline(text: trimmed, mode: mode, voiceName: phononVoice, generation: myGen)
         }
     }
 
@@ -224,6 +386,7 @@ final class Speaker: @unchecked Sendable {
             guard let self else { return }
             if paused {
                 self.playerNode?.pause()
+                self.handleMusicPauseLocked()
             } else {
                 guard self.isSpeaking && !self.isPaused else { return }
                 if let eng = self.engine, !eng.isRunning {
@@ -232,10 +395,12 @@ final class Speaker: @unchecked Sendable {
                 if self.scheduledBuffers == 0 && self.streamFinished {
                     self.setLevel(0)
                     _ = self.setStopped(finishedNaturally: true)
+                    self.finishMusicAtNarrationEndLocked()
                     DispatchQueue.main.async { self.onStateChange?(false) }
                     return
                 }
                 self.playerNode?.play()
+                self.handleMusicResumeLocked()
             }
         }
         if notify {
@@ -247,7 +412,69 @@ final class Speaker: @unchecked Sendable {
         setPaused(!isPaused)
     }
 
-    /// Sets playback speed (pitch-preserved via `AVAudioUnitTimePitch`).
+    /// Toggles background music mute without interrupting voice narration.
+    /// Smoothly ramps `musicMixerNode.outputVolume` to `0.0` over `150 ms` when muting,
+    /// or back to the active target volume over `200 ms` when unmuting.
+    @discardableResult
+    func toggleMusicMute() -> Bool {
+        let nextMuted: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            _isMusicMuted.toggle()
+            return _isMusicMuted
+        }()
+        applyMusicMuteChange(muted: nextMuted)
+        return nextMuted
+    }
+
+    /// Explicitly sets background music mute state without interrupting voice narration.
+    func setMusicMuted(_ muted: Bool) {
+        let changed: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard _isMusicMuted != muted else { return false }
+            _isMusicMuted = muted
+            return true
+        }()
+        guard changed else { return }
+        applyMusicMuteChange(muted: muted)
+    }
+
+    private func applyMusicMuteChange(muted: Bool) {
+        updateMusicState(isMuted: muted, forceNotify: true)
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            let targetGain: Float = muted ? 0.0 : 1.0
+            let duration = muted ? Self.musicMuteRampDuration : Self.musicUnmuteRampDuration
+            guard self.musicBranchAttached else {
+                self.musicMuteGain = targetGain
+                self.musicMuteRamp = nil
+                return
+            }
+            if self.isPaused {
+                self.musicMuteGain = targetGain
+                self.musicMuteRamp = nil
+                if muted {
+                    self.musicCurrentVolume = 0
+                    self.musicMixerNode?.outputVolume = 0
+                }
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let startGain = self.musicMuteRamp?.evaluate(at: now).value ?? self.musicMuteGain
+            self.musicMuteRamp = MusicScalarRamp(
+                startUptime: now,
+                duration: duration,
+                from: startGain,
+                to: targetGain)
+            if self.musicEnvelopeTimer == nil && !self.musicIsFadingOut {
+                self.startMusicEnvelopeTimerLocked()
+            }
+        }
+    }
+
+    /// Sets playback speed. Duration-scaled engines (`Kokoro-ANE`, `Supertonic-3`) switch natively on
+    /// the next sentence chunk; the currently playing chunk adjusts immediately via `AVAudioUnitTimePitch`.
     func setPlaybackRate(_ rate: Float) {
         let clamped = Self.clampedRate(rate)
         lock.lock()
@@ -256,7 +483,9 @@ final class Speaker: @unchecked Sendable {
         lock.unlock()
 
         audioQueue.async { [weak self] in
-            self?.timePitchNode?.rate = clamped
+            guard let self else { return }
+            self.timePitchNode?.rate = Self.effectiveTimePitchRate(
+                targetRate: clamped, bakedSpeed: self.currentChunkBakedSpeed)
         }
         if speaking {
             DispatchQueue.main.async { self.onStateChange?(true) }
@@ -285,10 +514,19 @@ final class Speaker: @unchecked Sendable {
 
         audioQueue.async { [weak self] in
             guard let self else { return }
+            self.musicGenerationTask?.cancel()
+            self.musicGenerationTask = nil
             self.playerNode?.stop()
             self.scheduledBuffers = 0
+            self.scheduledChunkSpeeds.removeAll()
+            self.currentChunkBakedSpeed = 1.0
             self.streamFinished = false
-            self.scheduleEngineIdleStopLocked()
+            if self.musicBranchAttached && self.musicCurrentVolume > 0.0005 {
+                self.startMusicFadeOutLocked(duration: 0.25, action: .stop)
+            } else {
+                self.teardownMusicBranchLocked()
+                self.scheduleEngineIdleStopLocked()
+            }
         }
 
         if notify && wasSpeaking {
@@ -302,6 +540,9 @@ final class Speaker: @unchecked Sendable {
         audioQueue.sync {
             idleStopWorkItem?.cancel()
             idleStopWorkItem = nil
+            musicGenerationTask?.cancel()
+            musicGenerationTask = nil
+            teardownMusicBranchLocked()
             if tapInstalled {
                 timePitchNode?.removeTap(onBus: 0)
                 tapInstalled = false
@@ -318,10 +559,10 @@ final class Speaker: @unchecked Sendable {
     // MARK: - Core pipeline
 
     @available(macOS 15.0, *)
-    private func runSpeakPipeline(text: String, mode: Mode, generation myGen: UInt64) async {
+    private func runSpeakPipeline(text: String, mode: Mode, voiceName: String, generation myGen: UInt64) async {
         let started = Date()
         do {
-            let manager = try await ensurePhononReady(generation: myGen)
+            let manager = try await ensurePhononReady(voiceName: voiceName, generation: myGen)
             guard isCurrent(myGen) else { return }
 
             let useFastPath = (mode == .verbatim) || SpeechFormatter.shouldFastPath(text)
@@ -340,7 +581,7 @@ final class Speaker: @unchecked Sendable {
                 guard isCurrent(myGen) else { return }
             }
 
-            let session = try await manager.makeSession(voice: "en_us_Zoey")
+            let session = try await manager.makeSession(voice: voiceName)
             guard isCurrent(myGen) else {
                 await session.cancel()
                 return
@@ -364,6 +605,7 @@ final class Speaker: @unchecked Sendable {
                         let ttfaMs = Int((Date().timeIntervalSince(tSpeechStart) * 1000).rounded())
                         let path = rewriterReady ? "LFM2.5+Phonon" : "fast-rules+Phonon"
                         Log.info("speak: \(path) first audio in \(ttfaMs) ms (\(text.count) chars)")
+                        self.maybeStartNarrationMusic(for: text, generation: myGen)
                     }
                     self.schedulePCM(frame.samples, generation: myGen)
                 }
@@ -452,15 +694,21 @@ final class Speaker: @unchecked Sendable {
             guard isCurrent(myGen) else { return }
 
             // Reword dense English markdown/code for speech in `.smart` mode, matching Phonon Read Aloud.
+            // For expressive engines (`Chatterbox Nano` / `NeuTTS-2E`), also allow tasteful inline tags.
             let isEnglish = voice.language == nil || voice.language?.lowercased().hasPrefix("en") == true
+            let expressiveStyle: SpeechRewriter.ExpressiveStyle = {
+                if voice.engine.supportsInlineParalinguistics { return .paralinguisticTags }
+                if voice.engine.supportsEmotion && voice.emotion == nil { return .sentenceEmotions }
+                return .none
+            }()
             var spokenText = text
-            if mode == .smart && isEnglish && !SpeechFormatter.shouldFastPath(text),
-                await rewriter.ensureReady(maxWaitSeconds: 2.5)
-            {
+            let wantsRewrite = mode == .smart && isEnglish
+                && (!SpeechFormatter.shouldFastPath(text) || expressiveStyle != .none)
+            if wantsRewrite, await rewriter.ensureReady(maxWaitSeconds: 2.5) {
                 guard isCurrent(myGen) else { return }
                 var rewritten = ""
                 do {
-                    for try await piece in await rewriter.streamRewrite(text) {
+                    for try await piece in await rewriter.streamRewrite(text, expressiveStyle: expressiveStyle) {
                         guard isCurrent(myGen) else { return }
                         rewritten += piece
                     }
@@ -480,13 +728,19 @@ final class Speaker: @unchecked Sendable {
             }
 
             let firstAudio = OnceFlag()
-            let spokenCharCount = spokenText.count
-            try await tts.synthesize(spokenText, options: voice) { [weak self] chunk in
+            let finalSpokenText = spokenText
+            let spokenCharCount = finalSpokenText.count
+            try await tts.synthesize(
+                finalSpokenText,
+                options: voice,
+                speedProvider: { [weak self] in self?.playbackRate ?? 1.0 }
+            ) { [weak self] chunk in
                 guard let self, self.isCurrent(myGen) else { return false }
-                self.schedulePCM(chunk.samples, generation: myGen)
+                self.schedulePCM(chunk.samples, bakedSpeed: chunk.bakedSpeed, generation: myGen)
                 if firstAudio.claim() {
                     let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
                     Log.info("speak: \(voice.engine.rawValue) first audio in \(ms) ms (\(spokenCharCount) chars)")
+                    self.maybeStartNarrationMusic(for: finalSpokenText, generation: myGen)
                 }
                 return true
             }
@@ -508,8 +762,13 @@ final class Speaker: @unchecked Sendable {
     }
 
     @available(macOS 15.0, *)
-    private func ensurePhononReady(generation myGen: UInt64) async throws -> PocketTtsSmallManager {
+    private func ensurePhononReady(voiceName: String, generation myGen: UInt64) async throws -> PocketTtsSmallManager {
+        let defaultVoice = TTSEngineID.phonon.defaultSpeaker ?? "en_us_Everly"
         if let existing = phononStorage as? PocketTtsSmallManager, phononReady {
+            if warmedPhononVoice != voiceName {
+                _ = try? await existing.synthesizeSamples(text: "Hi.", voice: voiceName, seed: 42)
+                warmedPhononVoice = voiceName
+            }
             return existing
         }
         DispatchQueue.main.async {
@@ -518,13 +777,13 @@ final class Speaker: @unchecked Sendable {
             }
         }
         let manager = (phononStorage as? PocketTtsSmallManager)
-            ?? PocketTtsSmallManager(model: .phonon31m, defaultVoice: "en_us_Zoey")
+            ?? PocketTtsSmallManager(model: .phonon31m, defaultVoice: defaultVoice)
         phononStorage = manager
         try await manager.initialize()
-        if !voiceWarmed {
-            // Prefill the default voice KV snapshot once so every utterance starts in ~10 ms.
-            _ = try await manager.synthesizeSamples(text: "Hi.", voice: "en_us_Zoey", seed: 42)
-            voiceWarmed = true
+        if warmedPhononVoice != voiceName {
+            // Prefill the selected voice KV snapshot once so every utterance starts in ~10 ms.
+            _ = try await manager.synthesizeSamples(text: "Hi.", voice: voiceName, seed: 42)
+            warmedPhononVoice = voiceName
         }
         phononReady = true
         return manager
@@ -538,6 +797,9 @@ final class Speaker: @unchecked Sendable {
         try audioQueue.sync {
             idleStopWorkItem?.cancel()
             idleStopWorkItem = nil
+            musicGenerationTask?.cancel()
+            musicGenerationTask = nil
+            teardownMusicBranchLocked()
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
                 throw NSError(domain: "Speaker", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
             }
@@ -578,7 +840,9 @@ final class Speaker: @unchecked Sendable {
                 self.tapInstalled = true
             }
             guard let eng = engine, let node = playerNode else { return }
-            timePitchNode?.rate = playbackRate
+            currentChunkBakedSpeed = 1.0
+            scheduledChunkSpeeds.removeAll()
+            timePitchNode?.rate = Self.effectiveTimePitchRate(targetRate: playbackRate, bakedSpeed: 1.0)
             if !eng.isRunning {
                 try eng.start()
             }
@@ -598,7 +862,8 @@ final class Speaker: @unchecked Sendable {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.idleStopWorkItem = nil
-            guard !self.isSpeaking, self.scheduledBuffers == 0 else { return }
+            guard !self.isSpeaking, self.scheduledBuffers == 0, !self.musicIsFadingOut else { return }
+            self.teardownMusicBranchLocked()
             if self.tapInstalled {
                 self.timePitchNode?.removeTap(onBus: 0)
                 self.tapInstalled = false
@@ -634,11 +899,12 @@ final class Speaker: @unchecked Sendable {
             self.ingestPlaybackAudio(
                 samples: UnsafeBufferPointer(start: channel, count: count),
                 sampleRate: format.sampleRate,
+                rawRMS: rms,
                 level: min(1.0, rms * 5.5))
         }
     }
 
-    private func schedulePCM(_ samples: [Float], generation myGen: UInt64) {
+    private func schedulePCM(_ samples: [Float], bakedSpeed: Float = 1.0, generation myGen: UInt64) {
         guard !samples.isEmpty else { return }
         audioQueue.async { [weak self] in
             guard let self, self.isCurrent(myGen),
@@ -655,17 +921,33 @@ final class Speaker: @unchecked Sendable {
                 channel.update(from: base, count: samples.count)
             }
 
+            if self.scheduledChunkSpeeds.isEmpty {
+                self.currentChunkBakedSpeed = bakedSpeed
+                self.timePitchNode?.rate = Self.effectiveTimePitchRate(
+                    targetRate: self.playbackRate, bakedSpeed: bakedSpeed)
+            }
+            self.scheduledChunkSpeeds.append(bakedSpeed)
             self.scheduledBuffers += 1
             node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 guard let self else { return }
                 self.audioQueue.async {
                     guard self.isCurrent(myGen) else { return }
                     self.scheduledBuffers = max(0, self.scheduledBuffers - 1)
+                    if !self.scheduledChunkSpeeds.isEmpty {
+                        self.scheduledChunkSpeeds.removeFirst()
+                    }
+                    if let nextBaked = self.scheduledChunkSpeeds.first {
+                        self.currentChunkBakedSpeed = nextBaked
+                        self.timePitchNode?.rate = Self.effectiveTimePitchRate(
+                            targetRate: self.playbackRate, bakedSpeed: nextBaked)
+                    } else {
+                        self.currentChunkBakedSpeed = 1.0
+                    }
                     if self.scheduledBuffers == 0 {
                         self.setLevel(0)
                         if self.streamFinished {
                             _ = self.setStopped(finishedNaturally: true)
-                            self.scheduleEngineIdleStopLocked()
+                            self.finishMusicAtNarrationEndLocked()
                             DispatchQueue.main.async { self.onStateChange?(false) }
                         }
                     }
@@ -684,24 +966,449 @@ final class Speaker: @unchecked Sendable {
             if self.scheduledBuffers == 0 {
                 self.setLevel(0)
                 _ = self.setStopped(finishedNaturally: true)
-                self.scheduleEngineIdleStopLocked()
+                self.finishMusicAtNarrationEndLocked()
                 DispatchQueue.main.async { self.onStateChange?(false) }
             }
         }
     }
 
+    // MARK: - Background music branch (>20 s narration, pause-anchored fade-in, ducking)
+
+    private func maybeStartNarrationMusic(for text: String, generation myGen: UInt64) {
+        guard narrationMusicEnabled,
+            NarrationMusicClient.isModelCached(),
+            NarrationMusicClient.isBinaryAvailable()
+        else { return }
+
+        let estimated = NarrationMusicMoodSelector.estimatedDurationSeconds(for: text, playbackRate: playbackRate)
+        guard NarrationMusicMoodSelector.shouldEnableMusic(estimatedSeconds: estimated) else { return }
+
+        let hour = Calendar.current.component(.hour, from: Date())
+        let selection = NarrationMusicMoodSelector.select(for: text, hourOfDay: hour)
+        let startUptime = ProcessInfo.processInfo.systemUptime
+
+        audioQueue.async { [weak self] in
+            guard let self, self.isCurrent(myGen) else { return }
+            self.musicGenerationTask?.cancel()
+            self.musicActiveGen = myGen
+            self.musicNarrationStartUptime = startUptime
+            self.musicPausedAccumulatedSeconds = 0
+            self.musicPauseStartedUptime = nil
+            self.musicResumeRampStartUptime = nil
+            self.musicFadeAnchorSeconds = nil
+            self.musicDuckEnvelope = 1.0
+            self.musicMuteGain = self.isMusicMuted ? 0.0 : 1.0
+            self.musicMuteRamp = nil
+            self.musicActiveGenre = selection.genre
+
+            // Launch asynchronously ~0.9 s after first voice audio so Phonon's ~10 ms TTFA is never delayed.
+            self.musicGenerationTask = Task.detached(priority: .utility) { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(900))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.isCurrent(myGen) else { return }
+                do {
+                    let bed = try await NarrationMusicClient.shared.generateBed(
+                        genre: selection.genre,
+                        seed: selection.seed,
+                        seconds: 22.0)
+                    guard !Task.isCancelled, self.isCurrent(myGen) else { return }
+                    self.audioQueue.async { [weak self] in
+                        self?.attachAndStartMusicLocked(bed: bed, generation: myGen)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    Log.info("speak music: generation skipped (\(error.localizedDescription))")
+                }
+            }
+        }
+    }
+
+    /// Runs on `audioQueue`: lazily attaches `musicPlayerNode → musicEQNode → musicMixerNode → mainMixerNode`
+    /// (bypassing `timePitchNode`) and starts the 30 Hz fade-in & ducking envelope timer.
+    private func attachAndStartMusicLocked(bed: NarrationMusicBed, generation myGen: UInt64) {
+        guard isCurrent(myGen), musicActiveGen == myGen, let eng = engine else { return }
+        guard let buffer = bed.makePCMBuffer() else { return }
+
+        detachMusicNodesLocked()
+
+        let player = AVAudioPlayerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: 4)
+        configureSpeechScoopEQ(eq)
+        let mixer = AVAudioMixerNode()
+        mixer.outputVolume = 0
+
+        eng.attach(player)
+        eng.attach(eq)
+        eng.attach(mixer)
+
+        let format = buffer.format
+        eng.connect(player, to: eq, format: format)
+        eng.connect(eq, to: mixer, format: format)
+        eng.connect(mixer, to: eng.mainMixerNode, format: format)
+
+        if !eng.isRunning {
+            try? eng.start()
+        }
+
+        musicPlayerNode = player
+        musicEQNode = eq
+        musicMixerNode = mixer
+        musicBranchAttached = true
+        musicBedPostEQPerceptualRMS = bed.postEQPerceptualRMS
+        musicCurrentVolume = 0
+        musicIsFadingOut = false
+        musicFadeOutAction = .none
+        musicActiveGenre = bed.genre
+        refreshMusicBaseGainLocked()
+
+        player.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+        if !isPaused {
+            player.play()
+            musicStartedPlaying = true
+            startMusicEnvelopeTimerLocked()
+        }
+    }
+
+    /// Configures Yap's speech-band EQ scoop so voice stays crystal-clear over music:
+    /// HPF 85 Hz, `-2.5 dB` @ 500 Hz (Q=1.0), `-3.5 dB` @ 2.2 kHz (Q=0.8), LPF 10 kHz.
+    private func configureSpeechScoopEQ(_ eq: AVAudioUnitEQ) {
+        guard eq.bands.count >= 4 else { return }
+        let hpf = eq.bands[0]
+        hpf.filterType = .highPass
+        hpf.frequency = 85
+        hpf.bypass = false
+
+        let scoopLow = eq.bands[1]
+        scoopLow.filterType = .parametric
+        scoopLow.frequency = 500
+        scoopLow.gain = -2.5
+        scoopLow.bandwidth = NarrationMusicMoodSelector.octaveBandwidth(forQ: 1.0)
+        scoopLow.bypass = false
+
+        let scoopPresence = eq.bands[2]
+        scoopPresence.filterType = .parametric
+        scoopPresence.frequency = 2_200
+        scoopPresence.gain = -3.5
+        scoopPresence.bandwidth = NarrationMusicMoodSelector.octaveBandwidth(forQ: 0.8)
+        scoopPresence.bypass = false
+
+        let lpf = eq.bands[3]
+        lpf.filterType = .lowPass
+        lpf.frequency = 10_000
+        lpf.bypass = false
+    }
+
+    private func refreshMusicBaseGainLocked() {
+        guard musicBedPostEQPerceptualRMS > 1e-6 else { return }
+        let voiceRMS = measuredActiveVoiceRMS()
+        musicBaseGain = NarrationMusicMoodSelector.recommendedBedGain(
+            bedPerceptualRMS: musicBedPostEQPerceptualRMS,
+            voiceRMS: voiceRMS,
+            level: narrationMusicLevel)
+    }
+
+    private func startMusicEnvelopeTimerLocked() {
+        musicEnvelopeTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            self?.tickMusicEnvelopeLocked()
+        }
+        musicEnvelopeTimer = timer
+        timer.resume()
+    }
+
+    private func tickMusicEnvelopeLocked() {
+        guard musicBranchAttached, let mixer = musicMixerNode else {
+            musicEnvelopeTimer?.cancel()
+            musicEnvelopeTimer = nil
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 1. Handle pause / stop / natural tail fade-outs cleanly.
+        if musicIsFadingOut {
+            let elapsedFade = now - musicFadeOutStartUptime
+            let dur = max(0.01, musicFadeOutDuration)
+            let progress = min(1.0, max(0.0, elapsedFade / dur))
+            // Smooth cosine fade-out to zero.
+            let curve = Float(0.5 * (1.0 + cos(Double.pi * progress)))
+            let vol = musicFadeOutStartVolume * curve
+            musicCurrentVolume = vol
+            mixer.outputVolume = vol
+            if progress >= 1.0 {
+                let action = musicFadeOutAction
+                musicIsFadingOut = false
+                musicFadeOutAction = .none
+                musicCurrentVolume = 0
+                mixer.outputVolume = 0
+                switch action {
+                case .pause:
+                    musicPlayerNode?.pause()
+                    musicEnvelopeTimer?.cancel()
+                    musicEnvelopeTimer = nil
+                case .stop, .tailEnd:
+                    teardownMusicBranchLocked()
+                    scheduleEngineIdleStopLocked()
+                case .none:
+                    break
+                }
+            }
+            return
+        }
+
+        guard isCurrent(musicActiveGen), !isPaused else { return }
+
+        // 2. Pause-anchored 8–10 s S-curve fade-in.
+        let elapsed = max(0, now - musicNarrationStartUptime - musicPausedAccumulatedSeconds)
+        let currentVoiceLevel = level
+
+        if musicFadeAnchorSeconds == nil, elapsed >= NarrationMusicMoodSelector.fadeInWindowStartSeconds {
+            let isVoiceDip = currentVoiceLevel < 0.08
+            let reachedFallback = elapsed >= NarrationMusicMoodSelector.fadeInWindowFallbackSeconds
+            if isVoiceDip || reachedFallback {
+                musicFadeAnchorSeconds = elapsed
+                refreshMusicBaseGainLocked()
+                let genreName = musicActiveGenre?.rawValue ?? "unknown"
+                Log.info(
+                    "speak music: fade-in anchored at \(String(format: "%.2f", elapsed))s "
+                        + "(genre=\(genreName), level=\(narrationMusicLevel.rawValue), baseGain=\(String(format: "%.3f", musicBaseGain)))"
+                )
+            }
+        }
+
+        let fadeGain: Float
+        if let anchor = musicFadeAnchorSeconds {
+            fadeGain = NarrationMusicMoodSelector.fadeInGain(
+                elapsedSeconds: elapsed,
+                anchorSeconds: anchor,
+                rampDuration: NarrationMusicMoodSelector.defaultFadeInRampSeconds)
+            let fadeProgress = NarrationMusicMoodSelector.fadeInProgress(
+                elapsedSeconds: elapsed,
+                anchorSeconds: anchor,
+                rampDuration: NarrationMusicMoodSelector.defaultFadeInRampSeconds)
+            updateMusicState(isActive: true, fadeProgress: fadeProgress)
+        } else {
+            fadeGain = 0
+        }
+
+        // 3. Phrase-aware ducking (120 ms attack to -2.5 dB under active speech; 700 ms release to +2.0 dB bloom in pauses).
+        let dt = 1.0 / 30.0
+        let speechActive = currentVoiceLevel >= 0.08
+        let duckTarget: Float = speechActive
+            ? pow(10.0, NarrationMusicLevel.speechDuckDB / 20.0)
+            : pow(10.0, NarrationMusicLevel.pauseBloomDB / 20.0)
+        let tau = speechActive ? 0.120 : 0.700
+        let alpha = Float(1.0 - exp(-dt / tau))
+        musicDuckEnvelope += alpha * (duckTarget - musicDuckEnvelope)
+
+        // 4. Optional short 180 ms de-click ramp when resuming from pause.
+        let resumeGain: Float
+        if let resumeStart = musicResumeRampStartUptime {
+            let t = min(1.0, max(0.0, (now - resumeStart) / 0.18))
+            resumeGain = Float(t)
+            if t >= 1.0 { musicResumeRampStartUptime = nil }
+        } else {
+            resumeGain = 1.0
+        }
+
+        // 5. Smooth click-to-mute / unmute ramp (150 ms fade down, 200 ms fade back up).
+        if let ramp = musicMuteRamp {
+            let eval = ramp.evaluate(at: now)
+            musicMuteGain = eval.value
+            if eval.finished {
+                musicMuteRamp = nil
+            }
+        } else {
+            musicMuteGain = isMusicMuted ? 0.0 : 1.0
+        }
+
+        let vol = min(2.0, max(0.0, musicBaseGain * fadeGain * musicDuckEnvelope * resumeGain * musicMuteGain))
+        musicCurrentVolume = vol
+        mixer.outputVolume = vol
+    }
+
+    private func startMusicFadeOutLocked(duration: TimeInterval, action: MusicFadeOutAction) {
+        guard musicBranchAttached else {
+            if action == .stop || action == .tailEnd {
+                scheduleEngineIdleStopLocked()
+            }
+            return
+        }
+        idleStopWorkItem?.cancel()
+        idleStopWorkItem = nil
+        musicIsFadingOut = true
+        musicFadeOutAction = action
+        musicFadeOutStartUptime = ProcessInfo.processInfo.systemUptime
+        musicFadeOutDuration = duration
+        musicFadeOutStartVolume = musicCurrentVolume
+        if musicEnvelopeTimer == nil {
+            startMusicEnvelopeTimerLocked()
+        }
+    }
+
+    private func handleMusicPauseLocked() {
+        guard musicActiveGen != 0 else { return }
+        if musicPauseStartedUptime == nil {
+            musicPauseStartedUptime = ProcessInfo.processInfo.systemUptime
+        }
+        guard musicBranchAttached else { return }
+        if musicCurrentVolume > 0.0005 {
+            startMusicFadeOutLocked(duration: 0.15, action: .pause)
+        } else {
+            musicPlayerNode?.pause()
+            musicEnvelopeTimer?.cancel()
+            musicEnvelopeTimer = nil
+        }
+    }
+
+    private func handleMusicResumeLocked() {
+        if let pausedAt = musicPauseStartedUptime {
+            musicPausedAccumulatedSeconds += max(0, ProcessInfo.processInfo.systemUptime - pausedAt)
+            musicPauseStartedUptime = nil
+        }
+        guard musicBranchAttached, isCurrent(musicActiveGen), let player = musicPlayerNode else { return }
+        if musicIsFadingOut && musicFadeOutAction == .pause {
+            musicIsFadingOut = false
+            musicFadeOutAction = .none
+        }
+        if !player.isPlaying {
+            musicResumeRampStartUptime = ProcessInfo.processInfo.systemUptime
+            player.play()
+            musicStartedPlaying = true
+        }
+        if musicEnvelopeTimer == nil {
+            startMusicEnvelopeTimerLocked()
+        }
+    }
+
+    private func finishMusicAtNarrationEndLocked() {
+        musicGenerationTask?.cancel()
+        musicGenerationTask = nil
+        if musicBranchAttached && musicCurrentVolume > 0.0005 {
+            // Gentle 2.2 s music tail fade-out after the final spoken buffer finishes.
+            startMusicFadeOutLocked(duration: 2.2, action: .tailEnd)
+        } else {
+            teardownMusicBranchLocked()
+            scheduleEngineIdleStopLocked()
+        }
+    }
+
+    private func detachMusicNodesLocked() {
+        musicEnvelopeTimer?.cancel()
+        musicEnvelopeTimer = nil
+        musicIsFadingOut = false
+        musicFadeOutAction = .none
+        musicStartedPlaying = false
+        musicCurrentVolume = 0
+        if let player = musicPlayerNode {
+            player.stop()
+        }
+        if let eng = engine {
+            if let player = musicPlayerNode { eng.detach(player) }
+            if let eq = musicEQNode { eng.detach(eq) }
+            if let mixer = musicMixerNode { eng.detach(mixer) }
+        }
+        musicPlayerNode = nil
+        musicEQNode = nil
+        musicMixerNode = nil
+        musicBranchAttached = false
+    }
+
+    private func teardownMusicBranchLocked() {
+        detachMusicNodesLocked()
+        musicFadeAnchorSeconds = nil
+        musicPauseStartedUptime = nil
+        musicResumeRampStartUptime = nil
+        musicMuteRamp = nil
+        musicMuteGain = 1.0
+        musicBedPostEQPerceptualRMS = 0
+        musicBaseGain = 0
+        musicActiveGenre = nil
+        updateMusicState(isActive: false, fadeProgress: 0)
+    }
+
+    private func measuredActiveVoiceRMS() -> Float {
+        lock.lock()
+        let sumSq = _voiceActiveSumSq
+        let frames = _voiceActiveFrames
+        lock.unlock()
+        // Need at least ~1 s of active voice frames; otherwise fall back to typical Phonon speech RMS.
+        guard frames >= 24_000, sumSq > 0 else { return 0.09 }
+        let rms = Float(sqrt(sumSq / Double(frames)))
+        return min(0.45, max(0.025, rms))
+    }
+
     // MARK: - Thread-safe state helpers
 
+    private func updateMusicState(
+        isActive: Bool? = nil,
+        fadeProgress: Float? = nil,
+        isMuted: Bool? = nil,
+        forceNotify: Bool = false
+    ) {
+        let stateToNotify: MusicState? = {
+            lock.lock()
+            defer { lock.unlock() }
+            if let isActive { _isMusicActive = isActive }
+            if let fadeProgress { _musicFadeProgress = min(1.0, max(0.0, fadeProgress)) }
+            if let isMuted { _isMusicMuted = isMuted }
+            let next = MusicState(
+                isActive: _isMusicActive,
+                fadeProgress: _musicFadeProgress,
+                isMuted: _isMusicMuted)
+            let prev = _lastNotifiedMusicState
+            let progressChanged = abs(next.fadeProgress - prev.fadeProgress) >= 0.01
+                || (next.fadeProgress != prev.fadeProgress && (next.fadeProgress <= 0 || next.fadeProgress >= 1))
+            let shouldNotify = forceNotify
+                || next.isActive != prev.isActive
+                || next.isMuted != prev.isMuted
+                || progressChanged
+            guard shouldNotify else { return nil }
+            _lastNotifiedMusicState = next
+            return next
+        }()
+        if let stateToNotify {
+            DispatchQueue.main.async { [weak self] in
+                self?.onMusicStateChange?(stateToNotify)
+            }
+        }
+    }
+
     private func nextGeneration(speaking: Bool) -> UInt64 {
+        let notifyReset: MusicState?
+        let gen: UInt64
         lock.lock()
-        defer { lock.unlock() }
         generation &+= 1
+        gen = generation
         _isSpeaking = speaking
         _isPaused = false
         _didFinishNaturally = false
+        _isMusicActive = false
+        _musicFadeProgress = 0
+        _isMusicMuted = false
         _level = 0
+        _voiceActiveSumSq = 0
+        _voiceActiveFrames = 0
         waveformBuffer.reset()
-        return generation
+        if _lastNotifiedMusicState != .inactive {
+            _lastNotifiedMusicState = .inactive
+            notifyReset = .inactive
+        } else {
+            notifyReset = nil
+        }
+        lock.unlock()
+        if let notifyReset {
+            DispatchQueue.main.async { [weak self] in
+                self?.onMusicStateChange?(notifyReset)
+            }
+        }
+        return gen
     }
 
     private func isCurrent(_ gen: UInt64) -> Bool {
@@ -711,15 +1418,31 @@ final class Speaker: @unchecked Sendable {
     }
 
     private func setStopped(finishedNaturally: Bool = false) -> Bool {
+        let notifyReset: MusicState?
+        let was: Bool
         lock.lock()
-        defer { lock.unlock() }
-        let was = _isSpeaking
+        was = _isSpeaking
         generation &+= 1
         _isSpeaking = false
         _isPaused = false
         _didFinishNaturally = finishedNaturally
+        _isMusicActive = false
+        _musicFadeProgress = 0
+        _isMusicMuted = false
         _level = 0
         waveformBuffer.reset()
+        if _lastNotifiedMusicState != .inactive {
+            _lastNotifiedMusicState = .inactive
+            notifyReset = .inactive
+        } else {
+            notifyReset = nil
+        }
+        lock.unlock()
+        if let notifyReset {
+            DispatchQueue.main.async { [weak self] in
+                self?.onMusicStateChange?(notifyReset)
+            }
+        }
         return was
     }
 
@@ -730,13 +1453,22 @@ final class Speaker: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func ingestPlaybackAudio(samples: UnsafeBufferPointer<Float>, sampleRate: Double, level: Float) {
+    private func ingestPlaybackAudio(
+        samples: UnsafeBufferPointer<Float>,
+        sampleRate: Double,
+        rawRMS: Float,
+        level: Float
+    ) {
         lock.lock()
         if _isPaused || !_isSpeaking {
             _level = 0
             waveformBuffer.reset()
         } else {
             _level = level
+            if rawRMS > 0.015 {
+                _voiceActiveSumSq += Double(rawRMS * rawRMS) * Double(samples.count)
+                _voiceActiveFrames += samples.count
+            }
             waveformBuffer.ingest(samples: samples, sampleRate: sampleRate, noiseFloor: 0.002)
         }
         lock.unlock()

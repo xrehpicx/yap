@@ -53,6 +53,18 @@ final class HUD {
         set { model.onReplaySpeaker = newValue }
     }
 
+    /// Called when the speaker icon is clicked while background music is active to mute/unmute music.
+    var onToggleSpeakerMusicMute: (() -> Void)? {
+        get { model.onToggleSpeakerMusicMute }
+        set { model.onToggleSpeakerMusicMute = newValue }
+    }
+
+    /// Updates the live background music animation & mute indicator on the Read Aloud pill.
+    func updateSpeakerMusicState(_ state: Speaker.MusicState) {
+        guard model.speakerMusicState != state else { return }
+        model.speakerMusicState = state
+    }
+
     /// Called when the "Meeting" button is clicked on a hands-free take to continue it as a meeting note.
     var onSwitchToMeeting: (() -> Void)? {
         get { model.onSwitchToMeeting }
@@ -183,12 +195,14 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 
 final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
+    @Published var speakerMusicState: Speaker.MusicState = .inactive
     var levelProvider: (() -> Float)?
     var waveformProvider: (() -> [Float])?
     var onStop: (() -> Void)?
     var onToggleSpeakerPause: (() -> Void)?
     var onCycleSpeakerRate: (() -> Void)?
     var onReplaySpeaker: (() -> Void)?
+    var onToggleSpeakerMusicMute: (() -> Void)?
     var onSwitchToMeeting: (() -> Void)?
     var onCopyPromptText: ((String) -> Void)?
     var onDismissCopyPrompt: (() -> Void)?
@@ -251,15 +265,16 @@ private struct Pill: View {
                     return nil
                 }()
                 if let speaking = speakingState {
-                    let active = !speaking.paused && !speaking.finished
-                    ZStack {
-                        Circle()
-                            .fill(active ? Palette.accent.opacity(0.16) : ink.opacity(0.08))
-                        Image(systemName: active ? "speaker.wave.2.fill" : "speaker.wave.1.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(active ? Palette.accent : ink.opacity(0.55))
+                    SpeakerMusicIndicatorButton(
+                        active: !speaking.paused && !speaking.finished,
+                        finished: speaking.finished,
+                        musicState: model.speakerMusicState,
+                        frozenTime: model.frozenTime,
+                        ink: ink,
+                        scheme: scheme
+                    ) {
+                        model.onToggleSpeakerMusicMute?()
                     }
-                    .frame(width: 22, height: 22)
                     .padding(.leading, -8)
                     .transition(.opacity)
                 }
@@ -433,6 +448,127 @@ private struct CopyPromptDismissButton: View {
         .onHover { hovering = $0 }
         .help("Dismiss")
         .accessibilityLabel("Dismiss")
+    }
+}
+
+/// Leading speaker indicator on the Read Aloud pill. When background music fades in, blooms a soft
+/// pulsing harmonic ring and shimmering mini `music.note` badge in sync with `musicState.fadeProgress`,
+/// and lets the user click to mute/unmute background music without interrupting voice playback.
+private struct SpeakerMusicIndicatorButton: View {
+    let active: Bool
+    let finished: Bool
+    let musicState: Speaker.MusicState
+    let frozenTime: TimeInterval?
+    let ink: Color
+    let scheme: ColorScheme
+    let onToggleMusicMute: () -> Void
+    @State private var hovering = false
+
+    private var musicActive: Bool {
+        musicState.isActive && !finished
+    }
+
+    private var bloom: CGFloat {
+        CGFloat(min(1, max(0, musicState.fadeProgress)))
+    }
+
+    private var musicPlaying: Bool {
+        musicActive && !musicState.isMuted && active && bloom > 0.005
+    }
+
+    var body: some View {
+        let content = TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !musicPlaying)) { timeline in
+            let time = frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
+            let breath = musicPlaying ? CGFloat(0.5 + 0.5 * sin(time * 2.4)) : 0
+            let pulse = musicPlaying ? CGFloat((time * 0.42).truncatingRemainder(dividingBy: 1.0)) : 0
+            let noteFloat = musicPlaying ? CGFloat(-0.8 * sin(time * 3.1)) : 0
+            let showBadge = musicActive && (bloom > 0.005 || musicState.isMuted)
+
+            ZStack {
+                if musicPlaying {
+                    // Expanding harmonic halo that blooms smoothly with musicFadeProgress.
+                    Circle()
+                        .stroke(Palette.accent.opacity(bloom * (1.0 - pulse) * 0.34), lineWidth: 1.0)
+                        .scaleEffect(1.0 + 0.28 * pulse)
+                    // Gentle breathing accent ring.
+                    Circle()
+                        .strokeBorder(Palette.accent.opacity(bloom * (0.28 + 0.24 * breath)), lineWidth: 1.15)
+                        .scaleEffect(1.0 + 0.07 * breath * bloom)
+                }
+
+                Circle()
+                    .fill(
+                        active
+                            ? Palette.accent.opacity(
+                                hovering && musicActive
+                                    ? 0.26
+                                    : (0.16 + (musicPlaying ? 0.06 * bloom : 0)))
+                            : ink.opacity(hovering && musicActive ? 0.14 : 0.08)
+                    )
+
+                Image(systemName: active ? "speaker.wave.2.fill" : "speaker.wave.1.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(active ? Palette.accent : ink.opacity(0.55))
+
+                if showBadge {
+                    let badgeOpacity = musicState.isMuted ? max(0.75, bloom) : bloom
+                    let badgeScale: CGFloat = musicState.isMuted
+                        ? 1.0
+                        : (0.72 + 0.28 * bloom + (musicPlaying ? 0.06 * breath : 0))
+                    ZStack {
+                        Circle()
+                            .fill(Palette.paper(scheme))
+                            .overlay(
+                                Circle().strokeBorder(
+                                    musicState.isMuted
+                                        ? ink.opacity(0.20)
+                                        : Palette.accent.opacity(0.45),
+                                    lineWidth: 0.75
+                                )
+                            )
+                        Image(systemName: "music.note")
+                            .font(.system(size: 6.2, weight: .bold))
+                            .foregroundStyle(
+                                musicState.isMuted
+                                    ? ink.opacity(0.42)
+                                    : (active ? Palette.accent : ink.opacity(0.55))
+                            )
+                        if musicState.isMuted {
+                            // Crisp diagonal slash over the dimmed note when background music is muted.
+                            Capsule()
+                                .fill(Palette.paper(scheme))
+                                .frame(width: 9.5, height: 2.2)
+                                .rotationEffect(.degrees(-45))
+                            Capsule()
+                                .fill(ink.opacity(0.68))
+                                .frame(width: 9.0, height: 1.1)
+                                .rotationEffect(.degrees(-45))
+                        }
+                    }
+                    .frame(width: 11, height: 11)
+                    .scaleEffect(badgeScale)
+                    .opacity(badgeOpacity)
+                    .offset(x: 8.5, y: -7.5 + noteFloat)
+                }
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Circle().inset(by: -3))
+        }
+        .animation(.easeOut(duration: 0.18), value: musicState.isMuted)
+        .animation(.easeOut(duration: 0.18), value: musicActive)
+
+        if musicActive {
+            let label = musicState.isMuted ? "Unmute background music" : "Mute background music"
+            Button(action: onToggleMusicMute) {
+                content
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help(label)
+            .accessibilityLabel(label)
+        } else {
+            content
+        }
     }
 }
 
