@@ -180,6 +180,12 @@ struct Config: Codable, Equatable {
     /// When false, leaves the clipboard untouched and shows an interactive Copy button on the HUD pill.
     var autoCopyWhenNoField = true
     var trailingSpace = true
+    /// Stream stabilized words directly into the focused input while holding the hotkey without
+    /// touching the clipboard ("Type as you speak"). Opt-in while users try it.
+    var liveTypeAsYouSpeak = false
+    /// Sweep a warm golden-amber Liquid Ink Shimmer across each newly live-typed word and show a
+    /// soft glowing caret aura. Enabled by default whenever live typing is on.
+    var typingShimmerAnimation = true
     var sounds = true
     var hud = true
     var history = true
@@ -324,6 +330,8 @@ struct Config: Codable, Equatable {
         restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
         autoCopyWhenNoField = decode(Bool.self, forKey: .autoCopyWhenNoField, default: autoCopyWhenNoField)
         trailingSpace = decode(Bool.self, forKey: .trailingSpace, default: trailingSpace)
+        liveTypeAsYouSpeak = decode(Bool.self, forKey: .liveTypeAsYouSpeak, default: liveTypeAsYouSpeak)
+        typingShimmerAnimation = decode(Bool.self, forKey: .typingShimmerAnimation, default: typingShimmerAnimation)
         sounds = decode(Bool.self, forKey: .sounds, default: sounds)
         hud = decode(Bool.self, forKey: .hud, default: hud)
         history = decode(Bool.self, forKey: .history, default: history)

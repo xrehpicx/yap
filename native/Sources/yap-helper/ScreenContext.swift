@@ -474,10 +474,49 @@ enum ScreenContext {
         return (text as? String).map { String($0.suffix(maxElementCharacters)) }
     }
 
-    private static func isElectron(_ app: NSRunningApplication) -> Bool {
+    private static let chromiumOrElectronBundlePrefixes: [String] = [
+        "com.google.Chrome",
+        "company.thebrowser.",      // Arc, Dia
+        "com.brave.",
+        "com.microsoft.edgemac",
+        "com.vivaldi.",
+        "com.operasoftware.",
+        "org.chromium.",
+        "ai.perplexity.comet",
+        "com.ardia.",
+        "app.ardia.",
+        "com.t3tools.",
+        "com.tinyspeck.",           // Slack
+        "com.hnc.Discord",
+        "notion.id",
+        "net.whatsapp.",
+        "com.anthropic.claudefordesktop",
+        "com.openai.chat",
+        "com.linear",
+        "md.obsidian",
+        "com.microsoft.VSCode",
+        "com.todesktop.",           // Cursor, Linear desktop, etc.
+        "com.exafunction.windsurf",
+    ]
+
+    private static func isElectronOrChromium(_ app: NSRunningApplication) -> Bool {
+        if let bundleID = app.bundleIdentifier,
+           chromiumOrElectronBundlePrefixes.contains(where: { bundleID.hasPrefix($0) })
+        {
+            return true
+        }
         guard let bundle = app.bundleURL else { return false }
-        let framework = bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
-        return FileManager.default.fileExists(atPath: framework.path)
+        let frameworks = [
+            "Contents/Frameworks/Electron Framework.framework",
+            "Contents/Frameworks/Chromium Embedded Framework.framework",
+            "Contents/Frameworks/Google Chrome Framework.framework",
+            "Contents/Frameworks/Brave Browser Framework.framework",
+            "Contents/Frameworks/Arc Framework.framework",
+            "Contents/Frameworks/Microsoft Edge Framework.framework",
+        ]
+        return frameworks.contains {
+            FileManager.default.fileExists(atPath: bundle.appendingPathComponent($0).path)
+        }
     }
 
     static func forgetTerminated(pid: pid_t) {
@@ -486,8 +525,10 @@ enum ScreenContext {
         lock.unlock()
     }
 
-    /// Asks an Electron app (T3 Code, Slack, Notion…) to build its accessibility tree, once per process.
-    /// Used by edit learning even when screen context is off.
+    /// Asks an Electron or Chromium app (Chrome, Arc, Ardia, Brave, T3 Code, Slack, Discord,
+    /// Notion, WhatsApp…) to expose its accessibility tree by setting BOTH
+    /// `AXManualAccessibility` and `AXEnhancedUserInterface` once per process.
+    /// Used by screen context, edit learning, and live typing bounds tracking.
     static func enableElectronAccessibility(pid: pid_t) {
         lock.lock()
         let done = enabledElectronApps.contains(pid)
@@ -501,8 +542,9 @@ enum ScreenContext {
     private static func enableElectronAccessibility(_ app: NSRunningApplication, element: AXUIElement) {
         lock.lock()
         defer { lock.unlock() }
-        guard !enabledElectronApps.contains(app.processIdentifier), isElectron(app) else { return }
+        guard !enabledElectronApps.contains(app.processIdentifier), isElectronOrChromium(app) else { return }
         AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         enabledElectronApps.insert(app.processIdentifier)
     }
 
