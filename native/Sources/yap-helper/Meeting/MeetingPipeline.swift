@@ -3303,8 +3303,23 @@ enum MeetingFinalizer {
                 break
             }
         }
-        if let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir) {
+        let priorDoc = MeetingStore.loadTranscript(in: sessionDir)
+        let generatedTitle = MeetingStore.loadGeneratedTitle(in: sessionDir)
+        let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir)
+        var resolvedTitleSource: MeetingTitleSource? = priorDoc?.titleSource
+        if let overrideTitle {
             title = overrideTitle
+            resolvedTitleSource = .user
+        } else if let generatedTitle {
+            title = generatedTitle.title
+            resolvedTitleSource = generatedTitle.source
+        } else if let prior = priorDoc, !prior.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            title = prior.title
+        }
+        if let prior = priorDoc {
+            for (spk, name) in prior.speakerRenames where speakerRenames[spk] == nil && !unknownSpeakerIds.contains(spk) {
+                speakerRenames[spk] = name
+            }
         }
 
         var resolvedOpts = options
@@ -3375,6 +3390,14 @@ enum MeetingFinalizer {
         if let endedAt { doc.endedAt = endedAt }
         doc.languageMode = languageMode
         doc.pauseEvents = MeetingPauseEvent.merge(rawPauseEvents)
+        if let resolvedTitleSource { doc.titleSource = resolvedTitleSource }
+        if let prior = priorDoc {
+            doc.isPinned = prior.isPinned
+            doc.isAmbient = prior.isAmbient
+            doc.ambientClockVersion = prior.ambientClockVersion
+            doc.audioStartOffsetSeconds = prior.audioStartOffsetSeconds
+            if doc.collab == nil { doc.collab = prior.collab }
+        }
         if let vocabCtx = resolvedOpts.vocabularyContext, !vocabCtx.isEmpty {
             MeetingVocabularyCorrector.apply(to: &doc, context: vocabCtx)
         }
@@ -3476,13 +3499,27 @@ enum MeetingFinalizer {
             try MeetingStore.saveTranscript(doc, in: sessionDir)
         }
         if !MeetingStore.isEmptySession(doc, in: sessionDir) {
-            progress?("Compressing & archiving meeting audio…")
-            MeetingStorageTier.archiveToCompactTier(
-                in: sessionDir,
-                micSamples: micSamples,
-                sysSamples: sysSamples,
-                deleteRawWAVs: resolvedOpts.archiveToCompactTier
-            )
+            let fm = FileManager.default
+            let hasPlaybackM4A = fm.fileExists(atPath: sessionDir.appendingPathComponent("audio.m4a").path)
+            let hasRawMicWAVs = ((try? fm.contentsOfDirectory(atPath: micDir.path)) ?? [])
+                .contains { $0.lowercased().hasSuffix(".wav") }
+            let hasRawSysWAVs = ((try? fm.contentsOfDirectory(atPath: sysDir.path)) ?? [])
+                .contains { $0.lowercased().hasSuffix(".wav") }
+            if hasRawMicWAVs || hasRawSysWAVs || !hasPlaybackM4A {
+                progress?("Compressing & archiving meeting audio…")
+                MeetingStorageTier.archiveToCompactTier(
+                    in: sessionDir,
+                    micSamples: micSamples,
+                    sysSamples: sysSamples,
+                    deleteRawWAVs: resolvedOpts.archiveToCompactTier
+                )
+            } else if WaveformCache.load(in: sessionDir) == nil, !micSamples.isEmpty || !sysSamples.isEmpty {
+                let wf = WaveformCache.compute(mic: micSamples, sys: sysSamples)
+                WaveformCache.save(wf, in: sessionDir)
+            }
+        }
+        if sessionDir.deletingLastPathComponent().standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL {
+            MeetingSpeakerCollapseMigrator.stampFinalized(sessionId: doc.id)
         }
         return doc
     }

@@ -2137,6 +2137,11 @@ final class AmbientRecordingController: @unchecked Sendable {
             try? MeetingStore.saveTranscript(doc, in: dir)
             if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
         }
+        if doc.status == .completed {
+            MeetingSpeakerCollapseMigrator.stampFinalized(
+                sessionId: doc.id,
+                root: dir.deletingLastPathComponent())
+        }
         return (doc, enrolled)
     }
 

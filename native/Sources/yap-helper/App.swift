@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private weak var pauseMeetingMenuItem: NSMenuItem?
     private weak var stopMeetingMenuItem: NSMenuItem?
     private weak var toggleMeetingHUDMenuItem: NSMenuItem?
+    private let speakerCollapseMigrationRunner = MeetingSpeakerCollapseMigrationRunner()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("Yap starting (pid \(state.pid))")
@@ -4106,6 +4107,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
+        speakerCollapseMigrationRunner.start(
+            initialDelaySeconds: 8.0,
+            busyBackoffSeconds: 10.0,
+            betweenMeetingsDelaySeconds: 2.0,
+            configProvider: { [weak self] in
+                let app = self
+                return await MainActor.run { app?.config ?? Config.load() }
+            },
+            isBusy: { [weak self] in
+                let app = self
+                return await MainActor.run {
+                    guard let app else { return true }
+                    return !app.phase.isIdle
+                        || app.meetingController.isRecording
+                        || app.meetingController.isFinalizing
+                }
+            },
+            activeSessionIDs: { [weak self] in
+                let app = self
+                return await MainActor.run {
+                    guard let app else { return (nil, []) }
+                    return (
+                        app.meetingController.activeSessionID,
+                        app.meetingController.pendingFinalizingSessionIds
+                    )
+                }
+            },
+            onSessionMigrated: { [weak self] sessionId in
+                let app = self
+                await MainActor.run {
+                    guard let app else { return }
+                    app.store?.meetingsRevision &+= 1
+                    app.store?.reloadMeetings()
+                    if app.store?.selectedMeetingId == sessionId {
+                        app.store?.selectMeeting(id: sessionId)
+                    }
+                }
+            }
+        )
     }
 
     /// After an ambient Save / rename / bookmark: refresh lists, bump the revision the Ambient

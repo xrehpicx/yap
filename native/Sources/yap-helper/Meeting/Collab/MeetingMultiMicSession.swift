@@ -435,10 +435,32 @@ extension MeetingFinalizer {
             Log.info(String(format: "meeting collab: collapsed %.1f s of empty dead gap(s) across all tracks", compacted.collapsedSeconds))
         }
 
+        let priorDoc = MeetingStore.loadTranscript(in: sessionDir)
+        let generatedTitle = MeetingStore.loadGeneratedTitle(in: sessionDir)
+        let overrideTitle = MeetingStore.loadTitleOverride(in: sessionDir)
+        var resolvedTitle = layout.title
+        var resolvedTitleSource: MeetingTitleSource? = priorDoc?.titleSource
+        if let overrideTitle {
+            resolvedTitle = overrideTitle
+            resolvedTitleSource = .user
+        } else if let generatedTitle {
+            resolvedTitle = generatedTitle.title
+            resolvedTitleSource = generatedTitle.source
+        } else if let prior = priorDoc, !prior.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedTitle = prior.title
+        }
+
         var doc = MeetingTranscriptDocument(
-            id: layout.sessionID, title: layout.title, createdAt: layout.createdAt, endedAt: layout.endedAt,
+            id: layout.sessionID, title: resolvedTitle, createdAt: layout.createdAt, endedAt: layout.endedAt,
             status: .completed, captureMode: systemTracks.isEmpty ? .singleMic : .dualChannel,
             languageMode: layout.languageMode, pauseEvents: compacted.pauseEvents, collab: layout.collab)
+        if let resolvedTitleSource { doc.titleSource = resolvedTitleSource }
+        if let prior = priorDoc {
+            doc.isPinned = prior.isPinned
+            doc.isAmbient = prior.isAmbient
+            doc.ambientClockVersion = prior.ambientClockVersion
+            doc.audioStartOffsetSeconds = prior.audioStartOffsetSeconds
+        }
 
         guard let grid = MeetingMultiMicFusion.makeGrid(tracks: roomTracks + systemTracks, config: fusionConfig) else {
             try MeetingStore.saveTranscript(doc, in: sessionDir)
@@ -498,7 +520,12 @@ extension MeetingFinalizer {
         // Preserve explicit local speaker renames; room participants are already named from the
         // room roster above, while unknown guests & remote callers stay neutral on the host so
         // personal contacts from the host's voiceprint library are never leaked to peers.
-        let renames = layout.speakerRenames
+        var renames = layout.speakerRenames
+        if let prior = priorDoc {
+            for (spk, name) in prior.speakerRenames where renames[spk] == nil {
+                renames[spk] = name
+            }
+        }
         doc.speakerRenames = renames
         for i in speakers.indices { if let r = renames[speakers[i].id] { speakers[i].displayName = r } }
         for i in segments.indices { if let r = renames[segments[i].speakerId] { segments[i].speakerLabel = r } }
@@ -540,6 +567,9 @@ extension MeetingFinalizer {
                 in: sessionDir,
                 deleteRawWAVs: options.archiveToCompactTier
             )
+        }
+        if sessionDir.deletingLastPathComponent().standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL {
+            MeetingSpeakerCollapseMigrator.stampFinalized(sessionId: doc.id)
         }
         return doc
     }

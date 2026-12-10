@@ -1602,11 +1602,13 @@ final class MeetingController: @unchecked Sendable {
                        let doc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: outData)
                     {
                         let finalDoc = applyEphemeralScreenIfNeeded(doc)
+                        MeetingSpeakerCollapseMigrator.stampFinalized(sessionId: finalDoc.id)
                         self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(finalDoc, reason)
                         enforceRetention()
                     } else if let saved = MeetingStore.loadTranscript(in: sessionDir) {
                         let finalDoc = applyEphemeralScreenIfNeeded(saved)
+                        MeetingSpeakerCollapseMigrator.stampFinalized(sessionId: finalDoc.id)
                         self.publishRoomPackageIfHost(sessionDir)
                         self.onSessionFinalized?(finalDoc, reason)
                         enforceRetention()
