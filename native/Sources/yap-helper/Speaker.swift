@@ -67,7 +67,7 @@ final class Speaker: @unchecked Sendable {
     private var _isPaused = false
     private var _playbackRate: Float = 1.0
     private var _narrationMusicEnabled = false
-    private var _narrationMusicLevel: NarrationMusicLevel = .balanced
+    private var _narrationMusicLevel: NarrationMusicLevel = .default
     private var _isMusicActive = false
     private var _musicFadeProgress: Float = 0
     private var _isMusicMuted = false

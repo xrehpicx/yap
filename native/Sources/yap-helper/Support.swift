@@ -246,8 +246,8 @@ struct Config: Codable, Equatable {
     var speechRate: Double = 1.0
     /// Opt-in mood-tuned background music for long Read Aloud narrations (>20 s). Off by default.
     var narrationMusic = false
-    /// Perceived background music loudness relative to voice: "subtle" (-17.5 dB), "balanced" (-13.5 dB), or "present" (-10.5 dB).
-    var narrationMusicLevel: String = NarrationMusicLevel.balanced.rawValue
+    /// Perceived background music loudness relative to voice: "subtle" (-15.0 dB, default), "balanced" (-11.0 dB), or "present" (-7.5 dB).
+    var narrationMusicLevel: String = NarrationMusicLevel.default.rawValue
     /// Read-aloud TTS engine: "phonon" (default, ~10 ms first audio), "neutts", "supertonic3", or "chatterbox".
     var ttsEngine = TTSEngineID.default.rawValue
     /// NeuTTS-2E emotion ("neutral", "happy", "sad", "angry", "surprised", "fearful", "disgusted").

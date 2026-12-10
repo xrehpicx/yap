@@ -229,6 +229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if !self.phase.isIdle { return self.recorder.waveformLevels }
             return self.speaker.isSpeaking ? self.speaker.waveformLevels : self.recorder.waveformLevels
         }
+        hud.resourcePressureProvider = { [weak self] in
+            guard let self else { return nil }
+            let isMigrating = self.speakerCollapseMigrationRunner.isActivelyRefinalizing
+            return SystemResourcePressureMonitor.currentState(isMigratingMeetings: isMigrating).reason
+        }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
         hud.onToggleSpeakerPause = { [weak self] in self?.toggleSpeakerPause() }
         hud.onCycleSpeakerRate = { [weak self] in self?.cycleSpeakerRate() }
@@ -4235,6 +4240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return await MainActor.run {
                     guard let app else { return true }
                     return !app.phase.isIdle
+                        || app.speaker.isSpeaking
                         || app.meetingController.isRecording
                         || app.meetingController.isFinalizing
                 }
@@ -4258,6 +4264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     if app.store?.selectedMeetingId == sessionId {
                         app.store?.selectMeeting(id: sessionId)
                     }
+                }
+            },
+            onActivityChange: { [weak self] _ in
+                let app = self
+                await MainActor.run {
+                    app?.hud.refreshResourcePressure()
                 }
             }
         )

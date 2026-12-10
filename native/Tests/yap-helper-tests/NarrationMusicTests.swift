@@ -311,18 +311,24 @@ final class NarrationMusicTests: XCTestCase {
     // MARK: - Config Backwards Compatibility & Persistence
 
     func testConfigBackwardsCompatibleDecodingAndRoundTripForNarrationMusic() throws {
-        // Legacy configs without music keys default cleanly to off + balanced.
+        // Default music level is subtle (-15.0 dB), while all 3 options remain selectable.
+        XCTAssertEqual(NarrationMusicLevel.default, .subtle)
+        XCTAssertEqual(NarrationMusicLevel.default.targetRelativeDB, -15.0, accuracy: 1e-5)
+        XCTAssertEqual(NarrationMusicLevel.allCases, [.subtle, .balanced, .present])
+        XCTAssertEqual(Speaker().narrationMusicLevel, .subtle)
+
+        // Legacy configs without music keys default cleanly to off + subtle.
         let legacy = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertFalse(legacy.narrationMusic)
-        XCTAssertEqual(legacy.narrationMusicLevel, "balanced")
-        XCTAssertEqual(NarrationMusicLevel(configValue: legacy.narrationMusicLevel), .balanced)
+        XCTAssertEqual(legacy.narrationMusicLevel, "subtle")
+        XCTAssertEqual(NarrationMusicLevel(configValue: legacy.narrationMusicLevel), .subtle)
 
-        // Invalid level string falls back safely to "balanced" without failing decode.
+        // Invalid level string falls back safely to "subtle" without failing decode.
         let malformed = try JSONDecoder().decode(
             Config.self,
             from: Data(#"{"narrationMusic": true, "narrationMusicLevel": "super_loud"}"#.utf8))
         XCTAssertTrue(malformed.narrationMusic)
-        XCTAssertEqual(malformed.narrationMusicLevel, "balanced")
+        XCTAssertEqual(malformed.narrationMusicLevel, "subtle")
 
         // Valid save/load round-trip.
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

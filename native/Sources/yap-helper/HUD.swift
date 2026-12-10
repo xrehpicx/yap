@@ -65,6 +65,24 @@ final class HUD {
         model.speakerMusicState = state
     }
 
+    /// Supplies an optional user-facing explanation when macOS or background work is contending
+    /// for compute resources (thermal throttling, Low Power Mode, heavy load, or transcript migration).
+    var resourcePressureProvider: (() -> String?)?
+
+    /// Refreshes the chip's resource-limitation warning indicator if an active pill is visible.
+    func refreshResourcePressure() {
+        guard showsResourcePressureIndicator(for: model.content) else {
+            if model.resourcePressureReason != nil {
+                model.resourcePressureReason = nil
+            }
+            return
+        }
+        let next = resourcePressureProvider?()
+        if model.resourcePressureReason != next {
+            model.resourcePressureReason = next
+        }
+    }
+
     /// Called when the "Meeting" button is clicked on a hands-free take to continue it as a meeting note.
     var onSwitchToMeeting: (() -> Void)? {
         get { model.onSwitchToMeeting }
@@ -106,6 +124,11 @@ final class HUD {
     private let model = HUDModel()
     private let panel: NSPanel
     private var hideWorkItem: DispatchWorkItem?
+    private var pressureRefreshTimer: Timer?
+
+    deinit {
+        pressureRefreshTimer?.invalidate()
+    }
 
     init() {
         panel = HUDPanel(
@@ -144,6 +167,36 @@ final class HUD {
         }
         panel.ignoresMouseEvents = !isInteractive
         model.content = content
+        updatePressureMonitoring(for: content)
+    }
+
+    private func showsResourcePressureIndicator(for content: Content?) -> Bool {
+        switch content {
+        case .listening, .transcribing:
+            return true
+        case .speaking(_, _, finished: false):
+            return true
+        case .speaking(_, _, finished: true), .copyPrompt, .message, .none:
+            return false
+        }
+    }
+
+    private func updatePressureMonitoring(for content: Content?) {
+        guard showsResourcePressureIndicator(for: content) else {
+            pressureRefreshTimer?.invalidate()
+            pressureRefreshTimer = nil
+            if model.resourcePressureReason != nil {
+                model.resourcePressureReason = nil
+            }
+            return
+        }
+        refreshResourcePressure()
+        guard pressureRefreshTimer == nil, resourcePressureProvider != nil else { return }
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.refreshResourcePressure()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pressureRefreshTimer = timer
     }
 
     /// Draws Yap's orange text caret in place of an SF Symbol (used for "Remembered").
@@ -171,6 +224,7 @@ final class HUD {
             }
             self.panel.ignoresMouseEvents = true
             self.model.content = nil
+            self.updatePressureMonitoring(for: nil)
             // Let the exit animation finish before taking the window off screen.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 if self.model.content == nil { self.panel.orderOut(nil) }
@@ -196,6 +250,7 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 final class HUDModel: ObservableObject {
     @Published var content: HUD.Content?
     @Published var speakerMusicState: Speaker.MusicState = .inactive
+    @Published var resourcePressureReason: String?
     var levelProvider: (() -> Float)?
     var waveformProvider: (() -> [Float])?
     var onStop: (() -> Void)?
@@ -292,6 +347,10 @@ private struct Pill: View {
                 )
                     .frame(width: Waveform.width, height: 18)
                     .transition(.opacity)
+                if !(speakingState?.finished ?? false), let pressureReason = model.resourcePressureReason {
+                    ResourcePressureIndicator(reason: pressureReason, scheme: scheme)
+                        .transition(.opacity)
+                }
                 if canSwitchToMeeting {
                     ContinueAsMeetingButton(ink: ink) { model.onSwitchToMeeting?() }
                         .padding(.leading, 2)
@@ -371,6 +430,31 @@ private struct Pill: View {
         )
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.16), radius: 12, y: 5)
         .padding(.horizontal, 10)
+        .animation(.easeInOut(duration: 0.22), value: model.resourcePressureReason)
+    }
+}
+
+/// Compact warm-amber warning badge tucked into the dictation/transcribing and Read Aloud pills
+/// whenever macOS thermal throttling, Low Power Mode, heavy CPU load, or background transcript
+/// migration may make processing slightly slower.
+private struct ResourcePressureIndicator: View {
+    let reason: String
+    let scheme: ColorScheme
+
+    private var amber: Color {
+        scheme == .dark
+            ? Color(red: 0.98, green: 0.70, blue: 0.20)
+            : Color(red: 0.85, green: 0.50, blue: 0.04)
+    }
+
+    var body: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(amber)
+            .frame(width: 14, height: 18)
+            .contentShape(Rectangle())
+            .help(reason)
+            .accessibilityLabel("Resource limitation: \(reason)")
     }
 }
 

@@ -11,6 +11,8 @@ enum NarrationMusicLevel: String, Codable, CaseIterable, Identifiable, Sendable 
     case balanced
     case present
 
+    static let `default`: NarrationMusicLevel = .subtle
+
     var id: String { rawValue }
 
     var displayName: String {
@@ -23,7 +25,7 @@ enum NarrationMusicLevel: String, Codable, CaseIterable, Identifiable, Sendable 
 
     /// Nominal post-EQ perceptual loudness (180–4000 Hz) relative to active voice RMS, in dB.
     /// During dense speech the ducker attenuates by an extra `-2.5 dB`; during natural sentence pauses
-    /// it blooms gently by `+2.0 dB` (so `balanced` sits at `-13.5 dB` under speech and `-9.0 dB` in pauses).
+    /// it blooms gently by `+2.0 dB` (so `subtle` sits at `-17.5 dB` under speech and `-13.0 dB` in pauses).
     var targetRelativeDB: Float {
         switch self {
         case .subtle: return -15.0
@@ -39,7 +41,7 @@ enum NarrationMusicLevel: String, Codable, CaseIterable, Identifiable, Sendable 
 
     init(configValue: String) {
         self = NarrationMusicLevel(rawValue: configValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-            ?? .balanced
+            ?? .default
     }
 }
 

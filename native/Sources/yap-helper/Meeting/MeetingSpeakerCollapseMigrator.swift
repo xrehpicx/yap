@@ -320,6 +320,22 @@ enum MeetingSpeakerCollapseMigrator {
 final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
+    private var _isActivelyRefinalizing = false
+
+    /// True only while a background `meeting-finalize` refinalization is actively executing.
+    var isActivelyRefinalizing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isActivelyRefinalizing
+    }
+
+    private func setActivelyRefinalizing(_ active: Bool) -> Bool {
+        lock.lock()
+        let changed = _isActivelyRefinalizing != active
+        _isActivelyRefinalizing = active
+        lock.unlock()
+        return changed
+    }
 
     func start(
         root: URL = MeetingStore.rootDirectory,
@@ -330,6 +346,7 @@ final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
         isBusy: @escaping @Sendable () async -> Bool,
         activeSessionIDs: @escaping @Sendable () async -> (active: String?, finalizing: Set<String>),
         onSessionMigrated: @escaping @Sendable (String) async -> Void,
+        onActivityChange: (@Sendable (Bool) async -> Void)? = nil,
         refinalize: (@Sendable (MeetingSpeakerCollapseMigrator.QueuedCandidate, Config) async -> Bool)? = nil
     ) {
         lock.lock()
@@ -395,7 +412,13 @@ final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
                     + "\(candidate.id) (\"\(candidate.title)\", collab=\(candidate.isCollaborative), "
                     + "maxSeg=\(String(format: "%.1fs", candidate.maxSegmentDuration)) >= \(String(format: "%.0fs", candidate.threshold)))"
                 )
+                if self?.setActivelyRefinalizing(true) == true {
+                    await onActivityChange?(true)
+                }
                 let ok = await executor(candidate, cfg)
+                if self?.setActivelyRefinalizing(false) == true {
+                    await onActivityChange?(false)
+                }
                 let elapsed = Date().timeIntervalSince(t0)
 
                 if ok {
@@ -431,12 +454,14 @@ final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
         lock.lock()
         task?.cancel()
         task = nil
+        _isActivelyRefinalizing = false
         lock.unlock()
     }
 
     private func clearTask() {
         lock.lock()
         task = nil
+        _isActivelyRefinalizing = false
         lock.unlock()
     }
 
