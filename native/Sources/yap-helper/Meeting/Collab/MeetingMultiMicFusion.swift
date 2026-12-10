@@ -17,7 +17,15 @@ struct MeetingASRRequest: Sendable {
 
 /// Transcribes one slice of one track. Returned word times are **relative to the slice start**.
 protocol MeetingASRProvider: Sendable {
+    /// True when this provider runs real acoustic ASR on `request.audio` and supports packing
+    /// multiple short same-track turns into `<= 14.8 s` buffers separated by digital silence (Q5).
+    /// Scripted mock providers that match words by `request.startSeconds` default to `false`.
+    var supportsPackedBatching: Bool { get }
     func transcribe(_ request: MeetingASRRequest) async throws -> [MeetingTimedWord]
+}
+
+extension MeetingASRProvider {
+    var supportsPackedBatching: Bool { false }
 }
 
 struct MeetingEmbeddingRequest: Sendable {
@@ -43,6 +51,8 @@ actor MeetingASRRunnerProvider: MeetingASRProvider {
     private let computeUnits: MLComputeUnits
     private var manager: AsrManager?
 
+    nonisolated var supportsPackedBatching: Bool { true }
+
     init(engine: MeetingASREngineID, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
         // The MLX worker needs whole-file context; multi-mic regions use the Core ML engines.
         self.engine = engine.isNativeCoreML ? engine : .fluidPro
@@ -65,15 +75,22 @@ actor MeetingASRRunnerProvider: MeetingASRProvider {
     }
 }
 
-/// Production embeddings: `MeetingFinalizer.extractVoiceprintEmbedding` (WeSpeaker), loaded once.
+/// Production embeddings: `MeetingFinalizer.extractVoiceprintEmbedding` (WeSpeaker), loaded once
+/// and pinned to `.cpuOnly` (eliminates 1.5 s Metal shader compile + ANE kernel-width error).
 actor MeetingWeSpeakerEmbeddingProvider: MeetingEmbeddingProvider {
     private var manager: OfflineDiarizerManager?
 
     func embedding(for request: MeetingEmbeddingRequest) async throws -> [Float]? {
         if manager == nil {
-            let m = OfflineDiarizerManager(config: .default)
-            try await m.prepareModels()
-            manager = m
+            if let cached = await MeetingWarmModelCache.shared.embedManager(computeUnits: .cpuOnly) {
+                manager = cached
+            } else {
+                let m = OfflineDiarizerManager(config: .default)
+                let cfg = MLModelConfiguration()
+                cfg.computeUnits = .cpuOnly
+                try await m.prepareModels(configuration: cfg)
+                manager = m
+            }
         }
         return try? await MeetingFinalizer.extractVoiceprintEmbedding(fromSamples: request.audio, manager: manager)
     }
@@ -83,9 +100,12 @@ actor MeetingWeSpeakerEmbeddingProvider: MeetingEmbeddingProvider {
 struct MeetingDiarizerRunnerProvider: MeetingDiarizationProvider {
     var engine: MeetingDiarizerID
     var computeUnits: MLComputeUnits = .cpuAndNeuralEngine
+    var progress: (@Sendable (String) -> Void)? = nil
 
     func diarize(audio: [Float]) async throws -> MeetingDiarizationOutput {
-        try await MeetingDiarizerRunner.run(engine: engine, audio: audio, audioFileURL: nil, computeUnits: computeUnits)
+        try await MeetingDiarizerRunner.run(
+            engine: engine, audio: audio, audioFileURL: nil,
+            computeUnits: computeUnits, progress: progress)
     }
 }
 
@@ -252,6 +272,16 @@ struct MeetingFusionTrack {
         pieces.filter { $0.source.sampleCount > 0 }.map { $0.sessionEndSeconds - lagCorrectionSeconds }.max()
     }
 
+    /// True when at least one captured piece overlaps `[startSeconds, endSeconds)` (after lag correction).
+    func overlapsSessionRange(startSeconds: Double, endSeconds: Double) -> Bool {
+        let adjStart = startSeconds + lagCorrectionSeconds
+        let adjEnd = endSeconds + lagCorrectionSeconds
+        return pieces.contains { p in
+            p.source.sampleCount > 0 && p.secondsPerSample > 0
+                && p.sessionStartSeconds < adjEnd && p.sessionEndSeconds > adjStart
+        }
+    }
+
     /// Reads `count` master-grid samples starting at master sample `masterStart`, zero-filling any
     /// time this track did not capture. Each block is re-anchored through the clock fit, so drift
     /// error stays bounded by the block length (a few ms at 80 ppm × 30 s).
@@ -344,8 +374,17 @@ enum MeetingMultiMicFusion {
         /// floor (avoids creating phantom guests from off-axis laptop mics or room reverb).
         var guestRejectOwnerMaxCosine: Float = 0.45
         var echoWindowSeconds: Double = 0.35
-        /// Guest audio is sent through the diarizer only when there is at least this much of it.
+        /// Guest audio is sent through the diarizer only when there is at least this much of it
+        /// AND at least one single continuous guest turn exceeds `guestDiarizerSingleTurnThresholdSeconds`.
         var minGuestDiarizationSeconds: Double = 10
+        /// Turns shorter than or equal to this already carry a WeSpeaker embedding and cluster in
+        /// < 1 ms via cosine/AHC without loading Nemotron3 (Q2).
+        var guestDiarizerSingleTurnThresholdSeconds: Double = 20.0
+        /// Dead gaps (where zero tracks have any captured samples) longer than this are collapsed
+        /// so joining a 4-hour room briefly never allocates a 4-hour zero master grid (Q4).
+        var maxDeadGapSeconds: Double = 60.0
+        /// Residual silence kept in place of a collapsed > `maxDeadGapSeconds` dead gap.
+        var collapsedDeadGapSeconds: Double = 2.0
 
         static let `default` = Config()
 
@@ -412,16 +451,105 @@ enum MeetingMultiMicFusion {
         var frameCount: Int { grid.frameCount }
     }
 
-    // MARK: Grid
+    // MARK: Grid & Dead-Gap Compaction (Q4)
+
+    /// Collapses huge empty dead gaps (> `config.maxDeadGapSeconds`, where ZERO tracks have any
+    /// captured samples — e.g. joining a 4-hour room briefly with only partial backfill) down to
+    /// `config.collapsedDeadGapSeconds` so neither `analyze()`, `renderPlaybackMix()`, nor
+    /// `audio.m4a` allocates/encodes hours of zeros. When no dead gap exceeds `maxDeadGapSeconds`,
+    /// returns inputs unchanged.
+    static func compactDeadGaps(
+        room: [MeetingFusionTrack],
+        system: [MeetingFusionTrack],
+        exclusions: [Exclusion] = [],
+        pauseEvents: [MeetingPauseEvent] = [],
+        config: Config = .default
+    ) -> (room: [MeetingFusionTrack], system: [MeetingFusionTrack], exclusions: [Exclusion], pauseEvents: [MeetingPauseEvent], collapsedSeconds: Double) {
+        let allTracks = room + system
+        var intervals: [(start: Double, end: Double)] = []
+        for t in allTracks {
+            for p in t.pieces where p.source.sampleCount > 0 && p.secondsPerSample > 0 {
+                let s = p.sessionStartSeconds - t.lagCorrectionSeconds
+                let e = p.sessionEndSeconds - t.lagCorrectionSeconds
+                if e > s { intervals.append((s, e)) }
+            }
+        }
+        guard !intervals.isEmpty else { return (room, system, exclusions, pauseEvents, 0) }
+        intervals.sort { $0.start < $1.start }
+
+        var merged: [(start: Double, end: Double)] = []
+        for iv in intervals {
+            if let last = merged.last, iv.start <= last.end + 0.001 {
+                merged[merged.count - 1].end = max(last.end, iv.end)
+            } else {
+                merged.append(iv)
+            }
+        }
+
+        // Build cumulative shift table for internal gaps > maxDeadGapSeconds.
+        var shifts: [(after: Double, delta: Double)] = []
+        var totalRemoved = 0.0
+        for i in 1..<merged.count {
+            let gap = merged[i].start - merged[i - 1].end
+            if gap > config.maxDeadGapSeconds {
+                let remove = gap - config.collapsedDeadGapSeconds
+                totalRemoved += remove
+                shifts.append((after: merged[i - 1].end, delta: totalRemoved))
+            }
+        }
+        guard totalRemoved > 0 else { return (room, system, exclusions, pauseEvents, 0) }
+
+        func mapTime(_ t: Double) -> Double {
+            var delta = 0.0
+            for sh in shifts {
+                if t >= sh.after { delta = sh.delta } else { break }
+            }
+            return t - delta
+        }
+
+        func shiftTrack(_ track: MeetingFusionTrack) -> MeetingFusionTrack {
+            var copy = track
+            copy.pieces = track.pieces.map { p in
+                let effectiveStart = p.sessionStartSeconds - track.lagCorrectionSeconds
+                let shiftedStart = mapTime(effectiveStart) + track.lagCorrectionSeconds
+                return MeetingFusionTrack.Piece(
+                    source: p.source,
+                    sessionStartSeconds: shiftedStart,
+                    secondsPerSample: p.secondsPerSample
+                )
+            }
+            return copy
+        }
+
+        let newRoom = room.map(shiftTrack)
+        let newSys = system.map(shiftTrack)
+        let newExclusions = exclusions.compactMap { ex -> Exclusion? in
+            let s = mapTime(ex.startSeconds)
+            let e = mapTime(ex.endSeconds)
+            guard e > s else { return nil }
+            return Exclusion(trackIds: ex.trackIds, startSeconds: s, endSeconds: e)
+        }
+        let newPauses = pauseEvents.map { ev -> MeetingPauseEvent in
+            var c = ev
+            c.pausedAtSessionSeconds = mapTime(ev.pausedAtSessionSeconds)
+            if let r = ev.resumedAtSessionSeconds {
+                c.resumedAtSessionSeconds = max(c.pausedAtSessionSeconds, mapTime(r))
+            }
+            return c
+        }
+        return (newRoom, newSys, newExclusions, newPauses, totalRemoved)
+    }
 
     static func makeGrid(tracks: [MeetingFusionTrack], config: Config = .default) -> MeetingMasterGrid? {
         let starts = tracks.compactMap(\.startSessionSeconds)
         let ends = tracks.compactMap(\.endSessionSeconds)
         guard let start = starts.min(), let end = ends.max(), end > start else { return nil }
         let frame = config.frameSeconds
-        // Always include session 0 (playback time == transcript time), extend earlier for
-        // pre-origin peer audio, and stay on the frame lattice through 0.
-        let origin = (min(0, start) / frame).rounded(.down) * frame
+        // Include session 0 when audio starts within `maxDeadGapSeconds` of 0 (normal meetings),
+        // extend earlier for pre-origin peer audio, and trim huge (> 60 s) leading dead silence
+        // (e.g. joining a 4-hour room briefly without old backfill) so we never allocate a 4-hour zero grid.
+        let rawOrigin = start > config.maxDeadGapSeconds ? start : min(0, start)
+        let origin = (rawOrigin / frame).rounded(.down) * frame
         let frames = Int64(((end - origin) / frame).rounded(.up))
         return MeetingMasterGrid(
             originSeconds: origin, totalSamples: frames * Int64(config.frameSamples),
@@ -467,54 +595,69 @@ enum MeetingMultiMicFusion {
         }
 
         // Step 1 + 2 in one streaming pass over master-grid blocks.
+        // Q4: Skip blocks (and individual tracks) where no piece covers `[blockT0, blockT1)` instead
+        // of allocating and biquad-filtering hundreds of empty zero blocks.
         let blockFrames = max(50, Int((config.blockSeconds / config.frameSeconds).rounded()))
         var blockStart = 0
         while blockStart < F {
             let nF = min(blockFrames, F - blockStart)
             let count = nF * fs
             let mStart = Int64(blockStart * fs)
+            let blockT0 = grid.seconds(forMasterSample: mStart)
+            let blockT1 = grid.seconds(forMasterSample: mStart + Int64(count))
 
-            var sysBlocks: [[Float]] = []
-            sysBlocks.reserveCapacity(S)
-            for s in 0..<S {
-                let (x, cov) = system[s].readAligned(grid: grid, masterStart: mStart, count: count)
-                let rms = CollabVoiceBand.frameRMS(x, hop: fs, window: fs)
-                let fc = frameCoverage(cov, frames: nF)
-                for k in 0..<min(nF, rms.count) {
-                    sysRMS[s][blockStart + k] = rms[k]
-                    if fc[k] { sysCovered[s] += 1 }
-                }
-                sysBlocks.append(x)
-            }
-            let sysBlockActive = sysBlocks.map { b -> Bool in
-                var r: Float = 0
-                b.withUnsafeBufferPointer { vDSP_rmsqv($0.baseAddress!, 1, &r, vDSP_Length(b.count)) }
-                return r >= config.systemActiveRMS * 0.25
+            let anySys = system.contains { $0.overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) }
+            let anyRoom = room.contains { $0.overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) }
+            if !anySys && !anyRoom {
+                blockStart += nF
+                continue
             }
 
-            for m in 0..<N {
-                let (x, cov) = room[m].readAligned(grid: grid, masterStart: mStart, count: count)
-                let fc = frameCoverage(cov, frames: nF)
-                let band = voiceFilters[m]?.process(x) ?? x
-                let hi = aboveFilters[m]?.process(x) ?? []
-                let vr = CollabVoiceBand.frameRMS(band, hop: fs, window: fs)
-                let ar = CollabVoiceBand.frameRMS(hi, hop: fs, window: fs)
-                for k in 0..<nF {
-                    let f = blockStart + k
-                    covered[m][f] = fc[k]
-                    voice[m][f] = k < vr.count ? vr[k] : 0
-                    above[m][f] = k < ar.count ? ar[k] : 0
-                }
-                // Step 1: hybrid system bleed gate — every room mic against every system track.
-                for s in 0..<S where sysBlockActive[s] {
-                    let gate = MeetingBleedGate.analyze(mic: x, system: sysBlocks[s], config: gateConfig)
-                    var local = [Bool](repeating: false, count: nF)
-                    for r in gate.localSpeechRegions {
-                        let f0 = max(0, Int((r.startSeconds / config.frameSeconds).rounded(.down)))
-                        let f1 = min(nF, Int((r.endSeconds / config.frameSeconds).rounded(.up)))
-                        if f1 > f0 { for k in f0..<f1 { local[k] = true } }
+            var sysBlocks: [[Float]] = Array(repeating: [], count: S)
+            var sysBlockActive = [Bool](repeating: false, count: S)
+            if anySys {
+                for s in 0..<S {
+                    guard system[s].overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) else { continue }
+                    let (x, cov) = system[s].readAligned(grid: grid, masterStart: mStart, count: count)
+                    let rms = CollabVoiceBand.frameRMS(x, hop: fs, window: fs)
+                    let fc = frameCoverage(cov, frames: nF)
+                    for k in 0..<min(nF, rms.count) {
+                        sysRMS[s][blockStart + k] = rms[k]
+                        if fc[k] { sysCovered[s] += 1 }
                     }
-                    for k in 0..<nF where !local[k] { gateLocal[m][blockStart + k] = false }
+                    var r: Float = 0
+                    x.withUnsafeBufferPointer { vDSP_rmsqv($0.baseAddress!, 1, &r, vDSP_Length(x.count)) }
+                    sysBlockActive[s] = r >= config.systemActiveRMS * 0.25
+                    sysBlocks[s] = x
+                }
+            }
+
+            if anyRoom {
+                for m in 0..<N {
+                    guard room[m].overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) else { continue }
+                    let (x, cov) = room[m].readAligned(grid: grid, masterStart: mStart, count: count)
+                    let fc = frameCoverage(cov, frames: nF)
+                    let band = voiceFilters[m]?.process(x) ?? x
+                    let hi = aboveFilters[m]?.process(x) ?? []
+                    let vr = CollabVoiceBand.frameRMS(band, hop: fs, window: fs)
+                    let ar = CollabVoiceBand.frameRMS(hi, hop: fs, window: fs)
+                    for k in 0..<nF {
+                        let f = blockStart + k
+                        covered[m][f] = fc[k]
+                        voice[m][f] = k < vr.count ? vr[k] : 0
+                        above[m][f] = k < ar.count ? ar[k] : 0
+                    }
+                    // Step 1: hybrid system bleed gate — every room mic against every active system track.
+                    for s in 0..<S where sysBlockActive[s] {
+                        let gate = MeetingBleedGate.analyze(mic: x, system: sysBlocks[s], config: gateConfig)
+                        var local = [Bool](repeating: false, count: nF)
+                        for r in gate.localSpeechRegions {
+                            let f0 = max(0, Int((r.startSeconds / config.frameSeconds).rounded(.down)))
+                            let f1 = min(nF, Int((r.endSeconds / config.frameSeconds).rounded(.up)))
+                            if f1 > f0 { for k in f0..<f1 { local[k] = true } }
+                        }
+                        for k in 0..<nF where !local[k] { gateLocal[m][blockStart + k] = false }
+                    }
                 }
             }
             blockStart += nF
@@ -977,12 +1120,25 @@ enum MeetingMultiMicFusion {
         let xf = max(1, Int((config.crossfadeSeconds * Double(config.sampleRate)).rounded()))
         let blockFrames = max(50, Int((config.blockSeconds / config.frameSeconds).rounded()))
         let sysTrack = analysis.selectedSystemIndex.flatMap { $0 < system.count ? system[$0] : nil }
+        var zeroBlockCache: [Float] = []
         var f0 = 0
         while f0 < F {
             let nF = min(blockFrames, F - f0)
+            let count = nF * fs
             let mStart = Int64(f0 * fs)
-            let blocks = room.map { $0.readAligned(grid: grid, masterStart: mStart, count: nF * fs).samples }
-            let sys = sysTrack?.readAligned(grid: grid, masterStart: mStart, count: nF * fs).samples
+            let blockT0 = grid.seconds(forMasterSample: mStart)
+            let blockT1 = grid.seconds(forMasterSample: mStart + Int64(count))
+            let hasAudio = room.contains { $0.overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) }
+                || (sysTrack?.overlapsSessionRange(startSeconds: blockT0, endSeconds: blockT1) ?? false)
+            if !hasAudio {
+                for m in room.indices { gains[m] = plan[m][f0 + nF - 1] }
+                if zeroBlockCache.count != count { zeroBlockCache = [Float](repeating: 0, count: count) }
+                try sink(zeroBlockCache)
+                f0 += nF
+                continue
+            }
+            let blocks = room.map { $0.readAligned(grid: grid, masterStart: mStart, count: count).samples }
+            let sys = sysTrack?.readAligned(grid: grid, masterStart: mStart, count: count).samples
             let targets = room.indices.map { Array(plan[$0][f0..<(f0 + nF)]) }
             try sink(mixBlock(room: blocks, system: sys, targets: targets, frameSamples: fs, crossfadeSamples: xf, currentGains: &gains))
             f0 += nF
@@ -1063,6 +1219,63 @@ enum MeetingMultiMicFusion {
         var wordIndices: [Int]
     }
 
+    /// Deterministic < 1 ms average-linkage AHC over L2-normalized guest WeSpeaker embeddings.
+    /// Assigns `"GUEST_1"`, `"GUEST_2"`, ... ordered by earliest turn appearance.
+    static func clusterGuestEmbeddings(
+        _ embeddings: [[Float]],
+        threshold: Float = Config.default.voiceprintMinCosine
+    ) -> [String] {
+        let count = embeddings.count
+        guard count > 0 else { return [] }
+        if count == 1 { return ["GUEST_1"] }
+
+        let units = embeddings.map { SpeakerVoiceprintStore.normalize($0) }
+        var clusters: [[Int]] = (0..<count).map { [$0] }
+
+        func averageSimilarity(_ a: [Int], _ b: [Int]) -> Float {
+            var sum: Float = 0
+            var pairs = 0
+            for i in a {
+                let ui = units[i]
+                guard !ui.isEmpty else { continue }
+                for j in b {
+                    let uj = units[j]
+                    guard uj.count == ui.count else { continue }
+                    sum += SpeakerVoiceprintStore.cosine(ui, uj)
+                    pairs += 1
+                }
+            }
+            return pairs > 0 ? sum / Float(pairs) : -1
+        }
+
+        while clusters.count > 1 {
+            var bestA = -1
+            var bestB = -1
+            var bestSim: Float = -1
+            for a in 0..<clusters.count {
+                for b in (a + 1)..<clusters.count {
+                    let sim = averageSimilarity(clusters[a], clusters[b])
+                    if sim > bestSim {
+                        bestSim = sim
+                        bestA = a
+                        bestB = b
+                    }
+                }
+            }
+            guard bestA >= 0 && bestB >= 0 && bestSim >= threshold else { break }
+            clusters[bestA].append(contentsOf: clusters[bestB])
+            clusters.remove(at: bestB)
+        }
+
+        clusters.sort { ($0.min() ?? Int.max) < ($1.min() ?? Int.max) }
+        var labels = [String](repeating: "GUEST_1", count: count)
+        for (cIdx, members) in clusters.enumerated() {
+            let gid = "GUEST_\(cIdx + 1)"
+            for m in members { labels[m] = gid }
+        }
+        return labels
+    }
+
     static func transcribe(
         room: [MeetingFusionTrack],
         system: [MeetingFusionTrack],
@@ -1085,10 +1298,15 @@ enum MeetingMultiMicFusion {
             devices[p.speakerId] = p.deviceId.lowercased()
         }
 
-        // Room tracks: transcribe only owned regions, then verify long turns by voiceprint.
+        // Room tracks: transcribe only owned regions (Q5 packed <= 14.8 s batches on real ASR),
+        // overlapping CPU WeSpeaker embeddings with ANE ASR (M3), and emitting partial turns (M2).
         var trackWords: [[MeetingTimedWord]] = Array(repeating: [], count: room.count)
         var secondaryRegions: [(track: Int, indices: Range<Int>, start: Double, end: Double)] = []
         var guestTurns: [GuestTurn] = []
+        let frameSec = analysis.grid.frameSeconds
+        let gridOrigin = analysis.grid.originSeconds
+        let maxEmbedSamples = Int(config.maxEmbeddingSeconds * Double(config.sampleRate))
+
         for (m, track) in room.enumerated() {
             let ra = analysis.room[m]
             guard !ra.regions.isEmpty else { continue }
@@ -1096,106 +1314,196 @@ enum MeetingMultiMicFusion {
             let ownerSpeaker = track.ownerDeviceId.map(speakerId(forDevice:)) ?? "ROOM_\(track.id)"
             if labels[ownerSpeaker] == nil { labels[ownerSpeaker] = track.displayName }
             if let owner = track.ownerDeviceId, devices[ownerSpeaker] == nil { devices[ownerSpeaker] = owner.lowercased() }
-            for region in ra.regions {
-                let audio = track.readSessionRange(startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
-                guard !audio.isEmpty else { continue }
-                let raw = try await asr.transcribe(MeetingASRRequest(
-                    trackId: track.id, audio: audio, startSeconds: region.startSeconds,
-                    channel: .mic, speakerId: ownerSpeaker))
-                let firstIndex = trackWords[m].count
-                let frameSec = analysis.grid.frameSeconds
-                let activeMask = ra.activeMask
-                let gridOrigin = analysis.grid.originSeconds
-                for w in raw {
-                    var c = w
-                    c.start = region.startSeconds + w.start
-                    c.end = region.startSeconds + w.end
-                    // Padding (±250 ms) and merge gaps give ASR acoustic context, but any bleed word
-                    // whose span falls entirely outside this mic's active frames belongs to another mic.
-                    if !activeMask.isEmpty, frameSec > 0 {
-                        let f0 = max(0, Int(((c.start - gridOrigin) / frameSec).rounded(.down)) - 2)
-                        let f1 = min(activeMask.count - 1, Int(((c.end - gridOrigin) / frameSec).rounded(.up)) + 2)
-                        if f0 <= f1 {
-                            var hasActive = false
-                            for f in f0...f1 where activeMask[f] { hasActive = true; break }
-                            if !hasActive { continue }
-                        }
-                    }
-                    c.speakerId = ownerSpeaker
-                    c.channel = .mic
-                    trackWords[m].append(c)
-                }
-                let indices = Array(firstIndex..<trackWords[m].count)
+            let activeMask = ra.activeMask
 
-                // Measure how much of this region was primary ownership vs double-talk overlap with
-                // another room mic. Overlapped 2-speaker mixtures corrupt WeSpeaker embeddings and
-                // must never reject the mic's own owner into a phantom Guest.
-                var regionActiveFrames = 0
-                var regionPrimaryFrames = 0
-                var regionOverlapFrames = 0
-                if !activeMask.isEmpty, frameSec > 0 {
-                    let rf0 = max(0, Int(((region.startSeconds - gridOrigin) / frameSec).rounded(.down)))
-                    let rf1 = min(activeMask.count - 1, Int(((region.endSeconds - gridOrigin) / frameSec).rounded(.up)))
-                    if rf0 <= rf1 {
-                        for f in rf0...rf1 where activeMask[f] {
-                            regionActiveFrames += 1
-                            if f < analysis.winner.count && analysis.winner[f] == m {
-                                regionPrimaryFrames += 1
-                            }
-                            for j in analysis.room.indices where j != m {
-                                if f < analysis.room[j].activeMask.count && analysis.room[j].activeMask[f] {
-                                    regionOverlapFrames += 1
-                                    break
+            struct RegionMeta {
+                var region: MeetingBleedGate.Region
+                var primarySeconds: Double
+                var overlapFraction: Double
+                var needsEmbedding: Bool
+            }
+
+            // Process track regions in bounded waves (<= 180 s of speech per wave) so peak audio
+            // memory stays small even on 4-hour meetings while keeping full CPU/ANE overlap.
+            let waveBudgetSeconds = 180.0
+            var waveStart = 0
+            while waveStart < ra.regions.count {
+                var waveEnd = waveStart
+                var waveSpeechSec = 0.0
+                while waveEnd < ra.regions.count {
+                    let dur = ra.regions[waveEnd].durationSeconds
+                    if waveEnd > waveStart && waveSpeechSec + dur > waveBudgetSeconds { break }
+                    waveSpeechSec += dur
+                    waveEnd += 1
+                }
+
+                let waveRegions = Array(ra.regions[waveStart..<waveEnd])
+                var metas: [RegionMeta] = []
+                metas.reserveCapacity(waveRegions.count)
+                var turns: [MeetingASRBatchPacker.Turn] = []
+                turns.reserveCapacity(waveRegions.count)
+                var embedJobs: [(localIdx: Int, request: MeetingEmbeddingRequest)] = []
+
+                for (localIdx, region) in waveRegions.enumerated() {
+                    let audio = track.readSessionRange(
+                        startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
+                    // Measure primary ownership vs double-talk overlap with another room mic.
+                    var regionActiveFrames = 0
+                    var regionPrimaryFrames = 0
+                    var regionOverlapFrames = 0
+                    if !activeMask.isEmpty, frameSec > 0 {
+                        let rf0 = max(0, Int(((region.startSeconds - gridOrigin) / frameSec).rounded(.down)))
+                        let rf1 = min(activeMask.count - 1, Int(((region.endSeconds - gridOrigin) / frameSec).rounded(.up)))
+                        if rf0 <= rf1 {
+                            for f in rf0...rf1 where activeMask[f] {
+                                regionActiveFrames += 1
+                                if f < analysis.winner.count && analysis.winner[f] == m {
+                                    regionPrimaryFrames += 1
+                                }
+                                for j in analysis.room.indices where j != m {
+                                    if f < analysis.room[j].activeMask.count && analysis.room[j].activeMask[f] {
+                                        regionOverlapFrames += 1
+                                        break
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                let primarySeconds = Double(regionPrimaryFrames) * frameSec
-                let overlapFraction = regionActiveFrames > 0
-                    ? Double(regionOverlapFrames) / Double(regionActiveFrames) : 0.0
-                if !indices.isEmpty && primarySeconds < 0.20 && overlapFraction >= 0.50 {
-                    secondaryRegions.append((
-                        track: m,
-                        indices: firstIndex..<trackWords[m].count,
-                        start: region.startSeconds,
-                        end: region.endSeconds))
-                }
+                    let primarySeconds = Double(regionPrimaryFrames) * frameSec
+                    let overlapFraction = regionActiveFrames > 0
+                        ? Double(regionOverlapFrames) / Double(regionActiveFrames) : 0.0
+                    let needsEmbedding = embedder != nil
+                        && !audio.isEmpty
+                        && region.durationSeconds >= config.minVerificationSeconds
+                        && overlapFraction < 0.30
 
-                // Voiceprint verification needs ≥ 3 s of owned, mostly solo audio; overlapped
-                // 2-speaker mixtures corrupt WeSpeaker embeddings and must stay with the mic owner
-                // (never relabel to the other participant or reject into a phantom Guest).
-                guard let embedder,
-                      region.durationSeconds >= config.minVerificationSeconds,
-                      overlapFraction < 0.30,
-                      !indices.isEmpty
-                else { continue }
-                let maxSamples = Int(config.maxEmbeddingSeconds * Double(config.sampleRate))
-                let clip: [Float]
-                if audio.count > maxSamples {
-                    let off = (audio.count - maxSamples) / 2
-                    clip = Array(audio[off..<(off + maxSamples)])
-                } else {
-                    clip = audio
-                }
-                guard let emb = try await embedder.embedding(for: MeetingEmbeddingRequest(
-                    trackId: track.id, audio: clip, startSeconds: region.startSeconds, endSeconds: region.endSeconds)),
-                    !emb.isEmpty
-                else { continue }
-                switch decideSpeaker(embedding: emb, ownerDeviceId: track.ownerDeviceId, participants: participants, config: config) {
-                case .owner:
-                    embeddingsBySpeaker[ownerSpeaker, default: []].append(emb)
-                case .participant(let deviceId):
-                    let sid = speakerId(forDevice: deviceId)
-                    for i in indices { trackWords[m][i].speakerId = sid }
-                    embeddingsBySpeaker[sid, default: []].append(emb)
-                case .guest:
-                    if primarySeconds < 1.5 {
-                        // Short non-primary solo clip: keep with owner rather than spawning phantom Guest.
-                    } else {
-                        guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
+                    metas.append(RegionMeta(
+                        region: region, primarySeconds: primarySeconds,
+                        overlapFraction: overlapFraction, needsEmbedding: needsEmbedding))
+
+                    if !audio.isEmpty {
+                        turns.append(MeetingASRBatchPacker.Turn(
+                            turnIndex: localIdx, origStart: region.startSeconds, audio: audio))
+                        if needsEmbedding {
+                            let clip: [Float]
+                            if audio.count > maxEmbedSamples {
+                                let off = (audio.count - maxEmbedSamples) / 2
+                                clip = Array(audio[off..<(off + maxEmbedSamples)])
+                            } else {
+                                clip = audio
+                            }
+                            embedJobs.append((localIdx, MeetingEmbeddingRequest(
+                                trackId: track.id, audio: clip,
+                                startSeconds: region.startSeconds, endSeconds: region.endSeconds)))
+                        }
                     }
                 }
+
+                // M3: Run CPU WeSpeaker embeddings concurrently with ANE ASR batching!
+                let embedProvider = embedder
+                let capturedEmbedJobs = embedJobs
+                async let waveEmbeddingsTask: [Int: [Float]] = {
+                    guard let embedProvider, !capturedEmbedJobs.isEmpty else { return [:] }
+                    var out: [Int: [Float]] = [:]
+                    for job in capturedEmbedJobs {
+                        if let emb = try? await embedProvider.embedding(for: job.request), !emb.isEmpty {
+                            out[job.localIdx] = emb
+                        }
+                    }
+                    return out
+                }()
+
+                var wordsByLocalTurn: [Int: [MeetingTimedWord]] = [:]
+                let ownerLabel = labels[ownerSpeaker] ?? track.displayName
+                if asr.supportsPackedBatching {
+                    // Q5: Pack consecutive short turns into <= 14.8 s Core ML batches with 0.35 s silence gaps.
+                    let batches = MeetingASRBatchPacker.pack(turns: turns, sampleRate: config.sampleRate)
+                    for batch in batches {
+                        let firstOrig = batch.entries.first?.origStart ?? 0
+                        let raw = try await asr.transcribe(MeetingASRRequest(
+                            trackId: track.id, audio: batch.audio, startSeconds: firstOrig,
+                            channel: .mic, speakerId: ownerSpeaker))
+                        let remapped = MeetingASRBatchPacker.remapWords(raw, entries: batch.entries)
+                        var batchEmitted: [MeetingTimedWord] = []
+                        for (turnIdx, word) in remapped {
+                            wordsByLocalTurn[turnIdx, default: []].append(word)
+                            batchEmitted.append(word)
+                        }
+                        if !batchEmitted.isEmpty {
+                            let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
+                                from: batchEmitted, speakerId: ownerSpeaker, speakerLabel: ownerLabel, channel: .mic)
+                            if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
+                                progress?(line)
+                            }
+                        }
+                    }
+                } else {
+                    for turn in turns {
+                        let raw = try await asr.transcribe(MeetingASRRequest(
+                            trackId: track.id, audio: turn.audio, startSeconds: turn.origStart,
+                            channel: .mic, speakerId: ownerSpeaker))
+                        let shifted = raw.map { w -> MeetingTimedWord in
+                            var c = w
+                            c.start = turn.origStart + w.start
+                            c.end = turn.origStart + w.end
+                            return c
+                        }
+                        wordsByLocalTurn[turn.turnIndex] = shifted
+                    }
+                }
+
+                let waveEmbeddings = await waveEmbeddingsTask
+
+                // Deterministically filter bleed words and apply speaker verification in original turn order.
+                for (localIdx, meta) in metas.enumerated() {
+                    let region = meta.region
+                    let rawForTurn = wordsByLocalTurn[localIdx] ?? []
+                    let firstIndex = trackWords[m].count
+                    for w in rawForTurn {
+                        var c = w
+                        // Padding (±250 ms) and merge gaps give ASR acoustic context, but any bleed word
+                        // whose span falls entirely outside this mic's active frames belongs to another mic.
+                        if !activeMask.isEmpty, frameSec > 0 {
+                            let f0 = max(0, Int(((c.start - gridOrigin) / frameSec).rounded(.down)) - 2)
+                            let f1 = min(activeMask.count - 1, Int(((c.end - gridOrigin) / frameSec).rounded(.up)) + 2)
+                            if f0 <= f1 {
+                                var hasActive = false
+                                for f in f0...f1 where activeMask[f] { hasActive = true; break }
+                                if !hasActive { continue }
+                            }
+                        }
+                        c.speakerId = ownerSpeaker
+                        c.channel = .mic
+                        trackWords[m].append(c)
+                    }
+                    let indices = Array(firstIndex..<trackWords[m].count)
+
+                    if !indices.isEmpty && meta.primarySeconds < 0.20 && meta.overlapFraction >= 0.50 {
+                        secondaryRegions.append((
+                            track: m,
+                            indices: firstIndex..<trackWords[m].count,
+                            start: region.startSeconds,
+                            end: region.endSeconds))
+                    }
+
+                    guard meta.needsEmbedding, !indices.isEmpty, let emb = waveEmbeddings[localIdx] else { continue }
+                    switch decideSpeaker(embedding: emb, ownerDeviceId: track.ownerDeviceId, participants: participants, config: config) {
+                    case .owner:
+                        embeddingsBySpeaker[ownerSpeaker, default: []].append(emb)
+                    case .participant(let deviceId):
+                        let sid = speakerId(forDevice: deviceId)
+                        for i in indices { trackWords[m][i].speakerId = sid }
+                        embeddingsBySpeaker[sid, default: []].append(emb)
+                    case .guest:
+                        if meta.primarySeconds < 1.5 {
+                            // Short non-primary solo clip: keep with owner rather than spawning phantom Guest.
+                        } else {
+                            guestTurns.append(GuestTurn(track: m, region: region, embedding: emb, wordIndices: indices))
+                        }
+                    }
+                }
+
+                waveStart = waveEnd
             }
         }
 
@@ -1244,13 +1552,16 @@ enum MeetingMultiMicFusion {
             guestTurns = remaining
         }
 
-        // Guests: diarize their composite audio when there's enough of it, else cluster embeddings.
+        // Q2: Guests already carry a WeSpeaker embedding! Cluster directly in < 1 ms via AHC unless
+        // a single continuous guest turn > 20 s might contain multiple guests speaking back-to-back.
         var guestIds: [String] = []
         if !guestTurns.isEmpty {
             var turnGuest = [String](repeating: "", count: guestTurns.count)
             let totalGuest = guestTurns.reduce(0.0) { $0 + $1.region.durationSeconds }
+            let hasLongGuestTurn = guestTurns.contains { $0.region.durationSeconds > config.guestDiarizerSingleTurnThresholdSeconds }
             var usedDiarizer = false
-            if let diarizer, totalGuest >= config.minGuestDiarizationSeconds {
+            if let diarizer, hasLongGuestTurn, totalGuest >= config.minGuestDiarizationSeconds {
+                progress?("Separating guest voices…")
                 var composite: [Float] = []
                 var spans: [(Double, Double)] = []
                 for g in guestTurns {
@@ -1277,24 +1588,9 @@ enum MeetingMultiMicFusion {
                 diarizationSeconds += Date().timeIntervalSince(t0)
             }
             if !usedDiarizer {
-                var centroids: [(id: String, sum: [Float])] = []
-                for (i, g) in guestTurns.enumerated() {
-                    let unit = SpeakerVoiceprintStore.normalize(g.embedding)
-                    var bestIdx = -1
-                    var bestScore: Float = -1
-                    for (c, cen) in centroids.enumerated() {
-                        let s = SpeakerVoiceprintStore.cosine(unit, SpeakerVoiceprintStore.normalize(cen.sum))
-                        if s > bestScore { bestScore = s; bestIdx = c }
-                    }
-                    if bestIdx >= 0 && bestScore >= config.voiceprintMinCosine {
-                        for k in 0..<unit.count { centroids[bestIdx].sum[k] += unit[k] }
-                        turnGuest[i] = centroids[bestIdx].id
-                    } else {
-                        let id = "GUEST_\(centroids.count + 1)"
-                        centroids.append((id, unit))
-                        turnGuest[i] = id
-                    }
-                }
+                turnGuest = clusterGuestEmbeddings(
+                    guestTurns.map(\.embedding),
+                    threshold: config.voiceprintMinCosine)
             }
             for (i, g) in guestTurns.enumerated() {
                 let gid = turnGuest[i]
@@ -1307,7 +1603,9 @@ enum MeetingMultiMicFusion {
             }
         }
 
-        // Remote call speakers: only the cleanest system track is transcribed.
+        // Remote call speakers: only the cleanest system track is transcribed (packed <= 14.8 s batches
+        // when supported, and compacted to active regions before diarization so a 4-hour hole never
+        // allocates 941 MB of zeros).
         var systemWords: [MeetingTimedWord] = []
         var systemTrackId = "system"
         if let si = analysis.selectedSystemIndex, si < system.count {
@@ -1316,42 +1614,122 @@ enum MeetingMultiMicFusion {
             let sa = analysis.system[si]
             if !sa.regions.isEmpty {
                 progress?("Transcribing call audio (\(sa.regions.count) turns)…")
-                for region in sa.regions {
-                    let audio = track.readSessionRange(startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
-                    guard !audio.isEmpty else { continue }
-                    let raw = try await asr.transcribe(MeetingASRRequest(
-                        trackId: track.id, audio: audio, startSeconds: region.startSeconds,
-                        channel: .system, speakerId: "REMOTE_1"))
-                    for w in raw {
-                        var c = w
-                        c.start = region.startSeconds + w.start
-                        c.end = region.startSeconds + w.end
-                        c.speakerId = "REMOTE_1"
-                        c.channel = .system
-                        systemWords.append(c)
+                if asr.supportsPackedBatching {
+                    var sysTurns: [MeetingASRBatchPacker.Turn] = []
+                    sysTurns.reserveCapacity(sa.regions.count)
+                    for (idx, region) in sa.regions.enumerated() {
+                        let audio = track.readSessionRange(
+                            startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
+                        guard !audio.isEmpty else { continue }
+                        sysTurns.append(MeetingASRBatchPacker.Turn(
+                            turnIndex: idx, origStart: region.startSeconds, audio: audio))
+                    }
+                    let batches = MeetingASRBatchPacker.pack(turns: sysTurns, sampleRate: config.sampleRate)
+                    for batch in batches {
+                        let firstOrig = batch.entries.first?.origStart ?? 0
+                        let raw = try await asr.transcribe(MeetingASRRequest(
+                            trackId: track.id, audio: batch.audio, startSeconds: firstOrig,
+                            channel: .system, speakerId: "REMOTE_1"))
+                        let remapped = MeetingASRBatchPacker.remapWords(raw, entries: batch.entries)
+                        var emitted: [MeetingTimedWord] = []
+                        for (_, w) in remapped {
+                            var c = w
+                            c.speakerId = "REMOTE_1"
+                            c.channel = .system
+                            systemWords.append(c)
+                            emitted.append(c)
+                        }
+                        if !emitted.isEmpty {
+                            let segs = MeetingFinalizeProgressProtocol.makePartialSegments(
+                                from: emitted, speakerId: "REMOTE_1", speakerLabel: "Remote speaker", channel: .system)
+                            if let line = MeetingFinalizeProgressProtocol.encodePartialSegments(segs) {
+                                progress?(line)
+                            }
+                        }
+                    }
+                } else {
+                    for region in sa.regions {
+                        let audio = track.readSessionRange(startSeconds: region.startSeconds, endSeconds: region.endSeconds, sampleRate: config.sampleRate)
+                        guard !audio.isEmpty else { continue }
+                        let raw = try await asr.transcribe(MeetingASRRequest(
+                            trackId: track.id, audio: audio, startSeconds: region.startSeconds,
+                            channel: .system, speakerId: "REMOTE_1"))
+                        for w in raw {
+                            var c = w
+                            c.start = region.startSeconds + w.start
+                            c.end = region.startSeconds + w.end
+                            c.speakerId = "REMOTE_1"
+                            c.channel = .system
+                            systemWords.append(c)
+                        }
                     }
                 }
                 if let diarizer, !systemWords.isEmpty {
                     progress?("Separating call speakers…")
                     let t0 = Date()
-                    // One aligned system track (the same footprint as a solo online-call finalize).
+                    // Q4: Build a compact buffer over active system regions (padded ±0.5 s, merged
+                    // across gaps <= 5 s) instead of allocating `grid.totalSamples` of zeros.
                     let grid = analysis.grid
-                    let full = track.readAligned(grid: grid, masterStart: 0, count: Int(grid.totalSamples)).samples
-                    if let out = try? await diarizer.diarize(audio: full), out.matrix.numSpeakers > 0 {
+                    let gridStart = grid.originSeconds
+                    let gridEnd = grid.originSeconds + grid.durationSeconds
+                    var mergedSpans: [(start: Double, end: Double)] = []
+                    for r in sa.regions {
+                        let s = max(gridStart, r.startSeconds - 0.5)
+                        let e = min(gridEnd, r.endSeconds + 0.5)
+                        guard e > s else { continue }
+                        if let last = mergedSpans.last, s <= last.end + 5.0 {
+                            mergedSpans[mergedSpans.count - 1].end = max(last.end, e)
+                        } else {
+                            mergedSpans.append((s, e))
+                        }
+                    }
+                    let sepSamples = [Float](repeating: 0, count: config.sampleRate) // 1.0 s silence between distant spans
+                    var compactAudio: [Float] = []
+                    var spanMap: [(compactStart: Double, compactEnd: Double, sessionStart: Double, sessionEnd: Double)] = []
+                    for (idx, sp) in mergedSpans.enumerated() {
+                        if idx > 0 { compactAudio.append(contentsOf: sepSamples) }
+                        let slice = track.readSessionRange(startSeconds: sp.start, endSeconds: sp.end, sampleRate: config.sampleRate)
+                        guard !slice.isEmpty else { continue }
+                        let cStart = Double(compactAudio.count) / Double(config.sampleRate)
+                        compactAudio.append(contentsOf: slice)
+                        let cEnd = Double(compactAudio.count) / Double(config.sampleRate)
+                        spanMap.append((cStart, cEnd, sp.start, sp.end))
+                    }
+
+                    if !compactAudio.isEmpty,
+                       let out = try? await diarizer.diarize(audio: compactAudio),
+                       out.matrix.numSpeakers > 0
+                    {
                         let ids = out.matrix.speakerIDs.map { "REMOTE_" + $0.replacingOccurrences(of: " ", with: "_") }
                         let matrix = SpeakerProbabilityMatrix(
                             speakerIDs: ids, frameDurationSeconds: out.matrix.frameDurationSeconds,
                             probabilities: out.matrix.probabilities)
-                        let shifted = systemWords.map { w -> MeetingTimedWord in
+                        let originalTimes = systemWords.map { ($0.start, $0.end) }
+                        let mappedToCompact = systemWords.map { w -> MeetingTimedWord in
                             var c = w
-                            c.start -= grid.originSeconds
-                            c.end -= grid.originSeconds
+                            let mid = 0.5 * (w.start + w.end)
+                            var chosen = spanMap[0]
+                            var bestDist = Double.greatestFiniteMagnitude
+                            for sp in spanMap {
+                                if mid >= sp.sessionStart && mid <= sp.sessionEnd {
+                                    chosen = sp
+                                    break
+                                }
+                                let d = mid < sp.sessionStart ? (sp.sessionStart - mid) : (mid - sp.sessionEnd)
+                                if d < bestDist { bestDist = d; chosen = sp }
+                            }
+                            let dur = chosen.compactEnd - chosen.compactStart
+                            let relS = max(0, min(dur, w.start - chosen.sessionStart))
+                            let relE = max(relS, min(dur, w.end - chosen.sessionStart))
+                            c.start = chosen.compactStart + relS
+                            c.end = chosen.compactStart + relE
                             return c
                         }
-                        systemWords = MeetingSpeakerAttribution.attribute(words: shifted, matrix: matrix).map { w in
-                            var c = w
-                            c.start += grid.originSeconds
-                            c.end += grid.originSeconds
+                        let attributed = MeetingSpeakerAttribution.attribute(words: mappedToCompact, matrix: matrix)
+                        systemWords = zip(attributed, originalTimes).map { word, orig in
+                            var c = word
+                            c.start = orig.0
+                            c.end = orig.1
                             c.isOverlap = false
                             return c
                         }
@@ -1506,10 +1884,144 @@ enum MeetingMultiMicFusion {
     }
 }
 
-// MARK: - Streaming Playback Writer
+// MARK: - Streaming Waveform Accumulator & Playback Writer (Q4)
+
+/// Accumulates normalized 320-bin RMS waveform peaks inline while streaming playback audio blocks,
+/// matching `MeetingAudioPlayer.computeWaveformEnvelope` so `archiveCollabToCompactTier` never has
+/// to re-open and re-decode `audio.m4a` just to generate `waveform.json`.
+struct MeetingStreamingWaveformAccumulator: Sendable {
+    let binCount: Int
+    let expectedTotalFrames: Int64
+    private var binSumSq: [Double]
+    private var binCounts: [Int64]
+    /// Fallback fixed-capacity sub-bins when `expectedTotalFrames == 0`.
+    private var dynamicBins: [(sumSq: Double, count: Int64)] = []
+    private var dynamicBinWidth: Int64 = 1_600
+    private var dynamicCursorCount: Int64 = 0
+    private var dynamicCursorSumSq: Double = 0
+    private(set) var totalFrames: Int64 = 0
+
+    init(binCount: Int = MeetingAudioPlayer.defaultWaveformBinCount, expectedTotalFrames: Int64 = 0) {
+        self.binCount = max(1, binCount)
+        self.expectedTotalFrames = max(0, expectedTotalFrames)
+        self.binSumSq = expectedTotalFrames > 0 ? [Double](repeating: 0, count: max(1, binCount)) : []
+        self.binCounts = expectedTotalFrames > 0 ? [Int64](repeating: 0, count: max(1, binCount)) : []
+    }
+
+    mutating func append(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        let startFrame = totalFrames
+        let count = samples.count
+        let endFrame = startFrame + Int64(count)
+
+        if expectedTotalFrames > 0 {
+            let actualBins = Int(min(Int64(binCount), expectedTotalFrames))
+            guard actualBins > 0 else { totalFrames = endFrame; return }
+            let bStart = min(actualBins - 1, max(0, Int((startFrame * Int64(actualBins)) / expectedTotalFrames)))
+            let bEnd = min(actualBins - 1, max(bStart, Int(((endFrame - 1) * Int64(actualBins)) / expectedTotalFrames)))
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                for b in bStart...bEnd {
+                    let s0 = (Int64(b) * expectedTotalFrames) / Int64(actualBins)
+                    let s1 = (b == actualBins - 1)
+                        ? max(endFrame, expectedTotalFrames)
+                        : max(s0 + 1, (Int64(b + 1) * expectedTotalFrames) / Int64(actualBins))
+                    let lo = max(startFrame, s0)
+                    let hi = min(endFrame, s1)
+                    guard hi > lo else { continue }
+                    let localOff = Int(lo - startFrame)
+                    let len = Int(hi - lo)
+                    var sumSq: Float = 0
+                    vDSP_svesq(base.advanced(by: localOff), 1, &sumSq, vDSP_Length(len))
+                    binSumSq[b] += Double(sumSq)
+                    binCounts[b] += Int64(len)
+                }
+            }
+        } else {
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var offset = 0
+                while offset < count {
+                    let need = Int(dynamicBinWidth - dynamicCursorCount)
+                    let take = min(need, count - offset)
+                    var sumSq: Float = 0
+                    vDSP_svesq(base.advanced(by: offset), 1, &sumSq, vDSP_Length(take))
+                    dynamicCursorSumSq += Double(sumSq)
+                    dynamicCursorCount += Int64(take)
+                    offset += take
+                    if dynamicCursorCount >= dynamicBinWidth {
+                        dynamicBins.append((dynamicCursorSumSq, dynamicCursorCount))
+                        dynamicCursorSumSq = 0
+                        dynamicCursorCount = 0
+                        if dynamicBins.count >= binCount * 4 {
+                            compactDynamicBins()
+                        }
+                    }
+                }
+            }
+        }
+        totalFrames = endFrame
+    }
+
+    private mutating func compactDynamicBins() {
+        var merged: [(sumSq: Double, count: Int64)] = []
+        merged.reserveCapacity((dynamicBins.count + 1) / 2)
+        var i = 0
+        while i < dynamicBins.count {
+            if i + 1 < dynamicBins.count {
+                merged.append((dynamicBins[i].sumSq + dynamicBins[i + 1].sumSq, dynamicBins[i].count + dynamicBins[i + 1].count))
+            } else {
+                merged.append(dynamicBins[i])
+            }
+            i += 2
+        }
+        dynamicBins = merged
+        dynamicBinWidth *= 2
+    }
+
+    func finalize() -> [Float] {
+        guard totalFrames > 0 else { return [] }
+        let rawRMS: [Float]
+        if expectedTotalFrames > 0 {
+            let actualBins = Int(min(Int64(binCount), max(1, expectedTotalFrames)))
+            rawRMS = (0..<actualBins).map { b in
+                binCounts[b] > 0 ? Float(sqrt(binSumSq[b] / Double(binCounts[b]))) : 0
+            }
+        } else {
+            var all = dynamicBins
+            if dynamicCursorCount > 0 {
+                all.append((dynamicCursorSumSq, dynamicCursorCount))
+            }
+            guard !all.isEmpty else { return [] }
+            let actualBins = min(binCount, all.count)
+            var out = [Float](repeating: 0, count: actualBins)
+            for b in 0..<actualBins {
+                let i0 = (b * all.count) / actualBins
+                let i1 = max(i0 + 1, ((b + 1) * all.count) / actualBins)
+                var sq = 0.0
+                var cnt: Int64 = 0
+                for i in i0..<min(i1, all.count) {
+                    sq += all[i].sumSq
+                    cnt += all[i].count
+                }
+                out[b] = cnt > 0 ? Float(sqrt(sq / Double(cnt))) : 0
+            }
+            rawRMS = out
+        }
+        guard !rawRMS.isEmpty else { return [] }
+        let sorted = rawRMS.sorted()
+        let p95Index = min(sorted.count - 1, Int(Double(sorted.count) * 0.95))
+        let refPeak = max(0.012, sorted[p95Index])
+        return rawRMS.map { rms in
+            let norm = min(1.0, max(0.0, rms / refPeak))
+            return norm > 0 ? powf(norm, 0.72) : 0
+        }
+    }
+}
 
 /// Writes `audio.m4a` (AAC) block by block — the full mix never sits in memory — atomically via a
-/// temp file, falling back to PCM16 `audio.wav` when AAC encoding is unavailable.
+/// temp file, falling back to PCM16 `audio.wav` when AAC encoding is unavailable, and computes the
+/// 320-bin `waveform.json` peaks inline in the same single pass.
 final class MeetingPlaybackAudioWriter {
     private let sessionDir: URL
     private let tmpM4A: URL
@@ -1517,12 +2029,20 @@ final class MeetingPlaybackAudioWriter {
     private var aac: AVAudioFile?
     private var wav: PCM16WAVFile?
     private var buffer: AVAudioPCMBuffer?
+    private var waveform: MeetingStreamingWaveformAccumulator
     private(set) var framesWritten: Int64 = 0
 
-    init?(sessionDir: URL, sampleRate: Int = 16_000) {
+    init?(
+        sessionDir: URL,
+        sampleRate: Int = 16_000,
+        expectedTotalFrames: Int64 = 0,
+        waveformBinCount: Int = MeetingAudioPlayer.defaultWaveformBinCount
+    ) {
         self.sessionDir = sessionDir
         self.tmpM4A = sessionDir.appendingPathComponent("audio.m4a.tmp")
         self.tmpWAV = sessionDir.appendingPathComponent("audio.wav.tmp")
+        self.waveform = MeetingStreamingWaveformAccumulator(
+            binCount: waveformBinCount, expectedTotalFrames: expectedTotalFrames)
         let fm = FileManager.default
         try? fm.removeItem(at: tmpM4A)
         try? fm.removeItem(at: tmpWAV)
@@ -1547,6 +2067,7 @@ final class MeetingPlaybackAudioWriter {
 
     func append(_ samples: [Float]) throws {
         guard !samples.isEmpty else { return }
+        waveform.append(samples)
         if let aac, let buffer, let dst = buffer.floatChannelData?[0] {
             var offset = 0
             let cap = Int(buffer.frameCapacity)
@@ -1565,29 +2086,41 @@ final class MeetingPlaybackAudioWriter {
         framesWritten += Int64(samples.count)
     }
 
-    /// Finalizes and atomically replaces the session's playback file. Nil when nothing was written.
+    /// Finalizes and atomically replaces the session's playback file and writes `waveform.json`.
+    /// Nil when nothing was written.
     func finish() -> URL? {
         let fm = FileManager.default
         let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
         let wavURL = sessionDir.appendingPathComponent("audio.wav")
+        var writtenURL: URL?
         if aac != nil {
             aac = nil // closes the file
             guard framesWritten > 0 else { try? fm.removeItem(at: tmpM4A); return nil }
             try? fm.removeItem(at: m4aURL)
             try? fm.removeItem(at: wavURL)
-            if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil { return m4aURL }
-            try? fm.removeItem(at: tmpM4A)
-            return nil
-        }
-        if let wav {
+            if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil {
+                writtenURL = m4aURL
+            } else {
+                try? fm.removeItem(at: tmpM4A)
+            }
+        } else if let wav {
             wav.close(sync: true)
             self.wav = nil
             guard framesWritten > 0 else { try? fm.removeItem(at: tmpWAV); return nil }
             try? fm.removeItem(at: wavURL)
             try? fm.removeItem(at: m4aURL)
-            if (try? fm.moveItem(at: tmpWAV, to: wavURL)) != nil { return wavURL }
-            try? fm.removeItem(at: tmpWAV)
+            if (try? fm.moveItem(at: tmpWAV, to: wavURL)) != nil {
+                writtenURL = wavURL
+            } else {
+                try? fm.removeItem(at: tmpWAV)
+            }
         }
-        return nil
+        if writtenURL != nil {
+            let bins = waveform.finalize()
+            if !bins.isEmpty {
+                WaveformCache.save(WaveformCache(binCount: bins.count, mic: [], sys: [], mixed: bins), in: sessionDir)
+            }
+        }
+        return writtenURL
     }
 }

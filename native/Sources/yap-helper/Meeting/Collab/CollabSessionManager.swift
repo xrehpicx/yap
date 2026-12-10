@@ -267,6 +267,8 @@ final class CollabSessionManager: @unchecked Sendable {
     var onSnapshot: ((CollabRoomSnapshot) -> Void)?
     /// A live caption broadcast by the host, already in this Mac's session seconds.
     var onLiveSegment: ((MeetingSegment) -> Void)?
+    /// M1: Instant host live-transcript catch-up batch delivered right after joining an active room.
+    var onLiveTranscriptCatchUp: (([MeetingSegment]) -> Void)?
     /// The host ended the room (or this Mac left it): stop local recording and await the package.
     var onRoomEnded: ((_ roomId: String) -> Void)?
     var onPackageImported: ((_ sessionId: String, MeetingTranscriptDocument) -> Void)?
@@ -293,8 +295,13 @@ final class CollabSessionManager: @unchecked Sendable {
     private var localCaptureEpochSeed: UInt32 = 0
     private var roomStartIndex: [UInt8: Int64] = [:]
     private var cursors: [String: [UInt8: Int64]] = [:]
+    /// M5: Remaining historical backfill range `(low..<high)` per receiver & channel, drained
+    /// newest-first (`high` walking down to `low`) after live-edge frames.
+    private var backfillWindows: [String: [UInt8: (low: Int64, high: Int64)]] = [:]
     private var acked: [String: [UInt8: Int64]] = [:]
     private var diskReaders: [UInt8: CollabLocalChunkReader] = [:]
+    private var receivedHostLiveCatchUp = false
+    private var seenLiveSegmentIds: Set<String> = []
 
     private var writers: [String: CollabPeerTrackWriter] = [:]
     private var receivedThrough: [String: [UInt8: Int64]] = [:]
@@ -417,7 +424,10 @@ final class CollabSessionManager: @unchecked Sendable {
             ]
             roomStartIndex = [:]
             cursors = [:]
+            backfillWindows = [:]
             acked = [:]
+            receivedHostLiveCatchUp = false
+            seenLiveSegmentIds = []
             captionRings = [:]
             if !role.isLive {
                 roster = nil
@@ -662,6 +672,8 @@ final class CollabSessionManager: @unchecked Sendable {
     }
 
     var currentRole: Role { queue.sync { role } }
+    /// M1/M5: True once this peer received the host's accumulated live-transcript catch-up snapshot.
+    var hasReceivedHostLiveCatchUp: Bool { queue.sync { receivedHostLiveCatchUp } }
 
     func isLinked(_ deviceId: String) -> Bool { queue.sync { links[deviceId.lowercased()] != nil } }
     var hasLinks: Bool { queue.sync { !links.isEmpty } }
@@ -780,11 +792,23 @@ final class CollabSessionManager: @unchecked Sendable {
     }
 
     private func rewindCursor(for id: String) {
-        for ch in [CollabPCMFrame.Channel.mic.rawValue, CollabPCMFrame.Channel.sys.rawValue] {
-            if let a = acked[id]?[ch] {
-                cursors[id, default: [:]][ch] = a
+        let liveLead = Int64(CollabRoomConstants.sampleRate * 2)
+        for ch in [CollabPCMFrame.Channel.mic, .sys] {
+            let key = ch.rawValue
+            if let a = acked[id]?[key] {
+                let existingLow = backfillWindows[id]?[key]?.low
+                let targetLow = existingLow.map { min($0, a) } ?? a
+                if let track = tracks[ch], track.hasData, track.endIndex - targetLow > liveLead {
+                    let liveStart = track.endIndex - liveLead
+                    cursors[id, default: [:]][key] = liveStart
+                    backfillWindows[id, default: [:]][key] = (low: targetLow, high: liveStart)
+                } else {
+                    cursors[id, default: [:]][key] = targetLow
+                    backfillWindows[id]?[key] = nil
+                }
             } else {
-                cursors[id]?[ch] = nil
+                cursors[id]?[key] = nil
+                backfillWindows[id]?[key] = nil
             }
         }
         // A reconnect starts a new capture epoch for new audio (older audio keeps its epoch).
@@ -886,6 +910,8 @@ final class CollabSessionManager: @unchecked Sendable {
             emitSnapshot()
         case .liveSegment(let broadcast):
             handleLiveSegment(broadcast, from: id)
+        case .liveTranscriptCatchUp(let catchUp):
+            handleLiveTranscriptCatchUp(catchUp, from: id)
         case .voiceCard(let deviceId, let card):
             handleVoiceCard(deviceId: deviceId.lowercased(), card: card, from: id)
         case .roomPause(let state):
@@ -1034,6 +1060,7 @@ final class CollabSessionManager: @unchecked Sendable {
             if let signedRoster { ls.link.send(.room(.roster(signedRoster))) }
             sendHeartbeat(to: ls.link)
             sendCurrentPauseState(to: ls.link, roomId: roomId)
+            sendLiveTranscriptCatchUp(to: ls.link, roomId: roomId)
             return
         }
         let entry = CollabRosterEntry(
@@ -1051,6 +1078,9 @@ final class CollabSessionManager: @unchecked Sendable {
         requestClockBurst(from: id, count: CollabRoomConstants.clockJoinBurst)
         sendHeartbeat(to: ls.link)
         sendCurrentPauseState(to: ls.link, roomId: roomId)
+        // M1: Immediately push accumulated live transcript (`live.jsonl`) so the newcomer sees
+        // full conversation context in < 0.5 s without waiting for audio backfill.
+        sendLiveTranscriptCatchUp(to: ls.link, roomId: roomId)
         // Share everyone's Voice ID with the newcomer (and theirs arrives via `voiceCard`).
         if let card = config.voiceCard { ls.link.send(.room(.voiceCard(deviceId: me, card: card))) }
         for (device, card) in voiceCards where device != id { ls.link.send(.room(.voiceCard(deviceId: device, card: card))) }
@@ -1608,14 +1638,76 @@ final class CollabSessionManager: @unchecked Sendable {
         guard id == roster?.hostDeviceId, b.roomId == roster?.roomId, !role.isHosting else { return }
         var seg = b.segment
         if let offset = roomOffsetSeconds() {
-            seg.start -= offset
-            seg.end -= offset
+            seg.start = max(0, seg.start - offset)
+            seg.end = max(seg.start, seg.end - offset)
         }
         if b.sourceDeviceId == me { seg.speakerLabel = "You (live)" }
         seg.text = String(seg.text.prefix(4_000))
+        seenLiveSegmentIds.insert(seg.id)
         if let dir = session?.directory { try? MeetingStore.appendLiveSegment(seg, in: dir) }
         let callback = onLiveSegment
         callbackQueue.async { callback?(seg) }
+    }
+
+    /// M1: Sends the host's accumulated `live.jsonl` segments to a newly joined (or reconnected) peer
+    /// in compact batches so full conversation context appears in < 0.5 s.
+    private func sendLiveTranscriptCatchUp(to link: CollabRoomLink, roomId: String) {
+        guard role.isHosting, let dir = session?.directory else { return }
+        let hostSegments = MeetingStore.readLiveSegments(in: dir)
+        guard !hostSegments.isEmpty else { return }
+        let hostName = config.displayName
+        let hostSpeakerId = MeetingMultiMicFusion.speakerId(forDevice: me)
+        let sanitized: [MeetingSegment] = hostSegments.map { raw in
+            var copy = raw
+            copy.text = String(copy.text.prefix(4_000))
+            if copy.speakerId == hostSpeakerId || copy.speakerLabel == "You (live)" || copy.speakerLabel == "You" {
+                copy.speakerLabel = "\(hostName) (live)"
+            }
+            return copy
+        }
+        let hostNow = sessionSecondsNow()
+        let batchSize = 150
+        var offset = 0
+        while offset < sanitized.count {
+            let end = min(sanitized.count, offset + batchSize)
+            let chunk = Array(sanitized[offset..<end])
+            link.send(.room(.liveTranscriptCatchUp(LiveTranscriptCatchUp(
+                roomId: roomId, hostSessionSeconds: hostNow, segments: chunk))))
+            offset = end
+        }
+        Log.info("collab room: sent \(sanitized.count) live catch-up segment(s) to peer for room \(roomId.prefix(8))")
+    }
+
+    private func handleLiveTranscriptCatchUp(_ catchUp: LiveTranscriptCatchUp, from id: String) {
+        guard id == roster?.hostDeviceId, catchUp.roomId == roster?.roomId, !role.isHosting else { return }
+        guard !catchUp.segments.isEmpty else { return }
+        let localSpeakerId = MeetingMultiMicFusion.speakerId(forDevice: me)
+        var accepted: [MeetingSegment] = []
+        accepted.reserveCapacity(catchUp.segments.count)
+        let dir = session?.directory
+        for raw in catchUp.segments {
+            guard !seenLiveSegmentIds.contains(raw.id) else { continue }
+            var seg = raw
+            seg.text = String(seg.text.prefix(4_000))
+            seg.start = max(0, seg.start)
+            seg.end = max(seg.start, seg.end)
+            if seg.speakerId == localSpeakerId {
+                seg.speakerLabel = "You (live)"
+            }
+            seenLiveSegmentIds.insert(seg.id)
+            if let dir { try? MeetingStore.appendLiveSegment(seg, in: dir) }
+            accepted.append(seg)
+        }
+        receivedHostLiveCatchUp = true
+        if dir != nil { saveState(phase: .live) }
+        guard !accepted.isEmpty else { return }
+        if let batchCallback = onLiveTranscriptCatchUp {
+            callbackQueue.async { batchCallback(accepted) }
+        } else if let segCallback = onLiveSegment {
+            callbackQueue.async {
+                for seg in accepted { segCallback(seg) }
+            }
+        }
     }
 
     private func displayName(for id: String) -> String {
@@ -2042,40 +2134,100 @@ final class CollabSessionManager: @unchecked Sendable {
         }
     }
 
+    /// M5: Returns the newest unsent historical window `[winStart, high)` walking backwards toward
+    /// `low` by at most `budget` samples, so late joiners receive recent context before 4-hour-old audio.
+    static func nextNewestFirstBackfillWindow(low: Int64, high: Int64, budget: Int) -> Range<Int64>? {
+        guard high > low, budget > 0 else { return nil }
+        let span = min(high - low, Int64(budget))
+        return (high - span)..<high
+    }
+
+    private func sendPCMRange(
+        _ range: Range<Int64>,
+        channel ch: CollabPCMFrame.Channel,
+        track: OutboundTrack,
+        liveEdge: Int64,
+        forceBackfill: Bool,
+        link: CollabRoomLink
+    ) -> Int64 {
+        let key = ch.rawValue
+        var cur = range.lowerBound
+        while cur < range.upperBound {
+            var n = min(CollabRoomConstants.frameSamples, Int(range.upperBound - cur))
+            if let b = track.nextEpochBoundary(after: cur), b < cur + Int64(n) { n = Int(b - cur) }
+            var samples: [Int16]?
+            if cur >= track.startIndex {
+                samples = track.read(from: cur, count: n)
+            } else {
+                n = min(n, Int(track.startIndex - cur))
+                samples = diskReaders[key]?.read(start: cur, count: n)
+            }
+            guard let samples, !samples.isEmpty else {
+                // Older than the ring and not on disk: advance past the missing hole.
+                let nextPos = max(cur + Int64(n), min(range.upperBound, track.startIndex))
+                cur = nextPos
+                continue
+            }
+            var flags: CollabPCMFrame.Flags = []
+            if forceBackfill || cur + Int64(samples.count) < liveEdge - Int64(CollabRoomConstants.frameSamples * 2) {
+                flags.insert(.backfill)
+            }
+            if samples.allSatisfy({ $0 == 0 }) { flags.insert(.sourceZeroed) }
+            link.send(.pcm(CollabPCMFrame(
+                deviceId: me, channel: ch, flags: flags, trackEpoch: track.epoch(at: cur),
+                startSampleIndex: cur, monotonicNanos: track.nanos(at: cur), samples: samples)))
+            cur += Int64(samples.count)
+        }
+        return cur
+    }
+
     private func pump(to id: String) {
         guard let ls = links[id] else { return }
         let channels: [CollabPCMFrame.Channel] = config.shareSystemAudio ? [.mic, .sys] : [.mic]
+        let liveLead = Int64(CollabRoomConstants.sampleRate * 2)
         for ch in channels {
             guard let track = tracks[ch], track.hasData else { continue }
             let key = ch.rawValue
-            var from = cursors[id]?[key] ?? roomStartIndex[key] ?? track.endIndex
-            var sent = 0
             let liveEdge = track.endIndex
-            while from < track.endIndex, sent < config.backfillBudgetSamples + CollabRoomConstants.frameSamples * 4 {
-                var n = min(CollabRoomConstants.frameSamples, Int(track.endIndex - from))
-                if let b = track.nextEpochBoundary(after: from), b < from + Int64(n) { n = Int(b - from) }
-                var samples: [Int16]?
-                if from >= track.startIndex {
-                    samples = track.read(from: from, count: n)
+
+            // M5: First pump on this link starts at the live edge (last 2 s) and queues any older
+            // history into `backfillWindows` to be streamed newest-first!
+            if cursors[id]?[key] == nil {
+                let origin = roomStartIndex[key] ?? liveEdge
+                if liveEdge - origin > liveLead {
+                    let liveStart = liveEdge - liveLead
+                    cursors[id, default: [:]][key] = liveStart
+                    backfillWindows[id, default: [:]][key] = (low: origin, high: liveStart)
                 } else {
-                    n = min(n, Int(track.startIndex - from))
-                    samples = diskReaders[key]?.read(start: from, count: n)
+                    cursors[id, default: [:]][key] = origin
+                    backfillWindows[id]?[key] = nil
                 }
-                guard let samples, !samples.isEmpty else {
-                    // Older than the ring and not on disk (or not yet): resume from what we have.
-                    from = max(from + Int64(n), track.startIndex)
-                    continue
-                }
-                var flags: CollabPCMFrame.Flags = []
-                if from + Int64(n) < liveEdge - Int64(CollabRoomConstants.frameSamples * 2) { flags.insert(.backfill) }
-                if samples.allSatisfy({ $0 == 0 }) { flags.insert(.sourceZeroed) }
-                ls.link.send(.pcm(CollabPCMFrame(
-                    deviceId: me, channel: ch, flags: flags, trackEpoch: track.epoch(at: from),
-                    startSampleIndex: from, monotonicNanos: track.nanos(at: from), samples: samples)))
-                from += Int64(samples.count)
-                sent += samples.count
             }
-            cursors[id, default: [:]][key] = from
+
+            // Priority 1: Drain live edge first so real-time audio has < 100 ms latency.
+            let liveFrom = cursors[id]?[key] ?? liveEdge
+            if liveFrom < liveEdge {
+                let liveCap = Int64(max(config.backfillBudgetSamples, CollabRoomConstants.frameSamples * 24))
+                let liveEnd = min(liveEdge, liveFrom + liveCap)
+                let advanced = sendPCMRange(
+                    liveFrom..<liveEnd, channel: ch, track: track, liveEdge: liveEdge,
+                    forceBackfill: false, link: ls.link)
+                cursors[id, default: [:]][key] = advanced
+            }
+
+            // Priority 2: Drain historical backfill newest-first (most recent block first).
+            if let win = backfillWindows[id]?[key],
+               let block = Self.nextNewestFirstBackfillWindow(low: win.low, high: win.high, budget: config.backfillBudgetSamples)
+            {
+                _ = sendPCMRange(
+                    block, channel: ch, track: track, liveEdge: liveEdge,
+                    forceBackfill: true, link: ls.link)
+                if block.lowerBound <= win.low {
+                    backfillWindows[id]?[key] = nil
+                } else {
+                    backfillWindows[id, default: [:]][key] = (low: win.low, high: block.lowerBound)
+                }
+            }
         }
     }
 
@@ -2109,6 +2261,7 @@ final class CollabSessionManager: @unchecked Sendable {
         var counterparts = state.counterparts ?? [:]
         for (id, e) in everMembers where id != me { counterparts[id] = e.staticPublicKey.hexString }
         state.counterparts = counterparts
+        if receivedHostLiveCatchUp { state.hasHostLiveCatchUp = true }
         state.save(in: session.directory)
     }
 

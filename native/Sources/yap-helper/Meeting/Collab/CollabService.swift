@@ -182,6 +182,8 @@ final class CollabService: @unchecked Sendable {
     var onRoomManagerReady: ((CollabSessionManager) -> Void)?
     var onRoomSnapshot: ((CollabRoomSnapshot) -> Void)?
     var onRoomLiveSegment: ((MeetingSegment) -> Void)?
+    /// M1: Instant host live-transcript catch-up batch on joining an active room.
+    var onRoomLiveTranscriptCatchUp: (([MeetingSegment]) -> Void)?
     var onRoomEnded: ((String) -> Void)?
     var onRoomPackageImported: ((String, MeetingTranscriptDocument) -> Void)?
     /// Room speaker auto-sync renamed speakers in a finished room meeting (session id).
@@ -346,6 +348,7 @@ final class CollabService: @unchecked Sendable {
         manager.onSnapshot = { [weak self] snapshot in self?.roomSnapshotChanged(snapshot) }
         manager.onNeedLink = { [weak self] entry in self?.dialRoomMember(entry) }
         manager.onLiveSegment = { [weak self] seg in self?.onRoomLiveSegment?(seg) }
+        manager.onLiveTranscriptCatchUp = { [weak self] segs in self?.onRoomLiveTranscriptCatchUp?(segs) }
         manager.onRoomEnded = { [weak self] roomId in self?.onRoomEnded?(roomId) }
         manager.onPackageImported = { [weak self] id, doc in self?.onRoomPackageImported?(id, doc) }
         manager.onRoomSpeakersSynced = { [weak self] id in self?.onRoomSpeakersSynced?(id) }

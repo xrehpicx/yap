@@ -682,6 +682,12 @@ final class MeetingController: @unchecked Sendable {
     var onTick: (() -> Void)?
     /// Called on main with the finalized transcript and why this finalization happened.
     var onSessionFinalized: ((MeetingTranscriptDocument, MeetingFinalizedReason) -> Void)?
+    /// Q6: Called on main as soon as `transcript.json` is written (before CED-Tiny, SenseVoice,
+    /// and AAC archival finish), so the UI renders the full speaker-labeled transcript immediately.
+    var onTranscriptReady: ((String, MeetingTranscriptDocument) -> Void)?
+    /// M2: Called on main as ASR batches finish during finalization so the UI streams partial turns
+    /// into `selectedMeetingLiveSegments` instead of showing a blank spinner.
+    var onFinalizationPartialSegments: ((String, [MeetingSegment]) -> Void)?
     var onError: ((String) -> Void)?
 
     /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
@@ -1024,7 +1030,29 @@ final class MeetingController: @unchecked Sendable {
     /// A caption broadcast by the room's host (peers only).
     func appendRoomCaption(_ segment: MeetingSegment) {
         guard isRecording else { return }
-        liveSegments.append(segment)
+        if let idx = liveSegments.firstIndex(where: { $0.id == segment.id }) {
+            liveSegments[idx] = segment
+        } else if let ins = liveSegments.firstIndex(where: { $0.start > segment.start }) {
+            liveSegments.insert(segment, at: ins)
+        } else {
+            liveSegments.append(segment)
+        }
+        onTick?()
+    }
+
+    /// M1: Bulk catch-up segments sent by the room host right after joining an active room.
+    /// Merges into `liveSegments` in chronological order without duplicates so the joiner sees
+    /// full conversation context in < 0.5 s.
+    func mergeRoomCatchUpSegments(_ segments: [MeetingSegment]) {
+        guard !segments.isEmpty else { return }
+        var byId = Dictionary(liveSegments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for seg in segments {
+            byId[seg.id] = seg
+        }
+        liveSegments = byId.values.sorted { a, b in
+            if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+            return a.id < b.id
+        }
         onTick?()
     }
 
@@ -1076,6 +1104,13 @@ final class MeetingController: @unchecked Sendable {
         recorder.sourceZeroGate.setRoomPaused(false)
         recorder.sourceZeroGate.setArmed(false)
         activeSoloPauseEvent = nil
+        // Capture collab catch-up state before leaving/ending the room (M5 fast early-leave path).
+        let leavingSnapshot = collabSnapshot
+        let wasLeavingPeer = (leavingSnapshot.phase == .peer || leavingSnapshot.phase == .standbyHost)
+        let hadHostLiveCatchUp = collabManager?.hasReceivedHostLiveCatchUp ?? false
+        let currentLiveSegments = liveSegments
+        let currentTitle = activeTitle
+
         if let manager = collabManager {
             switch collabSnapshot.phase {
             case .hosting:
@@ -1122,6 +1157,34 @@ final class MeetingController: @unchecked Sendable {
             return false
         }
 
+        // M5: Fast early-leave path ("join & leave for full context"):
+        // When a peer leaves early with `awaitingFinalPackage` and already received fresh host
+        // live-transcript catch-up (M1) with no substantial local speech requiring re-transcription,
+        // publish the catch-up transcript immediately (< 50 ms) instead of freezing on a redundant
+        // stale-PCM full finalization. The host's `FinalPackageOffer` still upgrades it cleanly.
+        let diskState = CollabSessionState.load(in: stopped.directory)
+        let hasCatchUp = hadHostLiveCatchUp || (diskState?.hasHostLiveCatchUp == true)
+        if wasLeavingPeer && hasCatchUp {
+            let diskLive = MeetingStore.readLiveSegments(in: stopped.directory)
+            let catchUpSegments = !diskLive.isEmpty ? diskLive : currentLiveSegments
+            if !catchUpSegments.isEmpty && !Self.localMicNeedsFullTranscription(in: stopped.directory, durationSeconds: stopped.durationSeconds) {
+                screenCollector.clear()
+                let fastDoc = Self.buildFastCatchUpDocument(
+                    sessionId: stopped.id,
+                    title: MeetingStore.loadTitleOverride(in: stopped.directory) ?? (currentTitle.isEmpty ? MeetingFormatting.defaultTitle() : currentTitle),
+                    segments: catchUpSegments,
+                    collabSnapshot: leavingSnapshot,
+                    localDeviceId: leavingSnapshot.localDeviceId
+                )
+                try? MeetingStore.saveTranscript(fastDoc, in: stopped.directory)
+                statusMessage = nil
+                Log.info("collab room: fast early-leave published \(fastDoc.segments.count) host catch-up segment(s) for \(stopped.id.prefix(8)) (awaiting final room package)")
+                onStateChange?()
+                onSessionFinalized?(fastDoc, wasResumed ? .resumed : .initial)
+                return true
+            }
+        }
+
         let capturedScreen = screenCollector.drain()
         if !capturedScreen.isEmpty {
             sessionScreenTerms[stopped.id] = capturedScreen
@@ -1131,6 +1194,110 @@ final class MeetingController: @unchecked Sendable {
 
         enqueueFinalization(sessionDir: stopped.directory, config: config, reason: wasResumed ? .resumed : .initial)
         return true
+    }
+
+    /// M5: Returns `true` if this Mac's local mic captured enough active speech to warrant running
+    /// full local ASR instead of publishing the host's live catch-up transcript immediately.
+    static func localMicNeedsFullTranscription(in sessionDir: URL, durationSeconds: Double) -> Bool {
+        let mic = MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
+        guard !mic.isEmpty else { return false }
+        let threshold: Float = durationSeconds < 15.0 ? 0.015 : 0.012
+        let minActiveSeconds: Double = durationSeconds < 15.0 ? 1.2 : 1.5
+        return MeetingASRRunner.activeAudioSpans(mic, thresholdRMS: threshold).activeSeconds >= minActiveSeconds
+    }
+
+    /// M5: Builds an immediate provisional `MeetingTranscriptDocument` from host live-transcript
+    /// catch-up segments (`M1`) so a peer who joins & leaves for context sees full text in < 0.5 s.
+    /// When the host finishes and sends `FinalPackageOffer`, `CollabFinalPackage.importPackage`
+    /// atomically upgrades this transcript to the complete multi-mic version.
+    static func buildFastCatchUpDocument(
+        sessionId: String,
+        title: String,
+        segments: [MeetingSegment],
+        collabSnapshot: CollabRoomSnapshot,
+        localDeviceId: String
+    ) -> MeetingTranscriptDocument {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let localLower = localDeviceId.lowercased()
+        let localSpeakerId = localLower.isEmpty ? nil : MeetingMultiMicFusion.speakerId(forDevice: localLower)
+
+        var speakerOrder: [String] = []
+        var speakerLabels: [String: String] = [:]
+        var speakerSeconds: [String: Double] = [:]
+        var speakerTurns: [String: Int] = [:]
+        var speakerWords: [String: Int] = [:]
+
+        let cleanedSegments: [MeetingSegment] = segments
+            .sorted { a, b in
+                if abs(a.start - b.start) > 1e-4 { return a.start < b.start }
+                return a.id < b.id
+            }
+            .map { seg in
+                var c = seg
+                let label = seg.speakerLabel
+                    .replacingOccurrences(of: " (live)", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                c.speakerLabel = label.isEmpty ? seg.speakerLabel : label
+                if speakerLabels[c.speakerId] == nil {
+                    speakerOrder.append(c.speakerId)
+                    speakerLabels[c.speakerId] = c.speakerLabel
+                }
+                speakerSeconds[c.speakerId, default: 0] += max(0, c.end - c.start)
+                speakerTurns[c.speakerId, default: 0] += 1
+                speakerWords[c.speakerId, default: 0] += c.text.split(whereSeparator: \.isWhitespace).count
+                return c
+            }
+
+        let speakers: [MeetingSpeaker] = speakerOrder.map { sid in
+            let isYou = (localSpeakerId != nil && sid == localSpeakerId) || speakerLabels[sid] == "You"
+            let deviceId: String? = sid.hasPrefix("ROOM_") ? String(sid.dropFirst("ROOM_".count)).lowercased() : nil
+            return MeetingSpeaker(
+                id: sid,
+                displayName: speakerLabels[sid] ?? sid,
+                isYou: isYou,
+                totalSpeakingSeconds: speakerSeconds[sid] ?? 0,
+                turnCount: speakerTurns[sid] ?? 0,
+                wordCount: speakerWords[sid] ?? 0,
+                deviceId: deviceId,
+                participantId: deviceId
+            )
+        }
+
+        let totalWords = speakerWords.values.reduce(0, +)
+        let duration = cleanedSegments.map(\.end).max() ?? 0
+        var metrics = MeetingQualityMetadata()
+        metrics.durationSeconds = duration
+        metrics.wordCount = totalWords
+        metrics.speakerCount = speakers.count
+        metrics.captureMode = .singleMic
+
+        let collabInfo: MeetingCollabInfo? = collabSnapshot.roomId.map { roomId in
+            MeetingCollabInfo(
+                roomId: roomId,
+                hostDeviceId: collabSnapshot.hostDeviceId ?? "",
+                hostEpoch: collabSnapshot.hostEpoch,
+                participants: collabSnapshot.participants.map {
+                    CollabParticipantInfo(deviceId: $0.deviceId, displayName: $0.displayName, role: $0.role, joinedAtSessionSeconds: nil)
+                },
+                localDeviceId: localLower,
+                role: collabSnapshot.phase == .standbyHost ? .standbyHost : .peer,
+                roomOffsetSeconds: nil
+            )
+        }
+
+        return MeetingTranscriptDocument(
+            id: sessionId,
+            title: title,
+            createdAt: now,
+            endedAt: now,
+            status: .completed,
+            captureMode: .singleMic,
+            languageMode: .auto,
+            speakers: speakers,
+            segments: cleanedSegments,
+            metrics: metrics,
+            collab: collabInfo
+        )
     }
 
     /// Cleanly flushes and closes an active meeting on daemon quit (`SIGTERM` / `applicationWillTerminate`).
@@ -1282,6 +1449,7 @@ final class MeetingController: @unchecked Sendable {
         let diarizer = config.meetingDiarizer
         let excludeFlag = config.meetingExcludeDictation
 
+        let isInteractive = (reason == .initial || reason == .resumed)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         var args = [
@@ -1295,42 +1463,110 @@ final class MeetingController: @unchecked Sendable {
             args.append("--include-dictation")
         }
         proc.arguments = args
-        proc.qualityOfService = .utility
+        // Q1: Interactive user-waited finalizations run at `.userInitiated` QoS instead of `.utility`.
+        proc.qualityOfService = isInteractive ? .userInitiated : .utility
 
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        // Stream progress lines from stderr into statusMessage (also prevents stderr pipe deadlock).
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            let text = String(decoding: data, as: UTF8.self)
-            for rawLine in text.split(separator: "\n") {
-                let line = String(rawLine)
-                let cleaned = line.count > 24 && line[line.index(line.startIndex, offsetBy: 4)] == "-"
-                    ? String(line.dropFirst(24))
-                    : line
-                if !cleaned.isEmpty && !cleaned.hasPrefix("[Profiling]") {
+        // Line-buffered stderr parser so structured `[TranscriptReady]` (Q6) and `[PartialSegments]`
+        // (M2) markers are never torn across pipe read boundaries.
+        final class StderrLineAccumulator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var buffer = Data()
+
+            func append(_ data: Data) -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                buffer.append(data)
+                var lines: [String] = []
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer[buffer.startIndex..<nl]
+                    buffer.removeSubrange(buffer.startIndex...nl)
+                    lines.append(String(decoding: lineData, as: UTF8.self))
+                }
+                return lines
+            }
+
+            func flushRemainder() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !buffer.isEmpty else { return nil }
+                let s = String(decoding: buffer, as: UTF8.self)
+                buffer.removeAll()
+                return s
+            }
+        }
+        let lineAcc = StderrLineAccumulator()
+
+        let handleStderrLine: @Sendable (String) -> Void = { [weak self] line in
+            let cleaned = line.count > 24 && line[line.index(line.startIndex, offsetBy: 4)] == "-"
+                ? String(line.dropFirst(24))
+                : line
+            guard !cleaned.isEmpty, !cleaned.hasPrefix("[Profiling]") else { return }
+
+            if cleaned == MeetingFinalizeProgressProtocol.transcriptReadyMarker {
+                // Q6: `transcript.json` is already on disk — publish it to the UI immediately
+                // while CED-Tiny, SenseVoice, and AAC archival finish in the background.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard let earlyDoc = MeetingStore.loadTranscript(in: sessionDir) else { return }
                     DispatchQueue.main.async {
                         guard let self, self.activeFinalizingSessionId == sessionId else { return }
-                        self.statusMessage = cleaned
-                        self.onTick?()
+                        var updated = earlyDoc
+                        if let ephemeralScreen = self.sessionScreenTerms[sessionId], !ephemeralScreen.isEmpty {
+                            let vocabCtx = MeetingVocabularyContext.from(
+                                config: config,
+                                learned: LearnedStore.load(),
+                                enrolledSpeakers: SpeakerVoiceprintStore.load(),
+                                ephemeralScreen: ephemeralScreen)
+                            MeetingVocabularyCorrector.apply(to: &updated, context: vocabCtx)
+                        }
+                        self.onTranscriptReady?(sessionId, updated)
                     }
                 }
+                return
+            }
+
+            if let partialSegs = MeetingFinalizeProgressProtocol.decodePartialSegments(from: cleaned) {
+                // M2: Stream progressive partial turns into `selectedMeetingLiveSegments`.
+                DispatchQueue.main.async {
+                    guard let self, self.activeFinalizingSessionId == sessionId else { return }
+                    self.onFinalizationPartialSegments?(sessionId, partialSegs)
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                guard let self, self.activeFinalizingSessionId == sessionId else { return }
+                self.statusMessage = cleaned
+                self.onTick?()
+            }
+        }
+
+        // Stream progress lines from stderr into statusMessage (also prevents stderr pipe deadlock).
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            for line in lineAcc.append(data) {
+                handleStderrLine(line)
             }
         }
 
         activeFinalizeProcess = proc
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let waitQoS: DispatchQoS.QoSClass = isInteractive ? .userInitiated : .utility
+        DispatchQueue.global(qos: waitQoS).async { [weak self] in
             guard let self else { return }
             do {
                 try proc.run()
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 errPipe.fileHandleForReading.readabilityHandler = nil
+                if let tail = lineAcc.flushRemainder() {
+                    handleStderrLine(tail)
+                }
 
                 DispatchQueue.main.async {
                     self.activeFinalizeProcess = nil

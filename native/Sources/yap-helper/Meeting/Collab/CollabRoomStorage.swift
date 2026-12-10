@@ -4,7 +4,8 @@ import Foundation
 
 /// Streams one room Mac's PCM (one channel) into `peers/<uuid>/NNNNNN.wav` (or `peers/<uuid>/sys/`)
 /// and appends a `.peerChunk` record with `monotonicNanos`-stamped anchors whenever a chunk closes.
-/// Overlapping (re-sent) samples are trimmed; a gap or a new `trackEpoch` starts a new chunk.
+/// Overlapping (re-sent) samples are trimmed; supports concurrent live-edge streaming alongside
+/// newest-first historical backfill blocks (M5) without thrashing chunk rotations.
 final class CollabPeerTrackWriter {
     let deviceId: String
     let channel: MeetingChannel
@@ -13,14 +14,22 @@ final class CollabPeerTrackWriter {
     /// Maps the sender's monotonic ns to this Mac's session seconds (clock-sync aware).
     var sessionSecondsForPeerNanos: (UInt64) -> Double
 
-    private var file: PCM16WAVFile?
-    private var chunkIndex: Int
-    private var chunkStart: Int64 = 0
-    private var chunkEpoch: UInt32 = 0
-    private var lastTrackEpoch: UInt32?
-    private var chunkAnchors: [MeetingTimeAnchor] = []
-    private var lastAnchorIndex: Int64 = .min
-    /// Highest sample index (exclusive) written for the active epoch; `nil` before the first frame.
+    private struct OpenChunk {
+        var file: PCM16WAVFile
+        var index: Int
+        var start: Int64
+        var epoch: UInt32
+        var anchors: [MeetingTimeAnchor]
+        var lastAnchorIndex: Int64
+    }
+
+    private var liveChunk: OpenChunk?
+    private var backfillChunk: OpenChunk?
+    private var nextChunkIndex: Int
+    /// Sorted, merged disjoint ranges already written per `trackEpoch` (lets newest-first backfill
+    /// from an older epoch interleave safely with live frames from a newer epoch).
+    private var writtenRangesByEpoch: [UInt32: [Range<Int64>]] = [:]
+    /// Highest sample index (exclusive) written for the latest epoch; `nil` before the first frame.
     private(set) var writtenThrough: Int64?
     private(set) var closedRecords: [MeetingChunkRecord] = []
 
@@ -34,75 +43,133 @@ final class CollabPeerTrackWriter {
         let existing = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
             .compactMap { MeetingCollabSessionLayout.safeChunkFilename($0) }
             .compactMap { Int($0.dropLast(4)) }
-        chunkIndex = (existing.max() ?? -1) + 1
+        nextChunkIndex = (existing.max() ?? -1) + 1
     }
 
-    /// Writes the not-yet-written part of `frame`. Returns the number of samples written.
-    @discardableResult
-    func write(_ frame: CollabPCMFrame) throws -> Int {
-        var start = frame.startSampleIndex
-        var samples = frame.samples[...]
-        var ns = frame.monotonicNanos
-        // A new capture session / trackEpoch (e.g. peer or returning host rejoining with sampleIndex 0)
-        // starts fresh and must never be trimmed against a previous epoch's `writtenThrough`.
-        if let prevEpoch = lastTrackEpoch, frame.trackEpoch != prevEpoch {
-            try rotate()
-            writtenThrough = nil
+    private func uncoveredSubranges(of range: Range<Int64>, epoch: UInt32) -> [Range<Int64>] {
+        guard !range.isEmpty else { return [] }
+        let existing = writtenRangesByEpoch[epoch] ?? []
+        var cur = range.lowerBound
+        var out: [Range<Int64>] = []
+        for r in existing {
+            if r.upperBound <= cur { continue }
+            if r.lowerBound >= range.upperBound { break }
+            if r.lowerBound > cur {
+                out.append(cur..<r.lowerBound)
+            }
+            cur = max(cur, r.upperBound)
+            if cur >= range.upperBound { break }
         }
-        if let written = writtenThrough, start < written {
-            let skip = Int(min(Int64(samples.count), written - start))
-            guard skip < samples.count else { return 0 }
-            samples = samples.dropFirst(skip)
-            start += Int64(skip)
-            ns &+= UInt64(skip) &* CollabRoomConstants.nanosPerSample
+        if cur < range.upperBound {
+            out.append(cur..<range.upperBound)
         }
-        guard !samples.isEmpty else { return 0 }
-        if let file, start != chunkStart + file.framesWritten || frame.trackEpoch != chunkEpoch {
-            try rotate()
-        }
-        if file == nil {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            file = try PCM16WAVFile(
-                creating: directory.appendingPathComponent(String(format: "%06d.wav", chunkIndex)),
-                sampleRate: CollabRoomConstants.sampleRate)
-            chunkStart = start
-            chunkEpoch = frame.trackEpoch
-            chunkAnchors.removeAll(keepingCapacity: true)
-            lastAnchorIndex = .min
-        }
-        if chunkAnchors.isEmpty || start - lastAnchorIndex >= Int64(CollabRoomConstants.sampleRate) {
-            chunkAnchors.append(MeetingTimeAnchor(
-                sampleIndex: start, hostTime: 0, sessionSeconds: sessionSecondsForPeerNanos(ns), monotonicNanos: ns))
-            lastAnchorIndex = start
-        }
-        try file?.append(int16: Array(samples))
-        lastTrackEpoch = frame.trackEpoch
-        writtenThrough = start + Int64(samples.count)
-        if let file, file.framesWritten >= CollabRoomConstants.peerChunkFrames {
-            try rotate()
-        }
-        return samples.count
+        return out
     }
 
-    /// Closes the open chunk (if any) and records it in `manifest.jsonl`.
-    func rotate() throws {
-        guard let file else { return }
-        let frames = file.framesWritten
-        let name = file.url.lastPathComponent
-        file.close(sync: true)
-        self.file = nil
+    private func recordWritten(_ range: Range<Int64>, epoch: UInt32) {
+        guard !range.isEmpty else { return }
+        var ranges = writtenRangesByEpoch[epoch] ?? []
+        ranges.append(range)
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<Int64>] = []
+        merged.reserveCapacity(ranges.count)
+        for r in ranges {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        writtenRangesByEpoch[epoch] = merged
+        if let maxEpoch = writtenRangesByEpoch.keys.max() {
+            writtenThrough = writtenRangesByEpoch[maxEpoch]?.last?.upperBound
+        }
+    }
+
+    private func closeChunk(_ chunk: inout OpenChunk?) throws {
+        guard let c = chunk else { return }
+        chunk = nil
+        let frames = c.file.framesWritten
+        let name = c.file.url.lastPathComponent
+        c.file.close(sync: true)
         guard frames > 0 else {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
             return
         }
         let record = MeetingChunkRecord(
-            channel: channel, index: chunkIndex, filename: name, startSampleIndex: chunkStart, frameCount: frames,
-            sampleRate: Double(CollabRoomConstants.sampleRate), anchors: chunkAnchors, peerId: deviceId,
-            trackEpoch: Int(chunkEpoch))
+            channel: channel, index: c.index, filename: name, startSampleIndex: c.start, frameCount: frames,
+            sampleRate: Double(CollabRoomConstants.sampleRate), anchors: c.anchors, peerId: deviceId,
+            trackEpoch: Int(c.epoch))
         try MeetingStore.appendManifestEvent(.peerChunk(record), in: sessionDirectory)
         closedRecords.append(record)
-        chunkIndex += 1
-        chunkAnchors.removeAll(keepingCapacity: true)
+    }
+
+    private func appendPiece(
+        _ samples: ArraySlice<Int16>,
+        start: Int64,
+        ns: UInt64,
+        epoch: UInt32,
+        slot: inout OpenChunk?
+    ) throws {
+        guard !samples.isEmpty else { return }
+        if let c = slot, start != c.start + c.file.framesWritten || epoch != c.epoch {
+            try closeChunk(&slot)
+        }
+        if slot == nil {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let idx = nextChunkIndex
+            nextChunkIndex += 1
+            let file = try PCM16WAVFile(
+                creating: directory.appendingPathComponent(String(format: "%06d.wav", idx)),
+                sampleRate: CollabRoomConstants.sampleRate)
+            slot = OpenChunk(file: file, index: idx, start: start, epoch: epoch, anchors: [], lastAnchorIndex: .min)
+        }
+        if var c = slot {
+            if c.anchors.isEmpty || start - c.lastAnchorIndex >= Int64(CollabRoomConstants.sampleRate) {
+                c.anchors.append(MeetingTimeAnchor(
+                    sampleIndex: start, hostTime: 0, sessionSeconds: sessionSecondsForPeerNanos(ns), monotonicNanos: ns))
+                c.lastAnchorIndex = start
+            }
+            try c.file.append(int16: Array(samples))
+            slot = c
+            if c.file.framesWritten >= CollabRoomConstants.peerChunkFrames {
+                try closeChunk(&slot)
+            }
+        }
+    }
+
+    /// Writes the not-yet-written part of `frame`. Returns the number of samples written.
+    @discardableResult
+    func write(_ frame: CollabPCMFrame) throws -> Int {
+        guard !frame.samples.isEmpty else { return 0 }
+        let frameStart = frame.startSampleIndex
+        let frameEnd = frameStart + Int64(frame.samples.count)
+        let missing = uncoveredSubranges(of: frameStart..<frameEnd, epoch: frame.trackEpoch)
+        guard !missing.isEmpty else { return 0 }
+
+        let useBackfillSlot = frame.flags.contains(.backfill)
+            && (liveChunk != nil && (frame.trackEpoch != liveChunk!.epoch || frameEnd <= liveChunk!.start))
+        var totalWritten = 0
+        for piece in missing {
+            let offset = Int(piece.lowerBound - frameStart)
+            let length = Int(piece.upperBound - piece.lowerBound)
+            let slice = frame.samples[offset..<(offset + length)]
+            let ns = frame.monotonicNanos &+ UInt64(offset) &* CollabRoomConstants.nanosPerSample
+            if useBackfillSlot {
+                try appendPiece(slice, start: piece.lowerBound, ns: ns, epoch: frame.trackEpoch, slot: &backfillChunk)
+            } else {
+                try appendPiece(slice, start: piece.lowerBound, ns: ns, epoch: frame.trackEpoch, slot: &liveChunk)
+            }
+            recordWritten(piece, epoch: frame.trackEpoch)
+            totalWritten += length
+        }
+        return totalWritten
+    }
+
+    /// Closes open chunks (if any) and records them in `manifest.jsonl`.
+    func rotate() throws {
+        try closeChunk(&backfillChunk)
+        try closeChunk(&liveChunk)
     }
 
     func close() {
@@ -199,6 +266,8 @@ struct CollabSessionState: Codable, Equatable, Sendable {
     var updatedAt: String
     /// deviceId → hex static key of every Mac that was in the room (for catch-up delivery).
     var counterparts: [String: String]? = nil
+    /// M1/M5: True once this peer received the host's live-transcript catch-up snapshot (`live.jsonl`).
+    var hasHostLiveCatchUp: Bool? = nil
 
     static func load(in sessionDir: URL) -> CollabSessionState? {
         guard let data = try? Data(contentsOf: sessionDir.appendingPathComponent(fileName)) else { return nil }

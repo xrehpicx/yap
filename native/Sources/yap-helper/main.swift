@@ -436,6 +436,9 @@ case "meeting-finalize":
     }
     opts.vocabularyContext = MeetingVocabularyContext.loadFromDisk()
     runAsync {
+        // Q3: Reuse loaded Core ML models (ASR, Nemotron 3, WeSpeaker) across dual-channel,
+        // multi-slice (> 12 min), and multi-mic tracks inside this one-shot finalize process.
+        MeetingWarmModelCache.shared.isEnabled = true
         let doc = try await MeetingFinalizer.finalizeSession(at: URL(fileURLWithPath: sessionPath), options: opts) { msg in
             Log.info(msg)
         }
