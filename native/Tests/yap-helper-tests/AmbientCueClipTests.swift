@@ -216,7 +216,7 @@ final class AmbientCueClipTests: XCTestCase {
         var doc = MeetingTranscriptDocument(id: "amb-nc", title: "Ambient — test", createdAt: "", isAmbient: true)
         doc.speakers = [MeetingSpeaker(id: "S1", displayName: "Pooja", isYou: false)]
         doc.segments = [
-            MeetingSegment(id: "seg-1", speakerId: "S1", start: 12.4, end: 16.9, text: "So glad she's dating Raj honestly."),
+            MeetingSegment(id: "seg-1", speakerId: "S1", start: 12.4, end: 16.9, text: "Hey Raj, can you check this?"),
         ]
 
         let alert = awareness.checkNameCalls(in: doc, targetNames: ["Raj"])
