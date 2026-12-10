@@ -40,7 +40,8 @@ enum MeetingEmotion: String, CaseIterable, Codable, Sendable {
 
 extension MeetingSegment {
     var parsedEmotion: MeetingEmotion? {
-        emotion.flatMap(MeetingEmotion.init(rawValue:))
+        guard !isPeerMuted else { return nil }
+        return emotion.flatMap(MeetingEmotion.init(rawValue:))
     }
 }
 

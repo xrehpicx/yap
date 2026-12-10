@@ -368,7 +368,7 @@ final class AmbientRoomAwareness: @unchecked Sendable {
 
         let youIds = Set(doc.speakers.filter(\.isYou).map(\.id))
         // Inspect only the newest 6 segments so we alert only on fresh speech.
-        for seg in doc.segments.suffix(6).reversed() where !seg.isProvisional {
+        for seg in doc.segments.suffix(6).reversed() where !seg.isProvisional && !seg.isPeerMuted {
             let segKey = "\(doc.id)::\(seg.id)"
             lock.lock()
             let alreadySeen = !seenNameCallSegmentIDs.insert(segKey).inserted
@@ -645,7 +645,7 @@ enum AmbientOpenLoopStore {
         var seenKeys: Set<String> = []
         let turns = contextTurns(in: doc)
 
-        for seg in doc.segments where !seg.isProvisional {
+        for seg in doc.segments where !seg.isProvisional && !seg.isPeerMuted {
             let rawName = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
             let isYou = seg.speakerId == "YOU"
                 || seg.channel == .mic
@@ -835,7 +835,7 @@ enum AmbientOpenLoopStore {
     static func contextTurns(in doc: MeetingTranscriptDocument) -> [ContextTurn] {
         let youIds = Set(doc.speakers.filter(\.isYou).map(\.id))
         return doc.segments.compactMap { seg in
-            guard !seg.isProvisional else { return nil }
+            guard !seg.isProvisional, !seg.isPeerMuted else { return nil }
             let text = seg.text
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1278,7 +1278,7 @@ enum AmbientAgentContextBridge {
         let cutoff = now.addingTimeInterval(-windowMinutes * 60)
 
         let recentSegments = doc.segments.filter { seg in
-            guard !seg.isProvisional, !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !seg.isProvisional, !seg.isPeerMuted, !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return false
             }
             let segDate = baseDate.addingTimeInterval(seg.end)

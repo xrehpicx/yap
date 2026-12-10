@@ -398,6 +398,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     var onWorkerTerminated: ((String) -> Void)?
     /// Test seam: supplies the listener's own voiceprint centroid (defaults to `SpeakerVoiceprintStore`).
     var selfVoiceprintOverride: (() -> [Float]?)?
+    /// Test seam: supplies locally enrolled voiceprint entries (defaults to `SpeakerVoiceprintStore.load`).
+    var enrolledVoiceprintsOverride: (() -> [SpeakerVoiceprintStore.Entry])?
     /// Active nearby peers who muted themselves from this Mac's Ambient recording.
     let mutedPeerRegistry: AmbientMutedPeerRegistry
     var activeMutedPeerNames: [String] { mutedPeerRegistry.activeMutedPeerNames() }
@@ -1136,9 +1138,14 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     // MARK: - Nearby Peer Self-Mute & Retroactive Erase
 
-    private func resolveSelfVoiceprint() -> [Float]? {
+    private func resolveEnrolledVoiceprints() -> [SpeakerVoiceprintStore.Entry] {
+        if let override = enrolledVoiceprintsOverride { return override() }
+        return SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
+    }
+
+    private func resolveSelfVoiceprint(from enrolled: [SpeakerVoiceprintStore.Entry]? = nil) -> [Float]? {
         if let override = selfVoiceprintOverride { return override() }
-        let entries = SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
+        let entries = enrolled ?? resolveEnrolledVoiceprints()
         return SpeakerVoiceprintStore.selfEntry(in: entries)?.centroid
     }
 
@@ -1158,6 +1165,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             let spans = mutedPeerRegistry.vadSpans(for: request.peerId, now: now)
             erasedCount = await eraseRecentPeerSpeech(
                 peerId: request.peerId,
+                peerDisplayName: entry?.displayName ?? request.displayName,
                 embedding: emb,
                 vadSpans: spans,
                 eraseLastSeconds: eraseSecs,
@@ -1197,6 +1205,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// window (capped at 900 s = 15 min) from open episodes and recent closed Ambient episodes.
     func eraseRecentPeerSpeech(
         peerId: String,
+        peerDisplayName: String? = nil,
         embedding: [Float]?,
         vadSpans: [AmbientMutedPeer.WallClockSpan],
         eraseLastSeconds: Double,
@@ -1205,6 +1214,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             eraseRecentPeerSpeech(
                 peerId: peerId,
+                peerDisplayName: peerDisplayName,
                 embedding: embedding,
                 vadSpans: vadSpans,
                 eraseLastSeconds: eraseLastSeconds,
@@ -1217,6 +1227,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     func eraseRecentPeerSpeech(
         peerId: String,
+        peerDisplayName: String? = nil,
         embedding: [Float]?,
         vadSpans: [AmbientMutedPeer.WallClockSpan],
         eraseLastSeconds: Double,
@@ -1228,13 +1239,17 @@ final class AmbientRecordingController: @unchecked Sendable {
             completion(0)
             return
         }
+        let resolvedPeerName = peerDisplayName
+            ?? mutedPeerRegistry.peer(for: peerId, now: now)?.displayName
+            ?? "Nearby peer"
         let cutoffDate = now.addingTimeInterval(-clampedSeconds)
         let maxScanCutoff = now.addingTimeInterval(-AmbientMuteRequest.maxEraseLastSeconds)
         let pad = AmbientMutedPeerRegistry.vadSpanPaddingSeconds
 
         workQueue.async { [self] in
             let storage = self.storage
-            let selfVoiceprint = resolveSelfVoiceprint()
+            let enrolledVoiceprints = resolveEnrolledVoiceprints()
+            let selfVoiceprint = resolveSelfVoiceprint(from: enrolledVoiceprints)
             let targetEmbedding: [Float]? = embedding.flatMap { raw in
                 let u = SpeakerVoiceprintStore.normalize(raw)
                 return u.isEmpty ? nil : u
@@ -1267,7 +1282,9 @@ final class AmbientRecordingController: @unchecked Sendable {
                         isYou: cs.isYou,
                         embedding: cs.centroid,
                         targetEmbedding: targetEmbedding,
-                        selfVoiceprint: selfVoiceprint
+                        targetDisplayName: resolvedPeerName,
+                        selfVoiceprint: selfVoiceprint,
+                        enrolledVoiceprints: enrolledVoiceprints
                     ) {
                         matchedIds.insert(gid)
                     }
@@ -1281,7 +1298,9 @@ final class AmbientRecordingController: @unchecked Sendable {
                 let scrub = ep.stitcher.scrubSegments(
                     matchingSpeakerIds: matchedIds,
                     vadSpansEpisodeRelative: epVadSpans,
-                    fromEpisodeSeconds: epCutoff
+                    fromEpisodeSeconds: epCutoff,
+                    mutedPeerId: peerId,
+                    mutedPeerDisplayName: resolvedPeerName
                 )
                 guard scrub.removedSegments > 0 else { continue }
                 totalErased += scrub.removedSegments
@@ -1406,15 +1425,19 @@ final class AmbientRecordingController: @unchecked Sendable {
                         doc,
                         docStartDate: docStart,
                         cutoffEpisodeSeconds: docCutoff,
+                        targetPeerId: peerId,
+                        targetDisplayName: resolvedPeerName,
                         targetEmbedding: targetEmbedding,
                         vadSpans: vadSpans,
                         extraSpeakerEmbeddings: extraEmbs,
-                        selfVoiceprint: selfVoiceprint
+                        selfVoiceprint: selfVoiceprint,
+                        enrolledVoiceprints: enrolledVoiceprints
                     )
                     guard removed > 0 else { continue }
                     finalErased += removed
 
-                    if scrubbedDoc.segments.isEmpty {
+                    let hasUnmutedTurns = scrubbedDoc.segments.contains { !$0.isPeerMuted }
+                    if !hasUnmutedTurns {
                         MeetingRetentionManager.permanentlyDeleteSession(id: rec.id, root: storage.meetingsRoot)
                         deletedIds.insert(rec.id)
                         touchedIds.append(rec.id)
@@ -2251,20 +2274,24 @@ final class AmbientRecordingController: @unchecked Sendable {
             MeetingVocabularyCorrector.apply(to: &sliceDoc, context: vocabContext)
         }
 
-        // Nearby Peer Self-Mute scrubbing: strip muted peers' transcript turns & speaker entries
+        // Nearby Peer Self-Mute scrubbing: replace muted peers' turns with zero-text, zero-audio
+        // redacted placeholders (`isPeerMutedRedaction = true`), strip muted speakers from enrollment,
         // and zero matching PCM audio spans (with 15 ms cosine fades) BEFORE stitching, saving,
-        // voiceprint enrollment, summarization, open-loops, cues, Vibes, or audio spooling.
+        // summarization, open-loops, cues, Vibes, or audio spooling.
         var effectiveJob = job
+        var keepPlaceholderForOpenEpisode = false
         let activeMutedPeers = mutedPeerRegistry.activeMutedPeers()
         if !activeMutedPeers.isEmpty {
-            let selfVoiceprint = resolveSelfVoiceprint()
+            let enrolledVoiceprints = resolveEnrolledVoiceprints()
+            let selfVoiceprint = resolveSelfVoiceprint(from: enrolledVoiceprints)
             let scrubbed = AmbientSliceScrubber.scrubSlice(
                 doc: sliceDoc,
                 primarySamples: job.slice.primarySamples,
                 secondaryMicSamples: job.slice.secondaryMicSamples,
                 sliceWallClockStart: job.sliceWallClockStart,
                 mutedPeers: activeMutedPeers,
-                selfVoiceprint: selfVoiceprint
+                selfVoiceprint: selfVoiceprint,
+                enrolledVoiceprints: enrolledVoiceprints
             )
             sliceDoc = scrubbed.doc
             if scrubbed.removedSegmentCount > 0 || !scrubbed.zeroedSpans.isEmpty {
@@ -2284,16 +2311,32 @@ final class AmbientRecordingController: @unchecked Sendable {
                     sliceWallClockStart: job.sliceWallClockStart,
                     enqueuedAt: job.enqueuedAt
                 )
-                Log.info("ambient: scrubbed \(scrubbed.removedSegmentCount) segment(s) and \(scrubbed.zeroedSpans.count) audio span(s) for nearby muted peer(s)")
+                Log.info("ambient: redacted \(scrubbed.removedSegmentCount) segment(s) and zeroed \(scrubbed.zeroedSpans.count) audio span(s) for nearby muted peer(s)")
             }
             if scrubbed.isAllSpeechMuted {
-                return .discarded(words: 0)
+                // Don't mint orphan solo-muted episodes! Keep redacted placeholders ONLY when an
+                // episode is already open and contains prior unmuted speech.
+                let hasRedactions = sliceDoc.segments.contains(where: \.isPeerMuted)
+                let hasOpenUnmutedEpisode: Bool = hasRedactions && workQueue.sync {
+                    guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken],
+                          ep.sessionId != nil
+                    else { return false }
+                    return ep.stitcher.committedSegments.contains { !$0.isPeerMuted }
+                }
+                guard hasOpenUnmutedEpisode else {
+                    return .discarded(words: 0)
+                }
+                keepPlaceholderForOpenEpisode = true
             }
         }
 
-        // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
-        let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
-        guard sliceWords >= 2 else { return .discarded(words: sliceWords) }
+        // Discard near-empty noise slices (< 2 unmuted words) before ever touching Meetings/,
+        // unless this slice carries a redacted placeholder belonging to an already-open episode.
+        let sliceWords = sliceDoc.segments.reduce(0) { partial, seg in
+            guard !seg.isPeerMuted else { return partial }
+            return partial + seg.text.split(whereSeparator: \.isWhitespace).count
+        }
+        guard sliceWords >= 2 || keepPlaceholderForOpenEpisode else { return .discarded(words: sliceWords) }
 
         // CAM++ second opinion for cross-slice stitching (same as long-session finalization).
         let auxEmbeddings = computeAuxEmbeddings(for: effectiveJob, sliceDoc: sliceDoc)
@@ -2361,8 +2404,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard Self.shouldComputeAuxEmbeddings(
             embedderChoice: choice, campPlusCached: MeetingSpeakerEmbedder.isCampPlusCached, dictating: dictating)
         else { return [:] }
-        let segments = sliceDoc.segments
+        let segments = sliceDoc.segments.filter { !$0.isPeerMuted }
         let ids = sliceDoc.speakers.map(\.id)
+        guard !segments.isEmpty, !ids.isEmpty else { return [:] }
         let mic = job.slice.primarySamples
         let sys = job.slice.secondaryMicSamples ?? []
         let box = AuxEmbeddingBox()
@@ -2668,7 +2712,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
             if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
         }
-        for i in doc.segments.indices {
+        for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
         if plan.encryptWithVault {

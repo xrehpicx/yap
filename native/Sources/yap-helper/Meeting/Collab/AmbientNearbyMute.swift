@@ -365,9 +365,15 @@ struct AmbientMutedPeer: Equatable, Sendable {
 /// themselves from Ambient recording. Automatically prunes expired entries and publishes active
 /// peer display names for the listener's UI.
 final class AmbientMutedPeerRegistry: @unchecked Sendable {
-    /// High-recall cosine threshold (`0.50`, vs `0.62` for naming) — errs on the side of protecting
-    /// a muted peer's privacy while never muting `"YOU"` / the listener's own voiceprint.
-    static let voiceprintRecallThreshold: Float = 0.50
+    /// Privacy-safe 60% confidence cosine threshold (`0.38` → `SpeakerMatchSuggestion.percent(forCosine: 0.38) == 60`,
+    /// vs `0.62` / 84% for speaker naming) — errs on the side of protecting a muted peer's privacy
+    /// while guarding `"YOU"` and clearly-matched non-muted enrolled speakers from false muting.
+    static let voiceprintRecallThreshold: Float = 0.38
+    static let voiceprintRecallConfidencePercent: Int = 60
+    /// Smart false-positive guard: if a speaker matches a different, non-muted enrolled voiceprint
+    /// at `>= 0.62` AND at least `0.10` higher than the muted peer score, do not mute them.
+    static let nonMutedOverrideThreshold: Float = 0.62
+    static let nonMutedOverrideMargin: Float = 0.10
     /// Wall-clock padding around fallback VAD spans (`±0.35 s`) to absorb network/clock jitter.
     static let vadSpanPaddingSeconds: Double = 0.35
     /// Retain VAD spans long enough for both active slices and 15-minute retroactive erasures.
@@ -546,20 +552,34 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
         return peers[peerId.lowercased()]?.vadSpans ?? []
     }
 
+    func peer(for peerId: String, now: Date? = nil) -> AmbientMutedPeer? {
+        let t = now ?? nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+        pruneExpiredLocked(at: t)
+        return peers[peerId.lowercased()]
+    }
+
     // MARK: Voiceprint & VAD Matching
 
-    /// Evaluates whether a speaker matches any active muted peer's voiceprint at the privacy-safe
-    /// high-recall threshold (`0.50`), while **never** muting `"YOU"` / the listener's own voice
-    /// when `YOU` is closer to the listener's own voiceprint (or marked `isYou` without a closer peer).
+    /// Evaluates whether a speaker matches any active muted peer at `>= 60%` confidence
+    /// (`cosine >= 0.38`, checking both the peer's transmitted embedding AND any locally enrolled
+    /// voiceprint matching that muted peer's name), while:
+    /// 1. **Never** muting `"YOU"` / the listener's own voiceprint.
+    /// 2. **Smart false-positive guard:** if the speaker matches a *different*, non-muted enrolled
+    ///    voiceprint clearly better (`otherScore >= 0.62 && otherScore >= mutedScore + 0.10`),
+    ///    treating them as that other person rather than falsely muting them.
     static func matchMutedPeer(
         speakerId: String,
         isYou: Bool,
         embedding: [Float]?,
         mutedPeers: [AmbientMutedPeer],
         selfVoiceprint: [Float]?,
+        enrolledVoiceprints: [SpeakerVoiceprintStore.Entry] = [],
         threshold: Float = voiceprintRecallThreshold
     ) -> AmbientMutedPeer? {
-        let unitSelf: [Float]? = selfVoiceprint.flatMap { raw in
+        let effectiveSelf = selfVoiceprint ?? SpeakerVoiceprintStore.selfEntry(in: enrolledVoiceprints)?.centroid
+        let unitSelf: [Float]? = effectiveSelf.flatMap { raw in
             let u = SpeakerVoiceprintStore.normalize(raw)
             return u.isEmpty ? nil : u
         }
@@ -580,45 +600,106 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
             s.count == unitEmb.count ? SpeakerVoiceprintStore.cosine(unitEmb, s) : nil
         }
 
+        // Pre-normalize non-self local enrolled voiceprints for muted-name boost & false-positive guard.
+        let normalizedEnrolled: [(nameLower: String, unit: [Float])] = enrolledVoiceprints.compactMap { entry in
+            guard !entry.isSelfProfile, entry.hasVoiceprint else { return nil }
+            let u = SpeakerVoiceprintStore.normalize(entry.centroid)
+            guard u.count == unitEmb.count else { return nil }
+            return (entry.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), u)
+        }
+
+        let useDefaultConfidenceGate = abs(threshold - voiceprintRecallThreshold) < 1e-5
         var bestPeer: AmbientMutedPeer? = nil
-        var bestSim: Float = threshold - 1e-6
+        var bestSim: Float = -2.0
+
         for peer in mutedPeers {
-            guard let peerEmb = peer.embedding, peerEmb.count == unitEmb.count else { continue }
-            let sim = SpeakerVoiceprintStore.cosine(unitEmb, peerEmb)
-            if sim >= threshold, sim > bestSim {
+            var peerBest: Float? = nil
+            if let peerEmb = peer.embedding, peerEmb.count == unitEmb.count {
+                peerBest = SpeakerVoiceprintStore.cosine(unitEmb, peerEmb)
+            }
+            // Also check any locally enrolled profile with the same name as this active muted peer.
+            let peerNameLower = peer.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !peerNameLower.isEmpty {
+                for local in normalizedEnrolled where local.nameLower == peerNameLower {
+                    let s = SpeakerVoiceprintStore.cosine(unitEmb, local.unit)
+                    peerBest = peerBest.map { max($0, s) } ?? s
+                }
+            }
+            guard let sim = peerBest else { continue }
+            let passesThreshold: Bool
+            if useDefaultConfidenceGate {
+                passesThreshold = sim >= (threshold - 1e-4)
+                    && SpeakerMatchSuggestion.percent(forCosine: sim) >= voiceprintRecallConfidencePercent
+            } else {
+                passesThreshold = sim >= (threshold - 1e-4)
+            }
+            if passesThreshold, sim > bestSim {
                 bestSim = sim
                 bestPeer = peer
             }
         }
         guard let matched = bestPeer else { return nil }
 
-        // Self-protection: never mute the listener's own voice if this speaker is closer (or tied)
-        // to the listener's enrolled Voice ID than to the muted peer's voiceprint.
+        // 1. Self-protection: never mute the listener's own voice if this speaker is closer (or tied)
+        //    to the listener's enrolled Voice ID than to the muted peer's voiceprint.
         if let selfSim, selfSim >= bestSim {
             return nil
         }
-        // Extra safety for dual-channel YOU: require a clear margin above self if selfSim is already strong.
-        if isListenerYou, let selfSim, selfSim >= threshold {
+        if isListenerYou, let selfSim, selfSim >= (threshold - 1e-4) {
             return nil
         }
+
+        // 2. Smart false-positive guard at 60%: if the listener has other enrolled non-muted
+        //    voiceprints and this speaker clearly matches a different non-muted person
+        //    (`otherScore >= 0.62 && otherScore >= mutedScore + 0.10`), do NOT mute them.
+        if !normalizedEnrolled.isEmpty {
+            let mutedNameSet = Set(mutedPeers.map {
+                $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }.filter { !$0.isEmpty })
+
+            for local in normalizedEnrolled {
+                if mutedNameSet.contains(local.nameLower) { continue }
+                // Skip if this local profile is actually the same person saved under a nickname.
+                if let matchedEmb = matched.embedding,
+                   matchedEmb.count == local.unit.count,
+                   SpeakerVoiceprintStore.cosine(local.unit, matchedEmb) >= 0.70
+                {
+                    continue
+                }
+                let otherScore = SpeakerVoiceprintStore.cosine(unitEmb, local.unit)
+                if otherScore >= nonMutedOverrideThreshold,
+                   otherScore >= bestSim + nonMutedOverrideMargin
+                {
+                    return nil
+                }
+            }
+        }
+
         return matched
     }
 
-    /// Evaluates whether a speaker matches a single target peer embedding (used for retroactive erase).
+    /// Evaluates whether a speaker matches a single target peer (embedding and/or local enrolled
+    /// voiceprint matching `targetDisplayName`), honoring self-protection and non-muted guards.
     static func matchesTargetEmbedding(
         speakerId: String,
         isYou: Bool,
         embedding: [Float]?,
         targetEmbedding: [Float]?,
+        targetDisplayName: String = "",
         selfVoiceprint: [Float]?,
+        enrolledVoiceprints: [SpeakerVoiceprintStore.Entry] = [],
         threshold: Float = voiceprintRecallThreshold
     ) -> Bool {
-        guard let targetEmbedding, !targetEmbedding.isEmpty else { return false }
-        let unitTarget = SpeakerVoiceprintStore.normalize(targetEmbedding)
-        guard !unitTarget.isEmpty else { return false }
+        let unitTarget: [Float]? = targetEmbedding.flatMap { raw in
+            let u = SpeakerVoiceprintStore.normalize(raw)
+            return u.isEmpty ? nil : u
+        }
+        guard unitTarget != nil || !targetDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
         let synthetic = AmbientMutedPeer(
             peerId: "target",
-            displayName: "target",
+            displayName: targetDisplayName,
             embedding: unitTarget,
             scope: .session,
             expiresAt: nil,
@@ -632,6 +713,7 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
             embedding: embedding,
             mutedPeers: [synthetic],
             selfVoiceprint: selfVoiceprint,
+            enrolledVoiceprints: enrolledVoiceprints,
             threshold: threshold
         ) != nil
     }
@@ -673,6 +755,7 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
         isYou: Bool,
         embedding: [Float]?,
         selfVoiceprint: [Float]?,
+        enrolledVoiceprints: [SpeakerVoiceprintStore.Entry] = [],
         now: Date? = nil
     ) -> AmbientMutedPeer? {
         Self.matchMutedPeer(
@@ -680,7 +763,8 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
             isYou: isYou,
             embedding: embedding,
             mutedPeers: activeMutedPeers(now: now),
-            selfVoiceprint: selfVoiceprint
+            selfVoiceprint: selfVoiceprint,
+            enrolledVoiceprints: enrolledVoiceprints
         )
     }
 
@@ -741,9 +825,14 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
 
 /// Scrubs muted peers' transcript turns, speaker metadata, and PCM audio spans (with smooth 15 ms
 /// raised-cosine fade-in/out) BEFORE a slice is stitched, saved, summarized, or spooled to disk.
+/// Replaced turns become zero-text, zero-audio redacted placeholder segments (`isPeerMutedRedaction = true`).
 enum AmbientSliceScrubber {
     /// Raised-cosine fade edge duration around every zeroed audio span (`15 ms`).
     static let fadeDurationSeconds: Double = 0.015
+    /// Synthetic speaker ID prefix for redacted placeholder turns (never enrolled or counted as a speaker).
+    static let mutedSpeakerIdPrefix = "MUTED_PEER_"
+    /// Consecutive redacted turns by the same muted peer within this gap collapse into one placeholder.
+    static let consecutiveRedactionCollapseGapSeconds: Double = 5.0
 
     struct Result: Sendable {
         var doc: MeetingTranscriptDocument
@@ -752,8 +841,71 @@ enum AmbientSliceScrubber {
         var scrubbedSpeakerIds: Set<String>
         var removedSegmentCount: Int
         var zeroedSpans: [(start: Double, end: Double)]
-        /// True when all remaining speech was scrubbed away (zero words remain).
+        /// True when zero unmuted words remain after scrubbing (only redacted placeholders or nothing).
         var isAllSpeechMuted: Bool
+    }
+
+    static func mutedSpeakerId(for peerId: String) -> String {
+        let clean = peerId.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return mutedSpeakerIdPrefix + (clean.isEmpty ? "unknown" : String(clean.prefix(48)))
+    }
+
+    /// Creates a zero-text, zero-words, zero-emotion redacted placeholder segment for a muted peer.
+    static func makeRedactedPlaceholder(
+        peerId: String,
+        displayName: String,
+        start: Double,
+        end: Double,
+        channel: MeetingChannel = .mixed
+    ) -> MeetingSegment {
+        let cleanName = CollabNames.sanitize(displayName)
+        let label = cleanName.isEmpty ? "Nearby peer" : cleanName
+        return MeetingSegment(
+            speakerId: mutedSpeakerId(for: peerId),
+            speakerLabel: label,
+            start: max(0, start),
+            end: max(max(0, start), end),
+            text: "",
+            words: [],
+            channel: channel,
+            isOverlap: false,
+            isProvisional: false,
+            emotion: nil,
+            emotionScore: nil,
+            isPeerMutedRedaction: true
+        )
+    }
+
+    /// Collapses adjacent redacted placeholder turns by the same muted peer separated by
+    /// `<= maxGapSeconds` (default `5.0 s`) into a single clean placeholder span.
+    static func collapseConsecutiveRedactions(
+        _ segments: [MeetingSegment],
+        maxGapSeconds: Double = consecutiveRedactionCollapseGapSeconds
+    ) -> [MeetingSegment] {
+        guard !segments.isEmpty else { return [] }
+        var out: [MeetingSegment] = []
+        out.reserveCapacity(segments.count)
+        for seg in segments {
+            if seg.isPeerMuted,
+               var prev = out.last,
+               prev.isPeerMuted,
+               (prev.speakerId == seg.speakerId
+                   || prev.speakerLabel.caseInsensitiveCompare(seg.speakerLabel) == .orderedSame),
+               seg.start - prev.end <= maxGapSeconds
+            {
+                prev.start = min(prev.start, seg.start)
+                prev.end = max(prev.end, seg.end)
+                prev.text = ""
+                prev.words = []
+                prev.emotion = nil
+                prev.emotionScore = nil
+                prev.isPeerMutedRedaction = true
+                out[out.count - 1] = prev
+            } else {
+                out.append(seg)
+            }
+        }
+        return out
     }
 
     /// Scrubs a finalized slice document + its PCM audio buffers against `mutedPeers`.
@@ -764,7 +916,8 @@ enum AmbientSliceScrubber {
         sliceWallClockStart: Double,
         sampleRate: Double = SealedAudioSlice.sampleRate,
         mutedPeers: [AmbientMutedPeer],
-        selfVoiceprint: [Float]?
+        selfVoiceprint: [Float]?,
+        enrolledVoiceprints: [SpeakerVoiceprintStore.Entry] = []
     ) -> Result {
         guard !mutedPeers.isEmpty else {
             let words = wordCount(in: doc)
@@ -782,31 +935,45 @@ enum AmbientSliceScrubber {
         let sliceDuration = Double(primarySamples.count) / max(1.0, sampleRate)
         let speakersById = Dictionary(doc.speakers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
-        // 1. Voiceprint-matched muted speakers (entire speaker stripped, never enrolled).
-        var voiceprintMutedSpeakerIds: Set<String> = []
+        // 1. Voiceprint-matched muted speakers (entire speaker redacted, never enrolled).
+        var voiceprintMutedPeersBySpeakerId: [String: AmbientMutedPeer] = [:]
         for spk in doc.speakers {
-            if AmbientMutedPeerRegistry.matchMutedPeer(
+            if let matched = AmbientMutedPeerRegistry.matchMutedPeer(
                 speakerId: spk.id,
                 isYou: spk.isYou,
                 embedding: spk.embedding,
                 mutedPeers: mutedPeers,
-                selfVoiceprint: selfVoiceprint
-            ) != nil {
-                voiceprintMutedSpeakerIds.insert(spk.id)
+                selfVoiceprint: selfVoiceprint,
+                enrolledVoiceprints: enrolledVoiceprints
+            ) {
+                voiceprintMutedPeersBySpeakerId[spk.id] = matched
             }
         }
 
-        // 2. Filter segments by voiceprint match AND fallback wall-clock VAD spans.
-        var keptSegments: [MeetingSegment] = []
-        keptSegments.reserveCapacity(doc.segments.count)
+        // 2. Replace matched segments (voiceprint OR fallback wall-clock VAD spans) with zero-text
+        //    redacted placeholders while preserving exact timing and unmuted turns.
+        var outSegments: [MeetingSegment] = []
+        outSegments.reserveCapacity(doc.segments.count)
         var removedCount = 0
         var zeroedSpans: [(start: Double, end: Double)] = []
-        var scrubbedSpeakerIds = voiceprintMutedSpeakerIds
+        var scrubbedSpeakerIds = Set(voiceprintMutedPeersBySpeakerId.keys)
 
         for seg in doc.segments {
-            if voiceprintMutedSpeakerIds.contains(seg.speakerId) {
+            if seg.isPeerMuted {
+                outSegments.append(seg)
+                continue
+            }
+
+            if let matchedPeer = voiceprintMutedPeersBySpeakerId[seg.speakerId] {
                 removedCount += 1
                 zeroedSpans.append((max(0, seg.start), min(sliceDuration, seg.end)))
+                outSegments.append(makeRedactedPlaceholder(
+                    peerId: matchedPeer.peerId,
+                    displayName: matchedPeer.displayName,
+                    start: seg.start,
+                    end: seg.end,
+                    channel: seg.channel
+                ))
                 continue
             }
 
@@ -815,7 +982,7 @@ enum AmbientSliceScrubber {
             let segWallStart = sliceWallClockStart + seg.start
             let segWallEnd = sliceWallClockStart + seg.end
 
-            if AmbientMutedPeerRegistry.matchMutedVadSpan(
+            if let vadPeer = AmbientMutedPeerRegistry.matchMutedVadSpan(
                 wallClockStart: segWallStart,
                 wallClockEnd: segWallEnd,
                 speakerId: seg.speakerId,
@@ -823,11 +990,13 @@ enum AmbientSliceScrubber {
                 speakerEmbedding: spk?.embedding,
                 mutedPeers: mutedPeers,
                 selfVoiceprint: selfVoiceprint
-            ) != nil {
+            ) {
                 // If word-level timestamps exist, strip only words overlapping the VAD span so
                 // an adjacent unmuted turn merged into the same segment is preserved cleanly.
                 if !seg.words.isEmpty {
                     var keptWords: [MeetingWord] = []
+                    var strippedStart: Double? = nil
+                    var strippedEnd: Double? = nil
                     for w in seg.words {
                         let wWallStart = sliceWallClockStart + w.start
                         let wWallEnd = sliceWallClockStart + w.end
@@ -842,6 +1011,8 @@ enum AmbientSliceScrubber {
                         ) != nil
                         if hit {
                             zeroedSpans.append((max(0, w.start), min(sliceDuration, w.end)))
+                            strippedStart = strippedStart.map { min($0, w.start) } ?? w.start
+                            strippedEnd = strippedEnd.map { max($0, w.end) } ?? w.end
                         } else {
                             keptWords.append(w)
                         }
@@ -850,24 +1021,58 @@ enum AmbientSliceScrubber {
                         removedCount += 1
                         scrubbedSpeakerIds.insert(seg.speakerId)
                         zeroedSpans.append((max(0, seg.start), min(sliceDuration, seg.end)))
+                        outSegments.append(makeRedactedPlaceholder(
+                            peerId: vadPeer.peerId,
+                            displayName: vadPeer.displayName,
+                            start: seg.start,
+                            end: seg.end,
+                            channel: seg.channel
+                        ))
                     } else {
                         var trimmed = seg
                         trimmed.words = keptWords
                         trimmed.start = keptWords[0].start
                         trimmed.end = keptWords[keptWords.count - 1].end
                         trimmed.text = keptWords.map(\.text).joined(separator: " ")
-                        keptSegments.append(trimmed)
+                        if let s0 = strippedStart, let s1 = strippedEnd {
+                            let placeholder = makeRedactedPlaceholder(
+                                peerId: vadPeer.peerId,
+                                displayName: vadPeer.displayName,
+                                start: s0,
+                                end: s1,
+                                channel: seg.channel
+                            )
+                            if s0 < trimmed.start {
+                                outSegments.append(placeholder)
+                                outSegments.append(trimmed)
+                            } else {
+                                outSegments.append(trimmed)
+                                outSegments.append(placeholder)
+                            }
+                        } else {
+                            outSegments.append(trimmed)
+                        }
                     }
                 } else {
                     removedCount += 1
                     scrubbedSpeakerIds.insert(seg.speakerId)
                     zeroedSpans.append((max(0, seg.start), min(sliceDuration, seg.end)))
+                    outSegments.append(makeRedactedPlaceholder(
+                        peerId: vadPeer.peerId,
+                        displayName: vadPeer.displayName,
+                        start: seg.start,
+                        end: seg.end,
+                        channel: seg.channel
+                    ))
                 }
                 continue
             }
 
-            keptSegments.append(seg)
+            outSegments.append(seg)
         }
+
+        // Collapse consecutive redacted turns by the same muted peer (within 5 s).
+        let collapsedSegments = collapseConsecutiveRedactions(outSegments)
 
         // 3. Also zero any padded VAD span that falls inside this slice's wall-clock window
         //    even if ASR produced no words for it (ensures zero leaked speech in audio).
@@ -884,8 +1089,12 @@ enum AmbientSliceScrubber {
             }
         }
 
-        // 4. Rebuild document metadata strictly from remaining segments (muted speakers completely gone).
-        let scrubbedDoc = rebuildDocument(doc, keptSegments: keptSegments, droppedSpeakerIds: voiceprintMutedSpeakerIds)
+        // 4. Rebuild document metadata strictly from unmuted segments (muted speakers completely gone).
+        let scrubbedDoc = rebuildDocument(
+            doc,
+            segments: collapsedSegments,
+            droppedSpeakerIds: Set(voiceprintMutedPeersBySpeakerId.keys)
+        )
 
         // 5. Zero matching spans in PCM audio with smooth 15 ms raised-cosine fade-in/out.
         let mergedSpans = mergeSpans(zeroedSpans, minGap: fadeDurationSeconds * 2.0)
@@ -912,15 +1121,19 @@ enum AmbientSliceScrubber {
     }
 
     /// Retroactively scrubs a closed/persisted `MeetingTranscriptDocument` for a single muted peer's
-    /// voiceprint and/or VAD spans within the trailing `[cutoffSeconds, +∞)` episode window.
+    /// voiceprint and/or VAD spans within the trailing `[cutoffEpisodeSeconds, +∞)` episode window.
+    /// Replaces matched recent turns with redacted placeholder markers (`isPeerMutedRedaction = true`).
     static func scrubDocumentRetroactively(
         _ doc: MeetingTranscriptDocument,
         docStartDate: Date,
         cutoffEpisodeSeconds: Double,
+        targetPeerId: String = "target",
+        targetDisplayName: String = "Nearby peer",
         targetEmbedding: [Float]?,
         vadSpans: [AmbientMutedPeer.WallClockSpan],
         extraSpeakerEmbeddings: [String: [Float]] = [:],
-        selfVoiceprint: [Float]?
+        selfVoiceprint: [Float]?,
+        enrolledVoiceprints: [SpeakerVoiceprintStore.Entry] = []
     ) -> (doc: MeetingTranscriptDocument, removedSegments: Int, zeroedSpans: [(start: Double, end: Double)]) {
         let speakersById = Dictionary(doc.speakers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let pad = AmbientMutedPeerRegistry.vadSpanPaddingSeconds
@@ -934,7 +1147,9 @@ enum AmbientSliceScrubber {
                 isYou: spk.isYou,
                 embedding: emb,
                 targetEmbedding: targetEmbedding,
-                selfVoiceprint: selfVoiceprint
+                targetDisplayName: targetDisplayName,
+                selfVoiceprint: selfVoiceprint,
+                enrolledVoiceprints: enrolledVoiceprints
             ) {
                 matchedSpeakerIds.insert(spk.id)
             }
@@ -946,15 +1161,17 @@ enum AmbientSliceScrubber {
                 isYou: sid == "YOU",
                 embedding: emb,
                 targetEmbedding: targetEmbedding,
-                selfVoiceprint: selfVoiceprint
+                targetDisplayName: targetDisplayName,
+                selfVoiceprint: selfVoiceprint,
+                enrolledVoiceprints: enrolledVoiceprints
             ) {
                 matchedSpeakerIds.insert(sid)
             }
         }
 
         let syntheticPeer: AmbientMutedPeer? = vadSpans.isEmpty ? nil : AmbientMutedPeer(
-            peerId: "target",
-            displayName: "target",
+            peerId: targetPeerId,
+            displayName: targetDisplayName,
             embedding: nil,
             scope: .session,
             expiresAt: nil,
@@ -963,21 +1180,32 @@ enum AmbientSliceScrubber {
             updatedAt: Date()
         )
 
-        var keptSegments: [MeetingSegment] = []
-        keptSegments.reserveCapacity(doc.segments.count)
+        var outSegments: [MeetingSegment] = []
+        outSegments.reserveCapacity(doc.segments.count)
         var removedCount = 0
         var zeroedSpans: [(start: Double, end: Double)] = []
 
         for seg in doc.segments {
+            if seg.isPeerMuted {
+                outSegments.append(seg)
+                continue
+            }
             // Earlier turns completely before the trailing erase window are always preserved!
             guard seg.end >= cutoffEpisodeSeconds else {
-                keptSegments.append(seg)
+                outSegments.append(seg)
                 continue
             }
 
             if matchedSpeakerIds.contains(seg.speakerId) {
                 removedCount += 1
                 zeroedSpans.append((max(0, seg.start), max(seg.start, seg.end)))
+                outSegments.append(makeRedactedPlaceholder(
+                    peerId: targetPeerId,
+                    displayName: targetDisplayName,
+                    start: seg.start,
+                    end: seg.end,
+                    channel: seg.channel
+                ))
                 continue
             }
 
@@ -999,17 +1227,25 @@ enum AmbientSliceScrubber {
                 ) != nil {
                     removedCount += 1
                     zeroedSpans.append((max(0, seg.start), max(seg.start, seg.end)))
+                    outSegments.append(makeRedactedPlaceholder(
+                        peerId: targetPeerId,
+                        displayName: targetDisplayName,
+                        start: seg.start,
+                        end: seg.end,
+                        channel: seg.channel
+                    ))
                     continue
                 }
             }
 
-            keptSegments.append(seg)
+            outSegments.append(seg)
         }
 
         guard removedCount > 0 else {
             return (doc, 0, [])
         }
-        let updated = rebuildDocument(doc, keptSegments: keptSegments, droppedSpeakerIds: [])
+        let collapsed = collapseConsecutiveRedactions(outSegments)
+        let updated = rebuildDocument(doc, segments: collapsed, droppedSpeakerIds: [])
         return (updated, removedCount, mergeSpans(zeroedSpans, minGap: fadeDurationSeconds * 2.0))
     }
 
@@ -1084,24 +1320,25 @@ enum AmbientSliceScrubber {
 
     static func wordCount(in doc: MeetingTranscriptDocument) -> Int {
         doc.segments.reduce(0) { partial, seg in
-            partial + (seg.words.isEmpty ? seg.text.split(whereSeparator: \.isWhitespace).count : seg.words.count)
+            guard !seg.isPeerMuted else { return partial }
+            return partial + (seg.words.isEmpty ? seg.text.split(whereSeparator: \.isWhitespace).count : seg.words.count)
         }
     }
 
     private static func rebuildDocument(
         _ original: MeetingTranscriptDocument,
-        keptSegments: [MeetingSegment],
+        segments: [MeetingSegment],
         droppedSpeakerIds: Set<String>
     ) -> MeetingTranscriptDocument {
         var doc = original
-        doc.segments = keptSegments
+        doc.segments = segments
 
         var speakingSec: [String: Double] = [:]
         var turns: [String: Int] = [:]
         var words: [String: Int] = [:]
-        var presentIds: Set<String> = []
-        for seg in keptSegments {
-            presentIds.insert(seg.speakerId)
+        var presentUnmutedIds: Set<String> = []
+        for seg in segments where !seg.isPeerMuted {
+            presentUnmutedIds.insert(seg.speakerId)
             speakingSec[seg.speakerId, default: 0] += max(0, seg.end - seg.start)
             turns[seg.speakerId, default: 0] += 1
             let wc = seg.words.isEmpty ? seg.text.split(whereSeparator: \.isWhitespace).count : seg.words.count
@@ -1109,16 +1346,25 @@ enum AmbientSliceScrubber {
         }
 
         doc.speakers = original.speakers.compactMap { spk -> MeetingSpeaker? in
-            guard presentIds.contains(spk.id), !droppedSpeakerIds.contains(spk.id) else { return nil }
+            guard presentUnmutedIds.contains(spk.id),
+                  !droppedSpeakerIds.contains(spk.id),
+                  !spk.id.hasPrefix(mutedSpeakerIdPrefix)
+            else { return nil }
             var copy = spk
             copy.totalSpeakingSeconds = speakingSec[spk.id] ?? 0
             copy.turnCount = turns[spk.id] ?? 0
             copy.wordCount = words[spk.id] ?? 0
             return copy
         }
-        doc.speakerRenames = original.speakerRenames.filter { presentIds.contains($0.key) && !droppedSpeakerIds.contains($0.key) }
-        doc.speakerSuggestions = original.speakerSuggestions?.filter { presentIds.contains($0.key) && !droppedSpeakerIds.contains($0.key) }
-        doc.speakerMatchDecisions = original.speakerMatchDecisions?.filter { presentIds.contains($0.key) && !droppedSpeakerIds.contains($0.key) }
+        doc.speakerRenames = original.speakerRenames.filter {
+            presentUnmutedIds.contains($0.key) && !droppedSpeakerIds.contains($0.key)
+        }
+        doc.speakerSuggestions = original.speakerSuggestions?.filter {
+            presentUnmutedIds.contains($0.key) && !droppedSpeakerIds.contains($0.key)
+        }
+        doc.speakerMatchDecisions = original.speakerMatchDecisions?.filter {
+            presentUnmutedIds.contains($0.key) && !droppedSpeakerIds.contains($0.key)
+        }
         doc.metrics.wordCount = wordCount(in: doc)
         doc.metrics.speakerCount = doc.speakers.count
         return doc

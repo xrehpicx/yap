@@ -428,6 +428,8 @@ final class AmbientNearbyMuteTests: XCTestCase {
         let registry = AmbientMutedPeerRegistry()
         let selfVec = makeUnitVector(primaryAxis: 0)
         let hiteshVec = makeUnitVector(primaryAxis: 1)
+        let aliceVec = makeUnitVector(primaryAxis: 2)
+        let priyaVec = makeUnitVector(primaryAxis: 5)
 
         registry.upsertMute(
             request: AmbientMuteRequest(
@@ -440,24 +442,69 @@ final class AmbientNearbyMuteTests: XCTestCase {
             )
         )
 
-        // 1. Privacy-safe high-recall threshold (0.50 vs 0.62 for naming): 0.53 cosine matches!
-        let noisyHitesh = makeVector(cosine: 0.53, to: hiteshVec, orthoAxis: 2)
+        // Verify confidence curve calibration: 0.38 -> 60%, 0.36 -> 58%.
+        XCTAssertEqual(SpeakerMatchSuggestion.percent(forCosine: 0.38), 60)
+        XCTAssertEqual(SpeakerMatchSuggestion.percent(forCosine: 0.36), 58)
+
+        // 1. 60% confidence (cosine = 0.38) IS muted!
+        let at60Percent = makeVector(cosine: 0.38, to: hiteshVec, orthoAxis: 3)
         let hit = registry.matchMutedPeer(
-            speakerId: "SPEAKER_01", isYou: false, embedding: noisyHitesh, selfVoiceprint: selfVec
+            speakerId: "SPEAKER_01", isYou: false, embedding: at60Percent, selfVoiceprint: selfVec
         )
         XCTAssertEqual(hit?.peerId, "hitesh-id")
 
-        // 2. Below 0.50 threshold (unrelated speaker at 0.35): NOT muted.
-        let unrelated = makeVector(cosine: 0.35, to: hiteshVec, orthoAxis: 3)
+        // 2. 58% confidence (cosine = 0.36) is NOT muted!
+        let at58Percent = makeVector(cosine: 0.36, to: hiteshVec, orthoAxis: 4)
         XCTAssertNil(registry.matchMutedPeer(
-            speakerId: "SPEAKER_02", isYou: false, embedding: unrelated, selfVoiceprint: selfVec
+            speakerId: "SPEAKER_02", isYou: false, embedding: at58Percent, selfVoiceprint: selfVec
         ))
 
-        // 3. Listener's own voice protection: speaker has 0.85 sim to self and 0.52 sim to muted peer -> NEVER muted!
+        // 3. Smart false-positive guard at 60%: another clearly-matched non-muted enrolled speaker
+        //    (Alice at 0.78 vs muted Hitesh at 0.40) is NOT falsely muted!
+        let aliceEntry = SpeakerVoiceprintStore.Entry(name: "Alice", centroid: aliceVec)
+        let clearlyAlice = SpeakerVoiceprintStore.normalize(
+            zip(aliceVec, hiteshVec).map { 0.78 * $0 + 0.40 * $1 }
+        )
+        // Confirm our synthetic vector satisfies otherScore >= 0.62, mutedScore >= 0.38, and margin >= 0.10.
+        let aliceSim = SpeakerVoiceprintStore.cosine(clearlyAlice, aliceVec)
+        let hiteshSim = SpeakerVoiceprintStore.cosine(clearlyAlice, hiteshVec)
+        XCTAssertGreaterThanOrEqual(aliceSim, 0.75)
+        XCTAssertGreaterThanOrEqual(hiteshSim, 0.38)
+        XCTAssertGreaterThanOrEqual(aliceSim - hiteshSim, 0.10)
+        XCTAssertNil(registry.matchMutedPeer(
+            speakerId: "SPEAKER_03",
+            isYou: false,
+            embedding: clearlyAlice,
+            selfVoiceprint: selfVec,
+            enrolledVoiceprints: [aliceEntry]
+        ))
+
+        // 4. Local enrolled voiceprint matching a muted peer's name ALSO triggers muting even when
+        //    the muted peer had no transmitted embedding.
+        let priyaEntry = SpeakerVoiceprintStore.Entry(name: "Priya", centroid: priyaVec)
+        registry.upsertMute(
+            request: AmbientMuteRequest(
+                peerId: "priya-id",
+                displayName: "Priya",
+                active: true,
+                scope: .session,
+                voiceprintEmbedding: nil
+            )
+        )
+        let priyaHit = registry.matchMutedPeer(
+            speakerId: "SPEAKER_04",
+            isYou: false,
+            embedding: makeVector(cosine: 0.42, to: priyaVec, orthoAxis: 6),
+            selfVoiceprint: selfVec,
+            enrolledVoiceprints: [aliceEntry, priyaEntry]
+        )
+        XCTAssertEqual(priyaHit?.peerId, "priya-id")
+
+        // 5. Listener's own voice protection: speaker has 0.85 sim to self and 0.52 sim to muted peer -> NEVER muted!
         let similarToSelfAndPeer = SpeakerVoiceprintStore.normalize(
             zip(selfVec, hiteshVec).map { 0.85 * $0 + 0.52 * $1 }
         )
-        XCTAssertGreaterThan(SpeakerVoiceprintStore.cosine(similarToSelfAndPeer, hiteshVec), 0.50)
+        XCTAssertGreaterThan(SpeakerVoiceprintStore.cosine(similarToSelfAndPeer, hiteshVec), 0.38)
         XCTAssertGreaterThan(
             SpeakerVoiceprintStore.cosine(similarToSelfAndPeer, selfVec),
             SpeakerVoiceprintStore.cosine(similarToSelfAndPeer, hiteshVec)
@@ -466,7 +513,7 @@ final class AmbientNearbyMuteTests: XCTestCase {
             speakerId: "SPEAKER_00", isYou: false, embedding: similarToSelfAndPeer, selfVoiceprint: selfVec
         ))
 
-        // 4. Dual-channel "YOU" is never muted when selfVoiceprint is absent.
+        // 6. Dual-channel "YOU" is never muted when selfVoiceprint is absent.
         XCTAssertNil(registry.matchMutedPeer(
             speakerId: "YOU", isYou: true, embedding: hiteshVec, selfVoiceprint: nil
         ))
@@ -549,11 +596,22 @@ final class AmbientNearbyMuteTests: XCTestCase {
             captureMode: .dualChannel,
             speakers: [
                 MeetingSpeaker(id: "S0", displayName: "Speaker 1", isYou: false, totalSpeakingSeconds: 2, turnCount: 1, wordCount: 4, embedding: aliceVec),
-                MeetingSpeaker(id: "S1", displayName: "Speaker 2", isYou: false, totalSpeakingSeconds: 2, turnCount: 1, wordCount: 5, embedding: makeVector(cosine: 0.56, to: hiteshVec, orthoAxis: 9)),
+                MeetingSpeaker(id: "S1", displayName: "Speaker 2", isYou: false, totalSpeakingSeconds: 3, turnCount: 2, wordCount: 10, embedding: makeVector(cosine: 0.38, to: hiteshVec, orthoAxis: 9)),
             ],
             segments: [
                 MeetingSegment(speakerId: "S0", speakerLabel: "Speaker 1", start: 0.5, end: 2.0, text: "Alice speaks first here", channel: .mic),
-                MeetingSegment(speakerId: "S1", speakerLabel: "Speaker 2", start: 3.0, end: 5.0, text: "Hitesh private comment must vanish", channel: .mic),
+                MeetingSegment(
+                    speakerId: "S1", speakerLabel: "Speaker 2", start: 3.0, end: 4.0,
+                    text: "Hey Raj I will send the secret file",
+                    words: [MeetingWord(text: "Hey", start: 3.0, end: 3.2, speakerId: "S1")],
+                    channel: .mic, emotion: "happy", emotionScore: 0.92
+                ),
+                // Consecutive muted turn within 5 s -> collapses with previous Hitesh turn into one placeholder!
+                MeetingSegment(
+                    speakerId: "S1", speakerLabel: "Speaker 2", start: 4.2, end: 5.0,
+                    text: "Hitesh private comment must vanish",
+                    channel: .mic, emotion: "angry", emotionScore: 0.85
+                ),
                 MeetingSegment(speakerId: "S0", speakerLabel: "Speaker 1", start: 6.0, end: 7.5, text: "Alice wraps up cleanly", channel: .mic),
             ],
             isAmbient: true
@@ -571,19 +629,53 @@ final class AmbientNearbyMuteTests: XCTestCase {
             selfVoiceprint: selfVec
         )
 
-        // Transcript: only Alice's turns remain; Hitesh's speaker & turn completely stripped.
+        // Transcript: Alice's 2 turns + 1 collapsed redacted placeholder for Hitesh in chronological order!
         XCTAssertFalse(scrubbed.isAllSpeechMuted)
-        XCTAssertEqual(scrubbed.removedSegmentCount, 1)
+        XCTAssertEqual(scrubbed.removedSegmentCount, 2)
         XCTAssertEqual(scrubbed.doc.speakers.map(\.id), ["S0"])
-        XCTAssertEqual(scrubbed.doc.segments.count, 2)
-        XCTAssertTrue(scrubbed.doc.segments.allSatisfy { $0.speakerId == "S0" })
-        XCTAssertFalse(scrubbed.doc.renderPlainText().contains("private comment"))
+        XCTAssertEqual(scrubbed.doc.metrics.speakerCount, 1)
+        XCTAssertEqual(scrubbed.doc.metrics.wordCount, 8) // 4 + 4 words from Alice only (0 from Hitesh)
+        XCTAssertEqual(scrubbed.doc.segments.count, 3)
 
-        // Audio: strictly 0.0 inside [3.0 s, 5.0 s) on BOTH primary & secondary channels.
+        XCTAssertFalse(scrubbed.doc.segments[0].isPeerMuted)
+        XCTAssertEqual(scrubbed.doc.segments[0].text, "Alice speaks first here")
+
+        let redacted = scrubbed.doc.segments[1]
+        XCTAssertEqual(redacted.isPeerMutedRedaction, true)
+        XCTAssertTrue(redacted.isPeerMuted)
+        XCTAssertEqual(redacted.speakerLabel, "Hitesh")
+        XCTAssertEqual(redacted.text, "")
+        XCTAssertTrue(redacted.words.isEmpty)
+        XCTAssertNil(redacted.emotion)
+        XCTAssertNil(redacted.parsedEmotion)
+        XCTAssertEqual(redacted.start, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(redacted.end, 5.0, accuracy: 1e-6)
+
+        XCTAssertFalse(scrubbed.doc.segments[2].isPeerMuted)
+        XCTAssertEqual(scrubbed.doc.segments[2].text, "Alice wraps up cleanly")
+        XCTAssertFalse(scrubbed.doc.renderPlainText().contains("private comment"))
+        XCTAssertTrue(scrubbed.doc.renderPlainText().contains("Hitesh spoke · muted themselves"))
+
+        // Zero contribution to open loops, name-call alerts, title word count, summary search, and Voice Vibes.
+        let awareness = AmbientRoomAwareness()
+        XCTAssertNil(awareness.checkNameCalls(in: scrubbed.doc, targetNames: ["Raj"]))
+        XCTAssertTrue(AmbientOpenLoopStore.extract(from: scrubbed.doc, youAliases: ["raj"]).isEmpty)
+        XCTAssertEqual(AmbientTitlePolicy.wordCount(of: scrubbed.doc), 8)
+        let summary = MeetingStore.summaryRecord(for: scrubbed.doc, directoryPath: tmpRoot.path)
+        XCTAssertEqual(summary.wordCount, 8)
+        XCTAssertEqual(summary.speakerCount, 1)
+        XCTAssertFalse(summary.searchIndexText.lowercased().contains("secret"))
+        let vibes = VibeAnalytics.buildReport(history: [], meetings: [scrubbed.doc], youAliases: ["raj"])
+        XCTAssertFalse(vibes.speakers.contains(where: { $0.displayName.caseInsensitiveCompare("Hitesh") == .orderedSame }))
+
+        // Audio: strictly 0.0 across both muted spans [3.0 s, 4.0 s) and [4.2 s, 5.0 s) on BOTH channels.
         let sr = 16_000
-        let mutedRange = (3 * sr)..<(5 * sr)
-        XCTAssertTrue(scrubbed.primarySamples[mutedRange].allSatisfy { $0 == 0 })
-        XCTAssertTrue((scrubbed.secondaryMicSamples ?? [])[mutedRange].allSatisfy { $0 == 0 })
+        let mutedRange1 = (3 * sr)..<(4 * sr)
+        let mutedRange2 = Int(4.2 * Double(sr))..<(5 * sr)
+        XCTAssertTrue(scrubbed.primarySamples[mutedRange1].allSatisfy { $0 == 0 })
+        XCTAssertTrue(scrubbed.primarySamples[mutedRange2].allSatisfy { $0 == 0 })
+        XCTAssertTrue((scrubbed.secondaryMicSamples ?? [])[mutedRange1].allSatisfy { $0 == 0 })
+        XCTAssertTrue((scrubbed.secondaryMicSamples ?? [])[mutedRange2].allSatisfy { $0 == 0 })
 
         // Unmuted audio far outside the 15 ms fade remains untouched.
         XCTAssertEqual(scrubbed.primarySamples[1 * sr], 0.6, accuracy: 1e-5)
@@ -700,15 +792,62 @@ final class AmbientNearbyMuteTests: XCTestCase {
         XCTAssertEqual(sessions.count, 1)
         let dir = MeetingStore.sessionDirectory(id: sessions[0].id, root: storage.meetingsRoot)
         let savedDoc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
-        XCTAssertEqual(savedDoc.segments.count, 1)
+        // Alice's turn + Hitesh's redacted placeholder turn in chronological order.
+        XCTAssertEqual(savedDoc.segments.count, 2)
         XCTAssertEqual(savedDoc.segments[0].text, "Alice keeps her turn")
+        XCTAssertFalse(savedDoc.segments[0].isPeerMuted)
+        XCTAssertTrue(savedDoc.segments[1].isPeerMuted)
+        XCTAssertEqual(savedDoc.segments[1].speakerLabel, "Hitesh")
+        XCTAssertEqual(savedDoc.segments[1].text, "")
+        XCTAssertTrue(savedDoc.segments[1].words.isEmpty)
         XCTAssertEqual(savedDoc.speakers.count, 1)
+        XCTAssertEqual(savedDoc.metrics.wordCount, 4)
+
+        // 3. A subsequent muted-only slice inside this ALREADY OPEN episode keeps a redacted placeholder!
+        controller.sliceTranscriberOverride = { _, _ in
+            MeetingTranscriptDocument(
+                id: "tmp3",
+                title: "tmp3",
+                createdAt: "2026-12-10T10:01:20Z",
+                speakers: [
+                    MeetingSpeaker(id: "S0", displayName: "Speaker 1", totalSpeakingSeconds: 3, turnCount: 1, wordCount: 5, embedding: hiteshVec),
+                ],
+                segments: [
+                    MeetingSegment(speakerId: "S0", start: 1.0, end: 4.0, text: "Hitesh solo follow-up while open"),
+                ],
+                isAmbient: true
+            )
+        }
+        let followUpMutedSlice = SealedAudioSlice(
+            index: 2,
+            episodeIndex: 1,
+            startSeconds: 15,
+            endSeconds: 20,
+            overlapPrefixSeconds: 0,
+            trigger: .silence,
+            confirmedSpeechSeconds: 3,
+            primarySamples: makeConstantTone(seconds: 5, amplitude: 0.5),
+            secondaryMicSamples: nil,
+            episodeStartSeconds: 0,
+            startSample: 15 * 16_000,
+            endSample: 20 * 16_000,
+            overlapPrefixSamples: 0
+        )
+        controller.ingestSealedSliceForTesting(followUpMutedSlice)
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        let updatedDoc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        XCTAssertEqual(updatedDoc.segments.count, 3)
+        XCTAssertTrue(updatedDoc.segments[2].isPeerMuted)
+        XCTAssertEqual(updatedDoc.segments[2].speakerLabel, "Hitesh")
+        XCTAssertEqual(updatedDoc.segments[2].text, "")
+        XCTAssertEqual(updatedDoc.metrics.wordCount, 4)
 
         // Spooled WAV audio at 3.5 s (middle of Hitesh's 2.5..4.5 s turn) must be strictly silent,
         // while 1.0 s (Alice's turn) retains strong non-zero signal.
         let micChunk = dir.appendingPathComponent("mic/chunk_0000.wav")
         let spooledSamples = try PCM16WAVFile.readFloats(from: micChunk)
         XCTAssertEqual(spooledSamples[Int(3.5 * 16_000)], 0, accuracy: 1e-4)
+        XCTAssertEqual(spooledSamples[Int(17.5 * 16_000)], 0, accuracy: 1e-4)
         XCTAssertGreaterThan(abs(spooledSamples[Int(1.0 * 16_000)]), 0.3)
 
         // Muted speaker's embedding was never persisted to speaker-embeddings.json.
@@ -771,7 +910,11 @@ final class AmbientNearbyMuteTests: XCTestCase {
         XCTAssertEqual(sessions.count, 1)
         let dir = MeetingStore.sessionDirectory(id: sessions[0].id, root: storage.meetingsRoot)
         let doc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
-        XCTAssertEqual(doc.segments.map(\.text), ["Unmuted speaker before span"])
+        XCTAssertEqual(doc.segments.count, 2)
+        XCTAssertEqual(doc.segments[0].text, "Unmuted speaker before span")
+        XCTAssertTrue(doc.segments[1].isPeerMuted)
+        XCTAssertEqual(doc.segments[1].speakerLabel, "Guest")
+        XCTAssertEqual(doc.segments[1].text, "")
 
         // Padded VAD span [1.65 s .. 4.35 s] is silent in spooled WAV while 0.8 s stays audible.
         let spooled = try PCM16WAVFile.readFloats(from: dir.appendingPathComponent("mic/chunk_0000.wav"))
@@ -875,11 +1018,19 @@ final class AmbientNearbyMuteTests: XCTestCase {
         XCTAssertEqual(ack.erasedSegmentsCount, 1)
 
         let afterDoc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
-        XCTAssertEqual(afterDoc.segments.count, 2)
-        let texts = afterDoc.segments.map(\.text)
-        XCTAssertTrue(texts.contains("Earlier turn before five minutes"), "Earlier turn before 5-min window must be preserved")
-        XCTAssertTrue(texts.contains("Recent Alice turn stays intact"), "Other speaker's recent turn must be preserved")
-        XCTAssertFalse(texts.contains("Recent Hitesh turn to erase"), "Muted peer's recent turn must be erased")
+        XCTAssertEqual(afterDoc.segments.count, 3)
+        let unmutedTexts = afterDoc.segments.filter { !$0.isPeerMuted }.map(\.text)
+        XCTAssertTrue(unmutedTexts.contains("Earlier turn before five minutes"), "Earlier turn before 5-min window must be preserved")
+        XCTAssertTrue(unmutedTexts.contains("Recent Alice turn stays intact"), "Other speaker's recent turn must be preserved")
+        XCTAssertFalse(unmutedTexts.contains("Recent Hitesh turn to erase"), "Muted peer's recent turn must be erased")
+
+        let redactedTurns = afterDoc.segments.filter(\.isPeerMuted)
+        XCTAssertEqual(redactedTurns.count, 1)
+        XCTAssertEqual(redactedTurns[0].speakerLabel, "Hitesh")
+        XCTAssertEqual(redactedTurns[0].text, "")
+        XCTAssertTrue(redactedTurns[0].words.isEmpty)
+        XCTAssertEqual(redactedTurns[0].start, 462, accuracy: 0.5)
+        XCTAssertEqual(redactedTurns[0].end, 468, accuracy: 0.5)
 
         // Verify spooled audio at Hitesh's erased turn (465 s = 45 s into chunk_0007.wav) is silent,
         // while Alice's preserved turn (473 s = 53 s into chunk_0007.wav) retains signal.
@@ -952,6 +1103,7 @@ final class AmbientNearbyMuteTests: XCTestCase {
 
         let erased = await controller.eraseRecentPeerSpeech(
             peerId: "hitesh",
+            peerDisplayName: "Hitesh",
             embedding: hiteshVec,
             vadSpans: [],
             eraseLastSeconds: 300,
@@ -959,14 +1111,18 @@ final class AmbientNearbyMuteTests: XCTestCase {
         )
         XCTAssertEqual(erased, 2)
 
-        // Session A remains encrypted (no plaintext transcript.json), and unlocking shows only Alice!
+        // Session A remains encrypted (no plaintext transcript.json), and unlocking shows Alice + Hitesh redacted marker!
         XCTAssertFalse(FileManager.default.fileExists(atPath: createdA.directory.appendingPathComponent("transcript.json").path))
         XCTAssertTrue(AmbientVault.isSessionEncrypted(in: createdA.directory))
         let unlockedA = try AmbientVault.unlockSession(in: createdA.directory, reason: "test", backend: vault)
-        XCTAssertEqual(unlockedA.doc.segments.map(\.text), ["Alice inside vault"])
+        XCTAssertEqual(unlockedA.doc.segments.count, 2)
+        XCTAssertTrue(unlockedA.doc.segments[0].isPeerMuted)
+        XCTAssertEqual(unlockedA.doc.segments[0].speakerLabel, "Hitesh")
+        XCTAssertEqual(unlockedA.doc.segments[0].text, "")
+        XCTAssertEqual(unlockedA.doc.segments[1].text, "Alice inside vault")
         XCTAssertEqual(unlockedA.doc.speakers.map(\.id), ["S1"])
 
-        // Session B became completely empty and was permanently deleted.
+        // Session B had zero unmuted turns remaining and was permanently deleted cleanly.
         XCTAssertFalse(FileManager.default.fileExists(atPath: createdB.directory.path))
     }
 }

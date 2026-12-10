@@ -115,6 +115,9 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
     var emotion: String?
     /// Model confidence for `emotion`, 0…1.
     var emotionScore: Float?
+    /// True when this turn is a zero-text, zero-audio redacted placeholder for a nearby self-muted
+    /// peer (`"<Name> spoke · muted themselves"`). Optional for backward compatibility with older JSON.
+    var isPeerMutedRedaction: Bool? = nil
 
     init(
         id: String = UUID().uuidString,
@@ -128,7 +131,8 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
         isOverlap: Bool = false,
         isProvisional: Bool = false,
         emotion: String? = nil,
-        emotionScore: Float? = nil
+        emotionScore: Float? = nil,
+        isPeerMutedRedaction: Bool? = nil
     ) {
         self.id = id
         self.speakerId = speakerId
@@ -142,10 +146,17 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
         self.isProvisional = isProvisional
         self.emotion = emotion
         self.emotionScore = emotionScore
+        self.isPeerMutedRedaction = isPeerMutedRedaction
     }
 
+    /// True when this turn is a redacted placeholder for a nearby peer who muted themselves.
+    var isPeerMuted: Bool { isPeerMutedRedaction == true }
+
     /// The parsed emotion tag, ignoring values this build does not know.
-    var moodEmotion: MeetingEmotion? { emotion.flatMap(MeetingEmotion.init(rawValue:)) }
+    var moodEmotion: MeetingEmotion? {
+        guard !isPeerMuted else { return nil }
+        return emotion.flatMap(MeetingEmotion.init(rawValue:))
+    }
 }
 
 struct MeetingSpeaker: Codable, Equatable, Identifiable, Sendable {
@@ -702,8 +713,14 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         lines.append("## Transcript")
         lines.append("")
         for seg in segments {
-            let label = resolvedLabel(for: seg.speakerId)
             let stamp = MeetingFormatting.clock(seg.start)
+            if seg.isPeerMuted {
+                let name = seg.speakerLabel.isEmpty ? "Nearby peer" : seg.speakerLabel
+                lines.append("**[\(stamp)]** *\(name) spoke · muted themselves*")
+                lines.append("")
+                continue
+            }
+            let label = resolvedLabel(for: seg.speakerId)
             let overlapTag = seg.isOverlap ? " *(overlap)*" : ""
             lines.append("**[\(stamp)] \(label)**\(overlapTag): \(seg.text)")
             lines.append("")
@@ -715,7 +732,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     func renderRTTM(fileID: String? = nil) -> String {
         let uri = fileID ?? id
         var lines: [String] = []
-        for seg in segments {
+        for seg in segments where !seg.isPeerMuted {
             let dur = max(0.01, seg.end - seg.start)
             let spk = seg.speakerId.replacingOccurrences(of: " ", with: "_")
             lines.append(String(format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> %@ <NA> <NA>", uri, seg.start, dur, spk))
@@ -727,7 +744,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     func renderCTM(fileID: String? = nil) -> String {
         let uri = fileID ?? id
         var lines: [String] = []
-        for seg in segments {
+        for seg in segments where !seg.isPeerMuted {
             for word in seg.words {
                 let cleaned = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else { continue }
@@ -742,7 +759,11 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     /// Plain text transcript (for quick clipboard copy).
     func renderPlainText() -> String {
         segments.map { seg in
-            "[\(MeetingFormatting.clock(seg.start))] \(resolvedLabel(for: seg.speakerId)): \(seg.text)"
+            if seg.isPeerMuted {
+                let name = seg.speakerLabel.isEmpty ? "Nearby peer" : seg.speakerLabel
+                return "[\(MeetingFormatting.clock(seg.start))] \(name) spoke · muted themselves"
+            }
+            return "[\(MeetingFormatting.clock(seg.start))] \(resolvedLabel(for: seg.speakerId)): \(seg.text)"
         }.joined(separator: "\n\n")
     }
 }
@@ -1282,12 +1303,15 @@ enum MeetingStore {
                 if !t.isEmpty && !notesText.contains(t) { corpusParts.append(t) }
             }
         }
-        for seg in doc.segments {
+        for seg in doc.segments where !seg.isPeerMuted {
             let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty { corpusParts.append(t) }
         }
         let fullCorpus = corpusParts.joined(separator: " ")
         let boundedCorpus = fullCorpus.count > 65_536 ? String(fullCorpus.prefix(65_536)) : fullCorpus
+        let previewText = doc.segments.first(where: {
+            !$0.isPeerMuted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })?.text ?? ""
 
         return MeetingSessionRecord(
             id: doc.id,
@@ -1302,7 +1326,7 @@ enum MeetingStore {
             wordCount: doc.metrics.wordCount,
             asrEngine: doc.metrics.asrEngine,
             diarizerEngine: doc.metrics.diarizerEngine,
-            previewText: doc.segments.first?.text ?? "",
+            previewText: previewText,
             directoryPath: directoryPath,
             speakerNames: speakerNames,
             soundLabels: soundLabels,
