@@ -18,6 +18,9 @@ struct AmbientTimelinePreview {
     /// Non-nil opens the search field with this query.
     var searchQuery: String? = nil
     var playback: Playback? = nil
+    /// Optional synthetic cover PNG for deterministic off-screen preview renders.
+    var coverImageURL: URL? = nil
+    var coverCaptionLine: String? = nil
 }
 
 /// A request to open a moment and start playing at one transcript time (a saved quote, a scrubber tap).
@@ -778,6 +781,8 @@ struct AmbientDayScrubber: View {
     let isLive: Bool
     let scheme: ColorScheme
     var accentColor: Color = Palette.accent
+    var secondaryAccentColor: Color? = nil
+    var nowPillTextColor: Color = .white
     let onSelectMoment: (String) -> Void
     let onSelectMeeting: (String) -> Void
 
@@ -910,7 +915,7 @@ struct AmbientDayScrubber: View {
             .offset(x: x0 - 3, y: Self.baselineY - Self.hitHeight / 2)
         case .cue(let c):
             Rectangle()
-                .fill(VibePalette.mood(.neutral, scheme))
+                .fill(secondaryAccentColor ?? VibePalette.mood(.neutral, scheme))
                 .frame(width: 1, height: 5)
                 .frame(width: 7, height: 9)
                 .contentShape(Rectangle())
@@ -932,7 +937,7 @@ struct AmbientDayScrubber: View {
                 .offset(x: min(max(0, nx - 0.5), width - 1), y: 15)
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white)
+                .foregroundStyle(nowPillTextColor)
                 .frame(width: pillWidth, height: 15)
                 .background(Capsule(style: .continuous).fill(accentColor))
                 .offset(x: px, y: 0)

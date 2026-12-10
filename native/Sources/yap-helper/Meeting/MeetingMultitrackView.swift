@@ -35,6 +35,8 @@ struct MeetingMultitrackTimeline: View {
     let onRenameSpeaker: (_ speakerId: String, _ currentLabel: String) -> Void
     var onTagSpeakerAsMe: ((_ speakerId: String) -> Void)? = nil
     let onOpenSpeakerProfile: (_ profile: SpeakerVoiceprintStore.Entry) -> Void
+    /// Optional adaptive palette extracted from the meeting's cover art (`CoverColorPalette`).
+    var coverPalette: CoverColorPalette? = nil
     /// Optional adaptive accent color extracted from the meeting's cover art (`CoverColorPalette`).
     var accentOverride: Color? = nil
     /// Optional adaptive hairline border color derived from the meeting's cover art.
@@ -43,7 +45,11 @@ struct MeetingMultitrackTimeline: View {
     @Environment(\.colorScheme) private var scheme
 
     private var activeAccent: Color {
-        accentOverride ?? Palette.accent
+        accentOverride ?? coverPalette?.accentColor(for: scheme) ?? Palette.accent
+    }
+
+    private var playGlyphColor: Color {
+        coverPalette?.playGlyphColor(for: scheme) ?? .white
     }
 
     /// nil = Fit (whole meeting visible).
@@ -92,7 +98,7 @@ struct MeetingMultitrackTimeline: View {
             : nil
         // At Fit the overview only earns its row on long meetings (brush-to-zoom); short calls stay quiet.
         let showMinimap = vp.isZoomed || snap.duration >= 1_200
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let _ = scrollMonitor.setHandler { event in handleScrollEvent(event) }
 
         VStack(spacing: 0) {
@@ -131,12 +137,15 @@ struct MeetingMultitrackTimeline: View {
                 minimapRow(snap: snap, vp: vp, colors: colors, search: search)
             }
         }
-        .background(shape.fill(Surface.card(scheme)))
+        .background(deckBackground(shape: shape))
         .clipShape(shape)
         .overlay(
-            shape.strokeBorder(paletteBorderOverride ?? Surface.hairline(scheme), lineWidth: paletteBorderOverride != nil ? 0.75 : 0.5)
+            shape.strokeBorder(
+                paletteBorderOverride ?? coverPalette?.hairlineColor(for: scheme) ?? Surface.hairline(scheme),
+                lineWidth: (paletteBorderOverride != nil || coverPalette != nil) ? 0.75 : 0.5
+            )
         )
-        .animation(.easeInOut(duration: 0.35), value: accentOverride != nil)
+        .animation(.easeInOut(duration: 0.35), value: coverPalette)
         .onAppear {
             scrollMonitor.install()
             applyPreviewStateIfNeeded(snap: snap)
@@ -159,6 +168,29 @@ struct MeetingMultitrackTimeline: View {
         }
         .onChange(of: playhead.currentTime) { old, new in
             followPlayheadIfNeeded(old: old, new: new)
+        }
+    }
+
+    @ViewBuilder
+    private func deckBackground(shape: RoundedRectangle) -> some View {
+        if let coverPalette {
+            let isDark = scheme == .dark
+            let base = coverPalette.clampedWashRGB(coverPalette.dominant, isDark: isDark).swiftUIColor
+            ZStack {
+                shape.fill(isDark ? Color.white.opacity(0.035) : Surface.card(scheme))
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            base.opacity(isDark ? 0.13 : 0.08),
+                            base.opacity(isDark ? 0.05 : 0.03),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+        } else {
+            shape.fill(Surface.card(scheme))
         }
     }
 
@@ -274,7 +306,7 @@ struct MeetingMultitrackTimeline: View {
                             .fill(activeAccent)
                         Image(systemName: audioPlayer.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(playGlyphColor)
                             .offset(x: audioPlayer.isPlaying ? 0 : 0.7)
                     }
                     .frame(width: 22, height: 22)
@@ -609,11 +641,17 @@ struct MeetingMultitrackTimeline: View {
     private func moodLane(snap: TimelineSnapshot, vp: MeetingTimelineViewport) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: 5) {
-                HStack(spacing: 1.5) {
-                    ForEach([MeetingEmotion.happy, .angry, .sad], id: \.self) { mood in
-                        Circle()
-                            .fill(MeetingMoodPalette.color(mood, scheme: scheme))
-                            .frame(width: 3.5, height: 3.5)
+                if let coverPalette {
+                    Circle()
+                        .fill(coverPalette.accentColor(for: scheme))
+                        .frame(width: 6, height: 6)
+                } else {
+                    HStack(spacing: 1.5) {
+                        ForEach([MeetingEmotion.happy, .angry, .sad], id: \.self) { mood in
+                            Circle()
+                                .fill(MeetingMoodPalette.color(mood, scheme: scheme))
+                                .frame(width: 3.5, height: 3.5)
+                        }
                     }
                 }
                 Text("Mood")
@@ -643,7 +681,8 @@ struct MeetingMultitrackTimeline: View {
                         segments: snap.index.segments,
                         viewStart: vp.start,
                         viewSpan: vp.span,
-                        scheme: scheme
+                        scheme: scheme,
+                        coverPalette: coverPalette
                     )
                     .equatable()
                     .frame(width: width, height: moodHeight)

@@ -331,6 +331,30 @@ actor SpeechRewriter {
         return isRunning
     }
 
+    /// Background JSON art-direction completion for album covers (`CoverArtDirector`).
+    /// Uses `"background"` priority and never cold-starts the model unless explicitly requested,
+    /// ensuring zero impact on dictation latency.
+    func completeArtDirection(
+        messages: [[String: String]],
+        maxTokens: Int = 220,
+        temperature: Double = 0.45,
+        timeoutSeconds: Double = 5.0,
+        allowColdStart: Bool = false
+    ) async -> String? {
+        if !isRunning {
+            guard allowColdStart, Self.isModelCachedOnDisk else { return nil }
+            guard await ensureReady(maxWaitSeconds: min(timeoutSeconds, 4.0)) else { return nil }
+        }
+        return await complete(
+            messages: messages,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            timeoutSeconds: timeoutSeconds,
+            priority: "background",
+            requestGroup: "cover-art-director"
+        )
+    }
+
     // MARK: - Open loops
 
     /// Turns a vague spoken commitment ("I have to send this to my manager") plus the surrounding turns into

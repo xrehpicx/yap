@@ -69,6 +69,87 @@ final class WindowPreviewTests: XCTestCase {
                 Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
                 store.selectedTab = .ambient
             }),
+            // Approved Fable 5.2 Ambient Timeline: "Sleeve with the date" + 176pt full-bleed backdrop + tinted scrubber.
+            ("ambient-timeline-cover", CGSize(width: 840, height: 560), { store in
+                Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
+                if let url = Self.syntheticCoverURL(name: "ambient-day", palette: ["magenta", "cobalt", "gold"]) {
+                    store.ambientPreview?.coverImageURL = url
+                    store.ambientPreview?.coverCaptionLine = "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social."
+                    store.ambientCoverBackdrop = WindowCoverBackdrop(
+                        imagePath: url.standardizedFileURL.path,
+                        palette: CoverColorPalette.loadOrExtract(forImageAt: url),
+                        height: 176,
+                        opacity: 0.52,
+                        revision: 1
+                    )
+                }
+                store.selectedTab = .ambient
+            }),
+            // Approved Fable 5.2 Meeting Detail: 300pt full-bleed backdrop, 92pt hero sleeve, 22pt title, tinted deck.
+            ("home-meeting-review-cover", CGSize(width: 840, height: 560), { store in
+                let doc = Self.moodReviewDoc()
+                store.previewAudioState = Self.previewAudio(duration: 600, currentTime: 212)
+                if let url = Self.syntheticCoverURL(name: "meeting-detail", palette: ["sapphire", "cyan", "amber"]) {
+                    store.previewMeetingCoverURL = url
+                }
+                store.setPreviewMeeting(doc: doc, notes: "")
+            }),
+            // Approved Fable 5.2 Meetings List: borderless 58pt rows, 46pt crisp covers, text-edge inset hairlines.
+            ("home-meetings-list-cover", CGSize(width: 820, height: 560), { store in
+                let specs: [(String, Double, [String], [String])] = [
+                    ("Feature Visibility for Anya Users", 18, ["Mayank", "You"], ["sapphire", "cyan", "amber"]),
+                    ("Internal Demo Scripting Discussion", 420, ["Alex", "You"], ["ember", "crimson", "brass"]),
+                    ("Model Behavior and User Experience Improvements", 3324, ["Mayank", "You", "Priya"], ["emerald", "gold", "jade"]),
+                    ("Desktop App Update & Meeting Notes", 722, ["Raj", "Syed", "Priya"], ["coral", "teal", "saffron"]),
+                ]
+                let sessions: [MeetingSessionRecord] = specs.enumerated().map { idx, item in
+                    let dir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("yap-preview-mtg-\(idx)", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
+                    if let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: item.3, width: 128, height: 128) {
+                        try? png.write(to: coverURL, options: .atomic)
+                        _ = CoverColorPalette.extractAndCache(forImageAt: coverURL, pngData: png)
+                    }
+                    let offset: TimeInterval = idx < 2 ? -Double(idx + 1) * 3600 : -Double(idx + 12) * 3600
+                    var rec = MeetingStore.summaryRecord(
+                        for: MeetingTranscriptDocument(
+                            id: "preview-list-\(idx)", title: item.0,
+                            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(offset)),
+                            captureMode: .dualChannel,
+                            speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0, isYou: $0 == "You") },
+                            metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 41 + idx * 1400, speakerCount: item.2.count)),
+                        directoryPath: dir.path)
+                    if idx == 1 {
+                        rec.isCollaborative = true
+                        rec.collabParticipantCount = 2
+                    }
+                    return rec
+                }
+                store.setPreviewMeeting(
+                    doc: MeetingTranscriptDocument(id: "preview-list-0", title: "", createdAt: ""),
+                    notes: "",
+                    sessions: sessions
+                )
+                store.selectMeeting(id: nil)
+                store.selectedTab = .home
+            }),
+            // Approved Fable 5.2 Voice Vibes: 148pt floating sleeve with clean diffused bloom, 292pt full-bleed backdrop.
+            ("vibes-almanac-cover", CGSize(width: 840, height: 640), { store in
+                let report = Self.sampleVibesReport()
+                store.previewVibesReport = report
+                if let url = Self.syntheticCoverURL(name: "vibes-persona", palette: ["crimson", "amber", "indigo"]) {
+                    store.previewVibesCoverURL = url
+                    store.vibesCoverBackdrop = WindowCoverBackdrop(
+                        imagePath: url.standardizedFileURL.path,
+                        palette: CoverColorPalette.loadOrExtract(forImageAt: url),
+                        height: 292,
+                        opacity: 0.60,
+                        revision: 1
+                    )
+                }
+                store.selectedTab = .vibes
+            }),
             // Expanded drawer: action row, unified mood + sound + seek strip, turn bookmarks, margin notes.
             ("ambient-timeline-expanded", CGSize(width: 780, height: 640), { store in
                 Self.seedAmbient(
@@ -1275,6 +1356,59 @@ final class WindowPreviewTests: XCTestCase {
         )
         list.append(undetected)
         return list
+    }
+
+    private static func syntheticCoverURL(name: String, palette: [String]) -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yap-preview-covers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("\(name)-v2.png")
+        guard let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: palette, width: 256, height: 256) else {
+            return nil
+        }
+        try? png.write(to: url, options: .atomic)
+        _ = CoverColorPalette.extractAndCache(forImageAt: url, pngData: png)
+        return url
+    }
+
+    private static func sampleVibesReport() -> VibeAnalytics.Report {
+        let iso = ISO8601DateFormatter()
+        let now = Date()
+        let history: [HistoryEntry] = (0..<24).map { i in
+            let emotion = i % 5 == 0 ? "happy" : "neutral"
+            return HistoryEntry(
+                at: iso.string(from: now.addingTimeInterval(-Double(i) * 3_600)),
+                text: "I think we should ship the clean layout with crisp framing and fast cadence right away.",
+                raw: nil,
+                audioSeconds: 5.2,
+                transcribeMs: 42,
+                delivery: "pasted",
+                model: "fluid-speech-pro",
+                emotion: emotion,
+                emotionScore: 0.92
+            )
+        }
+        let doc = MeetingTranscriptDocument(
+            id: "vibes-preview-mtg",
+            title: "Design Review",
+            createdAt: iso.string(from: now.addingTimeInterval(-7_200)),
+            status: .completed,
+            captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true, totalSpeakingSeconds: 180, turnCount: 12, wordCount: 380),
+                MeetingSpeaker(id: "S1", displayName: "Bishal", totalSpeakingSeconds: 150, turnCount: 10, wordCount: 320),
+                MeetingSpeaker(id: "S2", displayName: "Pooja", totalSpeakingSeconds: 140, turnCount: 9, wordCount: 290),
+                MeetingSpeaker(id: "S3", displayName: "Mayank", totalSpeakingSeconds: 120, turnCount: 8, wordCount: 240),
+            ],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 12, text: "I think the layout looks super crisp now.", channel: .mic, emotion: "neutral", emotionScore: 0.91),
+                MeetingSegment(speakerId: "S1", speakerLabel: "Bishal", start: 14, end: 26, text: "Agreed, much cleaner without the duplicate boxes.", channel: .system, emotion: "neutral", emotionScore: 0.95),
+                MeetingSegment(speakerId: "S2", speakerLabel: "Pooja", start: 28, end: 40, text: "The soft glow behind the Vibes artwork feels great.", channel: .system, emotion: "happy", emotionScore: 0.88),
+                MeetingSegment(speakerId: "S3", speakerLabel: "Mayank", start: 42, end: 56, text: "Let's test both dark and light mode renders.", channel: .system, emotion: "happy", emotionScore: 0.90),
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 58, end: 72, text: "I think we can ship this right after tests pass.", channel: .mic, emotion: "neutral", emotionScore: 0.93),
+            ]
+        )
+        return VibeAnalytics.buildReport(history: history, meetings: [doc], now: now)
     }
 }
 

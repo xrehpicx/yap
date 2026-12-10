@@ -41,6 +41,14 @@ struct AmbientTimelineView: View {
     @State private var unlockErrorMessage: String?
     /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
     @State private var activeDayPalette: CoverColorPalette? = nil
+    @State private var activeDayCoverImage: NSImage? = nil
+    @State private var activeDayCoverPath: String? = nil
+    @State private var activeDayCaptionLine: String = ""
+    @State private var dayCoverManifest: AmbientDayCoverManifest? = nil
+    @State private var dayCoverRevision = 0
+    @State private var isGeneratingDayCover = false
+    @State private var showDayCoverPopover = false
+    @State private var lastObservedSpeechEndedAt: Date = .distantPast
 
     private static let timeWidth: CGFloat = 66
     /// The node column between the time and the content. The hairline and every marker are
@@ -58,6 +66,7 @@ struct AmbientTimelineView: View {
     private static let railX: CGFloat = timeWidth + railColumnWidth
     /// Width kept clear in the middle of the header for the centered date stack.
     private static let centerReserve: CGFloat = 236
+    private static let centerReserveWithSleeve: CGFloat = 276
 
     init(store: AppStore) {
         _store = ObservedObject(wrappedValue: store)
@@ -68,6 +77,15 @@ struct AmbientTimelineView: View {
         _savedItems = State(initialValue: preview?.savedItems ?? [])
         _query = State(initialValue: preview?.searchQuery ?? "")
         _searchOpen = State(initialValue: preview?.searchQuery != nil)
+        if let coverURL = preview?.coverImageURL,
+           let img = LocalImageGenerator.loadCachedImage(at: coverURL)
+        {
+            let pal = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
+            _activeDayCoverImage = State(initialValue: img)
+            _activeDayCoverPath = State(initialValue: coverURL.standardizedFileURL.path)
+            _activeDayPalette = State(initialValue: pal)
+            _activeDayCaptionLine = State(initialValue: preview?.coverCaptionLine ?? "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social.")
+        }
         // An Open Loop jump that switched tabs lands on its moment from the very first frame.
         if let jump = store.pendingAmbientJump,
            let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient })
@@ -305,19 +323,18 @@ struct AmbientTimelineView: View {
         let items = dayItems
         let showsScrubber = filter == .all && !isSearching
         let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
+        let daySecondaryAccent = activeDayPalette?.secondaryAccentColor(for: scheme)
+        let nowTextColor = activeDayPalette?.playGlyphColor(for: scheme) ?? .white
+        let dayMoments = dayMomentsForCover(from: items)
+        let watchKey = dayCoverWatchKey(dayMoments: dayMoments)
+
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
-                    header(items: items)
+                    header(items: items, dayMoments: dayMoments)
                         .padding(.horizontal, 22)
                         .padding(.top, 10)
-                        .padding(.bottom, showsScrubber ? 8 : 12)
-
-                    if filter == .all && !isSearching && store.config.ambientAlbumArtEnabled && LocalImageGenerator.isCached {
-                        dayAlbumArtHeader(items: items)
-                            .padding(.horizontal, 22)
-                            .padding(.bottom, 10)
-                    }
+                        .padding(.bottom, showsScrubber ? 6 : 12)
 
                     if showsScrubber {
                         AmbientDayScrubber(
@@ -326,6 +343,8 @@ struct AmbientTimelineView: View {
                             isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
                             scheme: scheme,
                             accentColor: dayAccent,
+                            secondaryAccentColor: daySecondaryAccent,
+                            nowPillTextColor: nowTextColor,
                             onSelectMoment: { id in
                                 if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
                                     unlockMoment(m)
@@ -343,18 +362,19 @@ struct AmbientTimelineView: View {
                         .padding(.bottom, 8)
                     }
                 }
-                .background(
-                    CoverPaletteBackdropWash(
-                        palette: (filter == .all && !isSearching && store.config.ambientAlbumArtEnabled) ? activeDayPalette : nil,
-                        intensity: 0.85
-                    )
-                )
-                .animation(.easeInOut(duration: 0.35), value: activeDayPalette)
-                .onChange(of: selectedDay) { _, _ in
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        activeDayPalette = nil
+                .onChange(of: snap.isCapturing) { wasCapturing, isNowCapturing in
+                    if wasCapturing && !isNowCapturing {
+                        lastObservedSpeechEndedAt = Date()
                     }
                 }
+                .task(id: watchKey) {
+                    await syncAndEvolveDayCover(items: items, dayMoments: dayMoments)
+                }
+                .onChange(of: filter) { _, _ in pushWindowBackdrop() }
+                .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
+                .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
+                .onAppear { pushWindowBackdrop() }
+                .onDisappear { store.ambientCoverBackdrop = nil }
 
                 AmbientHeaderHairline(
                     isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
@@ -379,50 +399,138 @@ struct AmbientTimelineView: View {
         .accessibilityHidden(true)
     }
 
-    // MARK: Header
+    // MARK: Header ("Sleeve with the date" — Approved Layout)
 
-    /// Centered date stack, with the live status + filter on the left and actions on the right.
-    /// The side slots share the remaining width equally, so the date sits dead-center under the
-    /// top rail whatever they hold.
-    private func header(items: [AmbientTimelineItem]) -> some View {
-        ZStack(alignment: .top) {
-            centerStack(items: items)
+    /// Centered date stack (with frameless 48×48 sleeve beside Today / Dec 10),
+    /// live status + filter on the left, and actions on the right.
+    private func header(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> some View {
+        let showsSleeve = shouldShowDaySleeve(dayMoments: dayMoments)
+        let reserve = showsSleeve ? Self.centerReserveWithSleeve : Self.centerReserve
+        return ZStack(alignment: .top) {
+            centerStack(items: items, dayMoments: dayMoments, showsSleeve: showsSleeve, reserve: reserve)
             HStack(alignment: .top, spacing: 0) {
                 leftSlot
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(width: Self.centerReserve, height: 1)
+                Color.clear.frame(width: reserve, height: 1)
                 rightSlot
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .padding(.top, 15)
+            .padding(.top, showsSleeve ? 13 : 15)
         }
     }
 
-    private func centerStack(items: [AmbientTimelineItem]) -> some View {
+    private func shouldShowDaySleeve(dayMoments: [AmbientTimelineMoment]) -> Bool {
+        guard filter == .all, !isSearching, store.config.ambientAlbumArtEnabled else { return false }
+        guard !dayMoments.isEmpty else { return false }
+        return activeDayCoverImage != nil || LocalImageGenerator.isCached || store.ambientPreview?.coverImageURL != nil
+    }
+
+    private func centerStack(
+        items: [AmbientTimelineItem],
+        dayMoments: [AmbientTimelineMoment],
+        showsSleeve: Bool,
+        reserve: CGFloat
+    ) -> some View {
         let showsSaved = filter == .saved
-        return VStack(spacing: 2) {
-            Text(showsSaved ? "Saved" : dayKicker(selectedDay))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(showsSaved || calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
-            HStack(spacing: 4) {
-                if !showsSaved {
-                    dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
+        let fallbackGradient = dayFallbackGradient(items: items, dayMoments: dayMoments)
+        let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
+        let dayLabel = AmbientFormat.monthDay.string(from: selectedDay)
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+
+        return Group {
+            if showsSleeve && !showsSaved {
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
+
+                        Button {
+                            showDayCoverPopover.toggle()
+                        } label: {
+                            FramelessAlbumSleeve(
+                                image: activeDayCoverImage,
+                                palette: activeDayPalette,
+                                fallbackColors: fallbackGradient,
+                                size: 48,
+                                cornerRadius: 7,
+                                glowStyle: .ambientSmall,
+                                isGenerating: isGeneratingDayCover,
+                                imageRevision: dayCoverRevision
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open \(dayLabel) cover")
+                        .accessibilityLabel("Open \(dayLabel) cover")
+                        .popover(isPresented: $showDayCoverPopover, arrowEdge: .bottom) {
+                            CoverArtPopover(
+                                image: activeDayCoverImage,
+                                fallbackColors: fallbackGradient,
+                                captionLine: activeDayCaptionLine.isEmpty
+                                    ? dayFallbackBrief(items: items, dayMoments: dayMoments).line
+                                    : activeDayCaptionLine,
+                                accentColor: dayAccent,
+                                suggestedSaveName: "yap-day-\(dayID).png",
+                                versions: dayCoverManifest?.versions ?? [],
+                                activeVersion: dayCoverManifest?.activeVersion,
+                                versionDirectory: LocalImageGenerator.ambientCoversDirectory,
+                                isRegenerating: isGeneratingDayCover,
+                                canRegenerate: LocalImageGenerator.isCached && store.ambientPreview == nil,
+                                onSelectVersion: { entry in
+                                    selectDayCoverVersion(entry, dayKey: dayID)
+                                },
+                                onRegenerate: {
+                                    regenerateDayCoverManually(items: items, dayMoments: dayMoments)
+                                }
+                            )
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(dayKicker(selectedDay))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
+                            Text(dayLabel)
+                                .font(.system(size: 17, weight: .semibold))
+                                .tracking(-0.17)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .padding(.leading, 4)
+
+                        dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
+                    }
+
+                    Text(statsLine(AmbientTimelineStore.stats(for: items)))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: reserve - 8)
                 }
-                Text(showsSaved ? "\(savedCount) saved" : AmbientFormat.monthDay.string(from: selectedDay))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize()
-                if !showsSaved {
-                    dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
+            } else {
+                VStack(spacing: 2) {
+                    Text(showsSaved ? "Saved" : dayKicker(selectedDay))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(showsSaved || calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
+                    HStack(spacing: 4) {
+                        if !showsSaved {
+                            dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
+                        }
+                        Text(showsSaved ? "\(savedCount) saved" : dayLabel)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize()
+                        if !showsSaved {
+                            dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
+                        }
+                    }
+                    .frame(height: 24)
+                    Text(showsSaved ? savedStatsLine : statsLine(AmbientTimelineStore.stats(for: items)))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: reserve - 8)
                 }
             }
-            .frame(height: 24)
-            Text(showsSaved ? savedStatsLine : statsLine(AmbientTimelineStore.stats(for: items)))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: Self.centerReserve - 8)
         }
         .accessibilityElement(children: .contain)
     }
@@ -451,45 +559,312 @@ struct AmbientTimelineView: View {
     private var previousDay: Date? { days.first { $0 < selectedDay } }
     private var nextDay: Date? { days.last { $0 > selectedDay } }
 
-    @ViewBuilder
-    private func dayAlbumArtHeader(items: [AmbientTimelineItem]) -> some View {
-        let titles: [String] = items.compactMap { item in
-            switch item {
-            case .moment(let m): return m.record.title
-            case .meeting(let r): return r.title
-            default: return nil
-            }
-        }
-        let previews: [String] = items.compactMap { item in
-            if case .moment(let m) = item, !m.record.previewText.isEmpty {
-                return String(m.record.previewText.prefix(120))
-            }
+    // MARK: - Ambient Day Cover Evolution (Today Only, Debounced, Max 4 Versions, Midnight Freeze)
+
+    private func dayMomentsForCover(from items: [AmbientTimelineItem]) -> [AmbientTimelineMoment] {
+        items.compactMap {
+            if case .moment(let m) = $0 { return m }
             return nil
         }
-        if !titles.isEmpty {
-            let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
-            let summary = titles.prefix(4).joined(separator: " · ")
-            let hash = Flux2PromptSanitizer.contentHash(parts: titles + previews.prefix(3))
-            let destURL = LocalImageGenerator.ambientDayCoverURL(dayKey: dayID, contentHash: hash)
-            let prompt = Flux2PromptSanitizer.promptForAmbientDay(
-                summary: summary,
-                topics: Array(titles.prefix(6)),
-                mood: nil
+    }
+
+    private func dayCoverWatchKey(dayMoments: [AmbientTimelineMoment]) -> String {
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+        let latestId = dayMoments.first?.id ?? "none"
+        return "\(dayID)|\(dayMoments.count)|\(latestId)|\(snap.isCapturing)|\(snap.pendingSlicesCount)|\(store.config.ambientAlbumArtEnabled)"
+    }
+
+    private func dayArtInput(
+        items: [AmbientTimelineItem],
+        dayMoments: [AmbientTimelineMoment],
+        previousBrief: CoverArtBrief?
+    ) -> CoverArtInput {
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+        let topics: [String] = dayMoments.prefix(5).compactMap { m in
+            let t = m.record.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !t.hasPrefix("Ambient — ") { return t }
+            let preview = m.record.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return preview.isEmpty ? nil : String(preview.prefix(48))
+        }
+        let totalDuration = dayMoments.reduce(0.0) { $0 + $1.durationSeconds }
+        let totalWords = dayMoments.reduce(0) { $0 + $1.record.wordCount }
+        let speakerSet = Set(dayMoments.flatMap(\.record.speakerNames))
+        var moodCounts: [String: Double] = [:]
+        for m in dayMoments {
+            if let doc = docs[m.id], let dom = AmbientTimelineStore.dominantExpressiveMood(in: doc.segments) {
+                moodCounts[dom.label.lowercased(), default: 0] += 1
+            }
+        }
+        if moodCounts.isEmpty {
+            moodCounts = dayMoments.count >= 6 ? ["social": 0.6, "warm": 0.4] : ["calm": 1.0]
+        } else {
+            let sum = max(1.0, moodCounts.values.reduce(0, +))
+            for k in moodCounts.keys { moodCounts[k] = (moodCounts[k] ?? 0) / sum }
+        }
+        let refTime = dayMoments.first?.start ?? Date()
+        return CoverArtInput(
+            kind: .day,
+            id: "day-\(dayID)",
+            title: AmbientFormat.monthDay.string(from: selectedDay),
+            localTime: CoverArtInput.localTimeString(from: refTime, calendar: calendar),
+            durationSeconds: totalDuration,
+            speakers: max(1, speakerSet.count),
+            words: totalWords,
+            mood: moodCounts,
+            topics: topics.isEmpty ? [AmbientFormat.monthDay.string(from: selectedDay)] : topics,
+            recent: RecentCoverHistory.shared.recent(),
+            previousBrief: previousBrief
+        )
+    }
+
+    private func dayFallbackBrief(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> CoverArtBrief {
+        CoverArtDirector.fallbackBrief(for: dayArtInput(items: items, dayMoments: dayMoments, previousBrief: nil))
+    }
+
+    private func dayFallbackGradient(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> (Color, Color) {
+        CoverFallbackGradient.colors(forBrief: dayFallbackBrief(items: items, dayMoments: dayMoments))
+    }
+
+    @MainActor
+    private func pushWindowBackdrop() {
+        let shouldShow = filter == .all
+            && !isSearching
+            && store.config.ambientAlbumArtEnabled
+            && (activeDayCoverPath != nil || activeDayPalette != nil)
+        let next: WindowCoverBackdrop? = shouldShow
+            ? WindowCoverBackdrop(
+                imagePath: activeDayCoverPath,
+                palette: activeDayPalette,
+                height: 176,
+                opacity: 0.52,
+                revision: dayCoverRevision
             )
-            let seed = Flux2PromptSanitizer.stableSeed(from: ["ambient-day", dayID, hash])
-            AmbientDayAlbumHeaderCard(
-                dayTitle: AmbientFormat.monthDay.string(from: selectedDay),
-                subtitle: summary,
-                destinationURL: destURL,
-                prompt: prompt,
-                seed: seed,
-                enabled: store.config.ambientAlbumArtEnabled,
-                onPaletteResolved: { resolved in
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        activeDayPalette = resolved
-                    }
+            : nil
+        if store.ambientCoverBackdrop != next {
+            store.ambientCoverBackdrop = next
+        }
+    }
+
+    @MainActor
+    private func applyDayCover(url: URL, caption: String, manifest: AmbientDayCoverManifest?) {
+        let dur = reduceMotion ? 0.2 : 0.6
+        let loadedImage = LocalImageGenerator.loadCachedImage(at: url)
+        let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: url)
+        withAnimation(.easeInOut(duration: dur)) {
+            activeDayCoverImage = loadedImage
+            activeDayCoverPath = loadedImage != nil ? url.standardizedFileURL.path : nil
+            activeDayPalette = loadedPalette
+            activeDayCaptionLine = caption
+            dayCoverManifest = manifest
+            dayCoverRevision &+= 1
+        }
+        pushWindowBackdrop()
+    }
+
+    @MainActor
+    private func selectDayCoverVersion(_ entry: CoverVersionEntry, dayKey: String) {
+        var manifest = dayCoverManifest ?? AmbientDayCoverEvolution.loadManifest(
+            dayKey: dayKey,
+            todayKey: LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
+        )
+        manifest.activeVersion = entry.version
+        AmbientDayCoverEvolution.saveManifest(manifest)
+        let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
+        applyDayCover(url: url, caption: entry.line, manifest: manifest)
+    }
+
+    @MainActor
+    private func syncAndEvolveDayCover(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) async {
+        // Preview mode uses injected deterministic artwork without touching disk or MLX.
+        if let previewURL = store.ambientPreview?.coverImageURL {
+            applyDayCover(
+                url: previewURL,
+                caption: store.ambientPreview?.coverCaptionLine ?? "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social.",
+                manifest: nil
+            )
+            return
+        }
+
+        guard store.config.ambientAlbumArtEnabled else {
+            activeDayCoverImage = nil
+            activeDayCoverPath = nil
+            activeDayPalette = nil
+            dayCoverManifest = nil
+            pushWindowBackdrop()
+            return
+        }
+
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+        let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
+        var manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID)
+
+        if let current = manifest.currentEntry {
+            let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(current.fileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                if activeDayCoverPath != url.standardizedFileURL.path {
+                    applyDayCover(url: url, caption: current.line, manifest: manifest)
+                } else {
+                    dayCoverManifest = manifest
                 }
+            }
+        } else {
+            let dur = reduceMotion ? 0.2 : 0.4
+            withAnimation(.easeInOut(duration: dur)) {
+                activeDayCoverImage = nil
+                activeDayCoverPath = nil
+                activeDayPalette = nil
+                activeDayCaptionLine = ""
+                dayCoverManifest = manifest
+            }
+            pushWindowBackdrop()
+        }
+
+        guard LocalImageGenerator.isCached, !dayMoments.isEmpty else { return }
+        let isToday = calendar.isDateInToday(selectedDay)
+
+        // Past days freeze at local midnight (only show existing frozen cover, never auto-evolve).
+        guard isToday && !manifest.isFrozen else { return }
+
+        // Debounce loop: waits cleanly for quiet speech (90s), hotkey cooldown (10s),
+        // pendingSlicesCount == 0, and 10 min run cooldown; never preempts dictation.
+        while !Task.isCancelled {
+            let now = Date()
+            let latestMomentEnd = dayMoments.map(\.end).max() ?? .distantPast
+            let speechRef = max(lastObservedSpeechEndedAt, max(snap.lastSealedAt ?? .distantPast, latestMomentEnd))
+            let ctx = AmbientDayCoverEvolution.DebounceContext(
+                now: now,
+                isToday: calendar.isDateInToday(selectedDay),
+                momentCount: dayMoments.count,
+                latestMomentId: dayMoments.first?.id,
+                secondsSinceLastSpeech: max(0, now.timeIntervalSince(speechRef)),
+                isCurrentlySpeaking: snap.isCapturing,
+                secondsSinceLastDictationHotkey: LocalImageGenerator.secondsSinceLastDictationHotkey(now: now),
+                isDictationHotkeyHeld: LocalImageGenerator.isDictationHotkeyCurrentlyHeld,
+                isRecordingOrDictating: LocalImageGenerator.isRecordingOrDictating(),
+                pendingSlicesCount: snap.pendingSlicesCount
             )
+            let decision = AmbientDayCoverEvolution.evaluateDebounce(manifest: manifest, context: ctx)
+            switch decision {
+            case .eligible:
+                await runDayEvolutionStep(
+                    manifest: manifest,
+                    items: items,
+                    dayMoments: dayMoments,
+                    forceRegenerate: false
+                )
+                return
+            case .deferredSpeechQuietWindow(let rem),
+                 .deferredDictationCooldown(let rem),
+                 .deferredRunCooldown(let rem):
+                let sleepSecs = max(1.0, min(rem + 1.0, 60.0))
+                try? await Task.sleep(for: .seconds(sleepSecs))
+                // Reload manifest in case another trigger updated it while waiting.
+                manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: LocalImageGenerator.dayKey(for: Date(), calendar: calendar))
+            case .deferredSpeechActive, .deferredDictationActive, .deferredPendingSlices:
+                // Will re-trigger automatically when snap.isCapturing / pendingSlicesCount changes.
+                try? await Task.sleep(for: .seconds(15))
+            case .frozenPastDay, .noMoments, .notStale:
+                return
+            }
+        }
+    }
+
+    @MainActor
+    private func regenerateDayCoverManually(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) {
+        guard !isGeneratingDayCover, LocalImageGenerator.isCached else { return }
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+        let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
+        let manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID)
+        Task {
+            await runDayEvolutionStep(
+                manifest: manifest,
+                items: items,
+                dayMoments: dayMoments,
+                forceRegenerate: true
+            )
+        }
+    }
+
+    @MainActor
+    private func runDayEvolutionStep(
+        manifest initialManifest: AmbientDayCoverManifest,
+        items: [AmbientTimelineItem],
+        dayMoments: [AmbientTimelineMoment],
+        forceRegenerate: Bool
+    ) async {
+        guard !isGeneratingDayCover else { return }
+        isGeneratingDayCover = true
+        defer { isGeneratingDayCover = false }
+
+        var manifest = initialManifest
+        let dayID = manifest.dayKey
+        let input = dayArtInput(
+            items: items,
+            dayMoments: dayMoments,
+            previousBrief: forceRegenerate ? nil : manifest.lastBrief
+        )
+        let brief = await CoverArtDirector.direct(input: input)
+        if Task.isCancelled { return }
+
+        // Cheap LLM keep decision: skip the 12s image render if the day hasn't shifted.
+        if !forceRegenerate && brief.change == .keep && !manifest.versions.isEmpty {
+            AmbientDayCoverEvolution.recordKeepDecision(
+                momentCount: dayMoments.count,
+                latestMomentId: dayMoments.first?.id,
+                now: Date(),
+                in: &manifest
+            )
+            AmbientDayCoverEvolution.saveManifest(manifest)
+            dayCoverManifest = manifest
+            return
+        }
+
+        let nextVersion = (manifest.versions.map(\.version).max() ?? 0) + 1
+        let destURL = AmbientDayCoverEvolution.versionImageURL(dayKey: dayID, version: nextVersion)
+        let seed = forceRegenerate
+            ? UInt64.random(in: 1...UInt64(UInt32.max))
+            : Flux2PromptSanitizer.stableSeed(from: ["ambient-day", LocalImageGenerator.coverCacheVersion, dayID, "v\(nextVersion)"])
+
+        do {
+            _ = try await LocalImageGenerator.shared.generateCoverWithQA(
+                brief: brief,
+                destinationURL: destURL,
+                seed: seed,
+                forceRegenerate: true,
+                backgroundCover: !forceRegenerate,
+                version: nextVersion,
+                recordHistory: true
+            )
+            if Task.isCancelled { return }
+            let now = Date()
+            let palette = CoverColorPalette.loadOrExtract(forImageAt: destURL)
+            let entry = CoverVersionEntry(
+                version: nextVersion,
+                fileName: destURL.lastPathComponent,
+                line: brief.line,
+                motifKey: brief.motifKey,
+                dominantHue: palette?.dominantHueDegrees ?? brief.dominantHue,
+                momentCount: dayMoments.count,
+                updatedAt: now
+            )
+            let pruned = AmbientDayCoverEvolution.recordVersion(
+                entry,
+                brief: brief,
+                momentCount: dayMoments.count,
+                latestMomentId: dayMoments.first?.id,
+                now: now,
+                in: &manifest
+            )
+            AmbientDayCoverEvolution.saveManifest(manifest)
+            for oldName in pruned {
+                let oldURL = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(oldName)
+                try? FileManager.default.removeItem(at: oldURL)
+                try? FileManager.default.removeItem(at: CoverColorPalette.sidecarURL(for: oldURL))
+                try? FileManager.default.removeItem(at: CoverImageMetadata.sidecarURL(for: oldURL))
+            }
+            applyDayCover(url: destURL, caption: brief.line, manifest: manifest)
+        } catch {
+            // Keep the old cover calmly on deferral/error; will retry on the next quiet tick.
         }
     }
 

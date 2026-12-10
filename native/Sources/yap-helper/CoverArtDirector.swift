@@ -1,0 +1,1111 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+// MARK: - Dynamic Content / Mood Art Director (Fable 5.2 Spec)
+
+enum CoverArtKind: String, Codable, Sendable {
+    case meeting
+    case day
+    case persona
+}
+
+struct RecentCoverMotif: Codable, Equatable, Sendable {
+    let motif: String
+    let hue: Double
+}
+
+struct CoverArtInput: Codable, Equatable, Sendable {
+    let kind: CoverArtKind
+    let id: String
+    let title: String
+    /// Local wall-clock time as `"HH:mm"`.
+    let localTime: String
+    let durationSeconds: Double
+    let speakers: Int
+    let words: Int
+    /// Normalized mood breakdown (e.g. `["calm": 0.71, "focused": 0.22]`).
+    let mood: [String: Double]
+    /// 3–5 concise noun phrases distilled from summary / transcript.
+    let topics: [String]
+    /// Up to 6 most recent covers for motif and >=40° neighbour hue avoidance.
+    let recent: [RecentCoverMotif]
+    /// For ambient day covers: previous brief so the LLM can decide `keep` vs `repaint`
+    /// and preserve the day's core motif while evolving palette/density/time-of-day.
+    var previousBrief: CoverArtBrief? = nil
+
+    var localHour: Int {
+        let parts = localTime.split(separator: ":")
+        if let first = parts.first, let h = Int(first), (0..<24).contains(h) {
+            return h
+        }
+        return Calendar.current.component(.hour, from: Date())
+    }
+
+    static func localTimeString(from date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", comps.hour ?? 12, comps.minute ?? 0)
+    }
+}
+
+struct CoverArtBrief: Codable, Equatable, Sendable {
+    enum ChangeDecision: String, Codable, Sendable {
+        case keep
+        case repaint
+    }
+
+    let change: ChangeDecision
+    let subject: String
+    let light: String
+    let palette: [String]
+    let texture: String
+    let line: String
+    let motifKey: String
+    let dominantHue: Double
+
+    /// Deterministic non-human FLUX.2-Klein prompt built from the structured brief.
+    /// Bans `"album cover"`, `"vinyl cover"`, `"still life"`, `"studio"`, and `"street"`
+    /// so FLUX.2-Klein always renders a full-bleed dark edge-to-edge photograph with zero humans.
+    func buildFluxPrompt(correctiveClause: String? = nil) -> String {
+        let cleanTexture = Flux2PromptSanitizer.stripBannedFraming(texture)
+        let cleanSubject = Flux2PromptSanitizer.stripBannedFraming(subject)
+        let cleanLight = Flux2PromptSanitizer.stripBannedFraming(light)
+        let cleanPalette = palette
+            .map { Flux2PromptSanitizer.stripBannedFraming($0) }
+            .filter { !$0.isEmpty && !CoverArtDirector.isDisallowedNeutralColor($0) }
+        let paletteJoined = cleanPalette.isEmpty
+            ? "deep sapphire, cyan and warm amber"
+            : Self.joinPalette(cleanPalette)
+
+        var body =
+            "\(cleanTexture.isEmpty ? "Extreme close-up macro" : cleanTexture) photograph of \(cleanSubject.isEmpty ? "overlapping sapphire glass lenses" : cleanSubject), "
+            + "\(cleanLight.isEmpty ? "a single warm grazing beam in deep shadow" : cleanLight), "
+            + "\(paletteJoined) on a dark ground, rich saturated colour, high detail. "
+            + "The scene fills the entire square frame edge to edge with no border, no frame, no vignette, no text, no lettering, no people."
+        if let correctiveClause, !correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body += " \(correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines))."
+        }
+        return Flux2PromptSanitizer.sanitize(body)
+    }
+
+    private static func joinPalette(_ colors: [String]) -> String {
+        switch colors.count {
+        case 0: return "deep sapphire and amber"
+        case 1: return colors[0]
+        case 2: return "\(colors[0]) and \(colors[1])"
+        default: return colors.dropLast().joined(separator: ", ") + " and " + (colors.last ?? "")
+        }
+    }
+}
+
+/// Persistent sidecar metadata stored next to a generated cover PNG (`cover-v2-meta.json` or `<stem>-meta.json`).
+struct CoverImageMetadata: Codable, Equatable, Sendable {
+    let line: String
+    let motifKey: String
+    let dominantHue: Double
+    let paletteNames: [String]
+    let updatedAt: Date
+    var version: Int = 1
+
+    static func sidecarURL(for imageURL: URL) -> URL {
+        let stem = imageURL.deletingPathExtension().lastPathComponent
+        return imageURL.deletingLastPathComponent().appendingPathComponent("\(stem)-meta.json")
+    }
+
+    static func load(forImageAt imageURL: URL) -> CoverImageMetadata? {
+        guard let data = try? Data(contentsOf: sidecarURL(for: imageURL)) else { return nil }
+        return try? JSONDecoder().decode(CoverImageMetadata.self, from: data)
+    }
+
+    static func save(_ meta: CoverImageMetadata, forImageAt imageURL: URL) {
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        try? FileManager.default.createDirectory(
+            at: imageURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: sidecarURL(for: imageURL), options: .atomic)
+    }
+}
+
+// MARK: - Recent Cover History (Last-6 Motif & >=40° Neighbour Hue Separation)
+
+final class RecentCoverHistory: @unchecked Sendable {
+    static let shared = RecentCoverHistory()
+    static let maxTrackedMotifs = 6
+    static let minimumAdjacentHueSeparationDegrees: Double = 40.0
+
+    private let lock = NSLock()
+    private let fileURL: URL
+    private var entries: [RecentCoverMotif]
+
+    init(fileURL: URL? = nil) {
+        let resolved = fileURL ?? LocalImageGenerator.ambientCoversDirectory
+            .deletingLastPathComponent()
+            .appendingPathComponent("recent-cover-motifs-v2.json")
+        self.fileURL = resolved
+        if let data = try? Data(contentsOf: resolved),
+           let decoded = try? JSONDecoder().decode([RecentCoverMotif].self, from: data)
+        {
+            self.entries = Array(decoded.prefix(Self.maxTrackedMotifs))
+        } else {
+            self.entries = []
+        }
+    }
+
+    func recent(limit: Int = RecentCoverHistory.maxTrackedMotifs) -> [RecentCoverMotif] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(entries.prefix(limit))
+    }
+
+    func record(motif: String, hue: Double) {
+        let trimmed = motif.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return }
+        let normalizedHue = ((hue.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
+        lock.lock()
+        entries.removeAll { $0.motif == trimmed }
+        entries.insert(RecentCoverMotif(motif: trimmed, hue: normalizedHue), at: 0)
+        if entries.count > Self.maxTrackedMotifs {
+            entries = Array(entries.prefix(Self.maxTrackedMotifs))
+        }
+        let snapshot = entries
+        lock.unlock()
+
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+}
+
+// MARK: - CoverArtDirector (LLM JSON + 14-Motif Diverse Fallback)
+
+enum CoverArtDirector {
+    typealias Completer = @Sendable (_ messages: [[String: String]]) async -> String?
+
+    /// Hue map for translating named art-direction palette hues into degrees `[0, 360)` and rich sRGB swatches.
+    struct NamedHue: Sendable {
+        let name: String
+        let hue: Double
+        let rgb: CoverColorPalette.RGBColor
+    }
+
+    static let namedHues: [NamedHue] = [
+        NamedHue(name: "crimson", hue: 348, rgb: .init(r: 0.85, g: 0.14, b: 0.28)),
+        NamedHue(name: "ruby", hue: 344, rgb: .init(r: 0.80, g: 0.11, b: 0.30)),
+        NamedHue(name: "rose", hue: 336, rgb: .init(r: 0.88, g: 0.26, b: 0.48)),
+        NamedHue(name: "magenta", hue: 322, rgb: .init(r: 0.90, g: 0.18, b: 0.62)),
+        NamedHue(name: "fuchsia", hue: 312, rgb: .init(r: 0.84, g: 0.20, b: 0.72)),
+        NamedHue(name: "plum", hue: 298, rgb: .init(r: 0.56, g: 0.16, b: 0.54)),
+        NamedHue(name: "violet", hue: 276, rgb: .init(r: 0.52, g: 0.24, b: 0.86)),
+        NamedHue(name: "amethyst", hue: 272, rgb: .init(r: 0.56, g: 0.28, b: 0.84)),
+        NamedHue(name: "indigo", hue: 242, rgb: .init(r: 0.22, g: 0.24, b: 0.74)),
+        NamedHue(name: "cobalt", hue: 222, rgb: .init(r: 0.14, g: 0.36, b: 0.86)),
+        NamedHue(name: "sapphire", hue: 216, rgb: .init(r: 0.11, g: 0.34, b: 0.80)),
+        NamedHue(name: "cerulean", hue: 204, rgb: .init(r: 0.12, g: 0.52, b: 0.86)),
+        NamedHue(name: "cyan", hue: 190, rgb: .init(r: 0.14, g: 0.76, b: 0.88)),
+        NamedHue(name: "turquoise", hue: 176, rgb: .init(r: 0.12, g: 0.74, b: 0.68)),
+        NamedHue(name: "teal", hue: 174, rgb: .init(r: 0.08, g: 0.62, b: 0.58)),
+        NamedHue(name: "jade", hue: 154, rgb: .init(r: 0.10, g: 0.72, b: 0.44)),
+        NamedHue(name: "emerald", hue: 146, rgb: .init(r: 0.08, g: 0.68, b: 0.36)),
+        NamedHue(name: "chartreuse", hue: 86, rgb: .init(r: 0.64, g: 0.78, b: 0.14)),
+        NamedHue(name: "gold", hue: 46, rgb: .init(r: 0.92, g: 0.72, b: 0.20)),
+        NamedHue(name: "marigold", hue: 42, rgb: .init(r: 0.94, g: 0.64, b: 0.14)),
+        NamedHue(name: "saffron", hue: 40, rgb: .init(r: 0.93, g: 0.62, b: 0.16)),
+        NamedHue(name: "amber", hue: 36, rgb: .init(r: 0.92, g: 0.54, b: 0.14)),
+        NamedHue(name: "ochre", hue: 32, rgb: .init(r: 0.82, g: 0.48, b: 0.16)),
+        NamedHue(name: "copper", hue: 24, rgb: .init(r: 0.84, g: 0.42, b: 0.18)),
+        NamedHue(name: "brass", hue: 44, rgb: .init(r: 0.78, g: 0.62, b: 0.22)),
+        NamedHue(name: "ember", hue: 16, rgb: .init(r: 0.90, g: 0.32, b: 0.14)),
+        NamedHue(name: "vermilion", hue: 12, rgb: .init(r: 0.92, g: 0.28, b: 0.16)),
+        NamedHue(name: "coral", hue: 8, rgb: .init(r: 0.94, g: 0.36, b: 0.30)),
+        NamedHue(name: "scarlet", hue: 4, rgb: .init(r: 0.88, g: 0.18, b: 0.16)),
+        NamedHue(name: "blue", hue: 218, rgb: .init(r: 0.16, g: 0.40, b: 0.86)),
+        NamedHue(name: "green", hue: 145, rgb: .init(r: 0.10, g: 0.66, b: 0.36)),
+        NamedHue(name: "red", hue: 356, rgb: .init(r: 0.86, g: 0.18, b: 0.22)),
+        NamedHue(name: "orange", hue: 24, rgb: .init(r: 0.92, g: 0.46, b: 0.14)),
+        NamedHue(name: "purple", hue: 278, rgb: .init(r: 0.56, g: 0.24, b: 0.82)),
+        NamedHue(name: "pink", hue: 332, rgb: .init(r: 0.92, g: 0.30, b: 0.58)),
+    ]
+
+    private static let disallowedNeutralColorWords: Set<String> = [
+        "beige", "grey", "gray", "white", "ivory", "cream", "tan", "taupe",
+        "sand", "ecru", "off-white", "eggshell", "linen", "chalk", "alabaster", "khaki",
+    ]
+
+    static func isDisallowedNeutralColor(_ token: String) -> Bool {
+        let lower = token.lowercased()
+        return disallowedNeutralColorWords.contains { lower.contains($0) }
+    }
+
+    static func hueDegrees(forColorName name: String) -> Double {
+        let lower = name.lowercased()
+        for entry in namedHues where lower.contains(entry.name) {
+            return entry.hue
+        }
+        return 216.0
+    }
+
+    static func rgb(forColorName name: String) -> CoverColorPalette.RGBColor {
+        let lower = name.lowercased()
+        for entry in namedHues where lower.contains(entry.name) {
+            return entry.rgb
+        }
+        return CoverColorPalette.RGBColor(r: 0.14, g: 0.36, b: 0.84)
+    }
+
+    // MARK: - 14 Diverse Full-Bleed Dark Fallback Motifs (Zero Beige / Zero Slabs / Zero Humans)
+
+    struct MotifTemplate: Sendable {
+        let key: String
+        let subject: String
+        let denseSubject: String
+        let palette: [String]
+        let hue: Double
+        let keywords: [String]
+        let lineTemplate: String
+    }
+
+    static let motifCatalog: [MotifTemplate] = [
+        MotifTemplate(
+            key: "optical-lenses",
+            subject: "overlapping sapphire-blue and cyan glass camera lens elements with concentric rings and bright caustic arcs",
+            denseSubject: "a deep dense stack of overlapping sapphire-blue and cyan optical glass lenses with intricate concentric caustic arcs",
+            palette: ["sapphire", "cyan", "warm amber"],
+            hue: 216,
+            keywords: ["visibility", "see", "view", "ui", "ux", "focus", "lens", "search", "inspect", "clarity", "preview", "camera", "display"],
+            lineTemplate: "A crisp look through layered glass into what matters."
+        ),
+        MotifTemplate(
+            key: "tape-reels-haze",
+            subject: "brushed brass magnetic tape reels and glowing amber VU meter glass on a dark console through thick haze",
+            denseSubject: "dense racks of brushed brass tape reels, glowing ember VU needles and warm copper switches in thick midnight haze",
+            palette: ["ember orange", "burnt crimson", "brushed brass"],
+            hue: 20,
+            keywords: ["demo", "script", "rehearse", "audio", "voice", "mic", "record", "podcast", "music", "sound", "broadcast", "pitch", "live"],
+            lineTemplate: "Warm tungsten haze and live rehearsal energy."
+        ),
+        MotifTemplate(
+            key: "obsidian-circuitry",
+            subject: "luminous traces of deep emerald green and molten gold light flowing like circuitry through etched ridges of wet volcanic obsidian",
+            denseSubject: "an intricate dense network of glowing emerald and molten gold light traces threading across wet dark volcanic obsidian ridges",
+            palette: ["deep emerald", "molten gold", "jade"],
+            hue: 146,
+            keywords: ["model", "architecture", "security", "backend", "infra", "database", "system", "engine", "chip", "swift", "mlx", "code", "performance", "debug", "api", "memory"],
+            lineTemplate: "Fine luminous structure etched into dark volcanic stone."
+        ),
+        MotifTemplate(
+            key: "translucent-layers",
+            subject: "overlapping translucent sheets of coloured tracing paper and acetate glowing like stained glass with diagonal shadow edges",
+            denseSubject: "many richly layered overlapping translucent sheets of coral, teal and saffron acetate glowing like dark stained glass",
+            palette: ["coral", "teal", "saffron"],
+            hue: 10,
+            keywords: ["notes", "update", "doc", "docs", "write", "plan", "roadmap", "release", "launch", "shipping", "product", "design", "layout", "spec", "draft"],
+            lineTemplate: "Layered notes catching one sharp afternoon beam."
+        ),
+        MotifTemplate(
+            key: "wet-glass-bokeh",
+            subject: "rain-covered dark glass filled with large glowing out-of-focus neon bokeh orbs and catching water droplets",
+            denseSubject: "rain-streaked dark window glass packed edge to edge with vivid glowing magenta, cobalt and gold neon bokeh orbs",
+            palette: ["hot magenta", "cobalt blue", "warm gold"],
+            hue: 322,
+            keywords: ["social", "party", "cosplay", "dinner", "evening", "weekend", "friends", "travel", "trip", "accent", "fun", "playful", "chat", "laugh"],
+            lineTemplate: "Warm neon glow refracted across rain-streaked glass."
+        ),
+        MotifTemplate(
+            key: "indigo-light-streaks",
+            subject: "fast razor-sharp parallel streaks of crimson and amber light racing diagonally through dark indigo smoke and smoked glass",
+            denseSubject: "dense ribbons of fast razor-sharp crimson and amber light racing through swirling dark indigo smoke and smoked glass",
+            palette: ["crimson", "amber", "deep indigo"],
+            hue: 348,
+            keywords: ["rapid", "fast", "speed", "latency", "sprint", "directive", "urgent", "intense", "deadline", "bold", "electric", "kinetic", "race"],
+            lineTemplate: "Fast, razor-sharp momentum held in calm dark composure."
+        ),
+        MotifTemplate(
+            key: "sea-glass-tide",
+            subject: "submerged bioluminescent cyan sea glass and liquid caustic ripples suspended over dark midnight basalt",
+            denseSubject: "thousands of shimmering bioluminescent cyan and cerulean ripples refracting across dark wet sea glass",
+            palette: ["bioluminescent cyan", "cerulean", "teal"],
+            hue: 190,
+            keywords: ["calm", "quiet", "reflect", "morning", "flow", "steady", "gentle", "sync", "check-in", "retro", "water", "ocean", "walk"],
+            lineTemplate: "Steady caustic ripples moving across dark midnight water."
+        ),
+        MotifTemplate(
+            key: "amethyst-caustics",
+            subject: "refracted amethyst violet and electric magenta light caustics sweeping across dark faceted smoked quartz crystal",
+            denseSubject: "dense geometric facets of dark smoked quartz radiating layered amethyst violet and magenta caustic bands",
+            palette: ["amethyst violet", "electric magenta", "cobalt"],
+            hue: 276,
+            keywords: ["strategy", "vision", "idea", "brainstorm", "creative", "brand", "story", "art", "color", "theme", "concept", "vibe"],
+            lineTemplate: "Refracted violet caustics splitting through smoked crystal."
+        ),
+        MotifTemplate(
+            key: "copper-basalt-pool",
+            subject: "concentric ripples of molten copper and warm gold light shimmering across a dark wet basalt water pool",
+            denseSubject: "layered concentric rings of glowing molten copper and ochre reflections across dark rippling volcanic basalt",
+            palette: ["molten copper", "warm ochre", "midnight cobalt"],
+            hue: 30,
+            keywords: ["finance", "budget", "pricing", "metrics", "growth", "revenue", "sales", "customer", "board", "quarterly", "cost", "billing"],
+            lineTemplate: "Warm copper light rippling steadily over dark stone."
+        ),
+        MotifTemplate(
+            key: "diffraction-prism",
+            subject: "sharp spectral diffraction bands of ultraviolet indigo, turquoise and rose light splitting inside dark optical glass",
+            denseSubject: "rich overlapping spectral diffraction fringes of indigo, turquoise and rose glowing through dark precision optics",
+            palette: ["ultraviolet indigo", "turquoise", "rose"],
+            hue: 248,
+            keywords: ["research", "eval", "experiment", "benchmark", "test", "testing", "science", "data", "analysis", "study", "compare", "ab"],
+            lineTemplate: "Clean spectral diffraction across dark optical glass."
+        ),
+        MotifTemplate(
+            key: "titanium-fins",
+            subject: "precision milled dark anodized titanium heat-sink fins glowing with grazing iridescent peacock-teal edge reflections",
+            denseSubject: "tightly spaced dark anodized titanium architectural fins catching iridescent peacock-teal and emerald rim light",
+            palette: ["peacock teal", "emerald", "deep sapphire"],
+            hue: 170,
+            keywords: ["hardware", "device", "mac", "metal", "gpu", "ane", "coreml", "build", "compile", "deploy", "ops", "pipeline", "tool"],
+            lineTemplate: "Precision dark metal ridges lit along a crisp teal edge."
+        ),
+        MotifTemplate(
+            key: "stained-water-glass",
+            subject: "rippled midnight water catching luminous reflections of marigold gold, cobalt blue and vermilion stained glass",
+            denseSubject: "richly tiled ripples of marigold gold, cobalt and vermilion stained-glass reflections filling dark water",
+            palette: ["marigold gold", "cobalt blue", "vermilion"],
+            hue: 46,
+            keywords: ["culture", "community", "hiring", "onboarding", "welcome", "collab", "workshop", "celebrate", "all-hands", "showcase"],
+            lineTemplate: "Warm stained-glass colour shimmering across dark water."
+        ),
+        MotifTemplate(
+            key: "aurora-quartz",
+            subject: "luminous curtains of electric jade and deep teal refraction suspended inside dark frosted smoky quartz",
+            denseSubject: "layered ribbons of electric jade, teal and violet aurora light refracting deep inside dark mineral quartz",
+            palette: ["electric jade", "deep teal", "violet"],
+            hue: 132,
+            keywords: ["health", "sleep", "habit", "journal", "personal", "mind", "focus", "clarity", "fresh", "reset", "ambient"],
+            lineTemplate: "Quiet jade light suspended inside dark frosted quartz."
+        ),
+        MotifTemplate(
+            key: "ferrofluid-ridges",
+            subject: "macro magnetic ferrofluid peaks gleaming with deep plum, electric fuchsia and burnt amber grazing light",
+            denseSubject: "dense sculptural ridges of glossy dark ferrofluid catching electric fuchsia and warm amber edge highlights",
+            palette: ["deep plum", "electric fuchsia", "burnt amber"],
+            hue: 304,
+            keywords: ["ai", "agent", "llm", "neural", "voiceprint", "diarize", "embedding", "signal", "wave", "fusion", "sync"],
+            lineTemplate: "Magnetic liquid ridges sculpted by bright fuchsia light."
+        ),
+    ]
+
+    // MARK: - LLM Art Direction Prompting
+
+    static func messages(for input: CoverArtInput) -> [[String: String]] {
+        let system = """
+        You are Yap's visual art director. Given metadata about a meeting, day, or voice persona, return ONLY one compact JSON object describing a dark, full-bleed, strictly non-human macro/photographic artwork.
+
+        Schema:
+        {
+          "change": "repaint",
+          "subject": "one concrete inanimate object, material, or light phenomenon drawn by metaphor from the topics",
+          "light": "lighting matching local_time (05-09 dawn + warm ray, 09-12 crisp caustics, 12-17 hard diagonal afternoon sun, 17-20 dusk neon & gold, 20-24 tungsten & neon on black, 00-05 single tungsten beam in haze)",
+          "palette": ["2 or 3 vivid saturated hues, NEVER beige, grey, white, tan, or cream"],
+          "texture": "photographic treatment matching mood (calm=long exposure, focused=crisp macro, playful/social=bokeh & density, intense=high-contrast chiaroscuro, analytical=fine branching structure)",
+          "line": "one short poetic editorial sentence (<=14 words) about the content for the cover popover"
+        }
+
+        Strict rules:
+        - ZERO humans, people, faces, hands, silhouettes, figures, crowds, pedestrians, or performers.
+        - NEVER use the words: "album cover", "vinyl cover", "still life", "studio", "street", "market", "room with furniture", "stage with performers", "beige", "grey", "white".
+        - Choose a subject metaphorically different from all items in "recent" and a primary palette hue at least 40 degrees away from the two most recent hues in "recent".
+        - For kind=="day" when previous_brief is provided: return "change": "keep" if the day's overall subject, palette, and mood have not meaningfully shifted; return "change": "repaint" (preserving the same core motif family while evolving density/light/palette) when the day has shifted.
+        - Output ONLY raw valid JSON. No markdown fences, no commentary.
+        """
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let userPayload: String
+        if let data = try? encoder.encode(input), let str = String(data: data, encoding: .utf8) {
+            userPayload = str
+        } else {
+            userPayload = "{\"kind\":\"\(input.kind.rawValue)\",\"title\":\"\(input.title)\"}"
+        }
+
+        return [
+            ["role": "system", "content": system],
+            ["role": "user", "content": userPayload],
+        ]
+    }
+
+    /// Asks the local LLM for a structured JSON brief; falls back cleanly to our 14-motif
+    /// diverse art director whenever the LLM is unavailable or returns invalid output.
+    static func direct(
+        input: CoverArtInput,
+        completer: Completer? = nil,
+        allowColdStart: Bool = false
+    ) async -> CoverArtBrief {
+        let runCompletion: Completer = completer ?? { msgs in
+            await SpeechRewriter.shared.completeArtDirection(
+                messages: msgs,
+                maxTokens: 220,
+                temperature: 0.45,
+                timeoutSeconds: 5.0,
+                allowColdStart: allowColdStart
+            )
+        }
+
+        if let raw = await runCompletion(messages(for: input)),
+           let parsed = parseBrief(fromLLMResponse: raw, input: input)
+        {
+            return parsed
+        }
+        return fallbackBrief(for: input)
+    }
+
+    /// Parses and validates the LLM JSON brief, enforcing banned-word stripping, non-beige palette,
+    /// and >=40° neighbour hue separation.
+    static func parseBrief(fromLLMResponse raw: String, input: CoverArtInput) -> CoverArtBrief? {
+        // Strip optional <think>...</think> blocks and markdown code fences.
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let thinkEnd = cleaned.range(of: "</think>", options: .caseInsensitive) {
+            cleaned = String(cleaned[thinkEnd.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let firstBrace = cleaned.firstIndex(of: "{"),
+              let lastBrace = cleaned.lastIndex(of: "}"),
+              firstBrace < lastBrace
+        else { return nil }
+
+        let jsonSlice = String(cleaned[firstBrace...lastBrace])
+        guard let data = jsonSlice.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        let changeStr = (obj["change"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "repaint"
+        let change: CoverArtBrief.ChangeDecision = (input.kind == .day && changeStr == "keep") ? .keep : .repaint
+
+        guard let rawSubject = obj["subject"] as? String else { return nil }
+        let subject = Flux2PromptSanitizer.stripBannedFraming(rawSubject)
+        guard subject.count >= 4 else { return nil }
+
+        let rawLight = (obj["light"] as? String) ?? lightingForHour(input.localHour)
+        let light = Flux2PromptSanitizer.stripBannedFraming(rawLight)
+
+        let rawTexture = (obj["texture"] as? String) ?? textureForMood(input.mood)
+        let texture = Flux2PromptSanitizer.stripBannedFraming(rawTexture)
+
+        let rawPalette = (obj["palette"] as? [String]) ?? []
+        var palette = rawPalette
+            .map { Flux2PromptSanitizer.stripBannedFraming($0) }
+            .filter { !$0.isEmpty && !isDisallowedNeutralColor($0) }
+        guard !palette.isEmpty else { return nil }
+
+        let rawLine = (obj["line"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let line = rawLine.isEmpty ? fallbackLine(for: input) : rawLine
+
+        // Enforce >=40° hue separation from the 2 adjacent recent covers.
+        var dominantHue = hueDegrees(forColorName: palette[0])
+        let adjacentHues = Array(input.recent.prefix(2)).map(\.hue)
+        if !adjacentHues.isEmpty && !meetsHueSeparation(dominantHue, from: adjacentHues) {
+            if let shifted = pickSeparatedHueName(avoiding: adjacentHues, seedKey: input.id + subject) {
+                palette[0] = shifted.name
+                dominantHue = shifted.hue
+            }
+        }
+
+        let motifKey = canonicalMotifKey(from: subject)
+        return CoverArtBrief(
+            change: change,
+            subject: subject,
+            light: light.isEmpty ? lightingForHour(input.localHour) : light,
+            palette: Array(palette.prefix(3)),
+            texture: texture.isEmpty ? textureForMood(input.mood) : texture,
+            line: line,
+            motifKey: motifKey,
+            dominantHue: dominantHue
+        )
+    }
+
+    /// Rich deterministic fallback when the local LLM isn't warm/available:
+    /// selects across 14 distinct full-bleed dark motifs while avoiding the last 6 motifs
+    /// and guaranteeing >=40° hue separation from the 2 adjacent covers.
+    static func fallbackBrief(for input: CoverArtInput) -> CoverArtBrief {
+        let recentMotifs = Set(input.recent.prefix(RecentCoverHistory.maxTrackedMotifs).map { $0.motif.lowercased() })
+        let adjacentHues = Array(input.recent.prefix(2)).map(\.hue)
+
+        // For Ambient Day evolution: if a previous brief exists, check if the day shifted meaningfully.
+        // Hold the day's core motif so one day stays recognizable as one record while light/density evolve.
+        if input.kind == .day, let prev = input.previousBrief {
+            let newLight = lightingForHour(input.localHour)
+            let newTexture = textureForMood(input.mood)
+            let shifted = (newLight != prev.light) || (newTexture != prev.texture) || (input.topics.count >= 3)
+            let chosenTemplate = motifCatalog.first(where: { $0.key == prev.motifKey })
+            let isDense = input.durationSeconds > 1800 || input.words > 3000 || input.topics.count >= 4
+            let updatedSubject = chosenTemplate.map { isDense ? $0.denseSubject : $0.subject } ?? prev.subject
+            return CoverArtBrief(
+                change: shifted ? .repaint : .keep,
+                subject: updatedSubject,
+                light: newLight,
+                palette: prev.palette,
+                texture: newTexture,
+                line: fallbackLine(for: input),
+                motifKey: prev.motifKey,
+                dominantHue: prev.dominantHue
+            )
+        }
+
+        let context = ([input.title] + input.topics + Array(input.mood.keys))
+            .joined(separator: " ")
+            .lowercased()
+        let seedHash = Flux2PromptSanitizer.stableSeed(from: [input.kind.rawValue, input.id, input.title])
+
+        func score(_ template: MotifTemplate, idx: Int) -> Double {
+            var s = 0.0
+            for kw in template.keywords where context.contains(kw) {
+                s += 10.0
+            }
+            // Deterministic tie-breaker so distinct titles with zero keyword hits spread across all 14 motifs.
+            let tieHash = Flux2PromptSanitizer.stableSeed(from: [input.id, template.key, "\(idx)"])
+            s += Double(tieHash % 997) / 1000.0
+            return s
+        }
+
+        let indexed = motifCatalog.enumerated().map { (idx: $0.offset, template: $0.element, score: score($0.element, idx: $0.offset)) }
+
+        // 1. Prefer candidates that satisfy BOTH last-6 motif avoidance AND >=40° adjacent hue separation.
+        let strictPool = indexed.filter { entry in
+            !recentMotifs.contains(entry.template.key)
+                && meetsHueSeparation(entry.template.hue, from: adjacentHues)
+        }
+        // 2. Next prefer >=40° hue separation.
+        let huePool = indexed.filter { meetsHueSeparation($0.template.hue, from: adjacentHues) }
+        // 3. Fallback: pick maximum hue distance from adjacent covers.
+        let chosen: MotifTemplate
+        if let best = strictPool.max(by: { $0.score < $1.score }) {
+            chosen = best.template
+        } else if let best = huePool.max(by: { $0.score < $1.score }) {
+            chosen = best.template
+        } else if let farthest = indexed.max(by: {
+            minHueDistance($0.template.hue, from: adjacentHues) < minHueDistance($1.template.hue, from: adjacentHues)
+        }) {
+            chosen = farthest.template
+        } else {
+            chosen = motifCatalog[Int(seedHash % UInt64(motifCatalog.count))]
+        }
+
+        let isDense = input.durationSeconds > 1800 || input.words > 3000
+        let isSparse = (input.durationSeconds > 0 && input.durationSeconds < 120)
+            || (input.words > 0 && input.words < 100)
+        let subject: String
+        if isDense {
+            subject = chosen.denseSubject
+        } else if isSparse {
+            subject = "a single focal study of \(chosen.subject)"
+        } else {
+            subject = chosen.subject
+        }
+
+        let light = lightingForHour(input.localHour)
+        let texture = textureForMood(input.mood)
+        let line = fallbackLine(for: input, templateLine: chosen.lineTemplate)
+
+        return CoverArtBrief(
+            change: .repaint,
+            subject: subject,
+            light: light,
+            palette: chosen.palette,
+            texture: texture,
+            line: line,
+            motifKey: chosen.key,
+            dominantHue: chosen.hue
+        )
+    }
+
+    static func meetsHueSeparation(
+        _ hue: Double,
+        from others: [Double],
+        minimumDegrees: Double = RecentCoverHistory.minimumAdjacentHueSeparationDegrees
+    ) -> Bool {
+        others.allSatisfy { CoverColorPalette.hueDistanceDegrees(hue, $0) >= minimumDegrees }
+    }
+
+    private static func minHueDistance(_ hue: Double, from others: [Double]) -> Double {
+        others.map { CoverColorPalette.hueDistanceDegrees(hue, $0) }.min() ?? 180.0
+    }
+
+    private static func pickSeparatedHueName(avoiding others: [Double], seedKey: String) -> NamedHue? {
+        let distinctChoices = namedHues.filter { meetsHueSeparation($0.hue, from: others) }
+        guard !distinctChoices.isEmpty else {
+            return namedHues.max { minHueDistance($0.hue, from: others) < minHueDistance($1.hue, from: others) }
+        }
+        let hash = Flux2PromptSanitizer.stableSeed(from: [seedKey, "hue-shift"])
+        return distinctChoices[Int(hash % UInt64(distinctChoices.count))]
+    }
+
+    static func lightingForHour(_ hour: Int) -> String {
+        switch hour {
+        case 5..<9:
+            return "one low warm amber dawn ray crossing cool midnight-blue shadow"
+        case 9..<12:
+            return "clear morning daylight casting sharp bright caustic arcs"
+        case 12..<17:
+            return "one narrow shaft of hard afternoon sun with crisp diagonal shadow edges"
+        case 17..<20:
+            return "glowing dusk neon and warm gold highlights across deep navy shadow"
+        case 20..<24:
+            return "warm tungsten glow and vivid neon reflections against deep black shadows"
+        default:
+            return "a single grazing tungsten spotlight beam cutting diagonally through thick dark haze"
+        }
+    }
+
+    static func textureForMood(_ mood: [String: Double]) -> String {
+        let top = mood.max(by: { $0.value < $1.value })?.key.lowercased() ?? "calm"
+        switch top {
+        case let m where m.contains("playful") || m.contains("social") || m.contains("happy") || m.contains("upbeat") || m.contains("excited"):
+            return "Close-up luminous bokeh, cinematic 35mm film grain"
+        case let m where m.contains("intense") || m.contains("angry") || m.contains("urgent") || m.contains("heated"):
+            return "Moody high-contrast chiaroscuro"
+        case let m where m.contains("focus") || m.contains("sharp") || m.contains("directive"):
+            return "Extreme crisp macro with one razor-sharp focal plane"
+        case let m where m.contains("analytic") || m.contains("reflective") || m.contains("sad"):
+            return "Detailed macro with fine branching structure and shallow depth of field"
+        default:
+            return "Serene long-exposure close-up"
+        }
+    }
+
+    private static func canonicalMotifKey(from subject: String) -> String {
+        let words = subject.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 4 && !["with", "from", "into", "across", "through", "dark", "deep", "warm", "light", "glow", "glowing"].contains($0) }
+        return words.prefix(2).joined(separator: "-")
+    }
+
+    private static func fallbackLine(for input: CoverArtInput, templateLine: String? = nil) -> String {
+        let cleanTopics = input.topics
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let topMood = input.mood.max(by: { $0.value < $1.value })?.key.lowercased()
+        switch input.kind {
+        case .day:
+            if cleanTopics.count >= 2 {
+                let list = cleanTopics.prefix(3).joined(separator: ", ")
+                let moodSuffix = topMood.map { " \($0.capitalized) energy." } ?? ""
+                return "\(list).\(moodSuffix)"
+            }
+            return templateLine ?? "A quiet record of today’s conversations."
+        case .meeting:
+            if !input.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let moodLabel = topMood ?? "focused"
+                return "\(input.title) — \(moodLabel) session."
+            }
+            return templateLine ?? "A focused conversation rendered in light."
+        case .persona:
+            if !input.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "\(input.title) — \(topMood ?? "composed") cadence in dark glass."
+            }
+            return templateLine ?? "Your voice cadence in light and shadow."
+        }
+    }
+}
+
+// MARK: - 24×24 Automated Visual QA Rejection Gate (< 2 ms)
+
+/// Runs on the 24×24 downsample before any generated cover is displayed or cached.
+/// Rejects pale/white, too-dark, muddy beige, monochrome grey, and non-full-bleed bordered images.
+enum CoverImageQA {
+    enum Failure: String, Equatable, Sendable {
+        case tooPale
+        case nearWhite
+        case tooDark
+        case muddyBeige
+        case lowChroma
+        case nonFullBleedBorder
+    }
+
+    struct Result: Equatable, Sendable {
+        let passed: Bool
+        let failures: [Failure]
+        let meanLightness: Double
+        let nearWhiteFraction: Double
+        let beigeFraction: Double
+        let chromaticFraction: Double
+        let uniformBorderSides: Int
+    }
+
+    static let sampleDimension = 24
+
+    static func evaluate(cgImage: CGImage) -> Result {
+        let dim = sampleDimension
+        var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: dim,
+                  height: dim,
+                  bitsPerComponent: 8,
+                  bytesPerRow: dim * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else {
+            return Result(
+                passed: false, failures: [.tooDark],
+                meanLightness: 0, nearWhiteFraction: 0, beigeFraction: 0, chromaticFraction: 0, uniformBorderSides: 4
+            )
+        }
+
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        let total = dim * dim
+        var lightnessGrid = [Double](repeating: 0, count: total)
+        var sumL = 0.0
+        var nearWhiteCount = 0
+        var beigeCount = 0
+        var chromaticCount = 0
+
+        for idx in 0..<total {
+            let base = idx * 4
+            let r = Double(pixels[base]) / 255.0
+            let g = Double(pixels[base + 1]) / 255.0
+            let b = Double(pixels[base + 2]) / 255.0
+
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let chroma = maxC - minC
+            let l = (maxC + minC) * 0.5
+            lightnessGrid[idx] = l
+            sumL += l
+
+            if l > 0.85 && chroma < 0.10 {
+                nearWhiteCount += 1
+            }
+            if chroma >= 0.18 {
+                chromaticCount += 1
+            }
+
+            let rgb = CoverColorPalette.RGBColor(r: r, g: g, b: b)
+            let (h, s, hslL) = rgb.hsl
+            let hueDeg = h * 360.0
+            if hueDeg >= 15.0 && hueDeg <= 55.0 && s < 0.35 && hslL >= 0.35 && hslL <= 0.85 {
+                beigeCount += 1
+            }
+        }
+
+        let meanL = sumL / Double(total)
+        let nearWhiteFrac = Double(nearWhiteCount) / Double(total)
+        let beigeFrac = Double(beigeCount) / Double(total)
+        let chromaticFrac = Double(chromaticCount) / Double(total)
+
+        // Outer 12% ring: 3 pixels on each of the 4 sides of a 24×24 grid.
+        let band = max(1, Int((Double(dim) * 0.12).rounded()))
+        let topSide = (0..<band).flatMap { y in (0..<dim).map { x in lightnessGrid[y * dim + x] } }
+        let bottomSide = ((dim - band)..<dim).flatMap { y in (0..<dim).map { x in lightnessGrid[y * dim + x] } }
+        let leftSide = (0..<dim).flatMap { y in (0..<band).map { x in lightnessGrid[y * dim + x] } }
+        let rightSide = (0..<dim).flatMap { y in ((dim - band)..<dim).map { x in lightnessGrid[y * dim + x] } }
+
+        let uniformSides = [topSide, bottomSide, leftSide, rightSide].reduce(0) { count, side in
+            count + (isSideUniform(side) ? 1 : 0)
+        }
+
+        var failures: [Failure] = []
+        if meanL > 0.40 { failures.append(.tooPale) }
+        if nearWhiteFrac > 0.03 { failures.append(.nearWhite) }
+        if meanL < 0.06 { failures.append(.tooDark) }
+        if beigeFrac > 0.25 { failures.append(.muddyBeige) }
+        if chromaticFrac < 0.08 { failures.append(.lowChroma) }
+        if uniformSides >= 3 { failures.append(.nonFullBleedBorder) }
+
+        return Result(
+            passed: failures.isEmpty,
+            failures: failures,
+            meanLightness: meanL,
+            nearWhiteFraction: nearWhiteFrac,
+            beigeFraction: beigeFrac,
+            chromaticFraction: chromaticFrac,
+            uniformBorderSides: uniformSides
+        )
+    }
+
+    static func evaluate(pngData: Data) -> Result? {
+        guard let provider = CGDataProvider(data: pngData as CFData),
+              let cgImage = CGImage(
+                  pngDataProviderSource: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              )
+        else {
+            if let nsImg = NSImage(data: pngData) {
+                var rect = CGRect(origin: .zero, size: nsImg.size)
+                if let cg = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                    return evaluate(cgImage: cg)
+                }
+            }
+            return nil
+        }
+        return evaluate(cgImage: cgImage)
+    }
+
+    private static func isSideUniform(_ values: [Double]) -> Bool {
+        guard !values.isEmpty else { return true }
+        let mean = values.reduce(0, +) / Double(values.count)
+        let withinBand = values.filter { abs($0 - mean) < 0.04 }.count
+        return Double(withinBand) / Double(values.count) >= 0.85
+    }
+
+    static func correctiveClause(for failures: [Failure]) -> String {
+        var parts: [String] = []
+        if failures.contains(.tooPale) || failures.contains(.nearWhite) {
+            parts.append("deep dark obsidian shadows, zero white or pale background")
+        }
+        if failures.contains(.tooDark) {
+            parts.append("bright luminous jewel-tone highlights clearly visible against dark shadows")
+        }
+        if failures.contains(.muddyBeige) || failures.contains(.lowChroma) {
+            parts.append("vivid saturated jewel-tone hues, never beige, grey, or muted neutral")
+        }
+        if failures.contains(.nonFullBleedBorder) {
+            parts.append("extreme edge-to-edge full-bleed close-up filling all four corners with rich layered light and texture")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Renders a lush dark two-stop diagonal gradient + off-center glow PNG from a brief's palette
+    /// when all QA retries fail, so a pale beige-cube image is NEVER shown to the user.
+    static func renderFallbackGradientPNG(paletteNames: [String], width: Int = 512, height: Int = 512) -> Data? {
+        let primaryRGB = CoverArtDirector.rgb(forColorName: paletteNames.first ?? "sapphire")
+        let secondaryRGB = CoverArtDirector.rgb(forColorName: paletteNames.dropFirst().first ?? "cyan")
+        let accentRGB = CoverArtDirector.rgb(forColorName: paletteNames.last ?? "amber")
+
+        // Ensure dark, saturated, full-bleed stops that naturally pass CoverImageQA.
+        let pHSL = primaryRGB.hsl
+        let sHSL = secondaryRGB.hsl
+        let aHSL = accentRGB.hsl
+
+        let deepStart = CoverColorPalette.RGBColor.fromHSL(h: pHSL.h, s: max(0.65, pHSL.s), l: 0.14)
+        let richMid = CoverColorPalette.RGBColor.fromHSL(h: sHSL.h, s: max(0.70, sHSL.s), l: 0.28)
+        let brightGlow = CoverColorPalette.RGBColor.fromHSL(h: aHSL.h, s: max(0.75, aHSL.s), l: 0.46)
+
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: width * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else { return nil }
+
+        let c1 = CGColor(colorSpace: cs, components: [deepStart.r, deepStart.g, deepStart.b, 1.0])!
+        let c2 = CGColor(colorSpace: cs, components: [richMid.r, richMid.g, richMid.b, 1.0])!
+        if let grad = CGGradient(colorsSpace: cs, colors: [c1, c2] as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: 0, y: 0),
+                end: CGPoint(x: CGFloat(width), y: CGFloat(height)),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        let glowStart = CGColor(colorSpace: cs, components: [brightGlow.r, brightGlow.g, brightGlow.b, 0.72])!
+        let glowEnd = CGColor(colorSpace: cs, components: [brightGlow.r, brightGlow.g, brightGlow.b, 0.0])!
+        if let rad = CGGradient(colorsSpace: cs, colors: [glowStart, glowEnd] as CFArray, locations: [0.0, 1.0]) {
+            let center = CGPoint(x: CGFloat(width) * 0.68, y: CGFloat(height) * 0.62)
+            ctx.drawRadialGradient(
+                rad,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: CGFloat(width) * 0.75,
+                options: [.drawsAfterEndLocation]
+            )
+        }
+
+        guard let cgImg = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImg)
+        return rep.representation(using: .png, properties: [:])
+    }
+}
+
+// MARK: - Ambient Dynamic Day Cover Evolution (Today Only, Debounced, Max 4 Versions, Midnight Freeze)
+
+struct CoverVersionEntry: Codable, Equatable, Identifiable, Sendable {
+    var id: Int { version }
+    let version: Int
+    let fileName: String
+    let line: String
+    let motifKey: String
+    let dominantHue: Double
+    let momentCount: Int
+    let updatedAt: Date
+}
+
+struct AmbientDayCoverManifest: Codable, Equatable, Sendable {
+    let dayKey: String
+    var lastMomentCount: Int = 0
+    var lastLatestMomentId: String? = nil
+    var lastRunAt: Date? = nil
+    var isFrozen: Bool = false
+    var versions: [CoverVersionEntry] = []
+    var activeVersion: Int? = nil
+    var lastBrief: CoverArtBrief? = nil
+
+    var currentEntry: CoverVersionEntry? {
+        if let active = activeVersion, let match = versions.first(where: { $0.version == active }) {
+            return match
+        }
+        return versions.last
+    }
+}
+
+enum AmbientDayCoverEvolution {
+    /// Quiet window after ambient speech before a repaint can start.
+    static let quietSpeechSeconds: TimeInterval = 90.0
+    /// Cooldown after dictation hotkey activity so hotkey → paste stays at 0 ms added.
+    static let dictationHotkeyCooldownSeconds: TimeInterval = 10.0
+    /// Minimum spacing between automatic day-cover repaints.
+    static let minRunIntervalSeconds: TimeInterval = 600.0
+    /// Maximum stored PNG versions per Ambient day.
+    static let maxVersionsPerDay = 4
+
+    struct DebounceContext: Sendable {
+        let now: Date
+        let isToday: Bool
+        let momentCount: Int
+        let latestMomentId: String?
+        let secondsSinceLastSpeech: TimeInterval
+        let isCurrentlySpeaking: Bool
+        let secondsSinceLastDictationHotkey: TimeInterval
+        let isDictationHotkeyHeld: Bool
+        let isRecordingOrDictating: Bool
+        let pendingSlicesCount: Int
+    }
+
+    enum Decision: Equatable, Sendable {
+        case eligible
+        case frozenPastDay
+        case noMoments
+        case notStale
+        case deferredSpeechActive
+        case deferredSpeechQuietWindow(remaining: TimeInterval)
+        case deferredDictationActive
+        case deferredDictationCooldown(remaining: TimeInterval)
+        case deferredPendingSlices(Int)
+        case deferredRunCooldown(remaining: TimeInterval)
+    }
+
+    static func evaluateDebounce(manifest: AmbientDayCoverManifest, context: DebounceContext) -> Decision {
+        guard context.isToday && !manifest.isFrozen else {
+            return .frozenPastDay
+        }
+        guard context.momentCount > 0 else {
+            return .noMoments
+        }
+        let isStale = manifest.versions.isEmpty
+            || manifest.lastMomentCount != context.momentCount
+            || manifest.lastLatestMomentId != context.latestMomentId
+        guard isStale else {
+            return .notStale
+        }
+        if context.isRecordingOrDictating || context.isDictationHotkeyHeld {
+            return .deferredDictationActive
+        }
+        if context.secondsSinceLastDictationHotkey < dictationHotkeyCooldownSeconds {
+            return .deferredDictationCooldown(remaining: dictationHotkeyCooldownSeconds - context.secondsSinceLastDictationHotkey)
+        }
+        if context.isCurrentlySpeaking {
+            return .deferredSpeechActive
+        }
+        if context.secondsSinceLastSpeech < quietSpeechSeconds {
+            return .deferredSpeechQuietWindow(remaining: quietSpeechSeconds - context.secondsSinceLastSpeech)
+        }
+        if context.pendingSlicesCount > 0 {
+            return .deferredPendingSlices(context.pendingSlicesCount)
+        }
+        if let lastRun = manifest.lastRunAt {
+            let elapsed = context.now.timeIntervalSince(lastRun)
+            if elapsed < minRunIntervalSeconds {
+                return .deferredRunCooldown(remaining: minRunIntervalSeconds - elapsed)
+            }
+        }
+        return .eligible
+    }
+
+    /// Freezes a manifest when its `dayKey` is before `todayKey` (local midnight freeze).
+    static func freezeIfPastDay(_ manifest: inout AmbientDayCoverManifest, todayKey: String) {
+        if manifest.dayKey < todayKey {
+            manifest.isFrozen = true
+        }
+    }
+
+    /// Appends a newly validated version, caps history to the last 4 versions, and returns
+    /// any pruned PNG file names so the caller can remove stale files from disk.
+    @discardableResult
+    static func recordVersion(
+        _ entry: CoverVersionEntry,
+        brief: CoverArtBrief,
+        momentCount: Int,
+        latestMomentId: String?,
+        now: Date,
+        in manifest: inout AmbientDayCoverManifest
+    ) -> [String] {
+        manifest.versions.append(entry)
+        manifest.activeVersion = entry.version
+        manifest.lastMomentCount = momentCount
+        manifest.lastLatestMomentId = latestMomentId
+        manifest.lastRunAt = now
+        manifest.lastBrief = brief
+
+        var pruned: [String] = []
+        while manifest.versions.count > maxVersionsPerDay {
+            let dropped = manifest.versions.removeFirst()
+            pruned.append(dropped.fileName)
+        }
+        return pruned
+    }
+
+    /// Records a `"keep"` decision from the LLM art director without regenerating the PNG.
+    static func recordKeepDecision(
+        momentCount: Int,
+        latestMomentId: String?,
+        now: Date,
+        in manifest: inout AmbientDayCoverManifest
+    ) {
+        manifest.lastMomentCount = momentCount
+        manifest.lastLatestMomentId = latestMomentId
+        manifest.lastRunAt = now
+    }
+
+    // MARK: - Disk Manifest Helpers
+
+    static func manifestURL(dayKey: String, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> URL {
+        directory.appendingPathComponent("day-\(dayKey)-v2-manifest.json")
+    }
+
+    static func versionImageURL(dayKey: String, version: Int, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> URL {
+        directory.appendingPathComponent("day-\(dayKey)-v2-v\(version).png")
+    }
+
+    static func loadManifest(dayKey: String, todayKey: String, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> AmbientDayCoverManifest {
+        let url = manifestURL(dayKey: dayKey, directory: directory)
+        var manifest: AmbientDayCoverManifest
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(AmbientDayCoverManifest.self, from: data)
+        {
+            manifest = decoded
+        } else {
+            manifest = AmbientDayCoverManifest(dayKey: dayKey)
+        }
+        freezeIfPastDay(&manifest, todayKey: todayKey)
+        return manifest
+    }
+
+    static func saveManifest(_ manifest: AmbientDayCoverManifest, directory: URL = LocalImageGenerator.ambientCoversDirectory) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = manifestURL(dayKey: manifest.dayKey, directory: directory)
+        if let data = try? JSONEncoder().encode(manifest) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}

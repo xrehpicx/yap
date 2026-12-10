@@ -1530,6 +1530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             cancelVoiceSampleRecording(message: "Voice sample cancelled — you started dictating.")
         }
         hotkeyDownAt = Date()
+        LocalImageGenerator.recordDictationHotkeyActivity(held: true)
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free or toggle take.
         if case .recording(_, handsFree: true) = phase {
@@ -1564,6 +1565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func hotkeyUp(_ spec: HotkeySpec) {
+        LocalImageGenerator.recordDictationHotkeyActivity(held: false)
         if case .recording(_, handsFree: true) = phase {
             let shouldStop = pendingHandsFreeStop
             pendingHandsFreeStop = false

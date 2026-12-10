@@ -184,6 +184,20 @@ final class AppStore: ObservableObject {
     @Published var meetingsRevision: Int = 0
     @Published var vibeScanInProgress: Bool = false
     @Published var vibeScanStatus: String? = nil
+    /// Active full-bleed Apple Music cover backdrops for top-bar surfaces (Ambient & Voice Vibes).
+    @Published var ambientCoverBackdrop: WindowCoverBackdrop? = nil
+    @Published var vibesCoverBackdrop: WindowCoverBackdrop? = nil
+
+    var activeWindowCoverBackdrop: WindowCoverBackdrop? {
+        switch selectedTab {
+        case .ambient:
+            return config.ambientAlbumArtEnabled ? ambientCoverBackdrop : nil
+        case .vibes:
+            return config.vibeAlbumArtEnabled ? vibesCoverBackdrop : nil
+        default:
+            return nil
+        }
+    }
     var onTestTTSVoice: (() -> Void)?
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
@@ -410,6 +424,10 @@ final class AppStore: ObservableObject {
     var previewTimeline: MeetingTimelinePreviewState? = nil
     /// Optional transcript search query applied when a preview meeting opens.
     var previewTranscriptSearch: String? = nil
+    /// Optional deterministic cover art URLs for off-screen preview tests (never set in production).
+    var previewMeetingCoverURL: URL? = nil
+    var previewVibesCoverURL: URL? = nil
+    var previewVibesReport: VibeAnalytics.Report? = nil
 
     // AI Coding-Agent Skill installer state
     @Published private(set) var agentSkillStatuses: [AgentSkillManager.AgentStatus] = []
@@ -2042,6 +2060,22 @@ struct MainWindowView: View {
             )
             .allowsHitTesting(false)
 
+            // Full-bleed Apple Music blurred cover atmosphere behind titlebar + header (Ambient & Vibes).
+            if !store.showOnboarding, !store.isInMeetingFocusWorkspace, let backdrop = store.activeWindowCoverBackdrop {
+                VStack(spacing: 0) {
+                    AppleMusicCoverBackdrop(
+                        image: nil,
+                        imagePath: backdrop.imagePath,
+                        palette: backdrop.palette,
+                        height: backdrop.height,
+                        opacity: backdrop.opacity,
+                        revision: backdrop.revision
+                    )
+                    Spacer(minLength: 0)
+                }
+                .allowsHitTesting(false)
+            }
+
             if store.showOnboarding {
                 OnboardingView(store: store)
                     .transition(.opacity)
@@ -2143,12 +2177,13 @@ private struct TopBar: View {
         .frame(height: chrome.barHeight)
         .zIndex(10)
         .overlay(alignment: .bottom) {
-            // Only the scrolling tabs need an edge to scroll under.
+            // Only the scrolling tabs without a full-bleed cover backdrop need an edge to scroll under.
             Rectangle()
                 .fill(Surface.faintHairline(scheme))
                 .frame(height: 0.5)
-                .opacity(store.selectedTab == .home ? 0 : 1)
+                .opacity((store.selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
                 .animation(.easeOut(duration: 0.14), value: store.selectedTab)
+                .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
         }
     }
 }

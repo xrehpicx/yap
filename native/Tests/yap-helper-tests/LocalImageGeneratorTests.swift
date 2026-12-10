@@ -30,11 +30,12 @@ final class LocalImageGeneratorTests: XCTestCase {
                 "Expected '\(forbidden)' to be sanitized out of: \(beforeSuffix)"
             )
         }
-        XCTAssertTrue(lower.contains("strictly uninhabited still life"))
+        XCTAssertTrue(lower.contains("strictly uninhabited scene"))
         XCTAssertTrue(lower.contains("no people"))
         XCTAssertTrue(lower.contains("no humans"))
         XCTAssertTrue(lower.contains("no faces"))
         XCTAssertTrue(lower.contains("no hands"))
+        XCTAssertFalse(Flux2PromptSanitizer.containsBannedFramingTerm(sanitized))
     }
 
     func testPromptSanitizerPreservesUninhabitedArchitecturalScenes() {
@@ -44,7 +45,8 @@ final class LocalImageGeneratorTests: XCTestCase {
         let sanitized = Flux2PromptSanitizer.sanitize(raw)
         XCTAssertTrue(sanitized.contains("Fluted travertine wall"))
         XCTAssertTrue(sanitized.contains("brushed bronze shelf"))
-        XCTAssertTrue(sanitized.contains("strictly uninhabited still life"))
+        XCTAssertTrue(sanitized.contains("strictly uninhabited scene"))
+        XCTAssertFalse(Flux2PromptSanitizer.containsBannedFramingTerm(sanitized))
     }
 
     func testSurfacePromptBuildersAreStrictlyNonHumanAndDeterministic() {
@@ -214,8 +216,9 @@ final class LocalImageGeneratorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
+        XCTAssertEqual(coverURL.lastPathComponent, "cover-v2.png")
         let sidecarURL = CoverColorPalette.sidecarURL(for: coverURL)
-        XCTAssertEqual(sidecarURL.lastPathComponent, "cover-palette.json")
+        XCTAssertEqual(sidecarURL.lastPathComponent, "cover-v2-palette.json")
 
         let img = try XCTUnwrap(makeTwoToneCGImage(
             primary: (28, 34, 48),
@@ -231,13 +234,414 @@ final class LocalImageGeneratorTests: XCTestCase {
         let extracted = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: coverURL))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sidecarURL.path))
 
-        // Invalidate memory cache and verify clean reload from `cover-palette.json`.
+        // Invalidate memory cache and verify clean reload from `cover-v2-palette.json`.
         CoverColorPalette.invalidateCache(forImageAt: coverURL)
         let reloaded = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: coverURL))
         XCTAssertEqual(extracted, reloaded)
     }
 
+    // MARK: - Fable 5.2 Art Director: LLM JSON Brief Parsing & Deterministic Non-Human Prompt Builder
+
+    func testArtDirectorParsesLLMJSONStripsBannedTermsAndZeroHumanLeaks() throws {
+        let input = CoverArtInput(
+            kind: .meeting,
+            id: "mtg-anya",
+            title: "Feature Visibility for Anya Users",
+            localTime: "08:39",
+            durationSeconds: 18,
+            speakers: 2,
+            words: 41,
+            mood: ["calm": 0.71, "focused": 0.22, "upbeat": 0.07],
+            topics: ["feature visibility", "what users can see", "rollout"],
+            recent: [
+                RecentCoverMotif(motif: "tape-reels-haze", hue: 24),
+                RecentCoverMotif(motif: "obsidian-circuitry", hue: 146),
+            ]
+        )
+
+        // Intentionally inject thinking block, fences, banned framing words, beige palette entry, and a human word.
+        let llmResponse = """
+        <think>reasoning here</think>
+        ```json
+        {
+          "change": "repaint",
+          "subject": "stacked optical glass lenses on a street studio still life with a smiling founder",
+          "light": "one low amber sunbeam crossing the frame in studio light",
+          "palette": ["sapphire", "beige", "cyan", "white", "amber"],
+          "texture": "crisp macro album cover vinyl cover",
+          "line": "A short, clear look at what Anya users can see."
+        }
+        ```
+        """
+
+        let brief = try XCTUnwrap(CoverArtDirector.parseBrief(fromLLMResponse: llmResponse, input: input))
+        XCTAssertEqual(brief.change, .repaint)
+        XCTAssertEqual(brief.line, "A short, clear look at what Anya users can see.")
+        XCTAssertFalse(brief.palette.contains { CoverArtDirector.isDisallowedNeutralColor($0) })
+        XCTAssertEqual(brief.palette, ["sapphire", "cyan", "amber"])
+
+        let prompt = brief.buildFluxPrompt()
+        let lower = prompt.lowercased()
+        let beforeSuffix = lower.components(separatedBy: "strictly uninhabited").first ?? lower
+
+        for banned in ["album cover", "vinyl cover", "still life", "still-life", "studio", "street", "founder", "smiling", "beige"] {
+            XCTAssertFalse(
+                beforeSuffix.contains(banned),
+                "Banned term '\(banned)' leaked into prompt: \(prompt)"
+            )
+        }
+        XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(prompt))
+        XCTAssertFalse(Flux2PromptSanitizer.containsBannedFramingTerm(prompt))
+        XCTAssertTrue(lower.contains("fills the entire square frame edge to edge"))
+        XCTAssertTrue(lower.contains("no people"))
+        XCTAssertTrue(lower.contains("no text"))
+    }
+
+    func testArtDirectorDirectUsesInjectedCompleterAndFallsBackGracefully() async {
+        let input = CoverArtInput(
+            kind: .day,
+            id: "day-2026-12-10",
+            title: "Dec 10",
+            localTime: "18:20",
+            durationSeconds: 3600,
+            speakers: 5,
+            words: 1500,
+            mood: ["playful": 0.65, "warm": 0.35],
+            topics: ["cosplay pricing", "regional accents", "indiranagar plan"],
+            recent: []
+        )
+
+        // 1. Valid LLM "keep" decision for Ambient day.
+        let keepBrief = await CoverArtDirector.direct(input: input) { _ in
+            """
+            {"change":"keep","subject":"rain-streaked dark glass neon bokeh","light":"dusk magenta glow","palette":["magenta","cobalt","gold"],"texture":"35mm bokeh close-up","line":"Loud, warm, social afternoon."}
+            """
+        }
+        XCTAssertEqual(keepBrief.change, .keep)
+        XCTAssertEqual(keepBrief.line, "Loud, warm, social afternoon.")
+
+        // 2. Unavailable LLM falls back cleanly to rich non-human dark brief.
+        let fallback = await CoverArtDirector.direct(input: input) { _ in nil }
+        XCTAssertEqual(fallback.change, .repaint)
+        let fallbackPrompt = fallback.buildFluxPrompt()
+        XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(fallbackPrompt))
+        XCTAssertFalse(Flux2PromptSanitizer.containsBannedFramingTerm(fallbackPrompt))
+    }
+
+    // MARK: - 24×24 Visual QA Rejection Gate (< 2 ms)
+
+    func testCoverImageQARejectsBadImagesAndAcceptsRichDarkFullBleedCovers() throws {
+        // 1. White / pale image -> rejected (.tooPale + .nearWhite + .lowChroma + .nonFullBleedBorder)
+        let white = try XCTUnwrap(makeSolidCGImage(r: 245, g: 245, b: 245, width: 64, height: 64))
+        let whiteQA = CoverImageQA.evaluate(cgImage: white)
+        XCTAssertFalse(whiteQA.passed)
+        XCTAssertTrue(whiteQA.failures.contains(.tooPale))
+        XCTAssertTrue(whiteQA.failures.contains(.nearWhite))
+
+        // 2. Muddy beige cube image (hue ~35°, low sat, mid-high L) -> rejected (.muddyBeige)
+        let beige = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let wave = Double((x + y) % 12) / 12.0
+            let r = UInt8(168 + Int(wave * 35))
+            let g = UInt8(152 + Int(wave * 32))
+            let b = UInt8(130 + Int(wave * 26))
+            return (r, g, b)
+        })
+        let beigeQA = CoverImageQA.evaluate(cgImage: beige)
+        XCTAssertFalse(beigeQA.passed)
+        XCTAssertTrue(beigeQA.failures.contains(.muddyBeige), "Expected muddyBeige, got \(beigeQA.failures)")
+
+        // 3. Monochrome grey image -> rejected (.lowChroma)
+        let grey = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let v = UInt8(35 + ((x * 7 + y * 5) % 80))
+            return (v, v, v)
+        })
+        let greyQA = CoverImageQA.evaluate(cgImage: grey)
+        XCTAssertFalse(greyQA.passed)
+        XCTAssertTrue(greyQA.failures.contains(.lowChroma), "Expected lowChroma, got \(greyQA.failures)")
+
+        // 4. Too dark (mean L < 0.06) -> rejected (.tooDark)
+        let pitchBlack = try XCTUnwrap(makeSolidCGImage(r: 6, g: 8, b: 10, width: 64, height: 64))
+        let darkQA = CoverImageQA.evaluate(cgImage: pitchBlack)
+        XCTAssertFalse(darkQA.passed)
+        XCTAssertTrue(darkQA.failures.contains(.tooDark), "Expected tooDark, got \(darkQA.failures)")
+
+        // 5. Bordered / floating object (uniform outer 12% frame around vivid center) -> rejected (.nonFullBleedBorder)
+        let bordered = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            if x < 10 || x >= 54 || y < 10 || y >= 54 {
+                return (26, 28, 34) // Uniform dark border ring on all 4 sides
+            }
+            return (UInt8(20 + (x * 3) % 180), UInt8(110 + (y * 2) % 110), UInt8(210))
+        })
+        let borderedQA = CoverImageQA.evaluate(cgImage: bordered)
+        XCTAssertFalse(borderedQA.passed)
+        XCTAssertGreaterThanOrEqual(borderedQA.uniformBorderSides, 3)
+        XCTAssertTrue(borderedQA.failures.contains(.nonFullBleedBorder))
+
+        // 6. Rich dark full-bleed cover (sapphire/cyan/amber textured light waves reaching all 4 edges) -> ACCEPTED!
+        let richCover = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let fx = Double(x) / 63.0
+            let fy = Double(y) / 63.0
+            let wave = (sin(fx * 10.0 + fy * 4.0) * cos(fy * 9.0 - fx * 3.0) + 1.0) * 0.5
+            let r = UInt8(min(255, max(0, Int((0.03 + wave * 0.44 * fx) * 255.0))))
+            let g = UInt8(min(255, max(0, Int((0.05 + wave * 0.36) * 255.0))))
+            let b = UInt8(min(255, max(0, Int((0.12 + wave * 0.48 * (1.0 - fx * 0.4)) * 255.0))))
+            return (r, g, b)
+        })
+        let richQA = CoverImageQA.evaluate(cgImage: richCover)
+        XCTAssertTrue(richQA.passed, "Rich dark full-bleed cover should pass QA; failures=\(richQA.failures), meanL=\(richQA.meanLightness), chroma=\(richQA.chromaticFraction), borderSides=\(richQA.uniformBorderSides)")
+
+        // 7. Fallback gradient PNG must also pass QA!
+        let fallbackPNG = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["sapphire", "cyan", "amber"], width: 128, height: 128))
+        let fallbackQA = try XCTUnwrap(CoverImageQA.evaluate(pngData: fallbackPNG))
+        XCTAssertTrue(fallbackQA.passed, "Fallback gradient PNG must pass QA; failures=\(fallbackQA.failures)")
+    }
+
+    // MARK: - >=40° Neighbour Hue Separation & Last-6 Motif Avoidance
+
+    func testNeighbourHueSeparationAndLast6MotifAvoidance() {
+        var recent: [RecentCoverMotif] = []
+        var chosenMotifs: [String] = []
+        var chosenHues: [Double] = []
+
+        let titles = [
+            "Feature Visibility for Anya Users",
+            "Internal Demo Scripting Discussion",
+            "Model Behavior and User Experience Improvements",
+            "Desktop App Update & Meeting Notes",
+            "Q4 Architecture Sync",
+            "Design Review & Visual Polish",
+            "Weekly Growth Metrics Check-in",
+            "Voiceprint Security Deep Dive",
+        ]
+
+        for (i, title) in titles.enumerated() {
+            let input = CoverArtInput(
+                kind: .meeting,
+                id: "mtg-\(i)",
+                title: title,
+                localTime: String(format: "%02d:15", (8 + i * 2) % 24),
+                durationSeconds: Double(60 + i * 400),
+                speakers: 2 + (i % 3),
+                words: 100 + i * 500,
+                mood: ["focused": 0.6, "calm": 0.4],
+                topics: [title],
+                recent: recent
+            )
+            let brief = CoverArtDirector.fallbackBrief(for: input)
+
+            // Must not repeat any of the 6 most recent motifs.
+            let lastSix = Set(recent.prefix(6).map(\.motif))
+            XCTAssertFalse(lastSix.contains(brief.motifKey), "Row \(i) repeated recent motif '\(brief.motifKey)' in \(lastSix)")
+
+            // Must differ by >= 40° from the 2 adjacent recent covers.
+            for adj in recent.prefix(2) {
+                let dist = CoverColorPalette.hueDistanceDegrees(brief.dominantHue, adj.hue)
+                XCTAssertGreaterThanOrEqual(
+                    dist, 40.0 - 1e-6,
+                    "Row \(i) hue \(brief.dominantHue)° too close to adjacent hue \(adj.hue)° (dist=\(dist)°)"
+                )
+            }
+
+            chosenMotifs.append(brief.motifKey)
+            chosenHues.append(brief.dominantHue)
+            recent.insert(RecentCoverMotif(motif: brief.motifKey, hue: brief.dominantHue), at: 0)
+            if recent.count > 6 { recent = Array(recent.prefix(6)) }
+        }
+
+        // First 7 consecutive meetings must have 7 completely distinct motifs.
+        XCTAssertEqual(Set(chosenMotifs.prefix(7)).count, 7)
+    }
+
+    func testSpeakerLaneColorAvoidsYapOrangeBy25Degrees() {
+        // Cover whose dominant color is right on Yap orange (#FF5A1F, ~16°), with cyan secondary.
+        let orangeCover = CoverColorPalette(
+            dominant: .init(r: 1.0, g: 0.35, b: 0.12),
+            secondary: .init(r: 0.12, g: 0.72, b: 0.86),
+            accent: .init(r: 0.96, g: 0.42, b: 0.18)
+        )
+        let laneColor = orangeCover.speakerLaneColor(slot: 0, scheme: .dark)
+        let ns = NSColor(laneColor).usingColorSpace(.sRGB)!
+        let rgb = CoverColorPalette.RGBColor(r: Double(ns.redComponent), g: Double(ns.greenComponent), b: Double(ns.blueComponent))
+        let hueDeg = rgb.hsl.h * 360.0
+        XCTAssertGreaterThanOrEqual(
+            CoverColorPalette.hueDistanceDegrees(hueDeg, CoverColorPalette.yapOrangeHueDegrees),
+            25.0 - 0.5,
+            "Other speaker's lane must rotate away from Yap orange; got hue \(hueDeg)°"
+        )
+    }
+
+    // MARK: - Ambient Day Cover Evolution Debounce, Keep/Repaint, Midnight Freeze & Max 4 Versions
+
+    func testAmbientDayCoverEvolutionDebounceAndLifecycle() {
+        let baseNow = Date(timeIntervalSince1970: 1_765_380_000)
+        var manifest = AmbientDayCoverManifest(dayKey: "2026-12-10")
+
+        func makeCtx(
+            now: Date = baseNow,
+            isToday: Bool = true,
+            momentCount: Int = 3,
+            latestId: String? = "m-3",
+            quietSpeech: TimeInterval = 120,
+            speaking: Bool = false,
+            quietHotkey: TimeInterval = 30,
+            hotkeyHeld: Bool = false,
+            recording: Bool = false,
+            pendingSlices: Int = 0
+        ) -> AmbientDayCoverEvolution.DebounceContext {
+            AmbientDayCoverEvolution.DebounceContext(
+                now: now,
+                isToday: isToday,
+                momentCount: momentCount,
+                latestMomentId: latestId,
+                secondsSinceLastSpeech: quietSpeech,
+                isCurrentlySpeaking: speaking,
+                secondsSinceLastDictationHotkey: quietHotkey,
+                isDictationHotkeyHeld: hotkeyHeld,
+                isRecordingOrDictating: recording,
+                pendingSlicesCount: pendingSlices
+            )
+        }
+
+        // 1. Speech quiet window < 90s -> deferred; >= 90s -> eligible.
+        if case .deferredSpeechQuietWindow = AmbientDayCoverEvolution.evaluateDebounce(
+            manifest: manifest, context: makeCtx(quietSpeech: 89)
+        ) {} else {
+            XCTFail("Expected deferredSpeechQuietWindow at 89s")
+        }
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(manifest: manifest, context: makeCtx(quietSpeech: 90)),
+            .eligible
+        )
+
+        // 2. Dictation hotkey cooldown < 10s or held -> deferred; >= 10s -> eligible.
+        if case .deferredDictationCooldown = AmbientDayCoverEvolution.evaluateDebounce(
+            manifest: manifest, context: makeCtx(quietHotkey: 5)
+        ) {} else {
+            XCTFail("Expected deferredDictationCooldown at 5s")
+        }
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(manifest: manifest, context: makeCtx(hotkeyHeld: true)),
+            .deferredDictationActive
+        )
+
+        // 3. pendingSlicesCount > 0 -> deferred.
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(manifest: manifest, context: makeCtx(pendingSlices: 2)),
+            .deferredPendingSlices(2)
+        )
+
+        // 4. Record versions 1..5 -> caps at 4 and returns pruned version 1 filename.
+        let sampleBrief = CoverArtBrief(
+            change: .repaint,
+            subject: "rain-covered glass neon bokeh",
+            light: "dusk glow",
+            palette: ["magenta", "cobalt", "gold"],
+            texture: "close-up",
+            line: "Warm evening.",
+            motifKey: "wet-glass-bokeh",
+            dominantHue: 322
+        )
+        for v in 1...5 {
+            let entry = CoverVersionEntry(
+                version: v,
+                fileName: "day-2026-12-10-v2-v\(v).png",
+                line: "Version \(v)",
+                motifKey: "wet-glass-bokeh",
+                dominantHue: 322,
+                momentCount: v * 3,
+                updatedAt: baseNow.addingTimeInterval(TimeInterval(v * 700))
+            )
+            let pruned = AmbientDayCoverEvolution.recordVersion(
+                entry,
+                brief: sampleBrief,
+                momentCount: v * 3,
+                latestMomentId: "m-\(v)",
+                now: baseNow.addingTimeInterval(TimeInterval(v * 700)),
+                in: &manifest
+            )
+            if v <= 4 {
+                XCTAssertTrue(pruned.isEmpty)
+            } else {
+                XCTAssertEqual(pruned, ["day-2026-12-10-v2-v1.png"])
+            }
+        }
+        XCTAssertEqual(manifest.versions.map(\.version), [2, 3, 4, 5])
+
+        // 5. 10-minute (600s) run cooldown after last run.
+        let lastRun = manifest.lastRunAt!
+        if case .deferredRunCooldown = AmbientDayCoverEvolution.evaluateDebounce(
+            manifest: manifest,
+            context: makeCtx(now: lastRun.addingTimeInterval(599), momentCount: 16, latestId: "m-6")
+        ) {} else {
+            XCTFail("Expected deferredRunCooldown at 599s")
+        }
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(
+                manifest: manifest,
+                context: makeCtx(now: lastRun.addingTimeInterval(600), momentCount: 16, latestId: "m-6")
+            ),
+            .eligible
+        )
+
+        // 6. Keep decision clears staleness without adding a new version.
+        AmbientDayCoverEvolution.recordKeepDecision(
+            momentCount: 16, latestMomentId: "m-6", now: lastRun.addingTimeInterval(600), in: &manifest
+        )
+        XCTAssertEqual(manifest.versions.count, 4)
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(
+                manifest: manifest,
+                context: makeCtx(now: lastRun.addingTimeInterval(1300), momentCount: 16, latestId: "m-6")
+            ),
+            .notStale
+        )
+
+        // 7. Midnight freeze locks past days permanently.
+        AmbientDayCoverEvolution.freezeIfPastDay(&manifest, todayKey: "2026-12-11")
+        XCTAssertTrue(manifest.isFrozen)
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(
+                manifest: manifest,
+                context: makeCtx(now: lastRun.addingTimeInterval(2000), isToday: true, momentCount: 20, latestId: "m-9")
+            ),
+            .frozenPastDay
+        )
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.evaluateDebounce(
+                manifest: AmbientDayCoverManifest(dayKey: "2026-12-10"),
+                context: makeCtx(isToday: false)
+            ),
+            .frozenPastDay
+        )
+    }
+
+    func testCacheKeyVersionBumpIncludesV2AcrossAllSurfaces() {
+        let dir = FileManager.default.temporaryDirectory
+        XCTAssertTrue(LocalImageGenerator.meetingCoverURL(meetingDirectory: dir).lastPathComponent.contains("v2"))
+        XCTAssertTrue(LocalImageGenerator.ambientDayCoverURL(dayKey: "2026-12-10", contentHash: "abc123").lastPathComponent.contains("v2"))
+        XCTAssertTrue(LocalImageGenerator.vibeCoverURL(identifier: "self", contentHash: "abc123").lastPathComponent.contains("v2"))
+    }
+
     // MARK: - Synthetic CGImage Helpers
+
+    private func makeVariedFullBleedCGImage(
+        width: Int,
+        height: Int,
+        pixel: (_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8)
+    ) -> CGImage? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (r, g, b) = pixel(x, y)
+                let idx = (y * width + x) * 4
+                bytes[idx] = r
+                bytes[idx + 1] = g
+                bytes[idx + 2] = b
+                bytes[idx + 3] = 255
+            }
+        }
+        return makeRGBAImage(bytes: &bytes, width: width, height: height)
+    }
 
     private func makeSolidCGImage(r: UInt8, g: UInt8, b: UInt8, width: Int, height: Int) -> CGImage? {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
