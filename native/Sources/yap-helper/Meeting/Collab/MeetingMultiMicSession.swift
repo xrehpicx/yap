@@ -390,6 +390,18 @@ extension MeetingFinalizer {
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
+        // Keep Core ML models warm across room tracks & system track within this finalization,
+        // then purge on exit if the caller didn't already enable the warm cache.
+        let wasWarmCacheEnabled = MeetingWarmModelCache.shared.isEnabled
+        if useDefaultProviders && !wasWarmCacheEnabled {
+            MeetingWarmModelCache.shared.isEnabled = true
+        }
+        defer {
+            if useDefaultProviders && !wasWarmCacheEnabled {
+                MeetingWarmModelCache.shared.isEnabled = false
+                MeetingWarmModelCache.shared.purge()
+            }
+        }
         guard var layout = MeetingCollabSessionLayout.load(
             sessionDir: sessionDir, excludeDictationSpans: options.excludeDictationSpans)
         else {
