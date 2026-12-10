@@ -65,19 +65,48 @@ final class HUD {
         model.speakerMusicState = state
     }
 
-    /// Supplies an optional user-facing explanation when macOS or background work is contending
-    /// for compute resources (thermal throttling, Low Power Mode, heavy load, or transcript migration).
-    var resourcePressureProvider: (() -> String?)?
+    /// Supplies the current system resource-pressure state so the HUD can explain *why* an
+    /// already-slow transcription (`>= 1.0 s`) or Read Aloud startup (`>= 1.2 s`) is taking longer.
+    var resourcePressureStateProvider: (() -> ResourcePressureState)?
 
-    /// Refreshes the chip's resource-limitation warning indicator if an active pill is visible.
-    func refreshResourcePressure() {
-        guard showsResourcePressureIndicator(for: model.content) else {
+    /// Returns true once Read Aloud has delivered its first audio frame so the startup slow-warning
+    /// clears immediately (and never re-arms on pause/resume or speed clicks).
+    var speakerHasStartedAudioProvider: (() -> Bool)?
+
+    /// Immediately clears any pending Read Aloud startup slow-warning the moment voice begins playing.
+    func notifyReadAloudAudioStarted() {
+        if case .readAloudStartup = activeLatencyPhase {
+            clearLatencyWarning()
+        }
+    }
+
+    /// Re-evaluates the latency-gated slow-processing warning against the active phase's elapsed wait.
+    func refreshResourcePressure(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let phase = activeLatencyPhase else {
             if model.resourcePressureReason != nil {
                 model.resourcePressureReason = nil
             }
             return
         }
-        let next = resourcePressureProvider?()
+
+        let context: HUDLatencyWarningContext
+        switch phase {
+        case .transcribing(let startedAt):
+            context = .transcribing(elapsedSeconds: max(0, now - startedAt))
+        case .readAloudStartup(let startedAt):
+            let startedAudio = speakerHasStartedAudioProvider?() ?? false
+            if startedAudio {
+                clearLatencyWarning()
+                return
+            }
+            context = .readAloudStartup(elapsedSeconds: max(0, now - startedAt), hasStartedAudio: false)
+        }
+
+        let pressure = resourcePressureStateProvider?() ?? .normal
+        let next = SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: context,
+            pressure: pressure
+        )
         if model.resourcePressureReason != next {
             model.resourcePressureReason = next
         }
@@ -121,13 +150,21 @@ final class HUD {
         return false
     }
 
+    private enum LatencyPhase: Equatable {
+        case transcribing(startedAt: TimeInterval)
+        case readAloudStartup(startedAt: TimeInterval)
+    }
+
     private let model = HUDModel()
     private let panel: NSPanel
     private var hideWorkItem: DispatchWorkItem?
+    private var activeLatencyPhase: LatencyPhase?
+    private var latencyCheckWorkItems: [DispatchWorkItem] = []
     private var pressureRefreshTimer: Timer?
 
     deinit {
         pressureRefreshTimer?.invalidate()
+        for work in latencyCheckWorkItems { work.cancel() }
     }
 
     init() {
@@ -170,33 +207,64 @@ final class HUD {
         updatePressureMonitoring(for: content)
     }
 
-    private func showsResourcePressureIndicator(for content: Content?) -> Bool {
-        switch content {
-        case .listening, .transcribing:
-            return true
-        case .speaking(_, _, finished: false):
-            return true
-        case .speaking(_, _, finished: true), .copyPrompt, .message, .none:
-            return false
+    private func clearLatencyWarning() {
+        pressureRefreshTimer?.invalidate()
+        pressureRefreshTimer = nil
+        for work in latencyCheckWorkItems { work.cancel() }
+        latencyCheckWorkItems.removeAll(keepingCapacity: false)
+        activeLatencyPhase = nil
+        if model.resourcePressureReason != nil {
+            model.resourcePressureReason = nil
         }
     }
 
-    private func updatePressureMonitoring(for content: Content?) {
-        guard showsResourcePressureIndicator(for: content) else {
-            pressureRefreshTimer?.invalidate()
-            pressureRefreshTimer = nil
-            if model.resourcePressureReason != nil {
-                model.resourcePressureReason = nil
+    private func scheduleLatencyChecks(after delays: [TimeInterval]) {
+        for delay in delays {
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshResourcePressure()
             }
-            return
+            latencyCheckWorkItems.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
-        refreshResourcePressure()
-        guard pressureRefreshTimer == nil, resourcePressureProvider != nil else { return }
-        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.refreshResourcePressure()
         }
         RunLoop.main.add(timer, forMode: .common)
         pressureRefreshTimer = timer
+    }
+
+    private func updatePressureMonitoring(for content: Content?) {
+        switch content {
+        case .transcribing:
+            if case .transcribing = activeLatencyPhase {
+                return
+            }
+            clearLatencyWarning()
+            let now = ProcessInfo.processInfo.systemUptime
+            activeLatencyPhase = .transcribing(startedAt: now)
+            scheduleLatencyChecks(after: [
+                SystemResourcePressureMonitor.transcribingPressureDelaySeconds,
+                SystemResourcePressureMonitor.transcribingUnexplainedSlowDelaySeconds,
+            ])
+        case .speaking(_, _, finished: false):
+            if speakerHasStartedAudioProvider?() == true {
+                clearLatencyWarning()
+                return
+            }
+            if case .readAloudStartup = activeLatencyPhase {
+                // Keep the existing startup timer running across intermediate speaking updates.
+                return
+            }
+            clearLatencyWarning()
+            let now = ProcessInfo.processInfo.systemUptime
+            activeLatencyPhase = .readAloudStartup(startedAt: now)
+            scheduleLatencyChecks(after: [
+                SystemResourcePressureMonitor.readAloudStartupDelaySeconds,
+            ])
+        case .listening, .speaking(_, _, finished: true), .copyPrompt, .message, .none:
+            // NEVER show the warning icon during normal recording or idle/finished/status pills.
+            clearLatencyWarning()
+        }
     }
 
     /// Draws Yap's orange text caret in place of an SF Symbol (used for "Remembered").

@@ -1,29 +1,22 @@
 import AppKit
 import QuartzCore
 
-/// Dedicated 100% click-through floating overlay rendering **Style A: Liquid Ink Shimmer**
+/// Dedicated 100% click-through floating overlay rendering opt-in **Style A: Liquid Ink Shimmer**
 /// (warm golden-amber → champagne → rose-gold iridescent sweep over 320 ms) across each newly
-/// typed word rect plus a subtle warm glowing caret aura riding smoothly at the live caret.
+/// typed word rect. NEVER renders a synthetic caret — always respects the target app's native caret.
 ///
-/// Configured with `sharingType = .none` so Tier 3 `SCStream` captures NEVER see the shimmer.
+/// Adapts contrast automatically for Light vs Dark surfaces so word sweeps stay crisp on both
+/// dark editors and light native chat inputs. Configured with `sharingType = .none` so Tier 3
+/// `SCStream` captures NEVER see the shimmer.
 @MainActor
 final class TypingShimmerOverlay {
     /// Duration (seconds) of each per-word Liquid Ink Shimmer sweep.
     static let wordShimmerDuration: CFTimeInterval = 0.32
-    /// Duration (seconds) of the caret aura fade-out when dictation finishes.
-    static let caretFadeOutDuration: CFTimeInterval = 0.18
 
     private let panel: ShimmerOverlayPanel
     private let rootLayer: CALayer
     private var currentScreenFrame: CGRect = .zero
     private var currentScale: CGFloat = 2.0
-
-    // Caret aura layers (warm radial halo + subtle golden-amber → rose-gold hairline)
-    private let caretContainer = CALayer()
-    private let caretGlowLayer = CAGradientLayer()
-    private let caretBarLayer = CAGradientLayer()
-    private var caretVisible = false
-    private var caretFadeWork: DispatchWorkItem?
     private var activeShimmerCount = 0
     private var panelHideWork: DispatchWorkItem?
 
@@ -56,8 +49,6 @@ final class TypingShimmerOverlay {
         currentScreenFrame = initialFrame
         currentScale = NSScreen.main?.backingScaleFactor ?? 2.0
         rootLayer.contentsScale = currentScale
-
-        configureCaretLayers()
     }
 
     // MARK: - Public API
@@ -71,117 +62,30 @@ final class TypingShimmerOverlay {
         panelHideWork = nil
 
         let localRect = toLocal(rectAppKit)
+        let isDark = Self.isDarkAppearance()
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if reduceMotion {
-            spawnReducedMotionPulse(in: localRect)
+            spawnReducedMotionPulse(in: localRect, isDark: isDark)
         } else {
-            spawnLiquidInkSweep(in: localRect)
-        }
-        pulseCaretAura()
-    }
-
-    /// Moves/shows the subtle warm glowing caret aura smoothly at `rectAppKit` (global AppKit coords).
-    func updateCaret(rectAppKit: CGRect) {
-        guard rectAppKit.height >= 4 else { return }
-        ensurePanelOnScreen(containing: rectAppKit)
-        panelHideWork?.cancel()
-        panelHideWork = nil
-        caretFadeWork?.cancel()
-        caretFadeWork = nil
-
-        let local = toLocal(rectAppKit)
-        let caretH = max(14.0, min(42.0, local.height))
-        let center = CGPoint(x: local.minX + 1.1, y: local.midY)
-        let auraW: CGFloat = 38.0
-        let auraH: CGFloat = max(40.0, caretH + 20.0)
-        let targetBounds = CGRect(x: 0, y: 0, width: auraW, height: auraH)
-
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-
-        if !caretVisible {
-            caretVisible = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            caretContainer.removeAllAnimations()
-            caretContainer.bounds = targetBounds
-            caretContainer.position = center
-            caretGlowLayer.frame = targetBounds
-            caretBarLayer.frame = CGRect(
-                x: (auraW - 2.2) * 0.5,
-                y: (auraH - caretH) * 0.5,
-                width: 2.2,
-                height: caretH
-            )
-            caretContainer.opacity = 1.0
-            CATransaction.commit()
-
-            let fadeIn = CABasicAnimation(keyPath: "opacity")
-            fadeIn.fromValue = 0.0
-            fadeIn.toValue = 1.0
-            fadeIn.duration = 0.10
-            fadeIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            caretContainer.add(fadeIn, forKey: "caretFadeIn")
-        } else {
-            CATransaction.begin()
-            if reduceMotion {
-                CATransaction.setDisableActions(true)
-            } else {
-                CATransaction.setAnimationDuration(0.055)
-                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
-            }
-            caretContainer.bounds = targetBounds
-            caretContainer.position = center
-            caretGlowLayer.frame = targetBounds
-            caretBarLayer.frame = CGRect(
-                x: (auraW - 2.2) * 0.5,
-                y: (auraH - caretH) * 0.5,
-                width: 2.2,
-                height: caretH
-            )
-            caretContainer.opacity = 1.0
-            CATransaction.commit()
+            spawnLiquidInkSweep(in: localRect, isDark: isDark)
         }
     }
 
-    /// Gently fades the glowing caret aura over 180 ms when dictation finishes and hides the
-    /// overlay panel once all active word shimmers complete.
+    /// Hides the overlay panel cleanly once all active word shimmers complete.
     func endSession() {
-        caretFadeWork?.cancel()
-        caretFadeWork = nil
-
-        if caretVisible {
-            caretVisible = false
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            caretContainer.opacity = 0.0
-            CATransaction.commit()
-
-            let fadeOut = CABasicAnimation(keyPath: "opacity")
-            fadeOut.fromValue = 1.0
-            fadeOut.toValue = 0.0
-            fadeOut.duration = Self.caretFadeOutDuration
-            fadeOut.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            caretContainer.add(fadeOut, forKey: "caretFadeOut")
-        }
-
-        schedulePanelHideIfIdle(after: max(Self.caretFadeOutDuration + 0.04, activeShimmerCount > 0 ? Self.wordShimmerDuration + 0.06 : 0.0))
+        schedulePanelHideIfIdle(after: activeShimmerCount > 0 ? Self.wordShimmerDuration + 0.06 : 0.02)
     }
 
     /// Immediately hides and clears all animations (e.g. on Escape cancel or app shutdown).
     func hideImmediately() {
-        caretFadeWork?.cancel()
-        caretFadeWork = nil
         panelHideWork?.cancel()
         panelHideWork = nil
-        caretVisible = false
         activeShimmerCount = 0
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        caretContainer.removeAllAnimations()
-        caretContainer.opacity = 0.0
-        for sub in rootLayer.sublayers ?? [] where sub !== caretContainer {
+        for sub in rootLayer.sublayers ?? [] {
             sub.removeAllAnimations()
             sub.removeFromSuperlayer()
         }
@@ -189,53 +93,14 @@ final class TypingShimmerOverlay {
         panel.orderOut(nil)
     }
 
-    // MARK: - Style A: Liquid Ink Shimmer Layers
+    // MARK: - Appearance-Aware Style A Liquid Ink Palette
 
-    private func configureCaretLayers() {
-        caretContainer.opacity = 0.0
-        caretContainer.contentsScale = currentScale
-
-        // Soft warm golden-amber -> coral-amber -> rose-gold radial caret halo
-        caretGlowLayer.type = .radial
-        caretGlowLayer.colors = [
-            CGColor(red: 1.00, green: 0.72, blue: 0.32, alpha: 0.44),
-            CGColor(red: 1.00, green: 0.45, blue: 0.42, alpha: 0.22),
-            CGColor(red: 1.00, green: 0.42, blue: 0.58, alpha: 0.00),
-        ]
-        caretGlowLayer.locations = [0.0, 0.48, 1.0]
-        caretGlowLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
-        caretGlowLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
-        caretGlowLayer.contentsScale = currentScale
-
-        // Delicate luminous vertical caret accent (subtle so it complements the native caret)
-        caretBarLayer.type = .axial
-        caretBarLayer.colors = [
-            CGColor(red: 1.00, green: 0.46, blue: 0.58, alpha: 0.65),
-            CGColor(red: 1.00, green: 0.58, blue: 0.26, alpha: 0.78),
-            CGColor(red: 1.00, green: 0.86, blue: 0.52, alpha: 0.72),
-        ]
-        caretBarLayer.locations = [0.0, 0.52, 1.0]
-        caretBarLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
-        caretBarLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-        caretBarLayer.cornerRadius = 1.1
-        caretBarLayer.contentsScale = currentScale
-
-        caretContainer.addSublayer(caretGlowLayer)
-        caretContainer.addSublayer(caretBarLayer)
-        rootLayer.addSublayer(caretContainer)
+    private static func isDarkAppearance() -> Bool {
+        let appearance = NSApp.effectiveAppearance
+        return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
-    private func pulseCaretAura() {
-        guard caretVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
-        pulse.values = [1.0, 1.18, 1.0]
-        pulse.keyTimes = [0.0, 0.25, 1.0]
-        pulse.duration = 0.22
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        caretGlowLayer.add(pulse, forKey: "wordLandingPulse")
-    }
-
-    private func spawnLiquidInkSweep(in localWordRect: CGRect) {
+    private func spawnLiquidInkSweep(in localWordRect: CGRect, isDark: Bool) {
         let padX: CGFloat = 4.0
         let padY: CGFloat = 2.0
         let pillBox = CGRect(
@@ -254,14 +119,23 @@ final class TypingShimmerOverlay {
 
         // 1. Soft warm golden-amber -> rose-gold radial backlight aura following the wave
         let auraW = max(52.0, pillBox.width * 1.25)
-        let auraH = max(32.0, pillBox.height + 14.0)
+        let auraH = max(30.0, pillBox.height + 12.0)
         let auraLayer = CAGradientLayer()
         auraLayer.type = .radial
-        auraLayer.colors = [
-            CGColor(red: 1.00, green: 0.72, blue: 0.32, alpha: 0.24),
-            CGColor(red: 0.98, green: 0.45, blue: 0.58, alpha: 0.14),
-            CGColor(red: 0.95, green: 0.35, blue: 0.52, alpha: 0.00),
-        ]
+        if isDark {
+            auraLayer.colors = [
+                CGColor(red: 1.00, green: 0.72, blue: 0.32, alpha: 0.24),
+                CGColor(red: 0.98, green: 0.45, blue: 0.58, alpha: 0.14),
+                CGColor(red: 0.95, green: 0.35, blue: 0.52, alpha: 0.00),
+            ]
+        } else {
+            // Richer burnished amber-copper -> rose-coral on light surfaces so it never washes out
+            auraLayer.colors = [
+                CGColor(red: 0.92, green: 0.52, blue: 0.08, alpha: 0.26),
+                CGColor(red: 0.88, green: 0.30, blue: 0.42, alpha: 0.16),
+                CGColor(red: 0.84, green: 0.24, blue: 0.38, alpha: 0.00),
+            ]
+        }
         auraLayer.locations = [0.0, 0.48, 1.0]
         auraLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
         auraLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
@@ -270,7 +144,7 @@ final class TypingShimmerOverlay {
         auraLayer.contentsScale = currentScale
         host.addSublayer(auraLayer)
 
-        // 2. Soft rounded pill clip containing the iridescent golden-amber -> champagne -> rose-gold wave
+        // 2. Soft rounded pill clip containing the iridescent golden-amber -> rose-gold wave
         let clipLayer = CALayer()
         clipLayer.frame = CGRect(origin: .zero, size: pillBox.size)
         clipLayer.cornerRadius = 5.5
@@ -280,13 +154,23 @@ final class TypingShimmerOverlay {
         let bandWidth = max(62.0, pillBox.width * 0.95)
         let shimmerBand = CAGradientLayer()
         shimmerBand.type = .axial
-        shimmerBand.colors = [
-            CGColor(red: 1.00, green: 0.72, blue: 0.30, alpha: 0.00),
-            CGColor(red: 1.00, green: 0.76, blue: 0.36, alpha: 0.36), // warm golden-amber
-            CGColor(red: 1.00, green: 0.95, blue: 0.80, alpha: 0.52), // bright champagne liquid-gold core
-            CGColor(red: 1.00, green: 0.56, blue: 0.68, alpha: 0.34), // rose-gold trailing edge
-            CGColor(red: 1.00, green: 0.50, blue: 0.65, alpha: 0.00),
-        ]
+        if isDark {
+            shimmerBand.colors = [
+                CGColor(red: 1.00, green: 0.72, blue: 0.30, alpha: 0.00),
+                CGColor(red: 1.00, green: 0.76, blue: 0.36, alpha: 0.36), // warm golden-amber
+                CGColor(red: 1.00, green: 0.95, blue: 0.80, alpha: 0.52), // bright champagne liquid-gold core
+                CGColor(red: 1.00, green: 0.56, blue: 0.68, alpha: 0.34), // rose-gold trailing edge
+                CGColor(red: 1.00, green: 0.50, blue: 0.65, alpha: 0.00),
+            ]
+        } else {
+            shimmerBand.colors = [
+                CGColor(red: 0.92, green: 0.54, blue: 0.08, alpha: 0.00),
+                CGColor(red: 0.94, green: 0.56, blue: 0.10, alpha: 0.44), // burnished amber-copper
+                CGColor(red: 0.98, green: 0.74, blue: 0.24, alpha: 0.56), // vivid warm gold core
+                CGColor(red: 0.90, green: 0.34, blue: 0.46, alpha: 0.42), // rose-coral trailing edge
+                CGColor(red: 0.86, green: 0.30, blue: 0.44, alpha: 0.00),
+            ]
+        }
         shimmerBand.locations = [0.0, 0.28, 0.52, 0.76, 1.0]
         // Slight diagonal sheen tilt matching Style A liquid ink specular sweep
         shimmerBand.startPoint = CGPoint(x: 0.0, y: 0.22)
@@ -297,11 +181,19 @@ final class TypingShimmerOverlay {
         // Subtle warm liquid wash across the full word pill that dissolves smoothly
         let tintLayer = CAGradientLayer()
         tintLayer.type = .axial
-        tintLayer.colors = [
-            CGColor(red: 1.00, green: 0.74, blue: 0.35, alpha: 0.13),
-            CGColor(red: 1.00, green: 0.92, blue: 0.74, alpha: 0.16),
-            CGColor(red: 1.00, green: 0.48, blue: 0.62, alpha: 0.13),
-        ]
+        if isDark {
+            tintLayer.colors = [
+                CGColor(red: 1.00, green: 0.74, blue: 0.35, alpha: 0.13),
+                CGColor(red: 1.00, green: 0.92, blue: 0.74, alpha: 0.16),
+                CGColor(red: 1.00, green: 0.48, blue: 0.62, alpha: 0.13),
+            ]
+        } else {
+            tintLayer.colors = [
+                CGColor(red: 0.94, green: 0.58, blue: 0.12, alpha: 0.18),
+                CGColor(red: 0.96, green: 0.74, blue: 0.26, alpha: 0.22),
+                CGColor(red: 0.90, green: 0.34, blue: 0.46, alpha: 0.18),
+            ]
+        }
         tintLayer.locations = [0.0, 0.5, 1.0]
         tintLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
         tintLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
@@ -311,7 +203,7 @@ final class TypingShimmerOverlay {
         clipLayer.addSublayer(tintLayer)
         clipLayer.addSublayer(shimmerBand)
         host.addSublayer(clipLayer)
-        rootLayer.insertSublayer(host, below: caretContainer)
+        rootLayer.addSublayer(host)
 
         activeShimmerCount += 1
 
@@ -321,7 +213,7 @@ final class TypingShimmerOverlay {
             host?.removeFromSuperlayer()
             guard let self else { return }
             self.activeShimmerCount = max(0, self.activeShimmerCount - 1)
-            if self.activeShimmerCount == 0 && !self.caretVisible {
+            if self.activeShimmerCount == 0 {
                 self.schedulePanelHideIfIdle(after: 0.05)
             }
         }
@@ -358,7 +250,7 @@ final class TypingShimmerOverlay {
         CATransaction.commit()
     }
 
-    private func spawnReducedMotionPulse(in localWordRect: CGRect) {
+    private func spawnReducedMotionPulse(in localWordRect: CGRect, isDark: Bool) {
         let padX: CGFloat = 4.0
         let padY: CGFloat = 2.0
         let pillBox = CGRect(
@@ -369,17 +261,25 @@ final class TypingShimmerOverlay {
         )
         let pill = CAGradientLayer()
         pill.type = .axial
-        pill.colors = [
-            CGColor(red: 1.00, green: 0.74, blue: 0.35, alpha: 0.22),
-            CGColor(red: 1.00, green: 0.92, blue: 0.74, alpha: 0.24),
-            CGColor(red: 1.00, green: 0.52, blue: 0.64, alpha: 0.20),
-        ]
+        if isDark {
+            pill.colors = [
+                CGColor(red: 1.00, green: 0.74, blue: 0.35, alpha: 0.22),
+                CGColor(red: 1.00, green: 0.92, blue: 0.74, alpha: 0.24),
+                CGColor(red: 1.00, green: 0.52, blue: 0.64, alpha: 0.20),
+            ]
+        } else {
+            pill.colors = [
+                CGColor(red: 0.94, green: 0.58, blue: 0.12, alpha: 0.26),
+                CGColor(red: 0.96, green: 0.74, blue: 0.26, alpha: 0.30),
+                CGColor(red: 0.90, green: 0.34, blue: 0.46, alpha: 0.26),
+            ]
+        }
         pill.startPoint = CGPoint(x: 0.0, y: 0.5)
         pill.endPoint = CGPoint(x: 1.0, y: 0.5)
         pill.frame = pillBox
         pill.cornerRadius = 5.5
         pill.contentsScale = currentScale
-        rootLayer.insertSublayer(pill, below: caretContainer)
+        rootLayer.addSublayer(pill)
 
         activeShimmerCount += 1
 
@@ -388,7 +288,7 @@ final class TypingShimmerOverlay {
             pill?.removeFromSuperlayer()
             guard let self else { return }
             self.activeShimmerCount = max(0, self.activeShimmerCount - 1)
-            if self.activeShimmerCount == 0 && !self.caretVisible {
+            if self.activeShimmerCount == 0 {
                 self.schedulePanelHideIfIdle(after: 0.05)
             }
         }
@@ -420,9 +320,6 @@ final class TypingShimmerOverlay {
                 panel.setFrame(targetFrame, display: false)
                 panel.contentView?.frame = NSRect(origin: .zero, size: targetFrame.size)
                 rootLayer.contentsScale = targetScale
-                caretContainer.contentsScale = targetScale
-                caretGlowLayer.contentsScale = targetScale
-                caretBarLayer.contentsScale = targetScale
             }
         }
         if !panel.isVisible {
@@ -443,7 +340,7 @@ final class TypingShimmerOverlay {
         panelHideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if !self.caretVisible && self.activeShimmerCount == 0 {
+            if self.activeShimmerCount == 0 {
                 self.panel.orderOut(nil)
             }
         }

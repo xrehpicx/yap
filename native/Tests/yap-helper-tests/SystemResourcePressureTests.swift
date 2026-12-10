@@ -172,4 +172,113 @@ final class SystemResourcePressureTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(load1m, 0.0)
         }
     }
+
+    // MARK: - Latency-Gated Warning Icon Tests
+
+    func testLatencyGateNeverShowsDuringListeningOrInactiveEvenUnderHeavyLoad() {
+        let heavyLoad = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.heavyLoadReason)
+        let thermal = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.thermalReason)
+        let migration = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.migrationReason)
+
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(context: .listening, pressure: heavyLoad))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(context: .listening, pressure: thermal))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(context: .listening, pressure: migration))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(context: .inactive, pressure: heavyLoad))
+    }
+
+    func testLatencyGateNeverShowsForFastDictationsEvenUnderHeavyLoad() {
+        let heavyLoad = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.heavyLoadReason)
+
+        // Instant 4.5 ms run, fast 400 ms run, and 990 ms run MUST NEVER show the warning icon!
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .transcribing(elapsedSeconds: 0.0045),
+            pressure: heavyLoad
+        ))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .transcribing(elapsedSeconds: 0.400),
+            pressure: heavyLoad
+        ))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .transcribing(elapsedSeconds: 0.99),
+            pressure: heavyLoad
+        ))
+    }
+
+    func testLatencyGateRevealsReasonOnSlowTranscribing() {
+        let heavyLoad = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.heavyLoadReason)
+        let thermal = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.thermalReason)
+        let migration = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.migrationReason)
+
+        // >= 1.0 s transcribing with resource pressure reveals exact reason tooltip.
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .transcribing(elapsedSeconds: 1.0),
+                pressure: heavyLoad
+            ),
+            SystemResourcePressureMonitor.heavyLoadReason
+        )
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .transcribing(elapsedSeconds: 1.1),
+                pressure: thermal
+            ),
+            SystemResourcePressureMonitor.thermalReason
+        )
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .transcribing(elapsedSeconds: 1.05),
+                pressure: migration
+            ),
+            SystemResourcePressureMonitor.migrationReason
+        )
+
+        // Without sensor pressure: still hidden at 1.2 s, reveals generic slow warning at >= 1.5 s.
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .transcribing(elapsedSeconds: 1.2),
+            pressure: .normal
+        ))
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .transcribing(elapsedSeconds: 1.5),
+                pressure: .normal
+            ),
+            SystemResourcePressureMonitor.genericSlowReason
+        )
+    }
+
+    func testLatencyGateReadAloudStartupAndImmediateClearOnFirstAudio() {
+        let heavyLoad = ResourcePressureState.constrained(reason: SystemResourcePressureMonitor.heavyLoadReason)
+
+        // Fast Read Aloud startup (< 1.2 s) NEVER shows the icon even under heavy load.
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .readAloudStartup(elapsedSeconds: 0.4, hasStartedAudio: false),
+            pressure: heavyLoad
+        ))
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .readAloudStartup(elapsedSeconds: 1.19, hasStartedAudio: false),
+            pressure: heavyLoad
+        ))
+
+        // Slow Read Aloud startup (>= 1.2 s before first audio) reveals detected pressure or generic reason.
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .readAloudStartup(elapsedSeconds: 1.2, hasStartedAudio: false),
+                pressure: heavyLoad
+            ),
+            SystemResourcePressureMonitor.heavyLoadReason
+        )
+        XCTAssertEqual(
+            SystemResourcePressureMonitor.latencyGatedWarningReason(
+                context: .readAloudStartup(elapsedSeconds: 1.3, hasStartedAudio: false),
+                pressure: .normal
+            ),
+            SystemResourcePressureMonitor.genericSlowReason
+        )
+
+        // Clears immediately the moment first audio begins playing!
+        XCTAssertNil(SystemResourcePressureMonitor.latencyGatedWarningReason(
+            context: .readAloudStartup(elapsedSeconds: 2.5, hasStartedAudio: true),
+            pressure: heavyLoad
+        ))
+    }
 }

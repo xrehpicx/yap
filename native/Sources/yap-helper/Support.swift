@@ -183,9 +183,9 @@ struct Config: Codable, Equatable {
     /// Stream stabilized words directly into the focused input while holding the hotkey without
     /// touching the clipboard ("Type as you speak"). Opt-in while users try it.
     var liveTypeAsYouSpeak = false
-    /// Sweep a warm golden-amber Liquid Ink Shimmer across each newly live-typed word and show a
-    /// soft glowing caret aura. Enabled by default whenever live typing is on.
-    var typingShimmerAnimation = true
+    /// Sweep a warm golden-amber Liquid Ink Shimmer across each newly live-typed word (word-only;
+    /// never draws a synthetic caret). Disabled by default so live typing stays zero-overhead.
+    var typingShimmerAnimation = false
     var sounds = true
     var hud = true
     var history = true

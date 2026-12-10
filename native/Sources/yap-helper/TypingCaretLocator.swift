@@ -77,6 +77,22 @@ enum TypingCoordinateMapper {
         return true
     }
 
+    /// Sanitizes generous native paragraph/bubble line-height padding (e.g. Apple Notes or
+    /// Messages bubbles returning 30–36 pt tall line rects for 15 pt text) so optional word shimmer
+    /// centers tightly around the actual glyph band (~22–26 pt) instead of flashing a washed-out box.
+    static func sanitizeWordRect(_ quartzRect: CGRect) -> CGRect {
+        let maxSingleLineHeight: CGFloat = 26.0
+        guard quartzRect.size.height > maxSingleLineHeight else { return quartzRect }
+        let targetHeight: CGFloat = 22.0
+        let dy = (quartzRect.size.height - targetHeight) * 0.5
+        return CGRect(
+            x: quartzRect.origin.x,
+            y: quartzRect.origin.y + dy,
+            width: quartzRect.size.width,
+            height: targetHeight
+        )
+    }
+
     /// Validates a caret rect (zero or thin width allowed, plausible height in `[5, 72]` pt).
     static func isValidCaretRect(_ quartzRect: CGRect, windowFrameQuartz: CGRect?) -> Bool {
         guard quartzRect.origin.x.isFinite, quartzRect.origin.y.isFinite,
@@ -384,7 +400,6 @@ enum CaretTrackingTier: String, Sendable {
 
 struct WordBoundsMeasurement: Equatable, Sendable {
     let wordRectAppKit: CGRect?
-    let caretRectAppKit: CGRect?
     let tier: CaretTrackingTier
     let scrolled: Bool
 }
@@ -517,45 +532,6 @@ final class TypingCaretLocator: @unchecked Sendable {
         }
     }
 
-    /// Returns the current live caret rect in AppKit screen coordinates if available via AX.
-    func currentCaretRectAppKit() -> CGRect? {
-        lock.lock()
-        let pid = activePID
-        let cachedEl = activeFocusedElement
-        let winFrame = activeWindowFrameQuartz
-        lock.unlock()
-        guard let pid else { return nil }
-
-        if pid == getpid() {
-            return Self.localProcessCaretRectAppKit()
-        }
-
-        let primaryH = TypingCoordinateMapper.primaryScreenHeight()
-        guard let target = Self.resolveFocusedElement(pid: pid, cached: cachedEl) else { return nil }
-
-        // Tier 1 caret rect
-        if let sel = Self.readSelectedCFRange(target) {
-            if let r = Self.queryBoundsForRange(target, range: CFRange(location: sel.location + sel.length, length: 0)),
-               TypingCoordinateMapper.isValidCaretRect(r, windowFrameQuartz: winFrame)
-            {
-                return TypingCoordinateMapper.quartzToAppKit(r, primaryScreenHeight: primaryH)
-            }
-        }
-
-        // Tier 2 caret rect
-        if let markerEl = Self.findMarkerCapableElement(startingAt: target),
-           let selMR = Self.axAttr(markerEl, "AXSelectedTextMarkerRange"),
-           let endM = Self.axParam(markerEl, "AXEndTextMarkerForTextMarkerRange", selMR),
-           let collapsed = Self.axParam(markerEl, "AXTextMarkerRangeForUnorderedTextMarkers", [endM, endM] as CFArray),
-           let r = Self.axCGRect(Self.axParam(markerEl, "AXBoundsForTextMarkerRange", collapsed)),
-           TypingCoordinateMapper.isValidCaretRect(r, windowFrameQuartz: winFrame)
-        {
-            return TypingCoordinateMapper.quartzToAppKit(r, primaryScreenHeight: primaryH)
-        }
-
-        return nil
-    }
-
     /// Captures the pre-insertion anchor (Tier 1 location, Tier 2 text marker, and/or Tier 3
     /// before-frame snapshot) immediately BEFORE inserting a word.
     func prepareWordAnchor() {
@@ -608,8 +584,8 @@ final class TypingCaretLocator: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Resolves the exact AppKit screen `CGRect` of the word that was just inserted, plus the live
-    /// caret rect, cascading cleanly across Tier 1 → Tier 2 → Tier 3.
+    /// Resolves the exact AppKit screen `CGRect` of the word that was just inserted, cascading
+    /// cleanly across Tier 1 → Tier 2 → Tier 3.
     func resolveWordBounds(expectedCharCount: Int) async -> WordBoundsMeasurement {
         lock.lock()
         let pid = activePID
@@ -620,7 +596,7 @@ final class TypingCaretLocator: @unchecked Sendable {
         lock.unlock()
 
         guard let pid else {
-            return WordBoundsMeasurement(wordRectAppKit: nil, caretRectAppKit: nil, tier: .tier1AXRange, scrolled: false)
+            return WordBoundsMeasurement(wordRectAppKit: nil, tier: .tier1AXRange, scrolled: false)
         }
 
         // Fast in-process AppKit path when dictating into Yap itself.
@@ -628,45 +604,70 @@ final class TypingCaretLocator: @unchecked Sendable {
             if let res = Self.localProcessResolveWordBounds(startLocation: anchor?.tier1Location) {
                 return res
             }
-            return WordBoundsMeasurement(wordRectAppKit: nil, caretRectAppKit: nil, tier: .tier1AXRange, scrolled: false)
+            return WordBoundsMeasurement(wordRectAppKit: nil, tier: .tier1AXRange, scrolled: false)
         }
 
         let primaryH = TypingCoordinateMapper.primaryScreenHeight()
 
         // Try Tier 1 & Tier 2 unless already promoted to Tier 3.
         if !isTier3 {
-            // Brief settle so target app processes the final CGEvent before AX query (~4 ms).
-            try? await Task.sleep(nanoseconds: 4_000_000)
+            // Native AppKit/SwiftUI/Catalyst inputs (Notes, Messages, WhatsApp) process synthetic
+            // CGEvent keystrokes asynchronously on their main runloop. Micro-poll up to ~40 ms
+            // until `endLoc >= startLoc + expectedCharCount` or `endLoc` stabilizes.
+            try? await Task.sleep(nanoseconds: 6_000_000)
 
             let target = Self.resolveFocusedElement(pid: pid, cached: cachedEl)
 
             // --- Tier 1: Native AXBoundsForRange (~0.012 ms) ---
-            if let target, let startLoc = anchor?.tier1Location,
-               let endSel = Self.readSelectedCFRange(target)
-            {
-                let endLoc = endSel.location
+            if let target, let startLoc = anchor?.tier1Location {
+                let targetEnd = startLoc + max(1, expectedCharCount)
+                var endLoc = Self.readSelectedCFRange(target)?.location ?? startLoc
+                var prevEndLoc = endLoc
+                var stableReads = 0
+
+                for _ in 0..<5 {
+                    if endLoc >= targetEnd { break }
+                    try? await Task.sleep(nanoseconds: 7_000_000)
+                    let polled = Self.readSelectedCFRange(target)?.location ?? endLoc
+                    if polled > startLoc && polled == prevEndLoc {
+                        stableReads += 1
+                        if stableReads >= 2 {
+                            endLoc = polled
+                            break
+                        }
+                    } else {
+                        stableReads = 0
+                    }
+                    prevEndLoc = polled
+                    endLoc = polled
+                }
+
                 if endLoc > startLoc {
                     let wordRange = CFRange(location: startLoc, length: endLoc - startLoc)
-                    if let qWord = Self.queryBoundsForRange(target, range: wordRange),
-                       TypingCoordinateMapper.isValidWordRect(qWord, windowFrameQuartz: winFrame),
-                       !isDegenerateRepeatedRect(qWord)
-                    {
-                        recordValidAXRect(qWord, tier: .tier1AXRange)
-                        let wordAppKit = TypingCoordinateMapper.quartzToAppKit(qWord, primaryScreenHeight: primaryH)
-                        let caretAppKit: CGRect
-                        if let qCaret = Self.queryBoundsForRange(target, range: CFRange(location: endLoc, length: 0)),
-                           TypingCoordinateMapper.isValidCaretRect(qCaret, windowFrameQuartz: winFrame)
-                        {
-                            caretAppKit = TypingCoordinateMapper.quartzToAppKit(qCaret, primaryScreenHeight: primaryH)
-                        } else {
-                            caretAppKit = Self.caretAtRightEdge(of: wordAppKit)
+                    if var qWord = Self.queryBoundsForRange(target, range: wordRange) {
+                        // Guard wrapped multi-line rects (Notes / Messages / WhatsApp bubbles):
+                        // if the word wrapped onto a new line (`height > 36`), narrow to the
+                        // end-line tail so we never flash a giant 2-line rectangle.
+                        if qWord.height > 36.0 {
+                            qWord = Self.narrowWrappedTier1Rect(
+                                target: target,
+                                startLoc: startLoc,
+                                endLoc: endLoc,
+                                fallback: qWord
+                            )
                         }
-                        return WordBoundsMeasurement(
-                            wordRectAppKit: wordAppKit,
-                            caretRectAppKit: caretAppKit,
-                            tier: .tier1AXRange,
-                            scrolled: false
-                        )
+                        if TypingCoordinateMapper.isValidWordRect(qWord, windowFrameQuartz: winFrame),
+                           !isDegenerateRepeatedRect(qWord)
+                        {
+                            recordValidAXRect(qWord, tier: .tier1AXRange)
+                            let sanitized = TypingCoordinateMapper.sanitizeWordRect(qWord)
+                            let wordAppKit = TypingCoordinateMapper.quartzToAppKit(sanitized, primaryScreenHeight: primaryH)
+                            return WordBoundsMeasurement(
+                                wordRectAppKit: wordAppKit,
+                                tier: .tier1AXRange,
+                                scrolled: false
+                            )
+                        }
                     }
                 }
             }
@@ -697,21 +698,12 @@ final class TypingCaretLocator: @unchecked Sendable {
                     qWord = rect
                 }
 
-                if let validQ = qWord, !isDegenerateRepeatedRect(validQ) {
+                if let validQ = qWord, validQ.height <= 36.0, !isDegenerateRepeatedRect(validQ) {
                     recordValidAXRect(validQ, tier: .tier2AXTextMarker)
-                    let wordAppKit = TypingCoordinateMapper.quartzToAppKit(validQ, primaryScreenHeight: primaryH)
-                    let caretAppKit: CGRect
-                    if let collapsed = Self.axParam(markerEl, "AXTextMarkerRangeForUnorderedTextMarkers", [endM, endM] as CFArray),
-                       let qCaret = Self.axCGRect(Self.axParam(markerEl, "AXBoundsForTextMarkerRange", collapsed)),
-                       TypingCoordinateMapper.isValidCaretRect(qCaret, windowFrameQuartz: winFrame)
-                    {
-                        caretAppKit = TypingCoordinateMapper.quartzToAppKit(qCaret, primaryScreenHeight: primaryH)
-                    } else {
-                        caretAppKit = Self.caretAtRightEdge(of: wordAppKit)
-                    }
+                    let sanitized = TypingCoordinateMapper.sanitizeWordRect(validQ)
+                    let wordAppKit = TypingCoordinateMapper.quartzToAppKit(sanitized, primaryScreenHeight: primaryH)
                     return WordBoundsMeasurement(
                         wordRectAppKit: wordAppKit,
-                        caretRectAppKit: caretAppKit,
                         tier: .tier2AXTextMarker,
                         scrolled: false
                     )
@@ -728,6 +720,30 @@ final class TypingCaretLocator: @unchecked Sendable {
             expectedCharCount: expectedCharCount,
             primaryScreenHeight: primaryH
         )
+    }
+
+    /// Narrows a multi-line wrapped Tier 1 `AXBoundsForRange` rect down to the single end-line
+    /// portion of the newly typed word.
+    private static func narrowWrappedTier1Rect(
+        target: AXUIElement,
+        startLoc: Int,
+        endLoc: Int,
+        fallback: CGRect
+    ) -> CGRect {
+        let totalLen = endLoc - startLoc
+        guard totalLen > 1 else { return fallback }
+        // Shrink from `totalLen - 1` toward `1` (at most 8 probes) to find the longest single-line suffix.
+        var tailLen = max(1, totalLen - 1)
+        for _ in 0..<8 {
+            if let rect = queryBoundsForRange(target, range: CFRange(location: endLoc - tailLen, length: tailLen)),
+               rect.width > 1.0, rect.height >= 5.0, rect.height <= 36.0
+            {
+                return rect
+            }
+            if tailLen <= 1 { break }
+            tailLen = max(1, tailLen / 2)
+        }
+        return fallback
     }
 
     // MARK: - Degenerate Detection & Tier 3 Auto-Promotion
@@ -906,7 +922,7 @@ final class TypingCaretLocator: @unchecked Sendable {
         primaryScreenHeight: CGFloat
     ) async -> WordBoundsMeasurement {
         guard let before = beforeFrame else {
-            return WordBoundsMeasurement(wordRectAppKit: nil, caretRectAppKit: nil, tier: .tier3ScreenDiff, scrolled: false)
+            return WordBoundsMeasurement(wordRectAppKit: nil, tier: .tier3ScreenDiff, scrolled: false)
         }
 
         // Wait ~20–32 ms for the next SCStream damage frame after CGEvent insertion.
@@ -927,7 +943,7 @@ final class TypingCaretLocator: @unchecked Sendable {
               after.height == before.height,
               after.bytesPerRow == before.bytesPerRow
         else {
-            return WordBoundsMeasurement(wordRectAppKit: nil, caretRectAppKit: nil, tier: .tier3ScreenDiff, scrolled: false)
+            return WordBoundsMeasurement(wordRectAppKit: nil, tier: .tier3ScreenDiff, scrolled: false)
         }
 
         let diff = before.bytes.withUnsafeBufferPointer { pb in
@@ -947,7 +963,6 @@ final class TypingCaretLocator: @unchecked Sendable {
         if diff.scrolled || diff.boundingBoxPx == nil {
             return WordBoundsMeasurement(
                 wordRectAppKit: nil,
-                caretRectAppKit: nil,
                 tier: .tier3ScreenDiff,
                 scrolled: diff.scrolled
             )
@@ -960,10 +975,8 @@ final class TypingCaretLocator: @unchecked Sendable {
             windowFrameQuartz: after.windowFrameQuartz,
             primaryScreenHeight: primaryScreenHeight
         )
-        let caretAppKit = Self.caretAtRightEdge(of: wordAppKit)
         return WordBoundsMeasurement(
             wordRectAppKit: wordAppKit,
-            caretRectAppKit: caretAppKit,
             tier: .tier3ScreenDiff,
             scrolled: false
         )
@@ -976,23 +989,6 @@ final class TypingCaretLocator: @unchecked Sendable {
             guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else { return nil }
             let range = tv.selectedRange()
             return range.location == NSNotFound ? nil : range.location
-        }
-        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
-    }
-
-    private static func localProcessCaretRectAppKit() -> CGRect? {
-        let read: () -> CGRect? = {
-            guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView,
-                  let lm = tv.layoutManager, let tc = tv.textContainer
-            else { return nil }
-            let sel = tv.selectedRange()
-            guard sel.location != NSNotFound else { return nil }
-            let glyphIndex = lm.glyphIndexForCharacter(at: min(sel.location, max(0, (tv.string as NSString).length)))
-            var rect = lm.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 0), in: tc)
-            rect.origin.x += tv.textContainerOrigin.x
-            rect.origin.y += tv.textContainerOrigin.y
-            let winRect = tv.convert(rect, to: nil)
-            return tv.window?.convertToScreen(winRect)
         }
         return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
     }
@@ -1015,7 +1011,6 @@ final class TypingCaretLocator: @unchecked Sendable {
             guard screenRect.width > 1, screenRect.height >= 5, screenRect.height <= 72 else { return nil }
             return WordBoundsMeasurement(
                 wordRectAppKit: screenRect,
-                caretRectAppKit: Self.caretAtRightEdge(of: screenRect),
                 tier: .tier1AXRange,
                 scrolled: false
             )
@@ -1024,15 +1019,6 @@ final class TypingCaretLocator: @unchecked Sendable {
     }
 
     // MARK: - Low-Level AX Helpers
-
-    private static func caretAtRightEdge(of wordRectAppKit: CGRect) -> CGRect {
-        CGRect(
-            x: wordRectAppKit.maxX + 1.0,
-            y: wordRectAppKit.origin.y,
-            width: 2.2,
-            height: max(12.0, wordRectAppKit.size.height)
-        )
-    }
 
     private static func backingScale(forQuartzFrame quartzFrame: CGRect) -> CGFloat {
         let read: () -> CGFloat = {

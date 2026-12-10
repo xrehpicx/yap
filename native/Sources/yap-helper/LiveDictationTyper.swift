@@ -7,22 +7,34 @@ import Foundation
 
 /// Append-only stable-prefix consensus extractor for incremental ASR passes.
 ///
-/// Requires each word to remain stable across **2 consecutive passes** while maintaining a
-/// trailing `stabilityLag` (default 2 words) so words still being articulated or subject to
-/// homophone revision are held back — guaranteeing zero flicker and zero duplicate emission.
+/// Requires each word to remain stable across **2 consecutive passes** while maintaining an
+/// active-speech `stabilityLag` (default 1 word so only the single in-progress word is held back
+/// for zero jitter/flicker). When the speaker pauses (`trailingSilenceSeconds >= pauseFlushSilenceSeconds`)
+/// and 2 consecutive passes agree on the exact trailing words, the effective lag drops to `0` so
+/// the final 1–2 words flush immediately without waiting for key-up or a second sentence.
 struct StablePrefixConsensus: Sendable {
+    /// Minimum trailing silence (seconds) before dropping effective lag to `0` to flush the tail.
+    static let defaultPauseFlushSilenceSeconds: Double = 0.45
+
     let stabilityLag: Int
+    let pauseFlushSilenceSeconds: Double
     private(set) var emittedWords: [String] = []
+    private(set) var didPauseFlush = false
     private var previousWords: [String] = []
     private var previousNormalized: [String] = []
 
-    init(stabilityLag: Int = 2) {
+    init(
+        stabilityLag: Int = 1,
+        pauseFlushSilenceSeconds: Double = defaultPauseFlushSilenceSeconds
+    ) {
         self.stabilityLag = max(0, stabilityLag)
+        self.pauseFlushSilenceSeconds = max(0, pauseFlushSilenceSeconds)
     }
 
-    /// Feeds the latest full partial hypothesis string from incremental ASR and returns ONLY the
-    /// newly confirmed words to append right now. Never mutates or re-emits previously confirmed words.
-    mutating func ingest(hypothesis: String) -> [String] {
+    /// Feeds the latest full partial hypothesis string from incremental ASR along with the current
+    /// trailing silence duration (seconds) and returns ONLY the newly confirmed words to append
+    /// right now. Never mutates or re-emits previously confirmed words.
+    mutating func ingest(hypothesis: String, trailingSilenceSeconds: Double = 0) -> [String] {
         let words = Self.tokenize(hypothesis)
         let norm = words.map(Self.normalizeToken)
 
@@ -31,23 +43,20 @@ struct StablePrefixConsensus: Sendable {
             previousNormalized = norm
         }
 
-        // Need at least 2 passes and enough words beyond the stability lag to confirm anything.
-        guard !previousNormalized.isEmpty, words.count > stabilityLag else {
+        // Need at least 2 consecutive passes to confirm anything.
+        guard !previousNormalized.isEmpty, !words.isEmpty else {
+            didPauseFlush = false
             return []
         }
 
-        let maxConfirmable = words.count - stabilityLag
         let emittedCount = emittedWords.count
-        guard maxConfirmable > emittedCount else {
-            return []
-        }
 
         // 1. Standard longest common normalized prefix between previous and current passes.
         let commonPrefix = Self.longestCommonPrefixCount(previousNormalized, norm)
 
-        let confirmedEnd: Int
+        let stableEnd: Int
         if commonPrefix >= emittedCount {
-            confirmedEnd = min(commonPrefix, maxConfirmable)
+            stableEnd = commonPrefix
         } else {
             // 2. Resilient tail-anchor check: if an early already-emitted word was tweaked by ASR
             //    (e.g., "to" -> "two" at index 1 while we already emitted 6 words), verify that the
@@ -57,26 +66,51 @@ struct StablePrefixConsensus: Sendable {
             guard anchorLen > 0,
                   previousNormalized.count >= emittedCount,
                   norm.count >= emittedCount
-            else { return [] }
+            else {
+                didPauseFlush = false
+                return []
+            }
 
             let emittedNormTail = emittedWords[(emittedCount - anchorLen)..<emittedCount].map(Self.normalizeToken)
             let prevTail = Array(previousNormalized[(emittedCount - anchorLen)..<emittedCount])
             let currTail = Array(norm[(emittedCount - anchorLen)..<emittedCount])
             guard prevTail == emittedNormTail, currTail == emittedNormTail else {
+                didPauseFlush = false
                 return []
             }
 
             var end = emittedCount
-            let limit = min(previousNormalized.count, maxConfirmable)
+            let limit = min(previousNormalized.count, norm.count)
             while end < limit, previousNormalized[end] == norm[end] {
                 end += 1
             }
-            confirmedEnd = end
+            stableEnd = end
         }
 
+        // Actively speaking mid-sentence -> keep full `stabilityLag` (zero jitter/flicker).
+        // Paused (`trailingSilenceSeconds >= pauseFlushSilenceSeconds`) AND 2 consecutive ASR
+        // passes produced the exact same trailing words -> drop effective lag to 0 and flush!
+        let isSilentPause = trailingSilenceSeconds >= pauseFlushSilenceSeconds
+        let trailingWordsStable = (previousNormalized.count == norm.count) && (stableEnd == words.count)
+        let effectiveLag = (isSilentPause && trailingWordsStable) ? 0 : stabilityLag
+
+        if !isSilentPause {
+            didPauseFlush = false
+        }
+
+        guard words.count > effectiveLag else {
+            return []
+        }
+
+        let maxConfirmable = words.count - effectiveLag
+        let confirmedEnd = min(stableEnd, maxConfirmable)
         guard confirmedEnd > emittedCount else { return [] }
+
         let newlyConfirmed = Array(words[emittedCount..<confirmedEnd])
         emittedWords.append(contentsOf: newlyConfirmed)
+        if effectiveLag == 0 {
+            didPauseFlush = true
+        }
         return newlyConfirmed
     }
 
@@ -84,6 +118,7 @@ struct StablePrefixConsensus: Sendable {
         emittedWords.removeAll(keepingCapacity: false)
         previousWords.removeAll(keepingCapacity: false)
         previousNormalized.removeAll(keepingCapacity: false)
+        didPauseFlush = false
     }
 
     static func tokenize(_ text: String) -> [String] {
@@ -106,6 +141,91 @@ struct StablePrefixConsensus: Sendable {
     }
 }
 
+// MARK: - Voice-Paced Adaptive Character Drip
+
+/// Tracks the speaker's rolling speaking rate (chars/sec) and adapts keystroke drip speed so
+/// live typing glides continuously at ~1.15× voice pace when backlog is small, accelerating
+/// smoothly only if backlog builds — eliminating chunky burst-and-stall interval pasting.
+struct VoicePacedCadence: Sendable {
+    static let defaultSpeakingCharsPerSecond: Double = 18.0
+    static let minSpeakingCharsPerSecond: Double = 12.0
+    static let maxSpeakingCharsPerSecond: Double = 34.0
+    static let minCruiseCharsPerSecond: Double = 16.0
+    static let maxCruiseCharsPerSecond: Double = 32.0
+    static let lowBacklogLimit = 10
+    static let accelerateThreshold = 14
+    static let maxCatchUpCharsPerSecond: Double = 65.0
+
+    private(set) var speakingCharsPerSecond: Double = defaultSpeakingCharsPerSecond
+    private var lastArrivalTime: TimeInterval?
+
+    init(initialSpeakingCharsPerSecond: Double = defaultSpeakingCharsPerSecond) {
+        self.speakingCharsPerSecond = Self.clamp(
+            initialSpeakingCharsPerSecond,
+            min: Self.minSpeakingCharsPerSecond,
+            max: Self.maxSpeakingCharsPerSecond
+        )
+    }
+
+    /// Updates the rolling speaking rate EMA from newly confirmed characters arriving at monotonic
+    /// timestamp `now` (seconds). Long silence pauses (`> 2.5 s`) reset the anchor instead of
+    /// pulling down the estimated speech rate.
+    mutating func recordArrival(charCount: Int, now: TimeInterval) {
+        guard charCount > 0 else { return }
+        defer { lastArrivalTime = now }
+        guard let prev = lastArrivalTime else { return }
+        let dt = now - prev
+        guard dt >= 0.08, dt <= 2.5 else { return }
+        let sample = Self.clamp(
+            Double(charCount) / dt,
+            min: Self.minSpeakingCharsPerSecond,
+            max: Self.maxSpeakingCharsPerSecond
+        )
+        speakingCharsPerSecond = speakingCharsPerSecond * 0.65 + sample * 0.35
+    }
+
+    /// Computes the smooth target emission rate (chars/sec) for `backlogChars` remaining in queue.
+    func targetCharsPerSecond(backlogChars: Int) -> Double {
+        let backlog = max(0, backlogChars)
+        let cruiseRate = Self.clamp(
+            speakingCharsPerSecond * 1.15,
+            min: Self.minCruiseCharsPerSecond,
+            max: Self.maxCruiseCharsPerSecond
+        )
+        if backlog <= Self.lowBacklogLimit {
+            return cruiseRate
+        }
+        if backlog <= Self.accelerateThreshold {
+            let t = Double(backlog - Self.lowBacklogLimit) / Double(Self.accelerateThreshold - Self.lowBacklogLimit)
+            let rampTarget = max(cruiseRate, 35.0)
+            return cruiseRate + (rampTarget - cruiseRate) * t
+        }
+        let catchUpStart = max(cruiseRate, 35.0)
+        let t = min(1.0, Double(backlog - Self.accelerateThreshold) / 30.0)
+        return catchUpStart + (Self.maxCatchUpCharsPerSecond - catchUpStart) * t
+    }
+
+    /// Per-character keystroke delay in nanoseconds.
+    func charDelayNanoseconds(backlogChars: Int) -> UInt64 {
+        let cps = targetCharsPerSecond(backlogChars: backlogChars)
+        return UInt64((1_000_000_000.0 / cps).rounded())
+    }
+
+    /// Subtle inter-word breath after emitting a space (zero when catching up).
+    func wordBreathNanoseconds(backlogChars: Int) -> UInt64 {
+        backlogChars <= Self.lowBacklogLimit ? 10_000_000 : 0
+    }
+
+    mutating func reset() {
+        speakingCharsPerSecond = Self.defaultSpeakingCharsPerSecond
+        lastArrivalTime = nil
+    }
+
+    private static func clamp(_ value: Double, min lo: Double, max hi: Double) -> Double {
+        Swift.max(lo, Swift.min(hi, value))
+    }
+}
+
 // MARK: - Key-Up Minimal Suffix Diff
 
 struct KeyUpPatch: Equatable, Sendable {
@@ -123,8 +243,18 @@ struct KeyUpPatch: Equatable, Sendable {
 /// complete formatted `finalText` — appending remaining words cleanly, fixing tiny trailing
 /// punctuation/clause cleanups via minimal Backspace + retype, and NEVER deleting a whole paragraph.
 enum KeyUpSuffixDiff {
-    /// Maximum trailing characters we will ever backspace when reconciling a live-typed take.
+    /// Maximum trailing characters we will backspace for routine punctuation / trailing-word cleanup.
     static let defaultMaxSafeBackspaces = 48
+    /// Extended backspace cap when reconciling an active-sentence spoken self-correction
+    /// (e.g. `"10 minutes? No, 20 minutes."` → `"20 minutes?"`).
+    static let maxSelfCorrectionBackspaces = 120
+
+    private static let selfCorrectionSingleCues: Set<String> = [
+        "no", "actually", "wait", "sorry", "instead", "not", "nevermind",
+    ]
+    private static let selfCorrectionPhraseCues: [(String, String)] = [
+        ("i", "mean"), ("scratch", "that"), ("never", "mind"), ("make", "that"), ("make", "it"),
+    ]
 
     static func compute(
         alreadyTyped: String,
@@ -173,6 +303,40 @@ enum KeyUpSuffixDiff {
             )
         }
 
+        // 1b. Active-sentence spoken self-correction rewrite (up to ~120 chars back within the
+        //     current paragraph): e.g. `"Can you wake me up in 10 minutes? No, 20 minutes. "` →
+        //     `"Can you wake me up in 20 minutes?"`.
+        if exactBackspaces <= maxSelfCorrectionBackspaces {
+            let retracted = String(aChars[common...])
+            let replacement = String(fChars[common...])
+            if isActiveSentenceSelfCorrection(retracted: retracted, replacement: replacement) {
+                return KeyUpPatch(
+                    backspaceCount: exactBackspaces,
+                    textToInsert: replacement,
+                    preservedEarlyParagraph: false
+                )
+            }
+        }
+
+        // 1c. Case-insensitive prefix match for self-corrections when an earlier capitalization
+        //     change prevented an exact prefix match from index 0.
+        var ciCommon = 0
+        while ciCommon < minLen, String(aChars[ciCommon]).lowercased() == String(fChars[ciCommon]).lowercased() {
+            ciCommon += 1
+        }
+        let ciBackspaces = aChars.count - ciCommon
+        if ciCommon > common, ciBackspaces <= maxSelfCorrectionBackspaces {
+            let retracted = String(aChars[ciCommon...])
+            let replacement = String(fChars[ciCommon...])
+            if isActiveSentenceSelfCorrection(retracted: retracted, replacement: replacement) {
+                return KeyUpPatch(
+                    backspaceCount: ciBackspaces,
+                    textToInsert: replacement,
+                    preservedEarlyParagraph: ciCommon > 0
+                )
+            }
+        }
+
         // 2. Paragraph-preservation anchor: an early word/capitalization/comma changed in a long
         //    dictation (e.g. "hello world ... feature " -> "Hello world, ... feature tomorrow.").
         //    Align on the trailing words of `alreadyTyped` inside `finalText` so we NEVER delete
@@ -188,6 +352,26 @@ enum KeyUpSuffixDiff {
         // 3. Conservative fallback: if text was completely rewritten beyond the safe backspace cap,
         //    preserve the already-typed paragraph untouched rather than deleting it.
         return KeyUpPatch(backspaceCount: 0, textToInsert: "", preservedEarlyParagraph: true)
+    }
+
+    private static func isActiveSentenceSelfCorrection(retracted: String, replacement: String) -> Bool {
+        guard !retracted.contains("\n"),
+              replacement.count < retracted.count
+        else { return false }
+
+        let tokens = StablePrefixConsensus.tokenize(retracted).map(StablePrefixConsensus.normalizeToken)
+        guard !tokens.isEmpty else { return false }
+        if tokens.contains(where: { selfCorrectionSingleCues.contains($0) }) {
+            return true
+        }
+        if tokens.count >= 2 {
+            for i in 0..<(tokens.count - 1) {
+                if selfCorrectionPhraseCues.contains(where: { $0.0 == tokens[i] && $0.1 == tokens[i + 1] }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private struct WordSpan {
@@ -327,15 +511,17 @@ enum SyntheticUnicodeTyper {
 
 /// Coordinates **"Type as you speak" (Stable-Prefix Live Dictation)** while the user holds the
 /// dictation hotkey:
-/// 1. Polls incremental ASR every ~300 ms and confirms words via `StablePrefixConsensus` (2-pass
-///    agreement + 2-word stability lag).
-/// 2. Streams confirmed words into the focused input via `CGEventKeyboardSetUnicodeString` with a
-///    silky ~65–80 chars/sec fluid micro-cadence (zero clipboard modification!).
-/// 3. Measures each landed word's exact screen `CGRect` via `TypingCaretLocator` (3-tier universal
-///    tracker) and triggers Style A Liquid Ink Shimmer + warm glowing caret aura via
-///    `TypingShimmerOverlay`.
+/// 1. Polls incremental ASR every ~160 ms and confirms words via `StablePrefixConsensus` (2-pass
+///    agreement + 1-word active-speech lag, dropping to 0-word lag on a >= 0.45 s pause to flush
+///    the sentence tail immediately).
+/// 2. Streams confirmed words into the focused input via `CGEventKeyboardSetUnicodeString` with an
+///    adaptive `VoicePacedCadence` matching the speaker's natural voice pace (zero clipboard touch!).
+/// 3. When the optional word-only shimmer is opted in (`Config.typingShimmerAnimation == true`),
+///    measures each landed word's exact screen `CGRect` via `TypingCaretLocator` and sweeps Style A
+///    Liquid Ink Shimmer across the word (NEVER draws a fake caret — always uses the native caret).
 /// 4. Enforces strict focus-lock safety (pauses immediately if the frontmost app changes).
-/// 5. Finalizes cleanly on key-up via `KeyUpSuffixDiff` minimal suffix patch + one final shimmer.
+/// 5. Finalizes cleanly on key-up via `KeyUpSuffixDiff` minimal suffix patch (including active-
+///    sentence spoken self-corrections).
 final class LiveDictationTyper: @unchecked Sendable {
     struct SessionSummary: Sendable {
         let wasActive: Bool
@@ -344,14 +530,10 @@ final class LiveDictationTyper: @unchecked Sendable {
         let targetPID: pid_t?
     }
 
-    /// Incremental ASR poll cadence (~300 ms).
-    static let pollIntervalNs: UInt64 = 300_000_000
-    /// Base fluid micro-cadence per character (~72 chars/sec = 13.8 ms/char).
-    static let baseCharDelayNs: UInt64 = 13_800_000
-    /// Accelerated catch-up cadence when backlog > 24 chars so typing NEVER falls behind speech.
-    static let catchUpCharDelayNs: UInt64 = 7_500_000
-    /// Subtle inter-word breath after space (~18 ms) so each word's Liquid Ink Shimmer breathes.
-    static let wordBreathDelayNs: UInt64 = 18_000_000
+    /// Incremental ASR poll cadence (~160 ms so confirmed words arrive continuously without bursts).
+    static let pollIntervalNs: UInt64 = 160_000_000
+    /// Initial speech accumulation wait before the first incremental pass (~220 ms).
+    static let initialPollDelayNs: UInt64 = 220_000_000
 
     private let locator = TypingCaretLocator()
     private var _overlay: TypingShimmerOverlay?
@@ -362,10 +544,15 @@ final class LiveDictationTyper: @unchecked Sendable {
     private var targetPID: pid_t?
     private var targetBundleID: String?
     private var targetElement: AXUIElement?
-    private var shimmerEnabled = true
+    private var shimmerEnabled = false
+    private var locatorSessionActive = false
     private var hasLeadingContextWhitespace = true
 
-    private var consensus = StablePrefixConsensus(stabilityLag: 2)
+    private var consensus = StablePrefixConsensus(
+        stabilityLag: 1,
+        pauseFlushSilenceSeconds: StablePrefixConsensus.defaultPauseFlushSilenceSeconds
+    )
+    private var cadence = VoicePacedCadence()
     private var alreadyTypedText = ""
     private var pendingWordQueue: [String] = []
     private var pollTask: Task<Void, Never>?
@@ -384,16 +571,18 @@ final class LiveDictationTyper: @unchecked Sendable {
         return created
     }
 
-    private func withOverlay(_ body: @escaping @MainActor (TypingShimmerOverlay) -> Void) {
+    private func withOverlayIfCreated(_ body: @escaping @MainActor (TypingShimmerOverlay) -> Void) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                body(self.getOverlay())
+                guard let existing = self._overlay else { return }
+                body(existing)
             }
         } else {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 MainActor.assumeIsolated {
-                    body(self.getOverlay())
+                    guard let existing = self._overlay else { return }
+                    body(existing)
                 }
             }
         }
@@ -404,13 +593,15 @@ final class LiveDictationTyper: @unchecked Sendable {
     /// - Parameters:
     ///   - targetSnapshot: Captured focus snapshot at `keyDown`.
     ///   - focus: Resolved `Inserter.Focus` (refuses to start if `.none`).
-    ///   - shimmer: Whether Style A Liquid Ink Shimmer + caret aura are enabled.
+    ///   - shimmer: Whether optional word-only Liquid Ink Shimmer is enabled (defaults to `false`).
+    ///   - trailingSilenceProvider: Returns current trailing audio silence in seconds for pause tail-flush.
     ///   - fetchPartialHypothesis: Async closure returning the latest cumulative partial transcript
     ///     (or `nil` if not enough audio yet / unchanged).
     func startSession(
         targetSnapshot: Inserter.FocusSnapshot?,
         focus: Inserter.Focus,
         shimmer: Bool,
+        trailingSilenceProvider: (@Sendable () -> Double)? = nil,
         fetchPartialHypothesis: @escaping @Sendable () async -> String?
     ) {
         cancel()
@@ -427,31 +618,28 @@ final class LiveDictationTyper: @unchecked Sendable {
         targetBundleID = snapshot.bundleID
         targetElement = snapshot.element
         shimmerEnabled = shimmer
+        locatorSessionActive = shimmer
         hasLeadingContextWhitespace = true
         consensus.reset()
+        cadence.reset()
         alreadyTypedText = ""
         pendingWordQueue.removeAll(keepingCapacity: true)
 
-        // Start 3-tier universal bounds tracker (warms AXManualAccessibility + AXEnhancedUserInterface
-        // and proactively starts Tier 3 SCStream for known GPU terminals/canvas apps).
-        let locatorRef = locator
-        let pid = snapshot.pid
-        let bundleID = snapshot.bundleID
-        let focusedEl = snapshot.element
-        Task.detached(priority: .userInitiated) { [weak self] in
-            locatorRef.beginSession(pid: pid, bundleID: bundleID, focusedElement: focusedEl)
-            if shimmer, let initialCaret = locatorRef.currentCaretRectAppKit() {
-                await MainActor.run { [weak self] in
-                    guard let self, self.sessionID == activeSession, self.isActive, !self.focusLost else { return }
-                    self.getOverlay().updateCaret(rectAppKit: initialCaret)
-                }
+        // Only start the 3-tier bounds locator / SCStream when the optional word-only shimmer is
+        // explicitly enabled — zero overlay and zero capture overhead in default live typing mode.
+        if shimmer {
+            let locatorRef = locator
+            let pid = snapshot.pid
+            let bundleID = snapshot.bundleID
+            let focusedEl = snapshot.element
+            Task.detached(priority: .userInitiated) {
+                locatorRef.beginSession(pid: pid, bundleID: bundleID, focusedElement: focusedEl)
             }
         }
 
-        // Start incremental ~300 ms ASR poll loop.
+        // Start incremental ~160 ms ASR poll loop with silence-aware tail flush.
         pollTask = Task { @MainActor [weak self] in
-            // Let initial speech accumulate (~320 ms) before the first incremental pass.
-            try? await Task.sleep(nanoseconds: 320_000_000)
+            try? await Task.sleep(nanoseconds: Self.initialPollDelayNs)
             while !Task.isCancelled {
                 guard let self, self.sessionID == activeSession, self.isActive, !self.focusLost else { break }
                 if !self.verifyFocusLocked() {
@@ -465,7 +653,11 @@ final class LiveDictationTyper: @unchecked Sendable {
                         self.handleFocusLost()
                         break
                     }
-                    let newWords = self.consensus.ingest(hypothesis: hypothesis)
+                    let trailingSilence = trailingSilenceProvider?() ?? 0
+                    let newWords = self.consensus.ingest(
+                        hypothesis: hypothesis,
+                        trailingSilenceSeconds: trailingSilence
+                    )
                     if !newWords.isEmpty {
                         self.enqueueWords(newWords, session: activeSession)
                     }
@@ -507,8 +699,8 @@ final class LiveDictationTyper: @unchecked Sendable {
     }
 
     /// Reconciles `alreadyTypedText` with `finalPasteText` on key-up using `KeyUpSuffixDiff`
-    /// without touching the clipboard, firing one final Style A Liquid Ink Shimmer pulse, then
-    /// smoothly fading the caret aura (180 ms) and tearing down Tier 3 `SCStream`.
+    /// without touching the clipboard, optionally firing one closing word shimmer if enabled,
+    /// then tearing down any active locator session.
     ///
     /// Returns `true` if text was cleanly finalized live into the focused field, or `false` if
     /// focus was lost / live session wasn't active (caller should fall back to normal `Inserter`).
@@ -527,7 +719,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         )
 
         if !patch.isNoOp {
-            await applyFinalPatch(patch, shimmer: shimmer)
+            await applyFinalPatch(patch, shimmer: shimmer && shimmerEnabled)
         }
 
         finishVisualsAndLocator(immediately: false)
@@ -549,9 +741,12 @@ final class LiveDictationTyper: @unchecked Sendable {
         resetState()
     }
 
-    // MARK: - Word Queue & Fluid Micro-Cadence
+    // MARK: - Word Queue & Voice-Paced Adaptive Cadence
 
+    @MainActor
     private func enqueueWords(_ words: [String], session: UInt64) {
+        let addedChars = words.reduce(0) { $0 + $1.count + 1 }
+        cadence.recordArrival(charCount: addedChars, now: ProcessInfo.processInfo.systemUptime)
         pendingWordQueue.append(contentsOf: words)
         guard typingTask == nil else { return }
 
@@ -584,7 +779,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         let locatorRef = locator
         let shouldShimmer = shimmerEnabled
 
-        // 1. Capture pre-word bounds anchor (Tier 1 location / Tier 2 marker / Tier 3 before-frame).
+        // 1. Capture pre-word bounds anchor only when optional word shimmer is enabled.
         if shouldShimmer {
             await Task.detached(priority: .userInitiated) {
                 locatorRef.prepareWordAnchor()
@@ -596,11 +791,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             return
         }
 
-        // 2. Type word characters with fluid ~65–80 chars/sec micro-cadence.
-        let backlogChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
-        let charDelay = backlogChars > 24 ? Self.catchUpCharDelayNs : Self.baseCharDelayNs
-
-        for ch in word {
+        // 2. Drip word characters smoothly at adaptive voice-following cadence, dynamically
+        //    recomputing per-character delay as the queue drains so typing never bursts & stalls.
+        let wordChars = Array(word)
+        for (idx, ch) in wordChars.enumerated() {
             guard !Task.isCancelled, sessionID == session, isActive, !focusLost else { return }
             if !verifyFocusLocked() {
                 handleFocusLost()
@@ -608,27 +802,28 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
             SyntheticUnicodeTyper.postCharacter(ch)
             alreadyTypedText.append(ch)
+
+            let remainingInWord = (wordChars.count - idx - 1) + (addTrailingSpace ? 1 : 0)
+            let queuedChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
+            let charDelay = cadence.charDelayNanoseconds(backlogChars: remainingInWord + queuedChars)
             try? await Task.sleep(nanoseconds: charDelay)
         }
 
-        // 3. Resolve exact word bounding rect and trigger Style A Liquid Ink Shimmer + caret aura!
+        // 3. Optional word-only shimmer (never draws a synthetic caret).
         if shouldShimmer {
             let charCount = word.count
             let measurement = await Task.detached(priority: .userInitiated) {
                 await locatorRef.resolveWordBounds(expectedCharCount: charCount)
             }.value
 
-            if sessionID == session, isActive, !focusLost {
-                if !measurement.scrolled, let wordRect = measurement.wordRectAppKit {
-                    getOverlay().emitWordShimmer(rectAppKit: wordRect)
-                }
-                if let caretRect = measurement.caretRectAppKit {
-                    getOverlay().updateCaret(rectAppKit: caretRect)
-                }
+            if sessionID == session, isActive, !focusLost,
+               !measurement.scrolled, let wordRect = measurement.wordRectAppKit
+            {
+                getOverlay().emitWordShimmer(rectAppKit: wordRect)
             }
         }
 
-        // 4. Emit trailing space cleanly after the word shimmer fires.
+        // 4. Emit trailing space cleanly.
         if addTrailingSpace {
             guard !Task.isCancelled, sessionID == session, isActive, !focusLost, verifyFocusLocked() else {
                 if !verifyFocusLocked() { handleFocusLost() }
@@ -636,8 +831,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
             SyntheticUnicodeTyper.postCharacter(" ")
             alreadyTypedText.append(" ")
-            if backlogChars <= 16 {
-                try? await Task.sleep(nanoseconds: Self.wordBreathDelayNs)
+            let queuedChars = pendingWordQueue.reduce(0) { $0 + $1.count + 1 }
+            let breath = cadence.wordBreathNanoseconds(backlogChars: queuedChars)
+            if breath > 0 {
+                try? await Task.sleep(nanoseconds: breath)
             }
         }
     }
@@ -646,15 +843,16 @@ final class LiveDictationTyper: @unchecked Sendable {
     private func applyFinalPatch(_ patch: KeyUpPatch, shimmer: Bool) async {
         guard verifyFocusLocked() else { return }
 
-        // 1. Minimal trailing Backspaces (if punctuation or last clause was cleaned up).
+        // 1. Minimal trailing Backspaces (punctuation, last-word cleanup, or spoken self-correction).
         if patch.backspaceCount > 0 {
+            let bsDelay: UInt64 = patch.backspaceCount > 20 ? 3_500_000 : 6_000_000
             for _ in 0..<patch.backspaceCount {
                 guard verifyFocusLocked() else { return }
                 SyntheticUnicodeTyper.postBackspace()
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
                 }
-                try? await Task.sleep(nanoseconds: 6_000_000)
+                try? await Task.sleep(nanoseconds: bsDelay)
             }
             // Brief settle before typing replacement suffix.
             try? await Task.sleep(nanoseconds: 10_000_000)
@@ -662,7 +860,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         guard !patch.textToInsert.isEmpty, verifyFocusLocked() else { return }
 
-        // 2. Type trailing suffix cleanly and fire one closing Style A Liquid Ink Shimmer pulse!
+        // 2. Type trailing suffix cleanly and fire one closing word shimmer if opted in.
         let locatorRef = locator
         let trimmedForShimmer = patch.textToInsert.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -672,7 +870,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             }.value
         }
 
-        // Slightly brisker finish cadence (~10 ms/char) so key-up feels instant and effortless.
+        // Brisk finish cadence (~10 ms/char) so key-up feels instant and effortless.
         let finishDelay: UInt64 = patch.textToInsert.count > 36 ? 6_000_000 : 10_000_000
         for ch in patch.textToInsert {
             guard verifyFocusLocked() else { return }
@@ -688,9 +886,6 @@ final class LiveDictationTyper: @unchecked Sendable {
             }.value
             if !measurement.scrolled, let wordRect = measurement.wordRectAppKit {
                 getOverlay().emitWordShimmer(rectAppKit: wordRect)
-            }
-            if let caretRect = measurement.caretRectAppKit {
-                getOverlay().updateCaret(rectAppKit: caretRect)
             }
         }
     }
@@ -708,18 +903,24 @@ final class LiveDictationTyper: @unchecked Sendable {
         pendingWordQueue.removeAll(keepingCapacity: false)
         pollTask?.cancel()
         pollTask = nil
-        withOverlay { $0.endSession() }
-        locator.endSession()
+        withOverlayIfCreated { $0.endSession() }
+        if locatorSessionActive {
+            locatorSessionActive = false
+            locator.endSession()
+        }
         Log.info("live typing: paused safely (focus changed away from pid \(targetPID ?? 0))")
     }
 
     private func finishVisualsAndLocator(immediately: Bool) {
         if immediately {
-            withOverlay { $0.hideImmediately() }
+            withOverlayIfCreated { $0.hideImmediately() }
         } else {
-            withOverlay { $0.endSession() }
+            withOverlayIfCreated { $0.endSession() }
         }
-        locator.endSession()
+        if locatorSessionActive {
+            locatorSessionActive = false
+            locator.endSession()
+        }
     }
 
     private func resetState() {
@@ -728,9 +929,12 @@ final class LiveDictationTyper: @unchecked Sendable {
         targetPID = nil
         targetBundleID = nil
         targetElement = nil
+        shimmerEnabled = false
+        locatorSessionActive = false
         alreadyTypedText = ""
         pendingWordQueue.removeAll(keepingCapacity: false)
         consensus.reset()
+        cadence.reset()
     }
 }
 
