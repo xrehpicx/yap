@@ -3099,8 +3099,11 @@ enum SpeakerVoiceprintStore {
     static func load(root: URL = MeetingStore.rootDirectory) -> [Entry] {
         let url = fileURL(root: root)
         guard let data = try? Data(contentsOf: url),
-              let entries = try? JSONDecoder().decode([Entry].self, from: data)
+              let decoded = try? JSONDecoder().decode([Entry].self, from: data)
         else { return [] }
+        // Poisoned samples written before the enrollment guard existed are dropped on read (and
+        // for good on the next save), so one stray clip can't skew matching in the meantime.
+        let entries = pruneOutlierSamples(decoded).entries
         return entries.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -3113,7 +3116,7 @@ enum SpeakerVoiceprintStore {
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         }
         // At most one profile may be "you".
-        var entries = entries
+        var entries = pruneOutlierSamples(entries).entries
         var seenSelf = false
         for i in entries.indices where entries[i].isSelfProfile {
             if seenSelf { entries[i].isSelf = nil }
@@ -3151,6 +3154,97 @@ enum SpeakerVoiceprintStore {
         var dot: Float = 0
         for i in 0..<a.count { dot += a[i] * b[i] }
         return dot
+    }
+
+    // MARK: Sample hygiene
+
+    /// A new sample for a profile that already has `>= 2` samples must reach this cosine to the
+    /// profile's centroid, or it is treated as someone else's voice (or a bad clip).
+    static let outlierEnrollCosine: Float = 0.55
+    /// Stored samples (profiles with `>= 3`) scoring below this against the centroid of the other
+    /// samples are pruned as poison.
+    static let outlierPruneCosine: Float = 0.45
+
+    /// Why `unit` should not join `profile`, or nil when it is fine. Only profiles that already
+    /// have `>= 2` samples are guarded (a 1-sample centroid is too thin to judge against).
+    static func outlierRejectionReason(_ unit: [Float], profile: Entry, among entries: [Entry]) -> String? {
+        guard profile.samples.count >= 2, profile.centroid.count == unit.count else { return nil }
+        let own = cosine(unit, profile.centroid)
+        if own < outlierEnrollCosine {
+            return String(format: "cosine %.2f to its own voiceprint", own)
+        }
+        for other in entries where other.id != profile.id
+            && other.name.caseInsensitiveCompare(profile.name) != .orderedSame
+            && other.hasVoiceprint && other.centroid.count == unit.count
+        {
+            let s = cosine(unit, other.centroid)
+            if s > own {
+                return String(format: "closer to %@ (%.2f > %.2f)", other.name, s, own)
+            }
+        }
+        return nil
+    }
+
+    /// Drops clearly poisoned samples: in a profile with `>= 3` samples, the sample furthest from
+    /// the centroid of all the others is removed while it scores `< outlierPruneCosine`, never
+    /// taking a profile below 2 samples. Centroids are recomputed. Returns how many were removed.
+    static func pruneOutlierSamples(_ entries: [Entry]) -> (entries: [Entry], pruned: Int) {
+        var out = entries
+        var pruned = 0
+        for i in out.indices where out[i].samples.count >= 3 {
+            var samples = out[i].samples
+            var removedAny = false
+            while samples.count >= 3 {
+                guard let dim = samples.first?.embedding.count, dim > 0,
+                      samples.allSatisfy({ $0.embedding.count == dim })
+                else { break }
+                var sum = [Float](repeating: 0, count: dim)
+                for s in samples { for k in 0..<dim { sum[k] += s.embedding[k] } }
+                var worst: (index: Int, score: Float)?
+                for (j, s) in samples.enumerated() {
+                    var rest = sum
+                    for k in 0..<dim { rest[k] -= s.embedding[k] }
+                    let loo = normalize(rest)
+                    guard !loo.isEmpty else { continue }
+                    let score = cosine(normalize(s.embedding), loo)
+                    if score < (worst?.score ?? .greatestFiniteMagnitude) { worst = (j, score) }
+                }
+                guard let worst, worst.score < outlierPruneCosine else { break }
+                samples.remove(at: worst.index)
+                removedAny = true
+                pruned += 1
+            }
+            if removedAny {
+                out[i].samples = samples
+                out[i].centroid = recomputeCentroid(from: samples)
+                out[i].sampleCount = samples.count
+            }
+        }
+        return (out, pruned)
+    }
+
+    // MARK: Name casing
+
+    /// Promotes an all-lowercase single-word name to a capitalized one (`hitesh` → `Hitesh`).
+    /// Anything with an uppercase letter, more than one word, or non-letters is left exactly as
+    /// typed, so `McKenzie`, `DJ`, `iPhone Guy` or `de Vries` are never mangled.
+    static func normalizedNameCasing(_ name: String) -> String {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.contains(where: \.isWhitespace),
+              clean.allSatisfy({ $0.isLetter }), clean == clean.lowercased(), clean != clean.uppercased()
+        else { return clean }
+        return clean.prefix(1).uppercased() + clean.dropFirst()
+    }
+
+    /// The display name a profile keeps when a case-variant of its name comes in: a capitalized
+    /// spelling always beats an all-lowercase one; otherwise the newest spelling wins.
+    static func preferredDisplayName(existing: String, incoming: String) -> String {
+        let inc = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard existing.caseInsensitiveCompare(inc) == .orderedSame else { return normalizedNameCasing(inc) }
+        let existingHasUpper = existing.contains(where: \.isUppercase)
+        let incomingHasUpper = inc.contains(where: \.isUppercase)
+        if existingHasUpper && !incomingHasUpper { return existing }
+        return normalizedNameCasing(inc)
     }
 
     /// Curated indicator colors for configured speaker profiles (`#RRGGBB`).
@@ -3194,14 +3288,14 @@ enum SpeakerVoiceprintStore {
         let cleanColor = normalizedHex(colorHex)
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
-            entries[idx].name = clean
+            entries[idx].name = preferredDisplayName(existing: entries[idx].name, incoming: clean)
             if let role { entries[idx].role = role.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             if let notes { entries[idx].notes = notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             if let cleanColor { entries[idx].colorHex = cleanColor }
             entries[idx].updatedAt = now
         } else {
             entries.append(Entry(
-                name: clean, role: role, notes: notes, colorHex: cleanColor,
+                name: normalizedNameCasing(clean), role: role, notes: notes, colorHex: cleanColor,
                 centroid: [], sampleCount: 0, updatedAt: now))
         }
         save(entries, root: root)
@@ -3240,9 +3334,19 @@ enum SpeakerVoiceprintStore {
                 return entries
             }
             var samples = entries[idx].samples
-            if let mid = meetingId, let sid = speakerId,
-               let dupIdx = samples.firstIndex(where: { $0.meetingId == mid && $0.speakerId == sid })
-            {
+            let dupIdx = meetingId.flatMap { mid in
+                speakerId.flatMap { sid in samples.firstIndex(where: { $0.meetingId == mid && $0.speakerId == sid }) }
+            }
+            var reference = entries[idx]
+            if let dupIdx {
+                reference.samples.remove(at: dupIdx)
+                reference.centroid = recomputeCentroid(from: reference.samples)
+            }
+            if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
+                Log.info("voiceprints: rejected an outlier sample for \(clean) (\(reason))")
+                return entries
+            }
+            if let dupIdx {
                 samples[dupIdx].embedding = unit
                 samples[dupIdx].label = label
                 samples[dupIdx].createdAt = now
@@ -3251,13 +3355,13 @@ enum SpeakerVoiceprintStore {
                 if samples.count >= 24 { samples.removeFirst() }
                 samples.append(sample)
             }
-            entries[idx].name = clean
+            entries[idx].name = preferredDisplayName(existing: entries[idx].name, incoming: clean)
             entries[idx].samples = samples
             entries[idx].centroid = recomputeCentroid(from: samples)
             entries[idx].sampleCount = samples.count
             entries[idx].updatedAt = now
         } else {
-            entries.append(Entry(name: clean, samples: [sample], updatedAt: now))
+            entries.append(Entry(name: normalizedNameCasing(clean), samples: [sample], updatedAt: now))
         }
         save(entries, root: root)
         return load(root: root)
@@ -3291,7 +3395,7 @@ enum SpeakerVoiceprintStore {
         if let existing = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
             idx = existing
         } else {
-            entries.append(Entry(name: clean, samples: [], updatedAt: now, isSelf: markAsSelf ? true : nil))
+            entries.append(Entry(name: normalizedNameCasing(clean), samples: [], updatedAt: now, isSelf: markAsSelf ? true : nil))
             idx = entries.count - 1
         }
         if markAsSelf { entries[idx].isSelf = true }
@@ -3303,6 +3407,13 @@ enum SpeakerVoiceprintStore {
                 existing.embedding.count == unit.count && cosine(existing.embedding, unit) >= duplicateCosine
             }
             if isDup { continue }
+            var reference = entries[idx]
+            reference.samples = samples
+            reference.centroid = recomputeCentroid(from: samples)
+            if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
+                Log.info("voiceprints: rejected an outlier turn sample for \(clean) (\(reason))")
+                continue
+            }
             let sample = VoiceSample(
                 label: "\(baseLabel) (clip \(i + 1))",
                 meetingId: meetingId,
@@ -3322,7 +3433,7 @@ enum SpeakerVoiceprintStore {
         }
 
         if added > 0 {
-            entries[idx].name = clean
+            entries[idx].name = preferredDisplayName(existing: entries[idx].name, incoming: clean)
             entries[idx].samples = samples
             entries[idx].centroid = recomputeCentroid(from: samples)
             entries[idx].sampleCount = samples.count
@@ -3377,7 +3488,7 @@ enum SpeakerVoiceprintStore {
             return ensureProfile(name: newClean, role: cleanRole, notes: cleanNotes, colorHex: cleanColor, root: root)
         }
         var updated = entries[srcIdx]
-        updated.name = newClean
+        updated.name = normalizedNameCasing(newClean)
         updated.role = cleanRole
         updated.notes = cleanNotes
         if updateColor {
@@ -3604,19 +3715,33 @@ enum SpeakerVoiceprintStore {
         return Array(ordered.prefix(limit))
     }
 
-    /// Every enrolled profile scored against one unit-length embedding, best first. A profile's
-    /// score is the best of its centroid and each of its samples, so several mics / rooms /
-    /// clips of one person all count.
+    /// Centroid cosine a profile needs before its individual samples may lift its score.
+    static let sampleBoostCentroidFloor: Float = 0.35
+
+    /// One profile's score against a unit-length embedding (`-1` when no vector is comparable):
+    /// the better of the centroid cosine and the mean of the two best sample cosines, so several
+    /// mics / rooms / clips of one person all count, but one stray clip can't carry a voice the
+    /// profile as a whole doesn't resemble (the sample boost needs centroid cosine `>= 0.35`).
+    static func profileScore(_ unit: [Float], _ entry: Entry) -> Float {
+        let centroidScore: Float? = entry.centroid.count == unit.count ? cosine(unit, entry.centroid) : nil
+        let sampleScores = entry.samples
+            .filter { $0.embedding.count == unit.count }
+            .map { cosine(unit, $0.embedding) }
+            .sorted(by: >)
+        guard let centroidScore else {
+            // No comparable centroid: fall back to the samples themselves.
+            guard !sampleScores.isEmpty else { return -1 }
+            return sampleScores.count >= 2 ? (sampleScores[0] + sampleScores[1]) / 2 : sampleScores[0]
+        }
+        guard sampleScores.count >= 2, centroidScore >= sampleBoostCentroidFloor else { return centroidScore }
+        return max(centroidScore, (sampleScores[0] + sampleScores[1]) / 2)
+    }
+
+    /// Every enrolled profile scored against one unit-length embedding (`profileScore`), best first.
     static func rankedScores(for unit: [Float], against entries: [Entry]) -> [(name: String, score: Float)] {
         var scored: [(name: String, score: Float)] = []
         for entry in entries where entry.hasVoiceprint {
-            var best: Float = -1
-            if entry.centroid.count == unit.count {
-                best = max(best, cosine(unit, entry.centroid))
-            }
-            for sample in entry.samples where sample.embedding.count == unit.count {
-                best = max(best, cosine(unit, sample.embedding))
-            }
+            let best = profileScore(unit, entry)
             if best > -1 { scored.append((entry.name, best)) }
         }
         return scored.sorted {
@@ -3632,6 +3757,10 @@ enum SpeakerVoiceprintStore {
         var confident: [String: String] = [:]
         /// Plausible matches: show the assumed name with a `?` until the user decides.
         var unsure: [String: SpeakerMatchSuggestion] = [:]
+        /// Confident-grade matches whose name was already claimed by a confirmed speaker
+        /// (`claimedNames`): `speakerId -> name`. The caller decides whether the two are one
+        /// person split in two (merge) or a second voice that only sounds alike.
+        var claimedDuplicates: [String: String] = [:]
 
         var isEmpty: Bool { confident.isEmpty && unsure.isEmpty }
     }
@@ -3652,8 +3781,10 @@ enum SpeakerVoiceprintStore {
         against entries: [Entry],
         sensitivity: SpeakerMatchSensitivity = .balanced,
         minMargin: Float = confidentMargin,
-        allowDuplicateUnsureSuggestions: Bool = false
+        allowDuplicateUnsureSuggestions: Bool = false,
+        claimedNames: Set<String> = []
     ) -> DetailedMatch {
+        let claimed = Set(claimedNames.map { $0.lowercased() })
         guard !embeddings.isEmpty, !entries.isEmpty else { return DetailedMatch() }
         let confidentCosine = sensitivity.confidentCosine
         let floor = sensitivity.unsureFloorCosine
@@ -3685,7 +3816,15 @@ enum SpeakerVoiceprintStore {
         var result = DetailedMatch()
         var usedNames: Set<String> = []
         for c in confident.sorted(by: byScore) {
-            if usedNames.insert(c.best.name.lowercased()).inserted {
+            if claimed.contains(c.best.name.lowercased()) {
+                // Already confirmed on another speaker: never mint a second independent copy.
+                result.claimedDuplicates[c.speakerId] = c.best.name
+                if allowDuplicateUnsureSuggestions {
+                    result.unsure[c.speakerId] = SpeakerMatchSuggestion(
+                        assumedName: c.best.name,
+                        confidencePercent: SpeakerMatchSuggestion.percent(forCosine: c.best.score))
+                }
+            } else if usedNames.insert(c.best.name.lowercased()).inserted {
                 result.confident[c.speakerId] = c.best.name
             } else if allowDuplicateUnsureSuggestions {
                 result.unsure[c.speakerId] = SpeakerMatchSuggestion(
@@ -3733,13 +3872,7 @@ enum SpeakerVoiceprintStore {
             guard !unit.isEmpty else { continue }
             var scored: [(name: String, score: Float)] = []
             for entry in entries where entry.hasVoiceprint {
-                var bestForEntry: Float = -1
-                if entry.centroid.count == unit.count {
-                    bestForEntry = max(bestForEntry, cosine(unit, entry.centroid))
-                }
-                for sample in entry.samples where sample.embedding.count == unit.count {
-                    bestForEntry = max(bestForEntry, cosine(unit, sample.embedding))
-                }
+                let bestForEntry = profileScore(unit, entry)
                 if bestForEntry > -1 {
                     scored.append((entry.name, bestForEntry))
                 }

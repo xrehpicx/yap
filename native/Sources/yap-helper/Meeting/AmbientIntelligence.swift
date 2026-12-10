@@ -416,16 +416,37 @@ final class AmbientRoomAwareness: @unchecked Sendable {
         return out
     }
 
+    /// Words that, right before a name, make it a mention about the person rather than a call to
+    /// them (`dating Raj`, `for Raj`, `told Raj`, `Mayank is …` is fine, `this is Raj` is not).
+    static let thirdPersonLeadWords: Set<String> = [
+        "dating", "dated", "date", "for", "about", "with", "of", "from", "to", "telling", "told", "tell",
+        "asked", "asking", "ask", "saw", "seen", "met", "called", "likes", "loves", "hates", "is", "was",
+    ]
+
+    /// True when `text` calls one of `names` (vocative: `Hey Raj`, `Raj, can you…`, `…right, Raj?`,
+    /// `Raj!`), not just mentions them (`she's dating Raj`, `this is for Raj`).
     static func textCallsName(_ text: String, names: [String]) -> Bool {
         let lower = text.lowercased()
         for name in names {
             let escaped = NSRegularExpression.escapedPattern(for: name)
-            let pattern = #"\b"# + escaped + #"\b"#
-            if lower.range(of: pattern, options: .regularExpression) != nil {
-                return true
+            guard let regex = try? NSRegularExpression(pattern: #"\b"# + escaped + #"\b"#) else { continue }
+            let ns = lower as NSString
+            for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
+                let before = ns.substring(to: match.range.location)
+                if !isThirdPersonMention(precededBy: before) { return true }
             }
         }
         return false
+    }
+
+    /// Looks at what comes right before a name: a lead word like `for` / `dating` directly in
+    /// front (no comma or other punctuation in between) marks a third-person mention.
+    static func isThirdPersonMention(precededBy before: String) -> Bool {
+        let trimmed = before.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+        guard let last = trimmed.last, last.isLetter || last == "'" || last == "’" else { return false }
+        let word = trimmed.reversed().prefix { $0.isLetter || $0 == "'" || $0 == "’" }
+        let lead = String(word.reversed()).lowercased()
+        return thirdPersonLeadWords.contains(lead)
     }
 }
 
@@ -725,8 +746,11 @@ enum AmbientOpenLoopStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.count >= 12, clean.count <= 220, let commitmentRegex else { return nil }
         guard let match = commitmentRegex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
-              let verbRange = Range(match.range(at: 1), in: clean)
+              let verbRange = Range(match.range(at: 1), in: clean),
+              let leadRange = Range(match.range, in: clean)
         else { return nil }
+        // "she was just like I'll send you an account" quotes someone else: not your promise.
+        if isReportedSpeech(before: String(clean[..<leadRange.lowerBound])) { return nil }
 
         // Start at the verb: the lead-in ("I'll", "I have to") is dropped.
         var task = String(clean[verbRange.lowerBound...])
@@ -751,6 +775,27 @@ enum AmbientOpenLoopStore {
             task = String(task.prefix(118)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
         }
         return task
+    }
+
+    /// `she's like`, `he was just like`, `they said`, `some guy told me` … right before a commitment.
+    private static let reportedSpeechRegex = try? NSRegularExpression(
+        pattern: #"\b(?:he|she|they|someone|guy|girl)(?:['’](?:s|re))?(?:\s+(?:was|is|were|just|literally))*\s+(?:like|said|says|told\s+\w+)\s*[:,"“]?\s*(?:\S+\s+){0,3}$"#,
+        options: [.caseInsensitive])
+
+    /// True when the text right before a commitment introduces someone else's words (with no
+    /// clause break such as a comma or `but` in between).
+    static func isReportedSpeech(before prefix: String) -> Bool {
+        guard let reportedSpeechRegex, !prefix.isEmpty else { return false }
+        let range = NSRange(prefix.startIndex..., in: prefix)
+        guard let m = reportedSpeechRegex.firstMatch(in: prefix, range: range),
+              let r = Range(m.range, in: prefix)
+        else { return false }
+        // A clause break after the quote marker means the commitment is the speaker's own.
+        let tail = prefix[r].lowercased()
+        let markerEnd = tail.range(of: #"(?:like|said|says|told\s+\w+)"#, options: .regularExpression)?.upperBound
+        let afterMarker = markerEnd.map { String(tail[$0...]) } ?? ""
+        if afterMarker.range(of: #"[,;]\s*\S|\b(?:but|and|so)\b"#, options: .regularExpression) != nil { return false }
+        return true
     }
 
     /// Drops trailing punctuation, filler and words a task cannot end on.

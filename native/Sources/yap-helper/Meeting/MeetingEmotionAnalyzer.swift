@@ -371,6 +371,38 @@ actor DictationSpeakerVerifier {
 
 /// Merges SenseVoice mood tags onto the latest on-disk transcript without touching any other
 /// field (speaker renames, pins, titles, bookmarks stay exactly as the newest writer left them).
+/// Picks how (and whether) the background "Reading the room" mood scan runs right now.
+/// - Yield while FLUX album art or an Ambient slice finalization holds the GPU / worker: the
+///   off-ANE encoder sharing the GPU with them ran ~28× slower (56–137 s stalls).
+/// - Idle Mac (no dictation, no live meeting): the Neural Engine instance (~0.05 s/turn).
+/// - Dictating / recording: the `.cpuAndGPU` instance, so the ANE stays free for hold-to-talk.
+enum MoodScanScheduler {
+    enum Decision: Equatable, Sendable {
+        case yield
+        case neuralEngine
+        case offANE
+    }
+
+    static func decide(imageGenerating: Bool, ambientFinalizing: Bool, recordingOrDictating: Bool) -> Decision {
+        if imageGenerating || ambientFinalizing { return .yield }
+        return recordingOrDictating ? .offANE : .neuralEngine
+    }
+
+    /// Live inputs for `decide`.
+    static func currentDecision() -> Decision {
+        decide(
+            imageGenerating: LocalImageGenerator.isGeneratingNow,
+            ambientFinalizing: AmbientRecordingController.isFinalizingSliceNow,
+            recordingOrDictating: LocalImageGenerator.isRecordingOrDictating())
+    }
+
+    /// Turns per SenseVoice call, so the scan re-decides (and leaves the ANE) within ~1 s of
+    /// dictation starting.
+    static let turnsPerChunk = 16
+    /// Longest the scan waits for the GPU / worker before giving up until the next scan.
+    static let maxYieldSeconds: Double = 600
+}
+
 enum MeetingEmotionMerge {
     static func mergeMood(from annotated: [MeetingSegment], into latest: MeetingTranscriptDocument) -> MeetingTranscriptDocument {
         var out = latest

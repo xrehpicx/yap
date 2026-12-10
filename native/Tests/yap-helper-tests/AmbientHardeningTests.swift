@@ -632,31 +632,58 @@ final class AmbientHardeningTests: XCTestCase {
         XCTAssertTrue(merged.isPinned)
     }
 
-    func testShortSpeakerNeedsStrongerTier2Match() {
-        // A 2 s local speaker at cosine ~0.59 (>= 0.56, < 0.62) must not be glued onto an existing speaker.
-        let st = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
-        var base = [Float](repeating: 0, count: 8); base[0] = 1
-        var near = [Float](repeating: 0, count: 8); near[0] = 0.59; near[1] = Float((1 - 0.59 * 0.59).squareRoot())
-        func doc(_ emb: [Float], seconds: Double, id: String) -> MeetingTranscriptDocument {
-            var spk = MeetingSpeaker(id: id, displayName: id)
-            spk.embedding = emb
-            spk.totalSpeakingSeconds = seconds
-            return MeetingTranscriptDocument(
-                id: "s", title: "s", createdAt: "", captureMode: .singleMic, speakers: [spk],
-                segments: [segment(id, 0, seconds, "some words spoken here")])
+    func testShortSpeakerAttachesOnClearMatchButNeedsStrongerMatchWhenAmbiguous() {
+        // A 2 s far-field clip at cosine ~0.59 (>= 0.56) with one clear candidate joins that
+        // speaker instead of minting an orphan; an ambiguous one (runner-up within 0.08) still
+        // needs the stronger 0.62 bar.
+        func unit(_ a: Float, _ b: Float, _ c: Float = 0) -> [Float] {
+            var v = [Float](repeating: 0, count: 8); v[0] = a; v[1] = b; v[2] = c
+            return SpeakerVoiceprintStore.normalize(v)
         }
-        st.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 20, overlapPrefixSeconds: 0,
-                       doc: doc(base, seconds: 15, id: "A"))
-        let short = st.ingestSlice(sliceIndex: 1, sliceStartSeconds: 60, sliceEndSeconds: 62, overlapPrefixSeconds: 0,
-                                   doc: doc(near, seconds: 2, id: "B"))
-        XCTAssertEqual(st.canonical.count, 2, "short clip below 0.62 mints a new speaker")
+        func doc(_ spks: [(String, [Float], Double)]) -> MeetingTranscriptDocument {
+            var t = 0.0
+            var speakers: [MeetingSpeaker] = []
+            var segs: [MeetingSegment] = []
+            for (id, emb, seconds) in spks {
+                var spk = MeetingSpeaker(id: id, displayName: id)
+                spk.embedding = emb
+                spk.totalSpeakingSeconds = seconds
+                speakers.append(spk)
+                segs.append(segment(id, t, t + seconds, "some words spoken here"))
+                t += seconds + 1
+            }
+            return MeetingTranscriptDocument(
+                id: "s", title: "s", createdAt: "", captureMode: .singleMic, speakers: speakers, segments: segs)
+        }
+        let base = unit(1, 0)
+        let near = unit(0.59, Float((1 - 0.59 * 0.59).squareRoot()))
+
+        let clear = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+        clear.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 20, overlapPrefixSeconds: 0,
+                          doc: doc([("A", base, 15)]))
+        let short = clear.ingestSlice(sliceIndex: 1, sliceStartSeconds: 60, sliceEndSeconds: 62, overlapPrefixSeconds: 0,
+                                      doc: doc([("B", near, 2)]))
+        XCTAssertEqual(short["B"], "SPEAKER_00", "clear short match attaches at the normal 0.56 bar")
+        XCTAssertEqual(clear.canonical.count, 1)
+
+        // Two existing speakers the short clip resembles almost equally: stays separate.
+        let other = unit(0.0, 0.0, 1.0)
+        let ambiguousNear = unit(0.59, Float((1 - 0.59 * 0.59 - 0.55 * 0.55).squareRoot()), 0.55)
+        let amb = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+        amb.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 40, overlapPrefixSeconds: 0,
+                        doc: doc([("A", base, 15), ("C", other, 15)]))
+        let ambMap = amb.ingestSlice(sliceIndex: 1, sliceStartSeconds: 60, sliceEndSeconds: 62, overlapPrefixSeconds: 0,
+                                     doc: doc([("B", ambiguousNear, 2)]))
+        XCTAssertEqual(amb.canonical.count, 3, "an ambiguous short clip below 0.62 mints a new speaker")
+        XCTAssertNotEqual(ambMap["B"], "SPEAKER_00")
+        XCTAssertNotEqual(ambMap["B"], "SPEAKER_01")
+
         let long = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
         long.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 20, overlapPrefixSeconds: 0,
-                         doc: doc(base, seconds: 15, id: "A"))
+                         doc: doc([("A", base, 15)]))
         let merged = long.ingestSlice(sliceIndex: 1, sliceStartSeconds: 60, sliceEndSeconds: 70, overlapPrefixSeconds: 0,
-                                      doc: doc(near, seconds: 10, id: "B"))
+                                      doc: doc([("B", near, 10)]))
         XCTAssertEqual(long.canonical.count, 1, "a 10 s speaker at 0.59 still matches (>= 0.56)")
-        XCTAssertNotEqual(short["B"], "SPEAKER_00")
         XCTAssertEqual(merged["B"], "SPEAKER_00")
     }
 }

@@ -184,6 +184,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var tapBackoffSeconds: Double = 0
     /// Another app was outputting audio at the last ~2 s check (even if the tap couldn't open).
     private var otherAppOutputtingAudio = false
+    /// Sustained-output hysteresis before the demand-gated tap opens.
+    private var tapDemandGate = SystemTapDemandGate()
 
     // Resource-aware progressive finalization.
     private var tierHysteresis: AmbientTierHysteresis?
@@ -216,6 +218,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var detectSounds: Bool = true
         /// Ephemeral in-RAM screen terms captured while this slice's speech was active.
         var ephemeralScreen: EphemeralScreenTerms? = nil
+        /// When the slice was sealed and queued (backlog diagnostics).
+        var enqueuedAt: Date = Date()
     }
 
     /// Audio-side state of one episode. Touched only on `ioQueue`.
@@ -227,6 +231,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var gainLocked = false
         var lastAACAt: Date?
         var audioDisabled = false
+        /// Voice ID duplicate merges found by the last commit, applied to the stitcher right after.
+        var pendingVoiceIdMerges: [(drop: String, keep: String)] = []
         /// Ephemeral in-RAM DEK held ONLY while an encrypted Ambient episode is actively recording.
         /// Discarded in `releaseEpisodeIO` the moment the episode closes.
         var vaultDEK: SymmetricKey?
@@ -267,6 +273,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// An early (first-minute) LLM title has been requested for this episode.
         var earlyTitleRequested = false
         var closedAt: Date?
+        /// Set once a committed slice came back mood-tagged by SenseVoice, so the background
+        /// "Reading the room" scan never re-runs on this episode.
+        var moodScanVersion: Int?
 
         init(token: UUID, createdAt: Date) {
             self.token = token
@@ -367,6 +376,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Test seam: replaces only the worker's transcription; the real stitch / commit / audio
     /// spool path still runs. Return nil to simulate a worker failure.
     var sliceTranscriberOverride: ((AmbientFinalizeWorker.Request, SealedAudioSlice) -> MeetingTranscriptDocument?)?
+    /// Test seam: supplies the CAM++ `auxEmbeddings` handed to the stitcher for a slice.
+    var auxEmbeddingsOverride: ((SealedAudioSlice, MeetingTranscriptDocument) -> [String: [Float]])?
     /// Test seam: observes worker terminations with a reason (`drained`, `quit`, `forget`, …).
     var onWorkerTerminated: ((String) -> Void)?
 
@@ -1523,7 +1534,9 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
             return
         }
-        guard otherAudioActive else { return }
+        // Brief pulses (a notification chime, a 1 s UI sound) never spin up a tap: output must be
+        // seen on two checks at least `SystemTapDemandGate.sustainSeconds` apart.
+        guard tapDemandGate.observe(outputActive: otherAudioActive, now: Date()) else { return }
         if let notBefore = tapReopenNotBefore, Date() < notBefore { return }
         let tap = CoreAudioProcessTapCapture(
             ringBuffer: sysRing, excludeMediaApps: true, additionalExcludedBundleIDs: userExcluded)
@@ -1532,6 +1545,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             sysSilentSeconds = 0
             tapOutputStoppedChecks = 0
             tapOpenedAt = Date()
+            tapDemandGate.reset()
             Log.info("ambient: opened demand-gated system audio tap")
         }
     }
@@ -1741,10 +1755,13 @@ final class AmbientRecordingController: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             let started = Date()
+            Self.markSliceFinalizing(1)
             let outcome = self.processSliceJob(job)
+            Self.markSliceFinalizing(-1)
             let elapsed = Date().timeIntervalSince(started)
             self.workQueue.async {
                 self.isDrainingFinalizeQueue = false
+                self.logSliceBacklogIfSlowLocked(job, started: started, elapsed: elapsed)
                 // A Forget that killed the worker mid-slice is not a transcription failure.
                 let resolved = self.isForgotten(job.episodeToken) ? .forgotten : outcome
                 self.recordOutcomeLocked(resolved, slice: job.slice)
@@ -1757,6 +1774,23 @@ final class AmbientRecordingController: @unchecked Sendable {
                 self.finishDrainIfStoppedLocked()
                 self.publishSnapshotLocked()
             }
+        }
+    }
+
+    private func logSliceBacklogIfSlowLocked(_ job: PendingSliceJob, started: Date, elapsed: Double) {
+        workerLock.lock()
+        let running = workerProcess?.isRunning == true
+        let suspended = workerSuspended
+        workerLock.unlock()
+        if let line = Self.sliceBacklogWarning(
+            sliceIndex: job.slice.index,
+            waitedSeconds: max(0, started.timeIntervalSince(job.enqueuedAt)),
+            processingSeconds: elapsed,
+            queueDepth: pendingFinalizeSlices.count,
+            workerRunning: running, workerSuspended: suspended, tier: currentTier,
+            thermal: ProcessInfo.processInfo.thermalState, dictating: isDictationOrTTSActive)
+        {
+            Log.info(line)
         }
     }
 
@@ -1852,11 +1886,90 @@ final class AmbientRecordingController: @unchecked Sendable {
         let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
         guard sliceWords >= 2 else { return .discarded(words: sliceWords) }
 
+        // CAM++ second opinion for cross-slice stitching (same as long-session finalization).
+        let auxEmbeddings = computeAuxEmbeddings(for: job, sliceDoc: sliceDoc)
+
         // Only stitch + snapshot on workQueue; every disk write happens on ioQueue.
-        guard let plan = workQueue.sync(execute: { commitSliceLocked(job, sliceDoc: sliceDoc) }) else {
+        guard let plan = workQueue.sync(execute: {
+            commitSliceLocked(job, sliceDoc: sliceDoc, auxEmbeddings: auxEmbeddings)
+        }) else {
             return .forgotten
         }
-        return ioQueue.sync { performCommitIO(plan, job: job) }
+        let outcome = ioQueue.sync { performCommitIO(plan, job: job) }
+        guard case .committed = outcome else { return outcome }
+        // A Voice ID match that duplicates a confirmed name folds into that speaker.
+        let io = plan.episode.io
+        let merges: [(drop: String, keep: String)] = ioQueue.sync {
+            defer { io.pendingVoiceIdMerges = [] }
+            return io.pendingVoiceIdMerges
+        }
+        if !merges.isEmpty,
+           let followUp = workQueue.sync(execute: { applyVoiceIdMergesLocked(job.episodeToken, merges: merges) })
+        {
+            ioQueue.sync {
+                guard io.materialized, !isForgottenFromIO(job.episodeToken) else { return }
+                _ = persistMergedIO(followUp, io: io)
+            }
+        }
+        return outcome
+    }
+
+    /// workQueue: folds Voice ID duplicates into the speaker that already holds the name.
+    private func applyVoiceIdMergesLocked(_ token: UUID, merges: [(drop: String, keep: String)]) -> PersistPlan? {
+        guard !isForgotten(token), let ep = episodes[token] else { return nil }
+        var applied: [(drop: String, keep: String)] = []
+        for (drop, keep) in merges where ep.stitcher.mergeSpeaker(drop: drop, into: keep) {
+            Log.info("ambient: Voice ID merged \(drop) into \(keep) (same enrolled voice)")
+            applied.append((drop, keep))
+            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
+                ep.speakerRenames[keep] = r
+            }
+            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+            ep.unknownSpeakerIds.remove(drop)
+        }
+        guard !applied.isEmpty else { return nil }
+        return persistPlanLocked(ep, merges: applied)
+    }
+
+    /// True when Ambient should compute CAM++ vectors for stitching: the user did not pin
+    /// WeSpeaker, CAM++ is on disk, and nobody is dictating (keeps the ANE free for hold-to-talk).
+    static func shouldComputeAuxEmbeddings(
+        embedderChoice: MeetingSpeakerEmbedderChoice, campPlusCached: Bool, dictating: Bool
+    ) -> Bool {
+        guard !dictating else { return false }
+        return MeetingSpeakerEmbedder.resolveBackend(embedderChoice, campPlusAvailable: campPlusCached) == .campplus
+    }
+
+    /// finalize queue: CAM++ embeddings per slice speaker, or `[:]` when not applicable.
+    private func computeAuxEmbeddings(
+        for job: PendingSliceJob, sliceDoc: MeetingTranscriptDocument
+    ) -> [String: [Float]] {
+        if let override = auxEmbeddingsOverride { return override(job.slice, sliceDoc) }
+        guard hardwareEnabled else { return [:] }
+        let (choice, dictating) = workQueue.sync {
+            (MeetingSpeakerEmbedderChoice(configValue: config.meetingSpeakerEmbedder), isDictationOrTTSActive)
+        }
+        guard Self.shouldComputeAuxEmbeddings(
+            embedderChoice: choice, campPlusCached: MeetingSpeakerEmbedder.isCampPlusCached, dictating: dictating)
+        else { return [:] }
+        let segments = sliceDoc.segments
+        let ids = sliceDoc.speakers.map(\.id)
+        let mic = job.slice.primarySamples
+        let sys = job.slice.secondaryMicSamples ?? []
+        let box = AuxEmbeddingBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached(priority: .utility) {
+            box.value = await MeetingSpeakerEmbedder.shared.campPlusEmbeddings(
+                segments: segments, speakerIds: ids, mic: mic, sys: sys)
+            done.signal()
+        }
+        // Bounded wait: stitching falls back to WeSpeaker alone rather than stalling the queue.
+        guard done.wait(timeout: .now() + 20) == .success else { return [:] }
+        return box.value
+    }
+
+    private final class AuxEmbeddingBox: @unchecked Sendable {
+        var value: [String: [Float]] = [:]
     }
 
     private struct SliceFailure: Error {
@@ -1920,7 +2033,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     /// workQueue: stitch the slice onto its episode and snapshot the document. No disk I/O.
-    private func commitSliceLocked(_ job: PendingSliceJob, sliceDoc: MeetingTranscriptDocument) -> CommitPlan? {
+    private func commitSliceLocked(
+        _ job: PendingSliceJob, sliceDoc: MeetingTranscriptDocument, auxEmbeddings: [String: [Float]] = [:]
+    ) -> CommitPlan? {
         guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken] else {
             return nil
         }
@@ -1938,7 +2053,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             sliceStartSeconds: job.slice.episodeRelativeStartSeconds,
             sliceEndSeconds: job.slice.episodeRelativeEndSeconds,
             overlapPrefixSeconds: job.slice.overlapPrefixSeconds,
-            doc: sliceDoc
+            doc: sliceDoc,
+            auxEmbeddings: auxEmbeddings
         )
         // Light post-commit consolidation heals early over-splits while the episode is open;
         // two speakers the user named differently are never folded together.
@@ -1963,6 +2079,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         if !sliceDoc.metrics.diarizerEngine.isEmpty { ep.diarizerEngine = sliceDoc.metrics.diarizerEngine }
         ep.processingSeconds += sliceDoc.metrics.processingSeconds
         if job.pinOnCommit { ep.pinOnCommit = true }
+        if Self.sliceWasMoodTagged(sliceDoc, emotionTagging: job.emotionTagging) {
+            ep.moodScanVersion = MeetingTranscriptDocument.currentMoodScanVersion
+        }
 
         let words = ep.stitcher.committedSegments.reduce(0) {
             $0 + $1.text.split(whereSeparator: \.isWhitespace).count
@@ -2016,6 +2135,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         )
         doc.endedAt = iso.string(from: ep.createdAt.addingTimeInterval(doc.metrics.durationSeconds))
         doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        doc.moodScanVersion = ep.moodScanVersion
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = ep.speakerRenames.filter { present.contains($0.key) }
         doc.speakerMatchDecisions = Dictionary(
@@ -2042,7 +2162,9 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// the speaker as You), an unsure one shows the assumed name plus a `?` suggestion, and a
     /// speaker still on a guess is re-scored on every commit as their voiceprint fills in.
     @discardableResult
-    private func persistMergedIO(_ plan: PersistPlan, io: EpisodeIO? = nil) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry]) {
+    private func persistMergedIO(
+        _ plan: PersistPlan, io: EpisodeIO? = nil
+    ) -> (doc: MeetingTranscriptDocument, enrolled: [SpeakerVoiceprintStore.Entry], voiceIdMerges: [(drop: String, keep: String)]) {
         let dir = plan.dir
         let prior = io?.lastEncryptedDoc ?? MeetingStore.loadTranscript(in: dir)
         var doc = plan.snapshot
@@ -2051,6 +2173,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             doc.isAmbient = prior.isAmbient
             doc.titleSource = prior.titleSource
         }
+        doc.moodScanVersion = Self.mergedMoodScanVersion(prior: prior?.moodScanVersion, snapshot: doc.moodScanVersion)
         // Title precedence: user (`title.txt`) > generated (`title.generated`) > default.
         let resolved = AmbientTitlePolicy.resolve(
             user: MeetingStore.loadTitleOverride(in: dir),
@@ -2095,10 +2218,25 @@ final class AmbientRecordingController: @unchecked Sendable {
         let guessable = embs.filter { id, _ in
             !unknown.contains(id) && (renames[id] == nil || suggestions[id] != nil)
         }
+        var voiceIdMerges: [(drop: String, keep: String)] = []
         if !guessable.isEmpty {
+            // Names already confirmed on another speaker in this episode are claimed: a later slice
+            // can never mint a second, independent confirmed "Raj".
+            let presentIds = Set(doc.speakers.map(\.id))
+            let confirmedHolders = renames.filter { id, _ in
+                presentIds.contains(id) && guessable[id] == nil && suggestions[id] == nil && !unknown.contains(id)
+            }
             let matches = SpeakerVoiceprintStore.matchDetailed(
                 embeddings: guessable, against: enrolled, sensitivity: plan.sensitivity,
-                allowDuplicateUnsureSuggestions: true)
+                allowDuplicateUnsureSuggestions: true,
+                claimedNames: Set(confirmedHolders.values))
+            voiceIdMerges = Self.duplicateVoiceIdMerges(
+                claimedDuplicates: matches.claimedDuplicates,
+                confirmedHolders: confirmedHolders,
+                embeddings: embs,
+                segments: doc.segments,
+                speakingSeconds: Dictionary(
+                    doc.speakers.map { ($0.id, $0.totalSpeakingSeconds) }, uniquingKeysWith: { a, _ in a }))
             let confident = MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),
@@ -2145,7 +2283,120 @@ final class AmbientRecordingController: @unchecked Sendable {
                 sessionId: doc.id,
                 root: dir.deletingLastPathComponent())
         }
-        return (doc, enrolled)
+        return (doc, enrolled, voiceIdMerges)
+    }
+
+    /// Ambient slices being finalized right now across every controller (any thread), so
+    /// background SenseVoice / GPU work can wait instead of contending with the worker.
+    private static let finalizingLock = NSLock()
+    nonisolated(unsafe) private static var finalizingSlices = 0
+    static var isFinalizingSliceNow: Bool {
+        finalizingLock.lock()
+        defer { finalizingLock.unlock() }
+        return finalizingSlices > 0
+    }
+    private static func markSliceFinalizing(_ delta: Int) {
+        finalizingLock.lock()
+        finalizingSlices = max(0, finalizingSlices + delta)
+        finalizingLock.unlock()
+    }
+
+    /// True when a slice came back from the worker mood-tagged (stamped by the worker, or
+    /// carrying SenseVoice tags while mood tagging was on).
+    static func sliceWasMoodTagged(_ sliceDoc: MeetingTranscriptDocument, emotionTagging: Bool) -> Bool {
+        if (sliceDoc.moodScanVersion ?? 0) >= MeetingTranscriptDocument.currentMoodScanVersion { return true }
+        return emotionTagging && sliceDoc.segments.contains { $0.parsedEmotion != nil }
+    }
+
+    /// The episode's mood-scan stamp never goes backwards across rewrites.
+    static func mergedMoodScanVersion(prior: Int?, snapshot: Int?) -> Int? {
+        switch (prior, snapshot) {
+        case let (p?, s?): return max(p, s)
+        case let (p?, nil): return p
+        case let (nil, s?): return s
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Slices that sat longer than this between sealing and commit get a diagnostic log line.
+    static let sliceBacklogWarnSeconds: Double = 60
+
+    /// The structured backlog warning for one committed slice, or nil when it was prompt.
+    static func sliceBacklogWarning(
+        sliceIndex: Int, waitedSeconds: Double, processingSeconds: Double, queueDepth: Int,
+        workerRunning: Bool, workerSuspended: Bool, tier: AmbientResourceTier,
+        thermal: ProcessInfo.ThermalState, dictating: Bool
+    ) -> String? {
+        let total = waitedSeconds + processingSeconds
+        guard total > sliceBacklogWarnSeconds else { return nil }
+        var reasons: [String] = []
+        if tier == .deferred { reasons.append("deferred-tier") }
+        if workerSuspended { reasons.append("worker-suspended") }
+        if dictating { reasons.append("dictation") }
+        switch thermal {
+        case .serious: reasons.append("thermal-serious")
+        case .critical: reasons.append("thermal-critical")
+        default: break
+        }
+        if reasons.isEmpty { reasons.append(waitedSeconds >= processingSeconds ? "queue" : "slow-finalize") }
+        let worker = workerSuspended ? "suspended" : (workerRunning ? "running" : "cold")
+        return String(
+            format: "ambient: slice backlog warning slice=%d waited=%.1fs finalize=%.1fs total=%.1fs queue=%d worker=%@ tier=%@ reason=%@",
+            sliceIndex, waitedSeconds, processingSeconds, total, queueDepth, worker, tier.label,
+            reasons.joined(separator: "+"))
+    }
+
+    /// Voice ID duplicate resolution: a speaker that matches a name some other speaker in the
+    /// episode already holds (confirmed) is the same person split in two when they barely talk
+    /// over each other (overlap `< 25 %` of the quieter one's time), or when their voices agree
+    /// (`>= 0.52` cosine) with at most moderate overlap (`< 50 %`). Heavy simultaneous talk means
+    /// two people, so those stay apart (the newcomer keeps only a `?` guess).
+    static let voiceIdMergeMaxOverlapRatio: Double = 0.25
+    static let voiceIdMergeCosine: Float = 0.52
+    static let voiceIdMergeCosineMaxOverlapRatio: Double = 0.5
+
+    static func duplicateVoiceIdMerges(
+        claimedDuplicates: [String: String],
+        confirmedHolders: [String: String],
+        embeddings: [String: [Float]],
+        segments: [MeetingSegment],
+        speakingSeconds: [String: Double]
+    ) -> [(drop: String, keep: String)] {
+        var out: [(drop: String, keep: String)] = []
+        var dropped: Set<String> = []
+        for (dupId, name) in claimedDuplicates.sorted(by: { $0.key < $1.key }) {
+            let holders = confirmedHolders
+                .filter { $0.value.caseInsensitiveCompare(name) == .orderedSame && $0.key != dupId && !dropped.contains($0.key) }
+                .map(\.key).sorted()
+            guard let keep = holders.first else { continue }
+            let overlap = speakerOverlapSeconds(dupId, keep, segments: segments)
+            let quieter = max(0.5, min(speakingSeconds[dupId] ?? 0, speakingSeconds[keep] ?? 0))
+            let ratio = overlap / quieter
+            var cos: Float? = nil
+            if let a = embeddings[dupId], let b = embeddings[keep], a.count == b.count {
+                cos = SpeakerVoiceprintStore.cosine(SpeakerVoiceprintStore.normalize(a), SpeakerVoiceprintStore.normalize(b))
+            }
+            let lowOverlap = ratio < voiceIdMergeMaxOverlapRatio
+            let sameVoice = (cos ?? -1) >= voiceIdMergeCosine && ratio < voiceIdMergeCosineMaxOverlapRatio
+            guard lowOverlap || sameVoice else { continue }
+            out.append((dupId, keep))
+            dropped.insert(dupId)
+        }
+        return out
+    }
+
+    /// Seconds two speakers' turns overlap in `segments`.
+    static func speakerOverlapSeconds(_ a: String, _ b: String, segments: [MeetingSegment]) -> Double {
+        let segsA = segments.filter { $0.speakerId == a }
+        let segsB = segments.filter { $0.speakerId == b }
+        var total = 0.0
+        for x in segsA {
+            for y in segsB {
+                let d = min(x.end, y.end) - max(x.start, y.start)
+                if d > 0 { total += d }
+            }
+        }
+        return total
     }
 
     private func isForgottenFromIO(_ token: UUID) -> Bool {
@@ -2174,7 +2425,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         guard io.materialized, fm.fileExists(atPath: plan.dir.path) else { return .forgotten }
 
-        let (doc, enrolled) = persistMergedIO(plan.persist, io: io)
+        let (doc, enrolled, voiceIdMerges) = persistMergedIO(plan.persist, io: io)
+        io.pendingVoiceIdMerges = voiceIdMerges
         spoolSliceIO(io, slice: job.slice, dir: plan.dir)
         if plan.encryptWithVault, let dek = io.vaultDEK {
             _ = try? AmbientVault.sealSession(in: plan.dir, doc: nil, existingDEK: dek, backend: vaultBackend)
@@ -2594,5 +2846,31 @@ final class AmbientRecordingController: @unchecked Sendable {
         snapshotLock.unlock()
         let cb = onSnapshotChange
         DispatchQueue.main.async { cb?(snap) }
+    }
+}
+
+/// Hysteresis in front of the demand-gated system audio tap: another app's output must be seen
+/// on two consecutive checks spanning at least `sustainSeconds` before a tap opens, so a chime or
+/// a one-second UI sound no longer costs an ~8 s tap open/close cycle.
+struct SystemTapDemandGate: Equatable {
+    static let sustainSeconds: Double = 1.5
+
+    private(set) var firstActiveAt: Date?
+
+    /// Records one check; true when output has been continuously active long enough to open.
+    mutating func observe(outputActive: Bool, now: Date, sustainSeconds: Double = SystemTapDemandGate.sustainSeconds) -> Bool {
+        guard outputActive else {
+            firstActiveAt = nil
+            return false
+        }
+        guard let first = firstActiveAt else {
+            firstActiveAt = now
+            return false
+        }
+        return now.timeIntervalSince(first) >= sustainSeconds
+    }
+
+    mutating func reset() {
+        firstActiveAt = nil
     }
 }
