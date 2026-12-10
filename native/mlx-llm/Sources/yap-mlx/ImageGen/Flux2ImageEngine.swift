@@ -185,12 +185,148 @@ actor Flux2ImageEngine: ImageEngine {
             savedPath: savedPath)
     }
 
-    private static func prepareImageGridIDs(height: Int, width: Int) -> MLXArray {
+    fileprivate static func prepareImageGridIDs(height: Int, width: Int) -> MLXArray {
         let hIDs = MLXArray(0..<Int32(height))
         let wIDs = MLXArray(0..<Int32(width))
         let hGrid = MLX.broadcast(hIDs.expandedDimensions(axis: 1), to: [height, width]).reshaped([-1])
         let wGrid = MLX.broadcast(wIDs.expandedDimensions(axis: 0), to: [height, width]).reshaped([-1])
         let zeros = MLXArray.zeros([height * width], dtype: .int32)
         return MLX.stacked([zeros, hGrid, wGrid, zeros], axis: 1)
+    }
+}
+
+/// Keeps `FLUX.2-Klein-4B-4bit` hot in memory across sequential renders for `yap-mlx --serve-image`,
+/// eliminating per-render safetensors/Metal reload overhead (~1.5 s per 512×512 cover) while clearing
+/// intermediate GPU caches between renders so peak memory stays bounded.
+final class Flux2WarmPipeline: @unchecked Sendable {
+    let modelDir: URL
+    let loadSeconds: Double
+    private let tokenizer: Flux2Qwen3Tokenizer
+    private let textEncoder: Flux2Qwen3TextEncoder
+    private let transformer: Flux2Transformer
+    private let vae: Flux2VAEDecoderOnly
+
+    private init(
+        modelDir: URL,
+        loadSeconds: Double,
+        tokenizer: Flux2Qwen3Tokenizer,
+        textEncoder: Flux2Qwen3TextEncoder,
+        transformer: Flux2Transformer,
+        vae: Flux2VAEDecoderOnly
+    ) {
+        self.modelDir = modelDir
+        self.loadSeconds = loadSeconds
+        self.tokenizer = tokenizer
+        self.textEncoder = textEncoder
+        self.transformer = transformer
+        self.vae = vae
+    }
+
+    static func load(modelDir: URL) async throws -> Flux2WarmPipeline {
+        let start = CFAbsoluteTimeGetCurrent()
+        let bundle = Flux2BundlePaths(root: modelDir)
+        let tokenizer = try await Flux2Qwen3Tokenizer.load(from: bundle.tokenizerDir)
+        return try await Task.detached(priority: .userInitiated) {
+            let te = try Flux2Qwen3TextEncoder.load(from: bundle.textEncoderDir)
+            let dit = try Flux2Transformer.load(from: bundle.transformerDir)
+            let decoder = try Flux2VAEDecoderOnly.load(from: bundle.vaeDir)
+            Memory.clearCache()
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            return Flux2WarmPipeline(
+                modelDir: modelDir,
+                loadSeconds: elapsed,
+                tokenizer: tokenizer,
+                textEncoder: te,
+                transformer: dit,
+                vae: decoder
+            )
+        }.value
+    }
+
+    func render(_ request: ImageServeRequest) throws -> ImageGenerationResult {
+        defer { Memory.clearCache() }
+        return try autoreleasepool {
+            let start = CFAbsoluteTimeGetCurrent()
+            Memory.peakMemory = 0
+
+            let width = Flux2ImageDefaults.sanitizeDimension(request.width)
+            let height = Flux2ImageDefaults.sanitizeDimension(request.height)
+            let steps = Flux2ImageDefaults.sanitizeSteps(request.steps)
+            let seed = request.seed ?? UInt64.random(in: 0..<UInt64(UInt32.max))
+            let sanitizedPrompt = Flux2PromptGuardrail.sanitize(request.prompt)
+
+            let (inputIDs, attentionMask) = tokenizer.tokenize(prompt: sanitizedPrompt)
+            let encoded = textEncoder.getPromptEmbeds(inputIDs: inputIDs, attentionMask: attentionMask)
+            let promptEmbeds = encoded.promptEmbeds
+            let textIDs = encoded.textIDs
+            eval(promptEmbeds, textIDs)
+
+            let latentHeight = height / (Flux2KleinDims.vaeScaleFactor * Flux2KleinDims.patchSize)
+            let latentWidth = width / (Flux2KleinDims.vaeScaleFactor * Flux2KleinDims.patchSize)
+            let key = MLXRandom.key(seed)
+            let noise4D = MLXRandom.normal(
+                [1, Flux2KleinDims.inChannels, latentHeight, latentWidth],
+                key: key
+            ).asType(.bfloat16)
+            var latents = noise4D
+                .reshaped([1, Flux2KleinDims.inChannels, latentHeight * latentWidth])
+                .transposed(0, 2, 1)
+
+            let imgIDs = Flux2ImageEngine.prepareImageGridIDs(height: latentHeight, width: latentWidth)
+            let schedule = Flux2Scheduler.buildSchedule(width: width, height: height, steps: steps)
+            let (ropeCos, ropeSin) = transformer.precomputeRoPE(txtIDs: textIDs, imgIDs: imgIDs)
+            eval(latents, ropeCos, ropeSin)
+
+            for stepIdx in 0..<steps {
+                let noisePred = transformer(
+                    hiddenStates: latents,
+                    encoderHiddenStates: promptEmbeds,
+                    timestep: schedule.timesteps[stepIdx],
+                    ropeCos: ropeCos,
+                    ropeSin: ropeSin
+                )
+                let dt = MLXArray(schedule.sigmas[stepIdx + 1] - schedule.sigmas[stepIdx], dtype: latents.dtype)
+                latents = latents + dt * noisePred.asType(latents.dtype)
+                eval(latents)
+            }
+
+            let decoded = vae.decodePackedLatents(
+                latents,
+                latentHeight: latentHeight,
+                latentWidth: latentWidth
+            )
+            eval(decoded)
+            let pngData = try Flux2PNGEncoder.encodeRGBPNG(decodedNHWC: decoded)
+
+            let peakBytes = max(Memory.peakMemory, Memory.activeMemory)
+            Memory.clearCache()
+
+            let url = URL(fileURLWithPath: (request.output as NSString).expandingTildeInPath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try pngData.write(to: url, options: .atomic)
+
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            let peakGB = Double(peakBytes) / 1_000_000_000.0
+            let log = String(
+                format: "yap-mlx: warm flux2-klein %dx%d (%d-step) in %.2fs (peak=%.2fGB seed=%llu)\n",
+                width, height, steps, elapsed, peakGB, seed
+            )
+            FileHandle.standardError.write(Data(log.utf8))
+
+            return ImageGenerationResult(
+                pngData: pngData,
+                width: width,
+                height: height,
+                steps: steps,
+                seed: seed,
+                sanitizedPrompt: sanitizedPrompt,
+                generationSeconds: elapsed,
+                peakMemoryGB: peakGB,
+                savedPath: url.path
+            )
+        }
     }
 }

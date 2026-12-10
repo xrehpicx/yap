@@ -52,9 +52,11 @@ public struct CLIOptions: Equatable, Sendable {
     public var deleteImage = false
     /// Run standalone FLUX.2-Klein-4B-4bit image generation and exit.
     public var generateImage = false
+    /// Keep FLUX.2-Klein-4B-4bit hot in memory and serve JSON-line render requests over stdin/stdout.
+    public var serveImage = false
     /// Prompt text for `--generate-image` (supplied via `--prompt <text>` or `--generate-image <text>`).
     public var imagePrompt: String?
-    /// Optional explicit local model directory for `--generate-image` (when `--model <path>` is a path).
+    /// Optional explicit local model directory for `--generate-image` / `--serve-image` (via `--model-dir` or `--model`).
     public var imageModelPath: URL?
     /// Output width for `--generate-image` (default 512, rounded to multiple of 16).
     public var imageWidth: Int = Flux2ImageDefaults.defaultWidth
@@ -70,7 +72,7 @@ public struct CLIOptions: Equatable, Sendable {
     }
 
     public var isImageCLIMode: Bool {
-        downloadImage || imageStatus || deleteImage || generateImage
+        downloadImage || imageStatus || deleteImage || generateImage || serveImage
     }
 
     public init() {}
@@ -88,6 +90,7 @@ public struct CLIOptions: Equatable, Sendable {
                yap-mlx --generate-music "<prompt>" [--seconds 15] [--steps 8] [--seed N] --output /path/out.wav
                yap-mlx --download-image | --image-status | --delete-image [--image-cache-dir <dir>]
                yap-mlx --generate-image [--model <dir>] --prompt "<text>" [--steps 2] [--width 512] [--height 512] [--seed N] --output /path/out.png
+               yap-mlx --serve-image [--model-dir <dir>] [--parent-pid <pid>]
 
         Serves an on-device MLX language model (with optional Stable Audio 3 Small-Music and
         FLUX.2-Klein-4B-4bit image generation) on a loopback HTTP endpoint, or runs standalone
@@ -109,6 +112,8 @@ public struct CLIOptions: Equatable, Sendable {
           --image-status            Print FLUX.2-Klein-4B-4bit cache status as JSON, then exit
           --delete-image            Delete cached FLUX.2-Klein-4B-4bit weights, then exit
           --generate-image [prompt] Generate a 512x512 PNG directly with FLUX.2-Klein-4B-4bit and exit
+          --serve-image             Keep FLUX.2-Klein-4B-4bit warm and serve JSON-line requests on stdin/stdout
+          --model-dir <dir>         Explicit local model directory for --serve-image / --generate-image
           --prompt <text>           Prompt text for --generate-image
           --width <px>              Image width for --generate-image (128..1024, default 512)
           --height <px>             Image height for --generate-image (128..1024, default 512)
@@ -222,6 +227,13 @@ public struct CLIOptions: Equatable, Sendable {
                 options.imageStatus = true
             case "--delete-image":
                 options.deleteImage = true
+            case "--serve-image":
+                options.serveImage = true
+            case "--model-dir":
+                let v = try value(for: flag, inline: inline).trimmingCharacters(in: .whitespaces)
+                guard !v.isEmpty else { throw ParseError.invalidValue(flag, v) }
+                let expanded = (v as NSString).expandingTildeInPath
+                options.imageModelPath = URL(fileURLWithPath: expanded, isDirectory: true)
             case "--generate-image":
                 options.generateImage = true
                 if let inline {

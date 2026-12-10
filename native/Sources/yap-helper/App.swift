@@ -4421,6 +4421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingController.localDisplayName = config.resolvedCollabDisplayName
         collab.refreshSelfVoiceCard()
         ambientController.setPausedForManualMeeting(true)
+        Task { await LocalImageGenerator.shared.cancelActiveBackgroundCoverRender() }
         do {
             try meetingController.start(
                 title: title,

@@ -858,13 +858,38 @@ enum CoverImageQA {
             count + (isSideUniform(side) ? 1 : 0)
         }
 
+        // Compute outer-ring vs inner-center lightness so dark atmospheric vignettes
+        // (black/obsidian/navy edges around a luminous center) are NEVER falsely rejected,
+        // while white Polaroid / pale vinyl-sleeve borders ARE caught cleanly.
+        var outerSumL = 0.0
+        var outerCount = 0
+        var innerSumL = 0.0
+        var innerCount = 0
+        for y in 0..<dim {
+            let isOuterY = (y < band || y >= dim - band)
+            for x in 0..<dim {
+                let isOuter = isOuterY || (x < band || x >= dim - band)
+                let l = lightnessGrid[y * dim + x]
+                if isOuter {
+                    outerSumL += l
+                    outerCount += 1
+                } else {
+                    innerSumL += l
+                    innerCount += 1
+                }
+            }
+        }
+        let outerMeanL = outerCount > 0 ? (outerSumL / Double(outerCount)) : 0.0
+        let innerMeanL = innerCount > 0 ? (innerSumL / Double(innerCount)) : meanL
+        let hasLightFramedBorder = uniformSides >= 3 && (outerMeanL > 0.30 || (outerMeanL - innerMeanL) > 0.14)
+
         var failures: [Failure] = []
         if meanL > 0.40 { failures.append(.tooPale) }
         if nearWhiteFrac > 0.03 { failures.append(.nearWhite) }
         if meanL < 0.06 { failures.append(.tooDark) }
         if beigeFrac > 0.25 { failures.append(.muddyBeige) }
         if chromaticFrac < minimumChromaFraction { failures.append(.lowChroma) }
-        if uniformSides >= 3 { failures.append(.nonFullBleedBorder) }
+        if hasLightFramedBorder { failures.append(.nonFullBleedBorder) }
 
         return Result(
             passed: failures.isEmpty,

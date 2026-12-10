@@ -252,6 +252,574 @@ struct GeneratedImageResult: Sendable {
     }
 }
 
+// MARK: - Warm Worker JSON-Line Protocol (`yap-mlx --serve-image`)
+
+enum WarmImageWorkerProtocol {
+    struct ReadyMessage: Codable, Equatable, Sendable {
+        let ready: Bool
+        let loadSeconds: Double
+
+        enum CodingKeys: String, CodingKey {
+            case ready
+            case loadSeconds = "load_seconds"
+        }
+    }
+
+    struct RenderRequest: Codable, Equatable, Sendable {
+        let prompt: String
+        let output: String
+        let width: Int
+        let height: Int
+        let steps: Int
+        let seed: UInt64
+    }
+
+    struct QuitRequest: Codable, Equatable, Sendable {
+        let quit: Bool
+
+        init(quit: Bool = true) {
+            self.quit = quit
+        }
+    }
+
+    struct RenderResponse: Codable, Equatable, Sendable {
+        let ok: Bool
+        let seconds: Double?
+        let peakGB: Double?
+        let seed: UInt64?
+        let sanitizedPrompt: String?
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case seconds
+            case peakGB = "peak_gb"
+            case seed
+            case sanitizedPrompt = "sanitized_prompt"
+            case error
+        }
+    }
+
+    static func encodeLine<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = try encoder.encode(value)
+        data.append(0x0A)
+        return data
+    }
+
+    static func decodeReady(_ line: String) -> ReadyMessage? {
+        guard let data = line.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ReadyMessage.self, from: data)
+    }
+
+    static func decodeResponse(_ line: String) -> RenderResponse? {
+        guard let data = line.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(RenderResponse.self, from: data)
+    }
+}
+
+enum WarmImageWorkerError: Error, Sendable {
+    case unsupportedFlag(String)
+    case processExited(Int32, String)
+    case invalidProtocol(String)
+    case renderFailed(String)
+    case cancelled
+}
+
+protocol WarmImageWorkerSessionProtocol: AnyObject, Sendable {
+    var modelPath: String { get }
+    var isRunning: Bool { get }
+    func render(_ request: WarmImageWorkerProtocol.RenderRequest) async throws -> WarmImageWorkerProtocol.RenderResponse
+    func shutdownGracefully()
+    func terminateImmediately()
+}
+
+/// Non-blocking newline reader for child process stdout pipes (avoids pinning cooperative pool threads).
+private final class PipeLineReader: @unchecked Sendable {
+    private let handle: FileHandle
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var pendingLines: [String] = []
+    private var waiter: CheckedContinuation<String?, Never>?
+    private var isEOF = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+        handle.readabilityHandler = { [weak self] fh in
+            let chunk = fh.availableData
+            self?.ingest(chunk)
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    private func ingest(_ chunk: Data) {
+        var toResume: (CheckedContinuation<String?, Never>, String?)?
+        lock.lock()
+        if chunk.isEmpty {
+            isEOF = true
+            handle.readabilityHandler = nil
+            if let cont = waiter {
+                waiter = nil
+                toResume = (cont, nil)
+            }
+        } else {
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer[..<nl]
+                buffer.removeSubrange(...nl)
+                if let str = String(data: lineData, encoding: .utf8) {
+                    pendingLines.append(str.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+                }
+            }
+            if let cont = waiter, !pendingLines.isEmpty {
+                waiter = nil
+                toResume = (cont, pendingLines.removeFirst())
+            }
+        }
+        lock.unlock()
+        if let (cont, val) = toResume {
+            cont.resume(returning: val)
+        }
+    }
+
+    func nextLine() async -> String? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                lock.lock()
+                if !pendingLines.isEmpty {
+                    let line = pendingLines.removeFirst()
+                    lock.unlock()
+                    cont.resume(returning: line)
+                    return
+                }
+                if isEOF || Task.isCancelled {
+                    lock.unlock()
+                    cont.resume(returning: nil)
+                    return
+                }
+                waiter = cont
+                lock.unlock()
+            }
+        } onCancel: {
+            var toResume: CheckedContinuation<String?, Never>?
+            lock.lock()
+            if let cont = waiter {
+                waiter = nil
+                toResume = cont
+            }
+            lock.unlock()
+            toResume?.resume(returning: nil)
+        }
+    }
+
+    func close() {
+        var toResume: CheckedContinuation<String?, Never>?
+        lock.lock()
+        isEOF = true
+        handle.readabilityHandler = nil
+        if let cont = waiter {
+            waiter = nil
+            toResume = cont
+        }
+        lock.unlock()
+        toResume?.resume(returning: nil)
+    }
+}
+
+private final class LockedStderrTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+    private let maxChars = 4096
+
+    func append(_ data: Data) {
+        guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+        lock.lock()
+        text.append(chunk)
+        if text.count > maxChars {
+            text = String(text.suffix(maxChars))
+        }
+        lock.unlock()
+    }
+
+    var snapshot: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Real `yap-mlx --serve-image` subprocess keeping `FLUX.2-Klein-4B-4bit` hot across sequential renders.
+final class ProcessWarmImageWorkerSession: WarmImageWorkerSessionProtocol, @unchecked Sendable {
+    let modelPath: String
+    private let process: Process
+    private let stdinPipe: Pipe
+    private let stdoutReader: PipeLineReader
+    private let stderrPipe: Pipe
+    private let stderrTail = LockedStderrTail()
+    private let closeLock = NSLock()
+    private var closed = false
+
+    var isRunning: Bool {
+        closeLock.lock()
+        let isClosed = closed
+        closeLock.unlock()
+        return !isClosed && process.isRunning
+    }
+
+    private init(
+        modelPath: String,
+        process: Process,
+        stdinPipe: Pipe,
+        stdoutReader: PipeLineReader,
+        stderrPipe: Pipe
+    ) {
+        self.modelPath = modelPath
+        self.process = process
+        self.stdinPipe = stdinPipe
+        self.stdoutReader = stdoutReader
+        self.stderrPipe = stderrPipe
+    }
+
+    static func launch(binary: URL, modelDir: URL) async throws -> ProcessWarmImageWorkerSession {
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = [
+            "--serve-image",
+            "--model-dir", modelDir.path,
+            "--parent-pid", "\(ProcessInfo.processInfo.processIdentifier)",
+        ]
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        let reader = PipeLineReader(handle: stdoutPipe.fileHandleForReading)
+        let session = ProcessWarmImageWorkerSession(
+            modelPath: modelDir.standardizedFileURL.path,
+            process: proc,
+            stdinPipe: stdinPipe,
+            stdoutReader: reader,
+            stderrPipe: stderrPipe
+        )
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak session] fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+            } else {
+                session?.stderrTail.append(data)
+            }
+        }
+
+        try proc.run()
+
+        // Wait for the single ready JSON line `{"ready":true,"load_seconds":...}`.
+        let readyLine = await withTaskCancellationHandler {
+            await reader.nextLine()
+        } onCancel: {
+            session.terminateImmediately()
+        }
+
+        if Task.isCancelled {
+            session.terminateImmediately()
+            throw WarmImageWorkerError.cancelled
+        }
+
+        guard let readyLine,
+              let ready = WarmImageWorkerProtocol.decodeReady(readyLine),
+              ready.ready
+        else {
+            let status = proc.isRunning ? -1 : proc.terminationStatus
+            let errText = session.stderrTail.snapshot
+            session.terminateImmediately()
+            if status == 64 || errText.contains("unknown option: --serve-image") {
+                throw WarmImageWorkerError.unsupportedFlag(errText)
+            }
+            throw WarmImageWorkerError.processExited(status, errText.isEmpty ? "worker failed before ready" : errText)
+        }
+
+        Log.info(String(format: "flux2-klein: warm worker ready in %.2fs", ready.loadSeconds))
+        return session
+    }
+
+    func render(_ request: WarmImageWorkerProtocol.RenderRequest) async throws -> WarmImageWorkerProtocol.RenderResponse {
+        guard isRunning else {
+            throw WarmImageWorkerError.processExited(process.terminationStatus, stderrTail.snapshot)
+        }
+        let payload = try WarmImageWorkerProtocol.encodeLine(request)
+        do {
+            try stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+        } catch {
+            terminateImmediately()
+            throw WarmImageWorkerError.processExited(process.isRunning ? -1 : process.terminationStatus, error.localizedDescription)
+        }
+
+        let responseLine = await withTaskCancellationHandler {
+            await stdoutReader.nextLine()
+        } onCancel: {
+            self.terminateImmediately()
+        }
+
+        if Task.isCancelled {
+            terminateImmediately()
+            throw WarmImageWorkerError.cancelled
+        }
+
+        guard let responseLine else {
+            let status = process.isRunning ? -1 : process.terminationStatus
+            let errText = stderrTail.snapshot
+            terminateImmediately()
+            throw WarmImageWorkerError.processExited(status, errText.isEmpty ? "worker exited unexpectedly" : errText)
+        }
+
+        guard let response = WarmImageWorkerProtocol.decodeResponse(responseLine) else {
+            throw WarmImageWorkerError.invalidProtocol(responseLine)
+        }
+        return response
+    }
+
+    func shutdownGracefully() {
+        closeLock.lock()
+        if closed {
+            closeLock.unlock()
+            return
+        }
+        closed = true
+        closeLock.unlock()
+
+        if let quitData = try? WarmImageWorkerProtocol.encodeLine(WarmImageWorkerProtocol.QuitRequest()) {
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: quitData)
+        }
+        try? stdinPipe.fileHandleForWriting.close()
+        stdoutReader.close()
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        if process.isRunning {
+            let proc = process
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if proc.isRunning { proc.terminate() }
+            }
+        }
+    }
+
+    func terminateImmediately() {
+        closeLock.lock()
+        if closed {
+            closeLock.unlock()
+            return
+        }
+        closed = true
+        closeLock.unlock()
+
+        if process.isRunning {
+            process.terminate()
+        }
+        try? stdinPipe.fileHandleForWriting.close()
+        stdoutReader.close()
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+    }
+}
+
+/// Manages a single short-lived warm `yap-mlx --serve-image` worker with automatic idle shutdown (15 s -> 0 MB RAM)
+/// and synchronous zero-latency termination on dictation hotkey / recording start.
+actor WarmImageWorkerManager {
+    typealias SessionFactory = @Sendable (_ binary: URL, _ modelDir: URL) async throws -> WarmImageWorkerSessionProtocol
+
+    static let defaultIdleTimeoutSeconds: TimeInterval = 15.0
+
+    private let idleTimeoutSeconds: TimeInterval
+    private let sessionFactory: SessionFactory
+    private let stateLock = NSLock()
+    private nonisolated(unsafe) var lockedSession: WarmImageWorkerSessionProtocol?
+    private nonisolated(unsafe) var lockedIdleTask: Task<Void, Never>?
+    private nonisolated(unsafe) var lockedGeneration: UInt64 = 0
+    private var warmUnsupported = false
+
+    init(
+        idleTimeoutSeconds: TimeInterval = WarmImageWorkerManager.defaultIdleTimeoutSeconds,
+        sessionFactory: @escaping SessionFactory = { binary, modelDir in
+            try await ProcessWarmImageWorkerSession.launch(binary: binary, modelDir: modelDir)
+        }
+    ) {
+        self.idleTimeoutSeconds = max(0.05, idleTimeoutSeconds)
+        self.sessionFactory = sessionFactory
+    }
+
+    nonisolated var hasActiveSession: Bool {
+        stateLock.lock()
+        let active = lockedSession?.isRunning ?? false
+        stateLock.unlock()
+        return active
+    }
+
+    var isWarmModeSupported: Bool {
+        !warmUnsupported
+    }
+
+    /// Synchronously terminates the warm worker and cancels any idle timer with 0 ms actor-hop delay.
+    @discardableResult
+    nonisolated func terminateImmediatelyNow() -> Bool {
+        stateLock.lock()
+        let session = lockedSession
+        lockedSession = nil
+        let timer = lockedIdleTask
+        lockedIdleTask = nil
+        lockedGeneration &+= 1
+        stateLock.unlock()
+
+        timer?.cancel()
+        guard let session else { return false }
+        session.terminateImmediately()
+        return true
+    }
+
+    /// Renders a request on the warm worker, starting it on demand, retrying once on unexpected worker crash,
+    /// and resetting the 15-second idle shutdown timer when done.
+    func render(
+        binary: URL,
+        modelDir: URL,
+        request: WarmImageWorkerProtocol.RenderRequest
+    ) async throws -> WarmImageWorkerProtocol.RenderResponse {
+        guard !warmUnsupported else {
+            throw WarmImageWorkerError.unsupportedFlag("warm mode disabled")
+        }
+        cancelIdleTimer()
+
+        let normalizedModelPath = modelDir.standardizedFileURL.path
+        var lastError: Error = WarmImageWorkerError.processExited(-1, "warm render failed")
+
+        for attempt in 0..<2 {
+            if Task.isCancelled {
+                throw WarmImageWorkerError.cancelled
+            }
+            let session: WarmImageWorkerSessionProtocol
+            do {
+                session = try await ensureSession(binary: binary, modelDir: modelDir, normalizedModelPath: normalizedModelPath)
+            } catch let err as WarmImageWorkerError {
+                if case .unsupportedFlag = err {
+                    warmUnsupported = true
+                }
+                throw err
+            }
+
+            do {
+                let response = try await session.render(request)
+                if !response.ok {
+                    scheduleIdleShutdown()
+                    throw WarmImageWorkerError.renderFailed(response.error ?? "unknown render error")
+                }
+                scheduleIdleShutdown()
+                return response
+            } catch let err as WarmImageWorkerError {
+                switch err {
+                case .cancelled:
+                    _ = terminateImmediatelyNow()
+                    throw err
+                case .renderFailed:
+                    throw err
+                case .unsupportedFlag:
+                    warmUnsupported = true
+                    _ = terminateImmediatelyNow()
+                    throw err
+                case .processExited, .invalidProtocol:
+                    lastError = err
+                    _ = terminateImmediatelyNow()
+                    if attempt == 0 && !Task.isCancelled {
+                        Log.info("flux2-klein: warm worker exited mid-render; restarting once")
+                        continue
+                    }
+                    throw err
+                }
+            } catch {
+                lastError = error
+                _ = terminateImmediatelyNow()
+                if attempt == 0 && !Task.isCancelled {
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError
+    }
+
+    private func ensureSession(
+        binary: URL,
+        modelDir: URL,
+        normalizedModelPath: String
+    ) async throws -> WarmImageWorkerSessionProtocol {
+        let existing = stateLock.withLock { lockedSession }
+
+        if let existing, existing.isRunning, existing.modelPath == normalizedModelPath {
+            return existing
+        }
+
+        if let existing {
+            stateLock.withLock {
+                if lockedSession === existing {
+                    lockedSession = nil
+                }
+            }
+            existing.shutdownGracefully()
+        }
+
+        let launched = try await sessionFactory(binary, modelDir)
+        if Task.isCancelled {
+            launched.terminateImmediately()
+            throw WarmImageWorkerError.cancelled
+        }
+
+        stateLock.withLock {
+            lockedSession = launched
+        }
+        return launched
+    }
+
+    private func cancelIdleTimer() {
+        stateLock.lock()
+        let timer = lockedIdleTask
+        lockedIdleTask = nil
+        lockedGeneration &+= 1
+        stateLock.unlock()
+        timer?.cancel()
+    }
+
+    private func scheduleIdleShutdown() {
+        let timeout = idleTimeoutSeconds
+        stateLock.lock()
+        lockedIdleTask?.cancel()
+        lockedGeneration &+= 1
+        let expectedGen = lockedGeneration
+        let task = Task.detached(priority: .utility) { [weak self] in
+            let nanos = UInt64(max(0.05, timeout) * 1_000_000_000.0)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.shutdownIfGenerationMatches(expectedGen)
+        }
+        lockedIdleTask = task
+        stateLock.unlock()
+    }
+
+    private nonisolated func shutdownIfGenerationMatches(_ expectedGen: UInt64) {
+        stateLock.lock()
+        guard lockedGeneration == expectedGen else {
+            stateLock.unlock()
+            return
+        }
+        let session = lockedSession
+        lockedSession = nil
+        lockedIdleTask = nil
+        stateLock.unlock()
+        if let session {
+            Log.info("flux2-klein: warm worker idle for \(Int(idleTimeoutSeconds.rounded()))s -> shutting down (0 MB RAM)")
+            session.shutdownGracefully()
+        }
+    }
+}
+
 // MARK: - LocalImageGenerator (Pure-Swift MLX FLUX.2-Klein-4B-4bit via yap-mlx)
 
 /// On-device `FLUX.2-Klein-4B-4bit` (`512×512`, 2-step, Apache 2.0, strictly non-human) image generator
@@ -464,6 +1032,7 @@ actor LocalImageGenerator {
 
     // MARK: - Single-Flight & Download State
 
+    private let warmWorker = WarmImageWorkerManager(idleTimeoutSeconds: WarmImageWorkerManager.defaultIdleTimeoutSeconds)
     private var activeProcess: Process?
     private var activeProcessIsBackground = false
     private var backgroundTasks: [String: Task<GeneratedImageResult, Error>] = [:]
@@ -475,8 +1044,9 @@ actor LocalImageGenerator {
     private var gpuBusy = false
     private var gpuWaiters: [CheckedContinuation<Void, Error>] = []
 
-    /// Immediately terminates any in-flight background cover `yap-mlx` render (e.g. Home/Ambient/Meeting)
-    /// when the user presses the dictation hotkey, guaranteeing 0 ms added latency to hotkey → paste.
+    /// Immediately terminates any in-flight background cover `yap-mlx` render AND shuts down the warm
+    /// worker process when the user presses the dictation hotkey or starts a meeting recording,
+    /// guaranteeing 0 ms added latency and 100% unified GPU RAM availability.
     @discardableResult
     func cancelActiveBackgroundCoverRender() -> Bool {
         var didCancel = false
@@ -487,6 +1057,9 @@ actor LocalImageGenerator {
         backgroundTasks.removeAll()
         if activeProcessIsBackground, let proc = activeProcess, proc.isRunning {
             proc.terminate()
+            didCancel = true
+        }
+        if warmWorker.terminateImmediatelyNow() {
             didCancel = true
         }
         return didCancel
@@ -947,6 +1520,106 @@ actor LocalImageGenerator {
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true)
 
+        // Prefer the short-lived warm `yap-mlx --serve-image` worker (~1.5 s per cover, 15 s idle shutdown).
+        // Falls back seamlessly to single-shot `--generate-image` if the binary doesn't support `--serve-image`.
+        if await warmWorker.isWarmModeSupported {
+            let activityToken = ResourceUsageMonitor.shared.beginActivity(.imageGen)
+            let start = CFAbsoluteTimeGetCurrent()
+            let peakProbe = Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                ResourceUsageMonitor.shared.recordBurst(.imageGen)
+            }
+            defer {
+                peakProbe.cancel()
+                ResourceUsageMonitor.shared.endActivity(activityToken, capturePeak: true)
+            }
+
+            let req = WarmImageWorkerProtocol.RenderRequest(
+                prompt: prompt,
+                output: outputURL.path,
+                width: width,
+                height: height,
+                steps: steps,
+                seed: seed
+            )
+            do {
+                let response = try await warmWorker.render(binary: binary, modelDir: modelDir, request: req)
+                if Task.isCancelled {
+                    throw LocalImageGenerationError.cancelled
+                }
+                guard let pngData = try? Data(contentsOf: outputURL), !pngData.isEmpty else {
+                    throw LocalImageGenerationError.unreadableImage(outputURL.path)
+                }
+                let genSeconds = response.seconds ?? (CFAbsoluteTimeGetCurrent() - start)
+                let peakMemGB = response.peakGB ?? 0.0
+                let sanitized = response.sanitizedPrompt ?? prompt
+
+                _ = CoverColorPalette.extractAndCache(forImageAt: outputURL, pngData: pngData)
+                let savedPath = outputURL.standardizedFileURL.path
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Self.coverPaletteDidChangeNotification, object: savedPath)
+                }
+
+                Log.info(String(
+                    format: "flux2-klein (warm): rendered %dx%d (%d-step) PNG in %.2fs (peak %.2f GB) -> %@",
+                    width, height, steps, genSeconds, peakMemGB, outputURL.lastPathComponent
+                ))
+
+                return GeneratedImageResult(
+                    pngData: pngData,
+                    outputURL: outputURL,
+                    width: width,
+                    height: height,
+                    steps: steps,
+                    seed: response.seed ?? seed,
+                    sanitizedPrompt: sanitized,
+                    generationSeconds: genSeconds,
+                    peakMemoryGB: peakMemGB
+                )
+            } catch WarmImageWorkerError.cancelled {
+                throw LocalImageGenerationError.cancelled
+            } catch WarmImageWorkerError.unsupportedFlag {
+                Log.info("flux2-klein: warm worker unsupported by binary; falling back to single-shot CLI")
+            } catch {
+                if Task.isCancelled {
+                    throw LocalImageGenerationError.cancelled
+                }
+                if isBackground && Self.isRecordingOrDictating() {
+                    throw LocalImageGenerationError.busyRecording
+                }
+                Log.info("flux2-klein: warm worker fallback to single-shot CLI (\(error))")
+            }
+        }
+
+        return try await runSingleShotGenerateProcess(
+            binary: binary,
+            modelDir: modelDir,
+            prompt: prompt,
+            outputURL: outputURL,
+            width: width,
+            height: height,
+            steps: steps,
+            seed: seed,
+            isBackground: isBackground
+        )
+    }
+
+    private func runSingleShotGenerateProcess(
+        binary: URL,
+        modelDir: URL,
+        prompt: String,
+        outputURL: URL,
+        width: Int,
+        height: Int,
+        steps: Int,
+        seed: UInt64,
+        isBackground: Bool = false
+    ) async throws -> GeneratedImageResult {
+        try FileManager.default.createDirectory(
+            at: outputURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = [
@@ -1255,45 +1928,73 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         return min(diff, 360.0 - diff)
     }
 
-    /// Yap caret orange hue (`#FF5A1F` ≈ `16°`). Speaker lanes for other speakers avoid being within 25° of this.
+    /// Yap caret orange hue (`#FF5A1F` ≈ `16°`). Non-You speaker lanes stay strictly outside `±30°` of this
+    /// (also clearing `±28°` around `18°`), spanning the safe `300°` arc `[46°, 346°]`.
     static let yapOrangeHueDegrees: Double = 16.0
+    static let yapOrangeExclusionHalfWidthDegrees: Double = 30.0
+    /// Hue step inside the safe `300°` arc: guarantees `>= 70°` separation for the first 3 non-You speakers
+    /// and `>= 45°` pairwise separation across the first 5 non-You speakers for any cover color.
+    static let speakerHueStepDegrees: Double = 115.0
 
-    /// Meeting multitrack speaker lane color for non-"You" speakers (`slot = 0, 1, 2, ...`):
-    /// uses cover primary, then secondary, then accent, clamped to lightness `0.42–0.60` so white waveforms
-    /// keep `>= 4.5:1`. If a hue falls within `25°` of Yap orange, rotates to the next cover hue (or offsets safely).
-    func speakerLaneColor(slot: Int, scheme: ColorScheme) -> Color {
+    /// Meeting multitrack speaker lane sRGB color for non-"You" speakers (`slot = 0, 1, 2, ...`):
+    /// anchors `slot 0` to the cover's first chromatic hue outside Yap orange's exclusion zone (`[46°, 346°]`),
+    /// then steps cleanly around the safe `300°` arc by `115°` so 3–5 non-You speakers stay immediately distinct
+    /// even when derived from a monochromatic magenta/violet or orange cover.
+    func speakerLaneRGB(slot: Int, isDark: Bool) -> RGBColor {
+        let safeStart = (Self.yapOrangeHueDegrees + Self.yapOrangeExclusionHalfWidthDegrees)
+            .truncatingRemainder(dividingBy: 360.0) // 46°
+        let safeSpan = 360.0 - 2.0 * Self.yapOrangeExclusionHalfWidthDegrees // 300°
+
+        func isSafeHue(_ hueDeg: Double) -> Bool {
+            Self.hueDistanceDegrees(hueDeg, Self.yapOrangeHueDegrees) >= Self.yapOrangeExclusionHalfWidthDegrees
+        }
+
+        // 1. Choose a cover-harmonized anchor stop outside the Yap-orange zone.
         let ordered = [dominant, secondary, accent]
-        let startIdx = abs(slot) % ordered.count
-
-        func isNearYapOrange(_ rgb: RGBColor) -> Bool {
+        let anchorStop: RGBColor? = ordered.first { rgb in
             let (h, s, _) = rgb.hsl
-            guard s >= 0.14 else { return false }
-            return Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0
+            return s >= 0.14 && isSafeHue(h * 360.0)
         }
 
-        var chosen = ordered[startIdx]
-        if isNearYapOrange(chosen) {
-            if let alt = (1..<ordered.count).lazy.map({ ordered[(startIdx + $0) % ordered.count] }).first(where: { !isNearYapOrange($0) }) {
-                chosen = alt
-            } else {
-                // All cover stops are orange-family: shift cool cleanly past 25° away from Yap orange.
-                let (h, s, l) = chosen.hsl
-                chosen = RGBColor.fromHSL(h: h + 0.52, s: max(0.45, s), l: l)
-            }
+        let anchorHueDeg: Double
+        let baseSat: Double
+        let baseLig: Double
+        if let stop = anchorStop {
+            let (h, s, l) = stop.hsl
+            anchorHueDeg = h * 360.0
+            baseSat = s
+            baseLig = l
+        } else if let chromaticOrange = ordered.first(where: { $0.hsl.s >= 0.14 }) {
+            // All chromatic cover stops sit in the Yap-orange family: complement cleanly across the wheel.
+            let (h, s, l) = chromaticOrange.hsl
+            let shifted = (h * 360.0 + 180.0).truncatingRemainder(dividingBy: 360.0)
+            anchorHueDeg = isSafeHue(shifted) ? shifted : 202.0
+            baseSat = max(0.50, s)
+            baseLig = l
+        } else {
+            // Achromatic/monochrome cover (e.g. Silver Halide Noir): start on crisp sapphire blue.
+            anchorHueDeg = 212.0
+            baseSat = 0.56
+            baseLig = isDark ? 0.52 : 0.44
         }
 
-        // For 4th+ speakers, rotate hue modestly so additional speakers remain distinct.
-        let extraGroup = slot / ordered.count
-        var (h, s, l) = chosen.hsl
-        if extraGroup > 0 {
-            h = (h + Double(extraGroup) * 0.22).truncatingRemainder(dividingBy: 1.0)
-            if Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0 {
-                h = (h + 0.18).truncatingRemainder(dividingBy: 1.0)
-            }
-        }
-        let clampedS = max(0.42, min(0.78, s < 0.12 ? 0.48 : s))
-        let clampedL = scheme == .dark ? max(0.42, min(0.56, l)) : max(0.38, min(0.52, l))
-        return RGBColor.fromHSL(h: h, s: clampedS, l: clampedL).swiftUIColor
+        // 2. Map anchor hue into [0, safeSpan) inside [safeStart, safeStart + safeSpan] and step by 115°.
+        let normalizedAnchor = ((anchorHueDeg - safeStart).truncatingRemainder(dividingBy: 360.0) + 360.0)
+            .truncatingRemainder(dividingBy: 360.0)
+        let clampedArcOffset = min(safeSpan - 1e-6, normalizedAnchor)
+        let idx = max(0, slot)
+        let steppedOffset = (clampedArcOffset + Double(idx) * Self.speakerHueStepDegrees)
+            .truncatingRemainder(dividingBy: safeSpan)
+        let finalHueDeg = (safeStart + steppedOffset).truncatingRemainder(dividingBy: 360.0)
+
+        let clampedS = max(0.46, min(0.76, baseSat < 0.14 ? 0.56 : baseSat))
+        let clampedL = isDark ? max(0.44, min(0.56, baseLig)) : max(0.38, min(0.50, baseLig))
+        return RGBColor.fromHSL(h: finalHueDeg / 360.0, s: clampedS, l: clampedL)
+    }
+
+    /// Meeting multitrack speaker lane color for non-"You" speakers (`slot = 0, 1, 2, ...`).
+    func speakerLaneColor(slot: Int, scheme: ColorScheme) -> Color {
+        speakerLaneRGB(slot: slot, isDark: scheme == .dark).swiftUIColor
     }
 
     /// Play/pause glyph color inside the cover-accent play button: accent's 12% lightness shade
@@ -1532,6 +2233,7 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
 
     private struct CacheEntry {
         let mtime: TimeInterval
+        let fileSize: Int64
         let palette: CoverColorPalette
     }
 
@@ -1554,12 +2256,13 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         guard let imgAttrs = try? fm.attributesOfItem(atPath: key),
               let imgMod = (imgAttrs[.modificationDate] as? Date)?.timeIntervalSince1970
         else { return nil }
+        let imgSize = (imgAttrs[.size] as? NSNumber)?.int64Value ?? 0
 
-        // 1. In-memory cache hit (validates mtime so regenerated covers immediately update).
+        // 1. In-memory cache hit (validates mtime + size so regenerated covers immediately update).
         cacheLock.lock()
         let memHit = memoryCache[key]
         cacheLock.unlock()
-        if let memHit, abs(memHit.mtime - imgMod) < 0.5 {
+        if let memHit, abs(memHit.mtime - imgMod) < 0.001, memHit.fileSize == imgSize {
             return memHit.palette
         }
 
@@ -1567,12 +2270,12 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         let sidecar = sidecarURL(for: imageURL)
         if let scAttrs = try? fm.attributesOfItem(atPath: sidecar.path),
            let scMod = (scAttrs[.modificationDate] as? Date)?.timeIntervalSince1970,
-           scMod + 0.5 >= imgMod,
+           scMod + 0.01 >= imgMod,
            let scData = try? Data(contentsOf: sidecar),
            let decoded = try? JSONDecoder().decode(CoverColorPalette.self, from: scData)
         {
             cacheLock.lock()
-            memoryCache[key] = CacheEntry(mtime: imgMod, palette: decoded)
+            memoryCache[key] = CacheEntry(mtime: imgMod, fileSize: imgSize, palette: decoded)
             cacheLock.unlock()
             return decoded
         }
@@ -1588,13 +2291,15 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         guard let palette = extract(fromPNGData: pngData) else { return nil }
         let key = imageURL.standardizedFileURL.path
         let fm = FileManager.default
-        let mtime = ((try? fm.attributesOfItem(atPath: key)[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+        let attrs = try? fm.attributesOfItem(atPath: key)
+        let mtime = ((attrs?[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(pngData.count)
 
         if let encoded = try? JSONEncoder().encode(palette) {
             try? encoded.write(to: sidecarURL(for: imageURL), options: .atomic)
         }
         cacheLock.lock()
-        memoryCache[key] = CacheEntry(mtime: mtime, palette: palette)
+        memoryCache[key] = CacheEntry(mtime: mtime, fileSize: fileSize, palette: palette)
         cacheLock.unlock()
         return palette
     }

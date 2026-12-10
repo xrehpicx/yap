@@ -251,6 +251,11 @@ struct VibeInsightsView: View {
             let exists = FileManager.default.fileExists(atPath: existingURL.path)
             if exists && vibeCoverPath != existingURL.standardizedFileURL.path {
                 applyVibeCover(url: existingURL, caption: manifest.line)
+            } else if !exists && vibeCoverPath != nil {
+                vibeCoverImage = nil
+                vibeCoverPath = nil
+                vibeCoverPalette = nil
+                pushVibesBackdrop()
             }
             // Refresh rule: repaint only on archetype title change OR chill score move >= 8 points (or manual force).
             let shouldRepaint = force

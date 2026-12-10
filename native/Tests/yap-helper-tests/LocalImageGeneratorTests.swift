@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import yap_helper
@@ -365,12 +366,12 @@ final class LocalImageGeneratorTests: XCTestCase {
         XCTAssertFalse(darkQA.passed)
         XCTAssertTrue(darkQA.failures.contains(.tooDark), "Expected tooDark, got \(darkQA.failures)")
 
-        // 5. Bordered / floating object (uniform outer 12% frame around vivid center) -> rejected (.nonFullBleedBorder)
+        // 5. Bordered / floating object (uniform pale/light outer 12% frame around vivid center) -> rejected (.nonFullBleedBorder)
         let bordered = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
             if x < 10 || x >= 54 || y < 10 || y >= 54 {
-                return (26, 28, 34) // Uniform dark border ring on all 4 sides
+                return (142, 138, 132) // Uniform pale frame ring on all 4 sides
             }
-            return (UInt8(20 + (x * 3) % 180), UInt8(110 + (y * 2) % 110), UInt8(210))
+            return (UInt8(20 + (x * 3) % 180), UInt8(60 + (y * 2) % 90), UInt8(190))
         })
         let borderedQA = CoverImageQA.evaluate(cgImage: bordered)
         XCTAssertFalse(borderedQA.passed)
@@ -394,6 +395,267 @@ final class LocalImageGeneratorTests: XCTestCase {
         let fallbackPNG = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["sapphire", "cyan", "amber"], width: 128, height: 128))
         let fallbackQA = try XCTUnwrap(CoverImageQA.evaluate(pngData: fallbackPNG))
         XCTAssertTrue(fallbackQA.passed, "Fallback gradient PNG must pass QA; failures=\(fallbackQA.failures)")
+    }
+
+    func testCoverImageQAAcceptsDarkVignetteAndRejectsLightFramedVinylBorder() throws {
+        // 1. Dark atmospheric vignette (uniform obsidian-black outer 12% edges around luminous crimson/gold center)
+        // MUST PASS QA without false nonFullBleedBorder rejection.
+        let darkVignette = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let dx = (Double(x) - 31.5) / 31.5
+            let dy = (Double(y) - 31.5) / 31.5
+            let dist = sqrt(dx * dx + dy * dy)
+            if x < 10 || x >= 54 || y < 10 || y >= 54 || dist > 0.82 {
+                return (8, 9, 13) // Uniform obsidian edge on all 4 sides
+            }
+            let glow = max(0.0, 1.0 - dist * 1.15)
+            let r = UInt8(min(255, Int(22 + glow * 198)))
+            let g = UInt8(min(255, Int(10 + glow * 82)))
+            let b = UInt8(min(255, Int(18 + glow * 54)))
+            return (r, g, b)
+        })
+        let vignetteQA = CoverImageQA.evaluate(cgImage: darkVignette)
+        XCTAssertGreaterThanOrEqual(vignetteQA.uniformBorderSides, 3, "Vignette intentionally has uniform dark edges")
+        XCTAssertFalse(
+            vignetteQA.failures.contains(.nonFullBleedBorder),
+            "Dark atmospheric vignette must NOT fail nonFullBleedBorder; failures=\(vignetteQA.failures)"
+        )
+        XCTAssertTrue(vignetteQA.passed, "Dark atmospheric vignette should pass CoverImageQA; failures=\(vignetteQA.failures)")
+
+        // 2. White Polaroid / pale vinyl-sleeve border around dark moody interior -> MUST FAIL nonFullBleedBorder.
+        let whiteFramed = try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            if x < 10 || x >= 54 || y < 10 || y >= 54 {
+                return (226, 224, 218) // Crisp pale Polaroid / vinyl-sleeve frame
+            }
+            let wave = (sin(Double(x) * 0.25) + 1.0) * 0.5
+            return (UInt8(24 + wave * 60), UInt8(40 + wave * 90), UInt8(110 + wave * 100))
+        })
+        let framedQA = CoverImageQA.evaluate(cgImage: whiteFramed)
+        XCTAssertFalse(framedQA.passed)
+        XCTAssertTrue(framedQA.failures.contains(.nonFullBleedBorder), "White-framed vinyl sleeve must fail nonFullBleedBorder; failures=\(framedQA.failures)")
+    }
+
+    func testWarmImageWorkerProtocolIdleShutdownCrashRecoveryAndImmediateHotkeyKill() async throws {
+        // 1. JSON-line protocol encode/decode verification.
+        let ready = try XCTUnwrap(WarmImageWorkerProtocol.decodeReady(#"{"ready":true,"load_seconds":2.345}"#))
+        XCTAssertTrue(ready.ready)
+        XCTAssertEqual(ready.loadSeconds, 2.345, accuracy: 1e-6)
+
+        let req = WarmImageWorkerProtocol.RenderRequest(
+            prompt: "obsidian gold macro",
+            output: "/tmp/test-cover.png",
+            width: 512,
+            height: 512,
+            steps: 2,
+            seed: 42
+        )
+        let encodedReq = try WarmImageWorkerProtocol.encodeLine(req)
+        XCTAssertEqual(encodedReq.last, 0x0A)
+        let decodedReq = try JSONDecoder().decode(WarmImageWorkerProtocol.RenderRequest.self, from: encodedReq)
+        XCTAssertEqual(decodedReq, req)
+
+        let okResp = try XCTUnwrap(WarmImageWorkerProtocol.decodeResponse(
+            #"{"ok":true,"seconds":1.42,"peak_gb":3.81,"seed":42}"#
+        ))
+        XCTAssertTrue(okResp.ok)
+        XCTAssertEqual(okResp.seconds ?? 0, 1.42, accuracy: 1e-6)
+        XCTAssertEqual(okResp.peakGB ?? 0, 3.81, accuracy: 1e-6)
+
+        let errResp = try XCTUnwrap(WarmImageWorkerProtocol.decodeResponse(
+            #"{"ok":false,"error":"bad prompt"}"#
+        ))
+        XCTAssertFalse(errResp.ok)
+        XCTAssertEqual(errResp.error, "bad prompt")
+
+        // 2. Lifecycle: session reuse, automatic idle shutdown, crash restart once, and immediate hotkey termination.
+        final class FakeWarmSession: WarmImageWorkerSessionProtocol, @unchecked Sendable {
+            let modelPath: String
+            private let lock = NSLock()
+            private var running = true
+            var renderCount = 0
+            var gracefulShutdowns = 0
+            var immediateTerminations = 0
+            var crashOnNextRender = false
+
+            init(modelPath: String) {
+                self.modelPath = modelPath
+            }
+
+            var isRunning: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return running
+            }
+
+            func render(_ request: WarmImageWorkerProtocol.RenderRequest) async throws -> WarmImageWorkerProtocol.RenderResponse {
+                lock.lock()
+                if crashOnNextRender {
+                    crashOnNextRender = false
+                    running = false
+                    lock.unlock()
+                    throw WarmImageWorkerError.processExited(11, "simulated crash")
+                }
+                renderCount += 1
+                lock.unlock()
+                return WarmImageWorkerProtocol.RenderResponse(
+                    ok: true,
+                    seconds: 1.45,
+                    peakGB: 3.75,
+                    seed: request.seed,
+                    sanitizedPrompt: request.prompt,
+                    error: nil
+                )
+            }
+
+            func shutdownGracefully() {
+                lock.lock()
+                if running {
+                    running = false
+                    gracefulShutdowns += 1
+                }
+                lock.unlock()
+            }
+
+            func terminateImmediately() {
+                lock.lock()
+                if running {
+                    running = false
+                    immediateTerminations += 1
+                }
+                lock.unlock()
+            }
+        }
+
+        final class SessionRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var sessions: [FakeWarmSession] = []
+            func append(_ s: FakeWarmSession) {
+                lock.lock()
+                sessions.append(s)
+                lock.unlock()
+            }
+            var snapshot: [FakeWarmSession] {
+                lock.lock()
+                defer { lock.unlock() }
+                return sessions
+            }
+        }
+
+        let recorder = SessionRecorder()
+        let manager = WarmImageWorkerManager(idleTimeoutSeconds: 0.12) { _, modelDir in
+            let s = FakeWarmSession(modelPath: modelDir.standardizedFileURL.path)
+            recorder.append(s)
+            return s
+        }
+
+        let fakeBin = URL(fileURLWithPath: "/tmp/yap-mlx")
+        let fakeModel = URL(fileURLWithPath: "/tmp/flux2-model", isDirectory: true)
+
+        // Two back-to-back renders reuse the same warm worker.
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertEqual(recorder.snapshot.count, 1)
+        XCTAssertEqual(recorder.snapshot[0].renderCount, 2)
+        XCTAssertTrue(manager.hasActiveSession)
+
+        // Idle timeout automatically shuts down the warm worker -> 0 MB idle RAM.
+        try await Task.sleep(nanoseconds: 240_000_000)
+        XCTAssertFalse(manager.hasActiveSession)
+        XCTAssertEqual(recorder.snapshot[0].gracefulShutdowns, 1)
+
+        // Crash mid-render restarts once transparently and succeeds.
+        _ = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertEqual(recorder.snapshot.count, 2)
+        recorder.snapshot[1].crashOnNextRender = true
+        let recovered = try await manager.render(binary: fakeBin, modelDir: fakeModel, request: req)
+        XCTAssertTrue(recovered.ok)
+        XCTAssertEqual(recorder.snapshot.count, 3)
+        XCTAssertEqual(recorder.snapshot[2].renderCount, 1)
+
+        // Dictation hotkey kill immediately terminates the active warm worker synchronously.
+        let didKill = manager.terminateImmediatelyNow()
+        XCTAssertTrue(didKill)
+        XCTAssertFalse(manager.hasActiveSession)
+        XCTAssertEqual(recorder.snapshot[2].immediateTerminations, 1)
+    }
+
+    @MainActor
+    func testMeetingsListCoverPrefetchQueueVisibleFirstDedupOffscreenCancelAndRevisionBump() async throws {
+        var idle = false
+        var renderedOrder: [String] = []
+        var existingIds: Set<String> = ["already-cached"]
+
+        let queue = MeetingListCoverPrefetchQueue(
+            isSystemIdle: { idle },
+            coverExistsOnDisk: { item in existingIds.contains(item.id) },
+            renderCover: { item in
+                renderedOrder.append(item.id)
+                existingIds.insert(item.id)
+                try await Task.sleep(nanoseconds: 15_000_000)
+            },
+            busyRetryDelaySeconds: 0.05
+        )
+
+        func makeItem(_ id: String) -> MeetingCoverPrefetchItem {
+            MeetingCoverPrefetchItem(
+                id: id,
+                title: "Meeting \(id)",
+                directoryPath: "/tmp/meetings/\(id)",
+                createdAt: "2026-12-10T12:00:00Z",
+                durationSeconds: 600,
+                speakerCount: 2,
+                wordCount: 400
+            )
+        }
+
+        // Skips preview IDs and already-cached meetings.
+        queue.rowAppeared(makeItem("preview-1"))
+        queue.rowAppeared(makeItem("already-cached"))
+        XCTAssertTrue(queue.queuedMeetingIds.isEmpty)
+
+        // While busy (dictating), rows enqueue in visible-first LIFO order without starting.
+        queue.rowAppeared(makeItem("A"))
+        queue.rowAppeared(makeItem("B"))
+        queue.rowAppeared(makeItem("C"))
+        XCTAssertEqual(queue.queuedMeetingIds, ["A", "B", "C"])
+
+        // Re-appearing deduplicates and promotes to most-recently-visible (top of stack).
+        queue.rowAppeared(makeItem("A"))
+        XCTAssertEqual(queue.queuedMeetingIds, ["B", "C", "A"])
+
+        // Scrolling Row C off-screen drops it from the queue before it ever renders.
+        queue.rowDisappeared(id: "C")
+        XCTAssertEqual(queue.queuedMeetingIds, ["B", "A"])
+
+        // Become idle -> queue paints A (LIFO visible-first), then B, never C.
+        idle = true
+        queue.pumpIfNeeded()
+
+        for _ in 0..<40 {
+            if renderedOrder.count == 2 && !queue.isRunningWorker { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertEqual(renderedOrder, ["A", "B"])
+        XCTAssertEqual(queue.coverRevisions["A"], 1)
+        XCTAssertEqual(queue.coverRevisions["B"], 1)
+        XCTAssertNil(queue.coverRevisions["C"])
+
+        // Regenerating inside Meeting Detail bumps the row's revision immediately for `< Meetings` return.
+        queue.markCoverUpdated(meetingId: "A")
+        XCTAssertEqual(queue.coverRevisions["A"], 2)
+    }
+
+    func testCoverFallbackGradientDispersesAdjacentMeetingsAcrossCuratedAesthetics() {
+        let indices = (0..<12).map { CoverFallbackGradient.paletteIndex(forId: "mtg-\($0)") }
+        XCTAssertGreaterThanOrEqual(
+            Set(indices).count, 6,
+            "Sequential meeting IDs should disperse across curated dark aesthetics; got \(indices)"
+        )
+        // Deterministic for identical ID.
+        XCTAssertEqual(
+            CoverFallbackGradient.paletteIndex(forId: "mtg-42"),
+            CoverFallbackGradient.paletteIndex(forId: "mtg-42")
+        )
     }
 
     // MARK: - >=40° Neighbour Hue Separation & Last-6 Motif Avoidance
@@ -468,6 +730,224 @@ final class LocalImageGeneratorTests: XCTestCase {
             25.0 - 0.5,
             "Other speaker's lane must rotate away from Yap orange; got hue \(hueDeg)°"
         )
+    }
+
+    func testMultiSpeakerLaneColorsSpreadCleanlyFromMagentaCoverAndAvoidYapOrange() throws {
+        // Reproduce a purple/magenta/pink cover (dominant ~288°, secondary ~316°, accent ~328°)
+        // plus extreme covers (all-orange, sapphire, monochrome) across both color schemes.
+        let palettes: [(String, CoverColorPalette)] = [
+            (
+                "magenta-violet",
+                CoverColorPalette(
+                    dominant: CoverColorPalette.RGBColor.fromHSL(h: 288.0 / 360.0, s: 0.68, l: 0.44),
+                    secondary: CoverColorPalette.RGBColor.fromHSL(h: 316.0 / 360.0, s: 0.72, l: 0.48),
+                    accent: CoverColorPalette.RGBColor.fromHSL(h: 328.0 / 360.0, s: 0.78, l: 0.56)
+                )
+            ),
+            (
+                "all-orange",
+                CoverColorPalette(
+                    dominant: CoverColorPalette.RGBColor.fromHSL(h: 16.0 / 360.0, s: 0.85, l: 0.50),
+                    secondary: CoverColorPalette.RGBColor.fromHSL(h: 22.0 / 360.0, s: 0.78, l: 0.46),
+                    accent: CoverColorPalette.RGBColor.fromHSL(h: 10.0 / 360.0, s: 0.82, l: 0.54)
+                )
+            ),
+            (
+                "monochrome",
+                CoverColorPalette(
+                    dominant: .init(r: 0.18, g: 0.18, b: 0.19),
+                    secondary: .init(r: 0.34, g: 0.34, b: 0.35),
+                    accent: .init(r: 0.62, g: 0.62, b: 0.64)
+                )
+            ),
+        ]
+
+        for (name, palette) in palettes {
+            for scheme in [ColorScheme.dark, ColorScheme.light] {
+                var hues: [Double] = []
+                for slot in 0..<4 {
+                    let swiftColor = palette.speakerLaneColor(slot: slot, scheme: scheme)
+                    let ns = try XCTUnwrap(NSColor(swiftColor).usingColorSpace(.sRGB))
+                    let rgb = CoverColorPalette.RGBColor(
+                        r: Double(ns.redComponent),
+                        g: Double(ns.greenComponent),
+                        b: Double(ns.blueComponent)
+                    )
+                    let hueDeg = rgb.hsl.h * 360.0
+                    let distFromOrange = CoverColorPalette.hueDistanceDegrees(hueDeg, CoverColorPalette.yapOrangeHueDegrees)
+                    XCTAssertGreaterThanOrEqual(
+                        distFromOrange, 25.0,
+                        "\(name) [\(scheme)] slot \(slot) hue \(hueDeg)° too close to Yap orange (dist=\(distFromOrange)°)"
+                    )
+                    hues.append(hueDeg)
+                }
+
+                for i in 0..<hues.count {
+                    for j in (i + 1)..<hues.count {
+                        let sep = CoverColorPalette.hueDistanceDegrees(hues[i], hues[j])
+                        XCTAssertGreaterThanOrEqual(
+                            sep, 40.0,
+                            "\(name) [\(scheme)] slots \(i) (\(hues[i])°) and \(j) (\(hues[j])°) too close (sep=\(sep)°)"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    func testBlurredBackdropAndPaletteCachesIsolateSameFilenameAcrossMeetingsAndUpdates() throws {
+        BlurredCoverBackdropCache.removeAll()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cover-cache-iso-\(UUID().uuidString)", isDirectory: true)
+        let dirA = root.appendingPathComponent("meeting-A", isDirectory: true)
+        let dirB = root.appendingPathComponent("meeting-B", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urlA = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirA)
+        let urlB = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirB)
+        XCTAssertEqual(urlA.lastPathComponent, "cover-v2.png")
+        XCTAssertEqual(urlB.lastPathComponent, "cover-v2.png")
+
+        func writeSolidPNG(r: UInt8, g: UInt8, b: UInt8, to url: URL, mtime: Date) throws {
+            let cg = try XCTUnwrap(makeSolidCGImage(r: r, g: g, b: b, width: 64, height: 64))
+            let rep = NSBitmapImageRep(cgImage: cg)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+        }
+
+        let baseSec = ceil(Date().timeIntervalSince1970) + 1.0
+        let t0 = Date(timeIntervalSince1970: baseSec + 0.100)
+        // Meeting A: vivid crimson; Meeting B: vivid emerald-teal — identical filename and mtime!
+        try writeSolidPNG(r: 220, g: 36, b: 84, to: urlA, mtime: t0)
+        try writeSolidPNG(r: 24, g: 196, b: 142, to: urlB, mtime: t0)
+
+        let keyA = BlurredCoverBackdropCache.cacheKey(forFileAt: urlA)
+        let keyB = BlurredCoverBackdropCache.cacheKey(forFileAt: urlB)
+        XCTAssertTrue(keyA.contains(urlA.standardizedFileURL.path))
+        XCTAssertTrue(keyB.contains(urlB.standardizedFileURL.path))
+        XCTAssertNotEqual(keyA, keyB)
+
+        let backdropA = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlA))
+        let backdropB = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlB))
+        let palA = try XCTUnwrap(CoverColorPalette.extract(from: backdropA))
+        let palB = try XCTUnwrap(CoverColorPalette.extract(from: backdropB))
+        XCTAssertGreaterThan(palA.dominant.r, palA.dominant.g + 0.35, "Meeting A backdrop should stay crimson")
+        XCTAssertGreaterThan(palB.dominant.g, palB.dominant.r + 0.35, "Meeting B backdrop should stay emerald")
+
+        let diskPalA = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        let diskPalB = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlB))
+        XCTAssertNotEqual(diskPalA.dominant.hex, diskPalB.dominant.hex)
+        XCTAssertGreaterThan(diskPalA.dominant.r, diskPalA.dominant.g + 0.35)
+        XCTAssertGreaterThan(diskPalB.dominant.g, diskPalB.dominant.r + 0.35)
+
+        // Overwrite Meeting A in-place only 150ms later (same integer second!) with cobalt blue -> cache key & rendered backdrop must update!
+        let t1 = Date(timeIntervalSince1970: baseSec + 0.250)
+        XCTAssertEqual(Int(t0.timeIntervalSince1970), Int(t1.timeIntervalSince1970))
+        try writeSolidPNG(r: 28, g: 82, b: 230, to: urlA, mtime: t1)
+        let keyAUpdated = BlurredCoverBackdropCache.cacheKey(forFileAt: urlA)
+        XCTAssertNotEqual(keyA, keyAUpdated, "Sub-second overwrite must produce a distinct cache key")
+
+        let backdropAUpdated = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlA))
+        let palAUpdated = try XCTUnwrap(CoverColorPalette.extract(from: backdropAUpdated))
+        XCTAssertGreaterThan(palAUpdated.dominant.b, palAUpdated.dominant.r + 0.35, "Overwritten Meeting A backdrop must update to cobalt")
+
+        let diskPalAUpdated = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        XCTAssertGreaterThan(diskPalAUpdated.dominant.b, diskPalAUpdated.dominant.r + 0.35, "Overwritten Meeting A palette must update to cobalt")
+    }
+
+    func testMeetingCoverStateResolverNeverBleedsStaleMeetingCover() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cover-resolver-\(UUID().uuidString)", isDirectory: true)
+        let dirA = root.appendingPathComponent("mtg-A", isDirectory: true)
+        let dirB = root.appendingPathComponent("mtg-B", isDirectory: true)
+        let dirC = root.appendingPathComponent("mtg-C", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirC, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urlA = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirA)
+        let urlB = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirB)
+        let urlC = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirC) // Intentionally missing on disk
+
+        let cgA = try XCTUnwrap(makeSolidCGImage(r: 215, g: 45, b: 140, width: 64, height: 64))
+        let pngA = try XCTUnwrap(NSBitmapImageRep(cgImage: cgA).representation(using: .png, properties: [:]))
+        try pngA.write(to: urlA, options: .atomic)
+        CoverImageMetadata.save(
+            CoverImageMetadata(line: "Caption for Meeting A", motifKey: "m-a", dominantHue: 325, paletteNames: ["magenta"], updatedAt: Date(), version: 1),
+            forImageAt: urlA
+        )
+
+        let cgB = try XCTUnwrap(makeSolidCGImage(r: 30, g: 165, b: 190, width: 64, height: 64))
+        let pngB = try XCTUnwrap(NSBitmapImageRep(cgImage: cgB).representation(using: .png, properties: [:]))
+        try pngB.write(to: urlB, options: .atomic)
+        CoverImageMetadata.save(
+            CoverImageMetadata(line: "Caption for Meeting B", motifKey: "m-b", dominantHue: 190, paletteNames: ["cyan"], updatedAt: Date(), version: 1),
+            forImageAt: urlB
+        )
+
+        let imgA = try XCTUnwrap(LocalImageGenerator.loadCachedImage(at: urlA))
+        let palA = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        let staleActiveForA = MeetingCoverActiveState(
+            meetingId: "mtg-A",
+            image: imgA,
+            path: urlA.standardizedFileURL.path,
+            palette: palA,
+            caption: "Caption for Meeting A"
+        )
+
+        // 1. Opening Meeting C (no cover-v2.png on disk) while stale active state still holds Meeting A:
+        // MUST return nil across the board so Meeting C renders its own CoverFallbackGradient!
+        let resolvedC = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-C",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlC
+        )
+        XCTAssertNil(resolvedC.image)
+        XCTAssertNil(resolvedC.path)
+        XCTAssertNil(resolvedC.palette)
+        XCTAssertNil(resolvedC.caption)
+
+        // 2. Opening Meeting B (has its own cover-v2.png on disk) while stale active state holds Meeting A:
+        // MUST read strictly from Meeting B's disk cover, NEVER Meeting A's!
+        let resolvedB = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-B",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlB
+        )
+        XCTAssertNotNil(resolvedB.image)
+        XCTAssertEqual(resolvedB.path, urlB.standardizedFileURL.path)
+        XCTAssertEqual(resolvedB.caption, "Caption for Meeting B")
+        XCTAssertNotEqual(resolvedB.palette?.dominant.hex, palA.dominant.hex)
+        XCTAssertGreaterThan(resolvedB.palette?.dominant.b ?? 0, (resolvedB.palette?.dominant.r ?? 1) + 0.35)
+
+        // 3. Resolving Meeting A itself uses its matching active state.
+        let resolvedA = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-A",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlA
+        )
+        XCTAssertEqual(resolvedA.path, urlA.standardizedFileURL.path)
+        XCTAssertEqual(resolvedA.palette, palA)
+        XCTAssertEqual(resolvedA.caption, "Caption for Meeting A")
+
+        // 4. Disabled album art always resolves to nil even for matching meetingId.
+        let disabledA = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-A",
+            active: staleActiveForA,
+            albumArtEnabled: false,
+            diskCoverURL: urlA
+        )
+        XCTAssertNil(disabledA.image)
+        XCTAssertNil(disabledA.path)
+        XCTAssertNil(disabledA.palette)
+        XCTAssertNil(disabledA.caption)
     }
 
     // MARK: - Ambient Day Cover Evolution Debounce, Keep/Repaint, Midnight Freeze & Max 4 Versions
