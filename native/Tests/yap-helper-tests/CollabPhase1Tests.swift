@@ -689,9 +689,9 @@ final class CollabPhase1Tests: XCTestCase {
         XCTAssertEqual(CollabDiscovery.peer(serviceName: "yap-dddd", txt: [:], ownTokens: own)?.isCompatible, false)
 
         let txt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle).dictionary
-        XCTAssertEqual(txt, ["v": v, "id": "yap-1234", "st": "idle"])
-        let namedTxt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle, displayName: "  Bishal\n").dictionary
-        XCTAssertEqual(namedTxt, ["v": v, "id": "yap-1234", "st": "idle", "n": "Bishal"])
+        XCTAssertEqual(txt, ["v": v, "id": "yap-1234", "st": "idle", "cap": "amb"])
+        let namedTxt = CollabDiscovery.txtRecord(token: "yap-1234", status: .idle, displayName: "  Bishal\n", appVersion: "0.1.47").dictionary
+        XCTAssertEqual(namedTxt, ["v": v, "id": "yap-1234", "st": "idle", "n": "Bishal", "app": "0.1.47", "cap": "amb"])
         XCTAssertTrue(CollabDiscovery.makeToken().hasPrefix("yap-"))
         XCTAssertNotEqual(CollabDiscovery.makeToken(), CollabDiscovery.makeToken())
 

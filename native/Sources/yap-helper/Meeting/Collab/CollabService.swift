@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import Network
 import SwiftUI
@@ -176,9 +177,16 @@ final class CollabService: @unchecked Sendable {
     var onInboundAmbientMuteRequest: ((_ request: AmbientMuteRequest, _ sessionToken: String?) async -> AmbientMuteAck)?
     var onInboundAmbientVadSpan: ((_ span: AmbientVadSpan, _ clockOffsetSeconds: Double) -> Void)?
     var onAmbientListeningSessionEnded: ((_ previousToken: String?) -> Void)?
+    /// Peer-side callbacks for UI / menu bar badge / first-sighting toast.
+    var onNearbyAmbientListenersChanged: (([NearbyAmbientListener]) -> Void)?
+    var onAmbientMuteAck: ((_ peerId: String, _ listenerName: String, _ scope: AmbientMuteScope, _ erasedSegmentsCount: Int?) -> Void)?
 
     private struct PeerAmbientMuteState: Equatable {
+        var firstSeenAt: Date? = nil
         var isMuted: Bool = false
+        var isPending: Bool = false
+        var lastError: String? = nil
+        var isTalkMuteActive: Bool = false
         var scope: AmbientMuteScope? = nil
         var expiresAt: Date? = nil
         var sessionToken: String? = nil
@@ -189,6 +197,12 @@ final class CollabService: @unchecked Sendable {
     }
     private var peerAmbientMuteStates: [String: PeerAmbientMuteState] = [:]
     private var listenerDeviceIdByPeerId: [String: String] = [:]
+    private var previousAmbientListenersById: [String: String] = [:]
+    private var stoppedNoticeClearWork: DispatchWorkItem?
+    private var talkMuteEngine: AVAudioEngine?
+    private var talkMuteSpeechStartWall: Double?
+    private var talkMuteLastSpeechWall: Double = 0
+    private var talkMuteLastPulseWall: Double = 0
 
     // Host side (main thread)
     private var inboundCount = 0
@@ -294,7 +308,8 @@ final class CollabService: @unchecked Sendable {
         displayName: String? = nil,
         freezeToken: Bool = false,
         ambientListening: Bool = false,
-        ambientSessionToken: String? = nil
+        ambientSessionToken: String? = nil,
+        appVersion: String? = nil
     ) -> CollabDiscovery.Settings {
         CollabDiscovery.Settings(
             visible: visible,
@@ -305,7 +320,8 @@ final class CollabService: @unchecked Sendable {
             displayName: displayName,
             freezeToken: freezeToken,
             ambientListening: ambientListening,
-            ambientSessionToken: ambientListening ? ambientSessionToken : nil
+            ambientSessionToken: ambientListening ? ambientSessionToken : nil,
+            appVersion: appVersion
         )
     }
 
@@ -346,7 +362,8 @@ final class CollabService: @unchecked Sendable {
             displayName: config.resolvedCollabDisplayName,
             freezeToken: roomSnapshot.isInLiveRoom,
             ambientListening: advertiseAmbient,
-            ambientSessionToken: advertiseAmbient ? ambientSessionToken : nil)
+            ambientSessionToken: advertiseAmbient ? ambientSessionToken : nil,
+            appVersion: appVersion)
     }
 
     private func reconcileDiscovery() {
@@ -733,6 +750,7 @@ final class CollabService: @unchecked Sendable {
             let sessionKey = "\(peer.id):\(sessionToken)"
 
             var state = peerAmbientMuteStates[peer.id] ?? PeerAmbientMuteState()
+            if state.firstSeenAt == nil { state.firstSeenAt = now }
             if state.listenerDeviceId == nil { state.listenerDeviceId = deviceId }
 
             // Expire local view of timed mutes if past expiry.
@@ -744,8 +762,10 @@ final class CollabService: @unchecked Sendable {
             // Clear session-scoped mute if the listener rotated to a brand-new Ambient session.
             if state.scope == .session, let prevToken = state.sessionToken, prevToken != sessionToken {
                 state.isMuted = false
+                state.isTalkMuteActive = false
                 state.scope = nil
                 state.sessionToken = nil
+                state.firstSeenAt = now
             }
 
             let alwaysPref = alwaysMuteStore?.matches(deviceId: deviceId, peerId: peer.id)
@@ -770,8 +790,12 @@ final class CollabService: @unchecked Sendable {
                 listenerDeviceId: state.listenerDeviceId ?? deviceId,
                 displayName: name,
                 sessionToken: sessionToken,
+                firstSeenAt: state.firstSeenAt ?? now,
                 lastSeenAt: now,
-                isMutedByMe: state.isMuted || alwaysPref != nil,
+                isMutedByMe: state.isMuted || state.isTalkMuteActive || alwaysPref != nil,
+                isPendingMute: state.isPending,
+                lastMuteError: state.lastError,
+                isTalkMuteActive: state.isTalkMuteActive,
                 muteScope: state.scope ?? (alwaysPref != nil ? .always : nil),
                 muteExpiresAt: state.expiresAt,
                 eraseAckAt: state.eraseAckAt,
@@ -780,8 +804,36 @@ final class CollabService: @unchecked Sendable {
             ))
         }
 
+        // Detect when a previously visible listener stops Ambient so the rail can show a calm 4s fade-out.
+        let currentById = Dictionary(uniqueKeysWithValues: listeners.map { ($0.peerId, $0.displayName) })
+        let vanishedNames = previousAmbientListenersById
+            .filter { currentById[$0.key] == nil }
+            .map(\.value)
+        previousAmbientListenersById = currentById
+
+        if !vanishedNames.isEmpty && listeners.isEmpty {
+            let notice = NearbyAmbientStoppedNotice(displayName: vanishedNames[0], stoppedAt: now)
+            store.recentlyStoppedAmbientListener = notice
+            stoppedNoticeClearWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.store?.recentlyStoppedAmbientListener == notice else { return }
+                self.store?.recentlyStoppedAmbientListener = nil
+            }
+            stoppedNoticeClearWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+        } else if !listeners.isEmpty && store.recentlyStoppedAmbientListener != nil {
+            stoppedNoticeClearWork?.cancel()
+            store.recentlyStoppedAmbientListener = nil
+        }
+
+        // If no remaining listener has talk-mute active, stop the local VAD mic tap cleanly.
+        if !listeners.contains(where: \.isTalkMuteActive) {
+            stopTalkMuteMonitor()
+        }
+
         if store.nearbyAmbientListeners != listeners {
             store.nearbyAmbientListeners = listeners
+            onNearbyAmbientListenersChanged?(listeners)
         }
         for target in autoMuteTargets {
             muteSelfFromAmbient(peerId: target.peerId, scope: target.scope, eraseLastSeconds: nil)
@@ -819,9 +871,10 @@ final class CollabService: @unchecked Sendable {
             )
         }
 
-        // Optimistically reflect state in the store; confirmed/updated on ack.
+        // Show pending state until the listener confirms via ack.
         var state = peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
-        state.isMuted = true
+        state.isPending = true
+        state.lastError = nil
         state.scope = scope
         state.expiresAt = expiresAt
         state.sessionToken = existing?.sessionToken
@@ -830,7 +883,7 @@ final class CollabService: @unchecked Sendable {
         republishNearbyAmbientListeners()
 
         Task { [self] in
-            // Load self Voice ID embedding off the main thread so the listener can match us at 0.50 recall.
+            // Load self Voice ID embedding off the main thread so the listener can match us at 60% confidence.
             let selfEntry = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load())
             let emb = selfEntry.flatMap { $0.hasVoiceprint ? SpeakerVoiceprintStore.normalize($0.centroid) : nil }
             let request = AmbientMuteRequest(
@@ -862,6 +915,8 @@ final class CollabService: @unchecked Sendable {
                         }
                     }
                     var updated = self.peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+                    updated.isPending = false
+                    updated.lastError = nil
                     updated.isMuted = ack.active
                     updated.scope = ack.active ? scope : nil
                     updated.expiresAt = ack.expiresAt
@@ -873,11 +928,127 @@ final class CollabService: @unchecked Sendable {
                     }
                     self.peerAmbientMuteStates[peerId] = updated
                     self.republishNearbyAmbientListeners()
+                    if ack.active {
+                        self.onAmbientMuteAck?(peerId, listenerName, scope, ack.erasedSegmentsCount)
+                    }
                 }
             } catch {
                 transport.close()
                 Log.info("collab: ambient self-mute request failed (\(error.localizedDescription))")
+                await MainActor.run {
+                    var failed = self.peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+                    failed.isPending = false
+                    failed.lastError = "Couldn’t reach \(listenerName)’s Mac"
+                    self.peerAmbientMuteStates[peerId] = failed
+                    self.republishNearbyAmbientListeners()
+                }
             }
+        }
+    }
+
+    /// Mutes this user on every currently listening nearby Ambient Mac.
+    func muteSelfFromAllAmbient(scope: AmbientMuteScope, eraseLastSeconds: Double? = nil) {
+        let targets = (store?.nearbyAmbientListeners ?? []).map(\.peerId)
+        for peerId in targets {
+            muteSelfFromAmbient(peerId: peerId, scope: scope, eraseLastSeconds: eraseLastSeconds)
+        }
+    }
+
+    /// Unmutes this user on every currently listening nearby Ambient Mac.
+    func unmuteSelfFromAllAmbient() {
+        let targets = (store?.nearbyAmbientListeners ?? []).map(\.peerId)
+        for peerId in targets {
+            unmuteSelfFromAmbient(peerId: peerId)
+        }
+    }
+
+    /// Fallback when this Mac has no enrolled Voice ID: toggles local RMS VAD pulsing so the
+    /// listener redacts every moment we speak while active. Keeps the local mic open while active
+    /// without recording any audio samples.
+    func setAmbientTalkMute(peerIds: [String], active: Bool, scope: AmbientMuteScope = .session) {
+        let targets = peerIds.isEmpty ? (store?.nearbyAmbientListeners ?? []).map(\.peerId) : peerIds
+        for peerId in targets {
+            var state = peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
+            state.isTalkMuteActive = active
+            state.lastError = nil
+            peerAmbientMuteStates[peerId] = state
+            if active {
+                muteSelfFromAmbient(peerId: peerId, scope: scope, eraseLastSeconds: nil)
+            } else {
+                unmuteSelfFromAmbient(peerId: peerId)
+            }
+        }
+        republishNearbyAmbientListeners()
+        let anyActive = peerAmbientMuteStates.values.contains(where: \.isTalkMuteActive)
+        if anyActive {
+            startTalkMuteMonitor()
+        } else {
+            stopTalkMuteMonitor()
+        }
+    }
+
+    private func startTalkMuteMonitor() {
+        guard talkMuteEngine == nil else { return }
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { return }
+        talkMuteSpeechStartWall = nil
+        talkMuteLastSpeechWall = 0
+        talkMuteLastPulseWall = 0
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self, let ch = buffer.floatChannelData?[0] else { return }
+            let n = Int(buffer.frameLength)
+            guard n > 0 else { return }
+            var sumSq: Float = 0
+            for i in 0..<n { let s = ch[i]; sumSq += s * s }
+            let rms = sqrtf(sumSq / Float(n))
+            let now = Date().timeIntervalSince1970
+            DispatchQueue.main.async { [weak self] in
+                self?.processTalkMuteRMS(rms, at: now)
+            }
+        }
+        do {
+            try engine.start()
+            talkMuteEngine = engine
+            Log.info("collab: started local VAD talk-mute monitor")
+        } catch {
+            input.removeTap(onBus: 0)
+            Log.info("collab: talk-mute monitor failed to start (\(error.localizedDescription))")
+        }
+    }
+
+    private func stopTalkMuteMonitor() {
+        guard let engine = talkMuteEngine else { return }
+        if let start = talkMuteSpeechStartWall {
+            let end = max(start + 0.1, talkMuteLastSpeechWall)
+            talkMuteSpeechStartWall = nil
+            broadcastAmbientVadSpan(startWallClock: start, endWallClock: end)
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        talkMuteEngine = nil
+        Log.info("collab: stopped local VAD talk-mute monitor")
+    }
+
+    private func processTalkMuteRMS(_ rms: Float, at now: Double) {
+        let speechThreshold: Float = 0.014
+        let hangoverSeconds: Double = 0.65
+        let pulseInterval: Double = 1.2
+        if rms >= speechThreshold {
+            if talkMuteSpeechStartWall == nil {
+                talkMuteSpeechStartWall = now - 0.15
+                talkMuteLastPulseWall = now
+            }
+            talkMuteLastSpeechWall = now
+            if let start = talkMuteSpeechStartWall, now - talkMuteLastPulseWall >= pulseInterval {
+                talkMuteLastPulseWall = now
+                broadcastAmbientVadSpan(startWallClock: start, endWallClock: now + 0.25)
+            }
+        } else if let start = talkMuteSpeechStartWall, now - talkMuteLastSpeechWall >= hangoverSeconds {
+            let end = max(start + 0.1, talkMuteLastSpeechWall + 0.15)
+            talkMuteSpeechStartWall = nil
+            broadcastAmbientVadSpan(startWallClock: start, endWallClock: end)
         }
     }
 
@@ -889,10 +1060,16 @@ final class CollabService: @unchecked Sendable {
 
         var state = peerAmbientMuteStates[peerId] ?? PeerAmbientMuteState()
         state.isMuted = false
+        state.isPending = false
+        state.lastError = nil
+        state.isTalkMuteActive = false
         state.scope = nil
         state.expiresAt = nil
         state.lastAutoSentKey = nil
         peerAmbientMuteStates[peerId] = state
+        if !peerAmbientMuteStates.values.contains(where: \.isTalkMuteActive) {
+            stopTalkMuteMonitor()
+        }
         republishNearbyAmbientListeners()
 
         guard discoveryRunning, let identity, let transport = dial(peerId: peerId) else { return }

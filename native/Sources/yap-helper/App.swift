@@ -195,6 +195,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private weak var stopMeetingMenuItem: NSMenuItem?
     private weak var toggleMeetingHUDMenuItem: NSMenuItem?
     private let speakerCollapseMigrationRunner = MeetingSpeakerCollapseMigrationRunner()
+    private let nearbyAmbientToast = NearbyAmbientToastController()
+    private var quickVoiceCheckRecorder: Recorder?
+    private var quickVoiceCheckRequest: NearbyAmbientVoiceCheckRequest?
+    private var quickVoiceCheckAutoStopWork: DispatchWorkItem?
+    private var quickVoiceCheckLevelTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("Yap starting (pid \(state.pid))")
@@ -744,11 +749,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onMuteSelfFromAmbient = { [weak self] peerId, scope, eraseLastSeconds in
             self?.collab.muteSelfFromAmbient(peerId: peerId, scope: scope, eraseLastSeconds: eraseLastSeconds)
         }
+        store.onMuteSelfFromAllAmbient = { [weak self] scope, eraseLastSeconds in
+            self?.collab.muteSelfFromAllAmbient(scope: scope, eraseLastSeconds: eraseLastSeconds)
+        }
         store.onUnmuteSelfFromAmbient = { [weak self] peerId in
             self?.collab.unmuteSelfFromAmbient(peerId: peerId)
         }
+        store.onUnmuteSelfFromAllAmbient = { [weak self] in
+            self?.collab.unmuteSelfFromAllAmbient()
+        }
         store.onEraseLastAmbientMinutes = { [weak self] peerId, minutes in
             self?.collab.eraseLastAmbientMinutes(peerId: peerId, minutes: minutes)
+        }
+        store.onSetAmbientTalkMute = { [weak self] peerIds, active, scope in
+            self?.collab.setAmbientTalkMute(peerIds: peerIds, active: active, scope: scope)
+        }
+        store.onStartQuickVoiceCheck = { [weak self] request in
+            self?.startQuickVoiceCheck(request: request)
+        }
+        store.onCancelQuickVoiceCheck = { [weak self] in
+            self?.cancelQuickVoiceCheck()
+        }
+        collab.onNearbyAmbientListenersChanged = { [weak self] listeners in
+            guard let self else { return }
+            self.refresh()
+            self.nearbyAmbientToast.consider(
+                listeners: listeners,
+                isMainWindowVisible: self.windowController?.isVisible == true,
+                isDictating: !self.phase.isIdle
+            )
+        }
+        collab.onAmbientMuteAck = { [weak self] peerId, listenerName, scope, erasedCount in
+            self?.nearbyAmbientToast.handleMuteAck(
+                peerId: peerId,
+                displayName: listenerName,
+                scope: scope,
+                erasedCount: erasedCount
+            )
+        }
+        nearbyAmbientToast.onMute = { [weak self] peerId in
+            guard let self, let store = self.store else { return }
+            if store.selfVoiceProfile?.hasVoiceprint == true {
+                self.collab.muteSelfFromAmbient(peerId: peerId, scope: .session, eraseLastSeconds: nil)
+            } else {
+                self.nearbyAmbientToast.dismiss()
+                self.openSettings(tab: .home)
+                store.requestMuteSelfFromAmbient(peerIds: [peerId], scope: .session)
+            }
+        }
+        nearbyAmbientToast.onErase5m = { [weak self] peerId in
+            self?.collab.eraseLastAmbientMinutes(peerId: peerId, minutes: 5)
         }
         store.onToggleCollabMute = { [weak self] in
             guard let self else { return }
@@ -3130,8 +3180,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             else if meetingController.isFinalizing { icon = .transcribing }
             else { icon = config.paused ? .off : isReady ? .idle : .attention }
         }
-        statusItem?.button?.image = MenuBarIcon.image(for: icon)
+        let nearbyBadge: MenuBarIcon.NearbyAmbientBadge = {
+            let listeners = store?.nearbyAmbientListeners ?? []
+            guard !listeners.isEmpty else { return .none }
+            return listeners.allSatisfy(\.isConfirmedMuted) ? .muted : .listening
+        }()
+        statusItem?.button?.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge)
         updateMeetingStatusBarButton()
+        if phase.isIdle {
+            nearbyAmbientToast.flushDeferredIfEligible(
+                listeners: store?.nearbyAmbientListeners ?? [],
+                isMainWindowVisible: windowController?.isVisible == true,
+                isDictating: false
+            )
+        }
 
         if let store {
             // Only what changed is published, so an open window redraws no more than it must.
@@ -3216,6 +3278,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         updateStatusItems()
         menu.addItem(.separator())
+
+        // Nearby Ambient self-mute block (directly under the status row, visually separate from
+        // this Mac's own "Privacy Mute Ambient" control further down).
+        if let listeners = store?.nearbyAmbientListeners, !listeners.isEmpty {
+            let blockItem = NSMenuItem()
+            let view = NearbyAmbientMenuBlockView(
+                listeners: listeners,
+                onMute: { [weak self] peerId in
+                    self?.statusItem?.menu?.cancelTracking()
+                    guard let self, let store = self.store else { return }
+                    if store.selfVoiceProfile?.hasVoiceprint != true {
+                        self.openSettings(tab: .home)
+                    }
+                    store.requestMuteSelfFromAmbient(peerIds: [peerId], scope: .session)
+                },
+                onUnmute: { [weak self] peerId in
+                    self?.statusItem?.menu?.cancelTracking()
+                    self?.collab.unmuteSelfFromAmbient(peerId: peerId)
+                },
+                onErase5m: { [weak self] peerId in
+                    self?.statusItem?.menu?.cancelTracking()
+                    self?.collab.eraseLastAmbientMinutes(peerId: peerId, minutes: 5)
+                }
+            )
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 280, height: NearbyAmbientMenuBlockView.preferredHeight(for: listeners.count))
+            blockItem.view = host
+            menu.addItem(blockItem)
+
+            let durationRoot = menuItem("Mute myself for…", symbol: "shield", action: nil)
+            let durationMenu = NSMenu()
+            let scopes: [(String, AmbientMuteScope)] = [
+                ("This session", .session),
+                ("1 hour", .oneHour),
+                ("Rest of today", .today),
+                ("Always", .always),
+            ]
+            for (title, scope) in scopes {
+                let item = menuItem(title, symbol: nil, action: #selector(muteSelfFromNearbyAmbientMenu(_:)))
+                item.representedObject = scope.rawValue
+                durationMenu.addItem(item)
+            }
+            durationMenu.addItem(.separator())
+            let eraseAndMute = menuItem(
+                "This session + erase last 5 min",
+                symbol: "eraser",
+                action: #selector(muteAndEraseRecentNearbyAmbientMenu)
+            )
+            durationMenu.addItem(eraseAndMute)
+            durationRoot.submenu = durationMenu
+            menu.addItem(durationRoot)
+            menu.addItem(.separator())
+        }
 
         if let update = updateMenuItem() {
             menu.addItem(update)
@@ -3861,6 +3976,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 if self.store?.activeAmbientMutedPeers != snapshot.activeMutedPeerNames {
                     self.store?.activeAmbientMutedPeers = snapshot.activeMutedPeerNames
                 }
+                if self.store?.activeAmbientMutedPeerSummaries != snapshot.activeMutedPeers {
+                    self.store?.activeAmbientMutedPeerSummaries = snapshot.activeMutedPeers
+                }
                 self.collab.setAmbientListening(snapshot.isActivelyListening)
                 self.refresh()
                 if snapshot.phase.isEffectivelyIdleForUpdate && snapshot.pendingSlicesCount == 0 {
@@ -3873,6 +3991,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return }
                 if self.store?.activeAmbientMutedPeers != names {
                     self.store?.activeAmbientMutedPeers = names
+                }
+                let summaries = self.ambientController.activeMutedPeers
+                if self.store?.activeAmbientMutedPeerSummaries != summaries {
+                    self.store?.activeAmbientMutedPeerSummaries = summaries
                 }
             }
         }
@@ -5298,6 +5420,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard startVoiceSampleRecorder(for: .profile(speakerName)) else { return }
         store?.isRecordingVoiceSample = true
         store?.voiceSampleStatusMessage = "Speak naturally for 3–8 seconds, then click Stop…"
+    }
+
+    // MARK: - Nearby Ambient 5-Second Voice Check & Menu Actions
+
+    @objc private func muteSelfFromNearbyAmbientMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let scope = AmbientMuteScope(rawValue: raw),
+              let store
+        else { return }
+        if store.selfVoiceProfile?.hasVoiceprint != true {
+            openSettings(tab: .home)
+        }
+        store.requestMuteSelfFromAmbient(scope: scope)
+    }
+
+    @objc private func muteAndEraseRecentNearbyAmbientMenu() {
+        guard let store else { return }
+        if store.selfVoiceProfile?.hasVoiceprint != true {
+            openSettings(tab: .home)
+        }
+        store.requestMuteSelfFromAmbient(scope: .session, eraseLastSeconds: 300)
+    }
+
+    private func startQuickVoiceCheck(request: NearbyAmbientVoiceCheckRequest) {
+        cancelQuickVoiceCheck()
+        if let problem = voiceSampleBlocker() {
+            store?.nearbyAmbientQuickVoiceCheckState = .failed(problem)
+            return
+        }
+        let rec = Recorder()
+        rec.keepsPrepared = false
+        do {
+            try rec.start()
+        } catch {
+            store?.nearbyAmbientQuickVoiceCheckState = .failed("Could not start microphone: \(error.localizedDescription)")
+            return
+        }
+        let startedAt = Date()
+        let duration = NearbyAmbientVoiceCheckSheet.recordingDuration
+        quickVoiceCheckRecorder = rec
+        quickVoiceCheckRequest = request
+        store?.nearbyAmbientQuickVoiceCheckState = .recording(startedAt: startedAt, duration: duration, level: 0)
+
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            guard let self, let activeRec = self.quickVoiceCheckRecorder else { return }
+            self.store?.nearbyAmbientQuickVoiceCheckState = .recording(
+                startedAt: startedAt,
+                duration: duration,
+                level: Double(activeRec.level)
+            )
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        quickVoiceCheckLevelTimer = timer
+
+        let stopWork = DispatchWorkItem { [weak self] in
+            guard let self, let activeRec = self.quickVoiceCheckRecorder else { return }
+            self.finishQuickVoiceCheck(recorder: activeRec)
+        }
+        quickVoiceCheckAutoStopWork = stopWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: stopWork)
+    }
+
+    private func cancelQuickVoiceCheck() {
+        quickVoiceCheckAutoStopWork?.cancel()
+        quickVoiceCheckAutoStopWork = nil
+        quickVoiceCheckLevelTimer?.invalidate()
+        quickVoiceCheckLevelTimer = nil
+        if let rec = quickVoiceCheckRecorder {
+            quickVoiceCheckRecorder = nil
+            _ = rec.stopRaw()
+        }
+        quickVoiceCheckRequest = nil
+    }
+
+    private func finishQuickVoiceCheck(recorder rec: Recorder) {
+        quickVoiceCheckAutoStopWork?.cancel()
+        quickVoiceCheckAutoStopWork = nil
+        quickVoiceCheckLevelTimer?.invalidate()
+        quickVoiceCheckLevelTimer = nil
+        let request = quickVoiceCheckRequest
+        quickVoiceCheckRecorder = nil
+        quickVoiceCheckRequest = nil
+
+        let raw = rec.stopRaw()
+        let samples16k = Recorder.resample(raw)
+        let dur = Double(samples16k.count) / MeetingRecorder.targetSampleRate
+        if dur < 1.5 {
+            store?.nearbyAmbientQuickVoiceCheckState = .failed("We didn’t hear enough speech. Try reading the line aloud once more.")
+            return
+        }
+        let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let name = store?.selfVoiceProfile?.name ?? config.resolvedCollabDisplayName
+        store?.nearbyAmbientQuickVoiceCheckState = .processing
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let embedding = try SelfVoiceEnrollment.extractEmbedding(samples16k: samples16k, executable: executable)
+                _ = SpeakerVoiceprintStore.upsertSelfSample(
+                    name: name,
+                    embedding: embedding,
+                    label: String(format: "Quick voice check (%.0f s)", dur)
+                )
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.store?.reloadMeetings()
+                    self.collab.refreshSelfVoiceCard()
+                    if let request {
+                        for peerId in request.peerIds {
+                            self.collab.muteSelfFromAmbient(
+                                peerId: peerId,
+                                scope: request.scope,
+                                eraseLastSeconds: request.eraseLastSeconds
+                            )
+                        }
+                        self.store?.nearbyAmbientQuickVoiceCheckState = .succeeded(
+                            listenerName: request.primaryDisplayName,
+                            scope: request.scope
+                        )
+                    } else {
+                        self.store?.nearbyAmbientVoiceCheckTarget = nil
+                        self.store?.nearbyAmbientQuickVoiceCheckState = .choose
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.store?.nearbyAmbientQuickVoiceCheckState = .failed(error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// "Enroll My Voice ID": 10 seconds of the user reading a sentence, saved as their own profile.

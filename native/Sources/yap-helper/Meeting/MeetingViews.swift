@@ -4263,6 +4263,7 @@ struct HomeNotetakerView: View {
         .padding(.vertical, 2)
     }
 
+    @ViewBuilder
     private func transcriptTurnRow(
         doc: MeetingTranscriptDocument,
         seg: MeetingSegment,
@@ -4278,7 +4279,17 @@ struct HomeNotetakerView: View {
         let color = meta?.color ?? speakerColor(forLabel: spkLabel, fallbackIndex: 0, isYou: isYou)
         let segProfile = meta?.profile
 
-        return TranscriptTurnRowContainer(
+        if seg.isPeerMuted {
+            let trimmed = seg.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let peerName = trimmed.isEmpty ? spkLabel : trimmed
+            AmbientPeerMutedRow(
+                timeLabel: MeetingFormatting.clock(seg.start),
+                peerName: peerName,
+                durationSeconds: max(1, seg.end - seg.start),
+                ambientLayout: false
+            )
+        } else {
+            TranscriptTurnRowContainer(
             seg: seg,
             spkLabel: spkLabel,
             isYou: isYou,
@@ -4332,6 +4343,7 @@ struct HomeNotetakerView: View {
                 store.onCopyText?("\(spkLabel): \(seg.text)")
             }
         )
+        }
     }
 
     /// A moment's `[14:22]` was clicked: play from there, show the transcript and highlight the turn.
@@ -4491,6 +4503,7 @@ struct HomeNotetakerView: View {
             fallbackDuration: doc.metrics.durationSeconds,
             revision: rev
         )
+        audioPlayer.updatePeerMutedSpans(segments: doc.segments)
     }
 
     private var meetingAudioPlayerBar: some View {

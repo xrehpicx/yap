@@ -176,6 +176,101 @@ final class WindowPreviewTests: XCTestCase {
                 }
                 store.selectedTab = .home
             }),
+            // Nearby Ambient Option C Status Rail on Home B. Horizon (listening state, plain matte Mute myself so Record stays the only orange button).
+            ("home-nearby-ambient-rail", CGSize(width: 840, height: 560), { store in
+                let cal = Calendar.current
+                let since = cal.date(bySettingHour: 14, minute: 41, second: 0, of: Date()) ?? Date()
+                if let url = Self.syntheticCoverURL(name: "home-thermal-glass", palette: ["cobalt", "amber", "magenta"]) {
+                    let todayKey = HomeDayCoverEvolution.dayKey(for: Date())
+                    store.previewHomeCoverURL = url
+                    store.previewHomeCoverManifest = HomeDayCoverManifest(
+                        dayKey: todayKey,
+                        aesthetic: .thermalGlass,
+                        versions: [
+                            HomeDayCoverVersion(
+                                version: 1, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
+                                wordsThen: 1_416, daypart: .afternoon, reason: "Passed 1,000 words",
+                                captionLine: "1,416 words today, peaking around 11 AM. Finding a clean rhythm.", updatedAt: Date()
+                            ),
+                        ],
+                        activeVersion: 1
+                    )
+                    store.refreshCachedHomeCover()
+                }
+                store.nearbyAmbientListeners = [
+                    NearbyAmbientListener(
+                        peerId: "yap-raj01",
+                        listenerDeviceId: "dev-raj",
+                        displayName: "Raj",
+                        sessionToken: "sess-1",
+                        firstSeenAt: since,
+                        lastSeenAt: Date(),
+                        isMutedByMe: false,
+                        isTrusted: true
+                    ),
+                ]
+                store.selectedTab = .home
+            }),
+            // Nearby Ambient Option C Status Rail on Home B. Horizon (confirmed muted state with 1-click Erase last 5m + Unmute).
+            ("home-nearby-ambient-rail-muted", CGSize(width: 840, height: 560), { store in
+                let cal = Calendar.current
+                let since = cal.date(bySettingHour: 14, minute: 41, second: 0, of: Date()) ?? Date()
+                store.nearbyAmbientListeners = [
+                    NearbyAmbientListener(
+                        peerId: "yap-raj01",
+                        listenerDeviceId: "dev-raj",
+                        displayName: "Raj",
+                        sessionToken: "sess-1",
+                        firstSeenAt: since,
+                        lastSeenAt: Date(),
+                        isMutedByMe: true,
+                        muteScope: .session,
+                        isTrusted: true
+                    ),
+                ]
+                store.selectedTab = .home
+            }),
+            // Nearby Ambient Status Rail folded into compact Title-Bar Chip after clicking Hide.
+            ("home-nearby-ambient-rail-hidden", CGSize(width: 840, height: 560), { store in
+                let cal = Calendar.current
+                let since = cal.date(bySettingHour: 14, minute: 41, second: 0, of: Date()) ?? Date()
+                store.nearbyAmbientRailHidden = true
+                store.nearbyAmbientListeners = [
+                    NearbyAmbientListener(
+                        peerId: "yap-raj01",
+                        listenerDeviceId: "dev-raj",
+                        displayName: "Raj",
+                        sessionToken: "sess-1",
+                        firstSeenAt: since,
+                        lastSeenAt: Date(),
+                        isMutedByMe: false,
+                        isTrusted: true
+                    ),
+                ]
+                store.selectedTab = .home
+            }),
+            // Listener's Ambient Timeline: right-slot row-2 "Hitesh muted themselves" chip + expanded moment showing "Hitesh spoke · muted themselves · 14s" margin-note row + dotted seek gap.
+            ("ambient-listener-muted-peer", CGSize(width: 840, height: 640), { store in
+                Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0, expandedId: "amb-3")
+                let cal = Calendar.current
+                let mutedSince = cal.date(bySettingHour: 14, minute: 46, second: 0, of: Date()) ?? Date()
+                store.activeAmbientMutedPeers = ["Hitesh"]
+                store.activeAmbientMutedPeerSummaries = [
+                    AmbientMutedPeerSummary(
+                        id: "peer-hitesh",
+                        displayName: "Hitesh",
+                        since: mutedSince,
+                        scope: .session,
+                        didEraseRecent: true
+                    ),
+                ]
+                if var doc = store.ambientPreview?.docs["amb-3"] {
+                    let mutedSeg = MeetingSegment.peerMutedPlaceholder(peerName: "Hitesh", start: 53.0, end: 67.0)
+                    doc.segments.insert(mutedSeg, at: 3)
+                    store.ambientPreview?.docs["amb-3"] = doc
+                }
+                store.selectedTab = .ambient
+            }),
             // Subtle History day chapter sleeves: quiet 22x22 cached day covers inline next to day headers, zero GPU generation.
             ("history-day-cover", CGSize(width: 780, height: 560), { store in
                 let cal = Calendar.current
@@ -720,6 +815,32 @@ final class WindowPreviewTests: XCTestCase {
             XCTAssertEqual(image.pixelsWide, Int(size.width) * 2)
             let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
             try png.write(to: directory.appendingPathComponent("open-loop-context-popover-\(name).png"))
+        }
+        // Nearby Ambient standalone components: floating toast, listener read-only muted popover, and No-Voice-ID voice check sheet.
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            let toastModel = NearbyAmbientToastModel()
+            toastModel.stage = .prompt(peerId: "yap-raj01", displayName: "Raj")
+            let toastView = NearbyAmbientToastView(model: toastModel, onMute: { _ in }, onErase5m: { _ in }, onDismiss: {})
+            let toastImg = try renderView(toastView, size: NearbyAmbientToastView.size, appearance: appearance)
+            try XCTUnwrap(toastImg.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("nearby-ambient-toast-\(name).png"))
+
+            let cal = Calendar.current
+            let mutedSince = cal.date(bySettingHour: 14, minute: 46, second: 0, of: Date()) ?? Date()
+            let popView = AmbientMutedPeersPopover(peers: [
+                AmbientMutedPeerSummary(id: "p1", displayName: "Hitesh", since: mutedSince, scope: .session, didEraseRecent: true),
+            ])
+            .background(Color(nsColor: .windowBackgroundColor))
+            let popImg = try renderView(popView, size: CGSize(width: 286, height: 156), appearance: appearance)
+            try XCTUnwrap(popImg.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("ambient-muted-peers-popover-\(name).png"))
+
+            let sheetStore = Self.sampleStore()
+            let req = NearbyAmbientVoiceCheckRequest(peerIds: ["yap-raj01"], primaryDisplayName: "Raj", scope: .session)
+            let sheetView = NearbyAmbientVoiceCheckSheet(store: sheetStore, request: req)
+            let sheetImg = try renderView(sheetView, size: CGSize(width: 344, height: 372), appearance: appearance)
+            try XCTUnwrap(sheetImg.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("nearby-ambient-voice-check-\(name).png"))
         }
         print("Window previews: \(directory.path)")
     }

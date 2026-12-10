@@ -1125,4 +1125,124 @@ final class AmbientNearbyMuteTests: XCTestCase {
         // Session B had zero unmuted turns remaining and was permanently deleted cleanly.
         XCTAssertFalse(FileManager.default.fileExists(atPath: createdB.directory.path))
     }
+
+    // MARK: - Bonjour TXT App Version & Capabilities
+
+    func testTxtRecordAppVersionAndCapabilitiesEncodeDecodeAndBackwardCompat() throws {
+        // Advertises app + cap=amb for ALL broadcasts (even when ambientListening is false).
+        let idleRecord = CollabDiscovery.txtRecord(
+            token: "yap-cap01",
+            status: .idle,
+            displayName: "Raj",
+            ambientListening: false,
+            appVersion: "0.1.47"
+        )
+        XCTAssertEqual(idleRecord.dictionary["v"], String(CollabProtocolConstants.version))
+        XCTAssertEqual(idleRecord.dictionary["app"], "0.1.47")
+        XCTAssertEqual(idleRecord.dictionary["cap"], "amb")
+        XCTAssertNil(idleRecord.dictionary["amb"])
+
+        let parsed = try XCTUnwrap(CollabDiscovery.peer(
+            serviceName: "yap-cap01",
+            txt: idleRecord.dictionary,
+            ownTokens: ["yap-self"]
+        ))
+        XCTAssertTrue(parsed.isCompatible)
+        XCTAssertEqual(parsed.appVersion, "0.1.47")
+        XCTAssertEqual(parsed.capabilities, ["amb"])
+        XCTAssertTrue(parsed.supportsAmbientPrivacy)
+
+        // Sanitizes long / noisy app version strings to max 16 safe chars and parses multi-cap lists.
+        let noisyRecord = CollabDiscovery.txtRecord(
+            token: "yap-cap02",
+            status: .room,
+            appVersion: " 0.1.47-beta.123456789 ",
+            capabilities: ["amb", "future_cap", "AMB"]
+        )
+        XCTAssertEqual(noisyRecord.dictionary["app"], "0.1.47-beta.1234")
+        XCTAssertEqual(noisyRecord.dictionary["cap"], "amb,future_cap")
+        let parsedMulti = try XCTUnwrap(CollabDiscovery.peer(
+            serviceName: "yap-cap02",
+            txt: noisyRecord.dictionary,
+            ownTokens: []
+        ))
+        XCTAssertEqual(parsedMulti.appVersion, "0.1.47-beta.1234")
+        XCTAssertEqual(parsedMulti.capabilities, ["amb", "future_cap"])
+        XCTAssertTrue(parsedMulti.supportsAmbientPrivacy)
+
+        // Backward-compatible with older peers that omit both `app` and `cap`.
+        let legacyTxt = [
+            "v": String(CollabProtocolConstants.version),
+            "id": "yap-legacy",
+            "st": "solo",
+            "n": "Older Mac",
+        ]
+        let legacyPeer = try XCTUnwrap(CollabDiscovery.peer(
+            serviceName: "yap-legacy",
+            txt: legacyTxt,
+            ownTokens: []
+        ))
+        XCTAssertTrue(legacyPeer.isCompatible)
+        XCTAssertNil(legacyPeer.appVersion)
+        XCTAssertTrue(legacyPeer.capabilities.isEmpty)
+        XCTAssertFalse(legacyPeer.supportsAmbientPrivacy)
+    }
+
+    // MARK: - Playback Gap-Jump over Peer-Muted Spans
+
+    func testPlaybackGapJumpOverPeerMutedSpans() {
+        let segments = [
+            MeetingSegment(speakerId: "S0", start: 10.0, end: 18.0, text: "Alice speaks"),
+            MeetingSegment.peerMutedPlaceholder(peerName: "Hitesh", start: 18.0, end: 26.0),
+            // Adjacent redacted turn within 0.15 s merges into one seamless jump.
+            MeetingSegment.peerMutedPlaceholder(peerName: "Hitesh", start: 26.1, end: 32.0),
+            MeetingSegment(speakerId: "S0", start: 32.0, end: 40.0, text: "Alice continues"),
+            // Trailing muted span reaching end of recording.
+            MeetingSegment.peerMutedPlaceholder(peerName: "Hitesh", start: 40.0, end: 48.0),
+        ]
+
+        // Apply a 10s audioOffset (e.g. legacy audio start offset): spans become [8...22] and [30...38].
+        let spans = MeetingAudioPlayer.peerMutedAudioSpans(
+            from: segments,
+            transcriptBase: 0,
+            audioOffset: 10.0,
+            duration: 38.0
+        )
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertEqual(spans[0].lowerBound, 8.0, accuracy: 0.001)
+        XCTAssertEqual(spans[0].upperBound, 22.0, accuracy: 0.001)
+        XCTAssertEqual(spans[1].lowerBound, 30.0, accuracy: 0.001)
+        XCTAssertEqual(spans[1].upperBound, 38.0, accuracy: 0.001)
+
+        // Audible audio before gap returns nil.
+        XCTAssertNil(MeetingAudioPlayer.redactedGapJumpTarget(at: 4.5, spans: spans, duration: 38.0))
+        // Entering gap jumps directly to the end of the merged muted stretch (22.0).
+        XCTAssertEqual(
+            MeetingAudioPlayer.redactedGapJumpTarget(at: 8.0, spans: spans, duration: 38.0) ?? -1,
+            22.0, accuracy: 0.001
+        )
+        // Seeking into the middle of the gap jumps past it.
+        XCTAssertEqual(
+            MeetingAudioPlayer.redactedGapJumpTarget(at: 15.0, spans: spans, duration: 38.0) ?? -1,
+            22.0, accuracy: 0.001
+        )
+        // Audible audio between gaps returns nil.
+        XCTAssertNil(MeetingAudioPlayer.redactedGapJumpTarget(at: 25.0, spans: spans, duration: 38.0))
+        // Entering trailing gap returns duration (EOF).
+        XCTAssertEqual(
+            MeetingAudioPlayer.redactedGapJumpTarget(at: 30.2, spans: spans, duration: 38.0) ?? -1,
+            38.0, accuracy: 0.001
+        )
+
+        // Deterministic player tick integration test (no audio hardware required).
+        let player = MeetingAudioPlayer()
+        player.applyPreviewState(sessionId: "gap-test", duration: 38.0, currentTime: 7.5, micBins: [], sysBins: [])
+        player.updatePeerMutedSpans(segments: segments, transcriptBase: 0, audioOffset: 10.0)
+        XCTAssertFalse(player.handlePeerMutedGapTick(at: 7.5))
+        XCTAssertTrue(player.handlePeerMutedGapTick(at: 8.05))
+        XCTAssertEqual(player.currentTime, 22.0, accuracy: 0.001)
+        XCTAssertTrue(player.handlePeerMutedGapTick(at: 30.1))
+        XCTAssertEqual(player.currentTime, 38.0, accuracy: 0.001)
+        XCTAssertFalse(player.isPlaying)
+    }
 }

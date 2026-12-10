@@ -466,6 +466,16 @@ final class AppStore: ObservableObject {
     @Published var nearbyAmbientListeners: [NearbyAmbientListener] = []
     /// Display names of nearby Yappers currently self-muted on this Mac's Ambient listener.
     @Published var activeAmbientMutedPeers: [String] = []
+    /// Detailed read-only summaries of nearby Yappers currently self-muted on this Mac's Ambient listener.
+    @Published var activeAmbientMutedPeerSummaries: [AmbientMutedPeerSummary] = []
+    /// When true, the Option C Nearby Ambient status rail is folded into a compact TopBar chip.
+    @Published var nearbyAmbientRailHidden: Bool = false
+    /// Short transient notice (~4 s) shown in the rail after a nearby Ambient listener stops.
+    @Published var recentlyStoppedAmbientListener: NearbyAmbientStoppedNotice? = nil
+    /// Non-nil presents the No-Voice-ID quick setup sheet/popover before sending a self-mute.
+    @Published var nearbyAmbientVoiceCheckTarget: NearbyAmbientVoiceCheckRequest? = nil
+    /// Live phase of the 5-second voice check inside `NearbyAmbientVoiceCheckSheet`.
+    @Published var nearbyAmbientQuickVoiceCheckState: NearbyAmbientQuickVoiceCheckState = .choose
     @Published var roomJoinPhase: RoomJoinPhase = .idle
     /// Banner ids the user chose "Record Solo" for (hidden until that Yapper stops).
     @Published var dismissedNearbyRoomIds: Set<String> = []
@@ -585,8 +595,38 @@ final class AppStore: ObservableObject {
     var onCancelRoomJoin: (() -> Void)?
     /// Nearby Ambient self-mute hooks (wired by `AppDelegate` to `CollabService`).
     var onMuteSelfFromAmbient: ((_ peerId: String, _ scope: AmbientMuteScope, _ eraseLastSeconds: Double?) -> Void)?
+    var onMuteSelfFromAllAmbient: ((_ scope: AmbientMuteScope, _ eraseLastSeconds: Double?) -> Void)?
     var onUnmuteSelfFromAmbient: ((_ peerId: String) -> Void)?
+    var onUnmuteSelfFromAllAmbient: (() -> Void)?
     var onEraseLastAmbientMinutes: ((_ peerId: String, _ minutes: Double) -> Void)?
+    var onSetAmbientTalkMute: ((_ peerIds: [String], _ active: Bool, _ scope: AmbientMuteScope) -> Void)?
+    var onStartQuickVoiceCheck: ((_ request: NearbyAmbientVoiceCheckRequest) -> Void)?
+    var onCancelQuickVoiceCheck: (() -> Void)?
+
+    /// Initiates self-mute for `peerIds` (or all nearby listeners if empty). If no self Voice ID
+    /// is enrolled yet, presents the lightweight 5-second voice check / talk-mute setup sheet first.
+    func requestMuteSelfFromAmbient(
+        peerIds: [String] = [],
+        scope: AmbientMuteScope = .session,
+        eraseLastSeconds: Double? = nil
+    ) {
+        let targets = peerIds.isEmpty ? nearbyAmbientListeners.map(\.peerId) : peerIds
+        guard !targets.isEmpty else { return }
+        if selfVoiceProfile?.hasVoiceprint == true {
+            for peerId in targets {
+                onMuteSelfFromAmbient?(peerId, scope, eraseLastSeconds)
+            }
+            return
+        }
+        let primaryName = nearbyAmbientListeners.first { targets.contains($0.peerId) }?.displayName ?? "Nearby Mac"
+        nearbyAmbientQuickVoiceCheckState = .choose
+        nearbyAmbientVoiceCheckTarget = NearbyAmbientVoiceCheckRequest(
+            peerIds: targets,
+            primaryDisplayName: primaryName,
+            scope: scope,
+            eraseLastSeconds: eraseLastSeconds
+        )
+    }
     var onToggleCollabMute: (() -> Void)?
     var onRespondToRoomMerge: ((_ accept: Bool) -> Void)?
     var onSaveRoomVoiceIDs: ((_ meetingId: String) -> Void)?
@@ -2237,6 +2277,9 @@ struct MainWindowView: View {
                 VStack(spacing: 0) {
                     if !store.isInMeetingFocusWorkspace {
                         TopBar(store: store, chrome: chrome)
+                        if store.selectedTab == .home || store.selectedTab == .ambient {
+                            NearbyAmbientStatusRail(store: store)
+                        }
                     }
                     if store.showsUpdateBanner {
                         UpdateBanner(store: store)
@@ -2262,11 +2305,16 @@ struct MainWindowView: View {
                 }
                 .animation(.easeOut(duration: 0.18), value: store.isInMeetingFocusWorkspace)
                 .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
+                .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientRailHidden)
+                .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientListeners.isEmpty)
                 .transition(.opacity)
             }
         }
         .ignoresSafeArea()
         .tint(Palette.accent)
+        .sheet(item: $store.nearbyAmbientVoiceCheckTarget) { request in
+            NearbyAmbientVoiceCheckSheet(store: store, request: request)
+        }
     }
 }
 
@@ -2310,6 +2358,7 @@ private struct TopBar: View {
         ZStack {
             HStack(spacing: 8) {
                 Spacer(minLength: chrome.leadingInset)
+                NearbyAmbientTitleBarChip(store: store)
                 if showsTransientStatus {
                     StatusLabel(store: store)
                         .frame(maxWidth: 140, alignment: .trailing)
@@ -5079,6 +5128,11 @@ private struct SettingsView: View {
                 }
 
                 AmbientVaultSettingsRow(store: store)
+
+                Toggle(isOn: binding(\.broadcastAmbientPresence)) {
+                    Text("Let nearby Yappers know when Ambient is listening")
+                    Text("Advertises your active Ambient listening over local Wi-Fi so people near you can mute their own voice in one click.")
+                }
 
                 Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
                     Text("Defer processing on low battery or high heat")

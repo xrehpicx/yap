@@ -152,6 +152,32 @@ struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
     /// True when this turn is a redacted placeholder for a nearby peer who muted themselves.
     var isPeerMuted: Bool { isPeerMutedRedaction == true }
 
+    /// Creates a zero-text, zero-audio redacted placeholder segment for a nearby self-muted peer.
+    static func peerMutedPlaceholder(
+        id: String = UUID().uuidString,
+        peerName: String,
+        start: Double,
+        end: Double,
+        channel: MeetingChannel = .mic
+    ) -> MeetingSegment {
+        let cleanName = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = cleanName.isEmpty ? "Nearby peer" : cleanName
+        return MeetingSegment(
+            id: id,
+            speakerId: "MUTED-\(label.lowercased())",
+            speakerLabel: label,
+            start: start,
+            end: max(start, end),
+            text: "",
+            words: [],
+            channel: channel,
+            isProvisional: false,
+            emotion: nil,
+            emotionScore: nil,
+            isPeerMutedRedaction: true
+        )
+    }
+
     /// The parsed emotion tag, ignoring values this build does not know.
     var moodEmotion: MeetingEmotion? {
         guard !isPeerMuted else { return nil }

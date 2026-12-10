@@ -606,15 +606,18 @@ struct AmbientMomentClock: Equatable, Sendable {
     }
 }
 
-/// One line of an expanded moment: a spoken turn, or a quiet margin note for a sound or room cue.
+/// One line of an expanded moment: a spoken turn, a quiet margin note for a sound or room cue,
+/// or a zero-text redacted placeholder when a nearby peer muted themselves.
 enum AmbientTranscriptLine: Identifiable, Equatable {
     case turn(MeetingSegment)
+    case peerMuted(MeetingSegment)
     case sound(MeetingSoundRun)
     case cue(AmbientTimelineCue, time: Double)
 
     var id: String {
         switch self {
         case .turn(let seg): return "t-\(seg.id)"
+        case .peerMuted(let seg): return "m-\(seg.id)"
         case .sound(let run): return "s-\(run.id)"
         case .cue(let cue, _): return "c-\(cue.id)"
         }
@@ -624,6 +627,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
     var time: Double {
         switch self {
         case .turn(let seg): return seg.start
+        case .peerMuted(let seg): return seg.start
         case .sound(let run): return run.start
         case .cue(_, let time): return time
         }
@@ -636,7 +640,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
 }
 
 extension AmbientTimelineStore {
-    /// Turns, sound runs and in-span room cues of one moment merged into reading order.
+    /// Turns, peer-muted margin notes, sound runs and in-span room cues of one moment merged into reading order.
     static func transcriptLines(
         doc: MeetingTranscriptDocument,
         runs: [MeetingSoundRun],
@@ -644,9 +648,13 @@ extension AmbientTimelineStore {
         sessionStart: Date,
         clock: AmbientMomentClock
     ) -> [AmbientTranscriptLine] {
-        var lines: [AmbientTranscriptLine] = doc.segments
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map(AmbientTranscriptLine.turn)
+        var lines: [AmbientTranscriptLine] = doc.segments.compactMap { seg in
+            if seg.isPeerMuted {
+                return .peerMuted(seg)
+            }
+            guard !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .turn(seg)
+        }
         lines += runs.map(AmbientTranscriptLine.sound)
         lines += cues.map { cue in
             .cue(cue, time: clock.base + max(0, cue.at.timeIntervalSince(sessionStart)))

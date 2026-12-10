@@ -285,6 +285,16 @@ struct AmbientMomentDrawer: View {
                     )
                     .equatable()
                     .id("turn-\(moment.id)-\(seg.id)")
+                case .peerMuted(let seg):
+                    let trimmed = seg.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let peerName = trimmed.isEmpty ? doc.resolvedLabel(for: seg.speakerId) : trimmed
+                    AmbientPeerMutedRow(
+                        timeLabel: AmbientFormat.clock(clock.display(seg.start)),
+                        peerName: peerName,
+                        durationSeconds: max(1, seg.end - seg.start),
+                        ambientLayout: true
+                    )
+                    .id("muted-\(moment.id)-\(seg.id)")
                 case .sound(let run):
                     let canPlay = (hasAudioOnDisk ?? true) && clock.hasAudio(at: run.start)
                     AmbientMarginNote(
@@ -378,6 +388,9 @@ struct AmbientMomentDrawer: View {
     /// Plays from a transcript time, loading the moment's audio first when needed.
     private func play(fromTranscript t: Double) {
         guard let audio = clock.audioTime(for: t) else { return }
+        if let doc {
+            player.updatePeerMutedSpans(segments: doc.segments, transcriptBase: clock.base, audioOffset: clock.audioOffset)
+        }
         if isThis && player.isAvailable {
             player.play(from: audio)
             return
@@ -399,6 +412,9 @@ struct AmbientMomentDrawer: View {
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? ""
             )
+        }
+        if let doc {
+            player.updatePeerMutedSpans(segments: doc.segments, transcriptBase: clock.base, audioOffset: clock.audioOffset)
         }
         // `load` returns early when this revision is already loaded and available.
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
@@ -450,7 +466,10 @@ struct AmbientMomentDrawer: View {
     private func copy() {
         let text: String
         if let doc {
-            text = doc.segments.map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }.joined(separator: "\n")
+            text = doc.segments
+                .filter { !$0.isPeerMuted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }
+                .joined(separator: "\n")
         } else {
             text = moment.record.previewText
         }

@@ -12,15 +12,94 @@ struct NearbyAmbientListener: Identifiable, Equatable, Sendable {
     var displayName: String
     /// Ephemeral session token from the Bonjour TXT `ambSession` key (or `peerId` fallback).
     var sessionToken: String
+    /// When this Mac first noticed this listening stretch (for `"since 2:41 PM"`).
+    var firstSeenAt: Date
     var lastSeenAt: Date
     var isMutedByMe: Bool = false
+    var isPendingMute: Bool = false
+    var lastMuteError: String? = nil
+    var isTalkMuteActive: Bool = false
     var muteScope: AmbientMuteScope? = nil
     var muteExpiresAt: Date? = nil
     var eraseAckAt: Date? = nil
     var lastErasedSegmentsCount: Int? = nil
     var isTrusted: Bool = false
 
+    init(
+        peerId: String,
+        listenerDeviceId: String? = nil,
+        displayName: String,
+        sessionToken: String,
+        firstSeenAt: Date? = nil,
+        lastSeenAt: Date,
+        isMutedByMe: Bool = false,
+        isPendingMute: Bool = false,
+        lastMuteError: String? = nil,
+        isTalkMuteActive: Bool = false,
+        muteScope: AmbientMuteScope? = nil,
+        muteExpiresAt: Date? = nil,
+        eraseAckAt: Date? = nil,
+        lastErasedSegmentsCount: Int? = nil,
+        isTrusted: Bool = false
+    ) {
+        self.peerId = peerId
+        self.listenerDeviceId = listenerDeviceId
+        self.displayName = displayName
+        self.sessionToken = sessionToken
+        self.firstSeenAt = firstSeenAt ?? lastSeenAt
+        self.lastSeenAt = lastSeenAt
+        self.isMutedByMe = isMutedByMe
+        self.isPendingMute = isPendingMute
+        self.lastMuteError = lastMuteError
+        self.isTalkMuteActive = isTalkMuteActive
+        self.muteScope = muteScope
+        self.muteExpiresAt = muteExpiresAt
+        self.eraseAckAt = eraseAckAt
+        self.lastErasedSegmentsCount = lastErasedSegmentsCount
+        self.isTrusted = isTrusted
+    }
+
     var id: String { peerId }
+
+    /// Confirmed muted on the listener (ack received, not pending, no delivery error).
+    var isConfirmedMuted: Bool {
+        (isMutedByMe || isTalkMuteActive) && !isPendingMute && lastMuteError == nil
+    }
+}
+
+/// Read-only summary of one nearby peer who self-muted from this Mac's Ambient listener.
+struct AmbientMutedPeerSummary: Identifiable, Equatable, Sendable {
+    var id: String
+    var displayName: String
+    var since: Date
+    var scope: AmbientMuteScope
+    var expiresAt: Date? = nil
+    var didEraseRecent: Bool = false
+}
+
+/// Short transient notice shown in the status rail for ~4 s when a nearby Ambient listener stops.
+struct NearbyAmbientStoppedNotice: Equatable, Sendable {
+    var displayName: String
+    var stoppedAt: Date
+}
+
+/// Pending request waiting for the user to finish a 5-second Voice ID check or switch to Talk-mute.
+struct NearbyAmbientVoiceCheckRequest: Identifiable, Equatable, Sendable {
+    var id = UUID()
+    /// Peer IDs to mute once enrollment finishes (empty means all currently listening peers).
+    var peerIds: [String]
+    var primaryDisplayName: String
+    var scope: AmbientMuteScope
+    var eraseLastSeconds: Double? = nil
+}
+
+/// Live state of the 5-second inline voice check sheet/popover.
+enum NearbyAmbientQuickVoiceCheckState: Equatable, Sendable {
+    case choose
+    case recording(startedAt: Date, duration: TimeInterval, level: Double)
+    case processing
+    case succeeded(listenerName: String, scope: AmbientMuteScope)
+    case failed(String)
 }
 
 // MARK: - Persistent "Always Mute Me Around <Listener>" Store
@@ -353,7 +432,33 @@ struct AmbientMutedPeer: Equatable, Sendable {
     var expiresAt: Date?
     var sessionToken: String?
     var vadSpans: [WallClockSpan]
+    var createdAt: Date
     var updatedAt: Date
+    var didEraseRecent: Bool = false
+
+    init(
+        peerId: String,
+        displayName: String,
+        embedding: [Float]?,
+        scope: AmbientMuteScope,
+        expiresAt: Date?,
+        sessionToken: String?,
+        vadSpans: [WallClockSpan],
+        createdAt: Date? = nil,
+        updatedAt: Date,
+        didEraseRecent: Bool = false
+    ) {
+        self.peerId = peerId
+        self.displayName = displayName
+        self.embedding = embedding
+        self.scope = scope
+        self.expiresAt = expiresAt
+        self.sessionToken = sessionToken
+        self.vadSpans = vadSpans
+        self.createdAt = createdAt ?? updatedAt
+        self.updatedAt = updatedAt
+        self.didEraseRecent = didEraseRecent
+    }
 
     func isExpired(at now: Date) -> Bool {
         guard let expiresAt else { return false }
@@ -418,6 +523,8 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
                 return u.isEmpty ? nil : u
             }
             let existingSpans = peers[key]?.vadSpans ?? []
+            let existingCreatedAt = peers[key]?.createdAt ?? t
+            let existingErased = peers[key]?.didEraseRecent ?? false
             let entry = AmbientMutedPeer(
                 peerId: request.peerId,
                 displayName: request.displayName,
@@ -426,7 +533,9 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
                 expiresAt: expires,
                 sessionToken: sessionToken ?? peers[key]?.sessionToken,
                 vadSpans: existingSpans,
-                updatedAt: t
+                createdAt: existingCreatedAt,
+                updatedAt: t,
+                didEraseRecent: existingErased || ((request.eraseLastSeconds ?? 0) > 0)
             )
             peers[key] = entry
             return (entry, computeChangedNamesLocked())
@@ -542,6 +651,19 @@ final class AmbientMutedPeerRegistry: @unchecked Sendable {
 
     func activeMutedPeerNames(now: Date? = nil) -> [String] {
         activeMutedPeers(now: now).map(\.displayName)
+    }
+
+    func activeMutedPeerSummaries(now: Date? = nil) -> [AmbientMutedPeerSummary] {
+        activeMutedPeers(now: now).map { peer in
+            AmbientMutedPeerSummary(
+                id: peer.peerId,
+                displayName: peer.displayName,
+                since: peer.createdAt,
+                scope: peer.scope,
+                expiresAt: peer.expiresAt,
+                didEraseRecent: peer.didEraseRecent
+            )
+        }
     }
 
     func vadSpans(for peerId: String, now: Date? = nil) -> [AmbientMutedPeer.WallClockSpan] {

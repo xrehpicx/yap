@@ -113,6 +113,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var resourceTier: AmbientResourceTier = .balanced
         /// Nearby peers currently self-muted from this listener's Ambient recording.
         var activeMutedPeerNames: [String] = []
+        /// Detailed summaries of nearby peers currently self-muted (for the listener's read-only popover).
+        var activeMutedPeers: [AmbientMutedPeerSummary] = []
 
         var isCapturing: Bool {
             if case .capturingEpisode = phase { return true }
@@ -403,6 +405,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Active nearby peers who muted themselves from this Mac's Ambient recording.
     let mutedPeerRegistry: AmbientMutedPeerRegistry
     var activeMutedPeerNames: [String] { mutedPeerRegistry.activeMutedPeerNames() }
+    var activeMutedPeers: [AmbientMutedPeerSummary] { mutedPeerRegistry.activeMutedPeerSummaries() }
     /// Fired on the main thread whenever `activeMutedPeerNames` changes.
     var onMutedPeersChanged: (([String]) -> Void)?
 
@@ -3293,7 +3296,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             lastSealedAt: lastSealedAt,
             lastFinalizeError: lastFinalizeError,
             resourceTier: currentTier,
-            activeMutedPeerNames: mutedPeerRegistry.activeMutedPeerNames()
+            activeMutedPeerNames: mutedPeerRegistry.activeMutedPeerNames(),
+            activeMutedPeers: mutedPeerRegistry.activeMutedPeerSummaries()
         )
         guard snap != lastPublished else { return }
         lastPublished = snap
