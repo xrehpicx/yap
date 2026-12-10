@@ -215,8 +215,31 @@ struct SealedAudioSlice: Sendable {
     var endSample: Int64 = 0
     /// Leading samples already committed by the previous rolling slice (the 25 s overlap tail).
     var overlapPrefixSamples: Int64 = 0
+    /// Optional explicit wall-clock UNIX timestamp (seconds) corresponding to sample 0 of this slice
+    /// (used for deterministic VAD-span alignment in tests; nil falls back to episode clock).
+    var wallClockStart: Double? = nil
 
     static let sampleRate: Double = 16_000
+
+    /// Returns a copy of this slice with replaced PCM sample buffers (e.g. after muted-peer audio scrubbing).
+    func withAudio(primary: [Float], secondary: [Float]?) -> SealedAudioSlice {
+        SealedAudioSlice(
+            index: index,
+            episodeIndex: episodeIndex,
+            startSeconds: startSeconds,
+            endSeconds: endSeconds,
+            overlapPrefixSeconds: overlapPrefixSeconds,
+            trigger: trigger,
+            confirmedSpeechSeconds: confirmedSpeechSeconds,
+            primarySamples: primary,
+            secondaryMicSamples: secondary,
+            episodeStartSeconds: episodeStartSeconds,
+            startSample: startSample,
+            endSample: endSample,
+            overlapPrefixSamples: overlapPrefixSamples,
+            wallClockStart: wallClockStart
+        )
+    }
 
     private var hasSampleClock: Bool { startSample != 0 || endSample != 0 }
 
@@ -755,12 +778,12 @@ final class CrossSliceSpeakerStitcher {
         auxEmbeddings: [String: [Float]] = [:]
     ) -> [String: String] {
         var localSpks: [String: (emb: [Float]?, sec: Double, isYou: Bool)] = [:]
-        for spk in doc.speakers {
+        for spk in doc.speakers where !spk.id.hasPrefix(AmbientSliceScrubber.mutedSpeakerIdPrefix) {
             let emb = spk.embedding.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
             let isYou = spk.isYou || spk.id == "YOU"
             localSpks[spk.id] = (emb, max(0.5, spk.totalSpeakingSeconds), isYou)
         }
-        for seg in doc.segments where localSpks[seg.speakerId] == nil {
+        for seg in doc.segments where !seg.isPeerMuted && localSpks[seg.speakerId] == nil {
             localSpks[seg.speakerId] = (nil, max(0.5, seg.end - seg.start), seg.speakerId == "YOU")
         }
 
@@ -780,9 +803,9 @@ final class CrossSliceSpeakerStitcher {
             usedGlobals.insert("YOU")
         }
 
-        let currAbsSegs: [(speakerId: String, start: Double, end: Double)] = doc.segments.map {
-            ($0.speakerId, sliceStartSeconds + $0.start, sliceStartSeconds + $0.end)
-        }
+        let currAbsSegs: [(speakerId: String, start: Double, end: Double)] = doc.segments
+            .filter { !$0.isPeerMuted }
+            .map { ($0.speakerId, sliceStartSeconds + $0.start, sliceStartSeconds + $0.end) }
 
         // Tier 1: Exact temporal overlap Hungarian matching for rolling cuts.
         if overlapPrefixSeconds >= 5.0 && !prevSliceSegments.isEmpty {
@@ -1030,9 +1053,26 @@ final class CrossSliceSpeakerStitcher {
         // Commit post-cut words & segments onto the master episode clock.
         var mappedPrevForNext: [(speakerId: String, start: Double, end: Double)] = []
         for seg in doc.segments {
-            let gid = localToGlobal[seg.speakerId] ?? seg.speakerId
             let absStart = sliceStartSeconds + seg.start
             let absEnd = sliceStartSeconds + seg.end
+
+            if seg.isPeerMuted {
+                if 0.5 * (absStart + absEnd) >= tCut {
+                    var s = seg
+                    s.start = absStart
+                    s.end = absEnd
+                    s.text = ""
+                    s.words = []
+                    s.emotion = nil
+                    s.emotionScore = nil
+                    s.isProvisional = false
+                    s.isPeerMutedRedaction = true
+                    committedSegments.append(s)
+                }
+                continue
+            }
+
+            let gid = localToGlobal[seg.speakerId] ?? seg.speakerId
             mappedPrevForNext.append((gid, absStart, absEnd))
 
             if !seg.words.isEmpty {
@@ -1069,6 +1109,11 @@ final class CrossSliceSpeakerStitcher {
                 s.isProvisional = false
                 committedSegments.append(s)
             }
+        }
+        if committedSegments.contains(where: \.isPeerMuted) {
+            committedSegments = AmbientSliceScrubber.collapseConsecutiveRedactions(
+                committedSegments.sorted { $0.start < $1.start }
+            )
         }
 
         // Sound events: shift onto the episode clock, drop the pre-cut half of the overlap, and
@@ -1215,6 +1260,112 @@ final class CrossSliceSpeakerStitcher {
         return true
     }
 
+    struct RetroactiveScrubResult: Sendable {
+        var removedSegments: Int
+        var scrubbedSpans: [(start: Double, end: Double)]
+        var removedSpeakerIds: Set<String>
+        var isNowEmpty: Bool
+    }
+
+    /// Retroactively replaces segments (and removes words) belonging to `matchingSpeakerIds` or
+    /// overlapping `vadSpansEpisodeRelative` whose end falls at or after `cutoff` on the episode
+    /// clock with zero-text redacted placeholder markers (`isPeerMutedRedaction = true`).
+    /// Earlier segments (`seg.end < cutoff`) and other speakers' turns are preserved intact.
+    func scrubSegments(
+        matchingSpeakerIds: Set<String>,
+        vadSpansEpisodeRelative: [(start: Double, end: Double)],
+        fromEpisodeSeconds cutoff: Double,
+        mutedPeerId: String = "target",
+        mutedPeerDisplayName: String = "Nearby peer"
+    ) -> RetroactiveScrubResult {
+        let hasUnmuted = committedSegments.contains { !$0.isPeerMuted }
+        guard !matchingSpeakerIds.isEmpty || !vadSpansEpisodeRelative.isEmpty else {
+            return RetroactiveScrubResult(
+                removedSegments: 0,
+                scrubbedSpans: [],
+                removedSpeakerIds: [],
+                isNowEmpty: !hasUnmuted
+            )
+        }
+
+        func overlapsVad(_ start: Double, _ end: Double) -> Bool {
+            for span in vadSpansEpisodeRelative {
+                if end >= span.start && start <= span.end { return true }
+            }
+            return false
+        }
+
+        var nextSegments: [MeetingSegment] = []
+        nextSegments.reserveCapacity(committedSegments.count)
+        var removedCount = 0
+        var spans: [(start: Double, end: Double)] = []
+        var removedRangesBySpeaker: [(speakerId: String, start: Double, end: Double)] = []
+
+        for seg in committedSegments {
+            if seg.isPeerMuted {
+                nextSegments.append(seg)
+                continue
+            }
+            guard seg.end >= cutoff else {
+                nextSegments.append(seg)
+                continue
+            }
+            let bySpeaker = matchingSpeakerIds.contains(seg.speakerId)
+            let byVad = seg.speakerId != "YOU" && !(canonical[seg.speakerId]?.isYou ?? false) && overlapsVad(seg.start, seg.end)
+            if bySpeaker || byVad {
+                removedCount += 1
+                spans.append((max(0, seg.start), max(seg.start, seg.end)))
+                removedRangesBySpeaker.append((seg.speakerId, seg.start, seg.end))
+                nextSegments.append(AmbientSliceScrubber.makeRedactedPlaceholder(
+                    peerId: mutedPeerId,
+                    displayName: mutedPeerDisplayName,
+                    start: seg.start,
+                    end: seg.end,
+                    channel: seg.channel
+                ))
+            } else {
+                nextSegments.append(seg)
+            }
+        }
+
+        guard removedCount > 0 else {
+            return RetroactiveScrubResult(
+                removedSegments: 0,
+                scrubbedSpans: [],
+                removedSpeakerIds: [],
+                isNowEmpty: !hasUnmuted
+            )
+        }
+
+        committedSegments = AmbientSliceScrubber.collapseConsecutiveRedactions(nextSegments)
+        committedWords.removeAll { w in
+            let mid = 0.5 * (w.start + w.end)
+            guard w.end >= cutoff else { return false }
+            if matchingSpeakerIds.contains(w.speakerId) { return true }
+            return removedRangesBySpeaker.contains { $0.speakerId == w.speakerId && mid >= $0.start && mid <= $0.end }
+        }
+        prevSliceSegments.removeAll { seg in
+            guard seg.end >= cutoff else { return false }
+            if matchingSpeakerIds.contains(seg.speakerId) { return true }
+            return seg.speakerId != "YOU" && !(canonical[seg.speakerId]?.isYou ?? false) && overlapsVad(seg.start, seg.end)
+        }
+
+        let remainingUnmutedSpeakerIds = Set(committedSegments.filter { !$0.isPeerMuted }.map(\.speakerId))
+        var droppedSpeakers: Set<String> = []
+        for gid in Array(canonical.keys) where !remainingUnmutedSpeakerIds.contains(gid) {
+            canonical.removeValue(forKey: gid)
+            droppedSpeakers.insert(gid)
+        }
+
+        let stillHasUnmuted = committedSegments.contains { !$0.isPeerMuted }
+        return RetroactiveScrubResult(
+            removedSegments: removedCount,
+            scrubbedSpans: AmbientSliceScrubber.mergeSpans(spans),
+            removedSpeakerIds: droppedSpeakers,
+            isNowEmpty: !stillHasUnmuted
+        )
+    }
+
     private func segmentOverlapSeconds(_ idA: String, _ idB: String) -> Double {
         let segsA = committedSegments.filter { $0.speakerId == idA }
         let segsB = committedSegments.filter { $0.speakerId == idB }
@@ -1255,7 +1406,7 @@ final class CrossSliceSpeakerStitcher {
         var turns: [String: Int] = [:]
         var wordCounts: [String: Int] = [:]
         var orderSeen: [String] = []
-        for seg in sortedSegs {
+        for seg in sortedSegs where !seg.isPeerMuted {
             if !orderSeen.contains(seg.speakerId) { orderSeen.append(seg.speakerId) }
             speakingSec[seg.speakerId, default: 0] += max(0, seg.end - seg.start)
             turns[seg.speakerId, default: 0] += 1
@@ -1290,13 +1441,22 @@ final class CrossSliceSpeakerStitcher {
         }
 
         let labeledSegments = sortedSegs.map { seg -> MeetingSegment in
+            if seg.isPeerMuted {
+                var copy = seg
+                copy.text = ""
+                copy.words = []
+                copy.emotion = nil
+                copy.emotionScore = nil
+                return copy
+            }
             var copy = seg
             copy.speakerLabel = labelMap[seg.speakerId] ?? seg.speakerLabel
             return copy
         }
 
         let totalWords = labeledSegments.reduce(0) { partial, seg in
-            partial + (seg.words.isEmpty ? seg.text.split(whereSeparator: \.isWhitespace).count : seg.words.count)
+            guard !seg.isPeerMuted else { return partial }
+            return partial + (seg.words.isEmpty ? seg.text.split(whereSeparator: \.isWhitespace).count : seg.words.count)
         }
         let overlapWords = committedWords.filter(\.isOverlap).count
 

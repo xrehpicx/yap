@@ -24,7 +24,16 @@ struct NearbyPeer: Identifiable, Equatable, Sendable {
     var displayName: String? = nil
     /// True when `tag` matched one of this Mac's Trusted Macs.
     var isTrusted: Bool = false
+    /// True when this peer is advertising active Always-On Ambient listening (`amb=1`).
+    var isAmbientListening: Bool = false
+    /// Short ephemeral token identifying the peer's current Ambient listening stretch (`ambSession`).
+    var ambientSessionToken: String? = nil
+    /// Peer's Yap app version advertised via TXT `app` (nil for older builds).
+    var appVersion: String? = nil
+    /// Capabilities advertised via comma-separated TXT `cap` (empty for older builds).
+    var capabilities: Set<String> = []
     var isCompatible: Bool { protocolVersion == CollabProtocolConstants.version }
+    var supportsAmbientPrivacy: Bool { capabilities.contains("amb") }
 }
 
 /// Value-type snapshot handed to the main thread at most ~4 times a second.
@@ -61,6 +70,14 @@ final class CollabDiscovery: @unchecked Sendable {
         var displayName: String? = nil
         /// Keep the advertised name stable while in a room (members dial the standby by it).
         var freezeToken = false
+        /// Advertise active Always-On Ambient listening (`amb=1` + `ambSession`) in the TXT record.
+        var ambientListening = false
+        /// Short ephemeral session token for the active Ambient listening stretch.
+        var ambientSessionToken: String? = nil
+        /// App version advertised in TXT `app` (sanitized `CFBundleShortVersionString`).
+        var appVersion: String? = nil
+        /// Capabilities advertised in TXT `cap` (comma-separated).
+        var capabilities: [String] = CollabDiscovery.supportedCapabilities
 
         /// Demand-gated AWDL flag for the `NWBrowser` (prevents background Wi-Fi channel-hopping).
         var browserIncludesPeerToPeer: Bool { peerToPeer }
@@ -68,6 +85,7 @@ final class CollabDiscovery: @unchecked Sendable {
         var listenerIncludesPeerToPeer: Bool { visible && peerToPeerAdvertise }
     }
 
+    static let supportedCapabilities: [String] = ["amb"]
     static let tokenRotationInterval: TimeInterval = 15 * 60
     static let snapshotInterval: TimeInterval = 0.25
     /// `kDNSServiceErr_PolicyDenied`: Local Network permission is off.
@@ -125,6 +143,10 @@ final class CollabDiscovery: @unchecked Sendable {
                 || previous.status != settings.status
                 || previous.staticPublicKey != settings.staticPublicKey
                 || previous.displayName != settings.displayName
+                || previous.ambientListening != settings.ambientListening
+                || previous.ambientSessionToken != settings.ambientSessionToken
+                || previous.appVersion != settings.appVersion
+                || previous.capabilities != settings.capabilities
             if browserChanged {
                 restartBrowserLocked()
             }
@@ -166,14 +188,73 @@ final class CollabDiscovery: @unchecked Sendable {
         return "yap-" + bytes.map { String(format: "%02x", $0) }.joined()
     }
 
+    static func makeAmbientSessionToken() -> String {
+        let bytes = (0..<6).map { _ in UInt8.random(in: .min ... .max) }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sanitizeAmbientSessionToken(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = String(raw.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }.prefix(24))
+        return clean.isEmpty ? nil : clean
+    }
+
+    static func sanitizeAppVersion(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = String(trimmed.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }.prefix(16))
+        return clean.isEmpty ? nil : clean
+    }
+
+    static func sanitizeCapabilities(_ raw: [String]) -> String? {
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in raw {
+            let clean = String(token.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(16))
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            out.append(clean)
+        }
+        guard !out.isEmpty else { return nil }
+        return String(out.joined(separator: ",").prefix(64))
+    }
+
+    static func parseCapabilities(_ raw: String?) -> Set<String> {
+        guard let raw, !raw.isEmpty else { return [] }
+        var out = Set<String>()
+        for piece in raw.split(separator: ",") {
+            let clean = String(piece.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(16))
+            if !clean.isEmpty { out.insert(clean) }
+        }
+        return out
+    }
+
     static func txtRecord(
-        token: String, status: NearbyStatus, staticPublicKey: Data? = nil, displayName: String? = nil
+        token: String,
+        status: NearbyStatus,
+        staticPublicKey: Data? = nil,
+        displayName: String? = nil,
+        ambientListening: Bool = false,
+        ambientSessionToken: String? = nil,
+        appVersion: String? = nil,
+        capabilities: [String] = CollabDiscovery.supportedCapabilities
     ) -> NWTXTRecord {
         var txt = ["v": String(CollabProtocolConstants.version), "id": token, "st": status.rawValue]
         if let staticPublicKey { txt["hk"] = tag(staticPublicKey: staticPublicKey, token: token) }
         if let displayName {
             let clean = String(CollabNames.sanitize(displayName).prefix(48))
             if !clean.isEmpty { txt["n"] = clean }
+        }
+        if let cleanApp = sanitizeAppVersion(appVersion) {
+            txt["app"] = cleanApp
+        }
+        if let cleanCap = sanitizeCapabilities(capabilities) {
+            txt["cap"] = cleanCap
+        }
+        if ambientListening {
+            txt["amb"] = "1"
+            if let cleanSession = sanitizeAmbientSessionToken(ambientSessionToken) {
+                txt["ambSession"] = cleanSession
+            }
         }
         return NWTXTRecord(txt)
     }
@@ -202,7 +283,21 @@ final class CollabDiscovery: @unchecked Sendable {
             let clean = String(CollabNames.sanitize(raw).prefix(48))
             return clean.isEmpty ? nil : clean
         }
-        return NearbyPeer(id: id, status: status, protocolVersion: version, tag: tag, displayName: name)
+        let isAmbient = txt["amb"] == "1"
+        let ambSession = isAmbient ? sanitizeAmbientSessionToken(txt["ambSession"]) : nil
+        let appVersion = sanitizeAppVersion(txt["app"])
+        let capabilities = parseCapabilities(txt["cap"])
+        return NearbyPeer(
+            id: id,
+            status: status,
+            protocolVersion: version,
+            tag: tag,
+            displayName: name,
+            isAmbientListening: isAmbient,
+            ambientSessionToken: ambSession,
+            appVersion: appVersion,
+            capabilities: capabilities
+        )
     }
 
     /// When two Macs dial each other at once, the connection opened by the lower device id wins.
@@ -295,7 +390,9 @@ final class CollabDiscovery: @unchecked Sendable {
                 name: token, type: CollabProtocolConstants.serviceType, domain: nil,
                 txtRecord: Self.txtRecord(
                     token: token, status: settings.status,
-                    staticPublicKey: settings.staticPublicKey, displayName: settings.displayName))
+                    staticPublicKey: settings.staticPublicKey, displayName: settings.displayName,
+                    ambientListening: settings.ambientListening, ambientSessionToken: settings.ambientSessionToken,
+                    appVersion: settings.appVersion, capabilities: settings.capabilities))
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
                 switch state {

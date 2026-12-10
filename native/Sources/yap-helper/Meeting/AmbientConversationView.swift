@@ -675,6 +675,16 @@ struct AmbientConversationView: View {
                     }
                 }
                 .id(Self.turnAnchor(seg.id))
+            case .peerMuted(let seg):
+                let trimmed = seg.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let peerName = trimmed.isEmpty ? doc.resolvedLabel(for: seg.speakerId) : trimmed
+                AmbientPeerMutedRow(
+                    timeLabel: AmbientFormat.clock(timeOffset(seg.start, derived: derived)),
+                    peerName: peerName,
+                    durationSeconds: max(1, seg.end - seg.start),
+                    ambientLayout: true
+                )
+                .padding(.leading, 10)
             case .sound(let run):
                 AmbientMarginNote(
                     timeLabel: AmbientFormat.clock(timeOffset(run.start, derived: derived)),
@@ -777,6 +787,9 @@ struct AmbientConversationView: View {
 
     private func play(fromTranscript t: Double, clock: AmbientMomentClock) {
         guard let audio = clock.audioTime(for: t) else { return }
+        if let doc {
+            player.updatePeerMutedSpans(segments: doc.segments, transcriptBase: clock.base, audioOffset: clock.audioOffset)
+        }
         if isThis && player.isAvailable {
             player.play(from: audio)
             return
@@ -798,6 +811,9 @@ struct AmbientConversationView: View {
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? ""
             )
+        }
+        if let doc {
+            player.updatePeerMutedSpans(segments: doc.segments, transcriptBase: clock.base, audioOffset: clock.audioOffset)
         }
         if player.sessionId == moment.id, player.isAvailable, !player.isLoading {
             pendingAudioTime = nil

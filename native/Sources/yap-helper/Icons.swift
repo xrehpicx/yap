@@ -10,20 +10,36 @@ enum MenuBarIcon {
         case idle, recording, transcribing, attention, off
     }
 
-    static func image(for state: State) -> NSImage {
+    /// Dot & Ring badge above the sound bars for Nearby Ambient presence:
+    /// - `.listening`: filled dot when someone nearby has Always-On Ambient active and you aren't muted.
+    /// - `.muted`: hollow ring when you're muted from all nearby Ambient listeners.
+    enum NearbyAmbientBadge: Equatable {
+        case none, listening, muted
+    }
+
+    static func image(for state: State, nearbyAmbient: NearbyAmbientBadge = .none) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-            if let context = NSGraphicsContext.current?.cgContext { draw(state, in: context) }
+            if let context = NSGraphicsContext.current?.cgContext {
+                draw(state, nearbyAmbient: nearbyAmbient, in: context)
+            }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "Yap"
+        switch nearbyAmbient {
+        case .none:
+            image.accessibilityDescription = "Yap"
+        case .listening:
+            image.accessibilityDescription = "Yap — Someone nearby is listening in Ambient"
+        case .muted:
+            image.accessibilityDescription = "Yap — Muted from nearby Ambient"
+        }
         return image
     }
 
     private static let caret = CGRect(x: 13.3, y: 2.5, width: 1.9, height: 13)
     private static let barHeights: [CGFloat] = [3.5, 7.0, 10.0, 5.5]
 
-    static func draw(_ state: State, in context: CGContext) {
+    static func draw(_ state: State, nearbyAmbient: NearbyAmbientBadge = .none, in context: CGContext) {
         let marks = CGMutablePath()
         if state == .transcribing {
             for index in 0..<3 {
@@ -41,6 +57,25 @@ enum MenuBarIcon {
             marks.addEllipse(in: CGRect(x: caret.midX - 1.15, y: caret.minY - 0.2, width: 2.3, height: 2.3))
         } else {
             marks.addRoundedRect(in: caret, cornerWidth: 0.95, cornerHeight: 0.95)
+        }
+
+        // Dot & Ring Nearby Ambient presence badge in top-left above the sound bars.
+        // Added to `marks` so it automatically respects `.off` dimming and punches out cleanly on `.recording`.
+        let badgeCenter = CGPoint(x: 3.1, y: 15.0)
+        switch nearbyAmbient {
+        case .none:
+            break
+        case .listening:
+            let r: CGFloat = 1.75
+            marks.addEllipse(in: CGRect(x: badgeCenter.x - r, y: badgeCenter.y - r, width: r * 2, height: r * 2))
+        case .muted:
+            let r: CGFloat = 1.35
+            let ring = CGPath(
+                ellipseIn: CGRect(x: badgeCenter.x - r, y: badgeCenter.y - r, width: r * 2, height: r * 2),
+                transform: nil
+            )
+            let stroked = ring.copy(strokingWithWidth: 0.9, lineCap: .round, lineJoin: .round, miterLimit: 2)
+            marks.addPath(stroked)
         }
 
         context.setFillColor(NSColor.black.cgColor)

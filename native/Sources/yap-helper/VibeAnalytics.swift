@@ -427,7 +427,7 @@ enum VibeAnalytics {
         let iso = ISO8601DateFormatter()
 
         for doc in meetings {
-            let finalSegments = doc.segments.filter { !$0.isProvisional }
+            let finalSegments = doc.segments.filter { !$0.isProvisional && !$0.isPeerMuted }
             let meetingDate = iso.date(from: doc.createdAt)
             let youSpeakerIDs = Set(doc.speakers.filter(\.isYou).map(\.id))
 

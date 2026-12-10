@@ -72,6 +72,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var mixerSegments: [MeetingSegment] = []
     private var soloSpeakerId: String? = nil
     private var mixerPlan: MeetingAudioMixerPlan = .passThrough
+    /// Audio-clock silenced stretches produced by peer self-mute (`MeetingSegment.isPeerMuted`).
+    /// Playback automatically jumps over these gaps so the listener never sits through dead silence.
+    private(set) var peerMutedAudioSpans: [ClosedRange<Double>] = []
     private let prepQueue = DispatchQueue(label: "yap.meeting.audio.prep", qos: .userInitiated)
 
     deinit {
@@ -294,6 +297,15 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                 player.currentTime = 0
                 currentTime = 0
             }
+            if let jumped = Self.redactedGapJumpTarget(at: player.currentTime, spans: peerMutedAudioSpans, duration: duration) {
+                if jumped >= duration - 0.05 {
+                    player.currentTime = duration
+                    currentTime = duration
+                    return
+                }
+                player.currentTime = jumped
+                currentTime = jumped
+            }
             player.rate = playbackRate
             applyMixerGain(at: player.currentTime)
             if player.play() {
@@ -306,11 +318,22 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     func play(from seconds: Double) {
         guard let player, isAvailable else { return }
         clearClipMetadata()
-        let clamped = min(max(0, seconds), max(0, duration))
-        player.currentTime = clamped
-        currentTime = clamped
+        var target = min(max(0, seconds), max(0, duration))
+        if let jumped = Self.redactedGapJumpTarget(at: target, spans: peerMutedAudioSpans, duration: duration) {
+            if jumped >= duration - 0.05 {
+                player.pause()
+                player.currentTime = duration
+                currentTime = duration
+                isPlaying = false
+                stopTimer()
+                return
+            }
+            target = jumped
+        }
+        player.currentTime = target
+        currentTime = target
         player.rate = playbackRate
-        applyMixerGain(at: clamped)
+        applyMixerGain(at: target)
         if player.play() {
             isPlaying = true
             startTimer()
@@ -318,7 +341,10 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     func seek(to seconds: Double) {
-        let clamped = min(max(0, seconds), max(0, duration))
+        var clamped = min(max(0, seconds), max(0, duration))
+        if let jumped = Self.redactedGapJumpTarget(at: clamped, spans: peerMutedAudioSpans, duration: duration) {
+            clamped = jumped
+        }
         if let activeClipRange, !(activeClipRange.lowerBound...activeClipRange.upperBound).contains(clamped) {
             clearClipMetadata()
         }
@@ -473,7 +499,94 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     func updateMixerContext(segments: [MeetingSegment], soloSpeakerId: String?) {
         self.mixerSegments = segments
         self.soloSpeakerId = soloSpeakerId
+        updatePeerMutedSpans(segments: segments)
         rebuildMixerPlan()
+    }
+
+    /// Updates the audio-clock silenced spans from peer-muted placeholder segments (`isPeerMuted`)
+    /// so playback automatically jumps smoothly over silenced stretches without dead air.
+    func updatePeerMutedSpans(
+        segments: [MeetingSegment],
+        transcriptBase: Double = 0,
+        audioOffset: Double = 0
+    ) {
+        peerMutedAudioSpans = Self.peerMutedAudioSpans(
+            from: segments,
+            transcriptBase: transcriptBase,
+            audioOffset: audioOffset,
+            duration: duration > 0 ? duration : nil
+        )
+    }
+
+    /// Builds sorted, merged audio-clock ranges covering all `isPeerMuted` placeholder turns.
+    static func peerMutedAudioSpans(
+        from segments: [MeetingSegment],
+        transcriptBase: Double = 0,
+        audioOffset: Double = 0,
+        duration: Double? = nil
+    ) -> [ClosedRange<Double>] {
+        let raw: [ClosedRange<Double>] = segments.compactMap { seg in
+            guard seg.isPeerMuted else { return nil }
+            var lo = max(0, seg.start - transcriptBase - audioOffset)
+            var hi = max(0, seg.end - transcriptBase - audioOffset)
+            if let duration, duration > 0 {
+                lo = min(lo, duration)
+                hi = min(hi, duration)
+            }
+            guard hi - lo >= 0.05 else { return nil }
+            return lo...hi
+        }.sorted { $0.lowerBound < $1.lowerBound }
+
+        guard !raw.isEmpty else { return [] }
+        var merged: [ClosedRange<Double>] = [raw[0]]
+        for span in raw.dropFirst() {
+            let last = merged[merged.count - 1]
+            if span.lowerBound <= last.upperBound + 0.15 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, span.upperBound)
+            } else {
+                merged.append(span)
+            }
+        }
+        return merged
+    }
+
+    /// Returns the audio-clock destination to jump to when `time` enters a peer-muted silenced gap,
+    /// or `nil` when `time` is in audible audio.
+    static func redactedGapJumpTarget(
+        at time: Double,
+        spans: [ClosedRange<Double>],
+        duration: Double
+    ) -> Double? {
+        guard !spans.isEmpty else { return nil }
+        for span in spans {
+            if time >= span.lowerBound - 0.02 && time < span.upperBound - 0.04 {
+                return duration > 0 ? min(duration, span.upperBound) : span.upperBound
+            }
+        }
+        return nil
+    }
+
+    /// Evaluates whether playback at `time` has entered a peer-muted gap and jumps past it (or
+    /// finishes cleanly when the gap extends to the end of the recording). Returns true when a jump
+    /// or clean stop occurred.
+    @discardableResult
+    func handlePeerMutedGapTick(at time: Double) -> Bool {
+        guard let next = Self.redactedGapJumpTarget(at: time, spans: peerMutedAudioSpans, duration: duration) else {
+            return false
+        }
+        if duration > 0 && next >= duration - 0.05 {
+            stopTimer()
+            player?.pause()
+            player?.currentTime = duration
+            currentTime = duration
+            isPlaying = false
+            clearClipMetadata()
+            return true
+        }
+        player?.currentTime = next
+        currentTime = next
+        applyMixerGain(at: next)
+        return true
     }
 
     func toggleMuteSpeaker(_ speakerId: String) {
@@ -560,6 +673,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         voiceIsolationStatus = nil
         hasCachedIsolatedVoices = false
         mixerPlan = .passThrough
+        peerMutedAudioSpans = []
     }
 
     private func rebuildMixerPlan() {
@@ -794,6 +908,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             guard let self, let player = self.player, self.isPlaying else { return }
             let t = player.currentTime
             if self.handleBoundedPlaybackTick(at: t) {
+                return
+            }
+            if self.handlePeerMutedGapTick(at: t) {
                 return
             }
             self.applyMixerGain(at: t)

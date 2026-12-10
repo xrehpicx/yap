@@ -1033,6 +1033,28 @@ struct AmbientSeekStrip: View {
                         .offset(x: min(width - 1, CGFloat(clock.fraction(run.start)) * width), y: midY - Self.stripHeight / 2 - 5)
                 }
 
+                // Peer-muted silenced stretches: drawn as calm dotted gaps along the seek strip.
+                ForEach(segments.filter(\.isPeerMuted)) { seg in
+                    let x0 = CGFloat(clock.fraction(seg.start)) * width
+                    let x1 = CGFloat(clock.fraction(seg.end)) * width
+                    let spanW = max(6, x1 - x0)
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color(nsColor: .windowBackgroundColor).opacity(0.88))
+                            .frame(width: spanW, height: Self.stripHeight + 2)
+                        Path { p in
+                            p.move(to: CGPoint(x: 0.5, y: Self.stripHeight / 2 + 1))
+                            p.addLine(to: CGPoint(x: max(0.5, spanW - 0.5), y: Self.stripHeight / 2 + 1))
+                        }
+                        .stroke(
+                            ink.opacity(scheme == .dark ? 0.35 : 0.30),
+                            style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [0.01, 3.2])
+                        )
+                    }
+                    .frame(width: spanW, height: Self.stripHeight + 2)
+                    .offset(x: min(max(0, x0), max(0, width - spanW)), y: midY - Self.stripHeight / 2 - 1)
+                }
+
                 if let headX {
                     RoundedRectangle(cornerRadius: 1, style: .continuous)
                         .fill(Palette.accent)

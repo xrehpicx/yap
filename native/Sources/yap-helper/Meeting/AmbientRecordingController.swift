@@ -111,10 +111,26 @@ final class AmbientRecordingController: @unchecked Sendable {
         var lastFinalizeError: String? = nil
         /// Current progressive-finalization tier (`AmbientResourceGovernor`).
         var resourceTier: AmbientResourceTier = .balanced
+        /// Nearby peers currently self-muted from this listener's Ambient recording.
+        var activeMutedPeerNames: [String] = []
+        /// Detailed summaries of nearby peers currently self-muted (for the listener's read-only popover).
+        var activeMutedPeers: [AmbientMutedPeerSummary] = []
 
         var isCapturing: Bool {
             if case .capturingEpisode = phase { return true }
             return false
+        }
+
+        /// True when Ambient is actively listening with a live mic (not off, muted, snoozed, paused,
+        /// sleeping, or merely finalizing). Drives Bonjour `amb=1` presence advertisement.
+        var isActivelyListening: Bool {
+            guard isEnabled, !isPrivacyMuted else { return false }
+            switch phase {
+            case .idleListening, .capturingEpisode:
+                return true
+            case .off, .privacyMuted, .pausedClamshell, .pausedForManualMeeting, .sleeping, .finalizing:
+                return false
+            }
         }
 
         /// True while any sealed slice is still being transcribed, whatever the mic state.
@@ -218,6 +234,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var detectSounds: Bool = true
         /// Ephemeral in-RAM screen terms captured while this slice's speech was active.
         var ephemeralScreen: EphemeralScreenTerms? = nil
+        /// Wall-clock UNIX timestamp (seconds) corresponding to sample 0 of this slice.
+        var sliceWallClockStart: Double = Date().timeIntervalSince1970
         /// When the slice was sealed and queued (backlog diagnostics).
         var enqueuedAt: Date = Date()
     }
@@ -380,6 +398,16 @@ final class AmbientRecordingController: @unchecked Sendable {
     var auxEmbeddingsOverride: ((SealedAudioSlice, MeetingTranscriptDocument) -> [String: [Float]])?
     /// Test seam: observes worker terminations with a reason (`drained`, `quit`, `forget`, …).
     var onWorkerTerminated: ((String) -> Void)?
+    /// Test seam: supplies the listener's own voiceprint centroid (defaults to `SpeakerVoiceprintStore`).
+    var selfVoiceprintOverride: (() -> [Float]?)?
+    /// Test seam: supplies locally enrolled voiceprint entries (defaults to `SpeakerVoiceprintStore.load`).
+    var enrolledVoiceprintsOverride: (() -> [SpeakerVoiceprintStore.Entry])?
+    /// Active nearby peers who muted themselves from this Mac's Ambient recording.
+    let mutedPeerRegistry: AmbientMutedPeerRegistry
+    var activeMutedPeerNames: [String] { mutedPeerRegistry.activeMutedPeerNames() }
+    var activeMutedPeers: [AmbientMutedPeerSummary] { mutedPeerRegistry.activeMutedPeerSummaries() }
+    /// Fired on the main thread whenever `activeMutedPeerNames` changes.
+    var onMutedPeersChanged: (([String]) -> Void)?
 
     /// Hold-to-talk dictation / TTS state, pushed from the main thread (`setDictationOrTTSActive`)
     /// and read lock-free-ish from `workQueue` and the finalizer threads.
@@ -438,17 +466,25 @@ final class AmbientRecordingController: @unchecked Sendable {
     init(
         hardwareEnabled: Bool = true,
         finalizeQueue: DispatchQueue? = nil,
-        storage: Storage = Storage()
+        storage: Storage = Storage(),
+        mutedPeerRegistry: AmbientMutedPeerRegistry = AmbientMutedPeerRegistry()
     ) {
         self.hardwareEnabled = hardwareEnabled
         self.finalizeQueueOverride = finalizeQueue
         self.storage = storage
+        self.mutedPeerRegistry = mutedPeerRegistry
         self.ioQueue = DispatchQueue(label: "yap.ambient.audio-io", qos: .utility)
         workQueue.setSpecific(key: Self.workQueueKey, value: 1)
         router.onRouteChange = { [weak self] decision in
             self?.workQueue.async {
                 self?.handleRouteChangeLocked(decision)
             }
+        }
+        mutedPeerRegistry.onMutedPeersChanged = { [weak self] names in
+            guard let self else { return }
+            self.workQueue.async { self.publishSnapshotLocked() }
+            let cb = self.onMutedPeersChanged
+            DispatchQueue.main.async { cb?(names) }
         }
     }
 
@@ -1103,6 +1139,361 @@ final class AmbientRecordingController: @unchecked Sendable {
         return (nil, nil)
     }
 
+    // MARK: - Nearby Peer Self-Mute & Retroactive Erase
+
+    private func resolveEnrolledVoiceprints() -> [SpeakerVoiceprintStore.Entry] {
+        if let override = enrolledVoiceprintsOverride { return override() }
+        return SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
+    }
+
+    private func resolveSelfVoiceprint(from enrolled: [SpeakerVoiceprintStore.Entry]? = nil) -> [Float]? {
+        if let override = selfVoiceprintOverride { return override() }
+        let entries = enrolled ?? resolveEnrolledVoiceprints()
+        return SpeakerVoiceprintStore.selfEntry(in: entries)?.centroid
+    }
+
+    /// Processes a sanitized inbound `AmbientMuteRequest` from a nearby peer: updates the active
+    /// muted-peer registry and, when `eraseLastSeconds` is set, retroactively scrubs that peer's
+    /// recent speech from open and recent closed Ambient episodes before replying with an ack.
+    func handleAmbientMuteRequest(
+        _ request: AmbientMuteRequest,
+        sessionToken: String?,
+        listenerPeerId: String = "",
+        now: Date = Date()
+    ) async -> AmbientMuteAck {
+        let entry = mutedPeerRegistry.upsertMute(request: request, sessionToken: sessionToken, now: now)
+        var erasedCount: Int? = nil
+        if request.active, let eraseSecs = request.eraseLastSeconds, eraseSecs > 0 {
+            let emb = request.voiceprintEmbedding ?? entry?.embedding
+            let spans = mutedPeerRegistry.vadSpans(for: request.peerId, now: now)
+            erasedCount = await eraseRecentPeerSpeech(
+                peerId: request.peerId,
+                peerDisplayName: entry?.displayName ?? request.displayName,
+                embedding: emb,
+                vadSpans: spans,
+                eraseLastSeconds: eraseSecs,
+                now: now
+            )
+        }
+        return AmbientMuteAck(
+            listenerPeerId: listenerPeerId,
+            sessionToken: sessionToken ?? "",
+            active: request.active && entry != nil,
+            expiresAt: entry?.expiresAt,
+            erasedSegmentsCount: erasedCount
+        )
+    }
+
+    /// Records a fallback wall-clock VAD span for an actively muted peer without a Voice ID.
+    func handleAmbientVadSpan(
+        _ span: AmbientVadSpan,
+        clockOffsetSeconds: Double = 0,
+        now: Date = Date()
+    ) {
+        _ = mutedPeerRegistry.recordVadSpan(
+            peerId: span.peerId,
+            startWallClock: span.startWallClock,
+            endWallClock: span.endWallClock,
+            clockOffsetSeconds: clockOffsetSeconds,
+            now: now
+        )
+    }
+
+    /// Clears `.session`-scoped peer mutes when an Ambient listening session stops or rotates.
+    func clearSessionScopedMutes(forSessionToken token: String? = nil) {
+        mutedPeerRegistry.clearSessionScopedMutes(forSessionToken: token)
+    }
+
+    /// Retroactively erases a muted peer's speech turns within the trailing `eraseLastSeconds`
+    /// window (capped at 900 s = 15 min) from open episodes and recent closed Ambient episodes.
+    func eraseRecentPeerSpeech(
+        peerId: String,
+        peerDisplayName: String? = nil,
+        embedding: [Float]?,
+        vadSpans: [AmbientMutedPeer.WallClockSpan],
+        eraseLastSeconds: Double,
+        now: Date = Date()
+    ) async -> Int {
+        await withCheckedContinuation { continuation in
+            eraseRecentPeerSpeech(
+                peerId: peerId,
+                peerDisplayName: peerDisplayName,
+                embedding: embedding,
+                vadSpans: vadSpans,
+                eraseLastSeconds: eraseLastSeconds,
+                now: now
+            ) { count in
+                continuation.resume(returning: count)
+            }
+        }
+    }
+
+    func eraseRecentPeerSpeech(
+        peerId: String,
+        peerDisplayName: String? = nil,
+        embedding: [Float]?,
+        vadSpans: [AmbientMutedPeer.WallClockSpan],
+        eraseLastSeconds: Double,
+        now: Date = Date(),
+        completion: @escaping @Sendable (Int) -> Void
+    ) {
+        let clampedSeconds = min(AmbientMuteRequest.maxEraseLastSeconds, max(0, eraseLastSeconds))
+        guard clampedSeconds > 0 else {
+            completion(0)
+            return
+        }
+        let resolvedPeerName = peerDisplayName
+            ?? mutedPeerRegistry.peer(for: peerId, now: now)?.displayName
+            ?? "Nearby peer"
+        let cutoffDate = now.addingTimeInterval(-clampedSeconds)
+        let maxScanCutoff = now.addingTimeInterval(-AmbientMuteRequest.maxEraseLastSeconds)
+        let pad = AmbientMutedPeerRegistry.vadSpanPaddingSeconds
+
+        workQueue.async { [self] in
+            let storage = self.storage
+            let enrolledVoiceprints = resolveEnrolledVoiceprints()
+            let selfVoiceprint = resolveSelfVoiceprint(from: enrolledVoiceprints)
+            let targetEmbedding: [Float]? = embedding.flatMap { raw in
+                let u = SpeakerVoiceprintStore.normalize(raw)
+                return u.isEmpty ? nil : u
+            }
+
+            struct OpenUpdate {
+                let episode: EpisodeState
+                let plan: PersistPlan
+                let spans: [(start: Double, end: Double)]
+                let encryptWithVault: Bool
+            }
+
+            var totalErased = 0
+            var handledSessionIds: Set<String> = []
+            var openUpdates: [OpenUpdate] = []
+            var emptyOpenEpisodes: [EpisodeState] = []
+            var emptySessionIds: Set<String> = []
+            var updatedSessionIds: [String] = []
+
+            // 1. Scan open / in-memory episodes overlapping the trailing erase window.
+            for ep in Array(episodes.values) where !isForgotten(ep.token) && ep.endDate >= cutoffDate {
+                if let sid = ep.sessionId { handledSessionIds.insert(sid) }
+                let epCutoff = max(0, cutoffDate.timeIntervalSince(ep.createdAt))
+                let epStartWall = ep.createdAt.timeIntervalSince1970
+
+                var matchedIds: Set<String> = []
+                for (gid, cs) in ep.stitcher.canonical {
+                    if AmbientMutedPeerRegistry.matchesTargetEmbedding(
+                        speakerId: gid,
+                        isYou: cs.isYou,
+                        embedding: cs.centroid,
+                        targetEmbedding: targetEmbedding,
+                        targetDisplayName: resolvedPeerName,
+                        selfVoiceprint: selfVoiceprint,
+                        enrolledVoiceprints: enrolledVoiceprints
+                    ) {
+                        matchedIds.insert(gid)
+                    }
+                }
+                let epVadSpans: [(start: Double, end: Double)] = vadSpans.compactMap { span in
+                    let lo = max(epCutoff, (span.start - pad) - epStartWall)
+                    let hi = (span.end + pad) - epStartWall
+                    return hi > lo ? (lo, hi) : nil
+                }
+
+                let scrub = ep.stitcher.scrubSegments(
+                    matchingSpeakerIds: matchedIds,
+                    vadSpansEpisodeRelative: epVadSpans,
+                    fromEpisodeSeconds: epCutoff,
+                    mutedPeerId: peerId,
+                    mutedPeerDisplayName: resolvedPeerName
+                )
+                guard scrub.removedSegments > 0 else { continue }
+                totalErased += scrub.removedSegments
+
+                for dropped in scrub.removedSpeakerIds {
+                    ep.speakerRenames.removeValue(forKey: dropped)
+                    ep.unknownSpeakerIds.remove(dropped)
+                    ep.selfSpeakerIds.remove(dropped)
+                }
+
+                if scrub.isNowEmpty {
+                    if activeEpisode === ep {
+                        stateMachine.scrubInMemoryBuffers()
+                        stateMachine.breakEpisode()
+                        capturingStartedAt = nil
+                        activeEpisode = nil
+                        activeEpisodeIndex = nil
+                    }
+                    markForgotten(ep.token)
+                    episodes.removeValue(forKey: ep.token)
+                    emptyOpenEpisodes.append(ep)
+                    if let sid = ep.sessionId {
+                        emptySessionIds.insert(sid)
+                        if lastSealedSessionId == sid {
+                            lastSealedSessionId = nil
+                            lastSealedAt = nil
+                        }
+                    }
+                } else if let plan = persistPlanLocked(ep), let sid = ep.sessionId {
+                    openUpdates.append(OpenUpdate(
+                        episode: ep,
+                        plan: plan,
+                        spans: scrub.scrubbedSpans,
+                        encryptWithVault: plan.encryptWithVault
+                    ))
+                    updatedSessionIds.append(sid)
+                }
+            }
+
+            if !emptyOpenEpisodes.isEmpty {
+                pendingFinalizeSlices.removeAll { isForgotten($0.episodeToken) }
+                publishSnapshotLocked()
+            }
+
+            let updatedCb = onEpisodeUpdated
+            let loopsCb = onOpenLoopsUpdated
+            let cuesCb = onCuesUpdated
+            let vaultBackend = self.vaultBackend
+
+            // 2. Apply open episode I/O updates + scan recent closed episodes on ioQueue.
+            ioQueue.async { [self] in
+                var finalErased = totalErased
+                var deletedIds = emptySessionIds
+                var touchedIds = updatedSessionIds
+
+                // 2a. Delete open episodes that became completely empty.
+                for ep in emptyOpenEpisodes {
+                    releaseEpisodeIO(ep)
+                }
+                for sid in emptySessionIds {
+                    MeetingRetentionManager.permanentlyDeleteSession(id: sid, root: storage.meetingsRoot)
+                }
+
+                // 2b. Persist scrubbed open episodes (transcript + spooled audio + vault re-seal).
+                for upd in openUpdates {
+                    let io = upd.episode.io
+                    guard io.materialized, FileManager.default.fileExists(atPath: upd.plan.dir.path) else { continue }
+                    let (doc, _, _) = persistMergedIO(upd.plan, io: io)
+                    if !upd.spans.isEmpty {
+                        io.spool?.scrubSpans(upd.spans)
+                        if let spool = io.spool {
+                            if let wf = spool.waveformCache() { WaveformCache.save(wf, in: upd.plan.dir) }
+                            _ = MeetingStorageTier.writeCompactAAC(
+                                streamingFromWAVChunksIn: spool.micDirectory,
+                                mixingWith: spool.hasSystemChannel ? spool.sysDirectory : nil,
+                                to: upd.plan.dir.appendingPathComponent("audio.m4a"),
+                                gain: io.gain
+                            )
+                        } else {
+                            AmbientEpisodeArchiver.scrubArchivedAudio(in: upd.plan.dir, spans: upd.spans)
+                        }
+                    }
+                    if upd.encryptWithVault, let dek = io.vaultDEK {
+                        _ = try? AmbientVault.sealSession(
+                            in: upd.plan.dir, doc: doc, existingDEK: dek, backend: vaultBackend
+                        )
+                    }
+                }
+
+                // 2c. Scan closed Ambient sessions from the last 15 min on disk.
+                let iso = ISO8601DateFormatter()
+                let recentSessions = MeetingStore.listSessions(root: storage.meetingsRoot, activeSessionId: "")
+                    .filter { rec in
+                        rec.isAmbient
+                            && !handledSessionIds.contains(rec.id)
+                            && !deletedIds.contains(rec.id)
+                            && AmbientTimelineStore.span(of: rec).upperBound >= max(cutoffDate, maxScanCutoff)
+                    }
+
+                for rec in recentSessions {
+                    let dir = MeetingStore.sessionDirectory(id: rec.id, root: storage.meetingsRoot)
+                    let isEncrypted = AmbientVault.isSessionEncrypted(in: dir)
+
+                    let loadedDoc: MeetingTranscriptDocument?
+                    var unlockedSession: UnlockedAmbientSession? = nil
+                    if isEncrypted {
+                        guard !vaultBackend.isHardwareBacked else { continue }
+                        unlockedSession = try? AmbientVault.unlockSession(
+                            in: dir, reason: "Erase nearby muted peer speech", backend: vaultBackend
+                        )
+                        loadedDoc = unlockedSession?.doc
+                    } else {
+                        loadedDoc = MeetingStore.loadTranscript(in: dir)
+                    }
+                    guard let doc = loadedDoc else { continue }
+
+                    let docStart = iso.date(from: doc.createdAt) ?? rec.createdDate ?? now
+                    let docCutoff = max(0, cutoffDate.timeIntervalSince(docStart))
+                    let extraEmbs = isEncrypted ? [:] : MeetingStore.loadSpeakerEmbeddings(in: dir)
+
+                    let (scrubbedDoc, removed, zeroedSpans) = AmbientSliceScrubber.scrubDocumentRetroactively(
+                        doc,
+                        docStartDate: docStart,
+                        cutoffEpisodeSeconds: docCutoff,
+                        targetPeerId: peerId,
+                        targetDisplayName: resolvedPeerName,
+                        targetEmbedding: targetEmbedding,
+                        vadSpans: vadSpans,
+                        extraSpeakerEmbeddings: extraEmbs,
+                        selfVoiceprint: selfVoiceprint,
+                        enrolledVoiceprints: enrolledVoiceprints
+                    )
+                    guard removed > 0 else { continue }
+                    finalErased += removed
+
+                    let hasUnmutedTurns = scrubbedDoc.segments.contains { !$0.isPeerMuted }
+                    if !hasUnmutedTurns {
+                        MeetingRetentionManager.permanentlyDeleteSession(id: rec.id, root: storage.meetingsRoot)
+                        deletedIds.insert(rec.id)
+                        touchedIds.append(rec.id)
+                    } else {
+                        if let unlocked = unlockedSession {
+                            try? unlocked.saveUpdatedTranscript(scrubbedDoc)
+                            // Re-encrypt scrubbed audio if plaintext/decodable audio is present.
+                            if !zeroedSpans.isEmpty, let audioBytes = unlocked.decryptAudioData() {
+                                let tmpAudio = dir.appendingPathComponent("audio.m4a")
+                                try? audioBytes.write(to: tmpAudio, options: .atomic)
+                                AmbientEpisodeArchiver.scrubArchivedAudio(in: dir, spans: zeroedSpans)
+                                _ = try? AmbientVault.sealSession(in: dir, doc: scrubbedDoc, backend: vaultBackend)
+                            }
+                        } else {
+                            try? MeetingStore.saveTranscript(scrubbedDoc, in: dir)
+                            let presentIds = Set(scrubbedDoc.speakers.map(\.id))
+                            let keptEmbs = extraEmbs.filter { presentIds.contains($0.key) }
+                            if !keptEmbs.isEmpty || !extraEmbs.isEmpty {
+                                MeetingStore.saveSpeakerEmbeddings(keptEmbs, in: dir)
+                            }
+                            if !zeroedSpans.isEmpty {
+                                AmbientEpisodeArchiver.scrubArchivedAudio(in: dir, spans: zeroedSpans)
+                            }
+                        }
+                        touchedIds.append(rec.id)
+                    }
+                }
+
+                if finalErased > 0 {
+                    AmbientAgentContextBridge.clear()
+                }
+                var prunedLoops: [AmbientOpenLoop]? = nil
+                var prunedCues: [AmbientTimelineCue]? = nil
+                if !deletedIds.isEmpty {
+                    prunedLoops = AmbientOpenLoopStore.prune(sessionIds: deletedIds, since: nil, in: storage.loopsURL)
+                    prunedCues = AmbientTimelineStore.pruneCues(sessionIds: deletedIds, since: nil, in: storage.cuesURL)
+                }
+
+                Log.info("ambient: retroactive peer erase (\(Int(clampedSeconds)) s) removed \(finalErased) segment(s)")
+                let resultCount = finalErased
+                let notifyIds = Array(Set(touchedIds))
+                let loopsOut = prunedLoops
+                let cuesOut = prunedCues
+                DispatchQueue.main.async {
+                    if let loopsOut { loopsCb?(loopsOut) }
+                    if let cuesOut { cuesCb?(cuesOut) }
+                    for sid in notifyIds { updatedCb?(sid) }
+                    completion(resultCount)
+                }
+            }
+        }
+    }
+
     // MARK: - Lifecycle Internals
 
     private func startLocked() {
@@ -1294,6 +1685,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         if config.ambientAgentContext {
             ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
         }
+        mutedPeerRegistry.pruneExpired()
         // Check direct AUHAL health (every 10 s; recover only if 3 consecutive ticks = 30 s with 0 callbacks).
         if let hal = halCapture {
             let count = hal.currentCallbackCount
@@ -1648,6 +2040,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             let hi = min(relEnd - relStart, span.end - relStart)
             return hi > lo ? [lo, hi] : nil
         }
+        let sliceWallStart = slice.wallClockStart
+            ?? (ep.createdAt.timeIntervalSince1970 + relStart)
         let job = PendingSliceJob(
             episodeToken: ep.token,
             captureMode: tapCaptureStorage != nil ? .dualChannel : .singleMic,
@@ -1659,7 +2053,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             detectSounds: true,
             ephemeralScreen: (config.screenContext && !privacyMuted && hardwareEnabled)
                 ? screenCollector.snapshot()
-                : nil
+                : nil,
+            sliceWallClockStart: sliceWallStart
         )
         pendingFinalizeSlices.append(job)
         ep.pendingJobs += 1
@@ -1882,20 +2277,80 @@ final class AmbientRecordingController: @unchecked Sendable {
             MeetingVocabularyCorrector.apply(to: &sliceDoc, context: vocabContext)
         }
 
-        // Discard near-empty noise slices (< 2 words) before ever touching Meetings/.
-        let sliceWords = sliceDoc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
-        guard sliceWords >= 2 else { return .discarded(words: sliceWords) }
+        // Nearby Peer Self-Mute scrubbing: replace muted peers' turns with zero-text, zero-audio
+        // redacted placeholders (`isPeerMutedRedaction = true`), strip muted speakers from enrollment,
+        // and zero matching PCM audio spans (with 15 ms cosine fades) BEFORE stitching, saving,
+        // summarization, open-loops, cues, Vibes, or audio spooling.
+        var effectiveJob = job
+        var keepPlaceholderForOpenEpisode = false
+        let activeMutedPeers = mutedPeerRegistry.activeMutedPeers()
+        if !activeMutedPeers.isEmpty {
+            let enrolledVoiceprints = resolveEnrolledVoiceprints()
+            let selfVoiceprint = resolveSelfVoiceprint(from: enrolledVoiceprints)
+            let scrubbed = AmbientSliceScrubber.scrubSlice(
+                doc: sliceDoc,
+                primarySamples: job.slice.primarySamples,
+                secondaryMicSamples: job.slice.secondaryMicSamples,
+                sliceWallClockStart: job.sliceWallClockStart,
+                mutedPeers: activeMutedPeers,
+                selfVoiceprint: selfVoiceprint,
+                enrolledVoiceprints: enrolledVoiceprints
+            )
+            sliceDoc = scrubbed.doc
+            if scrubbed.removedSegmentCount > 0 || !scrubbed.zeroedSpans.isEmpty {
+                effectiveJob = PendingSliceJob(
+                    episodeToken: job.episodeToken,
+                    captureMode: job.captureMode,
+                    slice: job.slice.withAudio(
+                        primary: scrubbed.primarySamples,
+                        secondary: scrubbed.secondaryMicSamples
+                    ),
+                    isEpisodeStart: job.isEpisodeStart,
+                    pinOnCommit: job.pinOnCommit,
+                    excludedSpans: job.excludedSpans,
+                    emotionTagging: job.emotionTagging,
+                    detectSounds: job.detectSounds,
+                    ephemeralScreen: job.ephemeralScreen,
+                    sliceWallClockStart: job.sliceWallClockStart,
+                    enqueuedAt: job.enqueuedAt
+                )
+                Log.info("ambient: redacted \(scrubbed.removedSegmentCount) segment(s) and zeroed \(scrubbed.zeroedSpans.count) audio span(s) for nearby muted peer(s)")
+            }
+            if scrubbed.isAllSpeechMuted {
+                // Don't mint orphan solo-muted episodes! Keep redacted placeholders ONLY when an
+                // episode is already open and contains prior unmuted speech.
+                let hasRedactions = sliceDoc.segments.contains(where: \.isPeerMuted)
+                let hasOpenUnmutedEpisode: Bool = hasRedactions && workQueue.sync {
+                    guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken],
+                          ep.sessionId != nil
+                    else { return false }
+                    return ep.stitcher.committedSegments.contains { !$0.isPeerMuted }
+                }
+                guard hasOpenUnmutedEpisode else {
+                    return .discarded(words: 0)
+                }
+                keepPlaceholderForOpenEpisode = true
+            }
+        }
+
+        // Discard near-empty noise slices (< 2 unmuted words) before ever touching Meetings/,
+        // unless this slice carries a redacted placeholder belonging to an already-open episode.
+        let sliceWords = sliceDoc.segments.reduce(0) { partial, seg in
+            guard !seg.isPeerMuted else { return partial }
+            return partial + seg.text.split(whereSeparator: \.isWhitespace).count
+        }
+        guard sliceWords >= 2 || keepPlaceholderForOpenEpisode else { return .discarded(words: sliceWords) }
 
         // CAM++ second opinion for cross-slice stitching (same as long-session finalization).
-        let auxEmbeddings = computeAuxEmbeddings(for: job, sliceDoc: sliceDoc)
+        let auxEmbeddings = computeAuxEmbeddings(for: effectiveJob, sliceDoc: sliceDoc)
 
         // Only stitch + snapshot on workQueue; every disk write happens on ioQueue.
         guard let plan = workQueue.sync(execute: {
-            commitSliceLocked(job, sliceDoc: sliceDoc, auxEmbeddings: auxEmbeddings)
+            commitSliceLocked(effectiveJob, sliceDoc: sliceDoc, auxEmbeddings: auxEmbeddings)
         }) else {
             return .forgotten
         }
-        let outcome = ioQueue.sync { performCommitIO(plan, job: job) }
+        let outcome = ioQueue.sync { performCommitIO(plan, job: effectiveJob) }
         guard case .committed = outcome else { return outcome }
         // A Voice ID match that duplicates a confirmed name folds into that speaker.
         let io = plan.episode.io
@@ -1952,8 +2407,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard Self.shouldComputeAuxEmbeddings(
             embedderChoice: choice, campPlusCached: MeetingSpeakerEmbedder.isCampPlusCached, dictating: dictating)
         else { return [:] }
-        let segments = sliceDoc.segments
+        let segments = sliceDoc.segments.filter { !$0.isPeerMuted }
         let ids = sliceDoc.speakers.map(\.id)
+        guard !segments.isEmpty, !ids.isEmpty else { return [:] }
         let mic = job.slice.primarySamples
         let sys = job.slice.secondaryMicSamples ?? []
         let box = AuxEmbeddingBox()
@@ -2259,7 +2715,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
             if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
         }
-        for i in doc.segments.indices {
+        for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
         if plan.encryptWithVault {
@@ -2839,7 +3295,9 @@ final class AmbientRecordingController: @unchecked Sendable {
             lastSealedSessionId: lastSealedSessionId,
             lastSealedAt: lastSealedAt,
             lastFinalizeError: lastFinalizeError,
-            resourceTier: currentTier
+            resourceTier: currentTier,
+            activeMutedPeerNames: mutedPeerRegistry.activeMutedPeerNames(),
+            activeMutedPeers: mutedPeerRegistry.activeMutedPeerSummaries()
         )
         guard snap != lastPublished else { return }
         lastPublished = snap

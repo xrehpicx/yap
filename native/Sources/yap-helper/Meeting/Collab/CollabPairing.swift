@@ -146,6 +146,11 @@ actor CollabSecureChannel {
         return try CollabMessage.decode(frame.payload)
     }
 
+    /// Tightens (or raises, up to `maxFramePayload`) the frame reader cap for this channel.
+    func setMaxPayload(_ cap: Int) {
+        reader.maxPayload = min(CollabProtocolConstants.maxFramePayload, max(64, cap))
+    }
+
     func close() {
         guard !isClosed else { return }
         isClosed = true

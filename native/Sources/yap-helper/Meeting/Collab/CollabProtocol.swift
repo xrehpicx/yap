@@ -17,6 +17,8 @@ enum CollabProtocolConstants {
     static let prologue = Data("yap-collab-v1".utf8)
     /// Hard cap on one transport frame's payload, checked before any buffer is allocated.
     static let maxFramePayload = 8 * 1024 * 1024
+    /// Tight payload cap for zero-pairing-barrier ambient privacy control frames (16 KB).
+    static let maxAmbientPrivacyPayload = 16 * 1024
     /// Noise caps handshake messages at 65535 bytes.
     static let maxHandshakeMessage = 65_535
     /// How long a peer has to finish the Noise handshake before the socket is dropped.
@@ -796,6 +798,8 @@ enum CollabIntent: String, Codable, Sendable {
     case joinRoom
     /// Background delivery of a finished room's final package (7-day catch-up).
     case catchUp
+    /// Zero-pairing-barrier one-way privacy signal (self-mute / erase / VAD span) to a nearby Ambient listener.
+    case ambientPrivacy
 }
 
 /// Sent by both sides right after the handshake. `channelSignature` is an Ed25519 signature over
@@ -877,6 +881,179 @@ struct CollabCatchUpRequest: Codable, Equatable, Sendable {
     var fromSessionSeconds: Double
 }
 
+// MARK: - Nearby Ambient Presence & Self-Mute Messages
+
+enum AmbientMuteScope: String, Codable, Equatable, CaseIterable, Sendable {
+    case session
+    case oneHour
+    case today
+    case always
+
+    /// Resolves the concrete expiry date for this scope relative to `now`.
+    func resolvedExpiry(requested: Date?, now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        switch self {
+        case .session, .always:
+            return nil
+        case .oneHour:
+            let cap = now.addingTimeInterval(3600)
+            if let requested, requested > now { return min(requested, cap) }
+            return cap
+        case .today:
+            let nextDay = calendar.nextDate(
+                after: now,
+                matching: DateComponents(hour: 0, minute: 0, second: 0),
+                matchingPolicy: .nextTime
+            ) ?? now.addingTimeInterval(24 * 3600)
+            if let requested, requested > now { return min(requested, nextDay) }
+            return nextDay
+        }
+    }
+}
+
+/// One-way self-mute / recent-erase request sent from a nearby Yapper to an Ambient listener.
+/// Strictly privacy-reducing: can only suppress or erase the sender's own voiceprint/VAD spans.
+struct AmbientMuteRequest: Codable, Equatable, Sendable {
+    static let maxEmbeddingDimensions = 512
+    static let maxEraseLastSeconds: Double = 900.0 // 15 min hard cap
+    static let maxPeerIdLength = 80
+
+    var peerId: String
+    var displayName: String
+    var active: Bool
+    var scope: AmbientMuteScope
+    var expiresAt: Date?
+    var voiceprintEmbedding: [Float]?
+    var voiceprintDim: Int?
+    var eraseLastSeconds: Double?
+
+    init(
+        peerId: String,
+        displayName: String,
+        active: Bool,
+        scope: AmbientMuteScope = .session,
+        expiresAt: Date? = nil,
+        voiceprintEmbedding: [Float]? = nil,
+        voiceprintDim: Int? = nil,
+        eraseLastSeconds: Double? = nil
+    ) {
+        self.peerId = peerId
+        self.displayName = displayName
+        self.active = active
+        self.scope = scope
+        self.expiresAt = expiresAt
+        self.voiceprintEmbedding = voiceprintEmbedding
+        self.voiceprintDim = voiceprintDim
+        self.eraseLastSeconds = eraseLastSeconds
+    }
+
+    /// Validates, caps, and normalizes an untrusted peer payload. Binds `peerId` to
+    /// `authenticatedPeerId` (when supplied) so a peer can never spoof another peer's mute state.
+    func sanitized(authenticatedPeerId: String? = nil, now: Date = Date()) -> AmbientMuteRequest? {
+        let resolvedPeerId = (authenticatedPeerId ?? peerId).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedPeerId.isEmpty, resolvedPeerId.count <= Self.maxPeerIdLength else { return nil }
+
+        let cleanName = CollabNames.sanitize(displayName)
+        let finalName = cleanName.isEmpty ? "Nearby Mac" : cleanName
+
+        var cleanEmbedding: [Float]? = nil
+        var cleanDim: Int? = nil
+        if let rawEmbedding = voiceprintEmbedding {
+            guard !rawEmbedding.isEmpty,
+                  rawEmbedding.count <= Self.maxEmbeddingDimensions,
+                  rawEmbedding.allSatisfy(\.isFinite)
+            else { return nil }
+            if let declaredDim = voiceprintDim, declaredDim != rawEmbedding.count {
+                return nil
+            }
+            let normalized = SpeakerVoiceprintStore.normalize(rawEmbedding)
+            guard !normalized.isEmpty else { return nil }
+            cleanEmbedding = normalized
+            cleanDim = normalized.count
+        } else if let declaredDim = voiceprintDim, declaredDim != 0 {
+            return nil
+        }
+
+        var cleanErase: Double? = nil
+        if let rawErase = eraseLastSeconds {
+            guard rawErase.isFinite, rawErase >= 0 else { return nil }
+            if rawErase > 0 {
+                cleanErase = min(Self.maxEraseLastSeconds, rawErase)
+            }
+        }
+
+        let resolvedExpiry = active ? scope.resolvedExpiry(requested: expiresAt, now: now) : nil
+        return AmbientMuteRequest(
+            peerId: resolvedPeerId,
+            displayName: finalName,
+            active: active,
+            scope: scope,
+            expiresAt: resolvedExpiry,
+            voiceprintEmbedding: cleanEmbedding,
+            voiceprintDim: cleanDim,
+            eraseLastSeconds: cleanErase
+        )
+    }
+}
+
+/// Listener acknowledgment confirming active mute state and optional retroactive erase count.
+struct AmbientMuteAck: Codable, Equatable, Sendable {
+    var listenerPeerId: String
+    var sessionToken: String
+    var active: Bool
+    var expiresAt: Date?
+    var erasedSegmentsCount: Int?
+
+    init(
+        listenerPeerId: String,
+        sessionToken: String,
+        active: Bool,
+        expiresAt: Date? = nil,
+        erasedSegmentsCount: Int? = nil
+    ) {
+        self.listenerPeerId = listenerPeerId
+        self.sessionToken = sessionToken
+        self.active = active
+        self.expiresAt = expiresAt
+        self.erasedSegmentsCount = erasedSegmentsCount
+    }
+}
+
+/// Real-time speech window fallback sent by a muted peer that has not enrolled a Voice ID yet.
+struct AmbientVadSpan: Codable, Equatable, Sendable {
+    static let maxDurationSeconds: Double = 60.0
+    static let maxClockSkewWindowSeconds: Double = 900.0
+    static let maxPeerIdLength = 80
+
+    var peerId: String
+    var startWallClock: Double
+    var endWallClock: Double
+
+    init(peerId: String, startWallClock: Double, endWallClock: Double) {
+        self.peerId = peerId
+        self.startWallClock = startWallClock
+        self.endWallClock = endWallClock
+    }
+
+    /// Validates bounds, applies `clockOffsetSeconds` (`t_listener = t_peer + offset`), and binds
+    /// `peerId` to the authenticated channel peer.
+    func sanitized(
+        authenticatedPeerId: String? = nil,
+        clockOffsetSeconds: Double = 0,
+        nowWallClock: Double = Date().timeIntervalSince1970
+    ) -> AmbientVadSpan? {
+        let resolvedPeerId = (authenticatedPeerId ?? peerId).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedPeerId.isEmpty, resolvedPeerId.count <= Self.maxPeerIdLength else { return nil }
+        guard startWallClock.isFinite, endWallClock.isFinite, clockOffsetSeconds.isFinite else { return nil }
+        guard endWallClock >= startWallClock else { return nil }
+        let shiftedStart = startWallClock + clockOffsetSeconds
+        let shiftedEnd = min(endWallClock + clockOffsetSeconds, shiftedStart + Self.maxDurationSeconds)
+        guard abs(nowWallClock - shiftedEnd) <= Self.maxClockSkewWindowSeconds,
+              abs(nowWallClock - shiftedStart) <= Self.maxClockSkewWindowSeconds + Self.maxDurationSeconds
+        else { return nil }
+        return AmbientVadSpan(peerId: resolvedPeerId, startWallClock: shiftedStart, endWallClock: shiftedEnd)
+    }
+}
+
 /// Every encrypted control message. JSON-encoded inside `CollabFrameType.control` frames.
 enum CollabMessage: Codable, Equatable, Sendable {
     case hello(CollabHello)
@@ -896,6 +1073,9 @@ enum CollabMessage: Codable, Equatable, Sendable {
     case caption(CollabLiveCaption)
     case mergeRequest(CollabMergeRequest)
     case catchUpRequest(CollabCatchUpRequest)
+    case ambientMuteRequest(AmbientMuteRequest)
+    case ambientMuteAck(AmbientMuteAck)
+    case ambientVadSpan(AmbientVadSpan)
     case bye(reason: String?)
     /// Live room traffic (Phase 3).
     case room(CollabRoomMessage)
@@ -918,6 +1098,9 @@ enum CollabMessage: Codable, Equatable, Sendable {
         case .caption: return "caption"
         case .mergeRequest: return "mergeRequest"
         case .catchUpRequest: return "catchUpRequest"
+        case .ambientMuteRequest: return "ambientMuteRequest"
+        case .ambientMuteAck: return "ambientMuteAck"
+        case .ambientVadSpan: return "ambientVadSpan"
         case .bye: return "bye"
         case .room(let m): return "room.\(m.kind)"
         }

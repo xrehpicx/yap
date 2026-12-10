@@ -60,7 +60,10 @@ enum AmbientTitlePolicy {
     }
 
     static func wordCount(of doc: MeetingTranscriptDocument) -> Int {
-        doc.segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+        doc.segments.reduce(0) { partial, seg in
+            guard !seg.isPeerMuted else { return partial }
+            return partial + seg.text.split(whereSeparator: \.isWhitespace).count
+        }
     }
 }
 
@@ -186,6 +189,7 @@ enum MeetingTitleGenerator {
     ) -> String? {
         let cleanNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         let lines: [String] = doc.segments.compactMap { seg in
+            guard !seg.isPeerMuted else { return nil }
             let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
             let label = doc.resolvedLabel(for: seg.speakerId)
@@ -194,7 +198,8 @@ enum MeetingTitleGenerator {
 
         let notesWords = cleanNotes.split(whereSeparator: \.isWhitespace).count
         let transcriptWords = doc.segments.reduce(0) { partial, seg in
-            partial + seg.text.split(whereSeparator: \.isWhitespace).count
+            guard !seg.isPeerMuted else { return partial }
+            return partial + seg.text.split(whereSeparator: \.isWhitespace).count
         }
         guard (notesWords + transcriptWords) >= minimumWordsForTitle else {
             return nil

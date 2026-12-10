@@ -1030,21 +1030,39 @@ struct AmbientTimelineView: View {
         }
     }
 
-    // MARK: Header · right (actions, or search once opened)
+    // MARK: Header · right (actions or search in row 1, muted-peer chip in row 2)
+
+    private var effectiveMutedPeerSummaries: [AmbientMutedPeerSummary] {
+        if !store.activeAmbientMutedPeerSummaries.isEmpty {
+            return store.activeAmbientMutedPeerSummaries
+        }
+        if !snap.activeMutedPeers.isEmpty {
+            return snap.activeMutedPeers
+        }
+        let names = !store.activeAmbientMutedPeers.isEmpty ? store.activeAmbientMutedPeers : snap.activeMutedPeerNames
+        return names.map { name in
+            AmbientMutedPeerSummary(id: name.lowercased(), displayName: name, since: Date(), scope: .session)
+        }
+    }
 
     @ViewBuilder
     private var rightSlot: some View {
-        Group {
-            if searchOpen {
-                searchField
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    actions(compact: false)
-                    actions(compact: true)
+        VStack(alignment: .trailing, spacing: 5) {
+            Group {
+                if searchOpen {
+                    searchField
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        actions(compact: false)
+                        actions(compact: true)
+                    }
                 }
             }
+            .frame(height: 20)
+
+            AmbientMutedPeersHeaderChip(peers: effectiveMutedPeerSummaries)
+                .frame(height: 17)
         }
-        .frame(height: 20)
     }
 
     private func actions(compact: Bool) -> some View {
@@ -1575,6 +1593,9 @@ struct AmbientTimelineView: View {
             } else {
                 Text(" · \(m.record.wordCount) words")
             }
+            if let mutedSuffix = Self.mutedPeersMetaSuffix(for: doc) {
+                Text(" · \(mutedSuffix)")
+            }
             if !glyphs.isEmpty {
                 HStack(spacing: 5) {
                     ForEach(glyphs, id: \.symbol) { glyph in
@@ -1591,6 +1612,21 @@ struct AmbientTimelineView: View {
         .foregroundStyle(.tertiary)
         .lineLimit(1)
         .fixedSize()
+    }
+
+    /// Quiet meta-line suffix when one or more nearby peers self-muted during this moment.
+    private static func mutedPeersMetaSuffix(for doc: MeetingTranscriptDocument?) -> String? {
+        guard let doc else { return nil }
+        var seen = Set<String>()
+        var names: [String] = []
+        for seg in doc.segments where seg.isPeerMuted {
+            let trimmed = seg.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = trimmed.isEmpty ? doc.resolvedLabel(for: seg.speakerId) : trimmed
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            names.append(name)
+        }
+        guard !names.isEmpty else { return nil }
+        return names.count == 1 ? "\(names[0]) muted" : "\(names.count) muted"
     }
 
     /// Up to three distinct sounds heard in the moment, longest-running first.
