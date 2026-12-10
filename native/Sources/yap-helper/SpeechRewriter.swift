@@ -137,6 +137,16 @@ actor SpeechRewriter {
     /// True when some local engine can run (bundled `yap-mlx` or Homebrew `llama-server`).
     static var isEngineAvailable: Bool { currentBackend != nil }
 
+    /// True when the active local model weights are already cached on disk (so starting the engine
+    /// won't trigger a surprise background download).
+    static var isModelCachedOnDisk: Bool {
+        guard let backend = currentBackend else { return false }
+        switch backend {
+        case .mlx(let model, _): return LocalLLMPaths.isCached(model)
+        case .llamaServer: return isGGUFCached
+        }
+    }
+
     static var isLlamaServerInstalled: Bool { locateLlamaServer() != nil }
 
     static var isMLXHelperAvailable: Bool { LocalLLMPaths.mlxBinary() != nil }
@@ -390,6 +400,106 @@ actor SpeechRewriter {
         let words = line.split(whereSeparator: \.isWhitespace)
         guard !line.isEmpty, words.count <= 18, line.count <= 140 else { return nil }
         return line.prefix(1).uppercased() + line.dropFirst()
+    }
+
+    /// Result of Stage 2 local LLM verification for whether a later conversation resolved an open loop.
+    struct OpenLoopCompletionVerdict: Equatable, Sendable {
+        let done: Bool
+        let confidence: Double
+        let evidence: String?
+    }
+
+    static let openLoopCompletionMaxTokens = 96
+
+    /// Checks whether a later transcript excerpt explicitly confirms an open loop was completed/resolved.
+    /// Fails closed (`nil`) when the local engine is unavailable, slow, or returns malformed JSON.
+    func confirmOpenLoopCompletion(
+        loopText: String,
+        withSpeaker: String?,
+        sessionTitle: String,
+        excerptTurns: [String],
+        allowStartingEngine: Bool = false,
+        timeoutSeconds: Double = 5.0
+    ) async -> OpenLoopCompletionVerdict? {
+        let cleanLoop = loopText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLoop.isEmpty, !excerptTurns.isEmpty else { return nil }
+        if !isRunning {
+            guard allowStartingEngine, Self.isModelCachedOnDisk, await ensureReady(maxWaitSeconds: 20) else { return nil }
+        }
+        let messages = Self.openLoopCompletionMessages(
+            loopText: cleanLoop, withSpeaker: withSpeaker, sessionTitle: sessionTitle, excerptTurns: excerptTurns)
+        guard let raw = await complete(
+            messages: messages,
+            maxTokens: Self.openLoopCompletionMaxTokens,
+            temperature: 0.0,
+            timeoutSeconds: timeoutSeconds,
+            priority: "background"
+        ) else { return nil }
+        return Self.parseOpenLoopCompletionVerdict(raw)
+    }
+
+    static func openLoopCompletionMessages(
+        loopText: String,
+        withSpeaker: String?,
+        sessionTitle: String,
+        excerptTurns: [String]
+    ) -> [[String: String]] {
+        let system =
+            "You judge whether a later conversation explicitly confirms that an earlier open loop (action item) has been completed or resolved. "
+            + "Return ONLY a single strict JSON object: {\"done\": true|false, \"confidence\": 0.0-1.0, \"evidence\": \"short quote <= 80 chars\"}. "
+            + "Set done=true ONLY when the later conversation clearly states the task was already finished, handled, sent, checked, booked, paid, merged, or resolved. "
+            + "Set done=false if the task is merely mentioned again, still pending, planned for later, negated (e.g. haven't/didn't/not yet), or unrelated. "
+            + "Output ONLY valid JSON with no markdown or extra text."
+        var user = "Open loop: \(String(loopText.prefix(240)))\n"
+        if let speaker = withSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+            user += "With: \(String(speaker.prefix(80)))\n"
+        }
+        let title = sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            user += "Later conversation: \(String(title.prefix(120)))\n"
+        }
+        let turns = excerptTurns
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .prefix(4)
+            .map { String($0.prefix(280)) }
+        user += "Later turns:\n" + turns.map { "- \($0)" }.joined(separator: "\n")
+        return [
+            ["role": "system", "content": system],
+            ["role": "user", "content": user],
+        ]
+    }
+
+    private struct RawOpenLoopCompletionVerdict: Decodable {
+        let done: Bool
+        let confidence: Double
+        let evidence: String?
+    }
+
+    /// Parses the strict JSON verdict from the local LLM, tolerating surrounding whitespace or
+    /// code fences if emitted. Rejects missing fields, wrong types, or out-of-range confidence.
+    static func parseOpenLoopCompletionVerdict(_ raw: String) -> OpenLoopCompletionVerdict? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = trimmed.firstIndex(of: "{"),
+              let end = trimmed.lastIndex(of: "}"),
+              start <= end
+        else { return nil }
+        let slice = String(trimmed[start...end])
+        guard let data = slice.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(RawOpenLoopCompletionVerdict.self, from: data)
+        else { return nil }
+
+        let confidence = decoded.confidence
+        guard confidence.isFinite, confidence >= 0.0, confidence <= 1.0 else { return nil }
+
+        let rawEvidence = decoded.evidence?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”"))
+        let evidence: String? = rawEvidence.flatMap { text in
+            guard !text.isEmpty else { return nil }
+            return text.count > 80 ? String(text.prefix(79)).trimmingCharacters(in: .whitespaces) + "…" : text
+        }
+        return OpenLoopCompletionVerdict(done: decoded.done, confidence: confidence, evidence: evidence)
     }
 
     /// Splits longer clipboard text into natural paragraph/section chunks (~550 chars target, ~900 chars max)

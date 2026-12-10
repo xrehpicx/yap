@@ -42,12 +42,27 @@ extension HookEvent {
         ]
         if let summary = loop.contextSummary { data["contextSummary"] = .string(summary) }
         if let original = loop.originalText { data["originalText"] = .string(original) }
+        if let completionSource = loop.completionSource { data["completionSource"] = .string(completionSource.rawValue) }
+        if let suggestedDoneAt = loop.suggestedDoneAt { data["suggestedDoneAt"] = .string(suggestedDoneAt) }
+        if let suggestedDoneSessionId = loop.suggestedDoneSessionId {
+            data["suggestedDoneSessionId"] = .string(suggestedDoneSessionId)
+        }
+        if let suggestedDoneTs = loop.suggestedDoneTimestampSeconds {
+            data["suggestedDoneTimestampSeconds"] = .double(suggestedDoneTs)
+        }
+        if let suggestedDoneQuote = loop.suggestedDoneQuote {
+            data["suggestedDoneQuote"] = .string(suggestedDoneQuote)
+        }
         if let lines = loop.contextLines, !lines.isEmpty {
             data["contextLines"] = .array(lines.prefix(8).map {
                 .object(["speaker": .string($0.speaker), "text": .string($0.text), "isMatch": .bool($0.isMatch)])
             })
         }
         let speaker = loop.withSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ambientKeys: Set<String> = source == .ambient ? ["contextLines"] : []
+        if source == .ambient, loop.suggestedDoneQuote != nil {
+            ambientKeys.insert("suggestedDoneQuote")
+        }
         return HookEvent(
             type: .openLoopChanged, depth: depth, data: data,
             context: HookFilterContext(
@@ -55,7 +70,7 @@ extension HookEvent {
                 isUnsure: speaker.map { $0.hasSuffix("?") } ?? false, source: source, localHour: localHour(now)),
             meetingId: loop.sessionId, meetingDirectory: dir,
             coalesceKey: "\(change.rawValue):\(loop.id)",
-            ambientTextKeys: source == .ambient ? ["contextLines"] : [])
+            ambientTextKeys: ambientKeys)
     }
 
     /// `ambient.alert` for a room sound or name call. The snippet of what was said only reaches
