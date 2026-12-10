@@ -254,10 +254,44 @@ enum CoverArtDirector {
         return CoverColorPalette.RGBColor(r: 0.14, g: 0.36, b: 0.84)
     }
 
-    // MARK: - 14 Diverse Full-Bleed Dark Fallback Motifs (Zero Beige / Zero Slabs / Zero Humans)
+    // MARK: - 10 Spotify-Grounded Non-Human Dark Aesthetic Systems (Fable 5.2)
+
+    enum SpotifyAesthetic: String, CaseIterable, Codable, Sendable {
+        case obsidianKintsugi = "obsidian-kintsugi"
+        case solarizedHeatHaze = "solarized-heat-haze"
+        case liquidChromeCurrents = "liquid-chrome-currents"
+        case nocturnalSodiumGlass = "nocturnal-sodium-glass"
+        case bioluminescentMarsh = "bioluminescent-marsh"
+        case lunarEclipseChrome = "lunar-eclipse-chrome"
+        case venetianClayDarkroom = "venetian-clay-darkroom"
+        case velvetCrimsonLacquer = "velvet-crimson-lacquer"
+        case melodicBlueTide = "melodic-blue-tide"
+        case silverHalideNoir = "silver-halide-noir"
+
+        var displayName: String {
+            switch self {
+            case .obsidianKintsugi: return "Obsidian Kintsugi"
+            case .solarizedHeatHaze: return "Solarized Heat Haze"
+            case .liquidChromeCurrents: return "Liquid Chrome Currents"
+            case .nocturnalSodiumGlass: return "Nocturnal Sodium Glass"
+            case .bioluminescentMarsh: return "Bioluminescent Marsh"
+            case .lunarEclipseChrome: return "Lunar Eclipse Chrome"
+            case .venetianClayDarkroom: return "Venetian Clay Darkroom"
+            case .velvetCrimsonLacquer: return "Velvet Crimson Lacquer"
+            case .melodicBlueTide: return "Melodic Blue Tide"
+            case .silverHalideNoir: return "Silver-Halide Noir Monolith"
+            }
+        }
+
+        /// Lower chroma floor for monochrome silver-halide photography.
+        var qaMinimumChromaFraction: Double {
+            self == .silverHalideNoir ? 0.02 : CoverImageQA.defaultMinimumChromaFraction
+        }
+    }
 
     struct MotifTemplate: Sendable {
-        let key: String
+        let aesthetic: SpotifyAesthetic
+        var key: String { aesthetic.rawValue }
         let subject: String
         let denseSubject: String
         let palette: [String]
@@ -266,155 +300,150 @@ enum CoverArtDirector {
         let lineTemplate: String
     }
 
+    /// All 10 Spotify-grounded dark aesthetics verified on FLUX.2-Klein-4B (512×512, 2 steps).
     static let motifCatalog: [MotifTemplate] = [
         MotifTemplate(
-            key: "optical-lenses",
-            subject: "overlapping sapphire-blue and cyan glass camera lens elements with concentric rings and bright caustic arcs",
-            denseSubject: "a deep dense stack of overlapping sapphire-blue and cyan optical glass lenses with intricate concentric caustic arcs",
-            palette: ["sapphire", "cyan", "warm amber"],
-            hue: 216,
-            keywords: ["visibility", "see", "view", "ui", "ux", "focus", "lens", "search", "inspect", "clarity", "preview", "camera", "display"],
-            lineTemplate: "A crisp look through layered glass into what matters."
-        ),
-        MotifTemplate(
-            key: "tape-reels-haze",
-            subject: "brushed brass magnetic tape reels and glowing amber VU meter glass on a dark console through thick haze",
-            denseSubject: "dense racks of brushed brass tape reels, glowing ember VU needles and warm copper switches in thick midnight haze",
-            palette: ["ember orange", "burnt crimson", "brushed brass"],
-            hue: 20,
-            keywords: ["demo", "script", "rehearse", "audio", "voice", "mic", "record", "podcast", "music", "sound", "broadcast", "pitch", "live"],
-            lineTemplate: "Warm tungsten haze and live rehearsal energy."
-        ),
-        MotifTemplate(
-            key: "obsidian-circuitry",
-            subject: "luminous traces of deep emerald green and molten gold light flowing like circuitry through etched ridges of wet volcanic obsidian",
-            denseSubject: "an intricate dense network of glowing emerald and molten gold light traces threading across wet dark volcanic obsidian ridges",
-            palette: ["deep emerald", "molten gold", "jade"],
-            hue: 146,
-            keywords: ["model", "architecture", "security", "backend", "infra", "database", "system", "engine", "chip", "swift", "mlx", "code", "performance", "debug", "api", "memory"],
-            lineTemplate: "Fine luminous structure etched into dark volcanic stone."
-        ),
-        MotifTemplate(
-            key: "translucent-layers",
-            subject: "overlapping translucent sheets of coloured tracing paper and acetate glowing like stained glass with diagonal shadow edges",
-            denseSubject: "many richly layered overlapping translucent sheets of coral, teal and saffron acetate glowing like dark stained glass",
-            palette: ["coral", "teal", "saffron"],
-            hue: 10,
-            keywords: ["notes", "update", "doc", "docs", "write", "plan", "roadmap", "release", "launch", "shipping", "product", "design", "layout", "spec", "draft"],
-            lineTemplate: "Layered notes catching one sharp afternoon beam."
-        ),
-        MotifTemplate(
-            key: "wet-glass-bokeh",
-            subject: "rain-covered dark glass filled with large glowing out-of-focus neon bokeh orbs and catching water droplets",
-            denseSubject: "rain-streaked dark window glass packed edge to edge with vivid glowing magenta, cobalt and gold neon bokeh orbs",
-            palette: ["hot magenta", "cobalt blue", "warm gold"],
-            hue: 322,
-            keywords: ["social", "party", "cosplay", "dinner", "evening", "weekend", "friends", "travel", "trip", "accent", "fun", "playful", "chat", "laugh"],
-            lineTemplate: "Warm neon glow refracted across rain-streaked glass."
-        ),
-        MotifTemplate(
-            key: "indigo-light-streaks",
-            subject: "fast razor-sharp parallel streaks of crimson and amber light racing diagonally through dark indigo smoke and smoked glass",
-            denseSubject: "dense ribbons of fast razor-sharp crimson and amber light racing through swirling dark indigo smoke and smoked glass",
-            palette: ["crimson", "amber", "deep indigo"],
-            hue: 348,
-            keywords: ["rapid", "fast", "speed", "latency", "sprint", "directive", "urgent", "intense", "deadline", "bold", "electric", "kinetic", "race"],
-            lineTemplate: "Fast, razor-sharp momentum held in calm dark composure."
-        ),
-        MotifTemplate(
-            key: "sea-glass-tide",
-            subject: "submerged bioluminescent cyan sea glass and liquid caustic ripples suspended over dark midnight basalt",
-            denseSubject: "thousands of shimmering bioluminescent cyan and cerulean ripples refracting across dark wet sea glass",
-            palette: ["bioluminescent cyan", "cerulean", "teal"],
-            hue: 190,
-            keywords: ["calm", "quiet", "reflect", "morning", "flow", "steady", "gentle", "sync", "check-in", "retro", "water", "ocean", "walk"],
-            lineTemplate: "Steady caustic ripples moving across dark midnight water."
-        ),
-        MotifTemplate(
-            key: "amethyst-caustics",
-            subject: "refracted amethyst violet and electric magenta light caustics sweeping across dark faceted smoked quartz crystal",
-            denseSubject: "dense geometric facets of dark smoked quartz radiating layered amethyst violet and magenta caustic bands",
-            palette: ["amethyst violet", "electric magenta", "cobalt"],
-            hue: 276,
-            keywords: ["strategy", "vision", "idea", "brainstorm", "creative", "brand", "story", "art", "color", "theme", "concept", "vibe"],
-            lineTemplate: "Refracted violet caustics splitting through smoked crystal."
-        ),
-        MotifTemplate(
-            key: "copper-basalt-pool",
-            subject: "concentric ripples of molten copper and warm gold light shimmering across a dark wet basalt water pool",
-            denseSubject: "layered concentric rings of glowing molten copper and ochre reflections across dark rippling volcanic basalt",
-            palette: ["molten copper", "warm ochre", "midnight cobalt"],
-            hue: 30,
-            keywords: ["finance", "budget", "pricing", "metrics", "growth", "revenue", "sales", "customer", "board", "quarterly", "cost", "billing"],
-            lineTemplate: "Warm copper light rippling steadily over dark stone."
-        ),
-        MotifTemplate(
-            key: "diffraction-prism",
-            subject: "sharp spectral diffraction bands of ultraviolet indigo, turquoise and rose light splitting inside dark optical glass",
-            denseSubject: "rich overlapping spectral diffraction fringes of indigo, turquoise and rose glowing through dark precision optics",
-            palette: ["ultraviolet indigo", "turquoise", "rose"],
-            hue: 248,
-            keywords: ["research", "eval", "experiment", "benchmark", "test", "testing", "science", "data", "analysis", "study", "compare", "ab"],
-            lineTemplate: "Clean spectral diffraction across dark optical glass."
-        ),
-        MotifTemplate(
-            key: "titanium-fins",
-            subject: "precision milled dark anodized titanium heat-sink fins glowing with grazing iridescent peacock-teal edge reflections",
-            denseSubject: "tightly spaced dark anodized titanium architectural fins catching iridescent peacock-teal and emerald rim light",
-            palette: ["peacock teal", "emerald", "deep sapphire"],
-            hue: 170,
-            keywords: ["hardware", "device", "mac", "metal", "gpu", "ane", "coreml", "build", "compile", "deploy", "ops", "pipeline", "tool"],
-            lineTemplate: "Precision dark metal ridges lit along a crisp teal edge."
-        ),
-        MotifTemplate(
-            key: "stained-water-glass",
-            subject: "rippled midnight water catching luminous reflections of marigold gold, cobalt blue and vermilion stained glass",
-            denseSubject: "richly tiled ripples of marigold gold, cobalt and vermilion stained-glass reflections filling dark water",
-            palette: ["marigold gold", "cobalt blue", "vermilion"],
+            aesthetic: .obsidianKintsugi,
+            subject: "fractured matte black volcanic basalt and folded obsidian slabs inlaid with luminous brushed molten gold kintsugi seams, razor-sharp metallic specular highlights against deep pitch-black crevices",
+            denseSubject: "densely fractured matte black volcanic basalt and layered obsidian monoliths veined with glowing brushed 24k molten gold seams across deep dark crevices",
+            palette: ["molten gold", "champagne amber", "deep obsidian"],
             hue: 46,
-            keywords: ["culture", "community", "hiring", "onboarding", "welcome", "collab", "workshop", "celebrate", "all-hands", "showcase"],
-            lineTemplate: "Warm stained-glass colour shimmering across dark water."
+            keywords: ["strategy", "board", "finance", "budget", "pricing", "revenue", "sales", "leadership", "executive", "quarterly", "billing", "high-stakes", "anchor", "steady strategist"],
+            lineTemplate: "Fractured volcanic stone anchored by molten gold seams."
         ),
         MotifTemplate(
-            key: "aurora-quartz",
-            subject: "luminous curtains of electric jade and deep teal refraction suspended inside dark frosted smoky quartz",
-            denseSubject: "layered ribbons of electric jade, teal and violet aurora light refracting deep inside dark mineral quartz",
-            palette: ["electric jade", "deep teal", "violet"],
-            hue: 132,
-            keywords: ["health", "sleep", "habit", "journal", "personal", "mind", "focus", "clarity", "fresh", "reset", "ambient"],
-            lineTemplate: "Quiet jade light suspended inside dark frosted quartz."
+            aesthetic: .solarizedHeatHaze,
+            subject: "abstract solarized scorching cadmium amber, burnt tangerine, and glowing golden heat haze sweeping diagonally across charred carbon-black shadows with painterly kinetic motion blur",
+            denseSubject: "dense swirling waves of scorching cadmium amber, burnt vermilion and molten gold heat haze radiating across charred carbon-black shadows",
+            palette: ["cadmium amber", "scorched vermilion", "solar gold"],
+            hue: 24,
+            keywords: ["launch", "sprint", "release", "kickoff", "brainstorm", "hackathon", "growth", "shipping", "momentum", "upbeat", "excited", "catalyst", "passionate driver"],
+            lineTemplate: "Scorching cadmium heat haze moving through dark carbon."
         ),
         MotifTemplate(
-            key: "ferrofluid-ridges",
-            subject: "macro magnetic ferrofluid peaks gleaming with deep plum, electric fuchsia and burnt amber grazing light",
-            denseSubject: "dense sculptural ridges of glossy dark ferrofluid catching electric fuchsia and warm amber edge highlights",
-            palette: ["deep plum", "electric fuchsia", "burnt amber"],
-            hue: 304,
-            keywords: ["ai", "agent", "llm", "neural", "voiceprint", "diarize", "embedding", "signal", "wave", "fusion", "sync"],
-            lineTemplate: "Magnetic liquid ridges sculpted by bright fuchsia light."
+            aesthetic: .liquidChromeCurrents,
+            subject: "a mirror-polished liquid mercury sphere parting sculpted black and deep ultraviolet plum ripple ridges, glowing magenta and molten amber refraction along the curved metallic wake",
+            denseSubject: "dense sculpted black and deep ultraviolet plum op-art wave ridges parted by mirror-polished liquid chrome with vivid magenta and amber refraction",
+            palette: ["deep ultraviolet", "iridescent magenta", "refracted amber"],
+            hue: 282,
+            keywords: ["engineering", "architecture", "mlx", "ai", "agent", "llm", "performance", "api", "debug", "swift", "code", "system", "model", "backend", "build", "rapid-fire", "rapid directive"],
+            lineTemplate: "Mirror-polished mercury parting deep ultraviolet currents."
+        ),
+        MotifTemplate(
+            aesthetic: .nocturnalSodiumGlass,
+            subject: "rain-beaded dark smoked glass at midnight, glistening water droplets in sharp focus over deeply blurred warm sodium-amber and cool steel-blue light bokeh trails with lush 35mm anamorphic halation",
+            denseSubject: "heavily rain-streaked dark smoked glass packed with layered warm sodium-tungsten and cool steel-blue anamorphic bokeh trails at midnight",
+            palette: ["steel blue", "sodium amber", "midnight slate"],
+            hue: 208,
+            keywords: ["late-night", "evening", "rain", "quiet", "reflective", "check-in", "sensitive", "cosplay", "social", "night-owl", "quiet closer", "wind-down", "midnight"],
+            lineTemplate: "Midnight rain beads catching sodium amber and steel blue."
+        ),
+        MotifTemplate(
+            aesthetic: .bioluminescentMarsh,
+            subject: "wet dark emerald fern fronds and wild marsh reeds emerging from deep petrol-teal mist, illuminated by a soft submerged golden ochre bioluminescent glow with glistening dewdrops",
+            denseSubject: "a dense canopy of wet dark emerald fern fronds and nocturnal reeds glowing with submerged golden firefly-ochre bioluminescence in deep petrol-teal mist",
+            palette: ["emerald moss", "petrol teal", "firefly ochre"],
+            hue: 162,
+            keywords: ["creative", "ideation", "mentorship", "coaching", "offsite", "culture", "walk", "nature", "outdoors", "restorative", "curious", "community", "hiring", "onboarding"],
+            lineTemplate: "Submerged ochre glow filtering through wet nocturnal fronds."
+        ),
+        MotifTemplate(
+            aesthetic: .lunarEclipseChrome,
+            subject: "a towering cratered dark slate-cobalt moon surface partially eclipsed in pitch-black space, rim-lit by a thin electric ice-cyan crescent corona and faint deep crimson horizon mist below",
+            denseSubject: "a sweeping cratered dark cobalt lunar horizon partially eclipsed in deep vacuum with bright electric ice-cyan corona arcs and deep oxblood mist",
+            palette: ["ice cyan", "lunar cobalt", "oxblood crimson"],
+            hue: 190,
+            keywords: ["roadmap", "vision", "research", "future", "explore", "visibility", "eval", "experiment", "benchmark", "socratic", "product strategy", "planning"],
+            lineTemplate: "Electric ice-cyan crescent light over cratered dark cobalt."
+        ),
+        MotifTemplate(
+            aesthetic: .venetianClayDarkroom,
+            subject: "weathered oxidized Venetian terracotta plaster and fluted burnt-sienna travertine ridges sliced by a single narrow diagonal shaft of warm low-angle golden light against deep espresso-umber shadows",
+            denseSubject: "deeply fluted weathered Venetian terracotta plaster and carved burnt-sienna mineral louvers raked by low golden light and velvety espresso shadows",
+            palette: ["oxidized terracotta", "burnt sienna", "low-sun ochre"],
+            hue: 14,
+            keywords: ["1:1", "retro", "retrospective", "customer", "interview", "story", "storyteller", "notes", "update", "doc", "docs", "coffee", "warm", "measured narrator"],
+            lineTemplate: "Low golden light raking across oxidized Venetian clay."
+        ),
+        MotifTemplate(
+            aesthetic: .velvetCrimsonLacquer,
+            subject: "deep oxblood-crimson lacquered ceramic sculptural waves inlaid with thin brushed antique brass ridges, rich jewel-toned carmine highlights emerging from pitch-black velvet shadow",
+            denseSubject: "layered deep oxblood-crimson lacquered ceramic ribbons and gleaming brushed antique brass ridges glowing out of velvety black chiaroscuro",
+            palette: ["imperial crimson", "deep carmine", "antique brass"],
+            hue: 348,
+            keywords: ["design", "brand", "critique", "prototype", "demo", "pitch", "script", "rehearse", "debate", "bold", "intense", "dynamic communicator", "ux", "ui"],
+            lineTemplate: "Jewel-toned carmine lacquer catching antique brass highlights."
+        ),
+        MotifTemplate(
+            aesthetic: .melodicBlueTide,
+            subject: "overhead atmospheric twilight dark slate-teal ocean ripples meeting a solitary weathered cedar timber jetty plank painted in muted mineral tones at a clean diagonal angle with soft dusk shimmer",
+            denseSubject: "expansive overhead twilight slate-ocean water ripples meeting dark basalt breakwater geometry with luminous dusk specular shimmer",
+            palette: ["slate ocean", "twilight blue", "weathered cedar"],
+            hue: 228,
+            keywords: ["standup", "morning", "sync", "calm", "plan", "steady", "gentle", "dawn", "dawn sprinter", "coastal", "transition", "water"],
+            lineTemplate: "Twilight slate-ocean ripples along a clean diagonal horizon."
+        ),
+        MotifTemplate(
+            aesthetic: .silverHalideNoir,
+            subject: "fractured black smoked-mirror crystal shards and fluted dark graphite stone bathed in a single slender sliver of cool silver-white moonlight, velvety carbon-black shadows and fine 35mm Tri-X grain",
+            denseSubject: "dense fractured black smoked-mirror crystal shards and monolithic ribbed graphite columns carved by razor-thin cool silver moonlight in Tri-X monochrome",
+            palette: ["moonlight silver", "graphite slate", "cool cobalt"],
+            hue: 256,
+            keywords: ["security", "postmortem", "incident", "infra", "infrastructure", "audit", "database", "deep thinker", "crisp minimalist", "minimal", "solo", "hardware", "coreml"],
+            lineTemplate: "A solitary sliver of moonlight on fractured smoked crystal."
         ),
     ]
+
+    /// Direct Voice Vibes archetype → Spotify aesthetic routing (all 14 archetypes from `aesthetics_10.md`).
+    static func aestheticForVoiceArchetype(_ title: String) -> SpotifyAesthetic? {
+        let lower = title.lowercased()
+        switch true {
+        case lower.contains("passionate driver"), lower.contains("upbeat catalyst"):
+            return .solarizedHeatHaze
+        case lower.contains("deep thinker"), lower.contains("crisp minimalist"):
+            return .silverHalideNoir
+        case lower.contains("rapid-fire builder"), lower.contains("rapid directive"):
+            return .liquidChromeCurrents
+        case lower.contains("socratic explorer"):
+            return .lunarEclipseChrome
+        case lower.contains("room anchor"), lower.contains("steady strategist"):
+            return .obsidianKintsugi
+        case lower.contains("quiet closer"), lower.contains("night-owl architect"):
+            return .nocturnalSodiumGlass
+        case lower.contains("deep storyteller"), lower.contains("measured narrator"):
+            return .venetianClayDarkroom
+        case lower.contains("dawn sprinter"):
+            return .melodicBlueTide
+        case lower.contains("dynamic communicator"):
+            return .velvetCrimsonLacquer
+        default:
+            return nil
+        }
+    }
 
     // MARK: - LLM Art Direction Prompting
 
     static func messages(for input: CoverArtInput) -> [[String: String]] {
+        let aestheticRoster = SpotifyAesthetic.allCases.map(\.displayName).joined(separator: ", ")
         let system = """
-        You are Yap's visual art director. Given metadata about a meeting, day, or voice persona, return ONLY one compact JSON object describing a dark, full-bleed, strictly non-human macro/photographic artwork.
+        You are Yap's visual art director. Given metadata about a meeting, day, or voice persona, return ONLY one compact JSON object describing a dark, full-bleed, strictly non-human tactile 35mm/macro artwork grounded in one of Yap's 10 signature dark aesthetics:
+        [\(aestheticRoster)].
 
         Schema:
         {
           "change": "repaint",
-          "subject": "one concrete inanimate object, material, or light phenomenon drawn by metaphor from the topics",
-          "light": "lighting matching local_time (05-09 dawn + warm ray, 09-12 crisp caustics, 12-17 hard diagonal afternoon sun, 17-20 dusk neon & gold, 20-24 tungsten & neon on black, 00-05 single tungsten beam in haze)",
-          "palette": ["2 or 3 vivid saturated hues, NEVER beige, grey, white, tan, or cream"],
-          "texture": "photographic treatment matching mood (calm=long exposure, focused=crisp macro, playful/social=bokeh & density, intense=high-contrast chiaroscuro, analytical=fine branching structure)",
+          "aesthetic": "one of the 10 aesthetic names above",
+          "subject": "one concrete inanimate material, optical object, or light phenomenon drawn by metaphor from the topics and chosen aesthetic",
+          "light": "low-key directional lighting matching local_time (05-09 dawn + warm ray, 09-12 crisp caustics, 12-17 narrow diagonal afternoon beam, 17-20 dusk halation & gold, 20-24 tungsten & neon on black, 00-05 single beam in haze)",
+          "palette": ["2 or 3 vivid jewel-toned hues on a dark ground, NEVER beige, grey, white, tan, or cream"],
+          "texture": "tactile analog 35mm film / macro photographic treatment matching mood",
           "line": "one short poetic editorial sentence (<=14 words) about the content for the cover popover"
         }
 
         Strict rules:
         - ZERO humans, people, faces, hands, silhouettes, figures, crowds, pedestrians, or performers.
         - NEVER use the words: "album cover", "vinyl cover", "still life", "studio", "street", "market", "room with furniture", "stage with performers", "beige", "grey", "white".
-        - Choose a subject metaphorically different from all items in "recent" and a primary palette hue at least 40 degrees away from the two most recent hues in "recent".
+        - Choose an aesthetic and subject different from all items in "recent" and a primary palette hue at least 40 degrees away from the two most recent hues in "recent".
         - For kind=="day" when previous_brief is provided: return "change": "keep" if the day's overall subject, palette, and mood have not meaningfully shifted; return "change": "repaint" (preserving the same core motif family while evolving density/light/palette) when the day has shifted.
         - Output ONLY raw valid JSON. No markdown fences, no commentary.
         """
@@ -509,7 +538,12 @@ enum CoverArtDirector {
             }
         }
 
-        let motifKey = canonicalMotifKey(from: subject)
+        let rawAesthetic = (obj["aesthetic"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchedAesthetic = SpotifyAesthetic.allCases.first { aesthetic in
+            let lower = rawAesthetic.lowercased()
+            return !lower.isEmpty && (lower == aesthetic.rawValue.lowercased() || lower == aesthetic.displayName.lowercased())
+        }
+        let motifKey = matchedAesthetic?.rawValue ?? canonicalMotifKey(from: subject)
         return CoverArtBrief(
             change: change,
             subject: subject,
@@ -523,8 +557,8 @@ enum CoverArtDirector {
     }
 
     /// Rich deterministic fallback when the local LLM isn't warm/available:
-    /// selects across 14 distinct full-bleed dark motifs while avoiding the last 6 motifs
-    /// and guaranteeing >=40° hue separation from the 2 adjacent covers.
+    /// selects across 10 Spotify-grounded dark aesthetics while avoiding the last 6 motifs
+    /// and guaranteeing >=40° adjacent hue separation.
     static func fallbackBrief(for input: CoverArtInput) -> CoverArtBrief {
         let recentMotifs = Set(input.recent.prefix(RecentCoverHistory.maxTrackedMotifs).map { $0.motif.lowercased() })
         let adjacentHues = Array(input.recent.prefix(2)).map(\.hue)
@@ -554,13 +588,25 @@ enum CoverArtDirector {
             .joined(separator: " ")
             .lowercased()
         let seedHash = Flux2PromptSanitizer.stableSeed(from: [input.kind.rawValue, input.id, input.title])
+        let preferredPersonaAesthetic = input.kind == .persona ? aestheticForVoiceArchetype(input.title) : nil
 
         func score(_ template: MotifTemplate, idx: Int) -> Double {
             var s = 0.0
+            if preferredPersonaAesthetic == template.aesthetic {
+                s += 50.0
+            }
+            // Time-of-day affinity for Ambient Day covers (per Spotify 10-aesthetic routing matrix).
+            if input.kind == .day {
+                let h = input.localHour
+                if (5..<10).contains(h) && template.aesthetic == .melodicBlueTide { s += 8.0 }
+                if (12..<17).contains(h) && template.aesthetic == .venetianClayDarkroom { s += 8.0 }
+                if (17..<22).contains(h) && template.aesthetic == .nocturnalSodiumGlass { s += 8.0 }
+                if (h >= 22 || h < 5) && template.aesthetic == .lunarEclipseChrome { s += 8.0 }
+            }
             for kw in template.keywords where context.contains(kw) {
                 s += 10.0
             }
-            // Deterministic tie-breaker so distinct titles with zero keyword hits spread across all 14 motifs.
+            // Deterministic tie-breaker so distinct titles with zero keyword hits spread across all 10 aesthetics.
             let tieHash = Flux2PromptSanitizer.stableSeed(from: [input.id, template.key, "\(idx)"])
             s += Double(tieHash % 997) / 1000.0
             return s
@@ -731,8 +777,14 @@ enum CoverImageQA {
     }
 
     static let sampleDimension = 24
+    static let defaultMinimumChromaFraction: Double = 0.08
+    /// Thin luminous contour motifs (`Obsidian Contours`) legitimately measure 4–6% chromatic pixels.
+    static let thinLineMinimumChromaFraction: Double = 0.03
 
-    static func evaluate(cgImage: CGImage) -> Result {
+    static func evaluate(
+        cgImage: CGImage,
+        minimumChromaFraction: Double = CoverImageQA.defaultMinimumChromaFraction
+    ) -> Result {
         let dim = sampleDimension
         var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
@@ -811,7 +863,7 @@ enum CoverImageQA {
         if nearWhiteFrac > 0.03 { failures.append(.nearWhite) }
         if meanL < 0.06 { failures.append(.tooDark) }
         if beigeFrac > 0.25 { failures.append(.muddyBeige) }
-        if chromaticFrac < 0.08 { failures.append(.lowChroma) }
+        if chromaticFrac < minimumChromaFraction { failures.append(.lowChroma) }
         if uniformSides >= 3 { failures.append(.nonFullBleedBorder) }
 
         return Result(
@@ -825,7 +877,10 @@ enum CoverImageQA {
         )
     }
 
-    static func evaluate(pngData: Data) -> Result? {
+    static func evaluate(
+        pngData: Data,
+        minimumChromaFraction: Double = CoverImageQA.defaultMinimumChromaFraction
+    ) -> Result? {
         guard let provider = CGDataProvider(data: pngData as CFData),
               let cgImage = CGImage(
                   pngDataProviderSource: provider,
@@ -837,12 +892,12 @@ enum CoverImageQA {
             if let nsImg = NSImage(data: pngData) {
                 var rect = CGRect(origin: .zero, size: nsImg.size)
                 if let cg = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-                    return evaluate(cgImage: cg)
+                    return evaluate(cgImage: cg, minimumChromaFraction: minimumChromaFraction)
                 }
             }
             return nil
         }
-        return evaluate(cgImage: cgImage)
+        return evaluate(cgImage: cgImage, minimumChromaFraction: minimumChromaFraction)
     }
 
     private static func isSideUniform(_ values: [Double]) -> Bool {

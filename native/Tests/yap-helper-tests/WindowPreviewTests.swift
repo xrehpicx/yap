@@ -150,6 +150,48 @@ final class WindowPreviewTests: XCTestCase {
                 }
                 store.selectedTab = .vibes
             }),
+            // Approved Home B. Horizon: 0pt added height, 214pt Horizon wash from y=0, orange data color untouched, 24x24 right titlebar trigger.
+            ("home-horizon-cover", CGSize(width: 840, height: 560), { store in
+                if let url = Self.syntheticCoverURL(name: "home-thermal-glass", palette: ["cobalt", "amber", "magenta"]) {
+                    let todayKey = HomeDayCoverEvolution.dayKey(for: Date())
+                    store.previewHomeCoverURL = url
+                    store.previewHomeCoverManifest = HomeDayCoverManifest(
+                        dayKey: todayKey,
+                        aesthetic: .thermalGlass,
+                        versions: [
+                            HomeDayCoverVersion(
+                                version: 1, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
+                                wordsThen: 240, daypart: .morning, reason: "Passed 150 words",
+                                captionLine: "240 words today. A quiet start.", updatedAt: Date().addingTimeInterval(-7200)
+                            ),
+                            HomeDayCoverVersion(
+                                version: 2, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
+                                wordsThen: 1_416, daypart: .afternoon, reason: "Passed 1,000 words",
+                                captionLine: "1,416 words today, peaking around 11 AM. Finding a clean rhythm.", updatedAt: Date()
+                            ),
+                        ],
+                        activeVersion: 2
+                    )
+                    store.refreshCachedHomeCover()
+                }
+                store.selectedTab = .home
+            }),
+            // Subtle History day chapter sleeves: quiet 22x22 cached day covers inline next to day headers, zero GPU generation.
+            ("history-day-cover", CGSize(width: 780, height: 560), { store in
+                let cal = Calendar.current
+                let now = Date()
+                let todayKey = HomeDayCoverEvolution.dayKey(for: now, calendar: cal)
+                let yesterdayKey = HomeDayCoverEvolution.dayKey(for: cal.date(byAdding: .day, value: -1, to: now) ?? now, calendar: cal)
+                if let todayURL = Self.syntheticCoverURL(name: "history-today", palette: ["cobalt", "amber", "magenta"]),
+                   let yestURL = Self.syntheticCoverURL(name: "history-yesterday", palette: ["emerald", "teal", "gold"])
+                {
+                    store.previewHistoryDayCovers = [
+                        todayKey: todayURL,
+                        yesterdayKey: yestURL,
+                    ]
+                }
+                store.selectedTab = .history
+            }),
             // Expanded drawer: action row, unified mood + sound + seek strip, turn bookmarks, margin notes.
             ("ambient-timeline-expanded", CGSize(width: 780, height: 640), { store in
                 Self.seedAmbient(

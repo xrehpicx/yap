@@ -11,7 +11,7 @@ import SwiftUI
 /// non-human framing.
 enum Flux2PromptSanitizer {
     static let nonHumanSuffix =
-        "strictly uninhabited scene, no people, no humans, no faces, no hands, no silhouettes, no figures, no text, no lettering, no watermark, no logos"
+        "full-bleed edge-to-edge dark composition, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
 
     private static let replacements: [(pattern: String, replacement: String)] = [
         (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural close-up"),
@@ -285,6 +285,12 @@ actor LocalImageGenerator {
             .appendingPathComponent("Library/Application Support/yap/vibes/covers", isDirectory: true)
     }
 
+    /// Home `B. Horizon` daily cover PNG cache (`~/Library/Application Support/yap/home/covers/`).
+    static var homeCoversDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap/home/covers", isDirectory: true)
+    }
+
     /// Required relative paths inside a valid `FLUX.2-Klein-4B-4bit` directory.
     static let requiredRelativeFiles: [String] = [
         "tokenizer/tokenizer.json",
@@ -444,6 +450,8 @@ actor LocalImageGenerator {
     // MARK: - Single-Flight & Download State
 
     private var activeProcess: Process?
+    private var activeProcessIsBackground = false
+    private var backgroundTasks: [String: Task<GeneratedImageResult, Error>] = [:]
     private var downloadProcess: Process?
     private var downloadTask: Task<Void, Error>?
     private var downloadObservers: [UUID: @Sendable (Double) -> Void] = [:]
@@ -451,6 +459,23 @@ actor LocalImageGenerator {
     private var inFlightByDestination: [String: Task<GeneratedImageResult, Error>] = [:]
     private var gpuBusy = false
     private var gpuWaiters: [CheckedContinuation<Void, Error>] = []
+
+    /// Immediately terminates any in-flight background cover `yap-mlx` render (e.g. Home/Ambient/Meeting)
+    /// when the user presses the dictation hotkey, guaranteeing 0 ms added latency to hotkey → paste.
+    @discardableResult
+    func cancelActiveBackgroundCoverRender() -> Bool {
+        var didCancel = false
+        for (_, task) in backgroundTasks {
+            task.cancel()
+            didCancel = true
+        }
+        backgroundTasks.removeAll()
+        if activeProcessIsBackground, let proc = activeProcess, proc.isRunning {
+            proc.terminate()
+            didCancel = true
+        }
+        return didCancel
+    }
 
     func isDownloading() -> Bool {
         downloadTask != nil
@@ -673,11 +698,18 @@ actor LocalImageGenerator {
                 width: width,
                 height: height,
                 steps: steps,
-                seed: resolvedSeed
+                seed: resolvedSeed,
+                isBackground: backgroundCover
             )
         }
         inFlightByDestination[destKey] = task
-        defer { inFlightByDestination.removeValue(forKey: destKey) }
+        if backgroundCover {
+            backgroundTasks[destKey] = task
+        }
+        defer {
+            inFlightByDestination.removeValue(forKey: destKey)
+            backgroundTasks.removeValue(forKey: destKey)
+        }
         return try await task.value
     }
 
@@ -730,7 +762,9 @@ actor LocalImageGenerator {
         forceRegenerate: Bool = false,
         backgroundCover: Bool = true,
         version: Int = 1,
-        recordHistory: Bool = true
+        recordHistory: Bool = true,
+        minimumChromaFraction: Double? = nil,
+        promptBuilder: ((_ correctiveClause: String?) -> String)? = nil
     ) async throws -> GeneratedImageResult {
         if !forceRegenerate,
            FileManager.default.fileExists(atPath: destinationURL.path),
@@ -744,7 +778,7 @@ actor LocalImageGenerator {
                 height: Self.defaultHeight,
                 steps: Self.defaultSteps,
                 seed: seed,
-                sanitizedPrompt: brief.buildFluxPrompt(),
+                sanitizedPrompt: promptBuilder?(nil) ?? brief.buildFluxPrompt(),
                 generationSeconds: 0,
                 peakMemoryGB: 0
             )
@@ -758,10 +792,21 @@ actor LocalImageGenerator {
             }
         }
 
+        let resolvedChromaFloor: Double = {
+            if let explicit = minimumChromaFraction { return explicit }
+            if brief.motifKey == CoverArtDirector.SpotifyAesthetic.silverHalideNoir.rawValue {
+                return CoverArtDirector.SpotifyAesthetic.silverHalideNoir.qaMinimumChromaFraction
+            }
+            if brief.motifKey == HomeCoverAesthetic.obsidianContours.rawValue {
+                return HomeCoverAesthetic.obsidianContours.qaMinimumChromaFraction
+            }
+            return CoverImageQA.defaultMinimumChromaFraction
+        }()
+
         let maxAttempts = 3 // 1 initial + up to 2 retries
         var corrective: String? = nil
         var acceptedData: Data? = nil
-        var acceptedPrompt = brief.buildFluxPrompt()
+        var acceptedPrompt = promptBuilder?(nil) ?? brief.buildFluxPrompt()
         var acceptedSeed = seed
         var totalGenSeconds = 0.0
         var peakMem = 0.0
@@ -772,7 +817,7 @@ actor LocalImageGenerator {
 
         for attempt in 0..<maxAttempts {
             let attemptSeed = seed &+ UInt64(attempt) &* 7_919
-            let attemptPrompt = brief.buildFluxPrompt(correctiveClause: corrective)
+            let attemptPrompt = promptBuilder?(corrective) ?? brief.buildFluxPrompt(correctiveClause: corrective)
             let result = try await generate(
                 prompt: attemptPrompt,
                 outputURL: stagingURL,
@@ -785,12 +830,12 @@ actor LocalImageGenerator {
             totalGenSeconds += result.generationSeconds
             peakMem = max(peakMem, result.peakMemoryGB)
 
-            if let qa = CoverImageQA.evaluate(pngData: result.pngData), qa.passed {
+            if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor), qa.passed {
                 acceptedData = result.pngData
                 acceptedPrompt = result.sanitizedPrompt
                 acceptedSeed = attemptSeed
                 break
-            } else if let qa = CoverImageQA.evaluate(pngData: result.pngData) {
+            } else if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor) {
                 let reasons = qa.failures.map(\.rawValue).joined(separator: ",")
                 Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [\(reasons)] -> retrying")
                 corrective = CoverImageQA.correctiveClause(for: qa.failures)
@@ -876,7 +921,8 @@ actor LocalImageGenerator {
         width: Int,
         height: Int,
         steps: Int,
-        seed: UInt64
+        seed: UInt64,
+        isBackground: Bool = false
     ) async throws -> GeneratedImageResult {
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
@@ -900,7 +946,11 @@ actor LocalImageGenerator {
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
         activeProcess = proc
-        defer { activeProcess = nil }
+        activeProcessIsBackground = isBackground
+        defer {
+            activeProcess = nil
+            activeProcessIsBackground = false
+        }
 
         let start = CFAbsoluteTimeGetCurrent()
         try proc.run()

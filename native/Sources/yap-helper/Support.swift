@@ -253,6 +253,8 @@ struct Config: Codable, Equatable {
     var meetingAlbumArtEnabled = true
     /// Auto-generate persona `512×512` square cover art in Voice Vibes when `FLUX.2-Klein-4B-4bit` is installed.
     var vibeAlbumArtEnabled = true
+    /// Curated Home `B. Horizon` daily cover aesthetic (5 approved options; defaults to `.thermalGlass`).
+    var homeCoverAesthetic: HomeCoverAesthetic = .default
     /// Preferred narration playback speed (1.0, 1.25, 1.5, 1.75, 2.0).
     var speechRate: Double = 1.0
     /// Opt-in mood-tuned background music for long Read Aloud narrations (>20 s). Off by default.
@@ -386,6 +388,7 @@ struct Config: Codable, Equatable {
         ambientAlbumArtEnabled = decode(Bool.self, forKey: .ambientAlbumArtEnabled, default: ambientAlbumArtEnabled)
         meetingAlbumArtEnabled = decode(Bool.self, forKey: .meetingAlbumArtEnabled, default: meetingAlbumArtEnabled)
         vibeAlbumArtEnabled = decode(Bool.self, forKey: .vibeAlbumArtEnabled, default: vibeAlbumArtEnabled)
+        homeCoverAesthetic = decode(HomeCoverAesthetic.self, forKey: .homeCoverAesthetic, default: homeCoverAesthetic)
         let decodedRate = decode(Double.self, forKey: .speechRate, default: speechRate)
         speechRate = Double(Speaker.clampedRate(Float(decodedRate)))
         narrationMusic = decode(Bool.self, forKey: .narrationMusic, default: narrationMusic)

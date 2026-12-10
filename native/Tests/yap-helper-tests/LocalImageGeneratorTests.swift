@@ -22,7 +22,7 @@ final class LocalImageGeneratorTests: XCTestCase {
 
         let sanitized = Flux2PromptSanitizer.sanitize(raw)
         let lower = sanitized.lowercased()
-        let beforeSuffix = lower.components(separatedBy: "strictly uninhabited").first ?? lower
+        let beforeSuffix = lower.components(separatedBy: "full-bleed edge-to-edge dark composition").first ?? lower
 
         for forbidden in ["portrait", "smiling", "founder", "woman", "holding", "human", "hands", "faces", "crowd"] {
             XCTAssertFalse(
@@ -30,7 +30,7 @@ final class LocalImageGeneratorTests: XCTestCase {
                 "Expected '\(forbidden)' to be sanitized out of: \(beforeSuffix)"
             )
         }
-        XCTAssertTrue(lower.contains("strictly uninhabited scene"))
+        XCTAssertTrue(lower.contains("full-bleed edge-to-edge dark composition, uninhabited, zero text"))
         XCTAssertTrue(lower.contains("no people"))
         XCTAssertTrue(lower.contains("no humans"))
         XCTAssertTrue(lower.contains("no faces"))
@@ -45,7 +45,7 @@ final class LocalImageGeneratorTests: XCTestCase {
         let sanitized = Flux2PromptSanitizer.sanitize(raw)
         XCTAssertTrue(sanitized.contains("Fluted travertine wall"))
         XCTAssertTrue(sanitized.contains("brushed bronze shelf"))
-        XCTAssertTrue(sanitized.contains("strictly uninhabited scene"))
+        XCTAssertTrue(sanitized.contains("full-bleed edge-to-edge dark composition, uninhabited, zero text"))
         XCTAssertFalse(Flux2PromptSanitizer.containsBannedFramingTerm(sanitized))
     }
 
@@ -674,6 +674,238 @@ final class LocalImageGeneratorTests: XCTestCase {
             }
         }
         return makeRGBAImage(bytes: &bytes, width: width, height: height)
+    }
+
+    // MARK: - Home B. Horizon 5 Curated Aesthetics & Evolution Lifecycle
+
+    func testConfigDefaultsAndRoundTripForHomeCoverAesthetic() throws {
+        let cfg = Config()
+        XCTAssertEqual(cfg.homeCoverAesthetic, .thermalGlass)
+        XCTAssertEqual(HomeCoverAesthetic.allCases.count, 5)
+        XCTAssertEqual(HomeCoverAesthetic.thermalGlass.stepped(by: 1), .obsidianContours)
+        XCTAssertEqual(HomeCoverAesthetic.thermalGlass.stepped(by: -1), .grooveLight)
+
+        var custom = cfg
+        custom.homeCoverAesthetic = .obsidianContours
+        let data = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(Config.self, from: data)
+        XCTAssertEqual(decoded.homeCoverAesthetic, .obsidianContours)
+    }
+
+    func testAllFiveHomeAestheticsBuildCleanNonHumanZeroBannedPromptsAcrossAllTiersAndDayparts() {
+        let hours = [7, 13, 19, 23] // morning, afternoon, evening, night
+        let wordCounts = [180, 1_450, 2_800, 5_100] // 4 density tiers
+        let hourPaces = [40, 260, 720] // still, drifting, fast (never avg ms)
+        let bannedWords = ["still life", "album cover", "vinyl cover", "studio", "street"]
+
+        for aesthetic in HomeCoverAesthetic.allCases {
+            for (idx, words) in wordCounts.enumerated() {
+                let prompt = HomeDayCoverEvolution.buildPrompt(
+                    aesthetic: aesthetic,
+                    wordsToday: words,
+                    lastHourWords: hourPaces[idx % hourPaces.count],
+                    hour: hours[idx]
+                )
+                let lower = prompt.lowercased()
+                let beforeSuffix = lower.components(separatedBy: "full-bleed edge-to-edge dark composition").first ?? lower
+                XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(beforeSuffix), "Human leak in \(aesthetic): \(prompt)")
+                for banned in bannedWords {
+                    XCTAssertFalse(lower.contains(banned), "Banned word '\(banned)' in \(aesthetic): \(prompt)")
+                }
+                XCTAssertTrue(lower.contains("no people"))
+                XCTAssertTrue(lower.contains("zero text"))
+            }
+        }
+        // Obsidian Contours uses 3% chroma QA minimum; others use 8%.
+        XCTAssertEqual(HomeCoverAesthetic.obsidianContours.qaMinimumChromaFraction, 0.03, accuracy: 0.0001)
+        XCTAssertEqual(HomeCoverAesthetic.thermalGlass.qaMinimumChromaFraction, 0.08, accuracy: 0.0001)
+    }
+
+    func testCoverImageQAAllowsObsidianContoursThinLineImageAtThreePercentChroma() throws {
+        // Textured dark obsidian terrain with thin luminous amber/cyan contour bands (~5.5% chromatic pixels)
+        // reaching edge-to-edge (full-bleed): must FAIL the default 8% chroma gate and PASS Obsidian Contours's 3% gate.
+        let w = 128, h = 128
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                let ridgeWave = Int((sin(Double(x) * 0.09) * 14.0).rounded())
+                let bandA = abs(((y + ridgeWave) % 44) - 22) <= 1
+                if bandA {
+                    bytes[idx] = 240     // crisp glowing copper/amber contour line
+                    bytes[idx + 1] = 148
+                    bytes[idx + 2] = 32
+                } else {
+                    // Subtle obsidian mineral texture reaching edges (so border is full-bleed, not flat uniform).
+                    let grain = UInt8(((x * 13 + y * 29) % 24) + 12)
+                    bytes[idx] = grain
+                    bytes[idx + 1] = grain &+ 2
+                    bytes[idx + 2] = grain &+ 6
+                }
+                bytes[idx + 3] = 255
+            }
+        }
+        let img = try XCTUnwrap(makeRGBAImage(bytes: &bytes, width: w, height: h))
+
+        let strictVerdict = CoverImageQA.evaluate(cgImage: img, minimumChromaFraction: CoverImageQA.defaultMinimumChromaFraction)
+        XCTAssertFalse(strictVerdict.passed, "Thin-line image (~5.5% chroma) should fail default 8% chroma gate; verdict=\(strictVerdict)")
+
+        let obsidianVerdict = CoverImageQA.evaluate(
+            cgImage: img,
+            minimumChromaFraction: HomeCoverAesthetic.obsidianContours.qaMinimumChromaFraction
+        )
+        XCTAssertTrue(obsidianVerdict.passed, "Obsidian Contours 3% chroma gate must accept thin-line dark contour art; verdict=\(obsidianVerdict)")
+    }
+
+    func testHomeDayCoverEvolutionMilestonesStaleLightRateLimitCapAndIdleGuards() {
+        let cal = Calendar(identifier: .gregorian)
+        let morning = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 8, minute: 0))!
+        let afternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 15, minute: 0))!
+        let evening = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 19, minute: 30))!
+        let emptyManifest = HomeDayCoverManifest(dayKey: "2026-12-10")
+
+        func ctx(
+            now: Date = morning,
+            hour: Int = 8,
+            wordsToday: Int = 400,
+            lastHourWords: Int = 200,
+            sinceHotkey: TimeInterval = 20,
+            hotkeyHeld: Bool = false,
+            liveSpeech: Bool = false,
+            meeting: Bool = false,
+            pending: Int = 0
+        ) -> HomeDayCoverEvolution.TriggerContext {
+            HomeDayCoverEvolution.TriggerContext(
+                now: now,
+                hour: hour,
+                wordsToday: wordsToday,
+                lastHourWords: lastHourWords,
+                secondsSinceLastDictationHotkey: sinceHotkey,
+                isDictationHotkeyHeld: hotkeyHeld,
+                isLiveSpeechActive: liveSpeech,
+                isRecordingMeeting: meeting,
+                pendingTranscriptions: pending
+            )
+        }
+
+        // 1. Before 150 words: never triggers (clean v0.1.45 Home).
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(manifest: emptyManifest, context: ctx(wordsToday: 149)),
+            .belowFirstMilestone
+        )
+
+        // 2. Idle guards block generation when hotkey held, <10s since hotkey, live speech, or meeting active.
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(manifest: emptyManifest, context: ctx(hotkeyHeld: true)),
+            .deferredBusy
+        )
+        if case .deferredHotkeyCooldown = HomeDayCoverEvolution.evaluateTrigger(
+            manifest: emptyManifest, context: ctx(sinceHotkey: 6)
+        ) {} else { XCTFail("Expected deferredHotkeyCooldown within 10s hotkey idle window") }
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(manifest: emptyManifest, context: ctx(meeting: true)),
+            .deferredBusy
+        )
+
+        // 3. At 150 words when idle -> first cover generates.
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(manifest: emptyManifest, context: ctx(wordsToday: 150)),
+            .eligible(.passedMilestone(150))
+        )
+
+        // 4. Rate limit: 45-minute cooldown blocks rapid repaints even if 1,000-word milestone is hit.
+        var m1 = emptyManifest
+        HomeDayCoverEvolution.recordVersion(
+            version: 1, fileName: "home-2026-12-10-v1.png", aesthetic: .thermalGlass,
+            wordsToday: 180, hour: 8, reason: "Passed 150 words", captionLine: "v1",
+            automatic: true, now: morning, in: &m1
+        )
+
+        if case .deferredRateLimit = HomeDayCoverEvolution.evaluateTrigger(
+            manifest: m1, context: ctx(now: morning.addingTimeInterval(30 * 60), hour: 8, wordsToday: 1_200)
+        ) {} else { XCTFail("Expected 45-minute rate limit deferral") }
+
+        // 5. After 45 minutes + crossing 1,000 milestone -> generates passedMilestone(1000).
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(
+                manifest: m1, context: ctx(now: morning.addingTimeInterval(46 * 60), hour: 9, wordsToday: 1_050)
+            ),
+            .eligible(.passedMilestone(1_000))
+        )
+
+        // 6. Stale light (>= 2 dayparts shifted: morning -> evening) + >= 300 new words (no new milestone crossed) -> triggers staleLight!
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(
+                manifest: m1, context: ctx(now: evening, hour: 19, wordsToday: 520)
+            ),
+            .eligible(.staleLight(daypartsElapsed: 2, addedWords: 340))
+        )
+
+        // Only 1 daypart shifted (morning -> afternoon) without new milestone -> noNewTrigger.
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(
+                manifest: m1, context: ctx(now: afternoon, hour: 15, wordsToday: 520)
+            ),
+            .noNewTrigger
+        )
+
+        // 7. Max 6/day cap enforced.
+        var capped = emptyManifest
+        capped.automaticRendersToday = 6
+        XCTAssertEqual(
+            HomeDayCoverEvolution.evaluateTrigger(
+                manifest: capped, context: ctx(now: evening, hour: 19, wordsToday: 9_000)
+            ),
+            .dailyCapReached
+        )
+
+        // 8. Deterministic caption is non-empty and never waits for an LLM.
+        let caption = HomeDayCoverEvolution.captionLine(
+            wordsToday: 1_420, peakHour: 11, lastHourWords: 380, hour: 15
+        )
+        XCTAssertTrue(caption.contains("1,420 words"))
+        XCTAssertTrue(caption.contains("11 AM"))
+    }
+
+    func testSpotifyTenAestheticsRouteAllFourteenVoiceArchetypesAndStayClean() {
+        XCTAssertEqual(CoverArtDirector.SpotifyAesthetic.allCases.count, 10)
+        XCTAssertEqual(CoverArtDirector.motifCatalog.count, 10)
+
+        let archetypes: [(String, CoverArtDirector.SpotifyAesthetic)] = [
+            ("Passionate Driver", .solarizedHeatHaze),
+            ("Upbeat Catalyst", .solarizedHeatHaze),
+            ("Deep Thinker", .silverHalideNoir),
+            ("Crisp Minimalist", .silverHalideNoir),
+            ("Rapid-Fire Builder", .liquidChromeCurrents),
+            ("Rapid Directive", .liquidChromeCurrents),
+            ("Socratic Explorer", .lunarEclipseChrome),
+            ("Room Anchor", .obsidianKintsugi),
+            ("Steady Strategist", .obsidianKintsugi),
+            ("Quiet Closer", .nocturnalSodiumGlass),
+            ("Night-Owl Architect", .nocturnalSodiumGlass),
+            ("Deep Storyteller", .venetianClayDarkroom),
+            ("Measured Narrator", .venetianClayDarkroom),
+            ("Dawn Sprinter", .melodicBlueTide),
+            ("Dynamic Communicator", .velvetCrimsonLacquer),
+        ]
+
+        let bannedWords = ["still life", "album cover", "vinyl cover", "studio", "street"]
+        for (title, expected) in archetypes {
+            XCTAssertEqual(CoverArtDirector.aestheticForVoiceArchetype(title), expected, "Archetype '\(title)' routing mismatch")
+            let input = CoverArtInput(
+                kind: .persona, id: title, title: title, localTime: "14:00",
+                durationSeconds: 300, speakers: 1, words: 400, mood: ["focused": 0.7], topics: [title], recent: []
+            )
+            let brief = CoverArtDirector.fallbackBrief(for: input)
+            XCTAssertEqual(brief.motifKey, expected.rawValue, "Fallback brief for '\(title)' should pick \(expected.rawValue)")
+            let prompt = brief.buildFluxPrompt()
+            let lower = prompt.lowercased()
+            let beforeSuffix = lower.components(separatedBy: "full-bleed edge-to-edge dark composition").first ?? lower
+            XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(beforeSuffix), "Human leak in '\(title)': \(prompt)")
+            for banned in bannedWords {
+                XCTAssertFalse(lower.contains(banned), "Banned word '\(banned)' in '\(title)': \(prompt)")
+            }
+        }
     }
 
     private func makeRGBAImage(bytes: inout [UInt8], width: Int, height: Int) -> CGImage? {

@@ -59,11 +59,42 @@ enum BlurredCoverBackdropCache {
         else { return nil }
         downCtx.interpolationQuality = .medium
         downCtx.draw(cgSource, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        // Measure mean perceptual lightness on the 64×64 buffer so thin-line dark aesthetics
+        // (e.g. Obsidian Contours, Groove Light) don't blur to near-black.
+        var lightnessLift: CGFloat = 1.0
+        if let rawData = downCtx.data {
+            let bytes = rawData.bindMemory(to: UInt8.self, capacity: dim * dim * 4)
+            var sumL = 0.0
+            let count = dim * dim
+            for i in 0..<count {
+                let off = i * 4
+                let r = Double(bytes[off]) / 255.0
+                let g = Double(bytes[off + 1]) / 255.0
+                let b = Double(bytes[off + 2]) / 255.0
+                sumL += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+            let meanL = sumL / Double(count)
+            if meanL > 0.005 && meanL < 0.16 {
+                lightnessLift = CGFloat(min(2.2, 0.16 / max(0.04, meanL)))
+            }
+        }
+
         guard let smallCG = downCtx.makeImage() else { return nil }
 
-        // Step 2: Saturation 1.35 + clamped 5px Gaussian blur at 64px (≈ 60pt blur at window scale).
+        // Step 2: Optional thin-line lightness lift (up to 2.2×) + saturation 1.35 + clamped 5px Gaussian blur.
         let extent = CGRect(x: 0, y: 0, width: dim, height: dim)
         var ciImg = CIImage(cgImage: smallCG)
+        if lightnessLift > 1.01, let liftFilter = CIFilter(name: "CIColorMatrix") {
+            liftFilter.setValue(ciImg, forKey: kCIInputImageKey)
+            liftFilter.setValue(CIVector(x: lightnessLift, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            liftFilter.setValue(CIVector(x: 0, y: lightnessLift, z: 0, w: 0), forKey: "inputGVector")
+            liftFilter.setValue(CIVector(x: 0, y: 0, z: lightnessLift, w: 0), forKey: "inputBVector")
+            liftFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            if let out = liftFilter.outputImage {
+                ciImg = out
+            }
+        }
         if let satFilter = CIFilter(name: "CIColorControls") {
             satFilter.setValue(ciImg, forKey: kCIInputImageKey)
             satFilter.setValue(1.35, forKey: kCIInputSaturationKey)
@@ -88,6 +119,14 @@ enum BlurredCoverBackdropCache {
 
 // MARK: - Window-Level Full-Bleed Backdrop State
 
+/// Describes the top-scrim tuning for `AppleMusicCoverBackdrop`:
+/// - `.standard`: Ambient / Meeting Detail / Voice Vibes scrim (`paper 34% → 10% at 55% → window 50%`)
+/// - `.horizon`: Home `B. Horizon` scrim (`paper 40% → 10% at 50% → window 42%`, half strength in light mode)
+enum BackdropScrimStyle: Equatable {
+    case standard
+    case horizon
+}
+
 /// Describes an active full-bleed Apple Music cover atmosphere rendered from `y = 0`
 /// behind the window titlebar/tabs, header, and hero.
 struct WindowCoverBackdrop: Equatable {
@@ -97,14 +136,18 @@ struct WindowCoverBackdrop: Equatable {
     let opacity: Double
     /// Incremented whenever the underlying PNG at `imagePath` changes so the backdrop crossfades.
     var revision: Int = 0
+    /// Linear mask opaque stop before fading cleanly to transparent at `1.0` (`0.34` standard, `0.40` Home Horizon).
+    var maskOpaqueStop: Double = 0.34
+    var scrimStyle: BackdropScrimStyle = .standard
 }
 
 // MARK: - AppleMusicCoverBackdrop (Full-Bleed Blurred Atmosphere)
 
 /// Full-bleed Apple Music–style blurred cover atmosphere:
 /// - 64 px downsampled cover with ~60 pt equivalent Gaussian blur & saturation `1.35`
-/// - Opaque to `34%`, fading linearly to clear at `100%` over `height` (`176` / `292` / `300` pt)
-/// - Tuned dark/light scrim (`paper 34% → 10% at 55% → window 50%`) so titlebar & header stay crisp
+///   (plus automatic lightness lift up to `2.2×` for thin-line dark covers with mean lightness `< 0.16`)
+/// - Opaque to `maskOpaqueStop` (`34%` standard / `40%` Home Horizon), fading linearly to clear at `100%`
+/// - Tuned dark/light scrim so titlebar & header stay crisp (half strength in light mode)
 /// - Crossfades smoothly in `1.2 s` (`0.2 s` under Reduce Motion).
 struct AppleMusicCoverBackdrop: View {
     let image: NSImage?
@@ -113,6 +156,8 @@ struct AppleMusicCoverBackdrop: View {
     var height: CGFloat = 176
     var opacity: Double = 0.52
     var revision: Int = 0
+    var maskOpaqueStop: Double = 0.34
+    var scrimStyle: BackdropScrimStyle = .standard
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -129,7 +174,13 @@ struct AppleMusicCoverBackdrop: View {
 
     var body: some View {
         let isDark = scheme == .dark
-        let effectiveOpacity = isDark ? opacity : min(0.28, opacity * 0.44)
+        let effectiveOpacity: Double = {
+            if isDark { return opacity }
+            switch scrimStyle {
+            case .standard: return min(0.28, opacity * 0.44)
+            case .horizon: return opacity * 0.5
+            }
+        }()
         let crossfadeDuration = reduceMotion ? 0.2 : 1.2
         let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? "none")|\(revision)"
 
@@ -163,25 +214,51 @@ struct AppleMusicCoverBackdrop: View {
             // Scrim preserving chrome/text legibility across top nav bar + header.
             if blurredImage != nil || palette != nil {
                 if isDark {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color(red: 19/255, green: 19/255, blue: 21/255).opacity(0.34), location: 0.0),
-                            .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.10), location: 0.55),
-                            .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.50), location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    switch scrimStyle {
+                    case .standard:
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(red: 19/255, green: 19/255, blue: 21/255).opacity(0.34), location: 0.0),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.10), location: 0.55),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.50), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    case .horizon:
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(red: 19/255, green: 19/255, blue: 21/255).opacity(0.40), location: 0.0),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.10), location: 0.50),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.42), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
                 } else {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.white.opacity(0.38), location: 0.0),
-                            .init(color: Color.white.opacity(0.16), location: 0.55),
-                            .init(color: Color.white.opacity(0.55), location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    switch scrimStyle {
+                    case .standard:
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(0.38), location: 0.0),
+                                .init(color: Color.white.opacity(0.16), location: 0.55),
+                                .init(color: Color.white.opacity(0.55), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    case .horizon:
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(0.44), location: 0.0),
+                                .init(color: Color.white.opacity(0.16), location: 0.50),
+                                .init(color: Color.white.opacity(0.54), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
                 }
             }
         }
@@ -192,7 +269,7 @@ struct AppleMusicCoverBackdrop: View {
             LinearGradient(
                 stops: [
                     .init(color: .black, location: 0.0),
-                    .init(color: .black, location: 0.34),
+                    .init(color: .black, location: maskOpaqueStop),
                     .init(color: .clear, location: 1.0),
                 ],
                 startPoint: .top,
@@ -479,13 +556,20 @@ struct CoverArtPopover: View {
     let captionLine: String
     let accentColor: Color
     let suggestedSaveName: String
+    /// Optional eyebrow line above the caption (e.g. `"Today's cover · version 3 of the day"`).
+    var eyebrowLabel: String? = nil
     var versions: [CoverVersionEntry] = []
     var activeVersion: Int? = nil
     var versionDirectory: URL? = nil
+    var versionCountUnit: String = "moments"
+    /// Optional Home cover aesthetic stepper (`< Thermal Glass >`).
+    var aestheticLabel: String? = nil
+    var onStepAesthetic: ((Int) -> Void)? = nil
     var isRegenerating: Bool = false
+    var showRegenerateButton: Bool = true
     var canRegenerate: Bool = LocalImageGenerator.isCached
     var onSelectVersion: ((CoverVersionEntry) -> Void)? = nil
-    let onRegenerate: () -> Void
+    var onRegenerate: () -> Void = {}
 
     @Environment(\.colorScheme) private var scheme
 
@@ -520,6 +604,14 @@ struct CoverArtPopover: View {
                     .strokeBorder(Color.white.opacity(scheme == .dark ? 0.20 : 0.14), lineWidth: 0.5)
             )
 
+            // Optional mono eyebrow (e.g. "Today's cover · version 3 of the day")
+            if let eyebrowLabel, !eyebrowLabel.isEmpty {
+                Text(eyebrowLabel)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
             // One italic serif caption line
             if !captionLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(captionLine)
@@ -530,11 +622,13 @@ struct CoverArtPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Last-4 version strip (Ambient days)
+            // Evolution strip (Ambient last-4 or Home today's versions up to 6)
             if !versions.isEmpty, let dir = versionDirectory {
-                let current = versions.first(where: { $0.version == activeVersion }) ?? versions.last
-                HStack(spacing: 6) {
-                    ForEach(versions.suffix(AmbientDayCoverEvolution.maxVersionsPerDay)) { entry in
+                let displayedVersions = Array(versions.suffix(HomeDayCoverEvolution.maxVersionsPerDay))
+                let current = displayedVersions.first(where: { $0.version == activeVersion }) ?? displayedVersions.last
+                let showInlineMeta = (eyebrowLabel == nil && displayedVersions.count <= AmbientDayCoverEvolution.maxVersionsPerDay)
+                HStack(spacing: displayedVersions.count > 4 ? 5 : 6) {
+                    ForEach(displayedVersions) { entry in
                         let isCur = entry.version == current?.version
                         let thumbURL = dir.appendingPathComponent(entry.fileName)
                         let thumbImg = LocalImageGenerator.loadCachedImage(at: thumbURL)
@@ -563,47 +657,101 @@ struct CoverArtPopover: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("Version \(entry.version) · \(entry.momentCount) moments")
+                        .help("Version \(entry.version) · \(entry.momentCount) \(versionCountUnit) · \(Self.timeFormatter.string(from: entry.updatedAt))")
                     }
 
-                    Spacer(minLength: 4)
+                    if showInlineMeta {
+                        Spacer(minLength: 4)
 
-                    if let current {
-                        VStack(alignment: .trailing, spacing: 1.5) {
-                            Text("Version \(current.version)")
-                            Text("updated \(Self.timeFormatter.string(from: current.updatedAt))")
+                        if let current {
+                            VStack(alignment: .trailing, spacing: 1.5) {
+                                Text("Version \(current.version)")
+                                Text("updated \(Self.timeFormatter.string(from: current.updatedAt))")
+                            }
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
                         }
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
                     }
                 }
             }
 
-            // Action row: Regenerate + Save image…
-            HStack(spacing: 6) {
-                Button {
-                    onRegenerate()
-                } label: {
-                    HStack(spacing: 5) {
-                        if isRegenerating {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.75)
-                        }
-                        Text(isRegenerating ? "Painting…" : "Regenerate")
+            // Optional Home cover aesthetic stepper (< Thermal Glass >)
+            if let aestheticLabel, let onStepAesthetic {
+                HStack(spacing: 6) {
+                    Button {
+                        onStepAesthetic(-1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Surface.control(scheme))
-                    )
+                    .buttonStyle(.plain)
+                    .disabled(isRegenerating)
+                    .help("Previous aesthetic")
+
+                    Spacer(minLength: 4)
+
+                    Text(aestheticLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        onStepAesthetic(1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRegenerating)
+                    .help("Next aesthetic")
                 }
-                .buttonStyle(.plain)
-                .disabled(!canRegenerate || isRegenerating)
-                .opacity((!canRegenerate || isRegenerating) ? 0.5 : 1)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Surface.control(scheme).opacity(0.75))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                )
+            }
+
+            // Action row: Regenerate (optional) + Save image…
+            HStack(spacing: 6) {
+                if showRegenerateButton {
+                    Button {
+                        onRegenerate()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRegenerating {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            }
+                            Text(isRegenerating ? "Painting…" : "Regenerate")
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canRegenerate || isRegenerating)
+                    .opacity((!canRegenerate || isRegenerating) ? 0.5 : 1)
+                }
 
                 Button {
                     saveImagePanel()
