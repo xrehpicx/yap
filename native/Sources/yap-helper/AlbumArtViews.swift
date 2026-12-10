@@ -16,6 +16,15 @@ enum BlurredCoverBackdropCache {
     }()
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
+    static func cacheKey(forFileAt url: URL, fileManager: FileManager = .default) -> String {
+        let path = url.standardizedFileURL.path
+        let attrs = try? fileManager.attributesOfItem(atPath: path)
+        let mtime = ((attrs?[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
+        let mtimeMs = Int64((mtime * 1000.0).rounded())
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(path)@\(mtimeMs)#\(fileSize)"
+    }
+
     static func blurredBackdrop(for image: NSImage, cacheKey: String) -> NSImage? {
         let key = cacheKey as NSString
         if let hit = cache.object(forKey: key) {
@@ -27,15 +36,16 @@ enum BlurredCoverBackdropCache {
     }
 
     static func blurredBackdrop(forFileAt url: URL) -> NSImage? {
-        let path = url.standardizedFileURL.path
-        let mtime = ((try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? .distantPast)
-            .timeIntervalSince1970
-        let key = "\(path)@\(Int(mtime))"
+        let key = cacheKey(forFileAt: url)
         if let hit = cache.object(forKey: key as NSString) {
             return hit
         }
         guard let img = LocalImageGenerator.loadCachedImage(at: url) else { return nil }
         return blurredBackdrop(for: img, cacheKey: key)
+    }
+
+    static func removeAll() {
+        cache.removeAllObjects()
     }
 
     private static func renderBlurred64(from nsImage: NSImage) -> NSImage? {
@@ -824,5 +834,82 @@ enum CoverFallbackGradient {
             recent: []
         )
         return colors(forBrief: CoverArtDirector.fallbackBrief(for: input))
+    }
+}
+
+// MARK: - Meeting-ID Scoped Cover Resolution
+
+/// In-memory cover state held by the Meetings view, explicitly tagged with the `meetingId` it belongs to.
+struct MeetingCoverActiveState {
+    var meetingId: String?
+    var image: NSImage?
+    var path: String?
+    var palette: CoverColorPalette?
+    var caption: String = ""
+}
+
+/// Strictly meeting-scoped cover values ready for rendering in Meeting Detail.
+struct ResolvedMeetingCover {
+    let image: NSImage?
+    let path: String?
+    let palette: CoverColorPalette?
+    let caption: String?
+}
+
+/// Pure, unit-testable resolver guaranteeing that in-memory `activeMeetingCover*` state for Meeting A
+/// can NEVER bleed onto Meeting B when switching meetings, during deferral, or while generating.
+enum MeetingCoverStateResolver {
+    static func resolve(
+        forMeetingId meetingId: String,
+        active: MeetingCoverActiveState,
+        albumArtEnabled: Bool,
+        previewCoverURL: URL? = nil,
+        diskCoverURL: URL? = nil,
+        loadImage: (URL) -> NSImage? = { LocalImageGenerator.loadCachedImage(at: $0) },
+        loadPalette: (URL) -> CoverColorPalette? = { CoverColorPalette.loadOrExtract(forImageAt: $0) },
+        loadCaption: (URL) -> String? = { CoverImageMetadata.load(forImageAt: $0)?.line },
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    ) -> ResolvedMeetingCover {
+        let isActiveForThisMeeting = (active.meetingId == meetingId)
+        let activeCaption = isActiveForThisMeeting && !active.caption.isEmpty ? active.caption : nil
+
+        if let previewCoverURL {
+            let previewImage = (isActiveForThisMeeting ? active.image : nil) ?? loadImage(previewCoverURL)
+            let previewPath = (isActiveForThisMeeting ? active.path : nil)
+                ?? (previewImage != nil ? previewCoverURL.standardizedFileURL.path : nil)
+            let previewPalette = (isActiveForThisMeeting ? active.palette : nil)
+                ?? (previewImage != nil ? loadPalette(previewCoverURL) : nil)
+            let previewCaption = activeCaption ?? loadCaption(previewCoverURL)
+            return ResolvedMeetingCover(
+                image: previewImage,
+                path: previewPath,
+                palette: previewPalette,
+                caption: previewCaption
+            )
+        }
+
+        guard albumArtEnabled else {
+            return ResolvedMeetingCover(image: nil, path: nil, palette: nil, caption: nil)
+        }
+
+        let diskExists = diskCoverURL.map(fileExists) ?? false
+        if isActiveForThisMeeting {
+            let image = active.image ?? (diskExists ? diskCoverURL.flatMap(loadImage) : nil)
+            let path = active.path ?? (image != nil ? diskCoverURL?.standardizedFileURL.path : nil)
+            let palette = active.palette ?? (image != nil ? diskCoverURL.flatMap(loadPalette) : nil)
+            let caption = activeCaption ?? (diskExists ? diskCoverURL.flatMap(loadCaption) : nil)
+            return ResolvedMeetingCover(image: image, path: path, palette: palette, caption: caption)
+        }
+
+        // Strict isolation: active state belongs to a different meeting (or nil) — ignore it completely
+        // and read only this meeting's own `cover-v2.png` on disk (or nil -> unique CoverFallbackGradient).
+        guard diskExists, let diskCoverURL else {
+            return ResolvedMeetingCover(image: nil, path: nil, palette: nil, caption: nil)
+        }
+        let diskImage = loadImage(diskCoverURL)
+        let diskPath = diskImage != nil ? diskCoverURL.standardizedFileURL.path : nil
+        let diskPalette = diskImage != nil ? loadPalette(diskCoverURL) : nil
+        let diskCaption = diskImage != nil ? loadCaption(diskCoverURL) : nil
+        return ResolvedMeetingCover(image: diskImage, path: diskPath, palette: diskPalette, caption: diskCaption)
     }
 }

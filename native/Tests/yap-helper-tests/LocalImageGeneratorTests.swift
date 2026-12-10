@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import yap_helper
@@ -468,6 +469,224 @@ final class LocalImageGeneratorTests: XCTestCase {
             25.0 - 0.5,
             "Other speaker's lane must rotate away from Yap orange; got hue \(hueDeg)°"
         )
+    }
+
+    func testMultiSpeakerLaneColorsSpreadCleanlyFromMagentaCoverAndAvoidYapOrange() throws {
+        // Reproduce a purple/magenta/pink cover (dominant ~288°, secondary ~316°, accent ~328°)
+        // plus extreme covers (all-orange, sapphire, monochrome) across both color schemes.
+        let palettes: [(String, CoverColorPalette)] = [
+            (
+                "magenta-violet",
+                CoverColorPalette(
+                    dominant: CoverColorPalette.RGBColor.fromHSL(h: 288.0 / 360.0, s: 0.68, l: 0.44),
+                    secondary: CoverColorPalette.RGBColor.fromHSL(h: 316.0 / 360.0, s: 0.72, l: 0.48),
+                    accent: CoverColorPalette.RGBColor.fromHSL(h: 328.0 / 360.0, s: 0.78, l: 0.56)
+                )
+            ),
+            (
+                "all-orange",
+                CoverColorPalette(
+                    dominant: CoverColorPalette.RGBColor.fromHSL(h: 16.0 / 360.0, s: 0.85, l: 0.50),
+                    secondary: CoverColorPalette.RGBColor.fromHSL(h: 22.0 / 360.0, s: 0.78, l: 0.46),
+                    accent: CoverColorPalette.RGBColor.fromHSL(h: 10.0 / 360.0, s: 0.82, l: 0.54)
+                )
+            ),
+            (
+                "monochrome",
+                CoverColorPalette(
+                    dominant: .init(r: 0.18, g: 0.18, b: 0.19),
+                    secondary: .init(r: 0.34, g: 0.34, b: 0.35),
+                    accent: .init(r: 0.62, g: 0.62, b: 0.64)
+                )
+            ),
+        ]
+
+        for (name, palette) in palettes {
+            for scheme in [ColorScheme.dark, ColorScheme.light] {
+                var hues: [Double] = []
+                for slot in 0..<4 {
+                    let swiftColor = palette.speakerLaneColor(slot: slot, scheme: scheme)
+                    let ns = try XCTUnwrap(NSColor(swiftColor).usingColorSpace(.sRGB))
+                    let rgb = CoverColorPalette.RGBColor(
+                        r: Double(ns.redComponent),
+                        g: Double(ns.greenComponent),
+                        b: Double(ns.blueComponent)
+                    )
+                    let hueDeg = rgb.hsl.h * 360.0
+                    let distFromOrange = CoverColorPalette.hueDistanceDegrees(hueDeg, CoverColorPalette.yapOrangeHueDegrees)
+                    XCTAssertGreaterThanOrEqual(
+                        distFromOrange, 25.0,
+                        "\(name) [\(scheme)] slot \(slot) hue \(hueDeg)° too close to Yap orange (dist=\(distFromOrange)°)"
+                    )
+                    hues.append(hueDeg)
+                }
+
+                for i in 0..<hues.count {
+                    for j in (i + 1)..<hues.count {
+                        let sep = CoverColorPalette.hueDistanceDegrees(hues[i], hues[j])
+                        XCTAssertGreaterThanOrEqual(
+                            sep, 40.0,
+                            "\(name) [\(scheme)] slots \(i) (\(hues[i])°) and \(j) (\(hues[j])°) too close (sep=\(sep)°)"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    func testBlurredBackdropAndPaletteCachesIsolateSameFilenameAcrossMeetingsAndUpdates() throws {
+        BlurredCoverBackdropCache.removeAll()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cover-cache-iso-\(UUID().uuidString)", isDirectory: true)
+        let dirA = root.appendingPathComponent("meeting-A", isDirectory: true)
+        let dirB = root.appendingPathComponent("meeting-B", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urlA = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirA)
+        let urlB = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirB)
+        XCTAssertEqual(urlA.lastPathComponent, "cover-v2.png")
+        XCTAssertEqual(urlB.lastPathComponent, "cover-v2.png")
+
+        func writeSolidPNG(r: UInt8, g: UInt8, b: UInt8, to url: URL, mtime: Date) throws {
+            let cg = try XCTUnwrap(makeSolidCGImage(r: r, g: g, b: b, width: 64, height: 64))
+            let rep = NSBitmapImageRep(cgImage: cg)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+        }
+
+        let baseSec = ceil(Date().timeIntervalSince1970) + 1.0
+        let t0 = Date(timeIntervalSince1970: baseSec + 0.100)
+        // Meeting A: vivid crimson; Meeting B: vivid emerald-teal — identical filename and mtime!
+        try writeSolidPNG(r: 220, g: 36, b: 84, to: urlA, mtime: t0)
+        try writeSolidPNG(r: 24, g: 196, b: 142, to: urlB, mtime: t0)
+
+        let keyA = BlurredCoverBackdropCache.cacheKey(forFileAt: urlA)
+        let keyB = BlurredCoverBackdropCache.cacheKey(forFileAt: urlB)
+        XCTAssertTrue(keyA.contains(urlA.standardizedFileURL.path))
+        XCTAssertTrue(keyB.contains(urlB.standardizedFileURL.path))
+        XCTAssertNotEqual(keyA, keyB)
+
+        let backdropA = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlA))
+        let backdropB = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlB))
+        let palA = try XCTUnwrap(CoverColorPalette.extract(from: backdropA))
+        let palB = try XCTUnwrap(CoverColorPalette.extract(from: backdropB))
+        XCTAssertGreaterThan(palA.dominant.r, palA.dominant.g + 0.35, "Meeting A backdrop should stay crimson")
+        XCTAssertGreaterThan(palB.dominant.g, palB.dominant.r + 0.35, "Meeting B backdrop should stay emerald")
+
+        let diskPalA = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        let diskPalB = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlB))
+        XCTAssertNotEqual(diskPalA.dominant.hex, diskPalB.dominant.hex)
+        XCTAssertGreaterThan(diskPalA.dominant.r, diskPalA.dominant.g + 0.35)
+        XCTAssertGreaterThan(diskPalB.dominant.g, diskPalB.dominant.r + 0.35)
+
+        // Overwrite Meeting A in-place only 150ms later (same integer second!) with cobalt blue -> cache key & rendered backdrop must update!
+        let t1 = Date(timeIntervalSince1970: baseSec + 0.250)
+        XCTAssertEqual(Int(t0.timeIntervalSince1970), Int(t1.timeIntervalSince1970))
+        try writeSolidPNG(r: 28, g: 82, b: 230, to: urlA, mtime: t1)
+        let keyAUpdated = BlurredCoverBackdropCache.cacheKey(forFileAt: urlA)
+        XCTAssertNotEqual(keyA, keyAUpdated, "Sub-second overwrite must produce a distinct cache key")
+
+        let backdropAUpdated = try XCTUnwrap(BlurredCoverBackdropCache.blurredBackdrop(forFileAt: urlA))
+        let palAUpdated = try XCTUnwrap(CoverColorPalette.extract(from: backdropAUpdated))
+        XCTAssertGreaterThan(palAUpdated.dominant.b, palAUpdated.dominant.r + 0.35, "Overwritten Meeting A backdrop must update to cobalt")
+
+        let diskPalAUpdated = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        XCTAssertGreaterThan(diskPalAUpdated.dominant.b, diskPalAUpdated.dominant.r + 0.35, "Overwritten Meeting A palette must update to cobalt")
+    }
+
+    func testMeetingCoverStateResolverNeverBleedsStaleMeetingCover() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cover-resolver-\(UUID().uuidString)", isDirectory: true)
+        let dirA = root.appendingPathComponent("mtg-A", isDirectory: true)
+        let dirB = root.appendingPathComponent("mtg-B", isDirectory: true)
+        let dirC = root.appendingPathComponent("mtg-C", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirC, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urlA = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirA)
+        let urlB = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirB)
+        let urlC = LocalImageGenerator.meetingCoverURL(meetingDirectory: dirC) // Intentionally missing on disk
+
+        let cgA = try XCTUnwrap(makeSolidCGImage(r: 215, g: 45, b: 140, width: 64, height: 64))
+        let pngA = try XCTUnwrap(NSBitmapImageRep(cgImage: cgA).representation(using: .png, properties: [:]))
+        try pngA.write(to: urlA, options: .atomic)
+        CoverImageMetadata.save(
+            CoverImageMetadata(line: "Caption for Meeting A", motifKey: "m-a", dominantHue: 325, paletteNames: ["magenta"], updatedAt: Date(), version: 1),
+            forImageAt: urlA
+        )
+
+        let cgB = try XCTUnwrap(makeSolidCGImage(r: 30, g: 165, b: 190, width: 64, height: 64))
+        let pngB = try XCTUnwrap(NSBitmapImageRep(cgImage: cgB).representation(using: .png, properties: [:]))
+        try pngB.write(to: urlB, options: .atomic)
+        CoverImageMetadata.save(
+            CoverImageMetadata(line: "Caption for Meeting B", motifKey: "m-b", dominantHue: 190, paletteNames: ["cyan"], updatedAt: Date(), version: 1),
+            forImageAt: urlB
+        )
+
+        let imgA = try XCTUnwrap(LocalImageGenerator.loadCachedImage(at: urlA))
+        let palA = try XCTUnwrap(CoverColorPalette.loadOrExtract(forImageAt: urlA))
+        let staleActiveForA = MeetingCoverActiveState(
+            meetingId: "mtg-A",
+            image: imgA,
+            path: urlA.standardizedFileURL.path,
+            palette: palA,
+            caption: "Caption for Meeting A"
+        )
+
+        // 1. Opening Meeting C (no cover-v2.png on disk) while stale active state still holds Meeting A:
+        // MUST return nil across the board so Meeting C renders its own CoverFallbackGradient!
+        let resolvedC = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-C",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlC
+        )
+        XCTAssertNil(resolvedC.image)
+        XCTAssertNil(resolvedC.path)
+        XCTAssertNil(resolvedC.palette)
+        XCTAssertNil(resolvedC.caption)
+
+        // 2. Opening Meeting B (has its own cover-v2.png on disk) while stale active state holds Meeting A:
+        // MUST read strictly from Meeting B's disk cover, NEVER Meeting A's!
+        let resolvedB = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-B",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlB
+        )
+        XCTAssertNotNil(resolvedB.image)
+        XCTAssertEqual(resolvedB.path, urlB.standardizedFileURL.path)
+        XCTAssertEqual(resolvedB.caption, "Caption for Meeting B")
+        XCTAssertNotEqual(resolvedB.palette?.dominant.hex, palA.dominant.hex)
+        XCTAssertGreaterThan(resolvedB.palette?.dominant.b ?? 0, (resolvedB.palette?.dominant.r ?? 1) + 0.35)
+
+        // 3. Resolving Meeting A itself uses its matching active state.
+        let resolvedA = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-A",
+            active: staleActiveForA,
+            albumArtEnabled: true,
+            diskCoverURL: urlA
+        )
+        XCTAssertEqual(resolvedA.path, urlA.standardizedFileURL.path)
+        XCTAssertEqual(resolvedA.palette, palA)
+        XCTAssertEqual(resolvedA.caption, "Caption for Meeting A")
+
+        // 4. Disabled album art always resolves to nil even for matching meetingId.
+        let disabledA = MeetingCoverStateResolver.resolve(
+            forMeetingId: "mtg-A",
+            active: staleActiveForA,
+            albumArtEnabled: false,
+            diskCoverURL: urlA
+        )
+        XCTAssertNil(disabledA.image)
+        XCTAssertNil(disabledA.path)
+        XCTAssertNil(disabledA.palette)
+        XCTAssertNil(disabledA.caption)
     }
 
     // MARK: - Ambient Day Cover Evolution Debounce, Keep/Repaint, Midnight Freeze & Max 4 Versions

@@ -42,6 +42,7 @@ struct AmbientTimelineView: View {
     @State private var unlockErrorId: String?
     @State private var unlockErrorMessage: String?
     /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
+    @State private var activeDayCoverDayKey: String? = nil
     @State private var activeDayPalette: CoverColorPalette? = nil
     @State private var activeDayCoverImage: NSImage? = nil
     @State private var activeDayCoverPath: String? = nil
@@ -233,8 +234,19 @@ struct AmbientTimelineView: View {
                 lockActiveUnlockedSession()
             }
         }
-        .onChange(of: selectedDay) { _, _ in
+        .onChange(of: selectedDay) { _, newDay in
             player.stopClip()
+            let nextDayKey = LocalImageGenerator.dayKey(for: newDay, calendar: calendar)
+            if store.ambientPreview?.coverImageURL == nil, activeDayCoverDayKey != nextDayKey {
+                activeDayCoverDayKey = nil
+                activeDayCoverImage = nil
+                activeDayCoverPath = nil
+                activeDayPalette = nil
+                activeDayCaptionLine = ""
+                dayCoverManifest = nil
+                showDayCoverPopover = false
+                pushWindowBackdrop()
+            }
         }
         .onChange(of: filter) { _, _ in
             player.stopClip()
@@ -658,11 +670,12 @@ struct AmbientTimelineView: View {
     }
 
     @MainActor
-    private func applyDayCover(url: URL, caption: String, manifest: AmbientDayCoverManifest?) {
+    private func applyDayCover(dayKey: String?, url: URL, caption: String, manifest: AmbientDayCoverManifest?) {
         let dur = reduceMotion ? 0.2 : 0.6
         let loadedImage = LocalImageGenerator.loadCachedImage(at: url)
         let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: url)
         withAnimation(.easeInOut(duration: dur)) {
+            activeDayCoverDayKey = dayKey
             activeDayCoverImage = loadedImage
             activeDayCoverPath = loadedImage != nil ? url.standardizedFileURL.path : nil
             activeDayPalette = loadedPalette
@@ -682,7 +695,7 @@ struct AmbientTimelineView: View {
         manifest.activeVersion = entry.version
         AmbientDayCoverEvolution.saveManifest(manifest)
         let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
-        applyDayCover(url: url, caption: entry.line, manifest: manifest)
+        applyDayCover(dayKey: dayKey, url: url, caption: entry.line, manifest: manifest)
     }
 
     @MainActor
@@ -690,6 +703,7 @@ struct AmbientTimelineView: View {
         // Preview mode uses injected deterministic artwork without touching disk or MLX.
         if let previewURL = store.ambientPreview?.coverImageURL {
             applyDayCover(
+                dayKey: LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar),
                 url: previewURL,
                 caption: store.ambientPreview?.coverCaptionLine ?? "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social.",
                 manifest: nil
@@ -698,6 +712,7 @@ struct AmbientTimelineView: View {
         }
 
         guard store.config.ambientAlbumArtEnabled else {
+            activeDayCoverDayKey = nil
             activeDayCoverImage = nil
             activeDayCoverPath = nil
             activeDayPalette = nil
@@ -710,18 +725,19 @@ struct AmbientTimelineView: View {
         let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
         var manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID)
 
-        if let current = manifest.currentEntry {
-            let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(current.fileName)
-            if FileManager.default.fileExists(atPath: url.path) {
-                if activeDayCoverPath != url.standardizedFileURL.path {
-                    applyDayCover(url: url, caption: current.line, manifest: manifest)
-                } else {
-                    dayCoverManifest = manifest
-                }
+        if let current = manifest.currentEntry,
+           let url = Optional(LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(current.fileName)),
+           FileManager.default.fileExists(atPath: url.path)
+        {
+            if activeDayCoverDayKey != dayID || activeDayCoverPath != url.standardizedFileURL.path {
+                applyDayCover(dayKey: dayID, url: url, caption: current.line, manifest: manifest)
+            } else {
+                dayCoverManifest = manifest
             }
         } else {
             let dur = reduceMotion ? 0.2 : 0.4
             withAnimation(.easeInOut(duration: dur)) {
+                activeDayCoverDayKey = dayID
                 activeDayCoverImage = nil
                 activeDayCoverPath = nil
                 activeDayPalette = nil
@@ -827,7 +843,9 @@ struct AmbientTimelineView: View {
                 in: &manifest
             )
             AmbientDayCoverEvolution.saveManifest(manifest)
-            dayCoverManifest = manifest
+            if LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID {
+                dayCoverManifest = manifest
+            }
             return
         }
 
@@ -874,7 +892,8 @@ struct AmbientTimelineView: View {
                 try? FileManager.default.removeItem(at: CoverColorPalette.sidecarURL(for: oldURL))
                 try? FileManager.default.removeItem(at: CoverImageMetadata.sidecarURL(for: oldURL))
             }
-            applyDayCover(url: destURL, caption: brief.line, manifest: manifest)
+            guard LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID else { return }
+            applyDayCover(dayKey: dayID, url: destURL, caption: brief.line, manifest: manifest)
         } catch {
             // Keep the old cover calmly on deferral/error; will retry on the next quiet tick.
         }

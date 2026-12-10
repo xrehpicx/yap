@@ -1255,45 +1255,73 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         return min(diff, 360.0 - diff)
     }
 
-    /// Yap caret orange hue (`#FF5A1F` ≈ `16°`). Speaker lanes for other speakers avoid being within 25° of this.
+    /// Yap caret orange hue (`#FF5A1F` ≈ `16°`). Non-You speaker lanes stay strictly outside `±30°` of this
+    /// (also clearing `±28°` around `18°`), spanning the safe `300°` arc `[46°, 346°]`.
     static let yapOrangeHueDegrees: Double = 16.0
+    static let yapOrangeExclusionHalfWidthDegrees: Double = 30.0
+    /// Hue step inside the safe `300°` arc: guarantees `>= 70°` separation for the first 3 non-You speakers
+    /// and `>= 45°` pairwise separation across the first 5 non-You speakers for any cover color.
+    static let speakerHueStepDegrees: Double = 115.0
 
-    /// Meeting multitrack speaker lane color for non-"You" speakers (`slot = 0, 1, 2, ...`):
-    /// uses cover primary, then secondary, then accent, clamped to lightness `0.42–0.60` so white waveforms
-    /// keep `>= 4.5:1`. If a hue falls within `25°` of Yap orange, rotates to the next cover hue (or offsets safely).
-    func speakerLaneColor(slot: Int, scheme: ColorScheme) -> Color {
+    /// Meeting multitrack speaker lane sRGB color for non-"You" speakers (`slot = 0, 1, 2, ...`):
+    /// anchors `slot 0` to the cover's first chromatic hue outside Yap orange's exclusion zone (`[46°, 346°]`),
+    /// then steps cleanly around the safe `300°` arc by `115°` so 3–5 non-You speakers stay immediately distinct
+    /// even when derived from a monochromatic magenta/violet or orange cover.
+    func speakerLaneRGB(slot: Int, isDark: Bool) -> RGBColor {
+        let safeStart = (Self.yapOrangeHueDegrees + Self.yapOrangeExclusionHalfWidthDegrees)
+            .truncatingRemainder(dividingBy: 360.0) // 46°
+        let safeSpan = 360.0 - 2.0 * Self.yapOrangeExclusionHalfWidthDegrees // 300°
+
+        func isSafeHue(_ hueDeg: Double) -> Bool {
+            Self.hueDistanceDegrees(hueDeg, Self.yapOrangeHueDegrees) >= Self.yapOrangeExclusionHalfWidthDegrees
+        }
+
+        // 1. Choose a cover-harmonized anchor stop outside the Yap-orange zone.
         let ordered = [dominant, secondary, accent]
-        let startIdx = abs(slot) % ordered.count
-
-        func isNearYapOrange(_ rgb: RGBColor) -> Bool {
+        let anchorStop: RGBColor? = ordered.first { rgb in
             let (h, s, _) = rgb.hsl
-            guard s >= 0.14 else { return false }
-            return Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0
+            return s >= 0.14 && isSafeHue(h * 360.0)
         }
 
-        var chosen = ordered[startIdx]
-        if isNearYapOrange(chosen) {
-            if let alt = (1..<ordered.count).lazy.map({ ordered[(startIdx + $0) % ordered.count] }).first(where: { !isNearYapOrange($0) }) {
-                chosen = alt
-            } else {
-                // All cover stops are orange-family: shift cool cleanly past 25° away from Yap orange.
-                let (h, s, l) = chosen.hsl
-                chosen = RGBColor.fromHSL(h: h + 0.52, s: max(0.45, s), l: l)
-            }
+        let anchorHueDeg: Double
+        let baseSat: Double
+        let baseLig: Double
+        if let stop = anchorStop {
+            let (h, s, l) = stop.hsl
+            anchorHueDeg = h * 360.0
+            baseSat = s
+            baseLig = l
+        } else if let chromaticOrange = ordered.first(where: { $0.hsl.s >= 0.14 }) {
+            // All chromatic cover stops sit in the Yap-orange family: complement cleanly across the wheel.
+            let (h, s, l) = chromaticOrange.hsl
+            let shifted = (h * 360.0 + 180.0).truncatingRemainder(dividingBy: 360.0)
+            anchorHueDeg = isSafeHue(shifted) ? shifted : 202.0
+            baseSat = max(0.50, s)
+            baseLig = l
+        } else {
+            // Achromatic/monochrome cover (e.g. Silver Halide Noir): start on crisp sapphire blue.
+            anchorHueDeg = 212.0
+            baseSat = 0.56
+            baseLig = isDark ? 0.52 : 0.44
         }
 
-        // For 4th+ speakers, rotate hue modestly so additional speakers remain distinct.
-        let extraGroup = slot / ordered.count
-        var (h, s, l) = chosen.hsl
-        if extraGroup > 0 {
-            h = (h + Double(extraGroup) * 0.22).truncatingRemainder(dividingBy: 1.0)
-            if Self.hueDistanceDegrees(h * 360.0, Self.yapOrangeHueDegrees) < 25.0 {
-                h = (h + 0.18).truncatingRemainder(dividingBy: 1.0)
-            }
-        }
-        let clampedS = max(0.42, min(0.78, s < 0.12 ? 0.48 : s))
-        let clampedL = scheme == .dark ? max(0.42, min(0.56, l)) : max(0.38, min(0.52, l))
-        return RGBColor.fromHSL(h: h, s: clampedS, l: clampedL).swiftUIColor
+        // 2. Map anchor hue into [0, safeSpan) inside [safeStart, safeStart + safeSpan] and step by 115°.
+        let normalizedAnchor = ((anchorHueDeg - safeStart).truncatingRemainder(dividingBy: 360.0) + 360.0)
+            .truncatingRemainder(dividingBy: 360.0)
+        let clampedArcOffset = min(safeSpan - 1e-6, normalizedAnchor)
+        let idx = max(0, slot)
+        let steppedOffset = (clampedArcOffset + Double(idx) * Self.speakerHueStepDegrees)
+            .truncatingRemainder(dividingBy: safeSpan)
+        let finalHueDeg = (safeStart + steppedOffset).truncatingRemainder(dividingBy: 360.0)
+
+        let clampedS = max(0.46, min(0.76, baseSat < 0.14 ? 0.56 : baseSat))
+        let clampedL = isDark ? max(0.44, min(0.56, baseLig)) : max(0.38, min(0.50, baseLig))
+        return RGBColor.fromHSL(h: finalHueDeg / 360.0, s: clampedS, l: clampedL)
+    }
+
+    /// Meeting multitrack speaker lane color for non-"You" speakers (`slot = 0, 1, 2, ...`).
+    func speakerLaneColor(slot: Int, scheme: ColorScheme) -> Color {
+        speakerLaneRGB(slot: slot, isDark: scheme == .dark).swiftUIColor
     }
 
     /// Play/pause glyph color inside the cover-accent play button: accent's 12% lightness shade
@@ -1532,6 +1560,7 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
 
     private struct CacheEntry {
         let mtime: TimeInterval
+        let fileSize: Int64
         let palette: CoverColorPalette
     }
 
@@ -1554,12 +1583,13 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         guard let imgAttrs = try? fm.attributesOfItem(atPath: key),
               let imgMod = (imgAttrs[.modificationDate] as? Date)?.timeIntervalSince1970
         else { return nil }
+        let imgSize = (imgAttrs[.size] as? NSNumber)?.int64Value ?? 0
 
-        // 1. In-memory cache hit (validates mtime so regenerated covers immediately update).
+        // 1. In-memory cache hit (validates mtime + size so regenerated covers immediately update).
         cacheLock.lock()
         let memHit = memoryCache[key]
         cacheLock.unlock()
-        if let memHit, abs(memHit.mtime - imgMod) < 0.5 {
+        if let memHit, abs(memHit.mtime - imgMod) < 0.001, memHit.fileSize == imgSize {
             return memHit.palette
         }
 
@@ -1567,12 +1597,12 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         let sidecar = sidecarURL(for: imageURL)
         if let scAttrs = try? fm.attributesOfItem(atPath: sidecar.path),
            let scMod = (scAttrs[.modificationDate] as? Date)?.timeIntervalSince1970,
-           scMod + 0.5 >= imgMod,
+           scMod + 0.01 >= imgMod,
            let scData = try? Data(contentsOf: sidecar),
            let decoded = try? JSONDecoder().decode(CoverColorPalette.self, from: scData)
         {
             cacheLock.lock()
-            memoryCache[key] = CacheEntry(mtime: imgMod, palette: decoded)
+            memoryCache[key] = CacheEntry(mtime: imgMod, fileSize: imgSize, palette: decoded)
             cacheLock.unlock()
             return decoded
         }
@@ -1588,13 +1618,15 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         guard let palette = extract(fromPNGData: pngData) else { return nil }
         let key = imageURL.standardizedFileURL.path
         let fm = FileManager.default
-        let mtime = ((try? fm.attributesOfItem(atPath: key)[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+        let attrs = try? fm.attributesOfItem(atPath: key)
+        let mtime = ((attrs?[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(pngData.count)
 
         if let encoded = try? JSONEncoder().encode(palette) {
             try? encoded.write(to: sidecarURL(for: imageURL), options: .atomic)
         }
         cacheLock.lock()
-        memoryCache[key] = CacheEntry(mtime: mtime, palette: palette)
+        memoryCache[key] = CacheEntry(mtime: mtime, fileSize: fileSize, palette: palette)
         cacheLock.unlock()
         return palette
     }
