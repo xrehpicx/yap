@@ -251,12 +251,33 @@ final class CollabService: @unchecked Sendable {
         reconcileDiscovery()
     }
 
-    /// AWDL hygiene: peer-to-peer Wi-Fi only while something that needs it is on screen.
+    /// AWDL hygiene: active peer-to-peer Wi-Fi browsing only while something that needs it is on
+    /// screen (the listener still advertises over AWDL whenever Nearby visibility is on so other
+    /// Macs on different Wi-Fi networks can find this Mac without opening Meetings here).
     func setPeerToPeerDemand(_ reason: String, active: Bool) {
         let before = peerToPeerDemands
         if active { peerToPeerDemands.insert(reason) } else { peerToPeerDemands.remove(reason) }
         guard before != peerToPeerDemands, discoveryRunning else { return }
         discovery.update(discoverySettings)
+    }
+
+    static func makeDiscoverySettings(
+        visible: Bool,
+        hasPeerToPeerBrowseDemand: Bool,
+        status: NearbyStatus,
+        staticPublicKey: Data? = nil,
+        displayName: String? = nil,
+        freezeToken: Bool = false
+    ) -> CollabDiscovery.Settings {
+        CollabDiscovery.Settings(
+            visible: visible,
+            peerToPeer: hasPeerToPeerBrowseDemand,
+            peerToPeerAdvertise: visible,
+            status: status,
+            staticPublicKey: staticPublicKey,
+            displayName: displayName,
+            freezeToken: freezeToken
+        )
     }
 
     private var discoverySettings: CollabDiscovery.Settings {
@@ -270,9 +291,9 @@ final class CollabService: @unchecked Sendable {
         } else {
             status = .idle
         }
-        return CollabDiscovery.Settings(
+        return Self.makeDiscoverySettings(
             visible: config.collabVisible,
-            peerToPeer: !peerToPeerDemands.isEmpty,
+            hasPeerToPeerBrowseDemand: !peerToPeerDemands.isEmpty,
             status: status,
             staticPublicKey: identity?.staticPublicKey,
             displayName: config.resolvedCollabDisplayName,

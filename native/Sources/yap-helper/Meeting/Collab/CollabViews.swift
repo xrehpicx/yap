@@ -552,7 +552,7 @@ struct VoiceprintSyncSheet: View {
                         ProgressView().controlSize(.small)
                         Text("Looking for Macs running Yap…").font(.system(size: 12))
                     }
-                    CollabNote(symbol: "info.circle", text: "Open Yap on the other Mac with Nearby on. Both Macs need to be on the same Wi-Fi or near each other.")
+                    CollabNote(symbol: "info.circle", text: "Open Yap on the other Mac with Nearby on. Works over the same Wi-Fi or directly nearby (Wi-Fi & Bluetooth on).")
                 } else {
                     Text("Nearby Macs")
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
