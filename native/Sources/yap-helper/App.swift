@@ -1303,6 +1303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// stitching) and the recommended on-device MLX language model sequentially in the background
     /// so every local feature works out of the box without manual clicks in Settings.
     private func prefetchMeetingEnhancementModels() {
+        if config.selectedModelTier == .core {
+            Log.info("setup: skipping Tier 2 prefetch (selectedModelTier == core)")
+            return
+        }
         let missing = MeetingEnhancementModel.allCases.filter { !$0.isCached }
         if !missing.isEmpty {
             if let store = self.store {

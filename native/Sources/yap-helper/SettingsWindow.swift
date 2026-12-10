@@ -83,7 +83,7 @@ final class AppStore: ObservableObject {
         static func forAnchor(_ anchor: String) -> SettingsCategory? {
             switch anchor {
             case "hotkey": return .shortcuts
-            case "model", "localllm", "tts", "imggen": return .models
+            case "storage", "model", "localllm", "tts", "imggen": return .models
             case "meetings", "nearby": return .meetings
             case "ambient": return .ambient
             case "vibes", "vibesLayout", "vibesMood": return .vibes
@@ -178,6 +178,8 @@ final class AppStore: ObservableObject {
     /// Download state of the optional meeting enhancement models (Mood, LocalVQE, CAM++).
     @Published var enhancementModels: [MeetingEnhancementModel: MeetingEnhancementModelState] =
         AppStore.diskEnhancementModelStates()
+    /// Tier currently selected in Onboarding ("Local AI Pack & Storage") before clicking Next.
+    @Published var onboardingSelectedTier: ModelStorageTier? = nil
     @Published var historyRevision: Int = 0
     @Published var meetingsRevision: Int = 0
     @Published var vibeScanInProgress: Bool = false
@@ -2477,8 +2479,10 @@ private struct Hero<Actions: View>: View {
 
 private struct OnboardingView: View {
     @ObservedObject var store: AppStore
+    @ObservedObject private var storage = ModelStorageManager.shared
+    @Environment(\.colorScheme) private var scheme
     private let stepCount = 6
-    /// On-device models step so mood, noise cleanup, CAM++ and MLX start downloading early.
+    /// Local AI Pack & Storage step: pick Tier 1, 2, or 3 based on real disk space & RAM.
     private let modelsStep = 2
     /// The Nearby explainer, before shortcuts and the final "try it" step.
     private let nearbyStep = 3
@@ -2487,11 +2491,17 @@ private struct OnboardingView: View {
 
     private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
 
+    private var modelRecommendation: ModelTierRecommendation {
+        storage.hasLoadedSnapshot
+            ? storage.snapshot.recommendation
+            : ModelTierRecommender.recommendCurrent()
+    }
+
     private var headline: String {
         switch step {
         case 0: return "Your Mac just\nlearned to listen"
         case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
-        case modelsStep: return "Private models,\non your Mac"
+        case modelsStep: return "Local AI Pack\n& Storage"
         case nearbyStep: return "Other Yappers,\nright here"
         case shortcutsStep: return "Your shortcuts,\nready to go"
         default: return "Hold \(store.hotkeyDisplay).\nJust talk."
@@ -2509,8 +2519,8 @@ private struct OnboardingView: View {
                     + "The microphone is only on while you hold the key."
                 : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
         case modelsStep:
-            return "Voice mood, noise cleanup, speaker verification, and local language intelligence "
-                + "all run offline. Start them downloading in the background — you can use Yap right away."
+            return "Pick the local AI pack that fits your Mac. Downloads run quietly in the "
+                + "background — you can start dictating right away and switch tiers anytime."
         case nearbyStep:
             return "Yap can find other Yappers on this network, to share who’s who "
                 + "and record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
@@ -2526,7 +2536,39 @@ private struct OnboardingView: View {
     var body: some View {
         HStack(spacing: 0) {
             ZStack {
-                Hero(title: headline, subtitle: subtitle) {}
+                Hero(title: headline, subtitle: subtitle) {
+                    if step == modelsStep {
+                        let rec = modelRecommendation
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Palette.accent)
+                                Text(rec.headerChipText)
+                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Surface.control(scheme))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                            )
+
+                            Text(rec.reason)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 8)
+                    }
+                }
                     .padding(.bottom, 26)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -2576,14 +2618,13 @@ private struct OnboardingView: View {
 
             Button(step < stepCount - 1 ? "Next" : "Start Using Yap") {
                 if step == modelsStep {
-                    if store.config.meetingEmotionHeatmap { store.downloadEnhancementModel(.senseVoice) }
-                    if store.config.meetingDenoiseBeforeTranscribe { store.downloadEnhancementModel(.localVqe) }
-                    store.downloadEnhancementModel(.campPlus)
-                    let llm = store.config.localLLMModel.resolved()
-                    if llm.engine == .mlx, SpeechRewriter.isMLXHelperAvailable, !LocalLLMPaths.isCached(llm) {
-                        Task.detached(priority: .utility) {
-                            _ = await MLXModelDownloads.shared.download(llm) { _ in }
-                        }
+                    let chosen = store.onboardingSelectedTier
+                        ?? store.config.selectedModelTier
+                        ?? modelRecommendation.tier
+                    if storage.activeDownloadTier != chosen {
+                        storage.installTier(chosen, store: store)
+                    } else {
+                        store.updateConfig { $0.selectedModelTier = chosen }
                     }
                 }
                 if step < stepCount - 1 {
@@ -4161,6 +4202,7 @@ private struct SettingsView: View {
     @State private var newVoiceCommandAction: VoiceCommandRule.Action = .pressReturn
     @State private var newVoiceCommandShortcut = ""
     @State private var showMoreModels = false
+    @State private var showIndividualModels = false
     @State private var searchQuery = ""
     @State private var confirmForgetAllLearned = false
     @Environment(\.colorScheme) private var scheme
@@ -4188,6 +4230,7 @@ private struct SettingsView: View {
         SearchEntry(id: "hotkey-bookmark", sectionID: "hotkey", title: "Meeting bookmark & note shortcuts", keywords: "bookmark meeting note timestamp moment mark pin quick note keybind shortcut", category: .shortcuts),
         SearchEntry(id: "hotkey-read", sectionID: "hotkey", title: "Read clipboard shortcut", keywords: "read clipboard narration tts speak aloud voice keybind shortcut", category: .shortcuts),
         SearchEntry(id: "hotkey-speak-image", sectionID: "hotkey", title: "Speak-an-Image shortcut", keywords: "speak image art flux klein visual picture overlay keybind shortcut", category: .shortcuts),
+        SearchEntry(id: "models-storage", sectionID: "storage", title: "Model storage & tiers", keywords: "storage tier disk space free reclaim trim delete core essentials smart expressive full studio pack model manager", category: .models),
         SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
         SearchEntry(id: "models-imggen", sectionID: "imggen", title: "Local album art & Speak-an-Image (FLUX.2-Klein-4B)", keywords: "image album art cover flux klein 4b mlx 512 visual speak-an-image color tinting download apache", category: .models),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
@@ -4263,6 +4306,7 @@ private struct SettingsView: View {
                                 .listRowBackground(Color.clear)
                             } else {
                                 if ids.contains("hotkey") { hotkeySection.id("hotkey") }
+                                if ids.contains("storage") { ModelStorageSection(store: store).id("storage") }
                                 if ids.contains("model") { modelSection.id("model") }
                                 if ids.contains("localllm") { LocalLLMModelSection(store: store).id("localllm") }
                                 if ids.contains("imggen") { LocalImageModelSection(store: store).id("imggen") }
@@ -4288,10 +4332,14 @@ private struct SettingsView: View {
                             case .shortcuts:
                                 hotkeySection.id("hotkey")
                             case .models:
-                                modelSection.id("model")
-                                LocalLLMModelSection(store: store).id("localllm")
-                                LocalImageModelSection(store: store).id("imggen")
-                                readAloudVoiceSection.id("tts")
+                                ModelStorageSection(store: store).id("storage")
+                                individualModelsDisclosureSection
+                                if showIndividualModels || isIndividualModelAnchor(store.focusSettingsAnchor) {
+                                    modelSection.id("model")
+                                    LocalLLMModelSection(store: store).id("localllm")
+                                    LocalImageModelSection(store: store).id("imggen")
+                                    readAloudVoiceSection.id("tts")
+                                }
                             case .dictation:
                                 textSection.id("text")
                                 voiceCommandsSection.id("voicecommands")
@@ -4322,9 +4370,15 @@ private struct SettingsView: View {
                     .scrollContentBackground(.hidden)
                     .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onAppear { scrollToPendingSection(proxy) }
+                    .onAppear {
+                        if isIndividualModelAnchor(store.focusSettingsAnchor) { showIndividualModels = true }
+                        scrollToPendingSection(proxy)
+                    }
                     .onChange(of: store.focusUpdatesPending) { scrollToPendingSection(proxy) }
-                    .onChange(of: store.focusSettingsAnchor) { scrollToPendingSection(proxy) }
+                    .onChange(of: store.focusSettingsAnchor) {
+                        if isIndividualModelAnchor(store.focusSettingsAnchor) { showIndividualModels = true }
+                        scrollToPendingSection(proxy)
+                    }
                 }
             }
         }
@@ -4848,6 +4902,46 @@ private struct SettingsView: View {
                     footnote("Yap listens for up to \(Config.maxHotkeys) keys. Remove one to add another.")
                 }
             }
+        }
+    }
+
+    private func isIndividualModelAnchor(_ anchor: String?) -> Bool {
+        guard let anchor else { return false }
+        return anchor == "model" || anchor == "localllm" || anchor == "imggen" || anchor == "tts"
+    }
+
+    private var individualModelsDisclosureSection: some View {
+        let isExpanded = showIndividualModels || isIndividualModelAnchor(store.focusSettingsAnchor)
+        return Section {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showIndividualModels.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, alignment: .center)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("Individual Models")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("Fine-grained controls for dictation ASR, local LLM, album art, Read Aloud voices, and background music")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Text(isExpanded ? "Hide" : "Show")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -6547,6 +6641,7 @@ private final class NarrationMusicModelState: ObservableObject {
                     : "Download didn't finish. Try again."
             }
             self.refresh()
+            NotificationCenter.default.post(name: ModelStorageManager.storageDidChangeNotification, object: nil)
         }
     }
 
@@ -6561,6 +6656,7 @@ private final class NarrationMusicModelState: ObservableObject {
                 }
             }
             self?.refresh()
+            NotificationCenter.default.post(name: ModelStorageManager.storageDidChangeNotification, object: nil)
         }
     }
 }
@@ -6592,6 +6688,9 @@ private struct NarrationMusicModelRow: View {
             }
         }
         .onAppear { state.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelStorageManager.storageDidChangeNotification)) { _ in
+            state.refresh()
+        }
     }
 
     @ViewBuilder

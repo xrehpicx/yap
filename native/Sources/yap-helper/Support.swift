@@ -171,6 +171,9 @@ struct Config: Codable, Equatable {
     /// On-device language model for polish, Read Aloud rewording, titles, and moments. `.auto` picks
     /// by this Mac's memory (Qwen 3.5 0.8B under 16 GB, Gemma 4 E2B otherwise).
     var localLLMModel = LocalLLMModelChoice.auto
+    /// Chosen 3-tier local model storage pack (`core`, `smart`, or `studio`). Nil until the user
+    /// confirms a tier in Onboarding or Settings → Models (defaults to the hardware recommendation).
+    var selectedModelTier: ModelStorageTier? = nil
     /// Inverse text normalization: write spoken amounts, dates, and percentages the way people type
     /// them ("five dollars and fifty cents" → "$5.50") with a native ~0.1 ms pass. Code identifiers,
     /// file names, and URLs are never touched.
@@ -334,6 +337,7 @@ struct Config: Codable, Equatable {
         format = decode(Bool.self, forKey: .format, default: format)
         localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
         localLLMModel = decode(LocalLLMModelChoice.self, forKey: .localLLMModel, default: localLLMModel)
+        selectedModelTier = decode(ModelStorageTier?.self, forKey: .selectedModelTier, default: nil)
         enableITN = decode(Bool.self, forKey: .enableITN, default: enableITN)
         restoreClipboard = decode(Bool.self, forKey: .restoreClipboard, default: restoreClipboard)
         autoCopyWhenNoField = decode(Bool.self, forKey: .autoCopyWhenNoField, default: autoCopyWhenNoField)

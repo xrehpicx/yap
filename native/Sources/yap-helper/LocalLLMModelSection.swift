@@ -51,6 +51,9 @@ struct LocalLLMModelSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear { models.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelStorageManager.storageDidChangeNotification)) { _ in
+            models.refresh()
+        }
     }
 
     private var engineNote: String {
@@ -124,6 +127,7 @@ final class LocalLLMModelState: ObservableObject {
                     ? "The MLX helper isn't in this build" : "Download didn't finish. Try again."
             }
             self.refresh()
+            NotificationCenter.default.post(name: ModelStorageManager.storageDidChangeNotification, object: nil)
         }
     }
 
@@ -147,6 +151,7 @@ final class LocalLLMModelState: ObservableObject {
                 self?.errors[model] = "Couldn't delete: \(error.localizedDescription)"
             }
             self?.refresh()
+            NotificationCenter.default.post(name: ModelStorageManager.storageDidChangeNotification, object: nil)
         }
     }
 }
