@@ -2654,7 +2654,7 @@ extension AppStore {
         case .installing(let release):
             return "Installing \(release.displayVersion)…"
         case .waitingForIdle(let release):
-            return isDictating ? "Waiting to finish dictating…" : "Yap \(release.displayVersion) is ready to install"
+            return isDictating ? "Waiting to finish dictating…" : (isRecordingMeeting ? "Finish your recording to restart" : "Yap \(release.displayVersion) is ready to install")
         case .failed(let message, _):
             return message
         }

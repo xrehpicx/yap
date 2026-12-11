@@ -361,4 +361,75 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(rules.classBTriggers["broad"], ["prod"])
         XCTAssertEqual(rules.classBTriggers["cloud"], ["Claude"])
     }
+
+    // MARK: - Phonetic sound-alike & multi-candidate PhraseIndex
+
+    func testPhoneticNormalizedMatchesConsonantEquivalents() {
+        XCTAssertEqual(String(bytes: Vocabulary.phoneticNormalized("UIMAX"), encoding: .utf8), "uimaks")
+        XCTAssertEqual(String(bytes: Vocabulary.phoneticNormalized("UIMocks"), encoding: .utf8), "uimoks")
+        XCTAssertGreaterThanOrEqual(
+            Vocabulary.similarity(Vocabulary.phoneticNormalized("UIMAX"), Vocabulary.phoneticNormalized("UIMocks")),
+            0.83)
+        XCTAssertEqual(
+            Vocabulary.phoneticNormalized("Photoshop"),
+            Vocabulary.phoneticNormalized("Fotoshop"))
+        XCTAssertEqual(
+            Vocabulary.phoneticNormalized("quick clocks"),
+            Vocabulary.phoneticNormalized("kwik klox"))
+        // Soft c before e/i/y and ch stay distinct from hard k.
+        XCTAssertEqual(String(bytes: Vocabulary.phoneticNormalized("check"), encoding: .utf8), "chek")
+        XCTAssertEqual(String(bytes: Vocabulary.phoneticNormalized("cell"), encoding: .utf8), "cel")
+    }
+
+    func testSoundAlikeSnapsUIMAXToUIMocksEvenWithEarlierDecoys() {
+        // Exact production case: "a mix" appears earlier on screen and shares sound key AMKS with "UI Mocks".
+        let texts = [
+            "Here is a mix of notes, a mock layout, a max width, i make edits, i mix colors, a mac build.",
+            "Fable 5.2 UI Mocks",
+        ]
+        let phrases = Vocabulary.phraseIndex(from: texts)
+        XCTAssertTrue(phrases.contains(phrase: "UI Mocks"))
+        XCTAssertEqual(
+            Vocabulary.soundAlike("The UIMAX thing may take time", phrases: phrases),
+            "The UI Mocks thing may take time")
+        XCTAssertEqual(
+            Vocabulary.soundAlike("The uimax thing may take time", phrases: phrases),
+            "The UI Mocks thing may take time")
+        // Speaking the decoy phrase literally must NEVER be rewritten to "UI Mocks".
+        XCTAssertEqual(
+            Vocabulary.soundAlike("It is a mix of styles.", phrases: phrases),
+            "It is a mix of styles.")
+
+        // Full dictation pipeline with ScreenVocabulary.
+        let screen = ScreenVocabulary(texts: texts, always: [])
+        XCTAssertEqual(
+            Dictation.text(from: "The UIMAX thing may take time", format: false, screen: screen),
+            "The UI Mocks thing may take time")
+    }
+
+    func testPhoneticSoundAlikePreservesFalsePositiveGuards() {
+        // Without "UI Mocks" on screen, an unrelated decoy ("a mix") sharing AMKS must NOT hijack "UIMAX".
+        let decoyOnly = Vocabulary.phraseIndex(from: ["Here is a mix of styles."])
+        XCTAssertEqual(
+            Vocabulary.soundAlike("The UIMAX thing may take time", phrases: decoyOnly),
+            "The UIMAX thing may take time")
+
+        // Existing guards must all stay intact.
+        let screen = Vocabulary.phraseIndex(from: [
+            "IDENTITY ENABLED Exit iMessage Andrew Claude Sonnet better auth subconsciousThreadId Stuart Linux Seedream",
+        ])
+        for safe in [
+            "I don't know.",
+            "Yes, enable the option.",
+            "He has access to it.",
+            "Send a message.",
+            "Commit and re-release the package.",
+            "The clawd does not load.",
+            "Check the battery, it is low.",
+            "Read the subconscious thread carefully.",
+            "Start the links stream now.",
+        ] {
+            XCTAssertEqual(Vocabulary.soundAlike(safe, phrases: screen), safe, safe)
+        }
+    }
 }
