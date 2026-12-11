@@ -2339,9 +2339,7 @@ enum MeetingASRRunner {
         let errLock = NSLock()
         var errTail = Data()
         let maxErrBytes = 4096
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
+        PipeDrain.install(on: errPipe.fileHandleForReading) { chunk in
             errLock.lock()
             errTail.append(chunk)
             if errTail.count > maxErrBytes {
@@ -3514,6 +3512,9 @@ enum MeetingFinalizer {
         for i in doc.segments.indices {
             if let r = speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
+
+        // One voice can't talk over itself: never ship `*(overlap)*` for a single-speaker recording.
+        doc.clearOverlapIfSingleSpeaker()
 
         // Q6: Publish the full speaker-labeled transcript immediately before secondary post-processing
         // (CED-Tiny sound tagging, SenseVoice emotion tagging, and compact AAC archival) so the UI

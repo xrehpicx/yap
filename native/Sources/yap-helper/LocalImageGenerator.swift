@@ -1340,6 +1340,25 @@ actor LocalImageGenerator {
             backgroundCover: backgroundCover)
     }
 
+    /// Removes a staging PNG and every sidecar written beside it (`-palette.json`, `-meta.json`).
+    static func removeStagingArtifacts(for stagingURL: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: stagingURL)
+        try? fm.removeItem(at: CoverColorPalette.sidecarURL(for: stagingURL))
+        try? fm.removeItem(at: CoverImageMetadata.sidecarURL(for: stagingURL))
+    }
+
+    /// Sweeps `.staging-*` leftovers older than `olderThan` (a crash mid-generation) in `directory`.
+    static func removeStaleStagingArtifacts(in directory: URL, olderThan: TimeInterval = 3600, now: Date = Date()) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasPrefix(".staging-") {
+            let url = directory.appendingPathComponent(name)
+            let modified = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? now
+            if now.timeIntervalSince(modified) >= olderThan { try? fm.removeItem(at: url) }
+        }
+    }
+
     /// Art-directed, QA-gated cover generation:
     /// 1. Generates into a staging PNG so the existing cover stays visible until validation passes.
     /// 2. Evaluates `CoverImageQA` on the 24×24 downsample (< 2 ms).
@@ -1405,7 +1424,8 @@ actor LocalImageGenerator {
 
         let stagingURL = destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".staging-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: stagingURL) }
+        Self.removeStaleStagingArtifacts(in: destinationURL.deletingLastPathComponent())
+        defer { Self.removeStagingArtifacts(for: stagingURL) }
 
         for attempt in 0..<maxAttempts {
             let attemptSeed = seed &+ UInt64(attempt) &* 7_919
@@ -1429,7 +1449,8 @@ actor LocalImageGenerator {
                 break
             } else if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor) {
                 let reasons = qa.failures.map(\.rawValue).joined(separator: ",")
-                Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [\(reasons)] -> retrying")
+                let next = attempt + 1 < maxAttempts ? "retrying" : "falling back"
+                Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [\(reasons)] -> \(next)")
                 corrective = CoverImageQA.correctiveClause(for: qa.failures)
             }
         }

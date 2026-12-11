@@ -228,6 +228,36 @@ enum CoverArtDirector {
         NamedHue(name: "pink", hue: 332, rgb: .init(r: 0.92, g: 0.30, b: 0.58)),
     ]
 
+    /// Extra chromatic names Gemma uses that `namedHues` lacks. Kept out of `namedHues` so the
+    /// hue-shift picker's choices (and its seeded selection) stay unchanged.
+    static let extendedChromaticHues: [NamedHue] = [
+        NamedHue(name: "oxblood", hue: 352, rgb: .init(r: 0.50, g: 0.08, b: 0.12)),
+        NamedHue(name: "terracotta", hue: 14, rgb: .init(r: 0.80, g: 0.36, b: 0.24)),
+        NamedHue(name: "sienna", hue: 18, rgb: .init(r: 0.66, g: 0.30, b: 0.14)),
+        NamedHue(name: "yellow", hue: 52, rgb: .init(r: 0.96, g: 0.82, b: 0.18)),
+    ]
+
+    /// Neutral swatches recognized for rendering only (never offered as a hue shift).
+    static let neutralSwatches: [NamedHue] = [
+        NamedHue(name: "obsidian", hue: 250, rgb: .init(r: 0.07, g: 0.07, b: 0.10)),
+        NamedHue(name: "charcoal", hue: 220, rgb: .init(r: 0.16, g: 0.17, b: 0.19)),
+        NamedHue(name: "graphite", hue: 220, rgb: .init(r: 0.24, g: 0.25, b: 0.28)),
+        NamedHue(name: "slate", hue: 215, rgb: .init(r: 0.30, g: 0.36, b: 0.44)),
+        NamedHue(name: "silver", hue: 210, rgb: .init(r: 0.72, g: 0.74, b: 0.78)),
+        NamedHue(name: "black", hue: 240, rgb: .init(r: 0.04, g: 0.04, b: 0.05)),
+        NamedHue(name: "white", hue: 210, rgb: .init(r: 0.94, g: 0.94, b: 0.95)),
+    ]
+
+    /// Gemma sometimes fills `palette` with numbers (`"102.5"`, `"255.0"`). A usable entry has a
+    /// letter-bearing word and is not just a number / channel triple.
+    static func isUsablePaletteName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3, trimmed.contains(where: \.isLetter) else { return false }
+        let letters = trimmed.filter(\.isLetter).count
+        let digits = trimmed.filter(\.isNumber).count
+        return letters > digits
+    }
+
     private static let disallowedNeutralColorWords: Set<String> = [
         "beige", "grey", "gray", "white", "ivory", "cream", "tan", "taupe",
         "sand", "ecru", "off-white", "eggshell", "linen", "chalk", "alabaster", "khaki",
@@ -240,7 +270,7 @@ enum CoverArtDirector {
 
     static func hueDegrees(forColorName name: String) -> Double {
         let lower = name.lowercased()
-        for entry in namedHues where lower.contains(entry.name) {
+        for entry in namedHues + extendedChromaticHues where lower.contains(entry.name) {
             return entry.hue
         }
         return 216.0
@@ -248,7 +278,8 @@ enum CoverArtDirector {
 
     static func rgb(forColorName name: String) -> CoverColorPalette.RGBColor {
         let lower = name.lowercased()
-        for entry in namedHues where lower.contains(entry.name) {
+        // Chromatic names win over neutrals ("obsidian gold" is gold on obsidian).
+        for entry in namedHues + extendedChromaticHues + neutralSwatches where lower.contains(entry.name) {
             return entry.rgb
         }
         return CoverColorPalette.RGBColor(r: 0.14, g: 0.36, b: 0.84)
@@ -519,10 +550,22 @@ enum CoverArtDirector {
         let rawTexture = (obj["texture"] as? String) ?? textureForMood(input.mood)
         let texture = Flux2PromptSanitizer.stripBannedFraming(rawTexture)
 
-        let rawPalette = (obj["palette"] as? [String]) ?? []
+        let rawAesthetic = (obj["aesthetic"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchedAesthetic = SpotifyAesthetic.allCases.first { aesthetic in
+            let lower = rawAesthetic.lowercased()
+            return !lower.isEmpty && (lower == aesthetic.rawValue.lowercased() || lower == aesthetic.displayName.lowercased())
+        }
+
+        // Non-string entries (`102.5`) and numeric strings (`"255.0"`) are not colors.
+        let rawPalette = ((obj["palette"] as? [Any]) ?? []).compactMap { $0 as? String }
         var palette = rawPalette
             .map { Flux2PromptSanitizer.stripBannedFraming($0) }
-            .filter { !$0.isEmpty && !isDisallowedNeutralColor($0) }
+            .filter { !$0.isEmpty && isUsablePaletteName($0) && !isDisallowedNeutralColor($0) }
+        if palette.isEmpty, let matchedAesthetic,
+           let template = motifCatalog.first(where: { $0.aesthetic == matchedAesthetic })
+        {
+            palette = template.palette
+        }
         guard !palette.isEmpty else { return nil }
 
         let rawLine = (obj["line"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -538,11 +581,6 @@ enum CoverArtDirector {
             }
         }
 
-        let rawAesthetic = (obj["aesthetic"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let matchedAesthetic = SpotifyAesthetic.allCases.first { aesthetic in
-            let lower = rawAesthetic.lowercased()
-            return !lower.isEmpty && (lower == aesthetic.rawValue.lowercased() || lower == aesthetic.displayName.lowercased())
-        }
         let motifKey = matchedAesthetic?.rawValue ?? canonicalMotifKey(from: subject)
         return CoverArtBrief(
             change: change,

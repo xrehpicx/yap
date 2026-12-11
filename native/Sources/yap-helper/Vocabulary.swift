@@ -22,6 +22,33 @@ enum Vocabulary {
     /// ASR reliably recognizes Yap itself instead of mishearing it as e.g. "Bob".
     static let builtInTerms: [String] = ["Yap"]
 
+    /// Enrolled voiceprint names (e.g. `Bishal`, `Hitesh`) as dictation bias terms: each name
+    /// token that is a real name (`MeetingVocabularyContext.isEligibleSpeakerName`), deduped
+    /// case-insensitively, keeping the enrolled casing. Placeholders (`Speaker 3`, `You`) never bias.
+    static func speakerNameTerms(from names: [String]) -> [String] {
+        var out: [String] = []
+        for name in names where MeetingVocabularyContext.isEligibleSpeakerName(name) {
+            for token in name.split(whereSeparator: \.isWhitespace).map(String.init)
+            where MeetingVocabularyContext.isEligibleSpeakerName(token)
+                && token.allSatisfy({ $0.isLetter || $0 == "-" || $0 == "'" })
+                && !out.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame })
+            {
+                out.append(token)
+            }
+        }
+        return out
+    }
+
+    /// `always` plus any `speakerNames` it doesn't already contain (user vocabulary keeps priority).
+    static func appendingSpeakerNames(_ speakerNames: [String], to always: [String]) -> [String] {
+        var result = always
+        for name in speakerNames
+        where !result.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            result.append(name)
+        }
+        return result
+    }
+
     /// Terms from the given text, most frequent first, after any the user always wants.
     static func terms(in texts: [String], always: [String] = [], includeBuiltIn: Bool = true) -> [String] {
         var counts: [String: Int] = [:]
