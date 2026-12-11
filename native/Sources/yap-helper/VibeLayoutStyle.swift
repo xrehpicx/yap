@@ -596,7 +596,18 @@ struct VibeHowItWorksPopover: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var phase: CGFloat = 0
+
+    private var shouldAnimateTrace: Bool {
+        WindowAnimationGate.shouldAnimate(
+            isActiveTab: true,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -681,8 +692,16 @@ struct VibeHowItWorksPopover: View {
         .padding(18)
         .frame(width: 344)
         .background(VibePalette.popoverSurface(scheme))
-        .onAppear {
-            guard !reduceMotion else { return }
+        .onAppear { syncPhase(active: shouldAnimateTrace) }
+        .onChange(of: shouldAnimateTrace) { _, active in syncPhase(active: active) }
+        .onDisappear { syncPhase(active: false) }
+    }
+
+    private func syncPhase(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { phase = 0 }
+        if active {
             withAnimation(.linear(duration: 3.6).repeatForever(autoreverses: false)) {
                 phase = 1
             }

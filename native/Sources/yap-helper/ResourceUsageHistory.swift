@@ -542,6 +542,28 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
     private var lastDayKey: String = ""
     private var cachedTodaySamples: [ResourceSample] = []
     private var isPreviewMode = false
+    /// Number of visible `ResourceTimelineSection` views actively observing live `@Published` updates.
+    /// When `0`, background telemetry still writes JSONL on `queue` with zero main-thread SwiftUI redraws.
+    private var uiObserverCount: Int = 0
+
+    /// Marks Settings → Resources as visible on screen and publishes the latest samples immediately.
+    func beginUIObserving() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.uiObserverCount += 1
+            if self.uiObserverCount == 1 {
+                self.publishOnMain(samples: self.cachedTodaySamples, now: Date(), force: true)
+            }
+        }
+    }
+
+    /// Marks Settings → Resources as hidden/occluded so background 30 s sampling causes zero UI redraws.
+    func endUIObserving() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.uiObserverCount = max(0, self.uiObserverCount - 1)
+        }
+    }
 
     init(store: ResourceUsageStore = ResourceUsageStore()) {
         self.store = store
@@ -634,7 +656,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
             self.cachedTodaySamples = []
             self.previousSnapshot = nil
             self.lastSampledAt = nil
-            self.publishOnMain(samples: [], now: Date())
+            self.publishOnMain(samples: [], now: Date(), force: true)
         }
     }
 
@@ -727,7 +749,8 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func publishOnMain(samples: [ResourceSample], now: Date) {
+    private func publishOnMain(samples: [ResourceSample], now: Date, force: Bool = false) {
+        guard force || uiObserverCount > 0 else { return }
         let summary = ResourceUsageSummary.compute(from: samples)
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isPreviewMode else { return }

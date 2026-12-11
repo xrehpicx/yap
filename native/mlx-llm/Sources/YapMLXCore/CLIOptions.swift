@@ -9,7 +9,7 @@ public struct CLIOptions: Equatable, Sendable {
     /// Root of the on-disk weight cache (`<cache-dir>/<org>/<name>/`).
     public var cacheDir: URL = CLIOptions.defaultCacheDir
     /// Seconds without requests before the process exits and frees all unified memory. `0` disables.
-    public var idleTimeout: TimeInterval = 600
+    public var idleTimeout: TimeInterval = 180
     /// Download the weights (JSON progress lines on stdout), then exit without serving.
     public var downloadOnly = false
     /// Exit when this process exits, so a crashed parent never strands GPU memory.
@@ -102,7 +102,7 @@ public struct CLIOptions: Equatable, Sendable {
           --cache-dir <dir>         LLM weight cache (default ~/Library/Application Support/yap/models/mlx)
           --music-cache-dir <dir>   SA3 music cache (default ~/Library/Application Support/yap/models/sa3-small-music)
           --image-cache-dir <dir>   FLUX.2 image cache (default ~/Library/Application Support/yap/models/flux2-klein-4b-4bit)
-          --idle-timeout <secs>     Exit after this long without requests (default 600, 0 = never)
+          --idle-timeout <secs>     Exit after this long without requests (default 180, 0 = never)
           --download-only           Download LLM weights with JSON progress lines on stdout, then exit
           --download-music          Download SA3 Small-Music weights (3 files, ~1.05 GB), then exit
           --music-status            Print SA3 Small-Music cache status as JSON, then exit

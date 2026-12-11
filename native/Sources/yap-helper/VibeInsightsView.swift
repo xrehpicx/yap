@@ -879,32 +879,40 @@ private struct BlinkingCaret: View {
     var width: CGFloat = 2
     var color: Color = Palette.accent
     var animate: Bool = true
+    @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
 
+    private var shouldBlink: Bool {
+        WindowAnimationGate.shouldAnimate(
+            isActiveTab: animate && isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
+
     var body: some View {
-        let shouldBlink = animate && !reduceMotion
         RoundedRectangle(cornerRadius: 0.5)
             .fill(color)
             .frame(width: width, height: height)
             .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
-            .onAppear {
-                guard shouldBlink else { return }
-                withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
-                    dim = true
-                }
+            .onAppear { syncAnimation(active: shouldBlink) }
+            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+            .onDisappear { syncAnimation(active: false) }
+    }
+
+    private func syncAnimation(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { dim = false }
+        if active {
+            withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
+                dim = true
             }
-            .onChange(of: shouldBlink) { _, active in
-                if active {
-                    withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
-                        dim = true
-                    }
-                } else {
-                    withAnimation(.linear(duration: 0.1)) {
-                        dim = false
-                    }
-                }
-            }
+        }
     }
 }
 
@@ -2604,9 +2612,17 @@ private struct OrbitVibeLayout: View {
     let actions: VibeActions
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var hoveredSpeakerID: String?
 
     var body: some View {
+        let orbitActive = WindowAnimationGate.shouldAnimate(
+            isActiveTab: actions.isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
         GeometryReader { geo in
             HStack(spacing: 0) {
                 // Left orbital field
@@ -2618,10 +2634,10 @@ private struct OrbitVibeLayout: View {
                         endRadius: 220
                     )
 
-                    if reduceMotion {
+                    if !orbitActive {
                         orbitCanvas(phaseDegrees: 0)
                     } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { tl in
+                        TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !orbitActive)) { tl in
                             let secs = tl.date.timeIntervalSinceReferenceDate
                             let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
                             orbitCanvas(phaseDegrees: deg)

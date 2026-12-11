@@ -2476,17 +2476,20 @@ private struct LiveSegmentedMeterRow: View {
     let paused: Bool
     let levelProvider: (() -> Float)?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private let barCount = 34
 
     var body: some View {
+        let shouldPause = paused || !windowOnScreen || !isActiveTab
         HStack(spacing: 7) {
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .frame(width: 22, alignment: .leading)
 
-            if paused {
+            if shouldPause {
                 HStack(spacing: 0) {
                     ForEach(0..<barCount, id: \.self) { i in
                         Capsule()

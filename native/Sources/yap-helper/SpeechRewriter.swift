@@ -65,8 +65,9 @@ actor SpeechRewriter {
         }
     }
 
-    /// `yap-mlx` exits after this long without requests, returning its memory to macOS.
-    static let mlxIdleTimeoutSeconds = 600
+    /// `yap-mlx` exits after this long without requests, returning its ~1.2 GB memory to macOS.
+    /// Warm reload takes ~1.4 s off the key-up critical path while active dictation sessions stay warm.
+    static let mlxIdleTimeoutSeconds = 180
 
     private var serverProcess: Process?
     private var serverPort: UInt16 = 0

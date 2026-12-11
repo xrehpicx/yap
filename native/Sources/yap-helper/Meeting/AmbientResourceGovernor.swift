@@ -52,7 +52,7 @@ struct AmbientCadence: Equatable, Sendable {
     var workerIdleTTLSeconds: Double
 
     static func forTier(_ tier: AmbientResourceTier, onACPower: Bool = true) -> AmbientCadence {
-        let ttl: Double = onACPower ? 120 : 60
+        let ttl: Double = onACPower ? 60 : 30
         switch tier {
         case .fast:
             return AmbientCadence(

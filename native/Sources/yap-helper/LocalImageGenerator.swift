@@ -1028,11 +1028,19 @@ actor LocalImageGenerator {
         return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
     }
 
+    nonisolated static let decodedImageCacheCountLimit = 40
+    nonisolated static let decodedImageCacheTotalCostLimit = 24 * 1024 * 1024 // 24 MB max decoded cover RAM
+
     private nonisolated(unsafe) static let decodedImageCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 96
+        c.countLimit = decodedImageCacheCountLimit
+        c.totalCostLimit = decodedImageCacheTotalCostLimit
         return c
     }()
+
+    nonisolated static var decodedImageCacheLimits: (countLimit: Int, totalCostLimit: Int) {
+        (decodedImageCache.countLimit, decodedImageCache.totalCostLimit)
+    }
 
     nonisolated static func clearDecodedImageCache() {
         decodedImageCache.removeAllObjects()
@@ -1052,7 +1060,13 @@ actor LocalImageGenerator {
         guard let data = try? Data(contentsOf: url),
               let img = NSImage(data: data)
         else { return nil }
-        decodedImageCache.setObject(img, forKey: cacheKey)
+        let pixelCost: Int
+        if let rep = img.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            pixelCost = rep.pixelsWide * rep.pixelsHigh * 4
+        } else {
+            pixelCost = max(data.count, Int(img.size.width * img.size.height * 4))
+        }
+        decodedImageCache.setObject(img, forKey: cacheKey, cost: max(1, pixelCost))
         return img
     }
 

@@ -413,7 +413,13 @@ struct AmbientTimelineView: View {
                 .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
                 .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
                 .onAppear { pushWindowBackdrop() }
-                .onDisappear { store.ambientCoverBackdrop = nil }
+                .onDisappear {
+                    store.ambientCoverBackdrop = nil
+                    if store.ambientPreview == nil {
+                        docs = [:]
+                        missingDocs = []
+                    }
+                }
 
                 AmbientHeaderHairline(
                     isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: isActiveTab && !reduceMotion)
@@ -945,7 +951,7 @@ struct AmbientTimelineView: View {
         case .capturingEpisode:
             HStack(spacing: 7) {
                 AmbientCaret(animate: isActiveTab && !reduceMotion)
-                if isActiveTab {
+                if isActiveTab && store.isMainWindowVisibleOnScreen {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
                         statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
                     }
