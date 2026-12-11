@@ -378,6 +378,28 @@ final class AmbientSliceStateMachine {
         Double(max(0, cursorSamples - episodeStartSample)) / TwoStageSpeechGate.sampleRate
     }
 
+    /// Monotonic 16 kHz sample cursor across idle + active capture.
+    var currentCursorSamples: Int64 { cursorSamples }
+    /// Monotonic 16 kHz sample index where the current episode started.
+    var currentEpisodeStartSample: Int64 { episodeStartSample }
+    /// Monotonic 16 kHz sample index where the current slice started.
+    var currentSliceStartSample: Int64 { sliceStartSample }
+
+    /// Advances the idle clock when zero-timer HAL deep quiet sleep skipped `seconds` of silence,
+    /// keeping `cursorSamples`, `secondsSinceLastSeal`, and padded episode audio 1:1 with wall clock.
+    func advanceIdleSilence(seconds: Double) {
+        guard state == .idle, seconds > 0 else { return }
+        let samples = Int64((seconds * TwoStageSpeechGate.sampleRate).rounded())
+        guard samples > 0 else { return }
+        let exactSec = Double(samples) / TwoStageSpeechGate.sampleRate
+        cursorSamples += samples
+        cursorSeconds += exactSec
+        metrics.totalWallSeconds += exactSec
+        prePrimary.removeAll(keepingCapacity: true)
+        preMic.removeAll(keepingCapacity: true)
+        onsetStreak = 0
+    }
+
     /// Absolute machine-clock second the current episode started at.
     var currentEpisodeStartSeconds: Double { Double(episodeStartSample) / TwoStageSpeechGate.sampleRate }
 

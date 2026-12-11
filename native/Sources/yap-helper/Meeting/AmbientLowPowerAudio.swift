@@ -163,6 +163,10 @@ final class AmbientRawPreGate: @unchecked Sendable {
     private let ring: UnsafeMutablePointer<Float>
     private var writeIndex: UInt64 = 0
     private var readIndex: UInt64 = 0
+    /// Raw samples skipped while the gate was closed in deep quiet sleep (or evicted from the ring),
+    /// consumed by `AmbientRecordingController` so `AmbientSliceStateMachine`'s episode clock stays
+    /// 1:1 aligned with wall clock across quiet gaps.
+    private var pendingSkippedSamples: UInt64 = 0
     private(set) var sampleRate: Double = 48_000
 
     // Adaptive noise floor (dBFS) and sub-block ring history.
@@ -214,6 +218,7 @@ final class AmbientRawPreGate: @unchecked Sendable {
         if let sampleRate, sampleRate > 0 { self.sampleRate = sampleRate }
         writeIndex = 0
         readIndex = 0
+        pendingSkippedSamples = 0
         noiseFloorDB = -58.0
         floorInitialized = false
         for i in 0..<recentSubDB.count { recentSubDB[i] = -70.0 }
@@ -376,7 +381,11 @@ final class AmbientRawPreGate: @unchecked Sendable {
                 let maxAvailable = min(writeIndex, UInt64(Self.ringCapacity - 256))
                 let earliest = writeIndex &- maxAvailable
                 let target = blockStartSample > preSamples ? (blockStartSample &- preSamples) : 0
-                readIndex = max(readIndex, max(earliest, target))
+                let newRead = max(readIndex, max(earliest, target))
+                if newRead > readIndex {
+                    pendingSkippedSamples &+= (newRead &- readIndex)
+                    readIndex = newRead
+                }
             }
         } else if gateOpen {
             holdRemainingSamples -= count
@@ -404,7 +413,9 @@ final class AmbientRawPreGate: @unchecked Sendable {
         let w = writeIndex
         let maxAvail = UInt64(Self.ringCapacity - 256)
         if w > readIndex && (w &- readIndex) > maxAvail {
-            readIndex = w &- maxAvail
+            let newRead = w &- maxAvail
+            pendingSkippedSamples &+= (newRead &- readIndex)
+            readIndex = newRead
         }
         guard w > readIndex else { return 0 }
         let count = Int(w &- readIndex)
@@ -419,6 +430,20 @@ final class AmbientRawPreGate: @unchecked Sendable {
         }
         readIndex = w
         return count
+    }
+
+    /// Returns and clears the count of raw samples skipped while the gate was asleep.
+    func takeSkippedSamples() -> UInt64 {
+        let s = pendingSkippedSamples
+        pendingSkippedSamples = 0
+        return s
+    }
+
+    /// Seconds elapsed since the last drained sample (skipped + unread), used in deep quiet sleep
+    /// to close idle episodes promptly once `episodeGapSeconds` passes.
+    var unreadOrSkippedSeconds: Double {
+        let unread = writeIndex > readIndex ? (writeIndex &- readIndex) : 0
+        return Double(pendingSkippedSamples &+ unread) / max(1, sampleRate)
     }
 
     /// Snapshots the trailing `seconds` of raw audio from the circular ring (for alert classification)
@@ -613,6 +638,28 @@ final class AmbientHALCapture: @unchecked Sendable {
         let open = preGate.isGateOpen
         gateLock.unlock()
         return (n, sr, open)
+    }
+
+    /// Drains unread raw samples and also returns how many quiet raw samples were skipped while the
+    /// gate was closed, so the episode sample clock stays 1:1 with wall clock.
+    func drainUnreadWithSkipped(
+        into destination: inout [Float]
+    ) -> (count: Int, sampleRate: Double, gateOpen: Bool, skippedSamples: UInt64) {
+        gateLock.lock()
+        let n = preGate.drainUnread(into: &destination)
+        let skipped = preGate.takeSkippedSamples()
+        let sr = preGate.sampleRate
+        let open = preGate.isGateOpen
+        gateLock.unlock()
+        return (n, sr, open, skipped)
+    }
+
+    /// Quiet seconds elapsed since the last drained sample (read safely during housekeeping ticks).
+    var quietSecondsSinceLastDrain: Double {
+        gateLock.lock()
+        let secs = preGate.unreadOrSkippedSeconds
+        gateLock.unlock()
+        return secs
     }
 
     func resetGate() {

@@ -374,4 +374,38 @@ final class DictationRewriterTests: XCTestCase {
             .reject("negation_flip")
         )
     }
+
+    func testRepairsAndGuardsAgainstMalformedContractionTypos() {
+        // Exact Gemma 4 E2B live regression: emitted "it't not showing" when raw had "it's not showing".
+        let raw = "it's not showing up in the sidebar right now"
+        let typoOutput = "It't not showing up in the sidebar right now."
+        let repaired = DictationRewriter.stripDelimiters(typoOutput, original: raw)
+        XCTAssertEqual(repaired, "It's not showing up in the sidebar right now.")
+        XCTAssertEqual(DictationRewriter.validate(input: raw, output: repaired, formattingRaw: true), .accept)
+
+        // Lowercase, curly apostrophe, and doubled contraction suffixes repair cleanly (preserving apostrophe style).
+        XCTAssertEqual(
+            DictationRewriter.repairMalformedContractions(
+                "I think it't fine, that’t right, and I don't't want to didn't't break it.",
+                original: "I think it's fine, that's right, and I don't want to didn't break it."
+            ),
+            "I think it's fine, that’s right, and I don't want to didn't break it."
+        )
+
+        // If an unrepaired malformed contraction reaches `validate`, it must be rejected.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "it's not showing up in the sidebar right now",
+                output: "It't not showing up in the sidebar right now."
+            ),
+            .reject("malformed_contraction:it't")
+        )
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I don't want to break the build today.",
+                output: "I don't't want to break the build today."
+            ),
+            .reject("malformed_contraction:don't't")
+        )
+    }
 }

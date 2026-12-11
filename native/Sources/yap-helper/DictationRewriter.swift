@@ -334,6 +334,69 @@ enum DictationRewriter {
     private static let unaskedQuotedTermRegex = try! NSRegularExpression(
         pattern: #"(?:"|“)([A-Za-z0-9][A-Za-z0-9'’._+-]*(?:\s+[A-Za-z0-9][A-Za-z0-9'’._+-]*)?[.,!?;:]?)(?:"|”)"#
     )
+    private static let doubledContractionRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b([A-Za-z]+)(['’])(t|s|re|ve|ll|m|d)['’]\3\b"#
+    )
+    private static let brokenSContractionRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(it|that|what|there|here|where|who|he|she|let)(['’])t\b"#
+    )
+
+    /// Repairs malformed LLM contraction typos (e.g. Gemma 4 E2B emitting `"it't"` for `"it's"` or
+    /// `"don't't"` for `"don't"`) whenever the malformed token was not already present in `original`.
+    static func repairMalformedContractions(_ output: String, original: String) -> String {
+        guard output.contains("'") || output.contains("’") else { return output }
+        let normalizedOriginal = original.replacingOccurrences(of: "’", with: "'").lowercased()
+
+        func replaceMatches(
+            in text: String,
+            regex: NSRegularExpression,
+            replacement: (_ match: NSTextCheckingResult, _ source: NSString) -> String
+        ) -> String {
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { return text }
+            var out = text
+            for match in matches.reversed() {
+                let token = ns.substring(with: match.range)
+                let normToken = token.replacingOccurrences(of: "’", with: "'").lowercased()
+                guard !normalizedOriginal.contains(normToken) else { continue }
+                guard let range = Range(match.range, in: out) else { continue }
+                out.replaceSubrange(range, with: replacement(match, ns))
+            }
+            return out
+        }
+
+        var repaired = replaceMatches(in: output, regex: doubledContractionRegex) { match, ns in
+            let stem = ns.substring(with: match.range(at: 1))
+            let apos = ns.substring(with: match.range(at: 2))
+            let suffix = ns.substring(with: match.range(at: 3))
+            return "\(stem)\(apos)\(suffix)"
+        }
+        repaired = replaceMatches(in: repaired, regex: brokenSContractionRegex) { match, ns in
+            let stem = ns.substring(with: match.range(at: 1))
+            let apos = ns.substring(with: match.range(at: 2))
+            let isAllCaps = stem.count > 1 && stem == stem.uppercased() && stem != stem.lowercased()
+            return "\(stem)\(apos)\(isAllCaps ? "S" : "s")"
+        }
+        return repaired
+    }
+
+    private static func firstNovelMalformedContraction(in output: String, original: String) -> String? {
+        guard output.contains("'") || output.contains("’") else { return nil }
+        let normalizedOriginal = original.replacingOccurrences(of: "’", with: "'").lowercased()
+        let ns = output as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        for regex in [doubledContractionRegex, brokenSContractionRegex] {
+            for match in regex.matches(in: output, range: fullRange) {
+                let token = ns.substring(with: match.range)
+                let normToken = token.replacingOccurrences(of: "’", with: "'").lowercased()
+                if !normalizedOriginal.contains(normToken) {
+                    return normToken
+                }
+            }
+        }
+        return nil
+    }
 
     /// Strips newly invented double-quote pairs around single words or 2-word terms (e.g.
     /// `use "passkey"` → `use passkey`) when the speaker's raw input contained zero quotation marks
@@ -365,7 +428,8 @@ enum DictationRewriter {
                 out = inner.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        return stripUnaskedTermQuotes(out, original: original)
+        out = stripUnaskedTermQuotes(out, original: original)
+        return repairMalformedContractions(out, original: original)
     }
 
     static func validate(
@@ -377,6 +441,10 @@ enum DictationRewriter {
 
         for marker in promptEchoMarkers where trimmedOut.contains(marker) && !trimmedIn.contains(marker) {
             return .reject("prompt_echo:\(marker)")
+        }
+
+        if let malformed = firstNovelMalformedContraction(in: trimmedOut, original: trimmedIn) {
+            return .reject("malformed_contraction:\(malformed)")
         }
 
         let lowIn = trimmedIn.lowercased()

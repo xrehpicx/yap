@@ -10,6 +10,7 @@ struct MeetingSideNotesPane: View {
     var showsHeader = true
     /// False when an enclosing rail already draws the card.
     var drawsCard = true
+    var headerHeight: CGFloat = 32
     @Environment(\.colorScheme) private var scheme
     @State private var momentsCollapsed = false
     @FocusState private var editorFocused: Bool
@@ -73,7 +74,7 @@ struct MeetingSideNotesPane: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 32)
+                .frame(height: headerHeight)
 
                 Rectangle()
                     .fill(Surface.faintHairline(scheme))
@@ -2510,20 +2511,24 @@ struct HomeNotetakerView: View {
             }
         }
         .background(alignment: .top) {
-            let showLivingFallbackBackdrop = isGeneratingThisCover && resolvedCover.image == nil && resolvedCover.palette == nil
-            if store.config.meetingAlbumArtEnabled,
-               (resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallbackBackdrop)
-            {
-                let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
-                AppleMusicCoverBackdrop(
-                    image: resolvedCover.image,
-                    imagePath: resolvedCover.path,
-                    palette: resolvedCover.palette,
-                    fallbackColors: showLivingFallbackBackdrop ? (fallbackTriad.0, fallbackTriad.2) : nil,
-                    height: 300,
-                    opacity: 0.62,
-                    revision: activeMeetingCoverRevision
-                )
+            // When `sideBySideNotesActive` is true, `HomeView` hoists `AppleMusicCoverBackdrop`
+            // onto the full-width outer container spanning both Meeting Detail and the Notes rail.
+            if !sideBySideNotesActive {
+                let showLivingFallbackBackdrop = isGeneratingThisCover && resolvedCover.image == nil && resolvedCover.palette == nil
+                if store.config.meetingAlbumArtEnabled,
+                   (resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallbackBackdrop)
+                {
+                    let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
+                    AppleMusicCoverBackdrop(
+                        image: resolvedCover.image,
+                        imagePath: resolvedCover.path,
+                        palette: resolvedCover.palette,
+                        fallbackColors: showLivingFallbackBackdrop ? (fallbackTriad.0, fallbackTriad.2) : nil,
+                        height: 300,
+                        opacity: 0.62,
+                        revision: activeMeetingCoverRevision
+                    )
+                }
             }
         }
     }
@@ -2609,6 +2614,27 @@ struct HomeNotetakerView: View {
     }
 
     @MainActor
+    private func syncOuterMeetingBackdrop(for meetingId: String) {
+        guard store.config.meetingAlbumArtEnabled else {
+            store.meetingDetailCoverId = nil
+            store.meetingDetailCoverBackdrop = nil
+            return
+        }
+        store.meetingDetailCoverId = meetingId
+        if activeMeetingCoverPath != nil || activeMeetingCoverPalette != nil {
+            store.meetingDetailCoverBackdrop = WindowCoverBackdrop(
+                imagePath: activeMeetingCoverPath,
+                palette: activeMeetingCoverPalette,
+                height: 300,
+                opacity: 0.62,
+                revision: activeMeetingCoverRevision
+            )
+        } else {
+            store.meetingDetailCoverBackdrop = nil
+        }
+    }
+
+    @MainActor
     private func loadOrGenerateMeetingCover(for doc: MeetingTranscriptDocument, force: Bool) async {
         if activeMeetingCoverMeetingId != doc.id {
             showMeetingCoverPopover = false
@@ -2617,6 +2643,7 @@ struct HomeNotetakerView: View {
             activeMeetingCoverPath = nil
             activeMeetingCoverPalette = nil
             activeMeetingCoverCaption = ""
+            syncOuterMeetingBackdrop(for: doc.id)
         }
 
         if let previewURL = store.previewMeetingCoverURL {
@@ -2628,6 +2655,7 @@ struct HomeNotetakerView: View {
             activeMeetingCoverPalette = pal
             activeMeetingCoverCaption = CoverImageMetadata.load(forImageAt: previewURL)?.line
                 ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+            syncOuterMeetingBackdrop(for: doc.id)
             return
         }
 
@@ -2650,6 +2678,7 @@ struct HomeNotetakerView: View {
                     activeMeetingCoverPath = coverURL.standardizedFileURL.path
                     activeMeetingCoverPalette = pal
                     activeMeetingCoverCaption = caption
+                    syncOuterMeetingBackdrop(for: doc.id)
                 }
                 return
             } else if activeMeetingCoverImage == nil {
@@ -2658,6 +2687,7 @@ struct HomeNotetakerView: View {
                 activeMeetingCoverPath = coverURL.standardizedFileURL.path
                 activeMeetingCoverPalette = pal
                 activeMeetingCoverCaption = caption
+                syncOuterMeetingBackdrop(for: doc.id)
             }
         }
 
@@ -2677,15 +2707,20 @@ struct HomeNotetakerView: View {
                 activeMeetingCoverPath = nil
                 activeMeetingCoverPalette = nil
                 activeMeetingCoverCaption = ""
+                syncOuterMeetingBackdrop(for: doc.id)
             }
             return
         }
 
         guard generatingCoverMeetingId != doc.id else { return }
         generatingCoverMeetingId = doc.id
+        store.meetingDetailGeneratingCoverId = doc.id
         defer {
             if generatingCoverMeetingId == doc.id {
                 generatingCoverMeetingId = nil
+            }
+            if store.meetingDetailGeneratingCoverId == doc.id {
+                store.meetingDetailGeneratingCoverId = nil
             }
         }
 
@@ -2720,6 +2755,7 @@ struct HomeNotetakerView: View {
                 activeMeetingCoverPalette = loadedPalette
                 activeMeetingCoverCaption = brief.line
                 activeMeetingCoverRevision &+= 1
+                syncOuterMeetingBackdrop(for: doc.id)
             }
         } catch {
             // Silently keep fallback gradient on deferral/busy; retries on next open or manual Regenerate.
@@ -4078,6 +4114,9 @@ struct HomeNotetakerView: View {
         activeMeetingCoverPalette = nil
         activeMeetingCoverCaption = ""
         showMeetingCoverPopover = false
+        store.meetingDetailCoverId = nil
+        store.meetingDetailCoverBackdrop = nil
+        store.meetingDetailGeneratingCoverId = nil
     }
 
     private func openMeeting(_ id: String, initialSearchQuery: String = "") {

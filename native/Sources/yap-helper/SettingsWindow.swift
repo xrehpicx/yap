@@ -196,6 +196,11 @@ final class AppStore: ObservableObject {
     @Published var isGeneratingHomeCover: Bool = false
     @Published var ambientCoverBackdrop: WindowCoverBackdrop? = nil
     @Published var vibesCoverBackdrop: WindowCoverBackdrop? = nil
+    /// Active Meeting Detail cover state pushed by `HomeNotetakerView` so the full-width outer
+    /// workspace backdrop (spanning Meeting Detail + Notes companion rail) stays live-synced.
+    @Published var meetingDetailCoverId: String? = nil
+    @Published var meetingDetailCoverBackdrop: WindowCoverBackdrop? = nil
+    @Published var meetingDetailGeneratingCoverId: String? = nil
 
     /// Test/preview hooks so off-screen WindowPreviewTests never trigger disk/GPU cover generation.
     var previewHomeCoverURL: URL? = nil
@@ -3274,15 +3279,16 @@ private struct HomeView: View {
                         .transition(.opacity)
                 } else if isSavedMeetingFocus {
                     if store.showsSavedMeetingCompanionRail {
-                        MeetingCompanionRail(store: store) {
+                        MeetingCompanionRail(
+                            store: store,
+                            headerHeight: chrome.barHeight,
+                            translucentOverCover: true
+                        ) {
                             withAnimation(.snappy(duration: 0.22)) {
                                 store.meetingNotesPaneOverride = false
                             }
                         }
                         .frame(width: 288)
-                        .padding(.trailing, 10)
-                        .padding(.top, 10)
-                        .padding(.bottom, 10)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 } else if showsLibraryDashboard {
@@ -3317,6 +3323,45 @@ private struct HomeView: View {
                     .padding(.bottom, 8)
                     .animation(.snappy(duration: 0.3), value: store.needsPermission)
                     .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
+                }
+            }
+            .background(alignment: .top) {
+                if isSavedMeetingFocus,
+                   let doc = store.selectedMeetingDocument,
+                   store.config.meetingAlbumArtEnabled
+                {
+                    let liveBackdrop = store.meetingDetailCoverId == doc.id ? store.meetingDetailCoverBackdrop : nil
+                    let diskCoverURL = LocalImageGenerator.meetingCoverURL(
+                        meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
+                    )
+                    let resolvedCover = MeetingCoverStateResolver.resolve(
+                        forMeetingId: doc.id,
+                        active: MeetingCoverActiveState(
+                            meetingId: liveBackdrop != nil ? doc.id : nil,
+                            image: nil,
+                            path: liveBackdrop?.imagePath,
+                            palette: liveBackdrop?.palette,
+                            caption: ""
+                        ),
+                        albumArtEnabled: store.config.meetingAlbumArtEnabled,
+                        previewCoverURL: store.previewMeetingCoverURL,
+                        diskCoverURL: diskCoverURL
+                    )
+                    let isGenerating = store.meetingDetailGeneratingCoverId == doc.id
+                    let showLivingFallback = isGenerating && resolvedCover.path == nil && resolvedCover.palette == nil
+                    if resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallback {
+                        let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
+                        AppleMusicCoverBackdrop(
+                            image: resolvedCover.image,
+                            imagePath: resolvedCover.path,
+                            palette: resolvedCover.palette,
+                            fallbackColors: showLivingFallback ? (fallbackTriad.0, fallbackTriad.2) : nil,
+                            height: 300,
+                            opacity: 0.62,
+                            revision: liveBackdrop?.revision ?? 0
+                        )
+                        .allowsHitTesting(false)
+                    }
                 }
             }
             .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)

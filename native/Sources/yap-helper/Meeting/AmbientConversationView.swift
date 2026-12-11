@@ -705,13 +705,20 @@ struct AmbientConversationView: View {
                     }
                 )
                 .padding(.leading, 10)
-            case .cue(let cue, let time):
+            case .cue(let cue, _):
+                let audioDur = max(0, clock.total - clock.audioOffset)
+                let resolvedTarget = AmbientCueClip.resolveTarget(
+                    for: cue,
+                    sessionStart: moment.start,
+                    doc: doc,
+                    sessionDuration: audioDur
+                )
                 AmbientMarginNote(
-                    timeLabel: AmbientFormat.clock(timeOffset(time, derived: derived)),
+                    timeLabel: AmbientFormat.clock(timeOffset(resolvedTarget.transcriptTimestamp, derived: derived)),
                     symbol: cue.symbol,
                     text: cue.isNameCall ? (cue.detail.isEmpty ? cue.title : "\(cue.title) · \(cue.detail)") : cue.title,
-                    hasAudio: clock.hasAudio(at: time),
-                    onPlay: { play(fromTranscript: time, clock: clock) },
+                    hasAudio: resolvedTarget.audioRange != nil,
+                    onPlay: { play(fromTranscript: resolvedTarget.transcriptTimestamp, clock: clock) },
                     clipId: cue.id,
                     player: player,
                     onToggleClip: {

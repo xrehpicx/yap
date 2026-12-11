@@ -94,6 +94,39 @@ final class WindowPreviewTests: XCTestCase {
                 }
                 store.setPreviewMeeting(doc: doc, notes: "")
             }),
+            // Meeting Detail with cover art AND side-by-side Notes companion rail open (seamless full-width wash).
+            ("home-meeting-review-cover-notes", CGSize(width: 980, height: 600), { store in
+                let doc = Self.moodReviewDoc()
+                store.previewAudioState = Self.previewAudio(duration: 600, currentTime: 212)
+                if let url = Self.syntheticCoverURL(name: "meeting-detail", palette: ["sapphire", "cyan", "amber"]) {
+                    store.previewMeetingCoverURL = url
+                }
+                store.setPreviewMeeting(
+                    doc: doc,
+                    notes: "- Confirm launch checklist before Friday\n- [03:32] Ship full-bleed cover wash across Notes rail\n- Follow up on Q3 deck numbers",
+                    moments: [
+                        MeetingMoment(
+                            id: "m-1",
+                            timestampSeconds: 74,
+                            windowStart: 70,
+                            windowEnd: 82,
+                            userNote: "Agreed to unify the cover backdrop across the companion rail",
+                            sourceQuote: "Let's make the top wash flow edge-to-edge behind Notes too.",
+                            speakerNames: ["Alex", "You"]
+                        ),
+                        MeetingMoment(
+                            id: "m-2",
+                            timestampSeconds: 212,
+                            windowStart: 208,
+                            windowEnd: 220,
+                            userNote: "Verified dark and light mode readability",
+                            sourceQuote: "Keep the 0.5 pt divider crisp so Notes stays distinct.",
+                            speakerNames: ["Priya"]
+                        ),
+                    ]
+                )
+                store.meetingNotesPaneOverride = true
+            }),
             // Approved Fable 5.2 Meetings List: borderless 58pt rows, 46pt crisp covers, text-edge inset hairlines.
             ("home-meetings-list-cover", CGSize(width: 820, height: 560), { store in
                 let specs: [(String, Double, [String], [String])] = [

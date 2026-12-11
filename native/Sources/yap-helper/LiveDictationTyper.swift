@@ -953,25 +953,33 @@ enum SmartDetachedClipboard {
         guard !typedWords.isEmpty, !finalSpans.isEmpty else { return nil }
 
         let maxAnchor = min(3, typedWords.count)
-        for anchorLen in stride(from: maxAnchor, through: min(2, maxAnchor), by: -1) {
+        let minAnchor = typedWords.count == 1 ? 1 : 2
+        for anchorLen in stride(from: maxAnchor, through: minAnchor, by: -1) {
             let needle = Array(typedWords.suffix(anchorLen))
+            if anchorLen == 1, KeyUpSuffixDiff.weakSingleAnchorStopwords.contains(needle[0]) {
+                continue
+            }
             guard finalSpans.count >= anchorLen else { continue }
-            for idx in stride(from: finalSpans.count - anchorLen, through: 0, by: -1) {
-                var ok = true
-                for k in 0..<anchorLen {
-                    if finalSpans[idx + k].normalized != needle[k] {
-                        ok = false
-                        break
-                    }
+            let candidates = KeyUpSuffixDiff.matchingAnchorStarts(
+                needle: needle,
+                in: finalSpans,
+                expectedEndIndex: typedWords.count
+            )
+            for idx in candidates {
+                let endIdx = finalSpans[idx + anchorLen - 1].endIndex
+                var rest = String(finalText[endIdx...])
+                if alreadyTyped.hasSuffix(" "), rest.hasPrefix(" ") {
+                    rest.removeFirst()
                 }
-                if ok {
-                    let endIdx = finalSpans[idx + anchorLen - 1].endIndex
-                    var rest = String(finalText[endIdx...])
-                    if alreadyTyped.hasSuffix(" "), rest.hasPrefix(" ") {
-                        rest.removeFirst()
-                    }
-                    return rest
+                let finalPreTokens = finalSpans[0..<(idx + anchorLen)].map(\.normalized)
+                if KeyUpSuffixDiff.wouldDuplicateTailSpan(
+                    keptTyped: alreadyTyped,
+                    insertedText: rest,
+                    finalPreAnchorTokens: finalPreTokens
+                ) {
+                    continue
                 }
+                return rest
             }
         }
         return nil
@@ -1485,78 +1493,79 @@ enum KeyUpSuffixDiff {
         let maxAnchor = min(3, aSpans.count)
         let minAnchor = aSpans.count == 1 ? 1 : 2
         let expectedEnd = aSpans.count
+        let aLastSpan = aSpans[aSpans.count - 1]
+        let aTrailingPunct = trailingPunctuation(of: alreadyTyped[aLastSpan.startIndex..<aLastSpan.endIndex])
+        let alreadyEndsWithSpace = alreadyTyped.last?.isWhitespace == true
 
-        var matchedFinalLastIdx: Int?
         for anchorLen in stride(from: maxAnchor, through: minAnchor, by: -1) {
             guard fSpans.count >= anchorLen else { continue }
             let aStart = aSpans.count - anchorLen
             let needle = aSpans[aStart..<aSpans.count].map(\.normalized)
+            if anchorLen == 1, weakSingleAnchorStopwords.contains(needle[0]) {
+                // Only allow a single stopword anchor if it matches the very first word of `finalText`.
+                guard fSpans[0].normalized == needle[0] else { continue }
+            }
 
-            var bestEndIdx: Int?
-            var bestDistance = Int.max
-            for fStart in stride(from: fSpans.count - anchorLen, through: 0, by: -1) {
-                var matched = true
-                for k in 0..<anchorLen {
-                    if fSpans[fStart + k].normalized != needle[k] {
-                        matched = false
-                        break
+            let candidates = matchingAnchorStarts(needle: needle, in: fSpans, expectedEndIndex: expectedEnd)
+            for fStart in candidates {
+                if anchorLen == 1, weakSingleAnchorStopwords.contains(needle[0]), fStart != 0 {
+                    continue
+                }
+                let fLastIdx = fStart + anchorLen - 1
+                let fLastSpan = fSpans[fLastIdx]
+                let fTrailingPunct = trailingPunctuation(of: finalText[fLastSpan.startIndex..<fLastSpan.endIndex])
+                let missingPunct: String
+                if fTrailingPunct.isEmpty {
+                    missingPunct = ""
+                } else if aTrailingPunct.isEmpty {
+                    missingPunct = fTrailingPunct
+                } else if fTrailingPunct.hasPrefix(aTrailingPunct) {
+                    missingPunct = String(fTrailingPunct.dropFirst(aTrailingPunct.count))
+                } else {
+                    missingPunct = ""
+                }
+
+                let restAfterSpan = String(finalText[fLastSpan.endIndex...])
+                let hasRemainingWords = !restAfterSpan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                let candidateTail: String
+                if hasRemainingWords {
+                    if alreadyEndsWithSpace {
+                        candidateTail = String(restAfterSpan.drop(while: { $0 == " " }))
+                    } else if restAfterSpan.first?.isWhitespace == true {
+                        candidateTail = missingPunct + restAfterSpan
+                    } else {
+                        candidateTail = missingPunct + " " + restAfterSpan
                     }
+                } else if !missingPunct.isEmpty {
+                    candidateTail = missingPunct + restAfterSpan
+                } else if alreadyEndsWithSpace {
+                    candidateTail = ""
+                } else {
+                    candidateTail = restAfterSpan
                 }
-                guard matched else { continue }
-                let endPos = fStart + anchorLen
-                let dist = abs(endPos - expectedEnd)
-                if dist < bestDistance {
-                    bestDistance = dist
-                    bestEndIdx = endPos - 1
+
+                let finalPreTokens = fSpans[0..<(fLastIdx + 1)].map(\.normalized)
+                if wouldDuplicateTailSpan(
+                    keptTyped: alreadyTyped,
+                    insertedText: candidateTail,
+                    finalPreAnchorTokens: finalPreTokens
+                ) {
+                    continue
                 }
-            }
-            if let found = bestEndIdx {
-                matchedFinalLastIdx = found
-                break
+                return candidateTail
             }
         }
-
-        guard let fLastIdx = matchedFinalLastIdx else { return "" }
-
-        let aLastSpan = aSpans[aSpans.count - 1]
-        let fLastSpan = fSpans[fLastIdx]
-
-        let aTrailingPunct = trailingPunctuation(of: alreadyTyped[aLastSpan.startIndex..<aLastSpan.endIndex])
-        let fTrailingPunct = trailingPunctuation(of: finalText[fLastSpan.startIndex..<fLastSpan.endIndex])
-        let missingPunct: String
-        if fTrailingPunct.isEmpty {
-            missingPunct = ""
-        } else if aTrailingPunct.isEmpty {
-            missingPunct = fTrailingPunct
-        } else if fTrailingPunct.hasPrefix(aTrailingPunct) {
-            missingPunct = String(fTrailingPunct.dropFirst(aTrailingPunct.count))
-        } else {
-            missingPunct = ""
-        }
-
-        let restAfterSpan = String(finalText[fLastSpan.endIndex...])
-        let hasRemainingWords = !restAfterSpan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let alreadyEndsWithSpace = alreadyTyped.last?.isWhitespace == true
-
-        if hasRemainingWords {
-            if alreadyEndsWithSpace {
-                return String(restAfterSpan.drop(while: { $0 == " " }))
-            }
-            if restAfterSpan.first?.isWhitespace == true {
-                return missingPunct + restAfterSpan
-            }
-            return missingPunct + " " + restAfterSpan
-        }
-
-        if !missingPunct.isEmpty {
-            return missingPunct + restAfterSpan
-        }
-
-        if alreadyEndsWithSpace {
-            return ""
-        }
-        return restAfterSpan
+        return ""
     }
+
+    /// Common stopwords that must NEVER serve as a standalone 1-token anchor (e.g. matching an
+    /// earlier `"and"` before an already-typed clause and duplicating the entire clause).
+    static let weakSingleAnchorStopwords: Set<String> = [
+        "and", "the", "to", "a", "an", "of", "in", "on", "at", "for",
+        "is", "it", "i", "that", "was", "with", "but", "or", "so", "as",
+        "by", "not", "my", "you", "we", "they", "he", "she", "be", "do", "all",
+    ]
 
     struct WordSpan {
         let normalized: String
@@ -1586,6 +1595,77 @@ enum KeyUpSuffixDiff {
         return spans
     }
 
+    /// Returns all starting indices in `fSpans` matching `needle`, ordered closest to
+    /// `expectedEndIndex` (breaking ties in favor of the later occurrence).
+    static func matchingAnchorStarts(
+        needle: [String],
+        in fSpans: [WordSpan],
+        expectedEndIndex: Int
+    ) -> [Int] {
+        let k = needle.count
+        guard k > 0, fSpans.count >= k else { return [] }
+        var starts: [Int] = []
+        for fStart in stride(from: fSpans.count - k, through: 0, by: -1) {
+            var matched = true
+            for i in 0..<k {
+                if fSpans[fStart + i].normalized != needle[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                starts.append(fStart)
+            }
+        }
+        return starts.sorted { lhs, rhs in
+            let dL = abs((lhs + k) - expectedEndIndex)
+            let dR = abs((rhs + k) - expectedEndIndex)
+            if dL != dR { return dL < dR }
+            return lhs > rhs
+        }
+    }
+
+    /// Duplication guard: returns `true` if `insertedText` begins with a 2+ word span that is
+    /// already present near the tail of `keptTyped` more times than it appeared before the anchor
+    /// in `finalText` (meaning the anchor bound too early and would double an already-typed clause).
+    static func wouldDuplicateTailSpan(
+        keptTyped: String,
+        insertedText: String,
+        finalPreAnchorTokens: [String],
+        tailWindow: Int = 12
+    ) -> Bool {
+        let insertTokens = wordSpans(in: insertedText).map(\.normalized)
+        guard insertTokens.count >= 2 else { return false }
+        let keptTokens = wordSpans(in: keptTyped).map(\.normalized)
+        guard keptTokens.count >= 2 else { return false }
+
+        let keptTail = Array(keptTokens.suffix(tailWindow))
+        let finalPreTail = Array(finalPreAnchorTokens.suffix(tailWindow))
+        let maxStart = min(3, insertTokens.count - 1)
+        for i in 0..<maxStart {
+            let a = insertTokens[i]
+            let b = insertTokens[i + 1]
+            let keptCount = countBigram(a, b, in: keptTail)
+            guard keptCount > 0 else { continue }
+            let finalPreCount = countBigram(a, b, in: finalPreTail)
+            if keptCount > finalPreCount {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func countBigram(_ first: String, _ second: String, in tokens: [String]) -> Int {
+        guard tokens.count >= 2 else { return 0 }
+        var count = 0
+        for i in 0..<(tokens.count - 1) {
+            if tokens[i] == first && tokens[i + 1] == second {
+                count += 1
+            }
+        }
+        return count
+    }
+
     private static func computeAnchoredTailPatch(
         alreadyTyped: String,
         finalText: String,
@@ -1595,52 +1675,81 @@ enum KeyUpSuffixDiff {
         let fSpans = wordSpans(in: finalText)
         guard !aSpans.isEmpty, !fSpans.isEmpty else { return nil }
 
-        // Try trimming 0, 1, or 2 trailing words from `alreadyTyped` (in case the very last word
-        // got corrected/repaired) and matching an anchor of length 4 → 1 words against `finalText`.
-        for trim in 0...min(2, aSpans.count - 1) {
+        let maxTrim = min(2, aSpans.count - 1)
+
+        func evaluateMatch(anchorEndIdx: Int, fStart: Int, anchorLen: Int) -> KeyUpPatch? {
+            let aLastSpan = aSpans[anchorEndIdx - 1]
+            let fLastSpan = fSpans[fStart + anchorLen - 1]
+            let finalPreTokens = fSpans[0..<(fStart + anchorLen)].map(\.normalized)
+
+            // Diff from the anchor word's start so trailing punctuation changes on the anchor word
+            // (e.g. `"mistakes"` -> `"mistakes."`) are preserved cleanly; fall back to `endIndex`
+            // if a capitalization change on the anchor word itself exceeds `maxSafeBackspaces`.
+            for useWordStart in [true, false] {
+                let aCut = useWordStart ? aLastSpan.startIndex : aLastSpan.endIndex
+                let fCut = useWordStart ? fLastSpan.startIndex : fLastSpan.endIndex
+                let aTail = Array(alreadyTyped[aCut...])
+                let fTail = Array(finalText[fCut...])
+
+                let m = min(aTail.count, fTail.count)
+                var c = 0
+                while c < m, aTail[c] == fTail[c] {
+                    c += 1
+                }
+                let backspaces = aTail.count - c
+                guard backspaces <= maxSafeBackspaces else { continue }
+                let inserted = String(fTail[c...])
+                let keptTyped = String(alreadyTyped.dropLast(backspaces))
+                guard !wouldDuplicateTailSpan(
+                    keptTyped: keptTyped,
+                    insertedText: inserted,
+                    finalPreAnchorTokens: finalPreTokens
+                ) else {
+                    return nil
+                }
+                return KeyUpPatch(
+                    backspaceCount: backspaces,
+                    textToInsert: inserted,
+                    preservedEarlyParagraph: true
+                )
+            }
+            return nil
+        }
+
+        // Pass 1: Prefer multi-word anchors (>= 2 consecutive tokens) across trim = 0...2 BEFORE
+        // ever falling back to a single-token anchor.
+        for trim in 0...maxTrim {
             let anchorEndIdx = aSpans.count - trim
             let maxAnchorLen = min(4, anchorEndIdx)
-            guard maxAnchorLen >= 1 else { continue }
+            guard maxAnchorLen >= 2 else { continue }
 
-            for anchorLen in stride(from: maxAnchorLen, through: 1, by: -1) {
+            for anchorLen in stride(from: maxAnchorLen, through: 2, by: -1) {
                 let aStart = anchorEndIdx - anchorLen
                 let needle = aSpans[aStart..<anchorEndIdx].map(\.normalized)
-
-                // Search backwards from end of `finalText` so we bind to the latest occurrence.
                 guard fSpans.count >= anchorLen else { continue }
-                for fStart in stride(from: fSpans.count - anchorLen, through: 0, by: -1) {
-                    var matched = true
-                    for k in 0..<anchorLen {
-                        if fSpans[fStart + k].normalized != needle[k] {
-                            matched = false
-                            break
-                        }
+
+                for fStart in matchingAnchorStarts(needle: needle, in: fSpans, expectedEndIndex: anchorEndIdx) {
+                    if let patch = evaluateMatch(anchorEndIdx: anchorEndIdx, fStart: fStart, anchorLen: anchorLen) {
+                        return patch
                     }
-                    guard matched else { continue }
-
-                    let aAnchorEnd = aSpans[anchorEndIdx - 1].endIndex
-                    let fAnchorEnd = fSpans[fStart + anchorLen - 1].endIndex
-
-                    let aTail = Array(alreadyTyped[aAnchorEnd...])
-                    let fTail = Array(finalText[fAnchorEnd...])
-
-                    // Exact common prefix on just the tiny post-anchor tail.
-                    let m = min(aTail.count, fTail.count)
-                    var c = 0
-                    while c < m, aTail[c] == fTail[c] {
-                        c += 1
-                    }
-                    let backspaces = aTail.count - c
-                    guard backspaces <= maxSafeBackspaces else { continue }
-
-                    return KeyUpPatch(
-                        backspaceCount: backspaces,
-                        textToInsert: String(fTail[c...]),
-                        preservedEarlyParagraph: true
-                    )
                 }
             }
         }
+
+        // Pass 2: Single-token fallback — NEVER allow common stopwords (`and`, `the`, `to`, ...).
+        for trim in 0...maxTrim {
+            let anchorEndIdx = aSpans.count - trim
+            guard anchorEndIdx >= 1 else { continue }
+            let token = aSpans[anchorEndIdx - 1].normalized
+            guard !weakSingleAnchorStopwords.contains(token) else { continue }
+
+            for fStart in matchingAnchorStarts(needle: [token], in: fSpans, expectedEndIndex: anchorEndIdx) {
+                if let patch = evaluateMatch(anchorEndIdx: anchorEndIdx, fStart: fStart, anchorLen: 1) {
+                    return patch
+                }
+            }
+        }
+
         return nil
     }
 }

@@ -1559,4 +1559,67 @@ final class LiveTypingTests: XCTestCase {
             "Use \"passkey\" here."
         )
     }
+
+    func testKeyUpAnchoredTailPatchNeverDuplicatesClauseOnStopwordTail() {
+        // Exact v0.1.48 live telemetry repro:
+        // `alreadyTyped` ended with trailing stopword `"and"` after `"it didn't correct my mistakes"`,
+        // and `finalText` had an earlier `"and"` before `"it didn't correct my mistakes"`!
+        let shortAlready = "The above thing also I like spoke using dictation and it didn't correct my mistakes and"
+        let shortFinal = "The above thing, I spoke using dictation, and it didn't correct my mistakes. Check what happened."
+
+        let shortPatch = KeyUpSuffixDiff.compute(alreadyTyped: shortAlready, finalText: shortFinal)
+        let shortReconciled = String(shortAlready.dropLast(shortPatch.backspaceCount)) + shortPatch.textToInsert
+        XCTAssertEqual(shortReconciled, shortFinal)
+        XCTAssertEqual(
+            shortReconciled.components(separatedBy: "it didn't correct my mistakes").count - 1,
+            1,
+            "Clause must never be duplicated: \(shortReconciled)"
+        )
+
+        // Long multi-sentence take (> 240 chars so single-paragraph polish cap is exceeded and
+        // `computeAnchoredTailPatch` MUST run directly!).
+        let longPrefix = "First I tested the dictation pipeline across several apps including Notes, Slack, and Xcode to check whether live typing stays accurate while speaking fast. "
+        let longAlready = longPrefix + "The above thing also I like spoke using dictation and it didn't correct my mistakes and"
+        let longFinal = longPrefix + "The above thing, I spoke using dictation, and it didn't correct my mistakes. Check what happened."
+        XCTAssertGreaterThan(longAlready.count, KeyUpSuffixDiff.maxSingleParagraphPolishBackspaces)
+
+        // Force an early diff at index 0 (> 240 chars back) so `compute` MUST go through `computeAnchoredTailPatch`.
+        let longAlreadyLower = "first" + longAlready.dropFirst(5)
+        let anchoredPatch = KeyUpSuffixDiff.compute(alreadyTyped: longAlreadyLower, finalText: longFinal)
+        XCTAssertTrue(anchoredPatch.preservedEarlyParagraph)
+        let anchoredReconciled = String(longAlreadyLower.dropLast(anchoredPatch.backspaceCount)) + anchoredPatch.textToInsert
+        XCTAssertTrue(
+            anchoredReconciled.hasSuffix("it didn't correct my mistakes. Check what happened."),
+            "Expected clean tail reconciliation, got: \(anchoredReconciled)"
+        )
+        XCTAssertEqual(
+            anchoredReconciled.components(separatedBy: "it didn't correct my mistakes").count - 1,
+            1,
+            "computeAnchoredTailPatch must NEVER duplicate clause via single-word 'and' anchor: \(anchoredReconciled)"
+        )
+
+        // Multi-sentence take with paragraph break (\n) also bypasses 1d polish and hits `computeAnchoredTailPatch`.
+        let multiParaAlready = "First paragraph here.\n" + shortAlready
+        let multiParaFinal = "First paragraph here.\n" + shortFinal
+        let multiParaPatch = KeyUpSuffixDiff.compute(alreadyTyped: multiParaAlready, finalText: multiParaFinal)
+        let multiParaReconciled = String(multiParaAlready.dropLast(multiParaPatch.backspaceCount)) + multiParaPatch.textToInsert
+        XCTAssertTrue(multiParaReconciled.hasSuffix("it didn't correct my mistakes. Check what happened."))
+        XCTAssertEqual(
+            multiParaReconciled.components(separatedBy: "it didn't correct my mistakes").count - 1,
+            1,
+            "Multi-paragraph anchored tail patch must produce zero duplicated clauses: \(multiParaReconciled)"
+        )
+
+        // Single-word stopword anchor must never falsely match an earlier occurrence in `extractUntypedRest`.
+        let rest = SmartDetachedClipboard.extractUntypedRest(
+            alreadyTyped: "We ran tests and checked logs and",
+            finalText: "We ran tests and checked logs. Ship it now."
+        )
+        if let rest {
+            XCTAssertFalse(
+                rest.lowercased().contains("checked logs"),
+                "extractUntypedRest must never duplicate pre-tail clause: \(rest)"
+            )
+        }
+    }
 }

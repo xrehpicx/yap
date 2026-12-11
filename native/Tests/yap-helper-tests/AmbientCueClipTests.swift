@@ -310,4 +310,261 @@ final class AmbientCueClipTests: XCTestCase {
         XCTAssertNil(player.activeClipRange)
         XCTAssertFalse(player.isAvailable)
     }
+
+    // MARK: 5. Sound-event offset resolution, quiet gaps, multi-slice episodes & HAL clock sync
+
+    func testResolveTargetPrefersMatchingSoundEventOverLongSpeechSegment() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var doc = MeetingTranscriptDocument(id: "amb-phone", title: "Ambient — test", createdAt: "", isAmbient: true)
+        doc.ambientClockVersion = 2
+        doc.metrics.durationSeconds = 120.0
+        // Someone spoke continuously from 40...52 s; phone rang specifically at 49.0...51.2 s.
+        doc.segments = [
+            MeetingSegment(id: "s1", speakerId: "S1", start: 40.0, end: 52.0, text: "We should ship the patch once tests pass and verify the build."),
+        ]
+        doc.soundEvents = [
+            MeetingSoundEvent(id: "ev-ring", label: "Phone ring", category: "alert", start: 49.0, end: 51.2, confidence: 0.91, channel: .mic),
+        ]
+
+        // Legacy wall-clock cue (timestampSeconds == nil) fired ~2 s after onset (51 s).
+        let cue = AmbientTimelineCue(
+            id: "c-ring",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "phone.badge.waveform",
+            title: "Phone ringing",
+            detail: "Heard in room · 91%",
+            at: start.addingTimeInterval(51.0),
+            sessionId: "amb-phone",
+            confidence: 0.91
+        )
+
+        let target = AmbientCueClip.resolveTarget(
+            for: cue,
+            sessionStart: start,
+            doc: doc,
+            sessionDuration: 120.0
+        )
+        // Must seek tightly to the phone ring [47.5, 53.2], NOT jump back to speech turn start 38.5!
+        XCTAssertEqual(target.transcriptTimestamp, 49.0, accuracy: 0.001)
+        XCTAssertEqual(target.audioRange?.lowerBound ?? -1, 47.5, accuracy: 0.001)
+        XCTAssertEqual(target.audioRange?.upperBound ?? -1, 53.2, accuracy: 0.001)
+    }
+
+    func testSoundLabelMatchesCanonicalRoomAwarenessTitles() {
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Phone ringing", eventLabel: "Phone ring"))
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Phone ringing detected", eventLabel: "Phone ring"))
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Alarm or siren", eventLabel: "Alarm / Siren"))
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Doorbell or chime", eventLabel: "Notification"))
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Door knock", eventLabel: "Door knock"))
+        XCTAssertTrue(AmbientTimelineStore.soundLabelMatches(cueTitle: "Crying detected", eventLabel: "Crying"))
+        XCTAssertFalse(AmbientTimelineStore.soundLabelMatches(cueTitle: "Phone ringing", eventLabel: "Door knock"))
+    }
+
+    func testResolveTargetRejectsUnspooledQuietGapAndPostEpisodeSoundAlerts() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var doc = MeetingTranscriptDocument(id: "amb-multi", title: "Ambient — multi-slice", createdAt: "", isAmbient: true)
+        doc.ambientClockVersion = 2
+        // Multi-slice episode:
+        // Slice 1: 0...45 s
+        // Unspooled silence-padded quiet gap: 45...195 s (150 s of zeros)
+        // Slice 2: 195...240 s
+        doc.metrics.durationSeconds = 240.0
+        doc.segments = [
+            MeetingSegment(id: "s1", speakerId: "S1", start: 2.0, end: 43.0, text: "First slice conversation before a quiet pause."),
+            MeetingSegment(id: "s2", speakerId: "S1", start: 197.0, end: 238.0, text: "Second slice conversation after two and a half minutes."),
+        ]
+        doc.soundEvents = [
+            MeetingSoundEvent(id: "ev-ring-s2", label: "Phone ring", category: "alert", start: 215.0, end: 217.5, confidence: 0.89, channel: .mic),
+        ]
+
+        // 1. Live sound alert inside Slice 2 with explicit episode-clock timestamp seeks accurately!
+        let slice2Cue = AmbientTimelineCue(
+            id: "c-slice2",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "phone.badge.waveform",
+            title: "Phone ringing",
+            detail: "Heard in room · 89%",
+            at: start.addingTimeInterval(217.5),
+            sessionId: "amb-multi",
+            confidence: 0.89,
+            timestampSeconds: 215.0,
+            endSeconds: 217.5
+        )
+        let slice2Target = AmbientCueClip.resolveTarget(
+            for: slice2Cue,
+            sessionStart: start,
+            doc: doc,
+            sessionDuration: 240.0
+        )
+        XCTAssertEqual(slice2Target.transcriptTimestamp, 215.0, accuracy: 0.001)
+        XCTAssertEqual(slice2Target.audioRange?.lowerBound ?? -1, 213.5, accuracy: 0.001)
+        XCTAssertEqual(slice2Target.audioRange?.upperBound ?? -1, 219.5, accuracy: 0.001)
+
+        // 2. Wall-clock sound alert during the 150 s unspooled quiet gap (t = 120 s) has NO real audio -> nil!
+        let midGapCue = AmbientTimelineCue(
+            id: "c-gap",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "phone.badge.waveform",
+            title: "Phone ringing",
+            detail: "Heard in room · 85%",
+            at: start.addingTimeInterval(120.0),
+            sessionId: "amb-multi",
+            confidence: 0.85
+        )
+        let midGapTarget = AmbientCueClip.resolveTarget(
+            for: midGapCue,
+            sessionStart: start,
+            doc: doc,
+            sessionDuration: 240.0
+        )
+        XCTAssertNil(midGapTarget.audioRange, "Unspooled inter-slice quiet gap must not play dead silence or unrelated audio")
+
+        // 3. Exact 09:46:09 regression: phone rang 120 s AFTER the episode's last spooled slice (t = 360 s > 240 s).
+        // Must return audioRange == nil instead of silently clamping to [236, 240]!
+        let postEpisodeCue = AmbientTimelineCue(
+            id: "c-post",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "phone.badge.waveform",
+            title: "Phone ringing",
+            detail: "Heard in room · 93%",
+            at: start.addingTimeInterval(360.0),
+            sessionId: "amb-multi",
+            confidence: 0.93
+        )
+        let postEpisodeTarget = AmbientCueClip.resolveTarget(
+            for: postEpisodeCue,
+            sessionStart: start,
+            doc: doc,
+            sessionDuration: 240.0
+        )
+        XCTAssertNil(postEpisodeTarget.audioRange, "Cue after episode audio ended must never clamp into the last 4 s")
+    }
+
+    func testResolveTargetRespectsAudioStartOffsetForRoomSoundEvents() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var doc = MeetingTranscriptDocument(id: "amb-off", title: "Ambient — offset", createdAt: "", isAmbient: true)
+        doc.ambientClockVersion = 2
+        doc.metrics.durationSeconds = 100.0
+        doc.audioStartOffsetSeconds = 40.0 // Kept audio file is 60 s long, covering transcript [40, 100].
+        doc.soundEvents = [
+            MeetingSoundEvent(id: "ev-1", label: "Door knock", category: "alert", start: 65.0, end: 66.5, confidence: 0.84, channel: .mic),
+        ]
+
+        // Sound before kept offset (t = 20 s) -> nil.
+        let beforeOffset = AmbientTimelineCue(
+            id: "c-before",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "door.left.hand.closed",
+            title: "Door knock",
+            detail: "Heard in room · 82%",
+            at: start.addingTimeInterval(20.0),
+            sessionId: "amb-off",
+            confidence: 0.82,
+            timestampSeconds: 20.0,
+            endSeconds: 21.5
+        )
+        XCTAssertNil(
+            AmbientCueClip.resolveTarget(for: beforeOffset, sessionStart: start, doc: doc, sessionDuration: 60.0).audioRange
+        )
+
+        // Sound at transcript 65.0...66.5 shifts by -40 -> audio 25.0...26.5 -> clip [23.5, 28.5].
+        let afterOffset = AmbientTimelineCue(
+            id: "c-after",
+            kind: AmbientAlertEvent.Kind.roomSound.rawValue,
+            symbol: "door.left.hand.closed",
+            title: "Door knock",
+            detail: "Heard in room · 84%",
+            at: start.addingTimeInterval(66.0),
+            sessionId: "amb-off",
+            confidence: 0.84
+        )
+        let resolved = AmbientCueClip.resolveTarget(for: afterOffset, sessionStart: start, doc: doc, sessionDuration: 60.0)
+        XCTAssertEqual(resolved.transcriptTimestamp, 65.0, accuracy: 0.001)
+        XCTAssertEqual(resolved.audioRange?.lowerBound ?? -1, 23.5, accuracy: 0.001)
+        XCTAssertEqual(resolved.audioRange?.upperBound ?? -1, 28.5, accuracy: 0.001)
+    }
+
+    func testAdvanceIdleSilenceKeepsSliceClockAlignedAcrossDeepQuietSleep() {
+        var cfg = AmbientSliceConfig.default
+        cfg.silenceSliceSeconds = 2.0
+        cfg.longSilenceSealSeconds = 2.0
+        cfg.episodeGapSeconds = 60.0
+        cfg.minSliceSpeechSeconds = 0.5
+        let sm = AmbientSliceStateMachine(config: cfg, isDualChannel: false)
+        let chunk = [Float](repeating: 0.1, count: TwoStageSpeechGate.chunkSamples)
+        let quiet = [Float](repeating: 0.0, count: TwoStageSpeechGate.chunkSamples)
+
+        // Slice 1: ~1.5 s of speech + 2.5 s silence -> seals around t = 4 s.
+        var slice1: SealedAudioSlice?
+        for _ in 0..<6 { _ = sm.ingest(primary: chunk, stage1Awake: true, isSpeech: true) }
+        for _ in 0..<12 {
+            if let s = sm.ingest(primary: quiet, stage1Awake: false, isSpeech: false) {
+                slice1 = s
+                break
+            }
+        }
+        XCTAssertNotNil(slice1)
+        XCTAssertEqual(sm.state, .idle)
+
+        // Simulate 30 s of HAL deep-quiet sleep (< 60 s episodeGap -> same episode, sample clock advances 30 s!).
+        let beforeSkip = sm.episodeElapsedSeconds
+        sm.advanceIdleSilence(seconds: 30.0)
+        XCTAssertEqual(sm.episodeElapsedSeconds, beforeSkip + 30.0, accuracy: 0.01)
+
+        // Speech resumes in Slice 2: must stay in episode 0 with startSample shifted by the 30 s quiet gap!
+        var slice2: SealedAudioSlice?
+        for _ in 0..<6 { _ = sm.ingest(primary: chunk, stage1Awake: true, isSpeech: true) }
+        for _ in 0..<12 {
+            if let s = sm.ingest(primary: quiet, stage1Awake: false, isSpeech: false) {
+                slice2 = s
+                break
+            }
+        }
+        XCTAssertNotNil(slice2)
+        XCTAssertEqual(slice2?.episodeIndex, slice1?.episodeIndex)
+        XCTAssertGreaterThan((slice2?.episodeRelativeStartSeconds ?? 0) - (slice1?.episodeRelativeEndSeconds ?? 0), 25.0)
+
+        // Simulate 75 s of HAL deep-quiet sleep (>= 60 s episodeGap) -> next speech MUST start a new episode!
+        sm.advanceIdleSilence(seconds: 75.0)
+        XCTAssertGreaterThanOrEqual(sm.secondsSinceLastSeal ?? 0, 60.0)
+        for _ in 0..<4 { _ = sm.ingest(primary: chunk, stage1Awake: true, isSpeech: true) }
+        XCTAssertEqual(sm.episodeIndex, (slice1?.episodeIndex ?? 0) + 1)
+    }
+
+    func testAssignSessionIdAndUpdateCueTimingBackfillCuesCleanly() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cue-backfill-\(UUID().uuidString.prefix(8)).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let alert = AmbientAlertEvent(
+            kind: .roomSound,
+            symbol: "phone.badge.waveform",
+            title: "Phone ringing",
+            detail: "Heard in room · 90%",
+            at: now,
+            confidence: 0.90,
+            label: "Phone ring"
+        )
+        let saved = AmbientTimelineStore.recordCue(alert, sessionId: nil, now: now, in: url)
+        guard let cueId = saved.first?.id else {
+            return XCTFail("Expected recorded cue")
+        }
+        XCTAssertNil(saved.first?.sessionId)
+        XCTAssertNil(saved.first?.timestampSeconds)
+
+        let timed = AmbientTimelineStore.updateCueTiming(
+            id: cueId,
+            sessionId: nil,
+            timestampSeconds: 1.2,
+            endSeconds: 3.75,
+            in: url
+        )
+        XCTAssertEqual(timed.first?.timestampSeconds ?? -1, 1.2, accuracy: 0.001)
+        XCTAssertEqual(timed.first?.endSeconds ?? -1, 3.75, accuracy: 0.001)
+
+        let linked = AmbientTimelineStore.assignSessionId("amb-new", toCueIds: [cueId], in: url)
+        XCTAssertEqual(linked.first?.sessionId, "amb-new")
+        XCTAssertEqual(linked.first?.timestampSeconds ?? -1, 1.2, accuracy: 0.001)
+    }
 }

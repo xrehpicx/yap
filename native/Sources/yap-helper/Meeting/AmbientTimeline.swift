@@ -209,6 +209,70 @@ enum AmbientTimelineStore {
         return cues
     }
 
+    /// Backfills `sessionId` on cues recorded during an episode's first slice before the session ID
+    /// was materialized on disk.
+    @discardableResult
+    static func assignSessionId(
+        _ sessionId: String,
+        toCueIds cueIds: Set<String>,
+        in url: URL = cuesURL
+    ) -> [AmbientTimelineCue] {
+        guard !cueIds.isEmpty else { return loadCues(from: url) }
+        cueLock.lock(); defer { cueLock.unlock() }
+        var cues = loadCues(from: url)
+        var changed = false
+        for i in cues.indices where cueIds.contains(cues[i].id) {
+            let c = cues[i]
+            if c.sessionId != sessionId {
+                cues[i] = AmbientTimelineCue(
+                    id: c.id,
+                    kind: c.kind,
+                    symbol: c.symbol,
+                    title: c.title,
+                    detail: c.detail,
+                    at: c.at,
+                    sessionId: sessionId,
+                    confidence: c.confidence,
+                    timestampSeconds: c.timestampSeconds,
+                    endSeconds: c.endSeconds
+                )
+                changed = true
+            }
+        }
+        if changed { saveCues(cues, to: url) }
+        return cues
+    }
+
+    /// Attaches exact episode-clock timestamps (and optional `sessionId`) to a recently emitted
+    /// live cue whose audio was captured in a slice's flushed pre-roll.
+    @discardableResult
+    static func updateCueTiming(
+        id cueId: String,
+        sessionId: String?,
+        timestampSeconds: Double,
+        endSeconds: Double?,
+        in url: URL = cuesURL
+    ) -> [AmbientTimelineCue] {
+        cueLock.lock(); defer { cueLock.unlock() }
+        var cues = loadCues(from: url)
+        guard let idx = cues.firstIndex(where: { $0.id == cueId }) else { return cues }
+        let c = cues[idx]
+        cues[idx] = AmbientTimelineCue(
+            id: c.id,
+            kind: c.kind,
+            symbol: c.symbol,
+            title: c.title,
+            detail: c.detail,
+            at: c.at,
+            sessionId: sessionId ?? c.sessionId,
+            confidence: c.confidence,
+            timestampSeconds: timestampSeconds,
+            endSeconds: endSeconds
+        )
+        saveCues(cues, to: url)
+        return cues
+    }
+
     // MARK: Moments
 
     /// Wall-clock span of an ambient session (created → last commit).
@@ -449,6 +513,33 @@ struct AmbientSavedItem: Identifiable, Equatable, Sendable {
 extension AmbientTimelineStore {
     static let soundCueDedupeWindow: TimeInterval = 3
 
+    /// True when a live room cue title (e.g. `"Phone ringing"`, `"Alarm or siren"`, `"Doorbell or chime"`)
+    /// corresponds to a CED-Tiny `MeetingSoundEvent.label` (e.g. `"Phone ring"`, `"Alarm / Siren"`, `"Notification"`).
+    static func soundLabelMatches(cueTitle: String, eventLabel: String) -> Bool {
+        func normalize(_ s: String) -> String {
+            var out = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.hasSuffix(" detected") {
+                out = String(out.dropLast(" detected".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return out
+        }
+        let normTitle = normalize(cueTitle)
+        let normLabel = normalize(eventLabel)
+        guard !normTitle.isEmpty, !normLabel.isEmpty else { return false }
+        if normTitle.contains(normLabel) || normLabel.contains(normTitle) {
+            return true
+        }
+        if let meta = AmbientRoomAwareness.actionableSoundLabels.first(where: {
+            normalize($0.key) == normLabel
+        }) {
+            let mappedTitle = normalize(meta.value.title)
+            if !mappedTitle.isEmpty && (normTitle.contains(mappedTitle) || mappedTitle.contains(normTitle)) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Drops transcript sound events that duplicate a live room cue of the same kind heard within
     /// ±`window` seconds (e.g. a "Door knock" cue and the CED-Tiny "Door knock" event).
     /// `sessionStart` maps episode-relative event times onto wall clock.
@@ -460,15 +551,16 @@ extension AmbientTimelineStore {
     ) -> [MeetingSoundEvent] {
         let roomCues = cues.filter { !$0.isNameCall }
         guard !events.isEmpty, !roomCues.isEmpty else { return events }
-        func norm(_ s: String) -> String { s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
         return events.filter { ev in
-            let label = norm(ev.label)
             let evStart = sessionStart.addingTimeInterval(ev.start - window)
             let evEnd = sessionStart.addingTimeInterval(ev.end + window)
             return !roomCues.contains { cue in
-                let title = norm(cue.title)
-                let sameKind = !label.isEmpty && !title.isEmpty && (title.contains(label) || label.contains(title))
-                return sameKind && cue.at >= evStart && cue.at <= evEnd
+                guard soundLabelMatches(cueTitle: cue.title, eventLabel: ev.label) else { return false }
+                if let ts = cue.timestampSeconds {
+                    let cueEnd = cue.endSeconds ?? ts
+                    return cueEnd >= ev.start - window && ts <= ev.end + window
+                }
+                return cue.at >= evStart && cue.at <= evEnd
             }
         }
     }
@@ -657,7 +749,8 @@ extension AmbientTimelineStore {
         }
         lines += runs.map(AmbientTranscriptLine.sound)
         lines += cues.map { cue in
-            .cue(cue, time: clock.base + max(0, cue.at.timeIntervalSince(sessionStart)))
+            let time = cue.timestampSeconds ?? (clock.base + max(0, cue.at.timeIntervalSince(sessionStart)))
+            return .cue(cue, time: time)
         }
         // Stable: at equal times a note reads before the turn it was heard under.
         return lines.enumerated().sorted { a, b in
@@ -893,21 +986,35 @@ enum AmbientCueClip {
         return clipStart...clipEnd
     }
 
-    /// Finds the ambient moment owning `cue`: prefers an exact `sessionId` match, else the moment
-    /// whose wall-clock span contains `cue.at`.
+    /// Maximum seconds past `sessionDuration` tolerated for AAC frame-rounding before treating
+    /// a cue as lying outside the spooled audio (e.g. a quiet-gap alert after the last slice).
+    static let audioEndToleranceSeconds: Double = 2.0
+    /// Minimum silence span (seconds) between consecutive recorded speech/sound spans in a
+    /// multi-slice episode that indicates an unspooled silence-padded inter-slice gap.
+    static let unspooledQuietGapMinSpanSeconds: Double = 40.0
+    /// Margin (seconds) around recorded speech/sound spans inside which a wall-clock cue is still
+    /// considered backed by spooled audio.
+    static let recordedSpanMarginSeconds: Double = 5.0
+
+    /// Finds the ambient moment owning `cue`: prefers an exact `sessionId` match, else (only when
+    /// `sessionId == nil`) the moment whose wall-clock span contains `cue.at`.
     static func matchingMoment(
         for cue: AmbientTimelineCue,
         in moments: [AmbientTimelineMoment]
     ) -> AmbientTimelineMoment? {
-        if let sid = cue.sessionId, let exact = moments.first(where: { $0.id == sid }) {
-            return exact
+        if let sid = cue.sessionId {
+            return moments.first(where: { $0.id == sid })
         }
         return moments.first { ($0.start...$0.end).contains(cue.at) }
     }
 
     /// Resolves a cue to its transcript timestamp and bounded audio clip range, using explicit
-    /// cue timestamps when present and falling back to snippet/segment/sound matching in `doc`
-    /// or wall-clock offset from `sessionStart`.
+    /// cue timestamps when present and falling back to sound-event / snippet / segment matching
+    /// in `doc` or validated wall-clock offset from `sessionStart`.
+    ///
+    /// Returns `audioRange == nil` whenever the cue occurred before `audioStartOffsetSeconds`,
+    /// outside the spooled audio bounds, or inside an unspooled quiet gap — never silently
+    /// clamping into an unrelated section of audio.
     static func resolveTarget(
         for cue: AmbientTimelineCue,
         sessionStart: Date,
@@ -915,12 +1022,8 @@ enum AmbientCueClip {
         sessionDuration: Double?
     ) -> Target {
         let clock = doc.map { AmbientMomentClock(doc: $0, fallbackDuration: sessionDuration ?? 0) }
-        let wallTranscriptTime = (clock?.base ?? 0) + max(0, cue.at.timeIntervalSince(sessionStart))
-
-        let matchedSegment = doc.flatMap { matchingSegment(for: cue, in: $0, wallTime: wallTranscriptTime) }
-        let matchedSound: MeetingSoundEvent? = (matchedSegment == nil && !cue.isNameCall)
-            ? doc.flatMap { matchingSoundEvent(for: cue, in: $0, wallTime: wallTranscriptTime) }
-            : nil
+        let rawWallOffset = cue.at.timeIntervalSince(sessionStart)
+        let wallTranscriptTime = (clock?.base ?? 0) + max(0, rawWallOffset)
 
         let transcriptStart: Double
         let transcriptEnd: Double?
@@ -928,20 +1031,56 @@ enum AmbientCueClip {
 
         if let explicitStart = cue.timestampSeconds {
             transcriptStart = explicitStart
-            transcriptEnd = cue.endSeconds ?? matchedSegment?.end
-            transcriptSegBounds = matchedSegment.map { $0.start...max($0.start, $0.end) }
-        } else if let seg = matchedSegment {
-            transcriptStart = seg.start
-            transcriptEnd = seg.end
-            transcriptSegBounds = seg.start...max(seg.start, seg.end)
-        } else if let ev = matchedSound {
-            transcriptStart = ev.start
-            transcriptEnd = ev.end
-            transcriptSegBounds = nil
+            if cue.isNameCall {
+                let matchedSegment = doc.flatMap { matchingSegment(for: cue, in: $0, wallTime: explicitStart) }
+                transcriptEnd = cue.endSeconds ?? matchedSegment?.end
+                transcriptSegBounds = matchedSegment.map { $0.start...max($0.start, $0.end) }
+            } else {
+                // Room sound cues stay tightly centered on the sound itself — never widened to a
+                // long surrounding speech turn.
+                let nearbySound = doc.flatMap {
+                    matchingSoundEvent(for: cue, in: $0, anchorTime: explicitStart, tolerance: 5.0)
+                }
+                transcriptEnd = cue.endSeconds ?? nearbySound?.end
+                transcriptSegBounds = nil
+            }
+        } else if !cue.isNameCall {
+            // Wall-clock room sound cue (legacy or pre-fix): prefer a matching CED-Tiny sound
+            // event from the finalized spooled audio FIRST so quiet-gap drift never misaligns it.
+            if let ev = doc.flatMap({ matchingSoundEvent(for: cue, in: $0, anchorTime: wallTranscriptTime, tolerance: 15.0) }) {
+                transcriptStart = ev.start
+                transcriptEnd = ev.end
+                transcriptSegBounds = nil
+            } else {
+                // No finalized sound event matched: guard against cues heard before the episode
+                // started or inside an unspooled quiet gap where no audio was recorded.
+                if rawWallOffset < -recordedSpanMarginSeconds {
+                    return Target(transcriptTimestamp: clock?.base ?? 0, audioRange: nil)
+                }
+                if let doc, let clock, isInUnspooledQuietGap(wallTranscriptTime, in: doc, clock: clock) {
+                    return Target(transcriptTimestamp: wallTranscriptTime, audioRange: nil)
+                }
+                transcriptStart = wallTranscriptTime
+                transcriptEnd = cue.endSeconds
+                transcriptSegBounds = nil
+            }
         } else {
-            transcriptStart = wallTranscriptTime
-            transcriptEnd = cue.endSeconds
-            transcriptSegBounds = nil
+            // Wall-clock name-call cue (legacy): prefer transcript snippet match first.
+            if let seg = doc.flatMap({ matchingSegment(for: cue, in: $0, wallTime: wallTranscriptTime) }) {
+                transcriptStart = seg.start
+                transcriptEnd = seg.end
+                transcriptSegBounds = seg.start...max(seg.start, seg.end)
+            } else {
+                if rawWallOffset < -recordedSpanMarginSeconds {
+                    return Target(transcriptTimestamp: clock?.base ?? 0, audioRange: nil)
+                }
+                if let doc, let clock, isInUnspooledQuietGap(wallTranscriptTime, in: doc, clock: clock) {
+                    return Target(transcriptTimestamp: wallTranscriptTime, audioRange: nil)
+                }
+                transcriptStart = wallTranscriptTime
+                transcriptEnd = cue.endSeconds
+                transcriptSegBounds = nil
+            }
         }
 
         let audioStart: Double?
@@ -967,6 +1106,11 @@ enum AmbientCueClip {
         guard let audioStart else {
             return Target(transcriptTimestamp: transcriptStart, audioRange: nil)
         }
+        // Never silently clamp a cue that occurred past the end of the spooled audio file into
+        // the last 4 seconds of an unrelated earlier conversation.
+        if let maxDur = sessionDuration, maxDur <= 0 || audioStart > maxDur + audioEndToleranceSeconds {
+            return Target(transcriptTimestamp: transcriptStart, audioRange: nil)
+        }
         let range = clipRange(
             for: audioStart,
             endSeconds: audioEnd,
@@ -974,6 +1118,65 @@ enum AmbientCueClip {
             sessionDuration: sessionDuration
         )
         return Target(transcriptTimestamp: transcriptStart, audioRange: range.upperBound > range.lowerBound ? range : nil)
+    }
+
+    /// True when `transcriptTime` falls past the episode's recorded content or inside a long
+    /// silence-padded inter-slice gap where Ambient wrote zeros instead of live mic audio.
+    static func isInUnspooledQuietGap(
+        _ transcriptTime: Double,
+        in doc: MeetingTranscriptDocument,
+        clock: AmbientMomentClock
+    ) -> Bool {
+        var spans: [(start: Double, end: Double)] = []
+        for seg in doc.segments where !seg.isProvisional && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            spans.append((seg.start, max(seg.start, seg.end)))
+        }
+        for ev in doc.soundEvents {
+            spans.append((ev.start, max(ev.start, ev.end)))
+        }
+        if spans.isEmpty {
+            let maxRecorded = clock.base + doc.metrics.durationSeconds
+            return doc.metrics.durationSeconds > 0 && transcriptTime > maxRecorded + audioEndToleranceSeconds
+        }
+
+        spans.sort { $0.start != $1.start ? $0.start < $1.start : $0.end < $1.end }
+        var merged: [(start: Double, end: Double)] = []
+        for s in spans {
+            if let last = merged.last, s.start <= last.end + 1.0 {
+                merged[merged.count - 1].end = max(last.end, s.end)
+            } else {
+                merged.append(s)
+            }
+        }
+
+        let lastRecordedEnd = max(merged.last!.end, clock.base + doc.metrics.durationSeconds)
+        if transcriptTime > lastRecordedEnd + recordedSpanMarginSeconds {
+            return true
+        }
+
+        for s in merged {
+            if transcriptTime >= s.start - recordedSpanMarginSeconds
+                && transcriptTime <= s.end + recordedSpanMarginSeconds
+            {
+                return false
+            }
+        }
+
+        if merged.count >= 2 {
+            for i in 0..<(merged.count - 1) {
+                let prev = merged[i]
+                let next = merged[i + 1]
+                let gap = next.start - prev.end
+                if gap >= unspooledQuietGapMinSpanSeconds
+                    && transcriptTime > prev.end + recordedSpanMarginSeconds
+                    && transcriptTime < next.start - recordedSpanMarginSeconds
+                {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// True when `sessionDir` contains playable audio on disk (`audio.m4a`, `audio.wav`,
@@ -1063,18 +1266,16 @@ enum AmbientCueClip {
     private static func matchingSoundEvent(
         for cue: AmbientTimelineCue,
         in doc: MeetingTranscriptDocument,
-        wallTime: Double
+        anchorTime: Double,
+        tolerance: Double
     ) -> MeetingSoundEvent? {
-        let title = cue.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
+        guard !cue.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return doc.soundEvents
             .filter { ev in
-                let label = ev.label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !label.isEmpty else { return false }
-                let sameKind = title.contains(label) || label.contains(title)
-                return sameKind && abs(ev.start - wallTime) <= 10.0
+                AmbientTimelineStore.soundLabelMatches(cueTitle: cue.title, eventLabel: ev.label)
+                    && abs(ev.start - anchorTime) <= tolerance
             }
-            .min { abs($0.start - wallTime) < abs($1.start - wallTime) }
+            .min { abs($0.start - anchorTime) < abs($1.start - anchorTime) }
     }
 
     private static func normalizedSnippet(_ text: String) -> String {

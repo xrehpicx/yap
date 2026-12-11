@@ -294,6 +294,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// Set once a committed slice came back mood-tagged by SenseVoice, so the background
         /// "Reading the room" scan never re-runs on this episode.
         var moodScanVersion: Int?
+        /// IDs of live room cues captured during this episode before `sessionId` was assigned at
+        /// first-slice commit; backfilled in `cues.json` once `sessionId` is minted.
+        var pendingCueIds: [String] = []
 
         init(token: UUID, createdAt: Date) {
             self.token = token
@@ -375,7 +378,15 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var scratchSys16: [Float] = []
     private var tapCheckTicks: Int = 0
     private var lastPublished = Snapshot()
+    private struct RecentIdleSoundCue {
+        let cueId: String
+        let cursorSamples: Int64
+        let windowSamples: Int64
+        let at: Date
+    }
+
     private let roomAwareness = AmbientRoomAwareness()
+    private var recentIdleSoundCues: [RecentIdleSoundCue] = []
     private var capturingStartedAt: Date?
     private var lastSealedSessionId: String?
     private var lastSealedAt: Date?
@@ -1080,6 +1091,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             stateMachine.scrubInMemoryBuffers()
             stateMachine.breakEpisode()
             roomAwareness.reset()
+            recentIdleSoundCues.removeAll()
             AmbientAgentContextBridge.clear()
             scratchMic16.removeAll()
             scratchSys16.removeAll()
@@ -1709,6 +1721,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         capturingStartedAt = nil
         stateMachine.scrubInMemoryBuffers()
         stateMachine.breakEpisode()
+        recentIdleSoundCues.removeAll()
         closeActiveEpisodeLocked()
         scratchMic16.removeAll()
         scratchSys16.removeAll()
@@ -1735,10 +1748,14 @@ final class AmbientRecordingController: @unchecked Sendable {
         roomAwareness.unloadModelIfIdle()
 
         if stateMachine.state == .idle, activeEpisode != nil,
-           let quiet = stateMachine.secondsSinceLastSeal, quiet >= stateMachine.config.episodeGapSeconds
+           let quiet = stateMachine.secondsSinceLastSeal
         {
-            closeActiveEpisodeLocked()
-            publishSnapshotLocked()
+            let deepQuietExtra = drainTimer == nil ? (halCapture?.quietSecondsSinceLastDrain ?? 0) : 0
+            if quiet + deepQuietExtra >= stateMachine.config.episodeGapSeconds {
+                stateMachine.breakEpisode()
+                closeActiveEpisodeLocked()
+                publishSnapshotLocked()
+            }
         }
         if config.ambientAgentContext {
             ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
@@ -1794,8 +1811,19 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         var halGateOpen = false
         if let hal = halCapture {
-            let (n, micSR, open) = hal.drainUnread(into: &scratchDrain)
+            let (n, micSR, open, skippedRaw) = hal.drainUnreadWithSkipped(into: &scratchDrain)
             halGateOpen = open
+            if skippedRaw > 0, micSR > 0, stateMachine.state == .idle {
+                stateMachine.advanceIdleSilence(seconds: Double(skippedRaw) / micSR)
+                recentIdleSoundCues.removeAll()
+                if activeEpisode != nil,
+                   let quiet = stateMachine.secondsSinceLastSeal,
+                   quiet >= stateMachine.config.episodeGapSeconds
+                {
+                    closeActiveEpisodeLocked()
+                    publishSnapshotLocked()
+                }
+            }
             if n > 0 {
                 let s16 = micResampler.process(scratchDrain, sampleRate: micSR)
                 scratchMic16.append(contentsOf: s16)
@@ -1882,11 +1910,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         // Live room alerts are noise while the Mac itself is playing audio (speakers bleed
         // into the mic), so they're suppressed while the system tap is open.
         let systemAudioPlaying = tapCaptureStorage != nil || otherAppOutputtingAudio
-        if config.ambientRoomAlerts && !suppressOnset && !systemAudioPlaying,
-           let alert = roomAwareness.ingestLiveMicChunk(micChunk)
-        {
-            emitAlertLocked(alert, sessionId: activeEpisode?.sessionId)
-        }
+        let detectedAlert: AmbientAlertEvent? = (config.ambientRoomAlerts && !suppressOnset && !systemAudioPlaying)
+            ? roomAwareness.ingestLiveMicChunk(micChunk)
+            : nil
 
         if let sysSpeech {
             if sysSpeech {
@@ -1926,9 +1952,50 @@ final class AmbientRecordingController: @unchecked Sendable {
             if let idx = activeEpisodeIndex, idx != stateMachine.episodeIndex {
                 closeActiveEpisodeLocked()
             }
-            ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
+            let ep = ensureActiveEpisodeLocked(createdAt: Date().addingTimeInterval(-stateMachine.episodeElapsedSeconds))
+            attachRecentIdleSoundCuesToActiveEpisodeLocked(ep)
             capturingStartedAt = Date()
             publishSnapshotLocked()
+        }
+        // Stamp live room sound alerts with exact episode-clock timestamps ONLY when this chunk is
+        // actually inside an active/sealed slice (never binding an unspooled quiet-gap alert to a
+        // previous episode).
+        if var alert = detectedAlert {
+            let winSeconds = Double(MeetingSoundEventDetector.windowSamples) / 16_000.0
+            if stateMachine.state == .active, let ep = activeEpisode {
+                let endSec = stateMachine.episodeElapsedSeconds
+                alert.timestampSeconds = max(0, endSec - winSeconds)
+                alert.endSeconds = endSec
+                if let cueId = emitAlertLocked(alert, sessionId: ep.sessionId), ep.sessionId == nil {
+                    ep.pendingCueIds.append(cueId)
+                }
+            } else if let sealed,
+                      stateMachine.episodeElapsedSeconds <= sealed.episodeRelativeEndSeconds + 1.0,
+                      let ep = activeEpisode
+            {
+                let endSec = min(stateMachine.episodeElapsedSeconds, sealed.episodeRelativeEndSeconds)
+                alert.timestampSeconds = max(0, endSec - winSeconds)
+                alert.endSeconds = endSec
+                if let cueId = emitAlertLocked(alert, sessionId: ep.sessionId), ep.sessionId == nil {
+                    ep.pendingCueIds.append(cueId)
+                }
+            } else {
+                // Quiet gap: no audio is currently spooled. Record with `sessionId: nil`, and keep
+                // a brief pre-roll breadcrumb in case speech starts within `preRollSeconds`.
+                if let cueId = emitAlertLocked(alert, sessionId: nil) {
+                    recentIdleSoundCues.append(RecentIdleSoundCue(
+                        cueId: cueId,
+                        cursorSamples: stateMachine.currentCursorSamples,
+                        windowSamples: Int64(MeetingSoundEventDetector.windowSamples),
+                        at: alert.at
+                    ))
+                    let cutoff = alert.at.addingTimeInterval(-10.0)
+                    recentIdleSoundCues.removeAll { $0.at < cutoff }
+                    if recentIdleSoundCues.count > 4 {
+                        recentIdleSoundCues = Array(recentIdleSoundCues.suffix(4))
+                    }
+                }
+            }
         }
         // Sample ephemeral AX screen terms sparsely (<= 1/15s, off-audio-thread, RAM-only) ONLY
         // while speech is active and Screen Context is enabled with Privacy Mute off.
@@ -2035,8 +2102,11 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     /// Fires the live HUD alert and persists a lightweight cue on the Ambient Timeline.
-    private func emitAlertLocked(_ alert: AmbientAlertEvent, sessionId: String?) {
+    /// Returns the persisted cue's ID so first-slice cues can backfill `sessionId` on commit.
+    @discardableResult
+    private func emitAlertLocked(_ alert: AmbientAlertEvent, sessionId: String?) -> String? {
         let cues = AmbientTimelineStore.recordCue(alert, sessionId: sessionId, in: storage.cuesURL)
+        let persistedId = cues.first?.id
         var alert = alert
         if alert.sessionId == nil { alert.sessionId = sessionId }
         let alertCb = onAmbientAlert
@@ -2044,6 +2114,35 @@ final class AmbientRecordingController: @unchecked Sendable {
         DispatchQueue.main.async {
             alertCb?(alert)
             cuesCb?(cues)
+        }
+        return persistedId
+    }
+
+    /// Promotes any recent idle room-sound cues whose audio fell inside the flushed 3.0 s pre-roll
+    /// of a newly opened slice onto `ep` with exact episode-clock timestamps.
+    private func attachRecentIdleSoundCuesToActiveEpisodeLocked(_ ep: EpisodeState) {
+        guard !recentIdleSoundCues.isEmpty else { return }
+        let sliceStart = stateMachine.currentSliceStartSample
+        let epStart = stateMachine.currentEpisodeStartSample
+        var updatedCues: [AmbientTimelineCue]?
+        for c in recentIdleSoundCues where c.cursorSamples >= sliceStart {
+            let endSec = Double(max(0, c.cursorSamples - epStart)) / 16_000.0
+            let startSec = max(0, endSec - Double(c.windowSamples) / 16_000.0)
+            updatedCues = AmbientTimelineStore.updateCueTiming(
+                id: c.cueId,
+                sessionId: ep.sessionId,
+                timestampSeconds: startSec,
+                endSeconds: endSec,
+                in: storage.cuesURL
+            )
+            if ep.sessionId == nil {
+                ep.pendingCueIds.append(c.cueId)
+            }
+        }
+        recentIdleSoundCues.removeAll()
+        if let updatedCues {
+            let cuesCb = onCuesUpdated
+            DispatchQueue.main.async { cuesCb?(updatedCues) }
         }
     }
 
@@ -2563,6 +2662,13 @@ final class AmbientRecordingController: @unchecked Sendable {
             let id = UUID().uuidString.lowercased()
             ep.sessionId = id
             ep.dir = MeetingStore.sessionDirectory(id: id, root: storage.meetingsRoot)
+            if !ep.pendingCueIds.isEmpty {
+                let ids = Set(ep.pendingCueIds)
+                ep.pendingCueIds.removeAll()
+                let updatedCues = AmbientTimelineStore.assignSessionId(id, toCueIds: ids, in: storage.cuesURL)
+                let cuesCb = onCuesUpdated
+                DispatchQueue.main.async { cuesCb?(updatedCues) }
+            }
         }
         guard let sid = ep.sessionId, let dir = ep.dir else { return nil }
 
