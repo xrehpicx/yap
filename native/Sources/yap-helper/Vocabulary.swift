@@ -733,7 +733,14 @@ enum Vocabulary {
     /// so short misheard words inside an on-screen phrase ("Round or picker" with "Round org picker" on screen)
     /// snap accurately without risking false positives elsewhere. Built while the user talks.
     struct PhraseIndex: Sendable {
-        fileprivate var byKey: [[UInt8]: (phrase: String, count: Int)] = [:]
+        fileprivate struct Candidate: Sendable {
+            var phrase: String
+            var lower: String
+            var count: Int
+            var priority: Int
+        }
+        fileprivate static let maxCandidatesPerKey = 6
+        fileprivate var byKey: [[UInt8]: [Candidate]] = [:]
         /// Keyed by `"leftLower\0rightLower"` -> middle-word counts seen on screen.
         fileprivate var trigrams: [String: [String: (word: String, count: Int)]] = [:]
         var isEmpty: Bool { byKey.isEmpty && trigrams.isEmpty }
@@ -743,9 +750,24 @@ enum Vocabulary {
         func contains(phrase: String) -> Bool {
             guard !byKey.isEmpty else { return false }
             let key = Vocabulary.joinedSoundKey(Vocabulary.words(in: phrase).map(Vocabulary.soundKey)[...])
-            guard let entry = byKey[key] else { return false }
-            return entry.phrase.lowercased() == phrase.lowercased()
+            guard let entries = byKey[key] else { return false }
+            let target = phrase.lowercased()
+            return entries.contains { $0.lower == target }
         }
+    }
+
+    /// Higher score for phrases containing non-everyday terms, acronyms ("UI"), or proper-noun
+    /// capitalization ("UI Mocks") so ordinary phrases ("a mix") never shadow them on a shared key.
+    private static func phrasePriority(_ words: ArraySlice<String>) -> Int {
+        var score = 0
+        if words.contains(where: { !isEveryday($0) }) { score += 4 }
+        if words.contains(where: { word in
+            word.count >= 2 && word.allSatisfy({ $0.isUppercase || $0.isNumber }) && word.contains(where: \.isLetter)
+        }) {
+            score += 3
+        }
+        if words.contains(where: { $0.contains(where: \.isUppercase) }) { score += 1 }
+        return score
     }
 
     private static let clause = try! NSRegularExpression(pattern: #"[^.!?;:()\[\]{}"`|/\\\n•·]+"#)
@@ -775,11 +797,28 @@ enum Vocabulary {
                     for length in 1...3 where start + length <= words.count {
                         let key = joinedSoundKey(keys[start..<(start + length)])
                         guard key.count >= 4 else { continue }
-                        let phrase = words[start..<(start + length)].joined(separator: " ")
-                        if let existing = index.byKey[key] {
-                            index.byKey[key] = (existing.phrase, existing.count + 1)
+                        let span = words[start..<(start + length)]
+                        let phrase = span.joined(separator: " ")
+                        let lower = phrase.lowercased()
+                        let priority = phrasePriority(span)
+                        if var bucket = index.byKey[key] {
+                            if let existingIndex = bucket.firstIndex(where: { $0.lower == lower }) {
+                                bucket[existingIndex].count += 1
+                                if priority > bucket[existingIndex].priority {
+                                    bucket[existingIndex].phrase = phrase
+                                    bucket[existingIndex].priority = priority
+                                }
+                            } else if bucket.count < PhraseIndex.maxCandidatesPerKey {
+                                bucket.append(PhraseIndex.Candidate(phrase: phrase, lower: lower, count: 1, priority: priority))
+                            } else if let worstIndex = bucket.indices.min(by: { lhs, rhs in
+                                let a = bucket[lhs], b = bucket[rhs]
+                                return a.priority != b.priority ? a.priority < b.priority : a.count < b.count
+                            }), priority > bucket[worstIndex].priority {
+                                bucket[worstIndex] = PhraseIndex.Candidate(phrase: phrase, lower: lower, count: 1, priority: priority)
+                            }
+                            index.byKey[key] = bucket
                         } else if index.byKey.count < limit {
-                            index.byKey[key] = (phrase, 1)
+                            index.byKey[key] = [PhraseIndex.Candidate(phrase: phrase, lower: lower, count: 1, priority: priority)]
                         }
                     }
                     if start + 2 < words.count, index.trigrams.count < limit {
@@ -809,7 +848,7 @@ enum Vocabulary {
     /// Swaps transcript phrases for on-screen phrases that sound the same but are spelled
     /// differently: with "yap logs" on screen, "Yeah, plugs" becomes "yap logs", and "Versal"
     /// becomes Vercel. A matching sound is only a hint, since the sound key drops vowels and
-    /// many phrases share one; `isPlausibleSwap` decides. Costs nothing.
+    /// many phrases share one; `plausibleSwapScore` decides. Costs nothing.
     static func soundAlike(_ text: String, phrases: PhraseIndex) -> String {
         guard !phrases.isEmpty else { return text }
         let tokens = spokenWord.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
@@ -830,11 +869,29 @@ enum Vocabulary {
                 // Words may be split by a comma Parakeet added ("Yeah, plugs"), not by a sentence end.
                 guard !surface.contains(where: { ".!?;:".contains($0) }) else { continue }
                 let key = joinedSoundKey(keys[index..<(index + length)])
-                guard key.count >= 4, let entry = phrases.byKey[key] else { continue }
-                let phrase = entry.phrase
-                // Same letters: nothing to fix here, or a spacing fix that `snap` handles.
-                guard normalized(String(surface)) != normalized(phrase), isPlausibleSwap(String(surface), phrase)
-                else { continue }
+                guard key.count >= 4, let entries = phrases.byKey[key] else { continue }
+                let surfaceString = String(surface)
+                let surfaceNorm = normalized(surfaceString)
+                // Same letters as any candidate on screen: nothing to fix here, or a spacing fix that `snap` handles.
+                if entries.contains(where: { normalized($0.phrase) == surfaceNorm }) { continue }
+                var best: (candidate: PhraseIndex.Candidate, score: Double, rank: Double)?
+                for candidate in entries {
+                    guard let score = plausibleSwapScore(surfaceString, candidate.phrase) else { continue }
+                    let rank = score + Double(candidate.priority) * 0.015
+                    if let current = best {
+                        let better = rank != current.rank
+                            ? rank > current.rank
+                            : (candidate.priority != current.candidate.priority
+                                ? candidate.priority > current.candidate.priority
+                                : (candidate.count != current.candidate.count
+                                    ? candidate.count > current.candidate.count
+                                    : score > current.score))
+                        if better { best = (candidate, score, rank) }
+                    } else {
+                        best = (candidate, score, rank)
+                    }
+                }
+                guard let phrase = best?.candidate.phrase else { continue }
                 // Replace only the words that differ, keeping the speaker's own words (and
                 // their capitalisation) around them: "open div" → "open diff", not "Open diff".
                 var screenWords = phrase.split(separator: " ").map(String.init)
@@ -938,13 +995,15 @@ enum Vocabulary {
         return out
     }
 
-    /// Whether the words that differ could be one phrase misheard as the other. A shared sound
-    /// key is weak evidence: "I don't" and IDENTITY, "enable the" and ENABLED, "access to" and
-    /// Exit all share one. So the letters must be close as well, and ordinary words are only
-    /// traded for other ordinary words as a run of the same length ("Yeah, plugs" → "yap logs"),
-    /// never one for one ("the locks" → "the logs") and never by merging or splitting them.
-    /// Words may merge into a name only when the letters nearly match.
-    private static func isPlausibleSwap(_ heard: String, _ phrase: String) -> Bool {
+    /// Whether the words that differ could be one phrase misheard as the other, returning the
+    /// match closeness when plausible and `nil` otherwise. A shared sound key is weak evidence:
+    /// "I don't" and IDENTITY, "enable the" and ENABLED, "access to" and Exit all share one. So
+    /// the letters must be close as well, and ordinary words are only traded for other ordinary
+    /// words as a run of the same length ("Yeah, plugs" → "yap logs"), never one for one
+    /// ("the locks" → "the logs") and never by merging or splitting them. Words may merge into a
+    /// name only when the letters nearly match (using phonetic spelling normalization for
+    /// non-everyday ASR coinages like "UIMAX" vs "UI Mocks").
+    private static func plausibleSwapScore(_ heard: String, _ phrase: String) -> Double? {
         var heardWords = words(in: heard)
         var screenWords = words(in: phrase)
         while let first = heardWords.first, first.lowercased() == screenWords.first?.lowercased() {
@@ -957,33 +1016,41 @@ enum Vocabulary {
         }
         guard !heardWords.isEmpty, !screenWords.isEmpty,
             !screenWords.contains(where: { $0.contains(where: \.isNumber) })
-        else { return false }
+        else { return nil }
         // Never swap spoken prose into a lowercase-initial camelCase code variable ("subconscious thread" -> "subconsciousThreadId").
         if screenWords.contains(where: { $0.first?.isLowercase == true && $0.dropFirst().contains(where: \.isUppercase) }) {
-            return false
+            return nil
         }
 
-        let screenKey = normalized(screenWords.joined())
+        let heardJoined = heardWords.joined()
+        let screenJoined = screenWords.joined()
+        let screenKey = normalized(screenJoined)
         // "a message" is not iMessage: one of the words is nearly the term already, and the
         // other is only its neighbour.
         if heardWords.count > 1, screenWords.count == 1,
             heardWords.contains(where: { similarity(normalized($0), screenKey) >= 0.8 })
         {
-            return false
+            return nil
         }
-        let closeness = similarity(normalized(heardWords.joined()), screenKey)
+        let rawCloseness = similarity(normalized(heardJoined), screenKey)
         let heardOrdinary = heardWords.allSatisfy(isEveryday)
         let screenOrdinary = screenWords.allSatisfy(isEveryday)
         // Never turn an everyday single English word ("start", "links", "stream", "is", "in") into a
         // proper noun or screen term ("Stuart", "Linux", "Seedream", "iOS") without CTC acoustic verification.
         if heardWords.count == 1 && heardOrdinary {
-            return false
+            return nil
         }
+        // Only apply phonetic spelling normalization when the model heard a non-everyday coinage
+        // ("UIMAX" vs "UI Mocks"); everyday English words keep strict orthographic guards.
+        let closeness = heardOrdinary
+            ? rawCloseness
+            : max(rawCloseness, similarity(phoneticNormalized(heardJoined), phoneticNormalized(screenJoined)))
         if heardOrdinary && screenOrdinary {
-            guard heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6 else { return false }
-            return zip(heardWords, screenWords).allSatisfy {
+            guard heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6 else { return nil }
+            let pairMatch = zip(heardWords, screenWords).allSatisfy {
                 similarity(normalized($0), normalized($1)) >= 0.45
             }
+            return pairMatch ? closeness : nil
         }
         // A name or product on screen for ordinary words, or a real word for one the model made
         // up. Folding several words into fewer, or the reverse, needs much closer letters:
@@ -997,21 +1064,70 @@ enum Vocabulary {
             if heardWords.count > screenWords.count,
                 heardWords.contains(where: { fusionStopWords.contains($0.lowercased()) })
             {
-                return false
+                return nil
             }
             if heardOrdinary {
-                return !heard.contains(",") && !heard.contains("-") && closeness >= 0.85
+                return (!heard.contains(",") && !heard.contains("-") && closeness >= 0.85) ? closeness : nil
             }
-            return closeness >= 0.7
+            return closeness >= 0.7 ? closeness : nil
         }
         if heardWords.count >= 2 {
             // Require every differing word pair to have minimal orthographic resemblance so
             // "battery, it" never becomes "better auth" ("it" vs "auth" = 0.25).
             guard zip(heardWords, screenWords).allSatisfy({
                 similarity(normalized($0), normalized($1)) >= 0.45
-            }) else { return false }
+            }) else { return nil }
         }
-        return closeness >= (heardOrdinary ? 0.65 : 0.5)
+        return closeness >= (heardOrdinary ? 0.65 : 0.5) ? closeness : nil
+    }
+
+    /// Lightweight phonetic spelling normalizer so consonant equivalents (`x`/`cks` → `ks`,
+    /// `ck` → `k`, `ph` → `f`, `qu` → `kw`, hard `c` → `k`, collapsed repeated letters) score
+    /// closely in Levenshtein similarity ("uimax" → "uimaks" vs "uimocks" → "uimoks" = 0.833).
+    static func phoneticNormalized(_ text: String) -> [UInt8] {
+        let letters = normalized(text)
+        var out: [UInt8] = []
+        out.reserveCapacity(letters.count + 2)
+        func push(_ byte: UInt8) {
+            if out.last != byte { out.append(byte) }
+        }
+        var index = 0
+        while index < letters.count {
+            let b = letters[index]
+            let next = index + 1 < letters.count ? letters[index + 1] : 0
+            switch b {
+            case UInt8(ascii: "x"):
+                push(UInt8(ascii: "k"))
+                push(UInt8(ascii: "s"))
+                index += 1
+            case UInt8(ascii: "c"):
+                if next == UInt8(ascii: "k") {
+                    push(UInt8(ascii: "k"))
+                    index += 2
+                } else if next == UInt8(ascii: "h") {
+                    push(UInt8(ascii: "c"))
+                    push(UInt8(ascii: "h"))
+                    index += 2
+                } else if next == UInt8(ascii: "e") || next == UInt8(ascii: "i") || next == UInt8(ascii: "y") {
+                    push(UInt8(ascii: "c"))
+                    index += 1
+                } else {
+                    push(UInt8(ascii: "k"))
+                    index += 1
+                }
+            case UInt8(ascii: "p") where next == UInt8(ascii: "h"):
+                push(UInt8(ascii: "f"))
+                index += 2
+            case UInt8(ascii: "q") where next == UInt8(ascii: "u"):
+                push(UInt8(ascii: "k"))
+                push(UInt8(ascii: "w"))
+                index += 2
+            default:
+                push(b)
+                index += 1
+            }
+        }
+        return out
     }
 
     fileprivate static func words(in text: String) -> [String] {

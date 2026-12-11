@@ -240,14 +240,44 @@ final class Updater {
     private static let justUpdatedKey = "yap.updater.justUpdatedToVersion"
     private static let notifiedVersionKey = "yap.updater.lastNotifiedVersion"
     private static let lastCheckKey = "yap.updater.lastCheck"
+    nonisolated static let updateReadyCategoryIdentifier = "yap.updater.ready"
+    nonisolated static let restartNowActionIdentifier = "yap.updater.restartNow"
+    static let blockedByRecordingNotice = "Finish your recording to restart"
+
+    nonisolated static func updateReadyNotificationCategory() -> UNNotificationCategory {
+        let restartAction = UNNotificationAction(
+            identifier: restartNowActionIdentifier,
+            title: "Restart Now",
+            options: [.foreground]
+        )
+        return UNNotificationCategory(
+            identifier: updateReadyCategoryIdentifier,
+            actions: [restartAction],
+            intentIdentifiers: [],
+            options: []
+        )
+    }
 
     var onStatusChange: ((UpdateStatus) -> Void)?
     var onOpenUpdateUI: (() -> Void)?
-    /// True only when Yap is idle (not recording or transcribing), so an install never
-    /// interrupts a dictation.
-    var canInstallNow: (() -> Bool)?
+    /// True only when Yap is completely idle (not dictating, not recording or finalizing a
+    /// meeting, and Ambient is idle), so an automatic background restart never interrupts work.
+    var canAutoInstallNow: (() -> Bool)?
+    /// True when an explicit user-initiated "Restart Now" can proceed (not actively dictating or
+    /// recording a manual meeting). Ambient listening/capturing never vetoes an explicit restart
+    /// because `applicationWillTerminate` flushes Ambient cleanly.
+    var canManualInstallNow: (() -> Bool)?
+    /// Invoked when an explicit "Restart Now" is deferred because an active recording is running.
+    var onManualInstallBlocked: ((String) -> Void)?
     /// Seconds since the last keyboard or mouse input. Replaceable for tests.
     var secondsSinceLastInput: () -> TimeInterval = Updater.systemSecondsSinceLastInput
+    /// Launches the out-of-process swap helper. Replaceable for tests.
+    var swapLauncher: (StagedUpdate, Int32, Bool, Bool) throws -> Void = Updater.launchSwapHelper
+    /// Terminates Yap after handing off to the swap helper. Replaceable for tests.
+    var terminateApp: () -> Void = { NSApp.terminate(nil) }
+
+    /// Non-nil when the user explicitly clicked "Restart Now" while a recording was in progress.
+    private(set) var blockedRestartNotice: String?
 
     private(set) var status: UpdateStatus = .idle {
         didSet {
@@ -330,7 +360,7 @@ final class Updater {
         guard staged != nil else { return }
         // Let the current run-loop turn finish delivering the dictation first.
         DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated { self?.attemptHandoff() }
+            MainActor.assumeIsolated { _ = self?.attemptHandoff() }
         }
     }
 
@@ -360,7 +390,34 @@ final class Updater {
             attemptHandoff()
         } else if let release = status.availableRelease, !status.isBusy {
             beginInstall(release, automatic: false)
+        } else if status.isBusy, status.availableRelease != nil {
+            installRequestedByUser = true
         }
+    }
+
+    /// Stages a pre-built update directly so unit tests can exercise handoff and notification
+    /// actions without touching the network or disk images.
+    func stageForTesting(_ stagedUpdate: StagedUpdate, autoUpdate: Bool) {
+        autoUpdateEnabled = autoUpdate
+        staged = stagedUpdate
+        handedOff = false
+        installRequestedByUser = false
+        blockedRestartNotice = nil
+        status = .waitingForIdle(stagedUpdate.release)
+    }
+
+    /// Routes a macOS notification response action identifier to the updater.
+    @discardableResult
+    func handleNotificationAction(_ actionIdentifier: String) -> Bool {
+        if actionIdentifier == Self.restartNowActionIdentifier {
+            installAvailableUpdate()
+            return true
+        }
+        if actionIdentifier == UNNotificationDismissActionIdentifier {
+            return false
+        }
+        onOpenUpdateUI?()
+        return true
     }
 
     func openReleaseNotes() {
@@ -551,7 +608,10 @@ final class Updater {
                 self.staged = stagedUpdate
                 self.status = .waitingForIdle(release)
                 Log.info("updater: \(release.tagName) verified and staged")
-                self.attemptHandoff()
+                let handedOffNow = self.attemptHandoff()
+                if !handedOffNow, automatic {
+                    self.notifyUpdateReady(release)
+                }
             } catch {
                 Self.remove(workDir)
                 guard let self, generation == self.taskGeneration else { return }
@@ -574,38 +634,54 @@ final class Updater {
     }
 
     /// Swaps the staged app in and relaunches, but only when that can't interrupt anything.
-    private func attemptHandoff() {
-        guard let staged, !handedOff else { return }
+    @discardableResult
+    func attemptHandoff() -> Bool {
+        guard let staged, !handedOff else { return false }
         let manual = installRequestedByUser
         guard manual || autoUpdateEnabled else {
             status = .waitingForIdle(staged.release)
-            return
+            return false
         }
-        let dictationIdle = canInstallNow?() ?? true
-        let userAway = manual || secondsSinceLastInput() >= Self.quietPeriod
-        guard dictationIdle, userAway else {
-            status = .waitingForIdle(staged.release)
-            scheduleRetry()
-            return
+        if manual {
+            let manualAllowed = canManualInstallNow?() ?? true
+            guard manualAllowed else {
+                blockedRestartNotice = Self.blockedByRecordingNotice
+                status = .waitingForIdle(staged.release)
+                onManualInstallBlocked?(Self.blockedByRecordingNotice)
+                Log.info("updater: deferring manual restart for \(staged.release.tagName) — recording in progress")
+                scheduleRetry()
+                return false
+            }
+        } else {
+            let autoAllowed = canAutoInstallNow?() ?? true
+            let userAway = secondsSinceLastInput() >= Self.quietPeriod
+            guard autoAllowed, userAway else {
+                status = .waitingForIdle(staged.release)
+                scheduleRetry()
+                return false
+            }
         }
+        blockedRestartNotice = nil
         retryTimer?.invalidate()
         retryTimer = nil
         do {
             try handOff(staged, relaunch: true, background: !manual)
             Log.info("updater: handing off to the installer for \(staged.release.tagName); quitting")
-            NSApp.terminate(nil)
+            terminateApp()
+            return true
         } catch {
             Log.info("updater: could not start the installer: \(error.localizedDescription)")
             discardStaged()
             installRequestedByUser = false
             status = .failed(error.localizedDescription, release: staged.release)
+            return false
         }
     }
 
     private func scheduleRetry() {
         guard retryTimer == nil else { return }
         let timer = Timer(timeInterval: Self.retryInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.attemptHandoff() }
+            MainActor.assumeIsolated { _ = self?.attemptHandoff() }
         }
         timer.tolerance = 5
         RunLoop.main.add(timer, forMode: .common)
@@ -615,6 +691,7 @@ final class Updater {
     private func discardStaged() {
         retryTimer?.invalidate()
         retryTimer = nil
+        blockedRestartNotice = nil
         if let staged {
             Self.remove(staged.stagedApp, staged.workDir)
             self.staged = nil
@@ -622,9 +699,11 @@ final class Updater {
     }
 
     private func handOff(_ staged: StagedUpdate, relaunch: Bool, background: Bool) throws {
-        try Self.launchSwapHelper(staged, pid: ProcessInfo.processInfo.processIdentifier, relaunch: relaunch, background: background)
+        try swapLauncher(staged, ProcessInfo.processInfo.processIdentifier, relaunch, background)
         handedOff = true
-        UserDefaults.standard.set(staged.release.tagName, forKey: Self.justUpdatedKey)
+        if isAppBundle {
+            UserDefaults.standard.set(staged.release.tagName, forKey: Self.justUpdatedKey)
+        }
     }
 
     // MARK: Download & Verification (off the main actor)
@@ -974,9 +1053,22 @@ final class Updater {
 
     private func configureNotifications() {
         guard isAppBundle, notificationDelegate == nil else { return }
-        let delegate = NotificationDelegate { [weak self] in self?.onOpenUpdateUI?() }
+        let delegate = NotificationDelegate { [weak self] actionIdentifier in
+            _ = self?.handleNotificationAction(actionIdentifier)
+        }
         notificationDelegate = delegate
-        UNUserNotificationCenter.current().delegate = delegate
+        let center = UNUserNotificationCenter.current()
+        center.delegate = delegate
+        registerUpdateNotificationCategory(on: center)
+    }
+
+    private func registerUpdateNotificationCategory(on center: UNUserNotificationCenter) {
+        let category = Self.updateReadyNotificationCategory()
+        center.getNotificationCategories { existing in
+            var updated = existing.filter { $0.identifier != category.identifier }
+            updated.insert(category)
+            center.setNotificationCategories(updated)
+        }
     }
 
     private func handleRelaunchAfterUpdate() {
@@ -987,7 +1079,9 @@ final class Updater {
             return
         }
         Log.info("updater: now running \(tag)")
-        postNotification(id: "yap.updated.\(tag)", title: "Yap updated to v\(currentVersion)", body: "You’re on the latest version.")
+        postNotification(
+            id: "yap.updated.\(tag)", title: "Yap updated to v\(currentVersion)",
+            body: "You’re on the latest version.", categoryIdentifier: nil)
     }
 
     private func notifyUpdateAvailable(_ release: UpdateRelease) {
@@ -996,10 +1090,21 @@ final class Updater {
         postNotification(
             id: "yap.update.\(release.tagName)",
             title: "Yap \(release.displayVersion) is available",
-            body: "Click to install it. Yap restarts in a second or two.")
+            body: "Click Restart Now to install it. Yap restarts in a second or two.",
+            categoryIdentifier: Self.updateReadyCategoryIdentifier)
     }
 
-    private func postNotification(id: String, title: String, body: String) {
+    private func notifyUpdateReady(_ release: UpdateRelease) {
+        guard UserDefaults.standard.string(forKey: Self.notifiedVersionKey) != release.tagName else { return }
+        UserDefaults.standard.set(release.tagName, forKey: Self.notifiedVersionKey)
+        postNotification(
+            id: "yap.update.\(release.tagName)",
+            title: "Yap \(release.displayVersion) is ready to install",
+            body: "Click Restart Now to update, or Yap will restart automatically once idle.",
+            categoryIdentifier: Self.updateReadyCategoryIdentifier)
+    }
+
+    private func postNotification(id: String, title: String, body: String, categoryIdentifier: String?) {
         guard isAppBundle else { return }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
@@ -1007,7 +1112,21 @@ final class Updater {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
-            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            if let categoryIdentifier {
+                content.categoryIdentifier = categoryIdentifier
+            }
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            if categoryIdentifier == Self.updateReadyCategoryIdentifier {
+                let category = Self.updateReadyNotificationCategory()
+                center.getNotificationCategories { existing in
+                    var updated = existing.filter { $0.identifier != category.identifier }
+                    updated.insert(category)
+                    center.setNotificationCategories(updated)
+                    center.add(request)
+                }
+            } else {
+                center.add(request)
+            }
         }
     }
 }
@@ -1049,10 +1168,10 @@ private final class DownloadBox: @unchecked Sendable {
 }
 
 private final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
-    private let onOpen: @MainActor () -> Void
+    private let onAction: @MainActor (String) -> Void
 
-    init(onOpen: @escaping @MainActor () -> Void) {
-        self.onOpen = onOpen
+    init(onAction: @escaping @MainActor (String) -> Void) {
+        self.onAction = onAction
     }
 
     func userNotificationCenter(
@@ -1071,8 +1190,9 @@ private final class NotificationDelegate: NSObject, UNUserNotificationCenterDele
             completionHandler()
             return
         }
-        let onOpen = self.onOpen
-        DispatchQueue.main.async { MainActor.assumeIsolated { onOpen() } }
+        let actionIdentifier = response.actionIdentifier
+        let onAction = self.onAction
+        DispatchQueue.main.async { MainActor.assumeIsolated { onAction(actionIdentifier) } }
         completionHandler()
     }
 }

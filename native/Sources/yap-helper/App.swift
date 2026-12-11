@@ -977,12 +977,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 store.updateStatus = status
             }
             updater.onOpenUpdateUI = { [weak self] in self?.revealUpdates() }
-            updater.canInstallNow = { [weak self] in
+            updater.canAutoInstallNow = { [weak self] in
                 guard let self else { return true }
                 return self.phase.isIdle
                     && !self.meetingController.isRecording
                     && !self.meetingController.isFinalizing
                     && self.ambientController.allowsAutoUpdateNow
+            }
+            updater.canManualInstallNow = { [weak self] in
+                guard let self else { return true }
+                return self.phase.isIdle
+                    && !self.meetingController.isRecording
+            }
+            updater.onManualInstallBlocked = { [weak self] notice in
+                guard let self else { return }
+                self.hud.flash(
+                    symbol: "record.circle", notice,
+                    detail: "Yap will restart as soon as you finish.", for: 2.5)
             }
             updater.start(checkForUpdates: checks, autoUpdate: auto)
         }
@@ -3959,6 +3970,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if self.config.hud, case .recording(_, handsFree: true) = self.phase {
                 self.hud.show(.listening(handsFree: true, canSwitchToMeeting: !self.meetingController.isRecording))
             }
+            if !self.meetingController.isRecording {
+                self.onUpdater { $0.notifyIdle() }
+            }
         }
         // Lightweight 1 Hz UI tick: updates elapsed clock, live preview segments, and HUD without
         // rewriting state.json on main every second.
@@ -4687,6 +4701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         updateMeetingStatusBarButton()
         refresh()
         store?.reloadMeetings()
+        onUpdater { $0.notifyIdle() }
     }
 
     private func deleteMeetingSession(id: String) {

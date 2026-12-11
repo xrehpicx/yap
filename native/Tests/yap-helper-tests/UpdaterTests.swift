@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import UserNotifications
 import XCTest
 
 @testable import yap_helper
@@ -230,6 +231,9 @@ final class UpdaterTests: XCTestCase {
         store.isTranscribing = true
         XCTAssertEqual(store.updateHeadline, "Waiting to finish dictating…")
         store.isTranscribing = false
+        store.isRecordingMeeting = true
+        XCTAssertEqual(store.updateHeadline, "Finish your recording to restart")
+        store.isRecordingMeeting = false
 
         store.updateStatus = .failed("Offline.", release: release)
         XCTAssertEqual(store.updatePrimaryAction, .retry)
@@ -263,6 +267,154 @@ final class UpdaterTests: XCTestCase {
         updater.installOnQuitIfReady()
         XCTAssertEqual(updater.status, .idle)
         XCTAssertTrue(changes.isEmpty)
+    }
+
+    // MARK: - Handoff gating & Restart Now
+
+    @MainActor
+    func testAutoHandoffDefersWhenAmbientIsActive() throws {
+        let updater = Updater()
+        let staged = try makeDummyStagedUpdate()
+        var ambientAllowsAutoUpdate = false
+        var launched: [(relaunch: Bool, background: Bool)] = []
+        var terminated = 0
+
+        updater.canAutoInstallNow = { ambientAllowsAutoUpdate }
+        updater.canManualInstallNow = { true }
+        updater.secondsSinceLastInput = { Updater.quietPeriod + 10 }
+        updater.swapLauncher = { _, _, relaunch, background in
+            launched.append((relaunch, background))
+        }
+        updater.terminateApp = { terminated += 1 }
+        updater.stageForTesting(staged, autoUpdate: true)
+
+        XCTAssertFalse(updater.attemptHandoff(), "automatic install must defer while Ambient is active")
+        XCTAssertTrue(launched.isEmpty)
+        XCTAssertEqual(terminated, 0)
+        XCTAssertEqual(updater.status, .waitingForIdle(staged.release))
+
+        ambientAllowsAutoUpdate = true
+        XCTAssertTrue(updater.attemptHandoff(), "automatic install should proceed once Ambient is idle")
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.relaunch, true)
+        XCTAssertEqual(launched.first?.background, true)
+        XCTAssertEqual(terminated, 1)
+    }
+
+    @MainActor
+    func testManualRestartProceedsImmediatelyEvenWhenAmbientIsActive() throws {
+        let updater = Updater()
+        let staged = try makeDummyStagedUpdate()
+        var launched: [(relaunch: Bool, background: Bool)] = []
+        var terminated = 0
+
+        // Ambient active (auto blocked) and user actively typing (quietPeriod not met).
+        updater.canAutoInstallNow = { false }
+        updater.canManualInstallNow = { true }
+        updater.secondsSinceLastInput = { 0 }
+        updater.swapLauncher = { _, _, relaunch, background in
+            launched.append((relaunch, background))
+        }
+        updater.terminateApp = { terminated += 1 }
+        updater.stageForTesting(staged, autoUpdate: true)
+
+        // Background auto handoff still defers.
+        XCTAssertFalse(updater.attemptHandoff())
+        XCTAssertTrue(launched.isEmpty)
+
+        // Explicit user "Restart Now" proceeds immediately without being vetoed by Ambient.
+        updater.installAvailableUpdate()
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.relaunch, true)
+        XCTAssertEqual(launched.first?.background, false)
+        XCTAssertEqual(terminated, 1)
+        XCTAssertNil(updater.blockedRestartNotice)
+    }
+
+    @MainActor
+    func testManualRestartDefersWithNoticeDuringManualMeetingRecording() throws {
+        let updater = Updater()
+        let staged = try makeDummyStagedUpdate()
+        var meetingRecording = true
+        var launched: [(relaunch: Bool, background: Bool)] = []
+        var blockedNotices: [String] = []
+        var terminated = 0
+
+        updater.canAutoInstallNow = { false }
+        updater.canManualInstallNow = { !meetingRecording }
+        updater.onManualInstallBlocked = { blockedNotices.append($0) }
+        updater.secondsSinceLastInput = { 0 }
+        updater.swapLauncher = { _, _, relaunch, background in
+            launched.append((relaunch, background))
+        }
+        updater.terminateApp = { terminated += 1 }
+        updater.stageForTesting(staged, autoUpdate: true)
+
+        updater.installAvailableUpdate()
+        XCTAssertTrue(launched.isEmpty, "manual restart must defer while an explicit meeting recording is active")
+        XCTAssertEqual(terminated, 0)
+        XCTAssertEqual(updater.status, .waitingForIdle(staged.release))
+        XCTAssertEqual(updater.blockedRestartNotice, Updater.blockedByRecordingNotice)
+        XCTAssertEqual(blockedNotices, [Updater.blockedByRecordingNotice])
+
+        // Once the manual meeting stops (even if Ambient is still active), the pending manual restart proceeds.
+        meetingRecording = false
+        XCTAssertTrue(updater.attemptHandoff())
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.relaunch, true)
+        XCTAssertEqual(launched.first?.background, false)
+        XCTAssertEqual(terminated, 1)
+        XCTAssertNil(updater.blockedRestartNotice)
+    }
+
+    @MainActor
+    func testNotificationRestartNowActionTriggersInstallImmediately() throws {
+        let category = Updater.updateReadyNotificationCategory()
+        XCTAssertEqual(category.identifier, Updater.updateReadyCategoryIdentifier)
+        XCTAssertEqual(category.actions.map(\.identifier), [Updater.restartNowActionIdentifier])
+        XCTAssertEqual(category.actions.map(\.title), ["Restart Now"])
+
+        let updater = Updater()
+        let staged = try makeDummyStagedUpdate()
+        var openedUI = 0
+        var launched: [(relaunch: Bool, background: Bool)] = []
+        var terminated = 0
+
+        updater.onOpenUpdateUI = { openedUI += 1 }
+        updater.canAutoInstallNow = { false }
+        updater.canManualInstallNow = { true }
+        updater.swapLauncher = { _, _, relaunch, background in
+            launched.append((relaunch, background))
+        }
+        updater.terminateApp = { terminated += 1 }
+        updater.stageForTesting(staged, autoUpdate: true)
+
+        // Dismissing the notification does nothing.
+        XCTAssertFalse(updater.handleNotificationAction(UNNotificationDismissActionIdentifier))
+        XCTAssertEqual(openedUI, 0)
+        XCTAssertTrue(launched.isEmpty)
+
+        // Clicking the notification body opens the Updates UI without restarting.
+        XCTAssertTrue(updater.handleNotificationAction(UNNotificationDefaultActionIdentifier))
+        XCTAssertEqual(openedUI, 1)
+        XCTAssertTrue(launched.isEmpty)
+
+        // Clicking the "Restart Now" notification action invokes installAvailableUpdate() immediately.
+        XCTAssertTrue(updater.handleNotificationAction(Updater.restartNowActionIdentifier))
+        XCTAssertEqual(openedUI, 1)
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.relaunch, true)
+        XCTAssertEqual(launched.first?.background, false)
+        XCTAssertEqual(terminated, 1)
+    }
+
+    private func makeDummyStagedUpdate() throws -> StagedUpdate {
+        let root = try temporaryDirectory()
+        return StagedUpdate(
+            release: Self.sampleRelease(tag: "v0.1.5"),
+            stagedApp: root.appendingPathComponent(".Yap-update-test.app", isDirectory: true),
+            targetApp: root.appendingPathComponent("Yap.app", isDirectory: true),
+            workDir: root.appendingPathComponent("work", isDirectory: true))
     }
 
     // MARK: - Signatures
