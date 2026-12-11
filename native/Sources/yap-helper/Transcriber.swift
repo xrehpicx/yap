@@ -1046,6 +1046,9 @@ struct ScreenVocabulary: Sendable {
     var terms: [String]
     /// Explicit user-configured vocabulary/dictionary entries (exempt from screen-noise compound guards).
     var alwaysTerms: Set<String>
+    /// Cached personal terms (macOS LocalDictionary, Text Replacements, recurring history) passed to
+    /// `Vocabulary.snap` even when a dense screen fills the 100-term CTC vocabulary budget.
+    var personalTerms: [String]
     /// Terms and phrases strictly visible on screen right now (excludes static `always` vocabulary).
     var visibleTerms: Set<String>
     var visiblePhrases: Vocabulary.PhraseIndex
@@ -1061,10 +1064,19 @@ struct ScreenVocabulary: Sendable {
     var supportsInlineCode: Bool
     var plan: VocabularyPlan?
 
-    /// `texts` is what is on screen; `always` are the words the user always wants listened for.
-    init(texts: [String], always: [String], supportsInlineCode: Bool = false, bundleIdentifier: String? = nil) {
-        terms = Vocabulary.terms(in: texts, always: always, bundleIdentifier: bundleIdentifier)
+    /// `texts` is what is on screen; `always` are the words the user always wants listened for;
+    /// `personal` fills remaining slots under `Vocabulary.maxTerms` and always feeds `Vocabulary.snap`.
+    init(
+        texts: [String],
+        always: [String],
+        personal: [String] = [],
+        supportsInlineCode: Bool = false,
+        bundleIdentifier: String? = nil
+    ) {
+        terms = Vocabulary.terms(
+            in: texts, always: always, personal: personal, bundleIdentifier: bundleIdentifier)
         alwaysTerms = Set(always.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        personalTerms = personal
         var visible = Set(Vocabulary.terms(in: texts, always: [], includeBuiltIn: false).map { $0.lowercased() })
         for chunk in texts {
             for token in EditDiff.tokens(in: chunk) where token.key.count >= 2 {
@@ -1140,7 +1152,10 @@ enum Dictation {
         }
         if let screen {
             text = Vocabulary.snapPaths(text, to: screen.filePaths)
-            text = Vocabulary.snap(text, to: screen.identifiers + screen.terms, always: screen.alwaysTerms)
+            text = Vocabulary.snap(
+                text,
+                to: screen.identifiers + screen.terms + screen.personalTerms,
+                always: screen.alwaysTerms)
         }
         var outcome = LearnedOutcome(text: text)
         if let learned, !learned.isEmpty {

@@ -18,13 +18,17 @@ enum Vocabulary {
     private static let token = try! NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9]*(?:[.+#-][A-Za-z0-9]+)*"#)
     private static let noise: Set<String> = ["http", "https", "www", "com", "org", "net", "html", "localhost"]
 
-    /// Lightweight built-in app-name bias terms always included alongside user/screen vocabulary so
-    /// ASR reliably recognizes Yap itself instead of mishearing it as e.g. "Bob".
-    static let builtInTerms: [String] = ["Yap"]
+    /// Lightweight built-in app & macOS/Apple bias terms always included alongside user/screen
+    /// vocabulary so ASR reliably recognizes Yap and everyday Apple product names instead of
+    /// mishearing them (e.g. "Yap" → "Bob", "MacBook" → "Magbook" / "SmackBook").
+    static let builtInTerms: [String] = [
+        "Yap", "MacBook", "macOS", "iPhone", "iPad", "AirPods",
+        "iCloud", "Xcode", "FaceTime", "iMessage", "TestFlight",
+    ]
 
     /// Additional built-in bias terms included when dictating into developer, coding, or terminal apps
-    /// so frequent CLI homophones (e.g. `"sudo"` vs `"pseudo"`) recognize accurately.
-    static let builtInDeveloperTerms: [String] = ["sudo"]
+    /// so frequent CLI/dev terms (e.g. `"sudo"` vs `"pseudo"`, `"GitHub"`) recognize accurately.
+    static let builtInDeveloperTerms: [String] = ["sudo", "GitHub"]
 
     /// Returns the built-in vocabulary bias terms active for the frontmost app bundle identifier.
     static func builtInTerms(forBundleIdentifier bundleIdentifier: String?) -> [String] {
@@ -62,9 +66,15 @@ enum Vocabulary {
     }
 
     /// Terms from the given text, most frequent first, after any the user always wants.
+    /// Priority under `maxTerms`:
+    /// 1. `always` (user vocabulary, learned terms, enrolled speaker names)
+    /// 2. `builtInTerms(forBundleIdentifier:)` (slots reserved ahead of screen/personal terms)
+    /// 3. Active screen terms (`texts`, never starved by `personal`)
+    /// 4. `personal` (macOS LocalDictionary, Text Replacements, recurring history terms) filling only remaining slots.
     static func terms(
         in texts: [String],
         always: [String] = [],
+        personal: [String] = [],
         includeBuiltIn: Bool = true,
         bundleIdentifier: String? = nil
     ) -> [String] {
@@ -81,16 +91,16 @@ enum Vocabulary {
         }
         let ranked = counts.keys.sorted { (counts[$0]!, -firstSeen[$0]!) > (counts[$1]!, -firstSeen[$1]!) }
         let trailingBuiltIn = includeBuiltIn ? builtInTerms(forBundleIdentifier: bundleIdentifier) : []
-        let reservedForBuiltIn = trailingBuiltIn.filter { builtIn in
-            !always.contains(where: { $0.caseInsensitiveCompare(builtIn) == .orderedSame })
-        }.count
-        let rankedCap = max(0, maxTerms - reservedForBuiltIn)
 
         var result: [String] = []
         for term in always
         where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < maxTerms {
             result.append(term)
         }
+        let reservedForBuiltIn = trailingBuiltIn.filter { builtIn in
+            !result.contains(where: { $0.caseInsensitiveCompare(builtIn) == .orderedSame })
+        }.count
+        let rankedCap = max(0, maxTerms - reservedForBuiltIn)
         for term in ranked
         where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < rankedCap {
             result.append(term)
@@ -99,7 +109,28 @@ enum Vocabulary {
         where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < maxTerms {
             result.append(term)
         }
+        for term in personal
+        where !result.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) && result.count < maxTerms {
+            result.append(term)
+        }
         return result
+    }
+
+    private static let emailRegex = try! NSRegularExpression(pattern: #"\S+@\S+"#)
+
+    /// Extracts tokens passing `isTerm` from `text` after stripping URLs and email addresses.
+    static func extractTerms(in text: String) -> [String] {
+        let noURLs = urlRegex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        let cleaned = emailRegex.stringByReplacingMatches(
+            in: noURLs, range: NSRange(noURLs.startIndex..., in: noURLs), withTemplate: " ")
+        var out: [String] = []
+        for match in token.matches(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) {
+            guard let range = Range(match.range, in: cleaned) else { continue }
+            let word = String(cleaned[range])
+            if isTerm(word) { out.append(word) }
+        }
+        return out
     }
 
     /// Whether a word from the screen is unusual enough to be worth listening for.
@@ -446,14 +477,35 @@ enum Vocabulary {
     }
 
     /// Replaces words whose letters and digits exactly match a screen term but are written
-    /// differently: "Re 727" → RE-727, "Fluid Audio" → FluidAudio. Identifiers are matched
-    /// regardless of case; plain words only when the spacing differs, never for case alone.
+    /// differently: "Re 727" → RE-727, "Fluid Audio" → FluidAudio. Also repairs single-word
+    /// non-everyday phonetic/coarticulation mishearings of vocabulary terms ("Magbook" / "SmackBook"
+    /// → "MacBook") while never mutating everyday English words, emails, URLs, or code paths.
     /// Needs no audio check, so it costs nothing.
     static func snap(_ text: String, to terms: [String], always: Set<String> = []) -> String {
+        struct FuzzyTarget {
+            let term: String
+            let norm: [UInt8]
+            let sound: [UInt8]
+            let phonetic: [UInt8]
+        }
         var targets: [[UInt8]: String] = [:]
+        var fuzzyTargets: [FuzzyTarget] = []
         for term in terms {
             let key = normalized(term)
-            if key.count >= 3, targets[key] == nil { targets[key] = term }
+            if key.count >= 3, targets[key] == nil {
+                targets[key] = term
+                if key.count >= 5,
+                   !term.contains(" "), !term.contains("/"), !term.contains("."), !term.contains("_"),
+                   !term.contains(where: \.isNumber),
+                   isTerm(term)
+                {
+                    let sound = soundKey(term)
+                    if sound.count >= 3 {
+                        fuzzyTargets.append(FuzzyTarget(
+                            term: term, norm: key, sound: sound, phonetic: phoneticNormalized(term)))
+                    }
+                }
+            }
         }
         guard !targets.isEmpty else { return text }
         let alwaysKeys = Set(always.map(normalized))
@@ -464,6 +516,7 @@ enum Vocabulary {
         var output = ""
         var cursor = text.startIndex
         var index = 0
+        var scratch = DistanceScratch()
         while index < tokens.count {
             var matched = false
             // Prefer the longest span: "Re 727" over "Re".
@@ -477,33 +530,121 @@ enum Vocabulary {
                 guard length == 1 || surface.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" })
                 else { continue }
                 let normKey = normalized(surface)
-                guard let term = targets[normKey], surface != term else { continue }
-                let isIdentifier = term.contains(where: \.isNumber)
-                let isUserAlways = alwaysKeys.contains(normKey)
-                guard isIdentifier || length > 1 || (surface.lowercased() != term.lowercased() && surface.count != term.count)
-                else { continue }
-                if length > 1 && !isIdentifier && !isUserAlways {
-                    // Never collapse spoken prose into lowercase-initial camelCase code variables
-                    // ("org threads" -> "orgThreads") or 3+ hump UI component names ("Org Chat input" -> "OrgChatInput").
-                    let isCamelCaseCode = term.first?.isLowercase == true && term.dropFirst().contains(where: \.isUppercase)
-                    if isCamelCaseCode { continue }
-                    let upperCount = term.filter(\.isUppercase).count
-                    if length >= 3 && upperCount >= 3 { continue }
-                    // Never merge everyday English words into a single-capitalized screen compound ("type check" -> "Typecheck"),
-                    // while explicit user-vocabulary brands ("data dog" -> "Datadog", "cloud flare" -> "Cloudflare") still snap.
-                    if upperCount == 1 && term.first?.isUppercase == true && span.allSatisfy({ isEveryday(String(text[$0])) }) { continue }
+                if let term = targets[normKey] {
+                    guard surface != term else { continue }
+                    let isIdentifier = term.contains(where: \.isNumber)
+                    let isUserAlways = alwaysKeys.contains(normKey)
+                    guard isIdentifier || length > 1 || (surface.lowercased() != term.lowercased() && surface.count != term.count)
+                    else { continue }
+                    if length > 1 && !isIdentifier && !isUserAlways {
+                        // Never collapse spoken prose into lowercase-initial camelCase code variables
+                        // ("org threads" -> "orgThreads") or 3+ hump UI component names ("Org Chat input" -> "OrgChatInput").
+                        let isCamelCaseCode = term.first?.isLowercase == true && term.dropFirst().contains(where: \.isUppercase)
+                        if isCamelCaseCode { continue }
+                        let upperCount = term.filter(\.isUppercase).count
+                        if length >= 3 && upperCount >= 3 { continue }
+                        // Never merge everyday English words into a single-capitalized screen compound ("type check" -> "Typecheck"),
+                        // while explicit user-vocabulary brands ("data dog" -> "Datadog", "cloud flare" -> "Cloudflare") still snap.
+                        if upperCount == 1 && term.first?.isUppercase == true && span.allSatisfy({ isEveryday(String(text[$0])) }) { continue }
+                    }
+                    // "ACME server" is not the "acmeserver" in a URL: the capitals were heard.
+                    guard !losesAcronym(span.map { text[$0] }, in: term) else { continue }
+                    output += text[cursor..<range.lowerBound] + term
+                    cursor = range.upperBound
+                    index += length
+                    matched = true
+                    break
+                } else if length == 1, !fuzzyTargets.isEmpty,
+                          normKey.count >= 5,
+                          !surface.contains(where: \.isNumber),
+                          !isEveryday(surface),
+                          !(surface.allSatisfy { $0.isUppercase || $0.isNumber }),
+                          !isAdjacentToCodeSeparator(range, in: text),
+                          !isPartOfEverydayContraction(range, in: text)
+                {
+                    let surfaceSound = soundKey(surface)
+                    guard surfaceSound.count >= 3 else { continue }
+                    let surfacePhon = phoneticNormalized(surface)
+                    let hasLeadingS = normKey.first == UInt8(ascii: "s") && surfaceSound.first == UInt8(ascii: "S")
+                    let droppedSound = hasLeadingS ? Array(surfaceSound.dropFirst()) : []
+                    let droppedPhon = hasLeadingS ? Array(surfacePhon.dropFirst()) : []
+
+                    var bestTerm: String?
+                    var bestScore: Double = 0
+                    for cand in fuzzyTargets {
+                        if surfaceSound == cand.sound, normKey.first == cand.norm.first {
+                            let rawSim = similarity(normKey, cand.norm, scratch: &scratch)
+                            let phonSim = similarity(surfacePhon, cand.phonetic, scratch: &scratch)
+                            let score = max(rawSim, phonSim)
+                            if score >= 0.78 && score > bestScore {
+                                bestScore = score
+                                bestTerm = cand.term
+                            }
+                        } else if hasLeadingS,
+                                  normKey.count >= 6,
+                                  cand.norm.first != UInt8(ascii: "s"),
+                                  normKey[1] == cand.norm[0],
+                                  droppedSound == cand.sound
+                        {
+                            // Classic coarticulation from a preceding 's' ("this MacBook" -> "the SmackBook"):
+                            // extra leading 's' on a non-everyday coinage whose remainder matches phonetically.
+                            let rawSim = similarity(normKey, cand.norm, scratch: &scratch)
+                            if rawSim >= 0.75 {
+                                let droppedPhonSim = similarity(droppedPhon, cand.phonetic, scratch: &scratch)
+                                if droppedPhonSim >= 0.85 && droppedPhonSim > bestScore {
+                                    bestScore = droppedPhonSim
+                                    bestTerm = cand.term
+                                }
+                            }
+                        }
+                    }
+                    if let term = bestTerm, surface != term {
+                        output += text[cursor..<range.lowerBound] + term
+                        cursor = range.upperBound
+                        index += 1
+                        matched = true
+                        break
+                    }
                 }
-                // "ACME server" is not the "acmeserver" in a URL: the capitals were heard.
-                guard !losesAcronym(span.map { text[$0] }, in: term) else { continue }
-                output += text[cursor..<range.lowerBound] + term
-                cursor = range.upperBound
-                index += length
-                matched = true
-                break
             }
             if !matched { index += 1 }
         }
         return output + text[cursor...]
+    }
+
+    /// True if `range` touches a path/code separator (`/`, `_`, `-`, or a code dot between alphanumerics).
+    private static func isAdjacentToCodeSeparator(_ range: Range<String.Index>, in text: String) -> Bool {
+        if range.lowerBound > text.startIndex {
+            let prevIdx = text.index(before: range.lowerBound)
+            let prev = text[prevIdx]
+            if prev == "/" || prev == "_" || prev == "-" { return true }
+            if prev == ".", prevIdx > text.startIndex {
+                let beforeDot = text[text.index(before: prevIdx)]
+                if beforeDot.isLetter || beforeDot.isNumber { return true }
+            }
+        }
+        if range.upperBound < text.endIndex {
+            let next = text[range.upperBound]
+            if next == "/" || next == "_" || next == "-" { return true }
+            if next == "." {
+                let afterDot = text.index(after: range.upperBound)
+                if afterDot < text.endIndex, text[afterDot].isLetter || text[afterDot].isNumber { return true }
+            }
+        }
+        return false
+    }
+
+    /// True if `range` is the stem of an everyday English contraction (`"couldn't"`, `"wouldn't"`).
+    private static func isPartOfEverydayContraction(_ range: Range<String.Index>, in text: String) -> Bool {
+        guard range.upperBound < text.endIndex else { return false }
+        let next = text[range.upperBound]
+        guard next == "'" || next == "’" else { return false }
+        var end = text.index(after: range.upperBound)
+        while end < text.endIndex && text[end].isLetter {
+            end = text.index(after: end)
+        }
+        guard end > text.index(after: range.upperBound) else { return false }
+        return isEveryday(String(text[range.lowerBound..<end]))
     }
 
     /// Within-utterance entity consistency: if a recording already contains a canonical proper noun
