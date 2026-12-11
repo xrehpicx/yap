@@ -1340,12 +1340,23 @@ actor LocalImageGenerator {
             backgroundCover: backgroundCover)
     }
 
+    /// Optional render override used by tests to exercise QA retries and fallback selection without
+    /// spawning the FLUX.2-Klein worker.
+    typealias CoverRenderAttempt = @Sendable (
+        _ prompt: String,
+        _ outputURL: URL,
+        _ seed: UInt64
+    ) async throws -> GeneratedImageResult
+
     /// Art-directed, QA-gated cover generation:
     /// 1. Generates into a staging PNG so the existing cover stays visible until validation passes.
     /// 2. Evaluates `CoverImageQA` on the 24×24 downsample (< 2 ms).
-    /// 3. On QA failure, retries up to 2× with fresh seed + corrective prompt clause.
-    /// 4. If all attempts fail QA, renders a crisp full-bleed dark gradient fallback PNG so a
-    ///    pale/beige/bordered cube is NEVER cached or shown.
+    /// 3. On QA failure, retries up to 2× with fresh seed + corrective prompt clause while tracking
+    ///    the best-scoring usable real FLUX render.
+    /// 4. If no attempt passes every QA check, commits the best usable real FLUX render instead of
+    ///    overwriting real art with a fake gradient on soft misses (`tooDark` / `lowChroma`). Only
+    ///    falls back to `renderFallbackGradientPNG` when every render fails hard fatal bounds
+    ///    (`meanL < 0.015` or `meanL > 0.65`) or cannot be decoded.
     /// 5. Atomically commits PNG + palette sidecar + metadata sidecar + recent motif history.
     func generateCoverWithQA(
         brief: CoverArtBrief,
@@ -1356,7 +1367,8 @@ actor LocalImageGenerator {
         version: Int = 1,
         recordHistory: Bool = true,
         minimumChromaFraction: Double? = nil,
-        promptBuilder: ((_ correctiveClause: String?) -> String)? = nil
+        promptBuilder: ((_ correctiveClause: String?) -> String)? = nil,
+        renderAttempt: CoverRenderAttempt? = nil
     ) async throws -> GeneratedImageResult {
         if !forceRegenerate,
            FileManager.default.fileExists(atPath: destinationURL.path),
@@ -1395,9 +1407,17 @@ actor LocalImageGenerator {
             return CoverImageQA.defaultMinimumChromaFraction
         }()
 
+        struct ScoredCandidate {
+            let pngData: Data
+            let prompt: String
+            let seed: UInt64
+            let qa: CoverImageQA.Result
+        }
+
         let maxAttempts = 3 // 1 initial + up to 2 retries
         var corrective: String? = nil
         var acceptedData: Data? = nil
+        var bestUsableCandidate: ScoredCandidate? = nil
         var acceptedPrompt = promptBuilder?(nil) ?? brief.buildFluxPrompt()
         var acceptedSeed = seed
         var totalGenSeconds = 0.0
@@ -1410,36 +1430,72 @@ actor LocalImageGenerator {
         for attempt in 0..<maxAttempts {
             let attemptSeed = seed &+ UInt64(attempt) &* 7_919
             let attemptPrompt = promptBuilder?(corrective) ?? brief.buildFluxPrompt(correctiveClause: corrective)
-            let result = try await generate(
-                prompt: attemptPrompt,
-                outputURL: stagingURL,
-                width: Self.defaultWidth,
-                height: Self.defaultHeight,
-                steps: Self.defaultSteps,
-                seed: attemptSeed,
-                backgroundCover: backgroundCover
-            )
+            let result: GeneratedImageResult
+            if let renderAttempt {
+                result = try await renderAttempt(attemptPrompt, stagingURL, attemptSeed)
+            } else {
+                result = try await generate(
+                    prompt: attemptPrompt,
+                    outputURL: stagingURL,
+                    width: Self.defaultWidth,
+                    height: Self.defaultHeight,
+                    steps: Self.defaultSteps,
+                    seed: attemptSeed,
+                    backgroundCover: backgroundCover
+                )
+            }
             totalGenSeconds += result.generationSeconds
             peakMem = max(peakMem, result.peakMemoryGB)
 
-            if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor), qa.passed {
+            guard let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor) else {
+                Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [unreadable] -> retrying")
+                continue
+            }
+
+            if qa.passed {
                 acceptedData = result.pngData
                 acceptedPrompt = result.sanitizedPrompt
                 acceptedSeed = attemptSeed
                 break
-            } else if let qa = CoverImageQA.evaluate(pngData: result.pngData, minimumChromaFraction: resolvedChromaFloor) {
-                let reasons = qa.failures.map(\.rawValue).joined(separator: ",")
-                Log.info("flux2-klein QA rejected attempt \(attempt + 1)/\(maxAttempts) [\(reasons)] -> retrying")
-                corrective = CoverImageQA.correctiveClause(for: qa.failures)
             }
+
+            if !qa.isHardFatal {
+                let candidate = ScoredCandidate(
+                    pngData: result.pngData,
+                    prompt: result.sanitizedPrompt,
+                    seed: attemptSeed,
+                    qa: qa
+                )
+                if bestUsableCandidate == nil || candidate.qa.candidatePenalty < bestUsableCandidate!.qa.candidatePenalty {
+                    bestUsableCandidate = candidate
+                }
+            }
+
+            let reasons = qa.failures.map(\.rawValue).joined(separator: ",")
+            Log.info(String(
+                format: "flux2-klein QA rejected attempt %d/%d [%@] (meanL=%.3f p95L=%.3f) -> retrying",
+                attempt + 1, maxAttempts, reasons, qa.meanLightness, qa.p95Lightness
+            ))
+            corrective = CoverImageQA.correctiveClause(for: qa.failures)
         }
 
-        // Fallback to a lush dark gradient PNG built from the brief's palette if all 3 attempts failed QA.
+        // Commit passing render, else best usable real FLUX render (never overwrite real art with a
+        // fake gradient on soft QA misses), else dark gradient fallback only if all attempts hit
+        // hard fatal bounds (dead pitch-black or washed-out white).
         let finalData: Data
         if let acceptedData {
             finalData = acceptedData
+        } else if let best = bestUsableCandidate {
+            let reasons = best.qa.failures.map(\.rawValue).joined(separator: ",")
+            Log.info(String(
+                format: "flux2-klein QA soft-accept: committing best real FLUX render for %@ [%@] (meanL=%.3f p95L=%.3f)",
+                destinationURL.lastPathComponent, reasons, best.qa.meanLightness, best.qa.p95Lightness
+            ))
+            finalData = best.pngData
+            acceptedPrompt = best.prompt
+            acceptedSeed = best.seed
         } else if let gradientPNG = CoverImageQA.renderFallbackGradientPNG(paletteNames: brief.palette) {
-            Log.info("flux2-klein QA fallback: committing rich gradient tile for \(destinationURL.lastPathComponent)")
+            Log.info("flux2-klein QA fallback: committing rich gradient tile for \(destinationURL.lastPathComponent) (all attempts fatally unusable)")
             finalData = gradientPNG
         } else {
             throw LocalImageGenerationError.generationFailed("All QA attempts failed and fallback gradient could not render.")

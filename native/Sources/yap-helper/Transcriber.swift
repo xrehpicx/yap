@@ -1062,8 +1062,8 @@ struct ScreenVocabulary: Sendable {
     var plan: VocabularyPlan?
 
     /// `texts` is what is on screen; `always` are the words the user always wants listened for.
-    init(texts: [String], always: [String], supportsInlineCode: Bool = false) {
-        terms = Vocabulary.terms(in: texts, always: always)
+    init(texts: [String], always: [String], supportsInlineCode: Bool = false, bundleIdentifier: String? = nil) {
+        terms = Vocabulary.terms(in: texts, always: always, bundleIdentifier: bundleIdentifier)
         alwaysTerms = Set(always.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         var visible = Set(Vocabulary.terms(in: texts, always: [], includeBuiltIn: false).map { $0.lowercased() })
         for chunk in texts {

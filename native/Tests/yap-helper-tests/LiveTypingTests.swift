@@ -893,14 +893,14 @@ final class LiveTypingTests: XCTestCase {
 
         // Syncing consensus after Pause Snap keeps anchoring locked cleanly.
         var consensus = StablePrefixConsensus(stabilityLag: 1)
-        _ = consensus.ingestUpdate(hypothesis: "I um think we should ship it", now: 1.0)
-        _ = consensus.ingestUpdate(hypothesis: "I um think we should ship it", now: 1.1)
-        XCTAssertEqual(consensus.emittedWords, ["I", "um", "think", "we", "should", "ship"])
+        _ = consensus.ingestUpdate(hypothesis: "I just like think we should ship it", now: 1.0)
+        _ = consensus.ingestUpdate(hypothesis: "I just like think we should ship it", now: 1.1)
+        XCTAssertEqual(consensus.emittedWords, ["I", "just", "like", "think", "we", "should", "ship"])
         consensus.syncAfterOpenSpanRepair(
-            oldOpenSpan: "I um think we should ship ",
-            newOpenSpan: "I think we should ship "
+            oldOpenSpan: "I just like think we should ship ",
+            newOpenSpan: "I just think we should ship "
         )
-        XCTAssertEqual(consensus.emittedWords, ["I", "think", "we", "should", "ship"])
+        XCTAssertEqual(consensus.emittedWords, ["I", "just", "think", "we", "should", "ship"])
     }
 
     // MARK: - 6. Step 2: Positive-Proof Focus Gate & User Touch Classifier
@@ -1390,5 +1390,173 @@ final class LiveTypingTests: XCTestCase {
         let screen = ScreenVocabulary(texts: ["Vercel deploy running"], always: [])
         XCTAssertTrue(screen.terms.contains("Yap"))
         XCTAssertFalse(screen.visibleTerms.contains("yap"))
+    }
+
+    // MARK: - 14. Single-Paragraph Polish Reconciliation, Streaming Filler Holdback, Sudo Repair & Unasked Quote Guard
+
+    func testKeyUpDiffSingleParagraphPolishReconcilesExact97CharDictationAndProtectsParagraphsAndUserEdits() {
+        // Exact 97-char live dictation regression where first edit was at char 14 (`", "` -> `" for "`,
+        // 83+ chars back) and Gemma 4 E2B cleaned `"uh tr"`, `"pass key"`, `"I will like"`, and `"pseudo"`.
+        let already = "If it asks you, pseudo access, you can just uh tr use pass key and I will like put my fingerprint."
+        let polished = "If it asks you for sudo access, you can just use a passkey and I will put my fingerprint."
+
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: polished)
+        XCTAssertFalse(patch.preservedEarlyParagraph, "Single-paragraph polish must reconcile cleanly instead of dropping edits")
+        XCTAssertGreaterThan(patch.backspaceCount, KeyUpSuffixDiff.defaultMaxSafeBackspaces)
+        XCTAssertLessThanOrEqual(patch.backspaceCount, KeyUpSuffixDiff.maxSingleParagraphPolishBackspaces)
+        let reconciled = String(already.dropLast(patch.backspaceCount)) + patch.textToInsert
+        XCTAssertEqual(reconciled, polished)
+
+        // Multi-paragraph (`\n`) protection MUST remain 100% intact.
+        let multiAlready = "First paragraph stays put.\nIf it asks you, pseudo access, you can just uh tr use pass key and I will like put my fingerprint."
+        let multiFinal = "First paragraph stays put!\nIf it asks you for sudo access, you can just use a passkey and I will put my fingerprint."
+        let multiPatch = KeyUpSuffixDiff.compute(alreadyTyped: multiAlready, finalText: multiFinal)
+        XCTAssertTrue(multiPatch.preservedEarlyParagraph, "Must never delete across newline paragraph boundaries")
+        XCTAssertLessThanOrEqual(multiPatch.backspaceCount, KeyUpSuffixDiff.defaultMaxSafeBackspaces)
+
+        // Manual user edits (`allowBackspaces == false`) MUST remain 100% protected (zero backspaces).
+        let touchedPatch = KeyUpSuffixDiff.compute(alreadyTyped: already, finalText: polished, allowBackspaces: false)
+        XCTAssertEqual(touchedPatch.backspaceCount, 0)
+    }
+
+    func testConsensusSuppressesAndHoldsBackBareFillersAndTruncatedConsonantFragments() {
+        var consensus = StablePrefixConsensus(stabilityLag: 1, pauseFlushSilenceSeconds: 0.45)
+
+        // Pass 1 & 2: bare filler "uh" and truncated fragment "tr" sit at the tail — must NOT emit!
+        XCTAssertEqual(consensus.ingest(hypothesis: "you can just uh tr", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "you can just uh tr", trailingSilenceSeconds: 0.15),
+            ["you", "can", "just"]
+        )
+        // Even on pause flush, trailing "uh" and "tr" must be held back, never typed into the field!
+        XCTAssertEqual(consensus.ingest(hypothesis: "you can just uh tr", trailingSilenceSeconds: 0.50), [])
+        XCTAssertEqual(consensus.emittedWords, ["you", "can", "just"])
+
+        // Next update: ASR keeps "uh tr" in history and moves on to "use pass key" -> emits "use" cleanly, skipping "uh" and "tr".
+        XCTAssertEqual(consensus.ingest(hypothesis: "you can just uh tr use pass", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "you can just uh tr use pass", trailingSilenceSeconds: 0.0),
+            ["use"]
+        )
+        // First sighting of "key" confirms "pass" (lag=1); second identical paused pass flushes "key".
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "you can just uh tr use pass key", trailingSilenceSeconds: 0.50),
+            ["pass"]
+        )
+        XCTAssertEqual(
+            consensus.ingest(hypothesis: "you can just uh tr use pass key", trailingSilenceSeconds: 0.65),
+            ["key"]
+        )
+        XCTAssertEqual(consensus.emittedWords, ["you", "can", "just", "use", "pass", "key"])
+        XCTAssertFalse(consensus.emittedWords.contains("uh"))
+        XCTAssertFalse(consensus.emittedWords.contains("tr"))
+
+        // Also verify anchoring when ASR drops "uh tr" mid-stream on a later pass (zero duplicates!).
+        var droppedConsensus = StablePrefixConsensus(stabilityLag: 1, pauseFlushSilenceSeconds: 0.45)
+        XCTAssertEqual(droppedConsensus.ingest(hypothesis: "you can just uh tr", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            droppedConsensus.ingest(hypothesis: "you can just uh tr", trailingSilenceSeconds: 0.10),
+            ["you", "can", "just"]
+        )
+        XCTAssertEqual(droppedConsensus.ingest(hypothesis: "you can just use passkey", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            droppedConsensus.ingest(hypothesis: "you can just use passkey", trailingSilenceSeconds: 0.0),
+            ["use"]
+        )
+        XCTAssertEqual(
+            droppedConsensus.ingest(hypothesis: "you can just use passkey", trailingSilenceSeconds: 0.50),
+            ["passkey"]
+        )
+        XCTAssertEqual(droppedConsensus.emittedWords, ["you", "can", "just", "use", "passkey"])
+
+        // Leading filler + consonant fragment ("um", "st", "sh", "pr") never block anchoring,
+        // while uppercase acronyms like "PR" emit normally!
+        var acronymConsensus = StablePrefixConsensus(stabilityLag: 1, pauseFlushSilenceSeconds: 0.45)
+        XCTAssertEqual(acronymConsensus.ingest(hypothesis: "um open the PR now", trailingSilenceSeconds: 0.0), [])
+        XCTAssertEqual(
+            acronymConsensus.ingest(hypothesis: "um open the PR now", trailingSilenceSeconds: 0.0),
+            ["open", "the", "PR"]
+        )
+        XCTAssertEqual(
+            acronymConsensus.ingest(hypothesis: "um open the PR now", trailingSilenceSeconds: 0.50),
+            ["now"]
+        )
+        XCTAssertEqual(acronymConsensus.emittedWords, ["open", "the", "PR", "now"])
+    }
+
+    func testSudoHomophoneRepairAndDeveloperAppVocabularyBias() {
+        // Deterministic tech-phrase repairs (preserving capitalization).
+        XCTAssertEqual(
+            Formatter.format("If it asks you, pseudo access, you can just use passkey."),
+            "If it asks you, sudo access, you can just use passkey."
+        )
+        XCTAssertEqual(Formatter.repairTechHomophones("Enter your pseudo password."), "Enter your sudo password.")
+        XCTAssertEqual(Formatter.repairTechHomophones("Pseudo command failed."), "Sudo command failed.")
+        XCTAssertEqual(Formatter.repairTechHomophones("Switch to pseudo mode."), "Switch to sudo mode.")
+        XCTAssertEqual(Formatter.repairTechHomophones("Needs pseudo privileges and pseudo permission."), "Needs sudo privileges and sudo permission.")
+        XCTAssertEqual(Formatter.repairTechHomophones("run pseudo apt update"), "run sudo apt update")
+        XCTAssertEqual(Formatter.repairTechHomophones("with pseudo make install"), "with sudo make install")
+        XCTAssertEqual(Formatter.repairTechHomophones("run pseudo "), "run sudo ")
+        XCTAssertEqual(Formatter.repairTechHomophones("with pseudo "), "with sudo ")
+        XCTAssertEqual(Formatter.repairTechHomophones("PSEUDO access"), "SUDO access")
+
+        // Never touch genuine pseudocode / pseudo-code / pseudo random / pseudonym.
+        XCTAssertEqual(Formatter.repairTechHomophones("Write pseudocode first."), "Write pseudocode first.")
+        XCTAssertEqual(Formatter.repairTechHomophones("Draft the pseudo-code with pseudo-random seeds."), "Draft the pseudo-code with pseudo-random seeds.")
+        XCTAssertEqual(Formatter.repairTechHomophones("Generate with pseudo random numbers."), "Generate with pseudo random numbers.")
+        XCTAssertEqual(Formatter.repairTechHomophones("She used a pseudonym."), "She used a pseudonym.")
+
+        // Dev/terminal/coding apps automatically include "sudo" alongside "Yap" in built-in bias terms.
+        for devBundleID in [
+            "com.t3tools.t3code",
+            "com.todesktop.230313mzl4w4u92",
+            "com.microsoft.VSCode",
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "com.mitchellh.ghostty",
+            "com.apple.dt.Xcode",
+            "dev.warp.Warp-Stable",
+            "dev.zed.Zed",
+        ] {
+            let terms = Vocabulary.terms(in: [], bundleIdentifier: devBundleID)
+            XCTAssertTrue(terms.contains("Yap"), "Expected Yap in \(devBundleID)")
+            XCTAssertTrue(terms.contains("sudo"), "Expected sudo bias in \(devBundleID)")
+        }
+
+        // Non-developer apps keep "Yap" without injecting "sudo".
+        let mailTerms = Vocabulary.terms(in: [], bundleIdentifier: "com.apple.mail")
+        XCTAssertTrue(mailTerms.contains("Yap"))
+        XCTAssertFalse(mailTerms.contains("sudo"))
+    }
+
+    func testDictationRewriterStripsUnaskedTermQuotesWhilePreservingExplicitQuotes() {
+        // Exact Gemma 4 E2B regression: `use pass key` -> `use "passkey"` (input contains "asks", NOT "asked").
+        let raw = "If it asks you for sudo access, you can just use pass key and I will put my fingerprint."
+        let quotedOut = "If it asks you for sudo access, you can just use \"passkey\" and I will put my fingerprint."
+        XCTAssertEqual(
+            DictationRewriter.stripDelimiters(quotedOut, original: raw),
+            "If it asks you for sudo access, you can just use passkey and I will put my fingerprint."
+        )
+
+        // Curly quotes around 2-word term are also stripped when unasked.
+        XCTAssertEqual(
+            DictationRewriter.stripUnaskedTermQuotes("Use “pass key” here.", original: "use pass key here"),
+            "Use pass key here."
+        )
+
+        // Explicit quote cues (`said`, `asked`, `replied`, `quote`, `in quotes`) preserve quotation marks.
+        XCTAssertEqual(
+            DictationRewriter.stripUnaskedTermQuotes("She said \"passkey\" twice.", original: "she said passkey twice"),
+            "She said \"passkey\" twice."
+        )
+        XCTAssertEqual(
+            DictationRewriter.stripUnaskedTermQuotes("Put \"passkey\" in quotes.", original: "put passkey in quotes"),
+            "Put \"passkey\" in quotes."
+        )
+        // Quotes already present in raw input are preserved.
+        XCTAssertEqual(
+            DictationRewriter.stripUnaskedTermQuotes("Use \"passkey\" here.", original: "use \"passkey\" here"),
+            "Use \"passkey\" here."
+        )
     }
 }

@@ -400,13 +400,13 @@ struct FramelessAlbumSleeve: View {
     }
 
     var body: some View {
-        let crossfade = reduceMotion ? 0.2 : 0.6
+        let crossfade = reduceMotion ? 0.2 : 0.75
         let dominantColor = palette?.dominant.swiftUIColor ?? fallbackColors.0
         let secondaryColor = palette?.accent.swiftUIColor ?? fallbackColors.1
         let accentColor = thirdFallbackColor ?? fallbackColors.1
 
         ZStack(alignment: .bottomTrailing) {
-            // 1. Rich dark-grounded fallback gradient (or fluid liquid-pigment painting animation while generating).
+            // 1. Rich dark-grounded fallback gradient (or ProMotion liquid-mesh painting animation while generating).
             if isGenerating && image == nil {
                 if reduceMotion {
                     ZStack {
@@ -424,47 +424,62 @@ struct FramelessAlbumSleeve: View {
                     }
                 } else {
                     // Strictly mounted only while generating with no image -> 0% idle CPU/GPU once cached.
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    // Native display-synced TimelineView(.animation) for 60/120 Hz ProMotion smoothness.
+                    TimelineView(.animation) { context in
                         let t = context.date.timeIntervalSinceReferenceDate
-                        let x1 = 0.5 + 0.34 * cos(t * 0.95)
-                        let y1 = 0.5 + 0.34 * sin(t * 0.75)
-                        let x2 = 0.5 + 0.36 * sin(t * 0.80 + 2.1)
-                        let y2 = 0.5 + 0.32 * cos(t * 0.65 + 1.3)
-                        let x3 = 0.5 + 0.28 * cos(t * 0.55 - 1.1)
-                        let y3 = 0.5 + 0.36 * sin(t * 0.90 + 0.6)
-                        let sweepAngle = Angle(radians: (t * 0.7).truncatingRemainder(dividingBy: .pi * 2))
+                        // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
+                        let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)
+                        let y1 = 0.5 + 0.28 * cos(t * 0.23 + 0.9)
+                        let x2 = 0.5 + 0.32 * cos(t * 0.21 + 2.1)
+                        let y2 = 0.5 + 0.30 * sin(t * 0.27 + 1.4)
+                        let x3 = 0.5 + 0.26 * sin(t * 0.19 - 1.2)
+                        let y3 = 0.5 + 0.26 * cos(t * 0.24 + 0.5)
+                        let x4 = 0.5 + 0.22 * cos(t * 0.17 + 3.4)
+                        let y4 = 0.5 + 0.24 * sin(t * 0.22 - 0.8)
+
+                        // Subtle breathing luminance & organic scale modulation.
+                        let breathe = 0.86 + 0.14 * (0.5 + 0.5 * sin(t * 0.48))
+                        let glowScale = 0.94 + 0.10 * (0.5 + 0.5 * sin(t * 0.36 + 1.2))
+                        let blurRadius = max(10, size * 0.24)
 
                         ZStack {
-                            fallbackColors.0
-                            RadialGradient(
-                                colors: [fallbackColors.1.opacity(0.92), Color.clear],
-                                center: UnitPoint(x: x1, y: y1),
-                                startRadius: 1,
-                                endRadius: size * 0.92
+                            // Solid full-bleed deep ground behind the blurred fluid layer so edges never fade out.
+                            LinearGradient(
+                                colors: [fallbackColors.0, fallbackColors.0.opacity(0.88), fallbackColors.1.opacity(0.55)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
                             )
-                            RadialGradient(
-                                colors: [accentColor.opacity(0.84), Color.clear],
-                                center: UnitPoint(x: x2, y: y2),
-                                startRadius: 1,
-                                endRadius: size * 0.78
-                            )
-                            RadialGradient(
-                                colors: [Color.white.opacity(0.24), Color.clear],
-                                center: UnitPoint(x: x3, y: y3),
-                                startRadius: 0,
-                                endRadius: size * 0.56
-                            )
-                            AngularGradient(
-                                colors: [
-                                    Color.white.opacity(0.0),
-                                    Color.white.opacity(0.14),
-                                    Color.white.opacity(0.0),
-                                    accentColor.opacity(0.16),
-                                    Color.white.opacity(0.0),
-                                ],
-                                center: .center,
-                                angle: sweepAngle
-                            )
+
+                            // Multi-layer diffused liquid color pools melting seamlessly inside the clipped sleeve.
+                            ZStack {
+                                RadialGradient(
+                                    colors: [fallbackColors.1.opacity(0.92 * breathe), fallbackColors.1.opacity(0.35), Color.clear],
+                                    center: UnitPoint(x: x1, y: y1),
+                                    startRadius: 0,
+                                    endRadius: size * 0.88 * glowScale
+                                )
+                                RadialGradient(
+                                    colors: [accentColor.opacity(0.86 * breathe), accentColor.opacity(0.30), Color.clear],
+                                    center: UnitPoint(x: x2, y: y2),
+                                    startRadius: 0,
+                                    endRadius: size * 0.82
+                                )
+                                RadialGradient(
+                                    colors: [dominantColor.opacity(0.74), Color.clear],
+                                    center: UnitPoint(x: x3, y: y3),
+                                    startRadius: 0,
+                                    endRadius: size * 0.76
+                                )
+                                RadialGradient(
+                                    colors: [Color.white.opacity(0.22 * breathe), accentColor.opacity(0.14), Color.clear],
+                                    center: UnitPoint(x: x4, y: y4),
+                                    startRadius: 0,
+                                    endRadius: size * 0.58 * glowScale
+                                )
+                            }
+                            .scaleEffect(1.22)
+                            .blur(radius: blurRadius)
+                            .drawingGroup()
                         }
                     }
                 }
@@ -566,6 +581,7 @@ struct FramelessAlbumSleeve: View {
             y: secondaryBloomY
         )
         .animation(.easeInOut(duration: crossfade), value: imageRevision)
+        .animation(.easeInOut(duration: crossfade), value: image != nil)
         .onHover { isHovered = $0 }
     }
 

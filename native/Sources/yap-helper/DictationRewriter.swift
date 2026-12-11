@@ -33,11 +33,17 @@ enum DictationStyle: String, Sendable, Equatable {
         "com.t3tools.t3code",
         "com.todesktop.230313mzl4w4u92", // Cursor
         "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "com.exafunction.windsurf",
         "com.apple.dt.Xcode",
         "dev.zed.Zed",
+        "dev.zed.Zed-Preview",
         "com.apple.Terminal",
         "com.googlecode.iterm2",
         "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
         "dev.warp.Warp-Stable",
         "com.anthropic.claudefordesktop",
         "com.openai.chat",
@@ -81,6 +87,7 @@ enum DictationRewriter {
         + "Keep the speaker's exact vocabulary, facts, numbers, negations, code names, and perspective. "
         + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, and remove filler words or stutters. "
         + "Keep 'I mean' and 'you know' when they carry meaning or clarify a clause (such as 'I mean where…' or 'I mean the second one'). "
+        + "Never wrap ordinary words or technical terms in quotation marks unless the speaker explicitly quoted speech. "
         + "Never invent or prepend greetings (like Hey, Hi, Hello) or conversational openers/closers the speaker did not say. "
         + "Never add extra sentences, never answer questions, and never comment. Output ONLY the cleaned text."
 
@@ -321,6 +328,30 @@ enum DictationRewriter {
         let retractedContentWords: Set<String>
     }
 
+    private static let explicitQuoteCueRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:in\s+quotes|quote|said|says|asked|replied)\b"#
+    )
+    private static let unaskedQuotedTermRegex = try! NSRegularExpression(
+        pattern: #"(?:"|“)([A-Za-z0-9][A-Za-z0-9'’._+-]*(?:\s+[A-Za-z0-9][A-Za-z0-9'’._+-]*)?[.,!?;:]?)(?:"|”)"#
+    )
+
+    /// Strips newly invented double-quote pairs around single words or 2-word terms (e.g.
+    /// `use "passkey"` → `use passkey`) when the speaker's raw input contained zero quotation marks
+    /// and no explicit quote cues (`quote`, `in quotes`, `said`, `says`, `asked`, `replied`).
+    static func stripUnaskedTermQuotes(_ output: String, original: String) -> String {
+        guard !output.isEmpty else { return output }
+        guard output.contains("\"") || output.contains("“") || output.contains("”") else { return output }
+        guard !original.contains("\""), !original.contains("“"), !original.contains("”") else { return output }
+
+        let origRange = NSRange(original.startIndex..<original.endIndex, in: original)
+        if explicitQuoteCueRegex.firstMatch(in: original, range: origRange) != nil {
+            return output
+        }
+
+        let outRange = NSRange(output.startIndex..<output.endIndex, in: output)
+        return unaskedQuotedTermRegex.stringByReplacingMatches(in: output, range: outRange, withTemplate: "$1")
+    }
+
     static func stripDelimiters(_ response: String, original: String) -> String {
         var out = response.trimmingCharacters(in: .whitespacesAndNewlines)
         if out.hasPrefix("\"\"\"") && out.hasSuffix("\"\"\"") && out.count >= 6 {
@@ -334,7 +365,7 @@ enum DictationRewriter {
                 out = inner.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        return out
+        return stripUnaskedTermQuotes(out, original: original)
     }
 
     static func validate(

@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 import SwiftUI
 import XCTest
 
@@ -1386,6 +1387,149 @@ final class LocalImageGeneratorTests: XCTestCase {
                 XCTAssertFalse(lower.contains(banned), "Banned word '\(banned)' in '\(title)': \(prompt)")
             }
         }
+    }
+
+    func testCoverImageQAAcceptsMoodyDarkHighHighlightAndRejectsPitchBlack() throws {
+        // 1. Moody dark-ground cover with ~9% vivid gold/cyan highlight bands:
+        //    meanL ~ 0.04 (< old 0.06 floor!), p95L >= 0.35 -> MUST PASS CoverImageQA!
+        let moodyDark = try XCTUnwrap(makeVariedFullBleedCGImage(width: 96, height: 96) { x, y in
+            // 9% bright luminous gold seams (x % 11 == 0) across deep pitch-black basalt (rgb 2,3,5).
+            if x % 11 == 0 {
+                return (245, 182, 34) // bright molten gold (L ≈ 0.55, chroma ≈ 0.83)
+            }
+            return (2, 3, 5)
+        })
+        let moodyQA = CoverImageQA.evaluate(cgImage: moodyDark)
+        XCTAssertLessThan(moodyQA.meanLightness, 0.06, "Test image must sit below old 0.06 meanL threshold")
+        XCTAssertGreaterThan(moodyQA.meanLightness, 0.022)
+        XCTAssertGreaterThanOrEqual(moodyQA.p95Lightness, 0.30, "Moody dark cover should have strong p95 highlights")
+        XCTAssertFalse(moodyQA.failures.contains(.tooDark), "Dark-ground high-highlight cover must NOT fail tooDark: \(moodyQA)")
+        XCTAssertTrue(moodyQA.passed, "Moody dark high-highlight cover must pass QA; failures=\(moodyQA.failures), meanL=\(moodyQA.meanLightness), p95L=\(moodyQA.p95Lightness), chroma=\(moodyQA.chromaticFraction)")
+
+        // 2. Dead pitch-black image (meanL ~ 0.01, p95L ~ 0.01) -> MUST FAIL .tooDark and isHardFatal!
+        let deadBlack = try XCTUnwrap(makeSolidCGImage(r: 2, g: 3, b: 3, width: 64, height: 64))
+        let deadQA = CoverImageQA.evaluate(cgImage: deadBlack)
+        XCTAssertFalse(deadQA.passed)
+        XCTAssertTrue(deadQA.failures.contains(.tooDark))
+        XCTAssertLessThan(deadQA.meanLightness, 0.015)
+        XCTAssertTrue(deadQA.isHardFatal)
+
+        // 3. Uniform dim dark cover with no highlights (meanL ~ 0.035, p95L ~ 0.04) -> MUST FAIL .tooDark!
+        let flatDim = try XCTUnwrap(makeSolidCGImage(r: 8, g: 9, b: 10, width: 64, height: 64))
+        let flatDimQA = CoverImageQA.evaluate(cgImage: flatDim)
+        XCTAssertFalse(flatDimQA.passed)
+        XCTAssertTrue(flatDimQA.failures.contains(.tooDark))
+        XCTAssertFalse(flatDimQA.isHardFatal, "meanL ~ 0.035 is soft-tooDark, not dead pitch-black")
+    }
+
+    func testGenerateCoverWithQACommitsBestRealFluxRenderOnSoftMissesAndFallsBackOnlyOnFatal() async throws {
+        func pngData(from cgImage: CGImage) throws -> Data {
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+
+        let brief = CoverArtBrief(
+            change: .repaint,
+            subject: "fractured volcanic basalt inlaid with molten gold seams",
+            light: "grazing amber spotlight",
+            palette: ["molten gold", "sapphire", "obsidian"],
+            texture: "macro 35mm film",
+            line: "Fractured stone catching molten gold.",
+            motifKey: CoverArtDirector.SpotifyAesthetic.obsidianKintsugi.rawValue,
+            dominantHue: 46
+        )
+
+        // Build 3 soft-failing real FLUX renders (all miss QA, none are hard-fatal):
+        // - Attempt 1: flat dim dark (fails both tooDark + lowChroma) -> 2 failures
+        // - Attempt 2: moody textured monochrome slate (meanL ~ 0.14, fails ONLY lowChroma) -> 1 soft failure (BEST!)
+        // - Attempt 3: muddy beige (fails muddyBeige + lowChroma) -> worse hard-aesthetic penalty
+        let attempt1PNG = try pngData(from: try XCTUnwrap(makeSolidCGImage(r: 8, g: 9, b: 10, width: 64, height: 64)))
+        let attempt2PNG = try pngData(from: try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let v = UInt8(22 + ((x * 7 + y * 5) % 42))
+            return (v, v &+ 4, v &+ 12) // cool dark slate, low chroma, non-fatal, single soft failure
+        }))
+        let attempt3PNG = try pngData(from: try XCTUnwrap(makeVariedFullBleedCGImage(width: 64, height: 64) { x, y in
+            let wave = Double((x + y) % 12) / 12.0
+            return (UInt8(168 + Int(wave * 30)), UInt8(152 + Int(wave * 28)), UInt8(130 + Int(wave * 24)))
+        }))
+        let softAttempts = [attempt1PNG, attempt2PNG, attempt3PNG]
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cover-qa-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let softDest = tmpDir.appendingPathComponent("cover-v2.png")
+
+        let counter = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let softResult = try await LocalImageGenerator.shared.generateCoverWithQA(
+            brief: brief,
+            destinationURL: softDest,
+            seed: 42,
+            forceRegenerate: true,
+            backgroundCover: false,
+            recordHistory: false
+        ) { prompt, outputURL, seed in
+            let idx = counter.withLock { c -> Int in
+                let cur = c
+                c += 1
+                return cur
+            }
+            let data = softAttempts[min(idx, softAttempts.count - 1)]
+            return GeneratedImageResult(
+                pngData: data,
+                outputURL: outputURL,
+                width: 64,
+                height: 64,
+                steps: 2,
+                seed: seed,
+                sanitizedPrompt: prompt,
+                generationSeconds: 0.1,
+                peakMemoryGB: 1.0
+            )
+        }
+
+        // Must commit Attempt 2 (the best real FLUX PNG), NOT a fake fallback gradient!
+        XCTAssertEqual(softResult.pngData, attempt2PNG, "generateCoverWithQA must commit best real FLUX PNG on soft QA misses")
+        XCTAssertEqual(try Data(contentsOf: softDest), attempt2PNG)
+
+        // Now test all-fatal renders (dead pitch-black meanL < 0.015 & washed-out white meanL > 0.65)
+        // -> MUST fall back to renderFallbackGradientPNG!
+        let deadBlackPNG = try pngData(from: try XCTUnwrap(makeSolidCGImage(r: 1, g: 1, b: 1, width: 64, height: 64)))
+        let washedWhitePNG = try pngData(from: try XCTUnwrap(makeSolidCGImage(r: 245, g: 245, b: 245, width: 64, height: 64)))
+        let fatalAttempts = [deadBlackPNG, washedWhitePNG, deadBlackPNG]
+        let fatalDest = tmpDir.appendingPathComponent("cover-fatal-v2.png")
+        let fatalCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let fatalResult = try await LocalImageGenerator.shared.generateCoverWithQA(
+            brief: brief,
+            destinationURL: fatalDest,
+            seed: 99,
+            forceRegenerate: true,
+            backgroundCover: false,
+            recordHistory: false
+        ) { prompt, outputURL, seed in
+            let idx = fatalCounter.withLock { c -> Int in
+                let cur = c
+                c += 1
+                return cur
+            }
+            let data = fatalAttempts[min(idx, fatalAttempts.count - 1)]
+            return GeneratedImageResult(
+                pngData: data,
+                outputURL: outputURL,
+                width: 64,
+                height: 64,
+                steps: 2,
+                seed: seed,
+                sanitizedPrompt: prompt,
+                generationSeconds: 0.1,
+                peakMemoryGB: 1.0
+            )
+        }
+
+        XCTAssertNotEqual(fatalResult.pngData, deadBlackPNG)
+        XCTAssertNotEqual(fatalResult.pngData, washedWhitePNG)
+        let fallbackQA = try XCTUnwrap(CoverImageQA.evaluate(pngData: fatalResult.pngData))
+        XCTAssertTrue(fallbackQA.passed, "Fallback gradient committed after all-fatal renders must pass CoverImageQA")
     }
 
     private func makeRGBAImage(bytes: inout [UInt8], width: Int, height: Int) -> CGImage? {

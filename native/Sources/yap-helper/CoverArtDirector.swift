@@ -770,10 +770,37 @@ enum CoverImageQA {
         let passed: Bool
         let failures: [Failure]
         let meanLightness: Double
+        let p95Lightness: Double
         let nearWhiteFraction: Double
         let beigeFraction: Double
         let chromaticFraction: Double
         let uniformBorderSides: Int
+
+        /// Hard fatal lightness bounds (completely dead black or washed-out white) where a render
+        /// is unusable and must fall back to the dark gradient tile.
+        var isHardFatal: Bool {
+            meanLightness < 0.015 || meanLightness > 0.65
+        }
+
+        /// Lower penalty = better real FLUX render when selecting the best attempt across retries.
+        /// Prefers fewest QA failures, strongly avoids pale/white/beige/bordered frames, and breaks
+        /// ties by closeness to ideal dark-cover lightness (~0.18) and highlight presence (`p95Lightness`).
+        var candidatePenalty: Double {
+            var penalty = Double(failures.count) * 100.0
+            for failure in failures {
+                switch failure {
+                case .tooPale, .nearWhite:
+                    penalty += 60.0
+                case .muddyBeige, .nonFullBleedBorder:
+                    penalty += 50.0
+                case .tooDark, .lowChroma:
+                    penalty += 15.0
+                }
+            }
+            penalty += abs(meanLightness - 0.18) * 10.0
+            penalty -= min(0.50, p95Lightness) * 2.0
+            return penalty
+        }
     }
 
     static let sampleDimension = 24
@@ -800,7 +827,7 @@ enum CoverImageQA {
         else {
             return Result(
                 passed: false, failures: [.tooDark],
-                meanLightness: 0, nearWhiteFraction: 0, beigeFraction: 0, chromaticFraction: 0, uniformBorderSides: 4
+                meanLightness: 0, p95Lightness: 0, nearWhiteFraction: 0, beigeFraction: 0, chromaticFraction: 0, uniformBorderSides: 4
             )
         }
 
@@ -843,6 +870,9 @@ enum CoverImageQA {
         }
 
         let meanL = sumL / Double(total)
+        let sortedL = lightnessGrid.sorted()
+        let p95Index = min(total - 1, max(0, Int((Double(total - 1) * 0.95).rounded())))
+        let p95L = sortedL[p95Index]
         let nearWhiteFrac = Double(nearWhiteCount) / Double(total)
         let beigeFrac = Double(beigeCount) / Double(total)
         let chromaticFrac = Double(chromaticCount) / Double(total)
@@ -886,7 +916,7 @@ enum CoverImageQA {
         var failures: [Failure] = []
         if meanL > 0.40 { failures.append(.tooPale) }
         if nearWhiteFrac > 0.03 { failures.append(.nearWhite) }
-        if meanL < 0.06 { failures.append(.tooDark) }
+        if meanL < 0.022 || (meanL < 0.045 && p95L < 0.20) { failures.append(.tooDark) }
         if beigeFrac > 0.25 { failures.append(.muddyBeige) }
         if chromaticFrac < minimumChromaFraction { failures.append(.lowChroma) }
         if hasLightFramedBorder { failures.append(.nonFullBleedBorder) }
@@ -895,6 +925,7 @@ enum CoverImageQA {
             passed: failures.isEmpty,
             failures: failures,
             meanLightness: meanL,
+            p95Lightness: p95L,
             nearWhiteFraction: nearWhiteFrac,
             beigeFraction: beigeFrac,
             chromaticFraction: chromaticFrac,
