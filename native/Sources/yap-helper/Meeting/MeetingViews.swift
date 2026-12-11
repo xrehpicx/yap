@@ -155,6 +155,282 @@ struct MeetingSideNotesPane: View {
     }
 }
 
+/// Compact Record composer card for Home Option B's right rail (`Meeting title (optional)` + orange `● Record`,
+/// plus `Auto / Online Call / Room Mic` chips & language selector). Also shows the active recording return
+/// banner if a meeting is currently recording while the user browses Home.
+struct HomeRecordComposerCard: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+    @State private var newTitle = ""
+
+    var body: some View {
+        if store.isRecordingMeeting {
+            Button {
+                store.selectedMeetingId = nil
+                store.viewingLiveMeeting = true
+            } label: {
+                let bannerShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                let tint: Color = store.isMeetingPaused ? .orange : .red
+                HStack(spacing: 8) {
+                    Circle().fill(tint).frame(width: 7, height: 7)
+                    Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("Return")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                        .offset(y: -0.5)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(bannerShape.fill(tint.opacity(scheme == .dark ? 0.16 : 0.09)))
+                .overlay(bannerShape.strokeBorder(tint.opacity(0.32), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            VStack(spacing: 0) {
+                HStack(spacing: 7) {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    TextField("Meeting title (optional)", text: $newTitle)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .onSubmit { startMeeting() }
+
+                    Button {
+                        startMeeting()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Palette.ink(.light))
+                                .frame(width: 5.5, height: 5.5)
+                            Text("Record")
+                        }
+                    }
+                    .buttonStyle(MatteButtonStyle(prominent: true))
+                    .help(
+                        store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
+                            ?? "Start recording a meeting (set a shortcut in Settings → Hotkey)"
+                    )
+                }
+                .padding(.leading, 11)
+                .padding(.trailing, 10)
+                .padding(.vertical, 9)
+
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
+
+                HStack(spacing: 4) {
+                    Button("Auto") {
+                        store.updateConfig { $0.meetingCaptureAuto = true }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: store.config.meetingCaptureAuto))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Captures call audio when in a meeting, or uses your room mic for in-person talks (ignores music apps)")
+
+                    Button("Online Call") {
+                        store.updateConfig {
+                            $0.meetingCaptureAuto = false
+                            $0.meetingCaptureMode = .dualChannel
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .dualChannel))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Always captures both your microphone ('You') and all system audio")
+
+                    Button("Room Mic") {
+                        store.updateConfig {
+                            $0.meetingCaptureAuto = false
+                            $0.meetingCaptureMode = .singleMic
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .singleMic))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Captures a single shared microphone for in-person meetings")
+
+                    Spacer(minLength: 2)
+
+                    Menu {
+                        Button {
+                            store.updateConfig { $0.meetingLanguage = .auto }
+                        } label: {
+                            languageItem("Auto", selected: store.config.meetingLanguage == .auto)
+                        }
+                        Button {
+                            store.updateConfig { $0.meetingLanguage = .english }
+                        } label: {
+                            languageItem("English", selected: store.config.meetingLanguage == .english)
+                        }
+                        Button {
+                            store.updateConfig { $0.meetingLanguage = .multilingual }
+                        } label: {
+                            languageItem("Hinglish / Multi", selected: store.config.meetingLanguage == .multilingual)
+                        }
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 9))
+                            Text(shortLanguageLabel(store.config.meetingLanguage))
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.visible)
+                    .tint(.secondary)
+                    .fixedSize()
+                    .padding(.horizontal, 5)
+                    .frame(height: 21)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .fill(Surface.control(scheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                    )
+                    .help("English uses fast Core ML. Hinglish / Multi uses Qwen3-ASR for code-switched speech.")
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 7)
+            }
+            .background(shape.fill(Surface.card(scheme)))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+            .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.06), radius: 6, y: 2)
+        }
+    }
+
+    private func startMeeting() {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.selectedMeetingId = nil
+        store.showingSpeakerProfiles = false
+        store.viewingLiveMeeting = true
+        store.onStartMeeting?(trimmed)
+        newTitle = ""
+    }
+
+    private func shortLanguageLabel(_ lang: MeetingLanguageMode) -> String {
+        switch lang {
+        case .auto: return "Auto"
+        case .english: return "EN"
+        case .multilingual: return "Multi"
+        }
+    }
+
+    @ViewBuilder
+    private func languageItem(_ title: String, selected: Bool) -> some View {
+        if selected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+}
+
+/// Compact single-row Ambient status bar directly beneath Record in Home Option B's right rail:
+/// `● Ambient · <N> moments    Timeline >   Mute`.
+struct HomeCompactAmbientBar: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    private var todaysAmbientMomentsCount: Int {
+        let cal = Calendar.current
+        return store.meetingSessions.ambientMoments.reduce(0) { count, rec in
+            count + ((rec.createdDate.map(cal.isDateInToday) ?? false) ? 1 : 0)
+        }
+    }
+
+    private var isVisible: Bool {
+        store.ambientSnapshot.isRunningOrFinalizing || todaysAmbientMomentsCount > 0
+    }
+
+    var body: some View {
+        if isVisible {
+            let snap = store.ambientSnapshot
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            let count = todaysAmbientMomentsCount
+            let isMuted = snap.isPrivacyMuted
+            let isFinalizingOff: Bool = {
+                if case .finalizing = snap.phase { return true }
+                return false
+            }()
+            let isCapturing = snap.isEnabled && !isMuted && snap.isCapturing
+            let recordingRed = Color(red: 0.92, green: 0.27, blue: 0.23)
+            let dotColor: Color = {
+                if !snap.isEnabled || isMuted { return Color.secondary.opacity(0.45) }
+                return isCapturing ? recordingRed : Color(red: 0.19, green: 0.82, blue: 0.35)
+            }()
+            let subtitleText: String = {
+                if isFinalizingOff { return "\(snap.pendingSlicesCount) left" }
+                if isMuted { return "Muted" }
+                if count > 0 { return "\(count) moment\(count == 1 ? "" : "s")" }
+                return snap.isEnabled ? "Listening" : "Off"
+            }()
+
+            HStack(spacing: 6) {
+                Button {
+                    store.selectedTab = .ambient
+                } label: {
+                    HStack(spacing: 6) {
+                        if isFinalizingOff {
+                            ProgressView().controlSize(.mini).frame(width: 9, height: 9)
+                        } else {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                        Text("Ambient")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(subtitleText)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            Text("Timeline")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .offset(y: -0.5)
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open the Ambient Timeline")
+
+                if snap.isEnabled {
+                    Button(isMuted ? "Resume" : "Mute") {
+                        store.onSetAmbientPrivacyMute?(!isMuted, nil)
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: isMuted))
+                    .help(isMuted ? "Resume ambient listening" : "Privacy mute — stops microphone immediately")
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .frame(height: 30)
+            .background(shape.fill(Surface.card(scheme)))
+            .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        }
+    }
+}
+
 /// Native SwiftUI Meeting Notetaker workspace rendered directly inside Yap's Home left canvas.
 struct HomeNotetakerView: View {
     @ObservedObject var store: AppStore
@@ -162,6 +438,9 @@ struct HomeNotetakerView: View {
     /// Non-nil when the meeting workspace owns the entire window and aligns its top header
     /// directly alongside the macOS traffic lights.
     var windowChrome: WindowChrome? = nil
+    /// True in Home Option B when Record & Ambient live in the right rail and this column is dedicated to Meetings.
+    var embeddedInRightRail: Bool = false
+    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
 
     private enum LivePane: String, CaseIterable {
@@ -176,6 +455,8 @@ struct HomeNotetakerView: View {
 
     @State private var newTitle = ""
     @State private var librarySearchQuery = ""
+    @State private var librarySearchOpen = false
+    @FocusState private var librarySearchFocused: Bool
     @State private var livePane: LivePane = .notes
     @State private var detailPane: DetailPane = .transcript
     @State private var dismissedAudioWarningSessionId: String? = nil
@@ -368,13 +649,27 @@ struct HomeNotetakerView: View {
         activeCanvas
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
-                store.reloadMeetings()
+                if store.meetingSessions.isEmpty {
+                    store.reloadMeetings()
+                }
                 syncAudioPlayerToSelectedMeeting()
                 if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
                 // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
-                store.onSetNearbyDemand?("meetings", true)
+                if isActiveTab {
+                    store.onSetNearbyDemand?("meetings", true)
+                }
                 listCoverPrefetcher.extraBusyCheck = { [store] in
                     store.isRecordingMeeting || store.isFinalizingMeeting || !store.finalizingMeetingIds.isEmpty
+                }
+            }
+            .onChange(of: isActiveTab) { _, active in
+                if active {
+                    store.onSetNearbyDemand?("meetings", true)
+                    listCoverPrefetcher.pumpIfNeeded()
+                } else {
+                    audioPlayer.stop()
+                    listCoverPrefetcher.pauseAndClearQueue()
+                    store.onSetNearbyDemand?("meetings", false)
                 }
             }
             .onDisappear {
@@ -540,69 +835,86 @@ struct HomeNotetakerView: View {
 
     private var libraryCanvas: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if store.isRecordingMeeting {
-                // Active recording return banner when browsing past meetings mid-call.
-                Button {
-                    store.selectedMeetingId = nil
-                    store.viewingLiveMeeting = true
-                } label: {
-                    let bannerShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    let tint: Color = store.isMeetingPaused ? .orange : .red
-                    HStack(spacing: 8) {
-                        Circle().fill(tint).frame(width: 7, height: 7)
-                        Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        if !store.meetingActiveTitle.isEmpty {
-                            Text("· \(store.meetingActiveTitle)")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+            if !embeddedInRightRail {
+                if store.isRecordingMeeting {
+                    // Active recording return banner when browsing past meetings mid-call.
+                    Button {
+                        store.selectedMeetingId = nil
+                        store.viewingLiveMeeting = true
+                    } label: {
+                        let bannerShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        let tint: Color = store.isMeetingPaused ? .orange : .red
+                        HStack(spacing: 8) {
+                            Circle().fill(tint).frame(width: 7, height: 7)
+                            Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            if !store.meetingActiveTitle.isEmpty {
+                                Text("· \(store.meetingActiveTitle)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text("Return")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Palette.accent)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Palette.accent)
+                                .offset(y: -0.5)
                         }
-                        Spacer()
-                        Text("Return")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Palette.accent)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Palette.accent)
-                            .offset(y: -0.5)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(bannerShape.fill(tint.opacity(scheme == .dark ? 0.16 : 0.09)))
+                        .overlay(bannerShape.strokeBorder(tint.opacity(0.32), lineWidth: 0.6))
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(bannerShape.fill(tint.opacity(scheme == .dark ? 0.16 : 0.09)))
-                    .overlay(bannerShape.strokeBorder(tint.opacity(0.32), lineWidth: 0.6))
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+                    if store.collabRoom.mergeSuggestion != nil {
+                        SmartMergeBanner(store: store)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                    }
+                } else {
+                    if showsNearbyRoomBanner {
+                        NearbyRoomBanner(store: store)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 10)
+                            .transition(.opacity)
+                    }
+                    composerCard
+                        .padding(.horizontal, 14)
+                        .padding(.top, showsNearbyRoomBanner ? 8 : 10)
+                        .padding(.bottom, store.meetingModelsReady ? 10 : 8)
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-                if store.collabRoom.mergeSuggestion != nil {
-                    SmartMergeBanner(store: store)
+
+                if showsAmbientStrip {
+                    ambientStatusBar
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
                 }
             } else {
-                if showsNearbyRoomBanner {
+                // Option B: Record & Ambient live in the right rail; only transient collab banners sit above Meetings.
+                if store.isRecordingMeeting, store.collabRoom.mergeSuggestion != nil {
+                    SmartMergeBanner(store: store)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .padding(.bottom, 4)
+                } else if !store.isRecordingMeeting, showsNearbyRoomBanner {
                     NearbyRoomBanner(store: store)
                         .padding(.horizontal, 14)
                         .padding(.top, 10)
+                        .padding(.bottom, 4)
                         .transition(.opacity)
                 }
-                composerCard
-                    .padding(.horizontal, 14)
-                    .padding(.top, showsNearbyRoomBanner ? 8 : 10)
-                    .padding(.bottom, store.meetingModelsReady ? 10 : 8)
             }
 
             if !store.meetingModelsReady {
                 meetingSetupBanner
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
-            }
-
-            if showsAmbientStrip {
-                ambientStatusBar
-                    .padding(.horizontal, 14)
+                    .padding(.top, embeddedInRightRail ? 10 : 0)
                     .padding(.bottom, 8)
             }
 
@@ -634,6 +946,7 @@ struct HomeNotetakerView: View {
             if savedSessions.isEmpty {
                 emptyLibraryState
             } else {
+                let searchExpanded = librarySearchOpen || !libQuery.isEmpty
                 HStack(spacing: 6) {
                     Text("Meetings")
                         .font(.system(size: 12, weight: .semibold))
@@ -644,8 +957,56 @@ struct HomeNotetakerView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    Spacer()
-                    if store.isFinalizingMeeting {
+
+                    if searchExpanded {
+                        HStack(spacing: 5) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            StablePlaceholderTextField(
+                                placeholder: "Search meetings…",
+                                text: $librarySearchQuery,
+                                font: .system(size: 11.5)
+                            )
+                            .focused($librarySearchFocused)
+                            .onExitCommand {
+                                librarySearchQuery = ""
+                                librarySearchFocused = false
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    librarySearchOpen = false
+                                }
+                            }
+                            Button {
+                                librarySearchQuery = ""
+                                librarySearchFocused = false
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    librarySearchOpen = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Close search")
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .trailing)))
+                    } else {
+                        Spacer(minLength: 4)
+                    }
+
+                    if store.isFinalizingMeeting && !searchExpanded {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
                             Text(store.meetingStatusMessage ?? "Finalizing…")
@@ -654,6 +1015,24 @@ struct HomeNotetakerView: View {
                                 .lineLimit(1)
                         }
                     }
+
+                    if !searchExpanded {
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                librarySearchOpen = true
+                            }
+                            DispatchQueue.main.async {
+                                librarySearchFocused = true
+                            }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                        .help("Search meetings (title, speakers, transcript)")
+                        .accessibilityLabel("Search meetings")
+                    }
+
                     if savedSessions.filter({ $0.status == .completed }).count >= 2 {
                         Button {
                             if isCombiningMeetings {
@@ -694,6 +1073,7 @@ struct HomeNotetakerView: View {
                     .help("View and edit saved speaker profiles & voiceprints")
                 }
                 .padding(.horizontal, 16)
+                .padding(.top, embeddedInRightRail ? 10 : 0)
                 .padding(.bottom, 6)
 
                 if isCombiningMeetings {
@@ -701,40 +1081,6 @@ struct HomeNotetakerView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
                 }
-
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    StablePlaceholderTextField(
-                        placeholder: "Search title, speakers, transcript, sounds…",
-                        text: $librarySearchQuery,
-                        font: .system(size: 11.5)
-                    )
-                    .onExitCommand { librarySearchQuery = "" }
-                    if !librarySearchQuery.isEmpty {
-                        Button {
-                            librarySearchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Surface.control(scheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
 
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -810,18 +1156,27 @@ struct HomeNotetakerView: View {
         let sessions: [MeetingSessionRecord]
     }
 
+    private static let meetingGroupDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEE, MMM d"
+        return f
+    }()
+
+    private static let meetingGroupKeyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     private func groupSessionsByDay(_ sessions: [MeetingSessionRecord]) -> [MeetingDayGroup] {
-        let iso = ISO8601DateFormatter()
         let cal = Calendar.current
-        let dayFmt = DateFormatter()
-        dayFmt.dateFormat = "EEE, MMM d"
-        let keyFmt = DateFormatter()
-        keyFmt.dateFormat = "yyyy-MM-dd"
+        let dayFmt = Self.meetingGroupDayFormatter
+        let keyFmt = Self.meetingGroupKeyFormatter
 
         var groups: [MeetingDayGroup] = []
         var indexByKey: [String: Int] = [:]
         for session in sessions {
-            let date = iso.date(from: session.createdAt) ?? Date.distantPast
+            let date = session.createdDate ?? Date.distantPast
             let key = keyFmt.string(from: date)
             let label: String
             if cal.isDateInToday(date) {

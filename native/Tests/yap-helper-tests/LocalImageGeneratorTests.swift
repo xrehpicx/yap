@@ -1098,9 +1098,117 @@ final class LocalImageGeneratorTests: XCTestCase {
 
     func testCacheKeyVersionBumpIncludesV2AcrossAllSurfaces() {
         let dir = FileManager.default.temporaryDirectory
+        // Meetings remain square 512×512 (`v2`), while crown/hero landscape covers use `v3` (`768×384`).
         XCTAssertTrue(LocalImageGenerator.meetingCoverURL(meetingDirectory: dir).lastPathComponent.contains("v2"))
-        XCTAssertTrue(LocalImageGenerator.ambientDayCoverURL(dayKey: "2026-12-10", contentHash: "abc123").lastPathComponent.contains("v2"))
-        XCTAssertTrue(LocalImageGenerator.vibeCoverURL(identifier: "self", contentHash: "abc123").lastPathComponent.contains("v2"))
+        XCTAssertTrue(LocalImageGenerator.ambientDayCoverURL(dayKey: "2026-12-10", contentHash: "abc123").lastPathComponent.contains("v3"))
+        XCTAssertTrue(LocalImageGenerator.vibeCoverURL(identifier: "self", contentHash: "abc123").lastPathComponent.contains("v3"))
+        XCTAssertTrue(HomeDayCoverEvolution.manifestURL(dayKey: "2026-12-10").lastPathComponent.contains("v3"))
+        XCTAssertTrue(AmbientDayCoverEvolution.manifestURL(dayKey: "2026-12-10").lastPathComponent.contains("v3"))
+    }
+
+    func testLandscapeCoverDimensionsV3FallbackAndProgressiveBlurBackdrop() throws {
+        // 1. Verify exact 768×384 (2:1) landscape dimensions & v3 schema version.
+        XCTAssertEqual(LocalImageGenerator.landscapeCoverWidth, 768)
+        XCTAssertEqual(LocalImageGenerator.landscapeCoverHeight, 384)
+        XCTAssertEqual(LocalImageGenerator.landscapeCoverWidth, LocalImageGenerator.landscapeCoverHeight * 2)
+        XCTAssertEqual(LocalImageGenerator.landscapeCoverCacheVersion, "v3")
+
+        // 2. Verify landscape prompts keep strict non-human framing and describe wide 2:1 landscape.
+        let homePrompt = HomeDayCoverEvolution.buildPrompt(
+            aesthetic: .thermalGlass,
+            wordsToday: 1_500,
+            lastHourWords: 220,
+            hour: 15,
+            isLandscape: true
+        )
+        XCTAssertTrue(homePrompt.lowercased().contains("2:1"))
+        XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(homePrompt))
+
+        let vibeBrief = CoverArtDirector.fallbackBrief(
+            for: CoverArtInput(
+                kind: .persona,
+                id: "vibe-test",
+                title: "Direct and Measured",
+                localTime: "21:30",
+                durationSeconds: 600,
+                speakers: 1,
+                words: 900,
+                mood: ["calm": 1.0],
+                topics: ["Direct and Measured"],
+                recent: []
+            )
+        )
+        let vibePrompt = vibeBrief.buildFluxPrompt(isLandscape: true)
+        XCTAssertTrue(vibePrompt.lowercased().contains("2:1"))
+        XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(vibePrompt))
+
+        // 3. HomeDayCoverEvolution: v3 manifest preferred, v2 manifest readable as instant fallback.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-v3-fallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dayKey = "2026-12-11"
+        let png512 = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["cobalt", "amber"], width: 128, height: 128))
+        let v2File = HomeDayCoverEvolution.versionImageURL(dayKey: dayKey, version: 1, versionTag: "v2", directory: tmpDir)
+        try png512.write(to: v2File, options: .atomic)
+        let v2Manifest = HomeDayCoverManifest(
+            dayKey: dayKey,
+            aesthetic: .thermalGlass,
+            versions: [
+                HomeDayCoverVersion(
+                    version: 1, fileName: v2File.lastPathComponent, aesthetic: .thermalGlass,
+                    wordsThen: 400, daypart: .morning, reason: "Legacy v2",
+                    captionLine: "400 words today.", updatedAt: Date()
+                ),
+            ],
+            activeVersion: 1
+        )
+        let v2ManifestURL = HomeDayCoverEvolution.manifestURL(dayKey: dayKey, versionTag: "v2", directory: tmpDir)
+        try JSONEncoder().encode(v2Manifest).write(to: v2ManifestURL, options: .atomic)
+
+        // With only v2 on disk, loadManifest & cachedCover return v2 immediately!
+        XCTAssertEqual(HomeDayCoverEvolution.loadManifest(dayKey: dayKey, directory: tmpDir)?.currentEntry?.fileName, v2File.lastPathComponent)
+        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir)?.url.lastPathComponent, v2File.lastPathComponent)
+
+        // Once v3 is saved, v3 takes precedence cleanly.
+        let pngLandscape = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["sapphire", "cyan", "amber"], width: 768, height: 384))
+        let v3File = HomeDayCoverEvolution.versionImageURL(dayKey: dayKey, version: 2, directory: tmpDir)
+        try pngLandscape.write(to: v3File, options: .atomic)
+        var v3Manifest = v2Manifest
+        HomeDayCoverEvolution.recordVersion(
+            version: 2, fileName: v3File.lastPathComponent, aesthetic: .obsidianContours,
+            wordsToday: 1_200, hour: 14, reason: "v3 landscape", captionLine: "1,200 words today.",
+            automatic: true, now: Date(), in: &v3Manifest
+        )
+        HomeDayCoverEvolution.saveManifest(v3Manifest, directory: tmpDir)
+        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir)?.url.lastPathComponent, v3File.lastPathComponent)
+
+        // 4. AmbientDayCoverEvolution: v2 instant fallback -> v3 upgrade precedence.
+        let ambDir = tmpDir.appendingPathComponent("ambient", isDirectory: true)
+        try FileManager.default.createDirectory(at: ambDir, withIntermediateDirectories: true)
+        let ambV2ManifestURL = AmbientDayCoverEvolution.manifestURL(dayKey: dayKey, versionTag: "v2", directory: ambDir)
+        let ambV2Entry = CoverVersionEntry(
+            version: 1, fileName: "day-\(dayKey)-v2-v1.png", line: "Legacy v2 day.",
+            motifKey: "melodic-blue-tide", dominantHue: 220, momentCount: 3, updatedAt: Date()
+        )
+        let ambV2Manifest = AmbientDayCoverManifest(dayKey: dayKey, lastMomentCount: 3, versions: [ambV2Entry], activeVersion: 1)
+        try JSONEncoder().encode(ambV2Manifest).write(to: ambV2ManifestURL, options: .atomic)
+        XCTAssertFalse(AmbientDayCoverEvolution.hasLandscapeV3Manifest(dayKey: dayKey, directory: ambDir))
+        XCTAssertEqual(
+            AmbientDayCoverEvolution.loadManifest(dayKey: dayKey, todayKey: dayKey, directory: ambDir).currentEntry?.fileName,
+            "day-\(dayKey)-v2-v1.png"
+        )
+
+        // 5. Progressive-blur cached backdrops render cleanly in dark & light mode for Home & Crown.
+        for style in [BackdropBlurStyle.progressiveHome, .progressiveCrown] {
+            for isDark in [true, false] {
+                let rendered = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: v3File, style: style, isDark: isDark)
+                XCTAssertNotNil(rendered, "Expected progressive backdrop for \(style.rawValue) isDark=\(isDark)")
+                XCTAssertEqual(Int(rendered?.size.width ?? 0), 768)
+                XCTAssertEqual(Int(rendered?.size.height ?? 0), 256)
+            }
+        }
     }
 
     // MARK: - Synthetic CGImage Helpers

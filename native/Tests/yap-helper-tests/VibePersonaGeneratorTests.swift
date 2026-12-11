@@ -195,6 +195,56 @@ final class VibePersonaGeneratorTests: XCTestCase {
         XCTAssertFalse(userPrompt.contains("Pooja"), "speaker proper name should not be passed into persona prompt: \(userPrompt)")
         XCTAssertTrue(userPrompt.contains("meeting participant"), userPrompt)
     }
+
+    func testSecondPersonVoicePromptAndThirdPersonSanitizer() {
+        // Prompt for self profile explicitly enforces 2nd-person voice ("You", never "This speaker").
+        let selfReport = report()
+        let system = VibePersonaGenerator.messages(for: selfReport)[0]["content"] ?? ""
+        XCTAssertTrue(system.contains("2nd-person") && system.contains("This speaker"), system)
+
+        // Direct sanitizer converts common 3rd-person prefixes cleanly to 2nd-person.
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("This speaker delivers crisp 143 wpm updates with zero filler."),
+            "You deliver crisp 143 wpm updates with zero filler."
+        )
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("The speaker keeps meetings grounded at 90% chill."),
+            "You keep meetings grounded at 90% chill."
+        )
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("They speak directly in 11-word bursts."),
+            "You speak directly in 11-word bursts."
+        )
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("Speaks quickly with minimal filler, getting straight to the point."),
+            "You speak quickly with minimal filler, getting straight to the point."
+        )
+        // Already 2nd-person or metric-led taglines stay untouched.
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("You speak quickly at 143 wpm with calm precision."),
+            "You speak quickly at 143 wpm with calm precision."
+        )
+        XCTAssertEqual(
+            VibePersonaGenerator.sanitizeSecondPersonTagline("150 wpm before 8 AM — you ship while everyone else boots."),
+            "150 wpm before 8 AM — you ship while everyone else boots."
+        )
+
+        // Parse sanitizes self taglines automatically, and loadCached cleans up legacy cached JSON on disk.
+        let parsed = VibePersonaGenerator.parse(
+            #"{"title":"Direct Measured","tagline":"This speaker delivers rapid 143 wpm bursts with calm clarity."}"#
+        )
+        XCTAssertEqual(parsed?.tagline, "You deliver rapid 143 wpm bursts with calm clarity.")
+
+        let legacy = VibePersona(
+            title: "Direct Measured",
+            tagline: "Speaks quickly with minimal filler, focusing on getting straight to the point.",
+            fingerprint: VibePersonaGenerator.fingerprint(for: selfReport),
+            generatedAt: "2026-12-10T10:00:00Z"
+        )
+        VibePersonaGenerator.save(legacy, to: cacheURL)
+        let loaded = VibePersonaGenerator.loadCached(from: cacheURL)
+        XCTAssertEqual(loaded?.tagline, "You speak quickly with minimal filler, focusing on getting straight to the point.")
+    }
 }
 
 private actor Counter {

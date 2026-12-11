@@ -376,17 +376,19 @@ enum HomeDayCoverEvolution {
         wordsToday: Int,
         lastHourWords: Int,
         hour: Int,
-        correctiveClause: String? = nil
+        correctiveClause: String? = nil,
+        isLandscape: Bool = true
     ) -> String {
         let tier = HomeDensityTier.from(wordsToday: wordsToday)
         let pace = HomePaceLevel.from(lastHourWords: lastHourWords)
         let daypart = HomeDaypart.from(hour: hour)
 
         let subject = aesthetic.subjectClause(for: tier, pace: pace)
+        let frameDesc = isLandscape ? "wide 2:1 panoramic landscape frame" : "square frame"
         var prompt =
             "\(subject), colours are \(daypart.palettePhrase), \(daypart.lightClause), "
             + "the subject spreads across the whole image, deep dark ground, rich saturated colour, high detail. "
-            + "The scene fills the entire square frame edge to edge with no border, no frame, no vignette, no text, no lettering, no people."
+            + "The scene fills the entire \(frameDesc) edge to edge with no border, no frame, no vignette, no text, no lettering, no people."
         if let correctiveClause, !correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             prompt += " \(correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines))."
         }
@@ -490,39 +492,61 @@ enum HomeDayCoverEvolution {
         }
     }
 
-    static func manifestURL(dayKey: String, directory: URL = LocalImageGenerator.homeCoversDirectory) -> URL {
-        directory.appendingPathComponent("home-\(dayKey)-\(LocalImageGenerator.coverCacheVersion)-manifest.json")
+    static func manifestURL(
+        dayKey: String,
+        versionTag: String = LocalImageGenerator.landscapeCoverCacheVersion,
+        directory: URL = LocalImageGenerator.homeCoversDirectory
+    ) -> URL {
+        directory.appendingPathComponent("home-\(dayKey)-\(versionTag)-manifest.json")
     }
 
-    static func versionImageURL(dayKey: String, version: Int, directory: URL = LocalImageGenerator.homeCoversDirectory) -> URL {
-        directory.appendingPathComponent("home-\(dayKey)-\(LocalImageGenerator.coverCacheVersion)-v\(version).png")
+    static func versionImageURL(
+        dayKey: String,
+        version: Int,
+        versionTag: String = LocalImageGenerator.landscapeCoverCacheVersion,
+        directory: URL = LocalImageGenerator.homeCoversDirectory
+    ) -> URL {
+        directory.appendingPathComponent("home-\(dayKey)-\(versionTag)-v\(version).png")
     }
 
+    /// Loads `v3` (`768×384` landscape) manifest first, falling back cleanly to `v2` so existing covers stay instant.
     static func loadManifest(dayKey: String, directory: URL = LocalImageGenerator.homeCoversDirectory) -> HomeDayCoverManifest? {
-        let url = manifestURL(dayKey: dayKey, directory: directory)
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        let v3URL = manifestURL(dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
+        if let data = try? Data(contentsOf: v3URL),
+           let decoded = try? JSONDecoder().decode(HomeDayCoverManifest.self, from: data)
+        {
+            return decoded
+        }
+        let v2URL = manifestURL(dayKey: dayKey, versionTag: LocalImageGenerator.coverCacheVersion, directory: directory)
+        guard let data = try? Data(contentsOf: v2URL) else { return nil }
         return try? JSONDecoder().decode(HomeDayCoverManifest.self, from: data)
     }
 
     static func saveManifest(_ manifest: HomeDayCoverManifest, directory: URL = LocalImageGenerator.homeCoversDirectory) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = manifestURL(dayKey: manifest.dayKey, directory: directory)
+        let url = manifestURL(dayKey: manifest.dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
         if let data = try? JSONEncoder().encode(manifest) {
             try? data.write(to: url, options: .atomic)
         }
     }
 
-    /// Read-only lookup for History day chapters: returns an existing cached Home cover PNG on disk
-    /// for `dayKey` (or `nil` if that day never earned one). Zero GPU work, ever.
+    /// Read-only lookup for Home & History day chapters: checks `v3` landscape first, then `v2` instant fallback.
+    /// Zero GPU work, ever.
     static func cachedCover(
         forDayKey dayKey: String,
         directory: URL = LocalImageGenerator.homeCoversDirectory
     ) -> (url: URL, manifest: HomeDayCoverManifest, entry: HomeDayCoverVersion)? {
-        guard let manifest = loadManifest(dayKey: dayKey, directory: directory),
-              let entry = manifest.currentEntry
-        else { return nil }
-        let url = directory.appendingPathComponent(entry.fileName)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return (url, manifest, entry)
+        for tag in [LocalImageGenerator.landscapeCoverCacheVersion, LocalImageGenerator.coverCacheVersion] {
+            let mURL = manifestURL(dayKey: dayKey, versionTag: tag, directory: directory)
+            guard let data = try? Data(contentsOf: mURL),
+                  let manifest = try? JSONDecoder().decode(HomeDayCoverManifest.self, from: data),
+                  let entry = manifest.currentEntry
+            else { continue }
+            let url = directory.appendingPathComponent(entry.fileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return (url, manifest, entry)
+            }
+        }
+        return nil
     }
 }

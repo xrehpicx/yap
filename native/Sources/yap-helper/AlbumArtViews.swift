@@ -3,18 +3,34 @@ import CoreImage
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Blurred 64px Cover Backdrop Cache
+// MARK: - Blurred Cover Backdrop Cache (Uniform 64px + Progressive-Blur Crown)
 
-/// Caches downsampled (`64×64`) + `CIGaussianBlur(radius: 5)` + `CIColorControls(saturation: 1.35)`
-/// backdrop images keyed by file path & modification time so `AppleMusicCoverBackdrop` renders
-/// with zero per-frame allocation and identical fidelity in live windows and off-screen previews.
+/// Progressive-blur style for full-bleed cover backdrops:
+/// - `.uniform`: legacy 64 px uniform atmospheric blur (Meeting Detail)
+/// - `.progressiveHome`: Home `B1` Raised Right-Horizon progressive blur (deep calm blur under left
+///   stats typography & lower band; crisp dimmed artwork revealing cleanly across the top-right crown)
+/// - `.progressiveCrown`: symmetric raised dimmed progressive-blur crown (Ambient Timeline & Voice Vibes)
+enum BackdropBlurStyle: String, Equatable, Sendable {
+    case uniform
+    case progressiveHome
+    case progressiveCrown
+}
+
+/// Caches pre-composited CoreImage backdrop images keyed by file path, modification time, blur style,
+/// and dark/light appearance so `AppleMusicCoverBackdrop` renders a single cached `NSImage` with
+/// zero per-frame blur shaders, `0%` idle CPU/GPU, and identical fidelity in live windows and previews.
 enum BlurredCoverBackdropCache {
     private static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 48
+        c.countLimit = 64
         return c
     }()
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let maskCache: NSCache<NSString, CIImage> = {
+        let c = NSCache<NSString, CIImage>()
+        c.countLimit = 12
+        return c
+    }()
 
     static func cacheKey(forFileAt url: URL, fileManager: FileManager = .default) -> String {
         let path = url.standardizedFileURL.path
@@ -25,27 +41,263 @@ enum BlurredCoverBackdropCache {
         return "\(path)@\(mtimeMs)#\(fileSize)"
     }
 
-    static func blurredBackdrop(for image: NSImage, cacheKey: String) -> NSImage? {
-        let key = cacheKey as NSString
-        if let hit = cache.object(forKey: key) {
+    static func blurredBackdrop(
+        for image: NSImage,
+        cacheKey: String,
+        style: BackdropBlurStyle = .uniform,
+        isDark: Bool = true
+    ) -> NSImage? {
+        let fullKey = (style == .uniform ? cacheKey : "\(cacheKey)|\(style.rawValue)|\(isDark ? "d" : "l")") as NSString
+        if let hit = cache.object(forKey: fullKey) {
             return hit
         }
-        guard let rendered = renderBlurred64(from: image) else { return nil }
-        cache.setObject(rendered, forKey: key)
+        let rendered: NSImage?
+        switch style {
+        case .uniform:
+            rendered = renderBlurred64(from: image)
+        case .progressiveHome, .progressiveCrown:
+            rendered = renderProgressiveCrown(from: image, style: style, isDark: isDark)
+        }
+        guard let rendered else { return nil }
+        cache.setObject(rendered, forKey: fullKey)
         return rendered
     }
 
-    static func blurredBackdrop(forFileAt url: URL) -> NSImage? {
-        let key = cacheKey(forFileAt: url)
-        if let hit = cache.object(forKey: key as NSString) {
+    static func blurredBackdrop(
+        forFileAt url: URL,
+        style: BackdropBlurStyle = .uniform,
+        isDark: Bool = true
+    ) -> NSImage? {
+        let baseKey = cacheKey(forFileAt: url)
+        let fullKey = (style == .uniform ? baseKey : "\(baseKey)|\(style.rawValue)|\(isDark ? "d" : "l")") as NSString
+        if let hit = cache.object(forKey: fullKey) {
             return hit
         }
         guard let img = LocalImageGenerator.loadCachedImage(at: url) else { return nil }
-        return blurredBackdrop(for: img, cacheKey: key)
+        return blurredBackdrop(for: img, cacheKey: baseKey, style: style, isDark: isDark)
     }
 
     static func removeAll() {
         cache.removeAllObjects()
+    }
+
+    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = max(0.0, min(1.0, (x - edge0) / max(0.0001, edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Generates and caches analytic 8-bit grayscale alpha masks for the two progressive-blur passes
+    /// (`crisp → medium`, then `→ deep`) so mask generation happens at most once per process.
+    private static func progressiveMasks(
+        width: Int,
+        height: Int,
+        style: BackdropBlurStyle
+    ) -> (medMask: CIImage, deepMask: CIImage)? {
+        let medKey = "med-\(style.rawValue)-\(width)x\(height)" as NSString
+        let deepKey = "deep-\(style.rawValue)-\(width)x\(height)" as NSString
+        if let m1 = maskCache.object(forKey: medKey), let m2 = maskCache.object(forKey: deepKey) {
+            return (m1, m2)
+        }
+
+        let count = width * height
+        var medBytes = [UInt8](repeating: 0, count: count)
+        var deepBytes = [UInt8](repeating: 0, count: count)
+
+        let invW = 1.0 / Double(max(1, width - 1))
+        let invH = 1.0 / Double(max(1, height - 1))
+
+        for y in 0..<height {
+            let ty = Double(y) * invH // 0 = top, 1 = bottom
+            for x in 0..<width {
+                let tx = Double(x) * invW // 0 = left, 1 = right
+                let blurAmount: Double
+                switch style {
+                case .progressiveHome:
+                    // B1 Raised Right-Horizon: deep calm blur under left typography (`tx < 0.42`)
+                    // and across the lower stats/sparkline band, crisp dimmed artwork on top-right crown.
+                    let leftProtection = 1.0 - smoothstep(0.28, 0.62, tx)
+                    let verticalBlur = smoothstep(0.26, 0.78, ty)
+                    blurAmount = 1.0 - (1.0 - verticalBlur) * (1.0 - leftProtection * 0.94)
+                case .progressiveCrown, .uniform:
+                    // Symmetric raised progressive-blur crown: crisp dimmed artwork across upper sky,
+                    // smoothly transitioning into creamy medium and calm deep blur behind header & scrubber.
+                    blurAmount = smoothstep(0.16, 0.80, ty)
+                }
+
+                let wMed = smoothstep(0.02, 0.56, blurAmount)
+                let wDeep = smoothstep(0.40, 0.94, blurAmount)
+                let idx = y * width + x
+                medBytes[idx] = UInt8(max(0, min(255, Int((wMed * 255.0).rounded()))))
+                deepBytes[idx] = UInt8(max(0, min(255, Int((wDeep * 255.0).rounded()))))
+            }
+        }
+
+        guard let medCI = makeAlphaMaskCIImage(bytes: medBytes, width: width, height: height),
+              let deepCI = makeAlphaMaskCIImage(bytes: deepBytes, width: width, height: height)
+        else { return nil }
+
+        maskCache.setObject(medCI, forKey: medKey)
+        maskCache.setObject(deepCI, forKey: deepKey)
+        return (medCI, deepCI)
+    }
+
+    private static func makeAlphaMaskCIImage(bytes: [UInt8], width: Int, height: Int) -> CIImage? {
+        // CIBlendWithAlphaMask uses the alpha channel of inputMaskImage.
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        for i in 0..<(width * height) {
+            let v = bytes[i]
+            let off = i * 4
+            rgba[off] = v
+            rgba[off + 1] = v
+            rgba[off + 2] = v
+            rgba[off + 3] = v
+        }
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(rgba) as CFData),
+              let cg = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: cs,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              )
+        else { return nil }
+        return CIImage(cgImage: cg)
+    }
+
+    /// Pre-composites a dimmed 3-tier CoreImage progressive-blur backdrop (`768×256`) so scrolling
+    /// and idle rendering cost `0%` CPU/GPU and bright neon covers stay calm behind UI chrome.
+    private static func renderProgressiveCrown(
+        from nsImage: NSImage,
+        style: BackdropBlurStyle,
+        isDark: Bool
+    ) -> NSImage? {
+        var rect = CGRect(origin: .zero, size: nsImage.size)
+        guard let cgSource = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let targetW = 768
+        let targetH = 256
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: targetW,
+                  height: targetH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: targetW * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else { return nil }
+
+        // Aspect-fill source cleanly into 768×256 (works for both 768×384 2:1 landscape and legacy 512×512 square).
+        let srcW = CGFloat(max(1, cgSource.width))
+        let srcH = CGFloat(max(1, cgSource.height))
+        let scale = max(CGFloat(targetW) / srcW, CGFloat(targetH) / srcH)
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawX = (CGFloat(targetW) - drawW) * 0.5
+        let drawY = (CGFloat(targetH) - drawH) * 0.5
+        ctx.interpolationQuality = .high
+        ctx.draw(cgSource, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+
+        // Fast strided luminance probe to calibrate dimming (prevents bright neon covers from overpowering chrome).
+        var meanL = 0.22
+        if let rawData = ctx.data {
+            let bytes = rawData.bindMemory(to: UInt8.self, capacity: targetW * targetH * 4)
+            var sumL = 0.0
+            var sampleCount = 0
+            for y in stride(from: 0, to: targetH, by: 8) {
+                for x in stride(from: 0, to: targetW, by: 8) {
+                    let off = (y * targetW + x) * 4
+                    let r = Double(bytes[off]) / 255.0
+                    let g = Double(bytes[off + 1]) / 255.0
+                    let b = Double(bytes[off + 2]) / 255.0
+                    sumL += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    sampleCount += 1
+                }
+            }
+            if sampleCount > 0 {
+                meanL = sumL / Double(sampleCount)
+            }
+        }
+
+        guard let fittedCG = ctx.makeImage(),
+              let masks = progressiveMasks(width: targetW, height: targetH, style: style)
+        else { return nil }
+
+        let extent = CGRect(x: 0, y: 0, width: targetW, height: targetH)
+        var baseCI = CIImage(cgImage: fittedCG)
+
+        // Explicit dimming calibration: ~58–64% visual brightness in Dark mode with automatic neon damping;
+        // calm desaturated watercolor tint in Light mode.
+        let gain: CGFloat
+        let saturation: Double
+        if isDark {
+            if meanL > 0.26 {
+                gain = CGFloat(max(0.40, min(0.62, 0.165 / meanL)))
+            } else if meanL < 0.09 {
+                gain = CGFloat(min(1.05, 0.075 / max(0.045, meanL)))
+            } else {
+                gain = 0.62
+            }
+            saturation = 1.06
+        } else {
+            gain = meanL > 0.35 ? 0.80 : 0.92
+            saturation = 0.88
+        }
+
+        if let matrix = CIFilter(name: "CIColorMatrix") {
+            matrix.setValue(baseCI, forKey: kCIInputImageKey)
+            matrix.setValue(CIVector(x: gain, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            matrix.setValue(CIVector(x: 0, y: gain, z: 0, w: 0), forKey: "inputGVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: gain, w: 0), forKey: "inputBVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            if let out = matrix.outputImage { baseCI = out }
+        }
+        if let controls = CIFilter(name: "CIColorControls") {
+            controls.setValue(baseCI, forKey: kCIInputImageKey)
+            controls.setValue(saturation, forKey: kCIInputSaturationKey)
+            controls.setValue(isDark ? 0.98 : 0.92, forKey: kCIInputContrastKey)
+            if let out = controls.outputImage { baseCI = out }
+        }
+
+        func gaussian(_ input: CIImage, radius: Double) -> CIImage {
+            guard let f = CIFilter(name: "CIGaussianBlur") else { return input }
+            f.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
+            f.setValue(radius, forKey: kCIInputRadiusKey)
+            return f.outputImage?.cropped(to: extent) ?? input
+        }
+
+        let crisp = gaussian(baseCI, radius: 1.4)
+        let medium = gaussian(baseCI, radius: 14.0)
+        let deep = gaussian(baseCI, radius: 38.0)
+
+        var composited = crisp
+        if let blend1 = CIFilter(name: "CIBlendWithAlphaMask") {
+            blend1.setValue(medium, forKey: kCIInputImageKey)
+            blend1.setValue(composited, forKey: kCIInputBackgroundImageKey)
+            blend1.setValue(masks.medMask, forKey: kCIInputMaskImageKey)
+            if let out = blend1.outputImage { composited = out }
+        }
+        if let blend2 = CIFilter(name: "CIBlendWithAlphaMask") {
+            blend2.setValue(deep, forKey: kCIInputImageKey)
+            blend2.setValue(composited, forKey: kCIInputBackgroundImageKey)
+            blend2.setValue(masks.deepMask, forKey: kCIInputMaskImageKey)
+            if let out = blend2.outputImage { composited = out }
+        }
+
+        guard let outCG = ciContext.createCGImage(composited, from: extent) else {
+            return NSImage(cgImage: fittedCG, size: NSSize(width: targetW, height: targetH))
+        }
+        return NSImage(cgImage: outCG, size: NSSize(width: targetW, height: targetH))
     }
 
     private static func renderBlurred64(from nsImage: NSImage) -> NSImage? {
@@ -137,7 +389,7 @@ enum BackdropScrimStyle: Equatable {
     case horizon
 }
 
-/// Describes an active full-bleed Apple Music cover atmosphere rendered from `y = 0`
+/// Describes an active full-bleed cover atmosphere rendered from `y = 0`
 /// behind the window titlebar/tabs, header, and hero.
 struct WindowCoverBackdrop: Equatable {
     let imagePath: String?
@@ -149,16 +401,14 @@ struct WindowCoverBackdrop: Equatable {
     /// Linear mask opaque stop before fading cleanly to transparent at `1.0` (`0.34` standard, `0.40` Home Horizon).
     var maskOpaqueStop: Double = 0.34
     var scrimStyle: BackdropScrimStyle = .standard
+    var blurStyle: BackdropBlurStyle = .uniform
 }
 
-// MARK: - AppleMusicCoverBackdrop (Full-Bleed Blurred Atmosphere)
+// MARK: - AppleMusicCoverBackdrop (Full-Bleed Blurred & Progressive-Blur Atmosphere)
 
-/// Full-bleed Apple Music–style blurred cover atmosphere:
-/// - 64 px downsampled cover with ~60 pt equivalent Gaussian blur & saturation `1.35`
-///   (plus automatic lightness lift up to `2.2×` for thin-line dark covers with mean lightness `< 0.16`)
-/// - Opaque to `maskOpaqueStop` (`34%` standard / `40%` Home Horizon), fading linearly to clear at `100%`
-/// - Tuned dark/light scrim so titlebar & header stay crisp (half strength in light mode)
-/// - Crossfades smoothly in `1.2 s` (`0.2 s` under Reduce Motion).
+/// Full-bleed cover atmosphere supporting both uniform 64 px wash (Meeting Detail) and
+/// pre-composited dimmed progressive-blur crowns (`progressiveHome` & `progressiveCrown`) with
+/// `0%` idle CPU/GPU and crisp typography/toolbar contrast in both dark and light modes.
 struct AppleMusicCoverBackdrop: View {
     let image: NSImage?
     let imagePath: String?
@@ -170,16 +420,27 @@ struct AppleMusicCoverBackdrop: View {
     var revision: Int = 0
     var maskOpaqueStop: Double = 0.34
     var scrimStyle: BackdropScrimStyle = .standard
+    var blurStyle: BackdropBlurStyle = .uniform
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var blurredImage: NSImage? {
+        let isDark = scheme == .dark
         if let imagePath {
-            return BlurredCoverBackdropCache.blurredBackdrop(forFileAt: URL(fileURLWithPath: imagePath))
+            return BlurredCoverBackdropCache.blurredBackdrop(
+                forFileAt: URL(fileURLWithPath: imagePath),
+                style: blurStyle,
+                isDark: isDark
+            )
         }
         if let image {
-            return BlurredCoverBackdropCache.blurredBackdrop(for: image, cacheKey: "mem-\(ObjectIdentifier(image))-\(revision)")
+            return BlurredCoverBackdropCache.blurredBackdrop(
+                for: image,
+                cacheKey: "mem-\(ObjectIdentifier(image))-\(revision)",
+                style: blurStyle,
+                isDark: isDark
+            )
         }
         return nil
     }
@@ -187,6 +448,10 @@ struct AppleMusicCoverBackdrop: View {
     var body: some View {
         let isDark = scheme == .dark
         let effectiveOpacity: Double = {
+            if blurStyle != .uniform {
+                if isDark { return min(0.60, max(0.46, opacity)) }
+                return min(0.36, opacity * 0.58)
+            }
             if isDark { return opacity }
             switch scrimStyle {
             case .standard: return min(0.28, opacity * 0.44)
@@ -194,7 +459,7 @@ struct AppleMusicCoverBackdrop: View {
             }
         }()
         let crossfadeDuration = reduceMotion ? 0.2 : 0.65
-        let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? (fallbackColors != nil ? "fallback" : "none"))|\(revision)"
+        let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? (fallbackColors != nil ? "fallback" : "none"))|\(revision)|\(blurStyle.rawValue)"
 
         ZStack {
             if let blurred = blurredImage {
@@ -202,7 +467,7 @@ struct AppleMusicCoverBackdrop: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fill)
-                    .scaleEffect(1.16)
+                    .scaleEffect(blurStyle == .uniform ? 1.16 : 1.0)
                     .opacity(effectiveOpacity)
                     .id(transitionKey)
                     .transition(.opacity)
@@ -249,7 +514,33 @@ struct AppleMusicCoverBackdrop: View {
 
             // Scrim preserving chrome/text legibility across top nav bar + header.
             if blurredImage != nil || palette != nil || fallbackColors != nil {
-                if isDark {
+                if blurStyle != .uniform {
+                    // Dimmed progressive-blur veil: subtle top veil so traffic lights, nav tabs & action icons
+                    // pop effortlessly, clean open middle crown, calm blend into window surface at bottom.
+                    if isDark {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(red: 19/255, green: 19/255, blue: 21/255).opacity(0.46), location: 0.0),
+                                .init(color: Color(red: 24/255, green: 24/255, blue: 27/255).opacity(0.20), location: 0.28),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.32), location: 0.68),
+                                .init(color: Color(red: 34/255, green: 34/255, blue: 37/255).opacity(0.68), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(red: 244/255, green: 241/255, blue: 233/255).opacity(0.56), location: 0.0),
+                                .init(color: Color.white.opacity(0.28), location: 0.32),
+                                .init(color: Color(red: 244/255, green: 241/255, blue: 233/255).opacity(0.52), location: 0.72),
+                                .init(color: Color(red: 244/255, green: 241/255, blue: 233/255).opacity(0.76), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                } else if isDark {
                     switch scrimStyle {
                     case .standard:
                         LinearGradient(
@@ -686,6 +977,8 @@ struct CoverArtPopover: View {
     var isRegenerating: Bool = false
     var showRegenerateButton: Bool = true
     var canRegenerate: Bool = LocalImageGenerator.isCached
+    /// When `true` (Home, Ambient, Voice Vibes `768×384`), renders a sleek `2:1` landscape preview card (`276×138`) instead of a square.
+    var isLandscape: Bool = false
     var onSelectVersion: ((CoverVersionEntry) -> Void)? = nil
     var onRegenerate: () -> Void = {}
 
@@ -698,8 +991,14 @@ struct CoverArtPopover: View {
     }()
 
     var body: some View {
+        let previewWidth: CGFloat = isLandscape ? 276 : 240
+        let previewHeight: CGFloat = isLandscape ? 138 : 240
+        let thumbWidth: CGFloat = isLandscape ? 40 : 34
+        let thumbHeight: CGFloat = isLandscape ? 22 : 34
+        let popoverWidth: CGFloat = isLandscape ? 304 : 268
+
         VStack(alignment: .leading, spacing: 10) {
-            // 240×240 full-bleed artwork
+            // Full-bleed artwork (276×138 2:1 landscape for Home/Ambient/Vibes, 240×240 square for Meetings)
             ZStack {
                 LinearGradient(
                     colors: [fallbackColors.0, fallbackColors.1],
@@ -711,11 +1010,11 @@ struct CoverArtPopover: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: 240, height: 240)
+                        .frame(width: previewWidth, height: previewHeight)
                         .clipped()
                 }
             }
-            .frame(width: 240, height: 240)
+            .frame(width: previewWidth, height: previewHeight)
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -766,7 +1065,7 @@ struct CoverArtPopover: View {
                                     )
                                 }
                             }
-                            .frame(width: 34, height: 34)
+                            .frame(width: thumbWidth, height: thumbHeight)
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .opacity(isCur ? 1.0 : 0.72)
                             .overlay(
@@ -890,7 +1189,7 @@ struct CoverArtPopover: View {
             }
         }
         .padding(14)
-        .frame(width: 268)
+        .frame(width: popoverWidth)
         .background(VibePalette.popoverSurface(scheme))
     }
 

@@ -206,6 +206,8 @@ final class AppStore: ObservableObject {
     var previewHomeCoverURL: URL? = nil
     var previewHomeCoverManifest: HomeDayCoverManifest? = nil
     var previewHistoryDayCovers: [String: URL] = [:]
+    private var historyDayCoverLookupCache: [String: (url: URL, manifest: HomeDayCoverManifest)?] = [:]
+    private var historyDayCoverCacheRevision: Int = -1
 
     var onRegenerateHomeCover: (() -> Void)?
     var onStepHomeCoverAesthetic: ((Int) -> Void)?
@@ -218,6 +220,14 @@ final class AppStore: ObservableObject {
             && !showingSpeakerProfiles
             && !needsPermission
             && homeCoverBackdrop != nil
+    }
+
+    var showsHomeHeaderChrome: Bool {
+        selectedTab == .home
+            && !showOnboarding
+            && !isInMeetingFocusWorkspace
+            && !showingSpeakerProfiles
+            && !needsPermission
     }
 
     var activeWindowCoverBackdrop: WindowCoverBackdrop? {
@@ -245,11 +255,12 @@ final class AppStore: ObservableObject {
             homeCoverBackdrop = WindowCoverBackdrop(
                 imagePath: previewURL.path,
                 palette: palette,
-                height: 214,
-                opacity: 0.70,
+                height: 224,
+                opacity: 0.56,
                 revision: homeCoverRevision,
-                maskOpaqueStop: 0.40,
-                scrimStyle: .horizon
+                maskOpaqueStop: 0.44,
+                scrimStyle: .horizon,
+                blurStyle: .progressiveHome
             )
             return
         }
@@ -264,11 +275,12 @@ final class AppStore: ObservableObject {
             homeCoverBackdrop = WindowCoverBackdrop(
                 imagePath: cached.url.path,
                 palette: palette,
-                height: 214,
-                opacity: 0.70,
+                height: 224,
+                opacity: 0.56,
                 revision: homeCoverRevision,
-                maskOpaqueStop: 0.40,
-                scrimStyle: .horizon
+                maskOpaqueStop: 0.44,
+                scrimStyle: .horizon,
+                blurStyle: .progressiveHome
             )
         } else {
             homeCoverManifest = nil
@@ -277,8 +289,8 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Read-only lookup for subtle History day chapter sleeves — strictly checks disk cache (or preview hook),
-    /// never triggers GPU generation.
+    /// Read-only lookup for subtle History day chapter sleeves — memoized in memory per `homeCoverRevision`
+    /// so History scrolling and tab switches do zero synchronous disk reads and never trigger GPU generation.
     func cachedHistoryDayCover(forDayKey dayKey: String?) -> (image: NSImage, url: URL, manifest: HomeDayCoverManifest?)? {
         guard let dayKey, !dayKey.isEmpty else { return nil }
         if let previewURL = previewHistoryDayCovers[dayKey],
@@ -286,9 +298,23 @@ final class AppStore: ObservableObject {
         {
             return (img, previewURL, nil)
         }
+        if historyDayCoverCacheRevision != homeCoverRevision {
+            historyDayCoverLookupCache.removeAll(keepingCapacity: true)
+            historyDayCoverCacheRevision = homeCoverRevision
+        }
+        if let memo = historyDayCoverLookupCache[dayKey] {
+            guard let entry = memo,
+                  let img = LocalImageGenerator.loadCachedImage(at: entry.url)
+            else { return nil }
+            return (img, entry.url, entry.manifest)
+        }
         guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
               let img = LocalImageGenerator.loadCachedImage(at: cached.url)
-        else { return nil }
+        else {
+            historyDayCoverLookupCache[dayKey] = .some(nil)
+            return nil
+        }
+        historyDayCoverLookupCache[dayKey] = (cached.url, cached.manifest)
         return (img, cached.url, cached.manifest)
     }
 
@@ -2240,13 +2266,18 @@ struct MainWindowView: View {
     @ObservedObject var store: AppStore
     let chrome: WindowChrome
     @Environment(\.colorScheme) private var scheme
+    /// Tabs are lazily mounted on first visit and kept alive in a ZStack so switching
+    /// `Home ↔ Vibes ↔ History ↔ Settings ↔ Ambient` renders in 1 frame without rebuilding view trees.
+    @State private var mountedTabs: Set<AppStore.Tab>
 
     init(store: AppStore, chrome: WindowChrome = WindowChrome()) {
         self.store = store
         self.chrome = chrome
+        _mountedTabs = State(initialValue: [store.selectedTab])
     }
 
     var body: some View {
+        let activeTabs = mountedTabs.union([store.selectedTab])
         ZStack {
             VisualEffectSurface(material: .hudWindow, blendingMode: .behindWindow)
             Surface.windowTint(scheme)
@@ -2257,7 +2288,7 @@ struct MainWindowView: View {
             )
             .allowsHitTesting(false)
 
-            // Full-bleed Apple Music blurred cover atmosphere behind titlebar + header (Home Horizon, Ambient & Vibes).
+            // Full-bleed dimmed progressive-blur cover atmosphere behind titlebar + header (Home B1, Ambient & Vibes).
             if !store.showOnboarding, !store.isInMeetingFocusWorkspace, let backdrop = store.activeWindowCoverBackdrop {
                 VStack(spacing: 0) {
                     AppleMusicCoverBackdrop(
@@ -2268,7 +2299,8 @@ struct MainWindowView: View {
                         opacity: backdrop.opacity,
                         revision: backdrop.revision,
                         maskOpaqueStop: backdrop.maskOpaqueStop,
-                        scrimStyle: backdrop.scrimStyle
+                        scrimStyle: backdrop.scrimStyle,
+                        blurStyle: backdrop.blurStyle
                     )
                     Spacer(minLength: 0)
                 }
@@ -2291,22 +2323,49 @@ struct MainWindowView: View {
                             .transition(.opacity.combined(with: .offset(y: -6)))
                     }
                     ZStack {
-                        switch store.selectedTab {
-                        case .home:
-                            HomeView(store: store, chrome: chrome).transition(.opacity)
-                        case .vibes:
-                            VibeInsightsView(store: store).transition(.opacity)
-                        case .history:
-                            HistoryView(store: store).transition(.opacity)
-                        case .settings:
-                            SettingsView(store: store).transition(.opacity)
-                        case .ambient:
-                            AmbientTimelineView(store: store).transition(.opacity)
+                        if activeTabs.contains(.home) {
+                            let isActive = store.selectedTab == .home
+                            HomeView(store: store, chrome: chrome, isActiveTab: isActive)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
+                        }
+                        if activeTabs.contains(.vibes) {
+                            let isActive = store.selectedTab == .vibes
+                            VibeInsightsView(store: store, isActiveTab: isActive)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
+                        }
+                        if activeTabs.contains(.history) {
+                            let isActive = store.selectedTab == .history
+                            HistoryView(store: store, isActiveTab: isActive)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
+                        }
+                        if activeTabs.contains(.settings) {
+                            let isActive = store.selectedTab == .settings
+                            SettingsView(store: store)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
+                        }
+                        if activeTabs.contains(.ambient) {
+                            let isActive = store.selectedTab == .ambient
+                            AmbientTimelineView(store: store, isActiveTab: isActive)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
-                    .animation(.easeOut(duration: 0.14), value: store.selectedTab)
                 }
                 .animation(.easeOut(duration: 0.18), value: store.isInMeetingFocusWorkspace)
                 .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
@@ -2317,6 +2376,11 @@ struct MainWindowView: View {
         }
         .ignoresSafeArea()
         .tint(Palette.accent)
+        .onChange(of: store.selectedTab) { _, tab in
+            if !mountedTabs.contains(tab) {
+                mountedTabs.insert(tab)
+            }
+        }
         .sheet(item: $store.nearbyAmbientVoiceCheckTarget) { request in
             NearbyAmbientVoiceCheckSheet(store: store, request: request)
         }
@@ -2331,6 +2395,8 @@ private struct TopBar: View {
     @Environment(\.colorScheme) private var scheme
     @State private var showHomeCoverPopover = false
     @State private var hoveringHomeCoverTrigger = false
+    @State private var showHomeHeaderLayoutPopover = false
+    @State private var hoveringHomeHeaderLayout = false
 
     private var showsTransientStatus: Bool {
         store.isRecordingDictation || store.isTranscribing || store.config.paused
@@ -2368,8 +2434,13 @@ private struct TopBar: View {
                     StatusLabel(store: store)
                         .frame(maxWidth: 140, alignment: .trailing)
                 }
-                if store.hasActiveHomeCover {
-                    homeCoverTriggerButton
+                if store.showsHomeHeaderChrome {
+                    HStack(spacing: 4) {
+                        homeHeaderLayoutButton
+                        if store.hasActiveHomeCover {
+                            homeCoverTriggerButton
+                        }
+                    }
                 }
             }
             .padding(.trailing, 14)
@@ -2397,6 +2468,42 @@ private struct TopBar: View {
                 .opacity((store.selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
                 .animation(.easeOut(duration: 0.14), value: store.selectedTab)
                 .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
+        }
+    }
+
+    /// Quiet icon-only `24×24` Home header layout switcher (`square.grid.2x2`) right next to the cover button.
+    private var homeHeaderLayoutButton: some View {
+        Button {
+            showHomeHeaderLayoutPopover.toggle()
+        } label: {
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(
+                    Color.primary.opacity(
+                        (hoveringHomeHeaderLayout || showHomeHeaderLayoutPopover)
+                            ? (scheme == .dark ? 0.88 : 0.82)
+                            : (scheme == .dark ? 0.56 : 0.48)
+                    )
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            (hoveringHomeHeaderLayout || showHomeHeaderLayoutPopover)
+                                ? Color.primary.opacity(scheme == .dark ? 0.10 : 0.07)
+                                : Color.clear
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringHomeHeaderLayout = $0 }
+        .help("Home header layout · \(store.showsHomeStats ? store.homeStatsStyle.title : "Hidden")")
+        .accessibilityLabel("Home header layout")
+        .popover(isPresented: $showHomeHeaderLayoutPopover, arrowEdge: .bottom) {
+            HomeStatsLayoutSwitcherPopover(store: store) {
+                showHomeHeaderLayoutPopover = false
+            }
         }
     }
 
@@ -2472,6 +2579,7 @@ private struct TopBar: View {
                 isRegenerating: store.isGeneratingHomeCover,
                 showRegenerateButton: true,
                 canRegenerate: LocalImageGenerator.isCached,
+                isLandscape: true,
                 onSelectVersion: { entry in
                     if let match = manifest?.versions.first(where: { $0.version == entry.version }) {
                         store.onSelectHomeCoverVersion?(match)
@@ -3099,6 +3207,7 @@ private struct ShortcutsStage: View {
 private struct HomeView: View {
     @ObservedObject var store: AppStore
     var chrome: WindowChrome = WindowChrome()
+    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @State private var showModePopover = false
 
@@ -3230,7 +3339,7 @@ private struct HomeView: View {
             }
 
             if showsLibraryDashboard && store.showsHomeStats {
-                HomeStatsHeader(store: store, style: store.homeStatsStyle) { meetingId in
+                HomeStatsHeader(store: store, style: store.homeStatsStyle, isActiveTab: isActiveTab) { meetingId in
                     store.showingSpeakerProfiles = false
                     store.viewingLiveMeeting = false
                     store.selectMeeting(id: meetingId)
@@ -3238,6 +3347,24 @@ private struct HomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 12)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    ForEach(HomeStatsStyle.allCases) { style in
+                        Button {
+                            store.setHomeStatsStyle(style)
+                        } label: {
+                            if store.homeStatsStyle == style {
+                                Label(style.title, systemImage: "checkmark")
+                            } else {
+                                Text(style.title)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Hide header") {
+                        store.setShowsHomeStats(false)
+                    }
+                }
                 .transition(.opacity)
             }
 
@@ -3248,123 +3375,149 @@ private struct HomeView: View {
                 }
             }
 
-            HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    if showsNotetaker {
+            if showsLibraryDashboard {
+                // Home Option B: Dedicated Meetings column on the left + compact Record card, single-row
+                // Ambient status bar, and Recent dictations in the right rail (responsive at narrow widths).
+                GeometryReader { geo in
+                    let useSplitRail = geo.size.width >= 640
+                    let railWidth: CGFloat = geo.size.width >= 760 ? 288 : max(248, min(288, geo.size.width * 0.37))
+                    HStack(spacing: 0) {
                         HomeNotetakerView(
                             store: store,
-                            sideBySideNotesActive: isInMeetingFocusWorkspace,
-                            windowChrome: isInMeetingFocusWorkspace ? chrome : nil
+                            sideBySideNotesActive: false,
+                            windowChrome: nil,
+                            embeddedInRightRail: useSplitRail,
+                            isActiveTab: isActiveTab
                         )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
-                            action.padding(.top, 5)
-                        }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    if !isInMeetingFocusWorkspace && !showsLibraryDashboard {
-                        bottomBar
-                    }
-                }
-                .animation(.snappy(duration: 0.24), value: showsNotetaker)
-                .animation(.snappy(duration: 0.28), value: title)
 
-                if isLiveMeetingFocus {
-                    MeetingLiveTranscriptRail(store: store)
-                        .frame(width: 288)
-                        .padding(.trailing, 10)
-                        .padding(.top, 10)
-                        .padding(.bottom, 10)
-                        .transition(.opacity)
-                } else if isSavedMeetingFocus {
-                    if store.showsSavedMeetingCompanionRail {
-                        MeetingCompanionRail(
-                            store: store,
-                            headerHeight: chrome.barHeight,
-                            translucentOverCover: true
-                        ) {
-                            withAnimation(.snappy(duration: 0.22)) {
-                                store.meetingNotesPaneOverride = false
+                        if useSplitRail {
+                            VStack(spacing: 8) {
+                                HomeRecordComposerCard(store: store)
+                                HomeCompactAmbientBar(store: store)
+                                if store.historyEntries.isEmpty {
+                                    Stage {
+                                        DictationStage(store: store, scripted: false).transition(.opacity)
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                } else {
+                                    RecentDictationsCard(store: store)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        .transition(.opacity)
+                                }
                             }
-                        }
-                        .frame(width: 288)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                } else if showsLibraryDashboard {
-                    if store.historyEntries.isEmpty {
-                        Stage {
-                            DictationStage(store: store, scripted: false).transition(.opacity)
-                        }
-                        .frame(width: 288)
-                        .padding(.trailing, 12)
-                        .padding(.top, 8)
-                        .padding(.bottom, 8)
-                    } else {
-                        RecentDictationsCard(store: store)
-                            .frame(width: 288)
+                            .frame(width: railWidth)
                             .padding(.trailing, 12)
                             .padding(.top, 10)
                             .padding(.bottom, 8)
-                            .transition(.opacity)
-                    }
-                } else if !store.showingSpeakerProfiles {
-                    Stage {
-                        if store.needsPermission {
-                            PermissionsStage(store: store, leads: false).transition(.opacity)
-                        } else if store.historyEntries.isEmpty {
-                            DictationStage(store: store, scripted: false).transition(.opacity)
-                        } else {
-                            RecentStage(store: store).transition(.opacity)
                         }
                     }
-                    .frame(width: 288)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-                    .animation(.snappy(duration: 0.3), value: store.needsPermission)
-                    .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
                 }
-            }
-            .background(alignment: .top) {
-                if isSavedMeetingFocus,
-                   let doc = store.selectedMeetingDocument,
-                   store.config.meetingAlbumArtEnabled
-                {
-                    let liveBackdrop = store.meetingDetailCoverId == doc.id ? store.meetingDetailCoverBackdrop : nil
-                    let diskCoverURL = LocalImageGenerator.meetingCoverURL(
-                        meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
-                    )
-                    let resolvedCover = MeetingCoverStateResolver.resolve(
-                        forMeetingId: doc.id,
-                        active: MeetingCoverActiveState(
-                            meetingId: liveBackdrop != nil ? doc.id : nil,
-                            image: nil,
-                            path: liveBackdrop?.imagePath,
-                            palette: liveBackdrop?.palette,
-                            caption: ""
-                        ),
-                        albumArtEnabled: store.config.meetingAlbumArtEnabled,
-                        previewCoverURL: store.previewMeetingCoverURL,
-                        diskCoverURL: diskCoverURL
-                    )
-                    let isGenerating = store.meetingDetailGeneratingCoverId == doc.id
-                    let showLivingFallback = isGenerating && resolvedCover.path == nil && resolvedCover.palette == nil
-                    if resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallback {
-                        let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
-                        AppleMusicCoverBackdrop(
-                            image: resolvedCover.image,
-                            imagePath: resolvedCover.path,
-                            palette: resolvedCover.palette,
-                            fallbackColors: showLivingFallback ? (fallbackTriad.0, fallbackTriad.2) : nil,
-                            height: 300,
-                            opacity: 0.62,
-                            revision: liveBackdrop?.revision ?? 0
-                        )
-                        .allowsHitTesting(false)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        if showsNotetaker {
+                            HomeNotetakerView(
+                                store: store,
+                                sideBySideNotesActive: isInMeetingFocusWorkspace,
+                                windowChrome: isInMeetingFocusWorkspace ? chrome : nil,
+                                embeddedInRightRail: false,
+                                isActiveTab: isActiveTab
+                            )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
+                                action.padding(.top, 5)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        if !isInMeetingFocusWorkspace {
+                            bottomBar
+                        }
+                    }
+                    .animation(.snappy(duration: 0.24), value: showsNotetaker)
+                    .animation(.snappy(duration: 0.28), value: title)
+
+                    if isLiveMeetingFocus {
+                        MeetingLiveTranscriptRail(store: store)
+                            .frame(width: 288)
+                            .padding(.trailing, 10)
+                            .padding(.top, 10)
+                            .padding(.bottom, 10)
+                            .transition(.opacity)
+                    } else if isSavedMeetingFocus {
+                        if store.showsSavedMeetingCompanionRail {
+                            MeetingCompanionRail(
+                                store: store,
+                                headerHeight: chrome.barHeight,
+                                translucentOverCover: true
+                            ) {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    store.meetingNotesPaneOverride = false
+                                }
+                            }
+                            .frame(width: 288)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        }
+                    } else if !store.showingSpeakerProfiles {
+                        Stage {
+                            if store.needsPermission {
+                                PermissionsStage(store: store, leads: false).transition(.opacity)
+                            } else if store.historyEntries.isEmpty {
+                                DictationStage(store: store, scripted: false).transition(.opacity)
+                            } else {
+                                RecentStage(store: store).transition(.opacity)
+                            }
+                        }
+                        .frame(width: 288)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                        .animation(.snappy(duration: 0.3), value: store.needsPermission)
+                        .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
                     }
                 }
+                .background(alignment: .top) {
+                    if isSavedMeetingFocus,
+                       let doc = store.selectedMeetingDocument,
+                       store.config.meetingAlbumArtEnabled
+                    {
+                        let liveBackdrop = store.meetingDetailCoverId == doc.id ? store.meetingDetailCoverBackdrop : nil
+                        let diskCoverURL = LocalImageGenerator.meetingCoverURL(
+                            meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
+                        )
+                        let resolvedCover = MeetingCoverStateResolver.resolve(
+                            forMeetingId: doc.id,
+                            active: MeetingCoverActiveState(
+                                meetingId: liveBackdrop != nil ? doc.id : nil,
+                                image: nil,
+                                path: liveBackdrop?.imagePath,
+                                palette: liveBackdrop?.palette,
+                                caption: ""
+                            ),
+                            albumArtEnabled: store.config.meetingAlbumArtEnabled,
+                            previewCoverURL: store.previewMeetingCoverURL,
+                            diskCoverURL: diskCoverURL
+                        )
+                        let isGenerating = store.meetingDetailGeneratingCoverId == doc.id
+                        let showLivingFallback = isGenerating && resolvedCover.path == nil && resolvedCover.palette == nil
+                        if resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallback {
+                            let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
+                            AppleMusicCoverBackdrop(
+                                image: resolvedCover.image,
+                                imagePath: resolvedCover.path,
+                                palette: resolvedCover.palette,
+                                fallbackColors: showLivingFallback ? (fallbackTriad.0, fallbackTriad.2) : nil,
+                                height: 300,
+                                opacity: 0.62,
+                                revision: liveBackdrop?.revision ?? 0
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+                .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)
             }
-            .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)
 
             if showsLibraryDashboard {
                 bottomBar
@@ -4172,6 +4325,7 @@ private struct PermissionCard<Trailing: View>: View {
 
 private struct HistoryView: View {
     @ObservedObject var store: AppStore
+    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
     @State private var moodFilter: MeetingEmotion? = nil
@@ -4181,8 +4335,28 @@ private struct HistoryView: View {
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasActiveFilter: Bool { moodFilter != nil || onlyNotMe }
-    private var hasAnyNotMeEntries: Bool { store.historyEntries.contains { !$0.isByMe } }
-    private var hasAnyMoodEntries: Bool { store.historyEntries.contains { $0.parsedEmotion != nil } }
+
+    private struct FilterSummary {
+        var moodCounts: [MeetingEmotion: Int] = [:]
+        var notMeCount: Int = 0
+        var hasAnyMood: Bool = false
+    }
+
+    private var filterSummary: FilterSummary {
+        var summary = FilterSummary()
+        for entry in store.historyEntries {
+            if !entry.isByMe {
+                summary.notMeCount += 1
+            } else if let emotion = entry.parsedEmotion {
+                summary.moodCounts[emotion, default: 0] += 1
+                summary.hasAnyMood = true
+            }
+            if entry.parsedEmotion != nil {
+                summary.hasAnyMood = true
+            }
+        }
+        return summary
+    }
 
     private var matchingDays: [HistoryDay] {
         let query = trimmedQuery
@@ -4209,6 +4383,7 @@ private struct HistoryView: View {
 
     var body: some View {
         let days = matchingDays
+        let summary = filterSummary
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -4219,8 +4394,8 @@ private struct HistoryView: View {
                         .help("Delete every saved dictation")
                 }
 
-                if !store.historyEntries.isEmpty && (hasAnyMoodEntries || hasAnyNotMeEntries || hasActiveFilter) {
-                    filterBar
+                if !store.historyEntries.isEmpty && (summary.hasAnyMood || summary.notMeCount > 0 || hasActiveFilter) {
+                    filterBar(summary: summary)
                 }
             }
             .padding(.horizontal, 14)
@@ -4313,7 +4488,7 @@ private struct HistoryView: View {
         .animation(.easeOut(duration: 0.12), value: searchFocused)
     }
 
-    private var filterBar: some View {
+    private func filterBar(summary: FilterSummary) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 historyFilterPill(
@@ -4328,7 +4503,7 @@ private struct HistoryView: View {
                 }
 
                 ForEach(VibePalette.moodOrder, id: \.self) { mood in
-                    let count = store.historyEntries.filter { $0.isByMe && $0.parsedEmotion == mood }.count
+                    let count = summary.moodCounts[mood] ?? 0
                     if count > 0 || moodFilter == mood {
                         historyFilterPill(
                             title: count > 0 ? "\(mood.label) \(count)" : mood.label,
@@ -4343,8 +4518,8 @@ private struct HistoryView: View {
                     }
                 }
 
-                if hasAnyNotMeEntries || onlyNotMe {
-                    let notMeCount = store.historyEntries.filter { !$0.isByMe }.count
+                if summary.notMeCount > 0 || onlyNotMe {
+                    let notMeCount = summary.notMeCount
                     historyFilterPill(
                         title: notMeCount > 0 ? "Not me \(notMeCount)" : "Not me",
                         dotColor: Palette.accent,
@@ -4516,6 +4691,7 @@ private struct HistoryDaySectionHeader: View {
                         versionDirectory: manifest != nil ? LocalImageGenerator.homeCoversDirectory : nil,
                         versionCountUnit: "words",
                         showRegenerateButton: false,
+                        isLandscape: true,
                         onSelectVersion: { entry in
                             selectedVersion = entry.version
                         }

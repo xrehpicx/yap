@@ -129,6 +129,83 @@ enum VibePalette {
     }
 }
 
+// MARK: - Inline Vibes Layout Switcher Popover
+
+/// Compact inline popover listing all 7 `VibeLayoutStyle` layouts with live instant switching.
+/// Bound to `@AppStorage(VibeLayoutStyle.storageKey)` and mirrored into `AppStore` so Settings stays in sync.
+struct VibeLayoutSwitcherPopover: View {
+    let selection: VibeLayoutStyle
+    let onSelect: (VibeLayoutStyle) -> Void
+    @AppStorage(VibeLayoutStyle.storageKey) private var storedStyleRaw: String = VibeLayoutStyle.almanac.rawValue
+    @Environment(\.colorScheme) private var scheme
+    @State private var hoveredStyle: VibeLayoutStyle? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Vibes layout")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("7 styles")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
+
+            Rectangle()
+                .fill(VibePalette.hairline(scheme))
+                .frame(height: 0.5)
+
+            VStack(spacing: 1.5) {
+                ForEach(VibeLayoutStyle.allCases) { style in
+                    let isSelected = selection == style
+                    let isHovered = hoveredStyle == style
+                    Button {
+                        storedStyleRaw = style.rawValue
+                        onSelect(style)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Palette.accent)
+                                .frame(width: 12)
+                                .opacity(isSelected ? 1 : 0)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(style.title)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                Text(style.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.10)
+                                        : (isHovered ? Color.primary.opacity(scheme == .dark ? 0.07 : 0.05) : .clear)
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveredStyle = $0 ? style : (hoveredStyle == style ? nil : hoveredStyle) }
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 262)
+        .background(VibePalette.popoverSurface(scheme))
+    }
+}
+
 // MARK: - Settings Layout Picker
 
 struct VibeLayoutStylePicker: View {
