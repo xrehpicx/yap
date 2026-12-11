@@ -142,7 +142,80 @@ final class SyncPolishMemo: @unchecked Sendable {
 /// - Assigns monotonic `requestSeq` per take so `yap-mlx`'s `GPUScheduler` preempts stale
 ///   speculative work immediately when speech resumes or key-up arrives with `.final` priority.
 /// - Feeds each take's latest polished output back as `draftHint` for prompt-lookup speculation.
+/// One unit of `Dictation.finalizeDetailed` work, so tests can inject a slow/fast finalizer.
+struct PolishWork: Sendable {
+    let raw: String
+    let context: TakePolishContext
+    let screen: ScreenVocabulary?
+    let acoustic: [String: Float]
+    /// `false` = deterministic formatting only (the key-up fallback).
+    let localPolish: Bool
+    let priority: String?
+    let group: String?
+    let seq: Int?
+    let draftHint: String?
+}
+
+/// Outcome of a deadline-bounded key-up resolve.
+enum KeyUpPolishResolution: Sendable {
+    /// Polish (or deterministic formatting when polish is off) was ready within the deadline.
+    case ready(SyncPolishMemo.Entry)
+    /// Polish missed the deadline: deliver the deterministic `fallback` now; `late` completes with
+    /// the polished output so the caller may patch it in if the field is provably untouched.
+    case deadlineFallback(fallback: SyncPolishMemo.Entry, late: Task<SyncPolishMemo.Entry, Never>)
+
+    var deliveredEntry: SyncPolishMemo.Entry {
+        switch self {
+        case .ready(let entry): return entry
+        case .deadlineFallback(let fallback, _): return fallback
+        }
+    }
+}
+
+/// Resumes a continuation exactly once from whichever racer finishes first.
+private final class FirstResumeBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
+
 actor SpeculativePolisher {
+    typealias Finalizer = @Sendable (PolishWork) async -> Dictation.Output
+
+    /// Key-up budget for a polish that is not already memoized. Past this, deterministic
+    /// formatting ships immediately (~0 ms extra) instead of blocking paste for 260–500 ms.
+    static let keyUpPolishDeadlineMs = 30
+
+    static let liveFinalizer: Finalizer = { work in
+        await Dictation.finalizeDetailed(
+            from: work.raw,
+            format: work.context.format,
+            localPolish: work.localPolish,
+            screen: work.screen,
+            bundleIdentifier: work.context.bundleIdentifier,
+            inlineCode: work.context.inlineCode,
+            learned: work.context.learned,
+            acoustic: work.acoustic,
+            itn: work.context.enableITN,
+            voiceCommands: work.context.voiceCommands,
+            llmPriority: work.priority,
+            llmGroup: work.group,
+            llmSeq: work.seq,
+            llmDraftHint: work.draftHint)
+    }
+
+    private let finalizer: Finalizer
     private let syncMemo = SyncPolishMemo()
     private var activeTakeID: UInt64 = 0
     private var seqByTake: [UInt64: Int] = [:]
@@ -151,6 +224,10 @@ actor SpeculativePolisher {
     private var lastDraftByTake: [UInt64: String] = [:]
     private var lastWarmAt: TimeInterval = 0
     private var lastWarmWords: Int = 0
+
+    init(finalizer: @escaping Finalizer = SpeculativePolisher.liveFinalizer) {
+        self.finalizer = finalizer
+    }
 
     /// Synchronous, lock-only memo lookup for the 0 ms key-up critical path.
     nonisolated func cachedResult(for key: PolishRequestKey) -> SyncPolishMemo.Entry? {
@@ -251,6 +328,72 @@ actor SpeculativePolisher {
         return await task.value
     }
 
+    /// Key-up resolve with a hard deadline (P0 latency guard).
+    ///
+    /// - Memoized polish → `.ready` in 0 ms.
+    /// - Polish off → deterministic formatting, `.ready` (no LLM, nothing to wait for).
+    /// - Otherwise joins/starts the `.final` polish and races it against `deadlineMs`. When the
+    ///   polish misses, returns `.deadlineFallback` with the deterministic formatting (computed in
+    ///   parallel from the start) and the still-running polish task for an optional late patch.
+    func resolveFinalWithDeadline(
+        key: PolishRequestKey,
+        acoustic: [String: Float] = [:],
+        context: TakePolishContext,
+        screen: ScreenVocabulary?,
+        deadlineMs: Int = SpeculativePolisher.keyUpPolishDeadlineMs
+    ) async -> KeyUpPolishResolution {
+        if let cached = syncMemo.get(key) {
+            return .ready(cached)
+        }
+        guard context.localPolish else {
+            return .ready(await resolveFinal(key: key, acoustic: acoustic, context: context, screen: screen))
+        }
+
+        let polishTask: Task<SyncPolishMemo.Entry, Never>
+        if let existing = inFlight[key] {
+            polishTask = existing
+        } else {
+            cancelOtherSpeculativeTasks(keeping: key)
+            polishTask = ensureTask(key: key, acoustic: acoustic, context: context, screen: screen, priority: "final")
+        }
+
+        let finalizer = self.finalizer
+        let deterministicTask = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let output = await finalizer(PolishWork(
+                raw: key.raw, context: context, screen: screen, acoustic: acoustic,
+                localPolish: false, priority: nil, group: nil, seq: nil, draftHint: nil))
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
+            return SyncPolishMemo.Entry(output: output, elapsedMs: elapsedMs)
+        }
+
+        if let polished = await Self.value(of: polishTask, within: max(0, deadlineMs)) {
+            deterministicTask.cancel()
+            return .ready(polished)
+        }
+        let fallback = await deterministicTask.value
+        // Polish may have landed while deterministic formatting finished; prefer it if so.
+        if let cached = syncMemo.get(key) {
+            return .ready(cached)
+        }
+        return .deadlineFallback(fallback: fallback, late: polishTask)
+    }
+
+    /// Awaits `task` for at most `milliseconds`, returning `nil` on timeout without cancelling it.
+    nonisolated static func value<T: Sendable>(of task: Task<T, Never>, within milliseconds: Int) async -> T? {
+        await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
+            let box = FirstResumeBox<T?>(cont)
+            Task.detached(priority: .userInitiated) {
+                box.resume(await task.value)
+            }
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(
+                deadline: .now() + .milliseconds(milliseconds)
+            ) {
+                box.resume(nil)
+            }
+        }
+    }
+
     private func cancelOtherSpeculativeTasks(keeping key: PolishRequestKey) {
         for (otherKey, task) in inFlight where otherKey != key {
             task.cancel()
@@ -273,24 +416,14 @@ actor SpeculativePolisher {
         let group = "take-\(key.takeID)"
         let draftHint = lastDraftByTake[key.takeID]
         let memo = syncMemo
+        let finalizer = self.finalizer
 
         let task = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
             let t0 = CFAbsoluteTimeGetCurrent()
-            let output = await Dictation.finalizeDetailed(
-                from: key.raw,
-                format: context.format,
-                localPolish: context.localPolish,
-                screen: screen,
-                bundleIdentifier: context.bundleIdentifier,
-                inlineCode: context.inlineCode,
-                learned: context.learned,
-                acoustic: acoustic,
-                itn: context.enableITN,
-                voiceCommands: context.voiceCommands,
-                llmPriority: priority,
-                llmGroup: group,
-                llmSeq: nextSeq,
-                llmDraftHint: draftHint)
+            let output = await finalizer(PolishWork(
+                raw: key.raw, context: context, screen: screen, acoustic: acoustic,
+                localPolish: context.localPolish, priority: priority, group: group,
+                seq: nextSeq, draftHint: draftHint))
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
             let entry = SyncPolishMemo.Entry(output: output, elapsedMs: elapsedMs)
             if !Task.isCancelled {
@@ -308,5 +441,42 @@ actor SpeculativePolisher {
         if !cancelled, key.takeID == activeTakeID, !output.text.isEmpty {
             lastDraftByTake[key.takeID] = output.text
         }
+    }
+}
+
+/// Decides whether a polish that missed the key-up deadline may be patched into the field
+/// after the deterministic text already landed. Conservative by design: any doubt → skip.
+enum LatePolishPatcher {
+    enum Decision: Equatable {
+        case apply(KeyUpPatch)
+        case skip(String)
+    }
+
+    /// - Parameters:
+    ///   - delivered: exact text that was inserted (paste text incl. any trailing space).
+    ///   - polished: the late polish resolved through the same delivery payload rules.
+    ///   - fieldTextBeforeCaret: AX text immediately before the caret, `nil` if unreadable.
+    ///   - selectionLength: AX selected range length (a non-empty selection means the user acted).
+    static func decide(
+        delivered: String,
+        polished: String,
+        sameTake: Bool,
+        sameFocus: Bool,
+        postActionRan: Bool,
+        fieldTextBeforeCaret: String?,
+        selectionLength: Int
+    ) -> Decision {
+        guard sameTake else { return .skip("new take started") }
+        guard !postActionRan else { return .skip("post-paste action ran") }
+        guard sameFocus else { return .skip("focus moved") }
+        guard !delivered.isEmpty, !polished.isEmpty else { return .skip("empty text") }
+        guard delivered != polished else { return .skip("polish unchanged") }
+        guard let before = fieldTextBeforeCaret else { return .skip("field unreadable") }
+        guard selectionLength == 0 else { return .skip("selection active") }
+        guard before.hasSuffix(delivered) else { return .skip("field edited or caret moved") }
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: delivered, finalText: polished)
+        guard !patch.preservedEarlyParagraph else { return .skip("diff too large") }
+        guard patch.backspaceCount > 0 || !patch.textToInsert.isEmpty else { return .skip("no-op patch") }
+        return .apply(patch)
     }
 }

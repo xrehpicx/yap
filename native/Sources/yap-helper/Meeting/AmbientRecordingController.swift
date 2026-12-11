@@ -356,6 +356,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     // Out-of-process warm-TTL off-ANE worker (guarded by `workerLock`; requests by `requestLock`).
     private var workerProcess: Process?
+    private var workerStderr: FileHandle?
     private var workerStdin: FileHandle?
     private var workerStdout: FileHandle?
     /// Bumped on every termination so an in-flight request can tell "killed on purpose"
@@ -471,7 +472,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     ) {
         self.hardwareEnabled = hardwareEnabled
         self.finalizeQueueOverride = finalizeQueue
-        self.storage = storage
+        self.storage = Self.testSafeStorage(storage)
         self.mutedPeerRegistry = mutedPeerRegistry
         self.ioQueue = DispatchQueue(label: "yap.ambient.audio-io", qos: .utility)
         workQueue.setSpecific(key: Self.workQueueKey, value: 1)
@@ -486,6 +487,26 @@ final class AmbientRecordingController: @unchecked Sendable {
             let cb = self.onMutedPeersChanged
             DispatchQueue.main.async { cb?(names) }
         }
+    }
+
+    /// Under XCTest, any storage location inside the real Yap support folder is redirected to a
+    /// fresh temp sandbox so a test can never sweep, rewrite or create real Meetings / cues / loops.
+    static func testSafeStorage(_ storage: Storage, underTest: Bool = TestDataGuard.isRunningUnderXCTest) -> Storage {
+        guard underTest else { return storage }
+        let touchesReal = [storage.meetingsRoot, storage.cuesURL, storage.loopsURL]
+            .contains { TestDataGuard.refusesToTouch($0, underTest: true) }
+        guard touchesReal else { return storage }
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-ambient-test-sandbox-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        Log.info("ambient: XCTest storage redirected away from the real support folder → \(sandbox.path)")
+        return Storage(
+            meetingsRoot: TestDataGuard.refusesToTouch(storage.meetingsRoot, underTest: true)
+                ? sandbox.appendingPathComponent("Meetings", isDirectory: true) : storage.meetingsRoot,
+            cuesURL: TestDataGuard.refusesToTouch(storage.cuesURL, underTest: true)
+                ? sandbox.appendingPathComponent("cues.json") : storage.cuesURL,
+            loopsURL: TestDataGuard.refusesToTouch(storage.loopsURL, underTest: true)
+                ? sandbox.appendingPathComponent("loops.json") : storage.loopsURL)
     }
 
     deinit {
@@ -544,10 +565,28 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// App quit / deinit: stops everything, including the finalizer worker.
     func stop() {
+        var closing: [(ep: EpisodeState, plan: PersistPlan?)] = []
         workQueue.sync { [self] in
             isEnabled = false
             stopLocked(flushOpenEpisode: true, terminateWorkerImmediately: true)
+            closing = takeEpisodesForShutdownLocked()
         }
+        guard !closing.isEmpty else { return }
+        // Outside workQueue: ioQueue may call back into workQueue, never the other way round.
+        let done = DispatchSemaphore(value: 0)
+        ioQueue.async { [self] in
+            for (ep, plan) in closing {
+                if let plan, ep.io.materialized, !isForgottenFromIO(ep.token),
+                   FileManager.default.fileExists(atPath: plan.dir.path)
+                {
+                    persistMergedIO(plan, io: ep.io)
+                    Log.info("ambient: episode \(ep.sessionId ?? "?") flushed at quit")
+                }
+                releaseEpisodeIO(ep)
+            }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + Self.shutdownFlushTimeoutSeconds)
     }
 
     /// One-time launch maintenance (background): repairs legacy ambient transcript clocks and
@@ -558,10 +597,26 @@ final class AmbientRecordingController: @unchecked Sendable {
             didRunLaunchMaintenance = true
             let root = storage.meetingsRoot
             let sweepWorkers = hardwareEnabled
-            ioQueue.async {
+            ioQueue.async { [self] in
                 if sweepWorkers { Self.sweepOrphanedFinalizeWorkers() }
                 AmbientLegacyClockRepair.repairAll(root: root)
-                AmbientEpisodeArchiver.sweepOrphanedSpools(root: root)
+                sweepAndRecoverInterruptedEpisodesIO(root: root)
+            }
+        }
+    }
+
+    /// ioQueue: crash sweep + completion of half-finished episodes. Each recovered episode gets
+    /// the same close-time callbacks as a live close (final LLM title upgrade when its title is
+    /// still `.early` / default, `ambient.episode_finalized`, and a UI refresh).
+    private func sweepAndRecoverInterruptedEpisodesIO(root: URL) {
+        let titleCb = onEpisodeClosedForTitle
+        let updatedCb = onEpisodeUpdated
+        AmbientEpisodeArchiver.sweepOrphanedSpools(root: root) { doc in
+            let dir = root.appendingPathComponent(doc.id, isDirectory: true)
+            let notes = MeetingStore.loadNotes(in: dir)
+            DispatchQueue.main.async {
+                if doc.titleSource != .user && doc.titleSource != .final { titleCb?(doc, notes) }
+                updatedCb?(doc.id)
             }
         }
     }
@@ -685,9 +740,12 @@ final class AmbientRecordingController: @unchecked Sendable {
         enrollVoiceprint: Bool = true,
         completion: ((MeetingTranscriptDocument?) -> Void)? = nil
     ) {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         workQueue.async { [self] in
             let root = storage.meetingsRoot
+            // Typed "hitesh" resolves to the enrolled "Hitesh" (one person, one casing).
+            let clean = typed.isEmpty ? typed : SpeakerVoiceprintStore.canonicalName(
+                for: typed, enrolled: SpeakerVoiceprintStore.load(root: root).map(\.name))
             guard !clean.isEmpty else {
                 DispatchQueue.main.async { completion?(nil) }
                 return
@@ -1499,7 +1557,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     private func startLocked() {
         // Crash sweep: rebuild audio for any unlocked ambient episode with a leftover spool.
         let root = storage.meetingsRoot
-        ioQueue.async { AmbientEpisodeArchiver.sweepOrphanedSpools(root: root) }
+        ioQueue.async { [self] in sweepAndRecoverInterruptedEpisodesIO(root: root) }
         guard hardwareEnabled else {
             publishSnapshotLocked()
             return
@@ -2372,6 +2430,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// workQueue: folds Voice ID duplicates into the speaker that already holds the name.
     private func applyVoiceIdMergesLocked(_ token: UUID, merges: [(drop: String, keep: String)]) -> PersistPlan? {
         guard !isForgotten(token), let ep = episodes[token] else { return nil }
+        return applyVoiceIdMergesLocked(to: ep, merges: merges)
+    }
+
+    /// workQueue: same as above for an episode already removed from `episodes` (closing).
+    private func applyVoiceIdMergesLocked(to ep: EpisodeState, merges: [(drop: String, keep: String)]) -> PersistPlan? {
+        guard !isForgotten(ep.token) else { return nil }
         var applied: [(drop: String, keep: String)] = []
         for (drop, keep) in merges where ep.stitcher.mergeSpeaker(drop: drop, into: keep) {
             Log.info("ambient: Voice ID merged \(drop) into \(keep) (same enrolled voice)")
@@ -2667,9 +2731,15 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         let enrolled = SpeakerVoiceprintStore.load(root: storage.meetingsRoot)
         var embs: [String: [Float]] = [:]
-        for spk in doc.speakers where !spk.isYou {
-            if let e = spk.embedding, !e.isEmpty { embs[spk.id] = e }
+        // Every speaker's voice, You included: duplicate checks must compare You clusters too.
+        var allEmbs: [String: [Float]] = [:]
+        for spk in doc.speakers {
+            guard let e = spk.embedding, !e.isEmpty else { continue }
+            allEmbs[spk.id] = e
+            if !spk.isYou { embs[spk.id] = e }
         }
+        let speakingSeconds = Dictionary(
+            doc.speakers.map { ($0.id, $0.totalSpeakingSeconds) }, uniquingKeysWith: { a, _ in a })
         // Guessable: no name yet, or a name that is itself still a guess.
         let guessable = embs.filter { id, _ in
             !unknown.contains(id) && (renames[id] == nil || suggestions[id] != nil)
@@ -2689,10 +2759,25 @@ final class AmbientRecordingController: @unchecked Sendable {
             voiceIdMerges = Self.duplicateVoiceIdMerges(
                 claimedDuplicates: matches.claimedDuplicates,
                 confirmedHolders: confirmedHolders,
-                embeddings: embs,
+                embeddings: allEmbs,
                 segments: doc.segments,
-                speakingSeconds: Dictionary(
-                    doc.speakers.map { ($0.id, $0.totalSpeakingSeconds) }, uniquingKeysWith: { a, _ in a }))
+                speakingSeconds: speakingSeconds)
+            // A repeated `?` guess naming someone already confirmed here (`Raj ?` at 75–83 % while
+            // `Raj` is confirmed) is that same person split in two.
+            var holders = confirmedHolders
+            let selfNames = enrolled.filter { $0.isSelf == true }.map(\.name)
+            if let selfName = selfNames.first {
+                for id in selfIds where presentIds.contains(id) && holders[id] == nil && !unknown.contains(id) {
+                    holders[id] = selfName
+                }
+            }
+            voiceIdMerges += AmbientSpeakerCleanup.guessedDuplicateMerges(
+                guesses: matches.unsure.filter { guessable[$0.key] != nil },
+                confirmedHolders: holders,
+                embeddings: allEmbs,
+                segments: doc.segments,
+                speakingSeconds: speakingSeconds,
+                excluding: Set(voiceIdMerges.map(\.drop)))
             let confident = MeetingTranscriptDocument.applyMatches(
                 matches,
                 guessed: Set(guessable.keys),
@@ -2706,6 +2791,14 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
             }
         }
+        // Two clusters both confirmed as You are one person (e.g. `SPEAKER_00` + `SPEAKER_32`).
+        let alreadyDropped = Set(voiceIdMerges.map(\.drop))
+        voiceIdMerges += AmbientSpeakerCleanup.duplicateSelfMerges(
+            selfIds: selfIds.intersection(Set(doc.speakers.map(\.id))),
+            embeddings: allEmbs,
+            segments: doc.segments,
+            speakingSeconds: speakingSeconds,
+            excluding: alreadyDropped)
         let present = Set(doc.speakers.map(\.id))
         doc.speakerRenames = renames.filter { present.contains($0.key) }
         doc.speakerSuggestions = suggestions.filter { present.contains($0.key) && doc.speakerRenames[$0.key] != nil }
@@ -3008,19 +3101,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             ioQueue.async { [self] in releaseEpisodeIO(ep) }
             return
         }
-        let before = ep.stitcher.mergeLog.count
-        ep.stitcher.retroactiveConsolidate()
-        let merges = Array(ep.stitcher.mergeLog[before...])
-        for (drop, keep) in merges {
-            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
-                ep.speakerRenames[keep] = r
-            }
-            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
-            // An "unknown" speaker folded into another one follows it unless that one is named.
-            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
-                ep.unknownSpeakerIds.insert(keep)
-            }
-        }
+        let merges = consolidateForCloseLocked(ep)
         guard let plan = persistPlanLocked(ep, merges: merges), let sid = ep.sessionId else {
             ioQueue.async { [self] in releaseEpisodeIO(ep) }
             return
@@ -3038,7 +3119,15 @@ final class AmbientRecordingController: @unchecked Sendable {
                 releaseEpisodeIO(ep)
                 return
             }
-            let doc = persistMergedIO(plan, io: io).doc
+            var persisted = persistMergedIO(plan, io: io)
+            // Same You / `?`-guess duplicate cleanup as live commits, applied before the final write.
+            if !persisted.voiceIdMerges.isEmpty {
+                let pending = persisted.voiceIdMerges
+                if let followUp = workQueue.sync(execute: { applyVoiceIdMergesLocked(to: ep, merges: pending) }) {
+                    persisted = persistMergedIO(followUp, io: io)
+                }
+            }
+            let doc = persisted.doc
             io.spool?.close()
             let waveform = io.spool?.waveformCache()
             if io.spool != nil {
@@ -3058,6 +3147,55 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
     }
+
+    /// workQueue: episode-close speaker consolidation (retroactive merges + `< 4 s` orphan folds),
+    /// carrying renames / You / unknown decisions onto the surviving speaker. Returns the merges.
+    private func consolidateForCloseLocked(_ ep: EpisodeState) -> [(drop: String, keep: String)] {
+        let before = ep.stitcher.mergeLog.count
+        ep.stitcher.retroactiveConsolidate()
+        // `< 4 s` embedding-less orphans fold into their unambiguous neighbor within 5 s.
+        ep.stitcher.foldShortEmbeddinglessOrphans(
+            protectedIds: Set(ep.speakerRenames.keys).union(ep.unknownSpeakerIds).union(ep.selfSpeakerIds))
+        let merges = Array(ep.stitcher.mergeLog[before...])
+        for (drop, keep) in merges {
+            if let r = ep.speakerRenames.removeValue(forKey: drop), ep.speakerRenames[keep] == nil {
+                ep.speakerRenames[keep] = r
+            }
+            if ep.selfSpeakerIds.remove(drop) != nil { ep.selfSpeakerIds.insert(keep) }
+            // An "unknown" speaker folded into another one follows it unless that one is named.
+            if ep.unknownSpeakerIds.remove(drop) != nil, ep.speakerRenames[keep] == nil {
+                ep.unknownSpeakerIds.insert(keep)
+            }
+        }
+        return merges
+    }
+
+    /// workQueue (app quit): closes every episode that can no longer drain (the worker was just
+    /// terminated) so an update restart never leaves a locked, half-finished episode behind.
+    /// Returns what `ioQueue` must persist and release; the spool is left for the next launch's
+    /// crash sweep to archive (AAC encoding is too slow for quit).
+    private func takeEpisodesForShutdownLocked() -> [(ep: EpisodeState, plan: PersistPlan?)] {
+        if let ep = activeEpisode {
+            ep.closed = true
+            ep.closedAt = Date()
+            activeEpisode = nil
+            activeEpisodeIndex = nil
+        }
+        var out: [(ep: EpisodeState, plan: PersistPlan?)] = []
+        for (token, ep) in episodes.sorted(by: { $0.value.createdAt < $1.value.createdAt }) {
+            episodes.removeValue(forKey: token)
+            guard ep.sessionId != nil, ep.dir != nil, !isForgotten(token) else {
+                out.append((ep, nil))
+                continue
+            }
+            let merges = consolidateForCloseLocked(ep)
+            out.append((ep, persistPlanLocked(ep, merges: merges)))
+        }
+        return out
+    }
+
+    /// Max time quit waits for the final episode writes before letting the app exit.
+    static let shutdownFlushTimeoutSeconds: Double = 2.0
 
     // MARK: - Warm-TTL Out-of-Process Worker Client
 
@@ -3155,12 +3293,13 @@ final class AmbientRecordingController: @unchecked Sendable {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        errPipe.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        PipeDrain.install(on: errPipe.fileHandleForReading)
         do {
             try proc.run()
             workerProcess = proc
             workerStdin = inPipe.fileHandleForWriting
             workerStdout = outPipe.fileHandleForReading
+            workerStderr = errPipe.fileHandleForReading
             workerSuspended = false
             if isDictationOrTTSActive { suspendWorkerLocked() }
             return true
@@ -3177,7 +3316,10 @@ final class AmbientRecordingController: @unchecked Sendable {
         workerSuspended = false
         try? workerStdin?.close()
         workerStdin = nil
+        PipeDrain.detach(workerStdout)
         workerStdout = nil
+        PipeDrain.detach(workerStderr)
+        workerStderr = nil
         workerProcess = nil
         workerGeneration += 1
     }

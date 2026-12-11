@@ -74,6 +74,18 @@ final class AmbientTimelineTests: XCTestCase {
         )
     }
 
+    /// Every controller in these tests gets its own temp Meetings / cues / loops, never the real ones.
+    private func isolatedStorage() -> AmbientRecordingController.Storage {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-timeline-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return AmbientRecordingController.Storage(
+            meetingsRoot: root.appendingPathComponent("Meetings", isDirectory: true),
+            cuesURL: root.appendingPathComponent("cues.json"),
+            loopsURL: root.appendingPathComponent("loops.json"))
+    }
+
     private func tempURL(_ name: String) -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("yap-\(name)-\(UUID().uuidString.prefix(8)).json")
@@ -82,7 +94,8 @@ final class AmbientTimelineTests: XCTestCase {
     // MARK: 1. Graceful stop finalization
 
     func testToggleOffFinalizesQueuedSlicesBeforeTerminatingWorker() {
-        let controller = AmbientRecordingController(hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated))
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: isolatedStorage())
         let release = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var events: [String] = []
@@ -127,7 +140,8 @@ final class AmbientTimelineTests: XCTestCase {
     }
 
     func testFinalizeFailureIsSurfacedInSnapshot() {
-        let controller = AmbientRecordingController(hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated))
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: isolatedStorage())
         controller.sliceFinalizerOverride = { _ in .failed("worker crashed") }
         controller.applyConfig(ambientConfig(enabled: true))
         waitUntil(timeout: 10, "enabled") { controller.snapshot.isEnabled }

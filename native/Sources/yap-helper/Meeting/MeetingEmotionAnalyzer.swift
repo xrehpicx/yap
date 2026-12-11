@@ -66,6 +66,9 @@ enum MeetingEmotionTagger {
     static let minExpressiveProbability: Float = 0.45
     /// Lower expressive threshold for solo dictations to account for calm-dictation register bias.
     static let minDictationExpressiveProbability: Float = 0.35
+    /// Dictations are mostly short neutral commands; a negative mood (`sad`, `angry`) on one needs
+    /// at least this share before it is shown (a calm "open the settings" read `sad` at 0.47).
+    static let minDictationNegativeProbability: Float = 0.58
     /// When expressive moods jointly dominate neutral and the top expressive mood beats neutral,
     /// pick that expressive mood instead of mislabeling the clip as Calm.
     static let minCombinedExpressiveProbability: Float = 0.55
@@ -92,11 +95,18 @@ enum MeetingEmotionTagger {
             .max { a, b in a.value == b.value ? a.key.rawValue > b.key.rawValue : a.value < b.value }
         if let expressive {
             let conditional = expressive.value / mapped
-            if conditional >= threshold {
-                return Tag(emotion: expressive.key, score: min(1, conditional))
-            }
-            if expressiveTotal / mapped >= minCombinedExpressiveProbability && expressive.value > neutralMass {
-                return Tag(emotion: expressive.key, score: min(1, conditional))
+            let isNegative = expressive.key == .sad || expressive.key == .angry
+            // A weak negative read on a dictation falls through to the Calm check instead of
+            // labelling a plain command as sad.
+            let belowDictationFloor = context == .dictation && isNegative
+                && conditional < minDictationNegativeProbability
+            if !belowDictationFloor {
+                if conditional >= threshold {
+                    return Tag(emotion: expressive.key, score: min(1, conditional))
+                }
+                if expressiveTotal / mapped >= minCombinedExpressiveProbability && expressive.value > neutralMass {
+                    return Tag(emotion: expressive.key, score: min(1, conditional))
+                }
             }
         }
         let calm = neutralMass / mapped

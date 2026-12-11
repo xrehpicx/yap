@@ -498,9 +498,7 @@ final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
                 proc.standardError = errPipe
 
                 // Drain stderr continuously to prevent pipe deadlock on long meetings.
-                errPipe.fileHandleForReading.readabilityHandler = { handle in
-                    _ = handle.availableData
-                }
+                PipeDrain.install(on: errPipe.fileHandleForReading)
 
                 do {
                     try proc.run()

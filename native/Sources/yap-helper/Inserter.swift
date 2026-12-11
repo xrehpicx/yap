@@ -493,6 +493,26 @@ enum Inserter {
         LiveTypingFocusProof.evaluate(liveTypingFocusSignals(for: snapshot, config: config))
     }
 
+    /// Text immediately before the caret in the currently focused element plus the selection
+    /// length, or `nil` when unreadable (no AX trust, secure field, no value/selection range).
+    /// Safe to call off the main thread; used only after delivery (never on the key-up path).
+    static func readTextBeforeCaret() -> (text: String, selectionLength: Int)? {
+        guard AXIsProcessTrusted(), let element = focusedElement() else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        if let role = stringAttribute(element, kAXRoleAttribute), role == "AXSecureTextField" { return nil }
+        if let subrole = stringAttribute(element, kAXSubroleAttribute), subrole == "AXSecureTextField" { return nil }
+        guard let value = stringAttribute(element, kAXValueAttribute) else { return nil }
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID()
+        else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range) else { return nil }
+        let ns = value as NSString
+        guard range.location >= 0, range.location <= ns.length else { return nil }
+        return (ns.substring(to: range.location), max(0, range.length))
+    }
+
     private static func focusedElement() -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
         // Do not let a hung app hold up the paste.

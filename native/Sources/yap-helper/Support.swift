@@ -69,6 +69,54 @@ enum SystemChecks {
     static var isFnKeyFree: Bool { fnKeyUsageType == 0 }
 }
 
+/// Hard safety net: while running under XCTest, nothing may read-modify-write the user's real
+/// `~/Library/Application Support/yap` data (a test once swept and rewrote real Meetings).
+enum TestDataGuard {
+    /// True inside an XCTest host (`XCTestConfigurationFilePath` is set by Xcode / `xctest`;
+    /// `swift test` may not set it, so a loaded `XCTestCase` class counts too).
+    static let isRunningUnderXCTest: Bool =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+
+    /// True when `url` is the real Yap support directory or anything inside it.
+    static func isInsideRealSupportDirectory(_ url: URL) -> Bool {
+        let support = Paths.support.standardizedFileURL.resolvingSymlinksInPath().path
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path == support || path.hasPrefix(support + "/")
+    }
+
+    /// Whether maintenance (crash sweep, clock repair, recovery) must refuse to touch `url`.
+    static func refusesToTouch(_ url: URL, underTest: Bool = isRunningUnderXCTest) -> Bool {
+        underTest && isInsideRealSupportDirectory(url)
+    }
+}
+
+/// Pipe drains that can never spin on EOF.
+///
+/// A `FileHandle.readabilityHandler` that keeps reading `availableData` after the writer
+/// closes is re-invoked forever with empty data, pinning a `com.apple.NSFileHandle.fd_monitoring`
+/// thread at 100% CPU. Every drain installed through here self-detaches on EOF, and
+/// `detach(_:)` lets owners clear the handler deterministically when they tear the child down.
+enum PipeDrain {
+    /// Installs a handler on `handle` that forwards non-empty chunks to `onData` (or discards
+    /// them) and removes itself the moment EOF (empty `availableData`) is observed.
+    static func install(on handle: FileHandle, onData: ((Data) -> Void)? = nil) {
+        handle.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            onData?(data)
+        }
+    }
+
+    /// Clears any readability handler on `handle`. Safe to call repeatedly or with `nil`.
+    static func detach(_ handle: FileHandle?) {
+        handle?.readabilityHandler = nil
+    }
+}
+
 enum Log {
     private static let queue = DispatchQueue(label: "yap.log")
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024

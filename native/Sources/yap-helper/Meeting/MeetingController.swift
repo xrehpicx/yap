@@ -373,9 +373,13 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
+    private var stderrHandle: FileHandle?
     private var isClosed = false
     private var isSuspended = false
     private var sessionInitialized = false
+    /// Test seam: overrides the worker executable/arguments (production launches
+    /// `yap-helper meeting-preview`).
+    var launchOverrideForTesting: (executable: String, arguments: [String])?
     private var sessionCaptureMode: MeetingCaptureMode = .dualChannel
     private var sessionLocalDisplayName: String = "You"
 
@@ -522,6 +526,18 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Test seam: launches the worker without sending any request.
+    func launchForTesting() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return launchLocked()
+    }
+
+    /// Test seam: the live stderr handle (nil once terminated).
+    var stderrHandleForTesting: FileHandle? {
+        lock.lock(); defer { lock.unlock() }
+        return stderrHandle
+    }
+
     private func sendInitLocked() -> Bool {
         struct InitReq: Encodable {
             let op: String
@@ -567,10 +583,11 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     }
 
     private func launchLocked() -> Bool {
-        let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let executable = launchOverrideForTesting?.executable
+            ?? Bundle.main.executablePath ?? CommandLine.arguments[0]
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = ["meeting-preview"]
+        proc.arguments = launchOverrideForTesting?.arguments ?? ["meeting-preview"]
         proc.qualityOfService = .utility
 
         let inPipe = Pipe()
@@ -580,20 +597,21 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        // Drain stderr so the worker can never block on pipe backpressure.
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
-        }
+        // Drain stderr so the worker can never block on pipe backpressure. The drain
+        // self-detaches on EOF; previously it re-fired forever on the closed pipe and pinned
+        // an fd_monitoring thread at 100% CPU after every meeting.
+        PipeDrain.install(on: errPipe.fileHandleForReading)
 
         do {
             try proc.run()
             self.process = proc
             self.stdinHandle = inPipe.fileHandleForWriting
             self.stdoutHandle = outPipe.fileHandleForReading
+            self.stderrHandle = errPipe.fileHandleForReading
             self.isSuspended = false
             return true
         } catch {
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            PipeDrain.detach(errPipe.fileHandleForReading)
             Log.info("meeting-preview: failed to launch worker: \(error.localizedDescription)")
             return false
         }
@@ -602,7 +620,10 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     private func terminateLocked() {
         try? stdinHandle?.close()
         stdinHandle = nil
+        PipeDrain.detach(stdoutHandle)
         stdoutHandle = nil
+        PipeDrain.detach(stderrHandle)
+        stderrHandle = nil
         if let proc = process {
             if isSuspended && proc.isRunning {
                 _ = kill(proc.processIdentifier, SIGCONT)
@@ -867,9 +888,8 @@ final class MeetingController: @unchecked Sendable {
         proc.standardError = errPipe
         activeSetupProcess = proc
 
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
+        PipeDrain.install(on: errPipe.fileHandleForReading) { [weak self] data in
+            guard let line = String(data: data, encoding: .utf8) else { return }
             let trimmed = line.split(separator: "\n").last.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard let range = trimmed.range(of: "meeting-setup: ") else { return }
             let msg = String(trimmed[range.upperBound...])
@@ -1550,9 +1570,7 @@ final class MeetingController: @unchecked Sendable {
         }
 
         // Stream progress lines from stderr into statusMessage (also prevents stderr pipe deadlock).
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
+        PipeDrain.install(on: errPipe.fileHandleForReading) { data in
             for line in lineAcc.append(data) {
                 handleStderrLine(line)
             }

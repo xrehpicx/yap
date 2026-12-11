@@ -21,6 +21,7 @@ enum Formatter {
         text = sentenceRestarts(text)
         text = prefixRepairs(text)
         text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        text = commaStutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
         text = cleanDoubleTo(text)
         // Resolve cued/inline/trailing self-corrections BEFORE fillerWords (which strips trailing ", I mean")
         // and BEFORE full-sentence retraction cues wipe S1 when only a single slot was corrected.
@@ -260,6 +261,12 @@ enum Formatter {
 
     private static let stutters = regex(
         #"\b(?!had\b|that\b|very\b|bye\b|ha\b|no\b|yes\b|so\b|really\b|to\b|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b|thirteen\b|fourteen\b|fifteen\b|sixteen\b|seventeen\b|eighteen\b|nineteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|seventy\b|eighty\b|ninety\b)([a-z]{2,16}|i|a|i'm|it's)(?:\s+\1)+\b"#)
+
+    /// Comma-split stutters Parakeet punctuates as a pause (`"Write, write the tests"` →
+    /// `"Write the tests"`). Only when the clause continues after the repeat, and never for words
+    /// people repeat on purpose (`"no, no"`, `"very, very"`, `"wait, wait"`, `"far, far away"`).
+    private static let commaStutters = regex(
+        #"\b(?!(?:had|that|very|bye|ha|no|yes|so|really|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|wait|okay|ok|please|go|come|stop|hey|hi|well|right|sure|yeah|yep|nope|now|again|more|never|always|too|much|many|far|long|little|why|what|how|where|when|who|look|listen|hold|slowly|quickly|faster|harder|knock|day|bit|step|over|round|around|out|up|down|away|ever|on|off)\b)([a-z]{2,16}|i)\s*,\s+\1\b(?=\s+[a-z0-9'])"#)
 
     /// Collapse "to to" only when NOT preceded by a verb/particle that legitimately takes a
     /// prepositional "to" object followed by an infinitive ("talking to to rename", "going to to get").

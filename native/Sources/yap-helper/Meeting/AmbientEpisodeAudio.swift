@@ -398,9 +398,20 @@ enum AmbientEpisodeArchiver {
     }
 
     /// Crash sweep: any unlocked ambient session with leftover `mic/*.wav` spool (the app quit or
-    /// crashed mid-episode) gets its `audio.m4a` rebuilt from the spool. Returns sessions swept.
+    /// crashed mid-episode) gets its `audio.m4a` rebuilt from the spool. Every half-finished
+    /// episode (leftover spool, stale `recording.lock`, or a non-completed status) is then
+    /// completed: lock cleared, status `.completed`, episode-close speaker consolidation applied.
+    /// `onRecovered` receives each recovered transcript (for the final title / finalized hook).
+    /// Returns sessions whose audio was rebuilt.
     @discardableResult
-    static func sweepOrphanedSpools(root: URL = MeetingStore.rootDirectory, excluding: Set<String> = []) -> Int {
+    static func sweepOrphanedSpools(
+        root: URL = MeetingStore.rootDirectory, excluding: Set<String> = [],
+        onRecovered: ((MeetingTranscriptDocument) -> Void)? = nil
+    ) -> Int {
+        guard !TestDataGuard.refusesToTouch(root) else {
+            Log.info("ambient: crash sweep refused — real Meetings folder under XCTest")
+            return 0
+        }
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
@@ -409,10 +420,22 @@ enum AmbientEpisodeArchiver {
         for dir in dirs {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                   !excluding.contains(dir.lastPathComponent),
-                  !MeetingStore.isSessionLocked(dir),
-                  !wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true)).isEmpty,
-                  let doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient
+                  !MeetingStore.isSessionLocked(dir)
             else { continue }
+            let hasSpool = !wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true)).isEmpty
+            let staleLock = fm.fileExists(atPath: dir.appendingPathComponent("recording.lock").path)
+            guard hasSpool || staleLock else { continue }
+            // Vault-sealed episodes have no readable transcript; just clear the stale lock.
+            guard let doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else {
+                if staleLock, AmbientVault.isSessionEncrypted(in: dir) {
+                    MeetingStore.releaseSessionLock(fd: -1, in: dir)
+                }
+                continue
+            }
+            guard hasSpool else {
+                if let recovered = completeInterruptedEpisode(in: dir) { onRecovered?(recovered) }
+                continue
+            }
             let gain = MeetingBleedGate.normalizeQuietMicIfNeeded(
                 (try? PCM16WAVFile.readFloats(
                     from: wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true))
@@ -422,9 +445,34 @@ enum AmbientEpisodeArchiver {
             if archiveSpool(in: dir, gain: gain, waveform: nil) {
                 swept += 1
                 Log.info("ambient: crash sweep rebuilt audio for \(dir.lastPathComponent)")
+                if let recovered = completeInterruptedEpisode(in: dir) { onRecovered?(recovered) }
             }
         }
         return swept
+    }
+
+    /// Finishes an episode the daemon never closed (crash / quit / update restart): removes the
+    /// stale `recording.lock`, runs episode-close speaker consolidation (short orphans, duplicate
+    /// You clusters, `?` guesses naming a confirmed speaker), and marks it `.completed` so the
+    /// background mood scan and Vibes treat it like any other finished episode. Caller verified
+    /// no live writer holds the lock. Returns the saved transcript, or nil when unreadable.
+    @discardableResult
+    static func completeInterruptedEpisode(in dir: URL) -> MeetingTranscriptDocument? {
+        guard !TestDataGuard.refusesToTouch(dir) else { return nil }
+        MeetingStore.releaseSessionLock(fd: -1, in: dir)
+        guard var doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else { return nil }
+        let merges = AmbientSpeakerCleanup.consolidateRecovered(
+            &doc, savedEmbeddings: MeetingStore.loadSpeakerEmbeddings(in: dir))
+        if doc.status != .completed { doc.status = .completed }
+        do {
+            try MeetingStore.saveTranscript(doc, in: dir)
+        } catch {
+            Log.info("ambient: crash recovery could not save \(dir.lastPathComponent): \(error.localizedDescription)")
+            return nil
+        }
+        MeetingSpeakerCollapseMigrator.stampFinalized(sessionId: doc.id, root: dir.deletingLastPathComponent())
+        Log.info("ambient: crash recovery completed \(dir.lastPathComponent) (\(merges.count) speaker merge(s))")
+        return doc
     }
 }
 
@@ -468,6 +516,7 @@ enum AmbientLegacyClockRepair {
     /// One-time, idempotent on-disk repair of every unlocked legacy ambient transcript.
     @discardableResult
     static func repairAll(root: URL = MeetingStore.rootDirectory) -> Int {
+        guard !TestDataGuard.refusesToTouch(root) else { return 0 }
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])

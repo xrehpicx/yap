@@ -1463,6 +1463,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         config.usesVocabulary || !learnedRules.vocabSpecs.isEmpty
     }
 
+    /// Enrolled voiceprint name tokens biased into dictation (`Bishal` never becomes `Bashal`).
+    /// Refreshed off the main thread at most once a minute; a take always uses the cached list.
+    private var enrolledSpeakerNameTerms: [String] = []
+    private var enrolledSpeakerNamesRefreshedAt: TimeInterval = -.greatestFiniteMagnitude
+    private var enrolledSpeakerNamesRefreshing = false
+
+    private func refreshEnrolledSpeakerNamesIfStale(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !enrolledSpeakerNamesRefreshing, force || now - enrolledSpeakerNamesRefreshedAt >= 60 else { return }
+        enrolledSpeakerNamesRefreshing = true
+        Task.detached(priority: .utility) { [weak self] in
+            let names = Vocabulary.speakerNameTerms(from: SpeakerVoiceprintStore.load().map(\.name))
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.enrolledSpeakerNameTerms = names
+                self.enrolledSpeakerNamesRefreshedAt = ProcessInfo.processInfo.systemUptime
+                self.enrolledSpeakerNamesRefreshing = false
+            }
+        }
+    }
+
     private func prepareVocabulary() {
         take += 1
         screenVocabulary = nil
@@ -1473,6 +1494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         for term in learned.alwaysTerms where !always.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
             always.append(term)
         }
+        always = Vocabulary.appendingSpeakerNames(enrolledSpeakerNameTerms, to: always)
+        refreshEnrolledSpeakerNamesIfStale()
         let (readScreen, debug) = (config.screenContext, config.debug)
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
@@ -2472,8 +2495,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             takeID: finalTakeID, raw: raw, context: finalContext,
                             screenVersion: finalScreenSnap.version)
                         let polisher = self.polisher
-                        let entry = await polisher.resolveFinal(
+                        // Hard key-up deadline: a polish that isn't ready within ~30 ms never blocks
+                        // paste. Deterministic text ships now; the late polish may patch in afterwards.
+                        let resolution = await polisher.resolveFinalWithDeadline(
                             key: finalKey, acoustic: acoustic, context: finalContext, screen: screen)
+                        let entry = resolution.deliveredEntry
+                        var latePolish: Task<SyncPolishMemo.Entry, Never>? = nil
+                        if case .deadlineFallback(_, let late) = resolution {
+                            latePolish = late
+                            Log.info("polish: missed \(SpeculativePolisher.keyUpPolishDeadlineMs) ms key-up deadline → delivering formatted text, late patch pending")
+                        }
                         let output = entry.output
                         let text = output.text
                         let formatMs = max(0, Date().timeIntervalSince(formatStart) * 1000.0)
@@ -2567,7 +2598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
                             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace,
-                            screen: screen, audioForMood: moodAudioSamples, preDelivered: preDeliveredLive)
+                            screen: screen, audioForMood: moodAudioSamples, preDelivered: preDeliveredLive,
+                            latePolish: latePolish)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
                         self.liveTypingFocusSnapshot = nil
@@ -2708,7 +2740,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         formatted: String,
         targetFocus: Inserter.FocusSnapshot?,
         screen: ScreenVocabulary?,
-        suppressPostActions: Bool = false
+        suppressPostActions: Bool = false,
+        insertionContextOverride: (take: Int, pid: pid_t, context: InsertionContext)? = nil
     ) -> (text: String, pasteText: String, postAction: PostPasteAction?, matchedRule: VoiceCommandRule?) {
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
@@ -2739,7 +2772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         //    this take and focus is still in the same app.
         let activeContext: InsertionContext? = {
             guard config.format,
-                  let captured = capturedInsertionContext,
+                  let captured = insertionContextOverride ?? capturedInsertionContext,
                   captured.take == self.take,
                   let frontPID = app?.processIdentifier,
                   captured.pid == frontPID
@@ -2766,8 +2799,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
-        preDelivered: PreDeliveredLive? = nil
+        preDelivered: PreDeliveredLive? = nil,
+        latePolish: Task<SyncPolishMemo.Entry, Never>? = nil
     ) {
+        let insertionContextForLatePolish = capturedInsertionContext
         let resolved = resolveDeliveryPayload(
             formatted: formatted,
             targetFocus: targetFocus,
@@ -2966,13 +3001,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 hud.hide()
             }
             if !sent {
-                startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+                startEditWatchOrLatePolish(
+                    text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
+                    latePolish: postAction == nil ? latePolish : nil, deliveryTake: deliveryTake,
+                    screen: screen, insertionContext: insertionContextForLatePolish)
             }
         case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
             hud.hide()
             if !sent {
-                startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+                startEditWatchOrLatePolish(
+                    text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
+                    latePolish: postAction == nil ? latePolish : nil, deliveryTake: deliveryTake,
+                    screen: screen, insertionContext: insertionContextForLatePolish)
             }
         }
         noteLearnedRulesApplied(trace.learned.appliedRuleIDs)
@@ -3024,6 +3065,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if !hadVocabulary && wantsVocabulary { loadVocabularySupport() }
         store?.learned = learnedStore.visibleEntries
     }
+
+    /// Starts edit learning now, or — when a polish missed the key-up deadline — waits briefly for
+    /// it and patches it into the field via `KeyUpSuffixDiff` only if the same field still ends
+    /// with exactly what was delivered (no user edits, caret unmoved, no new take). Edit learning
+    /// starts afterwards against whatever text is actually in the field, so the patch itself is
+    /// never learned as a user correction.
+    private func startEditWatchOrLatePolish(
+        text: String, pasteText: String, trace: DictationTrace, targetFocus: Inserter.FocusSnapshot?,
+        latePolish: Task<SyncPolishMemo.Entry, Never>?, deliveryTake: Int, screen: ScreenVocabulary?,
+        insertionContext: (take: Int, pid: pid_t, context: InsertionContext)?
+    ) {
+        guard let latePolish else {
+            startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+            return
+        }
+        Task { @MainActor [weak self] in
+            // Past this the user has moved on; leave the formatted text alone.
+            let entry = await SpeculativePolisher.value(of: latePolish, within: Self.latePolishPatchWindowMs)
+            guard let self else { return }
+            guard let entry else {
+                Log.info("late polish: skipped (not ready within \(Self.latePolishPatchWindowMs) ms)")
+                self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+                return
+            }
+            let polishedPayload = self.resolveDeliveryPayload(
+                formatted: entry.output.text, targetFocus: targetFocus,
+                screen: screen, suppressPostActions: true, insertionContextOverride: insertionContext)
+            let sameTake = self.take == deliveryTake && self.phase.isIdle
+            let sameFocus = targetFocus.map { Inserter.matchesFocusSnapshot($0) } ?? false
+            let field: (text: String, selectionLength: Int)? = (sameTake && sameFocus)
+                ? await Task.detached(priority: .userInitiated) { Inserter.readTextBeforeCaret() }.value
+                : nil
+            // Live typing may land the bare text; paste lands `pasteText` (e.g. trailing space).
+            let usesBareText = field.map { !$0.text.hasSuffix(pasteText) && $0.text.hasSuffix(text) } ?? false
+            let delivered = usesBareText ? text : pasteText
+            let polished = usesBareText ? polishedPayload.text : polishedPayload.pasteText
+            let decision = LatePolishPatcher.decide(
+                delivered: delivered, polished: polished,
+                sameTake: self.take == deliveryTake && self.phase.isIdle,
+                sameFocus: sameFocus, postActionRan: false,
+                fieldTextBeforeCaret: field?.text, selectionLength: field?.selectionLength ?? 0)
+            switch decision {
+            case .skip(let reason):
+                Log.info("late polish: skipped (\(reason))")
+                self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
+            case .apply(let patch):
+                if patch.backspaceCount > 0 {
+                    await SyntheticUnicodeTyper.postBackspaces(count: patch.backspaceCount)
+                    try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
+                }
+                if !patch.textToInsert.isEmpty {
+                    await SyntheticUnicodeTyper.postString(patch.textToInsert)
+                }
+                Log.info("late polish: patched \(patch.backspaceCount) back / \(patch.textToInsert.count) chars (\(entry.elapsedMs) ms polish)")
+                self.startEditWatch(text: polishedPayload.text, trace: entry.output.trace, targetFocus: targetFocus)
+            }
+        }
+    }
+
+    /// How long after delivery a late polish may still be patched in.
+    static let latePolishPatchWindowMs = 1_500
 
     private func startEditWatch(text: String, trace: DictationTrace, targetFocus: Inserter.FocusSnapshot?) {
         guard config.learnFromEdits else { return }
@@ -4614,7 +4716,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store?.reloadMeetings()
     }
 
-    private func renameMeetingSpeaker(id: String, speakerId: String, displayName: String) {
+    private func renameMeetingSpeaker(id: String, speakerId: String, displayName rawDisplayName: String) {
+        // "hitesh" resolves to the enrolled "Hitesh" so one person never splits across casings.
+        let displayName = SpeakerVoiceprintStore.canonicalName(
+            for: rawDisplayName, enrolled: SpeakerVoiceprintStore.load().map(\.name))
         // Serialized with ambient slice commits; closed sessions fall through to MeetingStore.
         ambientController.applySpeakerEdit(
             sessionId: id, speakerId: speakerId, name: displayName, enrollVoiceprint: true
@@ -4624,6 +4729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.store?.reloadMeetings()
             self.store?.selectMeeting(id: updated.id)
             self.harvestAndRetroactivelyMatchSpeaker(sessionId: updated.id, speakerName: displayName, markAsSelf: false)
+            self.refreshEnrolledSpeakerNamesIfStale(force: true)
         }
     }
 

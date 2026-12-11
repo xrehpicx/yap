@@ -683,6 +683,23 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     }
 
     /// Clean, human-readable Markdown export with metadata header, speaker summary, and timestamped turns.
+    /// True when at most one person speaks in this recording, so nothing can overlap.
+    var hasAtMostOneSpeaker: Bool {
+        if speakers.count <= 1 { return true }
+        return Set(segments.lazy.filter { !$0.isPeerMuted }.map(\.speakerId)).count <= 1
+    }
+
+    /// A single-speaker recording never carries overlap flags (one voice can't talk over itself):
+    /// clears segment / word `isOverlap` and the overlap ratio.
+    mutating func clearOverlapIfSingleSpeaker() {
+        guard hasAtMostOneSpeaker else { return }
+        for i in segments.indices {
+            segments[i].isOverlap = false
+            for w in segments[i].words.indices { segments[i].words[w].isOverlap = false }
+        }
+        metrics.overlapWordRatio = 0
+    }
+
     func renderMarkdown() -> String {
         var lines: [String] = []
         lines.append("# \(title)")
@@ -747,7 +764,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
                 continue
             }
             let label = resolvedLabel(for: seg.speakerId)
-            let overlapTag = seg.isOverlap ? " *(overlap)*" : ""
+            let overlapTag = seg.isOverlap && !hasAtMostOneSpeaker ? " *(overlap)*" : ""
             lines.append("**[\(stamp)] \(label)**\(overlapTag): \(seg.text)")
             lines.append("")
         }
@@ -1284,6 +1301,8 @@ enum MeetingStore {
     /// Saves `transcript.json`, `summary.json`, `transcript.md`, and `transcript.rttm` atomically.
     /// Uses compact JSON (`sortedKeys` without pretty-printing) to keep Tier 3 storage small.
     static func saveTranscript(_ doc: MeetingTranscriptDocument, in sessionDir: URL) throws {
+        var doc = doc
+        doc.clearOverlapIfSingleSpeaker()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let jsonData = try encoder.encode(doc)
@@ -3144,6 +3163,20 @@ enum SpeakerVoiceprintStore {
 
     static func fileURL(root: URL = MeetingStore.rootDirectory) -> URL {
         root.appendingPathComponent("voiceprints.json")
+    }
+
+    /// The enrolled spelling of `typed` when it names an existing voiceprint case-insensitively
+    /// (`"hitesh"` → `"Hitesh"`); otherwise `typed`, trimmed. Keeps one person from being stored
+    /// under several casings across sessions.
+    static func canonicalName(for typed: String, enrolled names: [String]) -> String {
+        let clean = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return clean }
+        if let match = names.first(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(clean) == .orderedSame
+        }) {
+            return match.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return clean
     }
 
     static func load(root: URL = MeetingStore.rootDirectory) -> [Entry] {
