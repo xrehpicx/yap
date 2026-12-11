@@ -1143,7 +1143,7 @@ struct HomeNotetakerView: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 14)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

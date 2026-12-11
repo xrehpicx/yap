@@ -3209,7 +3209,6 @@ private struct HomeView: View {
     var chrome: WindowChrome = WindowChrome()
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
-    @State private var showModePopover = false
 
     private enum Status {
         case listening, transcribing, off, modelFailed, needsAccessibility, needsMicrophone, fnKeyTaken, loading, ready
@@ -3369,27 +3368,29 @@ private struct HomeView: View {
             }
 
             if showsLibraryDashboard {
-                HomeOpenLoopsStrip(store: store) { sessionId, timestamp in
-                    // Ambient loops open their conversation on the Ambient tab, never in MEETINGS.
-                    store.openOpenLoopSession(id: sessionId, at: timestamp)
-                }
-            }
-
-            if showsLibraryDashboard {
-                // Home Option B: Dedicated Meetings column on the left + compact Record card, single-row
-                // Ambient status bar, and Recent dictations in the right rail (responsive at narrow widths).
+                // Home Option B: Dedicated Meetings column (with any ambient follow-up cues at its top) on the left +
+                // compact Record card, single-row Ambient status bar, and Recent dictations in the right rail
+                // (responsive single-column fallback below 640 pt).
                 GeometryReader { geo in
                     let useSplitRail = geo.size.width >= 640
                     let railWidth: CGFloat = geo.size.width >= 760 ? 288 : max(248, min(288, geo.size.width * 0.37))
-                    HStack(spacing: 0) {
-                        HomeNotetakerView(
-                            store: store,
-                            sideBySideNotesActive: false,
-                            windowChrome: nil,
-                            embeddedInRightRail: useSplitRail,
-                            isActiveTab: isActiveTab
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    HStack(alignment: .top, spacing: 0) {
+                        VStack(spacing: 0) {
+                            HomeOpenLoopsStrip(store: store) { sessionId, timestamp in
+                                // Ambient loops open their conversation on the Ambient tab, never in MEETINGS.
+                                store.openOpenLoopSession(id: sessionId, at: timestamp)
+                            }
+                            HomeNotetakerView(
+                                store: store,
+                                sideBySideNotesActive: false,
+                                windowChrome: nil,
+                                embeddedInRightRail: useSplitRail,
+                                isActiveTab: isActiveTab
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: geo.size.height, alignment: .top)
+                        .clipped()
 
                         if useSplitRail {
                             VStack(spacing: 8) {
@@ -3406,12 +3407,13 @@ private struct HomeView: View {
                                         .transition(.opacity)
                                 }
                             }
-                            .frame(width: railWidth)
                             .padding(.trailing, 12)
                             .padding(.top, 10)
-                            .padding(.bottom, 8)
+                            .padding(.bottom, 12)
+                            .frame(width: railWidth + 12, height: geo.size.height, alignment: .top)
                         }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -3431,9 +3433,6 @@ private struct HomeView: View {
                                 action.padding(.top, 5)
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        if !isInMeetingFocusWorkspace {
-                            bottomBar
                         }
                     }
                     .animation(.snappy(duration: 0.24), value: showsNotetaker)
@@ -3518,10 +3517,6 @@ private struct HomeView: View {
                 }
                 .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)
             }
-
-            if showsLibraryDashboard {
-                bottomBar
-            }
         }
         .animation(.snappy(duration: 0.24), value: store.homeStatsStyle)
         .animation(.snappy(duration: 0.2), value: store.showsHomeStats)
@@ -3564,251 +3559,6 @@ private struct HomeView: View {
         case .listening, .transcribing, .loading, .ready:
             EmptyView()
         }
-    }
-
-    /// The two things worth knowing at a glance, each a shortcut to where it is changed.
-    private var bottomBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                store.focusSettingsAnchor = "hotkey"
-                store.selectedTab = .settings
-            } label: {
-                HStack(spacing: 7) {
-                    Keycap(label: store.hotkeyDisplay, pressed: store.isRecordingDictation && store.config.mode == .hold)
-                    Text(store.config.mode == .hold ? "Hold to talk" : "Press to talk")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .buttonStyle(QuietButtonStyle())
-            .help("Change the dictation key")
-
-            Spacer(minLength: 4)
-
-            let activeModel = ModelID(rawValue: store.config.model) ?? ModelID(rawValue: store.state.model)
-            let modeLabel = activeModel?.speedProfile.title ?? store.state.model
-            Button {
-                showModePopover.toggle()
-            } label: {
-                HStack(spacing: 5) {
-                    if !store.state.modelReady && store.state.error == nil {
-                        ProgressView().controlSize(.mini)
-                    }
-                    Text(modeLabel)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(minHeight: 21)
-            }
-            .buttonStyle(QuietButtonStyle())
-            .help("Switch speed & accuracy mode")
-            .popover(isPresented: $showModePopover, arrowEdge: .top) {
-                HomeModePickerPopover(
-                    store: store,
-                    onOpenSettings: {
-                        showModePopover = false
-                        store.focusSettingsAnchor = "model"
-                        store.selectedTab = .settings
-                    },
-                    onDismiss: { showModePopover = false }
-                )
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .padding(.bottom, 12)
-    }
-}
-
-/// Inline mode switcher opened from the Home footer so users can change Speed & Accuracy
-/// directly without leaving the Home screen.
-private struct HomeModePickerPopover: View {
-    @ObservedObject var store: AppStore
-    let onOpenSettings: () -> Void
-    let onDismiss: () -> Void
-    @State private var showMoreModels = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let _ = store.modelCacheStamp
-        let selectedOther = ModelID.otherModels.contains { $0.rawValue == store.config.model }
-
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Speed & Accuracy")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !store.state.modelReady && store.state.error == nil {
-                    HStack(spacing: 4) {
-                        ProgressView().controlSize(.mini)
-                        Text("Loading…")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 2)
-
-            VStack(spacing: 2) {
-                ForEach(ModelID.speedPresets, id: \.self) { model in
-                    HomeModePopoverRow(
-                        model: model,
-                        showUnderlyingName: true,
-                        selected: store.config.model == model.rawValue
-                    ) {
-                        store.selectModel(model)
-                        onDismiss()
-                    }
-                }
-            }
-
-            Button {
-                withAnimation(.snappy(duration: 0.18)) { showMoreModels.toggle() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: (showMoreModels || selectedOther) ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                    Text("More models")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("\(ModelID.otherModels.count)")
-                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 0.5)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    Spacer()
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showMoreModels || selectedOther {
-                VStack(spacing: 2) {
-                    ForEach(ModelID.otherModels, id: \.self) { model in
-                        HomeModePopoverRow(
-                            model: model,
-                            showUnderlyingName: false,
-                            selected: store.config.model == model.rawValue
-                        ) {
-                            store.selectModel(model)
-                            onDismiss()
-                        }
-                    }
-                }
-            }
-
-            Divider()
-                .padding(.vertical, 2)
-
-            Button(action: onOpenSettings) {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10.5))
-                    Text("Compare benchmarks in Settings…")
-                        .font(.system(size: 11))
-                    Spacer()
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(10)
-        .frame(width: 282)
-    }
-}
-
-private struct HomeModePopoverRow: View {
-    let model: ModelID
-    let showUnderlyingName: Bool
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let profile = model.speedProfile
-        let cached = model.isCached
-        Button(action: action) {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 13))
-                    .foregroundStyle(
-                        selected
-                            ? AnyShapeStyle(Palette.accent)
-                            : (hovering ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(profile.title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        if let badge = profile.badge {
-                            Text(badge)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(selected ? Palette.accent : .secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    Capsule().fill(
-                                        selected
-                                            ? Palette.accent.opacity(scheme == .dark ? 0.22 : 0.14)
-                                            : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06)
-                                    )
-                                )
-                        }
-
-                        Spacer(minLength: 4)
-
-                        Text(profile.keyUpLatency)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 4) {
-                        if showUnderlyingName {
-                            Text(model.displayName)
-                                .lineLimit(1)
-                            Text("·")
-                        }
-                        Text(profile.languageTag)
-                        Text("·")
-                        Text(cached ? "Ready" : profile.sizeTag)
-                    }
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        selected
-                            ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.09)
-                            : (hovering ? Color.primary.opacity(scheme == .dark ? 0.07 : 0.05) : .clear)
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
     }
 }
 
@@ -6809,8 +6559,12 @@ struct FlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let rows = arrange(subviews, width: bounds.width)
         for (subview, origin) in zip(subviews, rows.origins) {
+            let size = subview.sizeThatFits(.unspecified)
+            let clampedWidth = bounds.width.isFinite ? min(size.width, bounds.width) : size.width
             subview.place(
-                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
+            )
         }
     }
 

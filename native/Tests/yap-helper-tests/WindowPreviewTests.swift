@@ -190,69 +190,21 @@ final class WindowPreviewTests: XCTestCase {
                 }
                 store.selectedTab = .vibes
             }),
-            // Approved v0.1.51 Home Option B: dedicated Meetings column (~5.6 rows) + compact Record/Ambient/Dictations right rail +
-            // dimmed B1 Raised Right-Horizon progressive-blur 768×384 cover + icon-only layout & cover chrome.
+            // Home Option B: dedicated Meetings column + compact Record/Ambient/Dictations right rail +
+            // dimmed B1 Raised Right-Horizon progressive-blur 768×384 cover + no bottom footer bar.
             ("home-horizon-cover", CGSize(width: 840, height: 674), { store in
-                let specs: [(String, Double, [String], [String], TimeInterval)] = [
-                    ("Bookmark Functionality and Note Generation", 18, ["Raj"], ["cobalt", "cyan", "violet"], -1800),
-                    ("Multi-Speaker Recording Sync Issues", 66, ["Raj", "Shyam", "Speaker 3"], ["ember", "amber", "cobalt"], -3900),
-                    ("Feature Visibility for Anya Users", 18, ["Mayank", "You"], ["crimson", "magenta", "indigo"], -86400),
-                    ("Internal Demo Scripting Discussion", 281, ["Raj", "Mayank"], ["silver", "slate", "cobalt"], -90000),
-                    ("Onboarding Copy Review", 724, ["Raj", "Pooja"], ["amber", "teal", "copper"], -172800),
-                    ("Latency Budget Check-in", 542, ["Raj", "Bishal"], ["emerald", "cyan", "gold"], -180000),
-                ]
-                let sessions: [MeetingSessionRecord] = specs.enumerated().map { idx, item in
-                    let dir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("yap-preview-home-b-\(idx)", isDirectory: true)
-                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
-                    if let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: item.3, width: 128, height: 128) {
-                        try? png.write(to: coverURL, options: .atomic)
-                        _ = CoverColorPalette.extractAndCache(forImageAt: coverURL, pngData: png)
-                    }
-                    return MeetingStore.summaryRecord(
-                        for: MeetingTranscriptDocument(
-                            id: "preview-home-b-\(idx)",
-                            title: item.0,
-                            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(item.4)),
-                            captureMode: .dualChannel,
-                            speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0, isYou: $0 == "You" || $0 == "Raj") },
-                            metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 48 + idx * 140, speakerCount: item.2.count)
-                        ),
-                        directoryPath: dir.path
-                    )
-                }
-                store.setPreviewMeeting(
-                    doc: MeetingTranscriptDocument(id: "preview-home-b-0", title: "", createdAt: ""),
-                    notes: "",
-                    sessions: sessions
-                )
-                store.selectMeeting(id: nil)
-                store.ambientSnapshot.isEnabled = true
-                store.ambientSnapshot.phase = .idleListening
-                if let url = Self.syntheticCoverURL(name: "home-thermal-glass-landscape", palette: ["teal", "amber", "cobalt"], landscape: true) {
-                    let todayKey = HomeDayCoverEvolution.dayKey(for: Date())
-                    store.previewHomeCoverURL = url
-                    store.previewHomeCoverManifest = HomeDayCoverManifest(
-                        dayKey: todayKey,
-                        aesthetic: .thermalGlass,
-                        versions: [
-                            HomeDayCoverVersion(
-                                version: 1, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
-                                wordsThen: 240, daypart: .morning, reason: "Passed 150 words",
-                                captionLine: "240 words today. A quiet start.", updatedAt: Date().addingTimeInterval(-7200)
-                            ),
-                            HomeDayCoverVersion(
-                                version: 2, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
-                                wordsThen: 1_416, daypart: .afternoon, reason: "Passed 1,000 words",
-                                captionLine: "1,416 words today, peaking around 11 AM. Finding a clean rhythm.", updatedAt: Date()
-                            ),
-                        ],
-                        activeVersion: 2
-                    )
-                    store.refreshCachedHomeCover()
-                }
-                store.selectedTab = .home
+                Self.configureHomeHorizonCover(store)
+            }),
+            // Home Option B WITH ambient follow-up cues / open loops inside the left column so the right rail
+            // starts immediately at the top with zero dead vertical space and zero bottom footer bar.
+            ("home-horizon-cover-open-loops", CGSize(width: 840, height: 674), { store in
+                Self.configureHomeHorizonCover(store)
+                store.openLoops = Self.sampleOpenLoops()
+            }),
+            // Narrow Home (< 640 pt single-column fallback) with open loops flowing above Record/Meetings.
+            ("home-narrow-open-loops", CGSize(width: 560, height: 620), { store in
+                Self.configureHomeHorizonCover(store)
+                store.openLoops = Self.sampleOpenLoops()
             }),
             // Nearby Ambient Option C Status Rail on Home B. Horizon (listening state, plain matte Mute myself so Record stays the only orange button).
             ("home-nearby-ambient-rail", CGSize(width: 840, height: 560), { store in
@@ -1043,6 +995,169 @@ final class WindowPreviewTests: XCTestCase {
             wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 868 },
             "Expected Settings detail NSScrollView to span the full detail pane width"
         )
+    }
+
+    /// Ambient follow-up cues / open loops belong inside the left column above Meetings so the
+    /// right rail starts immediately below the Home stats header with zero vertical gap, and both
+    /// columns extend cleanly to the bottom edge without a redundant Home footer bar.
+    @MainActor
+    func testHomeOpenLoopsStayInLeftColumnAndFooterIsRemoved() throws {
+        func measureHomeColumns(withOpenLoops: Bool) throws -> (left: CGRect, right: CGRect) {
+            let store = Self.sampleStore()
+            Self.configureHomeHorizonCover(store)
+            if withOpenLoops {
+                store.openLoops = Self.sampleOpenLoops()
+            }
+            let window = SettingsWindowController.makeWindow()
+            let chrome = WindowChrome.measure(window)
+            let hosting = NSHostingController(rootView: MainWindowView(store: store, chrome: chrome))
+            hosting.sizingOptions = []
+            hosting.safeAreaRegions = []
+            window.contentViewController = hosting
+            window.setContentSize(NSSize(width: 840, height: 674))
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+
+            func findScrollViews(_ view: NSView) -> [NSScrollView] {
+                var found: [NSScrollView] = []
+                if let sv = view as? NSScrollView { found.append(sv) }
+                for sub in view.subviews { found.append(contentsOf: findScrollViews(sub)) }
+                return found
+            }
+
+            let rects = findScrollViews(hosting.view)
+                .map { $0.convert($0.bounds, to: nil) }
+                .filter { $0.height > 120 && $0.width > 180 }
+                .sorted { $0.minX < $1.minX }
+            XCTAssertGreaterThanOrEqual(rects.count, 2, "Expected Meetings and Recent dictations scroll views")
+            return (try XCTUnwrap(rects.first), try XCTUnwrap(rects.last))
+        }
+
+        let withoutLoops = try measureHomeColumns(withOpenLoops: false)
+        let withLoops = try measureHomeColumns(withOpenLoops: true)
+
+        // Right rail (Recent dictations) must keep the exact same top Y regardless of open loops.
+        XCTAssertEqual(
+            withLoops.right.maxY,
+            withoutLoops.right.maxY,
+            accuracy: 1.0,
+            "Open loops must stay inside the left column and never push the right rail downward"
+        )
+
+        // Left Meetings list must shift downward to make room for the open loops strip above it.
+        XCTAssertLessThan(
+            withLoops.left.maxY,
+            withoutLoops.left.maxY - 24,
+            "Open loops strip should sit above Meetings inside the left column"
+        )
+
+        // Without the ~41pt bottom footer bar, both columns extend cleanly to the bottom edge.
+        XCTAssertLessThanOrEqual(
+            withoutLoops.left.minY,
+            4.0,
+            "Meetings scroll view should reach the bottom edge without a Home footer bar"
+        )
+        XCTAssertLessThanOrEqual(
+            withoutLoops.right.minY,
+            16.0,
+            "Recent dictations card should sit ~12pt above the bottom edge without a Home footer bar"
+        )
+        XCTAssertLessThanOrEqual(
+            withLoops.right.minY,
+            16.0,
+            "Recent dictations card should remain full height when open loops are shown"
+        )
+
+        // Narrow window (< 640pt) must collapse cleanly to single-column fallback even with cover art + open loops.
+        let narrowStore = Self.sampleStore()
+        Self.configureHomeHorizonCover(narrowStore)
+        narrowStore.openLoops = Self.sampleOpenLoops()
+        let narrowWindow = SettingsWindowController.makeWindow()
+        let narrowChrome = WindowChrome.measure(narrowWindow)
+        let narrowHost = NSHostingController(rootView: MainWindowView(store: narrowStore, chrome: narrowChrome))
+        narrowHost.sizingOptions = []
+        narrowHost.safeAreaRegions = []
+        narrowWindow.contentViewController = narrowHost
+        narrowWindow.setContentSize(NSSize(width: 580, height: 620))
+        narrowWindow.layoutIfNeeded()
+        narrowWindow.displayIfNeeded()
+        func collectScrollViews(_ view: NSView) -> [NSScrollView] {
+            var found: [NSScrollView] = []
+            if let sv = view as? NSScrollView { found.append(sv) }
+            for sub in view.subviews { found.append(contentsOf: collectScrollViews(sub)) }
+            return found
+        }
+        let narrowScrollRects = collectScrollViews(narrowHost.view)
+            .map { $0.convert($0.bounds, to: nil) }
+            .filter { $0.height > 100 && $0.width > 180 }
+        XCTAssertEqual(narrowScrollRects.count, 1, "Narrow Home (< 640pt) should collapse to a single Meetings column")
+        if let only = narrowScrollRects.first {
+            XCTAssertGreaterThanOrEqual(only.width, 540, "Single-column Meetings list should span the full narrow width")
+        }
+    }
+
+    @MainActor
+    private static func configureHomeHorizonCover(_ store: AppStore) {
+        let specs: [(String, Double, [String], [String], TimeInterval)] = [
+            ("Bookmark Functionality and Note Generation", 18, ["Raj"], ["cobalt", "cyan", "violet"], -1800),
+            ("Multi-Speaker Recording Sync Issues", 66, ["Raj", "Shyam", "Speaker 3"], ["ember", "amber", "cobalt"], -3900),
+            ("Feature Visibility for Anya Users", 18, ["Mayank", "You"], ["crimson", "magenta", "indigo"], -86400),
+            ("Internal Demo Scripting Discussion", 281, ["Raj", "Mayank"], ["silver", "slate", "cobalt"], -90000),
+            ("Onboarding Copy Review", 724, ["Raj", "Pooja"], ["amber", "teal", "copper"], -172800),
+            ("Latency Budget Check-in", 542, ["Raj", "Bishal"], ["emerald", "cyan", "gold"], -180000),
+        ]
+        let sessions: [MeetingSessionRecord] = specs.enumerated().map { idx, item in
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yap-preview-home-b-\(idx)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
+            if let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: item.3, width: 128, height: 128) {
+                try? png.write(to: coverURL, options: .atomic)
+                _ = CoverColorPalette.extractAndCache(forImageAt: coverURL, pngData: png)
+            }
+            return MeetingStore.summaryRecord(
+                for: MeetingTranscriptDocument(
+                    id: "preview-home-b-\(idx)",
+                    title: item.0,
+                    createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(item.4)),
+                    captureMode: .dualChannel,
+                    speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0, isYou: $0 == "You" || $0 == "Raj") },
+                    metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 48 + idx * 140, speakerCount: item.2.count)
+                ),
+                directoryPath: dir.path
+            )
+        }
+        store.setPreviewMeeting(
+            doc: MeetingTranscriptDocument(id: "preview-home-b-0", title: "", createdAt: ""),
+            notes: "",
+            sessions: sessions
+        )
+        store.selectMeeting(id: nil)
+        store.ambientSnapshot.isEnabled = true
+        store.ambientSnapshot.phase = .idleListening
+        if let url = Self.syntheticCoverURL(name: "home-thermal-glass-landscape", palette: ["teal", "amber", "cobalt"], landscape: true) {
+            let todayKey = HomeDayCoverEvolution.dayKey(for: Date())
+            store.previewHomeCoverURL = url
+            store.previewHomeCoverManifest = HomeDayCoverManifest(
+                dayKey: todayKey,
+                aesthetic: .thermalGlass,
+                versions: [
+                    HomeDayCoverVersion(
+                        version: 1, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
+                        wordsThen: 240, daypart: .morning, reason: "Passed 150 words",
+                        captionLine: "240 words today. A quiet start.", updatedAt: Date().addingTimeInterval(-7200)
+                    ),
+                    HomeDayCoverVersion(
+                        version: 2, fileName: url.lastPathComponent, aesthetic: .thermalGlass,
+                        wordsThen: 1_416, daypart: .afternoon, reason: "Passed 1,000 words",
+                        captionLine: "1,416 words today, peaking around 11 AM. Finding a clean rhythm.", updatedAt: Date()
+                    ),
+                ],
+                activeVersion: 2
+            )
+            store.refreshCachedHomeCover()
+        }
+        store.selectedTab = .home
     }
 
     func testHistoryIsGroupedByDay() throws {
