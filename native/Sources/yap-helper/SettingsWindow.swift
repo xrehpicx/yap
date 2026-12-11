@@ -7,6 +7,56 @@ enum CompanionRailTab: String, Sendable {
     case notes
 }
 
+/// Pure animation & occlusion gating logic for main-window views.
+/// Ensures zero `TimelineView` / `.repeatForever` CPU ticks when a tab is hidden,
+/// the window is occluded behind other apps or miniaturized, or Reduce Motion is enabled.
+enum WindowAnimationGate {
+    /// Returns true only when continuous animations or periodic `TimelineView`s should actively run.
+    static func shouldAnimate(
+        isActiveTab: Bool,
+        isWindowOnScreen: Bool,
+        isWindowKey: Bool,
+        reduceMotion: Bool = false,
+        requiresKeyWindow: Bool = true
+    ) -> Bool {
+        guard isActiveTab, isWindowOnScreen, !reduceMotion else { return false }
+        return requiresKeyWindow ? isWindowKey : true
+    }
+
+    /// Maps AppKit window visibility flags into `(isOnScreen, isKey)`.
+    static func windowState(
+        isVisible: Bool,
+        isMiniaturized: Bool,
+        isOccluded: Bool,
+        isKeyWindow: Bool
+    ) -> (isOnScreen: Bool, isKey: Bool) {
+        let onScreen = isVisible && !isMiniaturized && !isOccluded
+        return (onScreen, onScreen && isKeyWindow)
+    }
+}
+
+private struct YapWindowOnScreenKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+private struct YapActiveTabKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    /// False while the main Yap window is occluded behind other windows, miniaturized, or closed.
+    var yapWindowOnScreen: Bool {
+        get { self[YapWindowOnScreenKey.self] }
+        set { self[YapWindowOnScreenKey.self] = newValue }
+    }
+
+    /// False while a tab lives hidden inside `IsolatedTabContainer`.
+    var yapIsActiveTab: Bool {
+        get { self[YapActiveTabKey.self] }
+        set { self[YapActiveTabKey.self] = newValue }
+    }
+}
+
 /// Hands model-download progress from a background task back to the store on the main queue.
 final class EnhancementModelStateSink: @unchecked Sendable {
     private weak var store: AppStore?
@@ -102,6 +152,13 @@ final class AppStore: ObservableObject {
 
     @Published var selectedTab: Tab = .home
     @Published var selectedSettingsCategory: SettingsCategory = .shortcuts
+    /// Live AppKit window visibility/occlusion tracking (defaults to `true` for off-screen preview tests).
+    @Published var isMainWindowVisibleOnScreen: Bool = true
+    @Published var isMainWindowKey: Bool = true
+    /// True only while the main Yap window is visible on screen, unoccluded, and key.
+    var isWindowAnimating: Bool {
+        isMainWindowVisibleOnScreen && isMainWindowKey
+    }
     @Published var homeStatsStyle: HomeStatsStyle =
         UserDefaults.standard.string(forKey: HomeStatsStyle.storageKey).flatMap(HomeStatsStyle.init(rawValue:)) ?? .timeline
     @Published var showsHomeStats: Bool =
@@ -1141,6 +1198,28 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Releases heavy transient caches (loaded full meeting transcript, decoded cover images,
+    /// history cache) when the main window closes so menu-bar idle RAM stays minimal.
+    func releaseWindowTransientCaches() {
+        meetingLoadGeneration &+= 1
+        selectedMeetingDocument = nil
+        selectedMeetingLiveSegments = []
+        selectedMeetingNotes = ""
+        selectedMeetingMoments = []
+        selectedMeetingRoomVoiceIDs = []
+        selectedMeetingAgentSurface = nil
+        selectedMeetingAgentPanelState = MeetingAgentPanelState()
+        homeCoverImage = nil
+        homeCoverBackdrop = nil
+        ambientCoverBackdrop = nil
+        vibesCoverBackdrop = nil
+        meetingDetailCoverBackdrop = nil
+        historyDayCoverLookupCache.removeAll(keepingCapacity: false)
+        setHistory([])
+        BlurredCoverBackdropCache.removeAll()
+        LocalImageGenerator.clearDecodedImageCache()
+    }
+
     func selectMeeting(id: String?) {
         meetingLoadGeneration &+= 1
         let gen = meetingLoadGeneration
@@ -1868,6 +1947,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             onVisibilityChange(true)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            syncWindowVisibilityState()
             return
         }
 
@@ -1893,6 +1973,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         onVisibilityChange(true)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        syncWindowVisibilityState()
     }
 
     static let defaultSize = NSSize(width: 680, height: 400)
@@ -1924,21 +2005,60 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         store.undoManager
     }
 
+    private func syncWindowVisibilityState() {
+        guard let w = window else {
+            if store.isMainWindowVisibleOnScreen { store.isMainWindowVisibleOnScreen = false }
+            if store.isMainWindowKey { store.isMainWindowKey = false }
+            return
+        }
+        let isOccluded = !w.occlusionState.contains(.visible)
+        let next = WindowAnimationGate.windowState(
+            isVisible: w.isVisible,
+            isMiniaturized: w.isMiniaturized,
+            isOccluded: isOccluded,
+            isKeyWindow: w.isKeyWindow
+        )
+        if store.isMainWindowVisibleOnScreen != next.isOnScreen {
+            store.isMainWindowVisibleOnScreen = next.isOnScreen
+        }
+        if store.isMainWindowKey != next.isKey {
+            store.isMainWindowKey = next.isKey
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         onVisibilityChange(false)
-        // Release SwiftUI hosting tree, layers, and history cache while Yap runs in the menu bar.
+        // Release SwiftUI hosting tree, layers, transcript, and image caches while Yap runs in the menu bar.
         if let closing = window {
             closing.delegate = nil
             closing.contentViewController = nil
             window = nil
         }
-        store.setHistory([])
+        syncWindowVisibilityState()
+        store.releaseWindowTransientCaches()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        syncWindowVisibilityState()
         store.refreshSystemChecks()
         store.reloadHistory()
         store.reloadMeetings()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        syncWindowVisibilityState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        syncWindowVisibilityState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncWindowVisibilityState()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncWindowVisibilityState()
     }
 }
 
@@ -2039,17 +2159,41 @@ enum Surface {
 // MARK: - The caret
 
 /// Fades whatever it wraps in and out like a text caret. Holds steady when the window is not
-/// key, as a real caret does, and when Reduce Motion is on.
+/// key, occluded, hidden in an inactive tab, or when Reduce Motion is on.
+/// Uses a GPU-composited CoreAnimation opacity cycle (0% SwiftUI layout CPU) instead of a 30 Hz `TimelineView`.
 private struct Blink<Content: View>: View {
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
+    @State private var dim = false
     @ViewBuilder var content: Content
 
+    private var shouldBlink: Bool {
+        WindowAnimationGate.shouldAnimate(
+            isActiveTab: isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
+
     var body: some View {
-        let blinking = activeState == .key && !reduceMotion
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !blinking)) { timeline in
-            let time = timeline.date.timeIntervalSinceReferenceDate
-            content.opacity(blinking ? 0.25 + 0.75 * (0.5 + 0.5 * cos(time * 2 * .pi / 1.1)) : 1)
+        content
+            .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
+            .onAppear { syncAnimation(active: shouldBlink) }
+            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+            .onDisappear { syncAnimation(active: false) }
+    }
+
+    private func syncAnimation(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { dim = false }
+        if active {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                dim = true
+            }
         }
     }
 }
@@ -2266,18 +2410,13 @@ struct MainWindowView: View {
     @ObservedObject var store: AppStore
     let chrome: WindowChrome
     @Environment(\.colorScheme) private var scheme
-    /// Tabs are lazily mounted on first visit and kept alive in a ZStack so switching
-    /// `Home ↔ Vibes ↔ History ↔ Settings ↔ Ambient` renders in 1 frame without rebuilding view trees.
-    @State private var mountedTabs: Set<AppStore.Tab>
 
     init(store: AppStore, chrome: WindowChrome = WindowChrome()) {
         self.store = store
         self.chrome = chrome
-        _mountedTabs = State(initialValue: [store.selectedTab])
     }
 
     var body: some View {
-        let activeTabs = mountedTabs.union([store.selectedTab])
         ZStack {
             VisualEffectSurface(material: .hudWindow, blendingMode: .behindWindow)
             Surface.windowTint(scheme)
@@ -2322,48 +2461,16 @@ struct MainWindowView: View {
                         UpdateBanner(store: store)
                             .transition(.opacity.combined(with: .offset(y: -6)))
                     }
-                    ZStack {
-                        if activeTabs.contains(.home) {
-                            let isActive = store.selectedTab == .home
-                            HomeView(store: store, chrome: chrome, isActiveTab: isActive)
-                                .opacity(isActive ? 1 : 0)
-                                .allowsHitTesting(isActive)
-                                .accessibilityHidden(!isActive)
-                                .zIndex(isActive ? 1 : 0)
-                        }
-                        if activeTabs.contains(.vibes) {
-                            let isActive = store.selectedTab == .vibes
-                            VibeInsightsView(store: store, isActiveTab: isActive)
-                                .opacity(isActive ? 1 : 0)
-                                .allowsHitTesting(isActive)
-                                .accessibilityHidden(!isActive)
-                                .zIndex(isActive ? 1 : 0)
-                        }
-                        if activeTabs.contains(.history) {
-                            let isActive = store.selectedTab == .history
-                            HistoryView(store: store, isActiveTab: isActive)
-                                .opacity(isActive ? 1 : 0)
-                                .allowsHitTesting(isActive)
-                                .accessibilityHidden(!isActive)
-                                .zIndex(isActive ? 1 : 0)
-                        }
-                        if activeTabs.contains(.settings) {
-                            let isActive = store.selectedTab == .settings
-                            SettingsView(store: store)
-                                .opacity(isActive ? 1 : 0)
-                                .allowsHitTesting(isActive)
-                                .accessibilityHidden(!isActive)
-                                .zIndex(isActive ? 1 : 0)
-                        }
-                        if activeTabs.contains(.ambient) {
-                            let isActive = store.selectedTab == .ambient
-                            AmbientTimelineView(store: store, isActiveTab: isActive)
-                                .opacity(isActive ? 1 : 0)
-                                .allowsHitTesting(isActive)
-                                .accessibilityHidden(!isActive)
-                                .zIndex(isActive ? 1 : 0)
-                        }
-                    }
+                    // Each tab runs in its own isolated NSHostingView with AppKit `isHidden = !isActive`:
+                    // instant 0 ms tab switching while AppKit completely skips layout, display-list
+                    // diffing, and CoreAnimation commits on hidden tabs.
+                    IsolatedTabContainer(
+                        selectedTab: store.selectedTab,
+                        store: store,
+                        chrome: chrome,
+                        isWindowOnScreen: store.isMainWindowVisibleOnScreen,
+                        colorScheme: scheme
+                    )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
                 }
@@ -2374,16 +2481,154 @@ struct MainWindowView: View {
                 .transition(.opacity)
             }
         }
+        .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
         .ignoresSafeArea()
         .tint(Palette.accent)
-        .onChange(of: store.selectedTab) { _, tab in
-            if !mountedTabs.contains(tab) {
-                mountedTabs.insert(tab)
-            }
-        }
         .sheet(item: $store.nearbyAmbientVoiceCheckTarget) { request in
             NearbyAmbientVoiceCheckSheet(store: store, request: request)
         }
+    }
+}
+
+/// Per-tab visibility state injected into each isolated `NSHostingView` so toggling tabs updates
+/// only the outgoing and incoming tabs without replacing `rootView` or dropping `@State`.
+private final class IsolatedTabVisibility: ObservableObject {
+    @Published var isActive: Bool
+    @Published var isWindowOnScreen: Bool
+    @Published var colorScheme: ColorScheme
+
+    init(isActive: Bool, isWindowOnScreen: Bool, colorScheme: ColorScheme) {
+        self.isActive = isActive
+        self.isWindowOnScreen = isWindowOnScreen
+        self.colorScheme = colorScheme
+    }
+}
+
+private struct IsolatedTabRootView: View {
+    let tab: AppStore.Tab
+    let store: AppStore
+    let chrome: WindowChrome
+    @ObservedObject var visibility: IsolatedTabVisibility
+
+    var body: some View {
+        Group {
+            switch tab {
+            case .home:
+                HomeView(store: store, chrome: chrome, isActiveTab: visibility.isActive)
+            case .vibes:
+                VibeInsightsView(store: store, isActiveTab: visibility.isActive)
+            case .history:
+                HistoryView(store: store, isActiveTab: visibility.isActive)
+            case .settings:
+                SettingsView(store: store, isActiveTab: visibility.isActive)
+            case .ambient:
+                AmbientTimelineView(store: store, isActiveTab: visibility.isActive)
+            }
+        }
+        .environment(\.yapIsActiveTab, visibility.isActive)
+        .environment(\.yapWindowOnScreen, visibility.isWindowOnScreen)
+        .environment(\.colorScheme, visibility.colorScheme)
+        .tint(Palette.accent)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private final class IsolatedTabContainerNSView: NSView {
+    private struct TabEntry {
+        let host: NSHostingView<IsolatedTabRootView>
+        let visibility: IsolatedTabVisibility
+    }
+
+    private var entries: [AppStore.Tab: TabEntry] = [:]
+    private var activeTab: AppStore.Tab?
+
+    override func layout() {
+        super.layout()
+        guard let activeTab, let entry = entries[activeTab], !entry.host.isHidden else { return }
+        if entry.host.frame != bounds {
+            entry.host.frame = bounds
+            entry.host.layoutSubtreeIfNeeded()
+        }
+    }
+
+    func sync(
+        selectedTab: AppStore.Tab,
+        store: AppStore,
+        chrome: WindowChrome,
+        isWindowOnScreen: Bool,
+        colorScheme: ColorScheme
+    ) {
+        if entries[selectedTab] == nil {
+            let visibility = IsolatedTabVisibility(
+                isActive: true,
+                isWindowOnScreen: isWindowOnScreen,
+                colorScheme: colorScheme
+            )
+            let root = IsolatedTabRootView(
+                tab: selectedTab,
+                store: store,
+                chrome: chrome,
+                visibility: visibility
+            )
+            let host = NSHostingView(rootView: root)
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            host.translatesAutoresizingMaskIntoConstraints = true
+            host.autoresizingMask = [.width, .height]
+            host.frame = bounds
+            addSubview(host)
+            entries[selectedTab] = TabEntry(host: host, visibility: visibility)
+        }
+
+        activeTab = selectedTab
+        for (tab, entry) in entries {
+            let isActive = (tab == selectedTab)
+            if entry.visibility.isActive != isActive {
+                entry.visibility.isActive = isActive
+            }
+            if entry.visibility.isWindowOnScreen != isWindowOnScreen {
+                entry.visibility.isWindowOnScreen = isWindowOnScreen
+            }
+            if entry.visibility.colorScheme != colorScheme {
+                entry.visibility.colorScheme = colorScheme
+            }
+            if entry.host.isHidden != !isActive {
+                entry.host.isHidden = !isActive
+            }
+            if isActive && entry.host.frame != bounds {
+                entry.host.frame = bounds
+            }
+        }
+    }
+}
+
+private struct IsolatedTabContainer: NSViewRepresentable {
+    let selectedTab: AppStore.Tab
+    let store: AppStore
+    let chrome: WindowChrome
+    let isWindowOnScreen: Bool
+    let colorScheme: ColorScheme
+
+    func makeNSView(context: Context) -> IsolatedTabContainerNSView {
+        let view = IsolatedTabContainerNSView(frame: .zero)
+        view.sync(
+            selectedTab: selectedTab,
+            store: store,
+            chrome: chrome,
+            isWindowOnScreen: isWindowOnScreen,
+            colorScheme: colorScheme
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: IsolatedTabContainerNSView, context: Context) {
+        nsView.sync(
+            selectedTab: selectedTab,
+            store: store,
+            chrome: chrome,
+            isWindowOnScreen: isWindowOnScreen,
+            colorScheme: colorScheme
+        )
     }
 }
 
@@ -3870,11 +4115,22 @@ private struct LevelBars: View {
     let active: Bool
     let busy: Bool
     let levelProvider: (() -> Float)?
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     var body: some View {
-        TimelineView(.animation(paused: !active && !busy)) { timeline in
-            Canvas { context, size in
-                draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+        let shouldTick = (active || busy) && isActiveTab && windowOnScreen
+        Group {
+            if shouldTick {
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldTick)) { timeline in
+                    Canvas { context, size in
+                        draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            } else {
+                Canvas { context, size in
+                    draw(in: &context, size: size, time: 0)
+                }
             }
         }
         .accessibilityHidden(true)
@@ -4599,6 +4855,7 @@ private struct HistoryRow: View {
 
 private struct SettingsView: View {
     @ObservedObject var store: AppStore
+    var isActiveTab: Bool = true
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
@@ -5635,11 +5892,13 @@ private struct SettingsView: View {
     }
 
     private var resourceTimelineSection: some View {
-        ResourceTimelineSection(
+        let resourcesVisible = isActiveTab && (store.selectedSettingsCategory == .resources || !trimmedSearch.isEmpty)
+        return ResourceTimelineSection(
             monitor: store.resourcePreviewMonitor ?? ResourceUsageMonitor.shared,
             referenceNow: store.resourcePreviewNow,
             isPreview: store.resourcePreviewMonitor != nil
         )
+        .environment(\.yapIsActiveTab, resourcesVisible)
     }
 
     private var homeSection: some View {

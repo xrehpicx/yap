@@ -785,6 +785,8 @@ struct AmbientDayScrubber: View {
     var nowPillTextColor: Color = .white
     let onSelectMoment: (String) -> Void
     let onSelectMeeting: (String) -> Void
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private static let baselineY: CGFloat = 22
     private static let hitHeight: CGFloat = 17
@@ -866,8 +868,13 @@ struct AmbientDayScrubber: View {
                 }
 
                 if isLive {
-                    TimelineView(.everyMinute) { ctx in
-                        nowPill(at: x(ctx.date), date: ctx.date, width: width)
+                    if isActiveTab && windowOnScreen {
+                        TimelineView(.everyMinute) { ctx in
+                            nowPill(at: x(ctx.date), date: ctx.date, width: width)
+                        }
+                    } else {
+                        let now = Date()
+                        nowPill(at: x(now), date: now, width: width)
                     }
                 }
             }
@@ -1098,29 +1105,66 @@ struct AmbientSeekStrip: View {
 // MARK: - Small pieces
 
 /// The orange text caret from Yap's identity, blinking while speech is being captured.
+/// Stops its repeating CA animation cleanly whenever hidden, occluded, unfocused, or under Reduce Motion.
 struct AmbientCaret: View {
     let animate: Bool
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var on = true
+
+    private var shouldAnimate: Bool {
+        WindowAnimationGate.shouldAnimate(
+            isActiveTab: animate && isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
 
     var body: some View {
         RoundedRectangle(cornerRadius: 1, style: .continuous)
             .fill(Palette.accent)
             .frame(width: 2, height: 12)
-            .opacity(on ? 1 : 0.15)
-            .onAppear {
-                guard animate else { return }
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { on = false }
+            .opacity(shouldAnimate ? (on ? 1 : 0.15) : 1)
+            .onAppear { syncAnimation(active: shouldAnimate) }
+            .onChange(of: shouldAnimate) { _, active in syncAnimation(active: active) }
+            .onDisappear { syncAnimation(active: false) }
+    }
+
+    private func syncAnimation(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { on = true }
+        if active {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                on = false
             }
+        }
     }
 }
 
 /// The header's bottom hairline. While clips are being transcribed it turns caret-orange, with a
-/// brighter stretch sweeping across (a steady line under Reduce Motion).
+/// brighter stretch sweeping across (a steady line under Reduce Motion or when unfocused/occluded).
 struct AmbientHeaderHairline: View {
     let isFinalizing: Bool
     let scheme: ColorScheme
     let animate: Bool
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var sweep = false
+
+    private var shouldSweep: Bool {
+        isFinalizing && WindowAnimationGate.shouldAnimate(
+            isActiveTab: animate && isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -1130,14 +1174,9 @@ struct AmbientHeaderHairline: View {
                 if isFinalizing {
                     Rectangle()
                         .fill(Palette.accent)
-                        .frame(width: animate ? width * 0.22 : width)
-                        .opacity(animate ? 1 : 0.6)
-                        .offset(x: animate ? (sweep ? width : -width * 0.22) : 0)
-                        .onAppear {
-                            guard animate else { return }
-                            sweep = false
-                            withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) { sweep = true }
-                        }
+                        .frame(width: shouldSweep ? width * 0.22 : width)
+                        .opacity(shouldSweep ? 1 : 0.6)
+                        .offset(x: shouldSweep ? (sweep ? width : -width * 0.22) : 0)
                 }
             }
             .clipped()
@@ -1145,6 +1184,20 @@ struct AmbientHeaderHairline: View {
         .frame(height: isFinalizing ? 1.5 : 0.5)
         .accessibilityHidden(!isFinalizing)
         .accessibilityLabel("Finalizing clips")
+        .onAppear { syncSweep(active: shouldSweep) }
+        .onChange(of: shouldSweep) { _, active in syncSweep(active: active) }
+        .onDisappear { syncSweep(active: false) }
+    }
+
+    private func syncSweep(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { sweep = false }
+        if active {
+            withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) {
+                sweep = true
+            }
+        }
     }
 }
 

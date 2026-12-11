@@ -154,15 +154,17 @@ enum MeetingEmotionTagger {
 /// transcript is built, so it never delays dictation or the transcript itself.
 actor MeetingEmotionAnalyzer {
     static let shared = MeetingEmotionAnalyzer()
-    /// Off-ANE (`.cpuAndGPU` encoder) instance for the Always-On Ambient worker.
-    static let offANE = MeetingEmotionAnalyzer(encoderComputeUnits: .cpuAndGPU)
+    /// Off-ANE (`.cpuOnly` encoder) instance for the Always-On Ambient worker and main-process
+    /// Vibes mood scans while dictation/meetings hold the ANE. Strictly CPU/BNNS so the long-lived
+    /// main `Yap` process never allocates `MPSGraph` / `IOAccelerator (graphics)` Metal heaps.
+    static let offANE = MeetingEmotionAnalyzer(encoderComputeUnits: .cpuOnly)
     static let precision: SenseVoiceEncoderPrecision = .int8
 
     private var manager: SenseVoiceManager?
     private var evictTask: Task<Void, Never>?
-    private static let idleEvictSeconds: UInt64 = 120
+    static let idleEvictSeconds: UInt64 = 60
     /// nil = FluidAudio's default (Neural Engine for the int8 encoder).
-    private let encoderComputeUnits: MLComputeUnits?
+    nonisolated let encoderComputeUnits: MLComputeUnits?
 
     init(encoderComputeUnits: MLComputeUnits? = nil) {
         self.encoderComputeUnits = encoderComputeUnits
@@ -386,7 +388,8 @@ actor DictationSpeakerVerifier {
 /// - Yield while FLUX album art or an Ambient slice finalization holds the GPU / worker: the
 ///   off-ANE encoder sharing the GPU with them ran ~28× slower (56–137 s stalls).
 /// - Idle Mac (no dictation, no live meeting): the Neural Engine instance (~0.05 s/turn).
-/// - Dictating / recording: the `.cpuAndGPU` instance, so the ANE stays free for hold-to-talk.
+/// - Dictating / recording: the `.cpuOnly` off-ANE instance, so the ANE stays free for hold-to-talk
+///   and the main process never allocates Metal/MPSGraph `IOAccelerator` heaps.
 enum MoodScanScheduler {
     enum Decision: Equatable, Sendable {
         case yield

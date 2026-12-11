@@ -20,7 +20,7 @@ final class CLIOptionsTests: XCTestCase {
     func testDefaults() throws {
         let o = try CLIOptions.parse(["--model", "a/b", "--download-only"])
         XCTAssertEqual(o.port, 0)
-        XCTAssertEqual(o.idleTimeout, 600)
+        XCTAssertEqual(o.idleTimeout, 180)
         XCTAssertTrue(o.downloadOnly)
         XCTAssertTrue(o.cacheDir.path.hasSuffix("Library/Application Support/yap/models/mlx"))
     }

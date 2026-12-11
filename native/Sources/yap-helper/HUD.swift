@@ -1221,7 +1221,8 @@ private struct Waveform: View {
     @State private var motion = Motion()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        let shouldPause = model.content == nil || (paused && !busy)
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: shouldPause)) { timeline in
             Canvas { context, size in
                 let time = model.frozenTime ?? timeline.date.timeIntervalSinceReferenceDate
                 let targets = (busy || paused) ? Self.zeroBars : sampleBars()
@@ -1912,7 +1913,11 @@ private struct MeetingChip: View {
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.orange)
                     }
-                    MeetingMiniMeter(levelProvider: model.levelProvider, ink: ink, paused: model.isPaused)
+                    MeetingMiniMeter(
+                        levelProvider: model.levelProvider,
+                        ink: ink,
+                        paused: model.isPaused || !model.visible
+                    )
                     if let badge = model.markBadge {
                         HStack(spacing: 3) {
                             Image(systemName: "bookmark.fill")

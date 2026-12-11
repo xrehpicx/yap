@@ -191,20 +191,34 @@ struct SmartMergeBanner: View {
 struct CollabParticipantBar: View {
     @ObservedObject var store: AppStore
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     var body: some View {
         let room = store.collabRoom
+        let liveLevelsActive = windowOnScreen && isActiveTab
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    TimelineView(.periodic(from: .now, by: 0.1)) { _ in
-                        let levels = store.collabLevelsProvider?() ?? [:]
+                    if liveLevelsActive {
+                        TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                            let levels = store.collabLevelsProvider?() ?? [:]
+                            HStack(spacing: 5) {
+                                ForEach(room.participants) { p in
+                                    ParticipantChip(
+                                        participant: p, telemetry: levels[p.deviceId],
+                                        isActive: !room.isRoomPaused && room.activeMicDeviceId == p.deviceId,
+                                        isMuted: room.isRoomPaused || (p.isLocal ? room.isMuted : (levels[p.deviceId]?.isMuted ?? false)))
+                                }
+                            }
+                        }
+                    } else {
                         HStack(spacing: 5) {
                             ForEach(room.participants) { p in
                                 ParticipantChip(
-                                    participant: p, telemetry: levels[p.deviceId],
+                                    participant: p, telemetry: nil,
                                     isActive: !room.isRoomPaused && room.activeMicDeviceId == p.deviceId,
-                                    isMuted: room.isRoomPaused || (p.isLocal ? room.isMuted : (levels[p.deviceId]?.isMuted ?? false)))
+                                    isMuted: room.isRoomPaused || (p.isLocal && room.isMuted))
                             }
                         }
                     }

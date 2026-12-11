@@ -442,6 +442,7 @@ struct HomeNotetakerView: View {
     var embeddedInRightRail: Bool = false
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
 
     private enum LivePane: String, CaseIterable {
         case transcript = "Live Transcript"
@@ -676,6 +677,7 @@ struct HomeNotetakerView: View {
                 audioPlayer.stop()
                 listCoverPrefetcher.pauseAndClearQueue()
                 store.onSetNearbyDemand?("meetings", false)
+                transcriptCache = TranscriptLayoutCache()
             }
             .onChange(of: store.config.meetingAlbumArtEnabled) { _, enabled in
                 if !enabled { listCoverPrefetcher.pauseAndClearQueue() }
@@ -709,6 +711,9 @@ struct HomeNotetakerView: View {
             .onChange(of: store.selectedMeetingDocument?.id) { _, id in
                 if activeMeetingCoverMeetingId != id {
                     clearActiveMeetingCoverState()
+                }
+                if id == nil {
+                    transcriptCache = TranscriptLayoutCache()
                 }
                 syncAudioPlayerToSelectedMeeting()
                 // A jump requested before this meeting was open (Home → Open Loops).
@@ -3305,11 +3310,23 @@ struct HomeNotetakerView: View {
     }
 
     private var liveLevelMeters: some View {
-        TimelineView(.animation(minimumInterval: 0.1)) { _ in
-            HStack(spacing: 8) {
-                meterPill(label: "Mic", value: store.meetingMicLevelProvider?() ?? 0)
-                if store.meetingActiveCaptureMode == .dualChannel {
-                    meterPill(label: "Call", value: store.meetingSystemLevelProvider?() ?? 0)
+        let shouldTick = isActiveTab && windowOnScreen && !store.isMeetingPaused
+        return Group {
+            if shouldTick {
+                TimelineView(.animation(minimumInterval: 0.1, paused: !shouldTick)) { _ in
+                    HStack(spacing: 8) {
+                        meterPill(label: "Mic", value: store.meetingMicLevelProvider?() ?? 0)
+                        if store.meetingActiveCaptureMode == .dualChannel {
+                            meterPill(label: "Call", value: store.meetingSystemLevelProvider?() ?? 0)
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    meterPill(label: "Mic", value: 0)
+                    if store.meetingActiveCaptureMode == .dualChannel {
+                        meterPill(label: "Call", value: 0)
+                    }
                 }
             }
         }

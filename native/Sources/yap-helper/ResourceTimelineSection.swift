@@ -19,10 +19,16 @@ struct ResourceTimelineSection: View {
     var isPreview: Bool = false
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapIsActiveTab) private var isActiveTab
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var selectedTrack: ChartTrack = .both
     @State private var hoveredSample: ResourceSample? = nil
     @State private var hoverNormalizedX: CGFloat? = nil
     @State private var confirmClear = false
+
+    private var liveRefreshActive: Bool {
+        !isPreview && isActiveTab && windowOnScreen
+    }
 
     private var summary: ResourceUsageSummary { monitor.summary }
     private var samples: [ResourceSample] { monitor.samples }
@@ -74,8 +80,10 @@ struct ResourceTimelineSection: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: isPreview) {
-            guard !isPreview else { return }
+        .task(id: liveRefreshActive) {
+            guard liveRefreshActive else { return }
+            monitor.beginUIObserving()
+            defer { monitor.endUIObserving() }
             monitor.sampleNow(persist: false)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)

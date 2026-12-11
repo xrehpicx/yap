@@ -20,11 +20,19 @@ enum BackdropBlurStyle: String, Equatable, Sendable {
 /// and dark/light appearance so `AppleMusicCoverBackdrop` renders a single cached `NSImage` with
 /// zero per-frame blur shaders, `0%` idle CPU/GPU, and identical fidelity in live windows and previews.
 enum BlurredCoverBackdropCache {
+    static let cacheCountLimit = 12
+    static let cacheTotalCostLimit = 24 * 1024 * 1024 // 24 MB max blurred backdrop RAM
+
     private static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
+        c.countLimit = cacheCountLimit
+        c.totalCostLimit = cacheTotalCostLimit
         return c
     }()
+
+    static var cacheLimits: (countLimit: Int, totalCostLimit: Int) {
+        (cache.countLimit, cache.totalCostLimit)
+    }
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private static let maskCache: NSCache<NSString, CIImage> = {
         let c = NSCache<NSString, CIImage>()
@@ -59,7 +67,13 @@ enum BlurredCoverBackdropCache {
             rendered = renderProgressiveCrown(from: image, style: style, isDark: isDark)
         }
         guard let rendered else { return nil }
-        cache.setObject(rendered, forKey: fullKey)
+        let byteCost: Int
+        if let rep = rendered.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            byteCost = rep.pixelsWide * rep.pixelsHigh * 4
+        } else {
+            byteCost = Int(rendered.size.width * rendered.size.height * 4)
+        }
+        cache.setObject(rendered, forKey: fullKey, cost: max(1, byteCost))
         return rendered
     }
 
@@ -688,6 +702,9 @@ struct FramelessAlbumSleeve: View {
     @State private var isHovered = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -698,11 +715,17 @@ struct FramelessAlbumSleeve: View {
         let dominantColor = palette?.dominant.swiftUIColor ?? fallbackColors.0
         let secondaryColor = palette?.accent.swiftUIColor ?? fallbackColors.1
         let accentColor = thirdFallbackColor ?? fallbackColors.1
+        let shouldAnimateFluid = WindowAnimationGate.shouldAnimate(
+            isActiveTab: isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
 
         ZStack(alignment: .bottomTrailing) {
-            // 1. Rich dark-grounded fallback gradient (or ProMotion liquid-mesh painting animation while generating).
+            // 1. Rich dark-grounded fallback gradient (or 20 Hz liquid-mesh painting animation while generating).
             if isGenerating && image == nil {
-                if reduceMotion {
+                if !shouldAnimateFluid {
                     ZStack {
                         LinearGradient(
                             colors: [fallbackColors.0, fallbackColors.1],
@@ -717,9 +740,8 @@ struct FramelessAlbumSleeve: View {
                         )
                     }
                 } else {
-                    // Strictly mounted only while generating with no image -> 0% idle CPU/GPU once cached.
-                    // Native display-synced TimelineView(.animation) for 60/120 Hz ProMotion smoothness.
-                    TimelineView(.animation) { context in
+                    // Strictly mounted only while generating with no image, key window, active tab -> 0% idle CPU/GPU.
+                    TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateFluid)) { context in
                         let t = context.date.timeIntervalSinceReferenceDate
                         // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
                         let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)

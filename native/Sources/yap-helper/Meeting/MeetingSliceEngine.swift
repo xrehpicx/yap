@@ -1894,10 +1894,10 @@ enum MeetingReplayRunner {
 // MARK: - Warm-TTL Off-ANE Incremental Finalizer Worker (`yap-helper ambient-finalize`)
 
 /// Out-of-process `.background` QoS off-ANE (`.cpuAndGPU`) slice finalizer that stays warm for
-/// `idleTTLSeconds` (default 120 s) between ambient slices so models don't reload on every slice,
-/// then exits cleanly to return 100% of ML RAM to macOS when the room goes quiet.
+/// `idleTTLSeconds` (default 60 s) between ambient slices so models don't reload on every slice,
+/// then exits cleanly to return 100% of ML RAM (~580 MB) to macOS when the room goes quiet.
 enum AmbientFinalizeWorker {
-    static let defaultIdleTTLSeconds: TimeInterval = 120.0
+    static let defaultIdleTTLSeconds: TimeInterval = 60.0
 
     struct Request: Codable, Sendable {
         let sessionDir: String

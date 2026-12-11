@@ -299,13 +299,13 @@ struct HomeStatsHeader: View {
     let onSelectMeeting: (String) -> Void
 
     var body: some View {
-        if isActiveTab {
-            // Ticks once a minute while Home is visible so the "now" caret walks along the day.
+        if isActiveTab && store.isMainWindowVisibleOnScreen {
+            // Ticks once a minute while Home is visible on screen so the "now" caret walks along the day.
             TimelineView(.everyMinute) { context in
                 content(at: context.date)
             }
         } else {
-            // Static snapshot when Home is hidden in the persistent tab ZStack -> 0% idle timer wakeups.
+            // Static snapshot when Home is hidden or window occluded -> 0% idle timer wakeups.
             content(at: Date())
         }
     }
@@ -1982,26 +1982,49 @@ private struct StatsCallout: View {
     }
 }
 
-/// Yap's orange caret marking "now". Blinks only while the window is key, and never with
-/// Reduce Motion. (Same rule as `Blink` in SettingsWindow.swift.)
+/// Yap's orange caret marking "now". Blinks only while the window is key, unoccluded, and on the
+/// active tab, and never with Reduce Motion. Uses GPU-composited CoreAnimation opacity (~0% CPU)
+/// instead of a 30 Hz `TimelineView` that triggers full-window SwiftUI layout.
 struct StatsCaret: View {
     var width: CGFloat = 2
     var height: CGFloat = 16
     var blinks = true
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapWindowOnScreen) private var windowOnScreen
+    @Environment(\.yapIsActiveTab) private var isActiveTab
+    @State private var dim = false
+
+    private var shouldBlink: Bool {
+        blinks && WindowAnimationGate.shouldAnimate(
+            isActiveTab: isActiveTab,
+            isWindowOnScreen: windowOnScreen,
+            isWindowKey: activeState == .key,
+            reduceMotion: reduceMotion
+        )
+    }
 
     var body: some View {
-        let blinking = blinks && activeState == .key && !reduceMotion
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !blinking)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            Capsule()
-                .fill(Palette.accent)
-                .frame(width: width, height: height)
-                .opacity(blinking ? 0.25 + 0.75 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1)) : 1)
+        Capsule()
+            .fill(Palette.accent)
+            .frame(width: width, height: height)
+            .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
+            .frame(width: width, height: height)
+            .accessibilityHidden(true)
+            .onAppear { syncAnimation(active: shouldBlink) }
+            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+            .onDisappear { syncAnimation(active: false) }
+    }
+
+    private func syncAnimation(active: Bool) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { dim = false }
+        if active {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                dim = true
+            }
         }
-        .frame(width: width, height: height)
-        .accessibilityHidden(true)
     }
 }
 

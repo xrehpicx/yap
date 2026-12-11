@@ -1,3 +1,4 @@
+import CoreML
 import FluidAudio
 import Foundation
 
@@ -60,9 +61,94 @@ enum MeetingSpeakerEmbeddingBackend: String, Sendable {
 actor MeetingSpeakerEmbedder {
     static let shared = MeetingSpeakerEmbedder()
 
+    /// Always run CAM++ on CPU/BNNS: it is tiny (~7.2M params) and dynamic `RangeDim` inputs on
+    /// `.cpuAndGPU` compile & leak a fresh ~13 MB `MPSGraph` `IOAccelerator (graphics)` heap for
+    /// every distinct clip length.
+    static let computeUnits: MLComputeUnits = .cpuOnly
+    /// Idle eviction timeout (seconds) so CAM++ returns 100% of its CPU memory between slices.
+    static let idleEvictSeconds: UInt64 = 60
+    /// Quantize clip lengths to 0.5 s (8,000 samples @ 16 kHz) increments so BNNS/CoreML graph
+    /// caches stay bounded to at most 37 shapes across 2.0 s ... 20.0 s.
+    static let clipQuantizeStepSamples: Int = 8_000
+
     private var embedder: CampPlusEmbedder?
+    private var evictTask: Task<Void, Never>?
+    private let idleEvictNanoseconds: UInt64
+
+    init(idleEvictSeconds: UInt64 = MeetingSpeakerEmbedder.idleEvictSeconds) {
+        self.idleEvictNanoseconds = idleEvictSeconds * 1_000_000_000
+    }
+
+    /// True while CAM++ Core ML models are currently resident in memory.
+    var isLoaded: Bool { embedder != nil }
 
     static var isCampPlusCached: Bool { MeetingEnhancementModel.campPlus.isCached }
+
+    /// Immediately releases the cached CAM++ Core ML model to return its RAM to macOS.
+    func evictNow() {
+        evictTask?.cancel()
+        evictTask = nil
+        if embedder != nil {
+            embedder = nil
+            Log.info("meeting-embedder: evicted idle CAM++ model")
+        }
+    }
+
+    private func touchIdleEviction() {
+        evictTask?.cancel()
+        let delay = idleEvictNanoseconds
+        guard delay > 0 else { return }
+        evictTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            await self?.evictNow()
+        }
+    }
+
+    /// Quantizes `samples` down to a multiple of `step` samples (keeping at least `minSamples`)
+    /// so dynamic-shape CoreML/BNNS caches only ever see a tiny fixed set of lengths.
+    static func quantizedClip(
+        _ samples: [Float],
+        step: Int = clipQuantizeStepSamples,
+        minSamples: Int = 32_000
+    ) -> [Float] {
+        guard step > 0, samples.count >= minSamples else { return samples }
+        let snapped = max(minSamples, (samples.count / step) * step)
+        if snapped >= samples.count { return samples }
+        return Array(samples.prefix(snapped))
+    }
+
+    /// Loads both CAM++ stages (`preprocessor` + `model`) strictly with `.cpuOnly` so the long-lived
+    /// main `Yap` process never allocates `MPSGraph` / `IOAccelerator (graphics)` Metal heaps.
+    static func loadModels(from directory: URL) throws -> CampPlusModels {
+        let cpu = MLModelConfiguration()
+        cpu.computeUnits = computeUnits
+        let pre = try loadModel(named: ModelNames.CampPlus.preprocessor, from: directory, configuration: cpu)
+        let model = try loadModel(named: ModelNames.CampPlus.model, from: directory, configuration: cpu)
+        return CampPlusModels(preprocessor: pre, model: model)
+    }
+
+    private static func loadModel(
+        named name: String,
+        from directory: URL,
+        configuration: MLModelConfiguration
+    ) throws -> MLModel {
+        let compiled = directory.appendingPathComponent("\(name).mlmodelc")
+        let pkg = directory.appendingPathComponent("\(name).mlpackage")
+        let url: URL
+        if FileManager.default.fileExists(atPath: compiled.path) {
+            url = compiled
+        } else if FileManager.default.fileExists(atPath: pkg.path) {
+            url = try MLModel.compileModel(at: pkg)
+        } else {
+            throw NSError(
+                domain: "MeetingSpeakerEmbedder",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "CAM++ model not found: \(name)"]
+            )
+        }
+        return try MLModel(contentsOf: url, configuration: configuration)
+    }
 
     /// The backend a finalization run uses for stitching.
     static func resolveBackend(
@@ -151,10 +237,14 @@ actor MeetingSpeakerEmbedder {
         sys: [Float]
     ) async -> [String: [Float]] {
         guard Self.isCampPlusCached, let embedder = loadEmbedder() else { return [:] }
+        defer { touchIdleEviction() }
         var out: [String: [Float]] = [:]
         for sid in speakerIds {
-            guard let clip = Self.speakerClip(speakerId: sid, segments: segments, mic: mic, sys: sys),
-                  let emb = try? await embedder.embed(audio: clip),
+            guard let rawClip = Self.speakerClip(speakerId: sid, segments: segments, mic: mic, sys: sys) else {
+                continue
+            }
+            let clip = Self.quantizedClip(rawClip)
+            guard let emb = try? await embedder.embed(audio: clip),
                   emb.count == CampPlusEmbedder.embeddingDim
             else { continue }
             let unit = SpeakerVoiceprintStore.normalize(emb)
@@ -164,15 +254,27 @@ actor MeetingSpeakerEmbedder {
     }
 
     private func loadEmbedder() -> CampPlusEmbedder? {
+        evictTask?.cancel()
+        evictTask = nil
         if let embedder { return embedder }
         do {
-            let models = try CampPlusModels.load(from: MeetingEnhancementModel.campPlus.directory)
+            let models = try Self.loadModels(from: MeetingEnhancementModel.campPlus.directory)
             let e = CampPlusEmbedder(models: models)
             embedder = e
             return e
         } catch {
             Log.info("meeting-embedder: CAM++ unavailable (\(error.localizedDescription)); using WeSpeaker")
             return nil
+        }
+    }
+
+    /// Test helper: injects a prebuilt `CampPlusEmbedder` or verifies eviction scheduling.
+    func installForTesting(_ embedder: CampPlusEmbedder?) {
+        evictTask?.cancel()
+        evictTask = nil
+        self.embedder = embedder
+        if embedder != nil {
+            touchIdleEviction()
         }
     }
 }
