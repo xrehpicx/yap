@@ -197,6 +197,46 @@ actor SpeculativePolisher {
     /// formatting ships immediately (~0 ms extra) instead of blocking paste for 260–500 ms.
     static let keyUpPolishDeadlineMs = 30
 
+    /// Extended key-up budget when the take will immediately send/submit (e.g. trailing
+    /// `"send message"` voice command or auto-send app): once Return fires, a late-polish
+    /// patch can never fix the already-sent message, so wait briefly for in-flight polish first.
+    static let sendKeyUpPolishDeadlineMs = 300
+
+    /// Returns the key-up polish wait budget in milliseconds (`300` ms when Return/send will
+    /// fire immediately; `30` ms for normal non-send dictations with async late-polish patching).
+    nonisolated static func polishKeyUpDeadlineMs(willPressReturn: Bool) -> Int {
+        willPressReturn ? sendKeyUpPolishDeadlineMs : keyUpPolishDeadlineMs
+    }
+
+    /// Evaluates before calling `resolveFinalWithDeadline` whether the take will immediately
+    /// execute a send/submit/key action (e.g. trailing `"send message"` or auto-send app),
+    /// preventing late-polish patching after delivery.
+    nonisolated static func willPressReturnBeforePolish(
+        raw: String,
+        format: Bool,
+        voiceCommands: [VoiceCommandRule],
+        autoSendsReturn: Bool,
+        suppressPostActions: Bool = false
+    ) -> Bool {
+        guard !suppressPostActions else { return false }
+        if autoSendsReturn { return true }
+        guard !voiceCommands.isEmpty else { return false }
+        if let matched = VoiceCommandMatcher.match(in: raw, rules: voiceCommands),
+           matched.rule.action != .hook
+        {
+            return true
+        }
+        if format {
+            let formatted = Formatter.format(raw)
+            if let matched = VoiceCommandMatcher.match(in: formatted, rules: voiceCommands),
+               matched.rule.action != .hook
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     static let liveFinalizer: Finalizer = { work in
         await Dictation.finalizeDetailed(
             from: work.raw,
@@ -450,6 +490,12 @@ enum LatePolishPatcher {
     enum Decision: Equatable {
         case apply(KeyUpPatch)
         case skip(String)
+    }
+
+    /// Whether a late-polish patch may be scheduled after delivery. Never schedule once Return /
+    /// a post-paste key action has fired (`sent == true` or `postAction != nil`).
+    static func shouldSchedule(postAction: PostPasteAction?, sent: Bool) -> Bool {
+        !sent && postAction == nil
     }
 
     /// - Parameters:

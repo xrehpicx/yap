@@ -1377,6 +1377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 if self.config.format && self.config.enableITN {
                     Task.detached(priority: .utility) { InverseTextNormalization.warmUp() }
                 }
+                self.personalVocabulary.refreshIfNeeded(force: true)
+                self.refreshEnrolledSpeakerNamesIfStale(force: true)
                 if self.config.format && DisfluencyCleaner.shared.isAvailable {
                     Task.detached(priority: .userInitiated) {
                         DisfluencyCleaner.shared.warmUp()
@@ -1479,6 +1481,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var enrolledSpeakerNameTerms: [String] = []
     private var enrolledSpeakerNamesRefreshedAt: TimeInterval = -.greatestFiniteMagnitude
     private var enrolledSpeakerNamesRefreshing = false
+    /// Cached permission-free personal vocabulary (`LocalDictionary`, macOS Text Replacements,
+    /// recurring `history.jsonl` terms), refreshed asynchronously off the dictation hot path.
+    private let personalVocabulary = PersonalVocabularyCache.shared
 
     private func refreshEnrolledSpeakerNamesIfStale(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
@@ -1501,12 +1506,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard wantsVocabulary else { return }
         let thisTake = take
         let learned = learnedRules
-        var always = config.vocabulary
+        var always = Vocabulary.appendingSpeakerNames(enrolledSpeakerNameTerms, to: config.vocabulary)
         for term in learned.alwaysTerms where !always.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
             always.append(term)
         }
-        always = Vocabulary.appendingSpeakerNames(enrolledSpeakerNameTerms, to: always)
         refreshEnrolledSpeakerNamesIfStale()
+        let personalTerms = personalVocabulary.cachedTerms()
+        personalVocabulary.refreshIfNeeded()
         let (readScreen, debug) = (config.screenContext, config.debug)
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
@@ -1516,7 +1522,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let texts = readScreen ? ScreenContext.visibleText() : []
             let readMs = Self.milliseconds(since: started)
             var vocabulary = ScreenVocabulary(
-                texts: texts, always: always, supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
+                texts: texts, always: always, personal: personalTerms,
+                supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
             if await transcriber.supportsVocabulary {
                 // Learned specs first: they carry Class A aliases, and Class B terms stay canonical-only.
                 let learnedSpecs = Array(learned.vocabSpecs.suffix(40))
@@ -2506,15 +2513,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             takeID: finalTakeID, raw: raw, context: finalContext,
                             screenVersion: finalScreenSnap.version)
                         let polisher = self.polisher
-                        // Hard key-up deadline: a polish that isn't ready within ~30 ms never blocks
-                        // paste. Deterministic text ships now; the late polish may patch in afterwards.
+                        let sendBundleID = targetFocus?.bundleID ?? frontBundleID
+                        let suppressLivePostActions = liveSessionActive && self.liveTyper.isSessionActive
+                            && (self.liveTyper.everLeftLive || self.liveTyper.state != .live)
+                        let willPressReturn = SpeculativePolisher.willPressReturnBeforePolish(
+                            raw: raw,
+                            format: shouldFormat,
+                            voiceCommands: activeVoiceCommands,
+                            autoSendsReturn: self.config.sendsReturn(in: sendBundleID),
+                            suppressPostActions: suppressLivePostActions)
+                        let polishDeadlineMs = SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: willPressReturn)
+                        // Key-up deadline: 30 ms for normal dictations (late patch handles slow polish),
+                        // or 300 ms when Return/send will fire immediately (late patch cannot fix a sent message).
                         let resolution = await polisher.resolveFinalWithDeadline(
-                            key: finalKey, acoustic: acoustic, context: finalContext, screen: screen)
+                            key: finalKey, acoustic: acoustic, context: finalContext, screen: screen,
+                            deadlineMs: polishDeadlineMs)
                         let entry = resolution.deliveredEntry
                         var latePolish: Task<SyncPolishMemo.Entry, Never>? = nil
                         if case .deadlineFallback(_, let late) = resolution {
-                            latePolish = late
-                            Log.info("polish: missed \(SpeculativePolisher.keyUpPolishDeadlineMs) ms key-up deadline → delivering formatted text, late patch pending")
+                            if willPressReturn {
+                                late.cancel()
+                                Log.info("polish: missed \(polishDeadlineMs) ms send deadline → delivering formatted text, skipping late patch")
+                            } else {
+                                latePolish = late
+                                Log.info("polish: missed \(polishDeadlineMs) ms key-up deadline → delivering formatted text, late patch pending")
+                            }
                         }
                         let output = entry.output
                         let text = output.text
@@ -3011,19 +3034,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             } else {
                 hud.hide()
             }
+            let effectiveLatePolish = LatePolishPatcher.shouldSchedule(postAction: postAction, sent: sent) ? latePolish : nil
+            if effectiveLatePolish == nil { latePolish?.cancel() }
             if !sent {
                 startEditWatchOrLatePolish(
                     text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
-                    latePolish: postAction == nil ? latePolish : nil, deliveryTake: deliveryTake,
+                    latePolish: effectiveLatePolish, deliveryTake: deliveryTake,
                     screen: screen, insertionContext: insertionContextForLatePolish)
             }
         case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
             hud.hide()
+            let effectiveLatePolish = LatePolishPatcher.shouldSchedule(postAction: postAction, sent: sent) ? latePolish : nil
+            if effectiveLatePolish == nil { latePolish?.cancel() }
             if !sent {
                 startEditWatchOrLatePolish(
                     text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
-                    latePolish: postAction == nil ? latePolish : nil, deliveryTake: deliveryTake,
+                    latePolish: effectiveLatePolish, deliveryTake: deliveryTake,
                     screen: screen, insertionContext: insertionContextForLatePolish)
             }
         }
