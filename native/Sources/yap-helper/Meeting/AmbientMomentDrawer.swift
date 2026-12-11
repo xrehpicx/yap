@@ -316,13 +316,20 @@ struct AmbientMomentDrawer: View {
                         }
                     )
                 case .cue(let cue, let time):
-                    let canPlay = (hasAudioOnDisk ?? true) && clock.hasAudio(at: time)
+                    let audioDur = max(0, clock.total - clock.audioOffset)
+                    let resolvedTarget = AmbientCueClip.resolveTarget(
+                        for: cue,
+                        sessionStart: moment.start,
+                        doc: doc,
+                        sessionDuration: audioDur
+                    )
+                    let canPlay = (hasAudioOnDisk ?? true) && resolvedTarget.audioRange != nil
                     AmbientMarginNote(
-                        timeLabel: AmbientFormat.clock(clock.display(time)),
+                        timeLabel: AmbientFormat.clock(clock.display(resolvedTarget.transcriptTimestamp)),
                         symbol: cue.symbol,
                         text: Self.cueText(cue),
                         hasAudio: canPlay,
-                        onPlay: { play(fromTranscript: time) },
+                        onPlay: { play(fromTranscript: resolvedTarget.transcriptTimestamp) },
                         clipId: cue.id,
                         player: player,
                         onToggleClip: {

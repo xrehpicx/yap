@@ -9,14 +9,17 @@ import SwiftUI
 /// panels arrive or change in the background.
 struct MeetingCompanionRail: View {
     @ObservedObject var store: AppStore
+    var headerHeight: CGFloat = 32
+    /// When true, renders flush with a crisp 0.5 pt leading hairline and subtle translucent surface
+    /// so the full-width Meeting Detail cover backdrop flows seamlessly behind the rail.
+    var translucentOverCover: Bool = false
     var onCollapse: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let hasPanels = store.selectedMeetingHasAgentPanels
         let showAgent = hasPanels && store.companionRailTab == .agent
-        VStack(alignment: .leading, spacing: 0) {
+        let content = VStack(alignment: .leading, spacing: 0) {
             if hasPanels {
                 header
                 Rectangle()
@@ -26,12 +29,30 @@ struct MeetingCompanionRail: View {
             if showAgent {
                 MeetingAgentPanelsView(store: store)
             } else {
-                MeetingSideNotesPane(store: store, onCollapse: onCollapse, showsHeader: !hasPanels, drawsCard: false)
+                MeetingSideNotesPane(
+                    store: store,
+                    onCollapse: onCollapse,
+                    showsHeader: !hasPanels,
+                    drawsCard: false,
+                    headerHeight: headerHeight
+                )
             }
         }
-        .background(shape.fill(Surface.card(scheme)))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        if translucentOverCover {
+            content
+                .background(scheme == .dark ? Color.black.opacity(0.14) : Color.white.opacity(0.28))
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Surface.hairline(scheme))
+                        .frame(width: 0.5)
+                }
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            content
+                .background(shape.fill(Surface.card(scheme)))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        }
     }
 
     private var agentSegmentTitle: String {
@@ -64,7 +85,7 @@ struct MeetingCompanionRail: View {
         }
         .padding(.leading, 8)
         .padding(.trailing, 8)
-        .frame(height: 32)
+        .frame(height: headerHeight)
     }
 
     private func segment(_ title: String, tab: CompanionRailTab, dot: Color?) -> some View {

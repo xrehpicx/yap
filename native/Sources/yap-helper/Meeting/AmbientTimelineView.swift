@@ -1743,25 +1743,38 @@ struct AmbientTimelineView: View {
         }
         guard audioExists else { return false }
         if let doc = docs[moment.id] {
+            let audioDuration = max(
+                0,
+                max(moment.durationSeconds, doc.metrics.durationSeconds) - (doc.audioStartOffsetSeconds ?? 0)
+            )
             let target = AmbientCueClip.resolveTarget(
                 for: c,
                 sessionStart: moment.start,
                 doc: doc,
-                sessionDuration: max(moment.durationSeconds, doc.metrics.durationSeconds)
+                sessionDuration: audioDuration
             )
             return target.audioRange != nil
         }
-        return true
+        return AmbientCueClip.resolveTarget(
+            for: c,
+            sessionStart: moment.start,
+            doc: nil,
+            sessionDuration: moment.durationSeconds
+        ).audioRange != nil
     }
 
     private func openCueConversation(_ c: AmbientTimelineCue, in m: AmbientTimelineMoment) {
         player.stopClip()
         let doc = docs[m.id]
+        let audioDuration = max(
+            0,
+            max(m.durationSeconds, doc?.metrics.durationSeconds ?? 0) - (doc?.audioStartOffsetSeconds ?? 0)
+        )
         let target = AmbientCueClip.resolveTarget(
             for: c,
             sessionStart: m.start,
             doc: doc,
-            sessionDuration: max(m.durationSeconds, doc?.metrics.durationSeconds ?? 0)
+            sessionDuration: audioDuration
         )
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
             unlockMoment(m, openFocusedAt: target.transcriptTimestamp)
