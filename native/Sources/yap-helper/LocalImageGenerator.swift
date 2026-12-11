@@ -833,6 +833,9 @@ actor LocalImageGenerator {
     static let approximateDownloadSizeLabel = "4.6 GB"
     static let defaultWidth = 512
     static let defaultHeight = 512
+    /// `2:1` landscape dimensions for crown/hero backdrop covers (Home, Ambient, Voice Vibes).
+    static let landscapeCoverWidth = 768
+    static let landscapeCoverHeight = 384
     static let defaultSteps = 2
 
     /// Primary Yap-managed model cache directory.
@@ -895,8 +898,11 @@ actor LocalImageGenerator {
         activityLock.unlock()
     }
 
-    /// Cover cache schema version (`v2` cleanly regenerates old `v0.1.44` beige/slab covers).
+    /// Square cover cache schema version (`v2` for `512×512` Meeting covers).
     static let coverCacheVersion = "v2"
+    /// Landscape cover cache schema version (`v3` for `768×384` `2:1` Home, Ambient & Voice Vibes covers;
+    /// `v2` files remain readable as instant fallback).
+    static let landscapeCoverCacheVersion = "v3"
 
     private static let hotkeyActivityLock = NSLock()
     private nonisolated(unsafe) static var _lastDictationHotkeyAt: Date = .distantPast
@@ -1007,14 +1013,14 @@ actor LocalImageGenerator {
         meetingDirectory.appendingPathComponent("cover-\(coverCacheVersion).png")
     }
 
-    /// Ambient day cover path under `~/Library/Application Support/yap/ambient/covers/`.
+    /// Ambient day cover path under `~/Library/Application Support/yap/ambient/covers/` (`v3` `768×384` landscape).
     nonisolated static func ambientDayCoverURL(dayKey: String, contentHash: String) -> URL {
-        ambientCoversDirectory.appendingPathComponent("day-\(dayKey)-\(coverCacheVersion)-\(contentHash).png")
+        ambientCoversDirectory.appendingPathComponent("day-\(dayKey)-\(landscapeCoverCacheVersion)-\(contentHash).png")
     }
 
-    /// Voice Vibe cover path under `~/Library/Application Support/yap/vibes/covers/`.
+    /// Voice Vibe cover path under `~/Library/Application Support/yap/vibes/covers/` (`v3` `768×384` landscape).
     nonisolated static func vibeCoverURL(identifier: String, contentHash: String) -> URL {
-        vibeCoversDirectory.appendingPathComponent("vibe-\(identifier)-\(coverCacheVersion)-\(contentHash).png")
+        vibeCoversDirectory.appendingPathComponent("vibe-\(identifier)-\(landscapeCoverCacheVersion)-\(contentHash).png")
     }
 
     nonisolated static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
@@ -1022,11 +1028,31 @@ actor LocalImageGenerator {
         return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
     }
 
+    private nonisolated(unsafe) static let decodedImageCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 96
+        return c
+    }()
+
+    nonisolated static func clearDecodedImageCache() {
+        decodedImageCache.removeAllObjects()
+    }
+
     nonisolated static func loadCachedImage(at url: URL) -> NSImage? {
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
+        let path = url.standardizedFileURL.path
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return nil }
+        let mtime = ((attrs[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { return nil }
+        let cacheKey = "\(path)@\(Int64((mtime * 1000.0).rounded()))#\(size)" as NSString
+        if let hit = decodedImageCache.object(forKey: cacheKey) {
+            return hit
+        }
+        guard let data = try? Data(contentsOf: url),
               let img = NSImage(data: data)
         else { return nil }
+        decodedImageCache.setObject(img, forKey: cacheKey)
         return img
     }
 
@@ -1381,6 +1407,8 @@ actor LocalImageGenerator {
         brief: CoverArtBrief,
         destinationURL: URL,
         seed: UInt64,
+        width: Int = LocalImageGenerator.defaultWidth,
+        height: Int = LocalImageGenerator.defaultHeight,
         forceRegenerate: Bool = false,
         backgroundCover: Bool = true,
         version: Int = 1,
@@ -1389,6 +1417,7 @@ actor LocalImageGenerator {
         promptBuilder: ((_ correctiveClause: String?) -> String)? = nil,
         renderAttempt: CoverRenderAttempt? = nil
     ) async throws -> GeneratedImageResult {
+        let isLandscape = width > height
         if !forceRegenerate,
            FileManager.default.fileExists(atPath: destinationURL.path),
            let data = try? Data(contentsOf: destinationURL),
@@ -1397,11 +1426,11 @@ actor LocalImageGenerator {
             return GeneratedImageResult(
                 pngData: data,
                 outputURL: destinationURL,
-                width: Self.defaultWidth,
-                height: Self.defaultHeight,
+                width: width,
+                height: height,
                 steps: Self.defaultSteps,
                 seed: seed,
-                sanitizedPrompt: promptBuilder?(nil) ?? brief.buildFluxPrompt(),
+                sanitizedPrompt: promptBuilder?(nil) ?? brief.buildFluxPrompt(isLandscape: isLandscape),
                 generationSeconds: 0,
                 peakMemoryGB: 0
             )
@@ -1437,7 +1466,7 @@ actor LocalImageGenerator {
         var corrective: String? = nil
         var acceptedData: Data? = nil
         var bestUsableCandidate: ScoredCandidate? = nil
-        var acceptedPrompt = promptBuilder?(nil) ?? brief.buildFluxPrompt()
+        var acceptedPrompt = promptBuilder?(nil) ?? brief.buildFluxPrompt(isLandscape: isLandscape)
         var acceptedSeed = seed
         var totalGenSeconds = 0.0
         var peakMem = 0.0
@@ -1449,7 +1478,7 @@ actor LocalImageGenerator {
 
         for attempt in 0..<maxAttempts {
             let attemptSeed = seed &+ UInt64(attempt) &* 7_919
-            let attemptPrompt = promptBuilder?(corrective) ?? brief.buildFluxPrompt(correctiveClause: corrective)
+            let attemptPrompt = promptBuilder?(corrective) ?? brief.buildFluxPrompt(correctiveClause: corrective, isLandscape: isLandscape)
             let result: GeneratedImageResult
             if let renderAttempt {
                 result = try await renderAttempt(attemptPrompt, stagingURL, attemptSeed)
@@ -1457,8 +1486,8 @@ actor LocalImageGenerator {
                 result = try await generate(
                     prompt: attemptPrompt,
                     outputURL: stagingURL,
-                    width: Self.defaultWidth,
-                    height: Self.defaultHeight,
+                    width: width,
+                    height: height,
                     steps: Self.defaultSteps,
                     seed: attemptSeed,
                     backgroundCover: backgroundCover
@@ -1520,7 +1549,7 @@ actor LocalImageGenerator {
             finalData = best.pngData
             acceptedPrompt = best.prompt
             acceptedSeed = best.seed
-        } else if let gradientPNG = CoverImageQA.renderFallbackGradientPNG(paletteNames: brief.palette) {
+        } else if let gradientPNG = CoverImageQA.renderFallbackGradientPNG(paletteNames: brief.palette, width: width, height: height) {
             Log.info("flux2-klein QA fallback: committing rich gradient tile for \(destinationURL.lastPathComponent) (all attempts fatally unusable)")
             finalData = gradientPNG
         } else {
@@ -1558,8 +1587,8 @@ actor LocalImageGenerator {
         return GeneratedImageResult(
             pngData: finalData,
             outputURL: destinationURL,
-            width: Self.defaultWidth,
-            height: Self.defaultHeight,
+            width: width,
+            height: height,
             steps: Self.defaultSteps,
             seed: acceptedSeed,
             sanitizedPrompt: acceptedPrompt,

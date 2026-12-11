@@ -69,18 +69,21 @@ final class WindowPreviewTests: XCTestCase {
                 Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
                 store.selectedTab = .ambient
             }),
-            // Approved Fable 5.2 Ambient Timeline: "Sleeve with the date" + 176pt full-bleed backdrop + tinted scrubber.
+            // Approved v0.1.51 Ambient Timeline: 44×44 center sleeve + dimmed symmetric progressive-blur 768×384 crown + tinted scrubber.
             ("ambient-timeline-cover", CGSize(width: 840, height: 560), { store in
                 Self.seedAmbient(store, phase: .capturingEpisode(sessionId: "amb-live"), pending: 0)
-                if let url = Self.syntheticCoverURL(name: "ambient-day", palette: ["magenta", "cobalt", "gold"]) {
+                if let url = Self.syntheticCoverURL(name: "ambient-day-landscape", palette: ["magenta", "cobalt", "gold"], landscape: true) {
                     store.ambientPreview?.coverImageURL = url
                     store.ambientPreview?.coverCaptionLine = "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social."
                     store.ambientCoverBackdrop = WindowCoverBackdrop(
                         imagePath: url.standardizedFileURL.path,
                         palette: CoverColorPalette.loadOrExtract(forImageAt: url),
-                        height: 176,
-                        opacity: 0.52,
-                        revision: 1
+                        height: 196,
+                        opacity: 0.56,
+                        revision: 1,
+                        maskOpaqueStop: 0.42,
+                        scrimStyle: .standard,
+                        blurStyle: .progressiveCrown
                     )
                 }
                 store.selectedTab = .ambient
@@ -167,25 +170,67 @@ final class WindowPreviewTests: XCTestCase {
                 store.selectMeeting(id: nil)
                 store.selectedTab = .home
             }),
-            // Approved Fable 5.2 Voice Vibes: 148pt floating sleeve with clean diffused bloom, 292pt full-bleed backdrop.
+            // Approved v0.1.51 Voice Vibes Option 2: dimmed progressive-blur 768×384 crown, V2 one left edge,
+            // `89 | % chill` anchored far right, pure icon-only top-right controls, full-width bottom ledger.
             ("vibes-almanac-cover", CGSize(width: 840, height: 640), { store in
                 let report = Self.sampleVibesReport()
                 store.previewVibesReport = report
-                if let url = Self.syntheticCoverURL(name: "vibes-persona", palette: ["crimson", "amber", "indigo"]) {
+                if let url = Self.syntheticCoverURL(name: "vibes-persona-landscape", palette: ["crimson", "amber", "indigo"], landscape: true) {
                     store.previewVibesCoverURL = url
                     store.vibesCoverBackdrop = WindowCoverBackdrop(
                         imagePath: url.standardizedFileURL.path,
                         palette: CoverColorPalette.loadOrExtract(forImageAt: url),
-                        height: 292,
-                        opacity: 0.60,
-                        revision: 1
+                        height: 288,
+                        opacity: 0.56,
+                        revision: 1,
+                        maskOpaqueStop: 0.36,
+                        scrimStyle: .standard,
+                        blurStyle: .progressiveCrown
                     )
                 }
                 store.selectedTab = .vibes
             }),
-            // Approved Home B. Horizon: 0pt added height, 214pt Horizon wash from y=0, orange data color untouched, 24x24 right titlebar trigger.
-            ("home-horizon-cover", CGSize(width: 840, height: 560), { store in
-                if let url = Self.syntheticCoverURL(name: "home-thermal-glass", palette: ["cobalt", "amber", "magenta"]) {
+            // Approved v0.1.51 Home Option B: dedicated Meetings column (~5.6 rows) + compact Record/Ambient/Dictations right rail +
+            // dimmed B1 Raised Right-Horizon progressive-blur 768×384 cover + icon-only layout & cover chrome.
+            ("home-horizon-cover", CGSize(width: 840, height: 674), { store in
+                let specs: [(String, Double, [String], [String], TimeInterval)] = [
+                    ("Bookmark Functionality and Note Generation", 18, ["Raj"], ["cobalt", "cyan", "violet"], -1800),
+                    ("Multi-Speaker Recording Sync Issues", 66, ["Raj", "Shyam", "Speaker 3"], ["ember", "amber", "cobalt"], -3900),
+                    ("Feature Visibility for Anya Users", 18, ["Mayank", "You"], ["crimson", "magenta", "indigo"], -86400),
+                    ("Internal Demo Scripting Discussion", 281, ["Raj", "Mayank"], ["silver", "slate", "cobalt"], -90000),
+                    ("Onboarding Copy Review", 724, ["Raj", "Pooja"], ["amber", "teal", "copper"], -172800),
+                    ("Latency Budget Check-in", 542, ["Raj", "Bishal"], ["emerald", "cyan", "gold"], -180000),
+                ]
+                let sessions: [MeetingSessionRecord] = specs.enumerated().map { idx, item in
+                    let dir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("yap-preview-home-b-\(idx)", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
+                    if let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: item.3, width: 128, height: 128) {
+                        try? png.write(to: coverURL, options: .atomic)
+                        _ = CoverColorPalette.extractAndCache(forImageAt: coverURL, pngData: png)
+                    }
+                    return MeetingStore.summaryRecord(
+                        for: MeetingTranscriptDocument(
+                            id: "preview-home-b-\(idx)",
+                            title: item.0,
+                            createdAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(item.4)),
+                            captureMode: .dualChannel,
+                            speakers: item.2.map { MeetingSpeaker(id: $0, displayName: $0, isYou: $0 == "You" || $0 == "Raj") },
+                            metrics: MeetingQualityMetadata(durationSeconds: item.1, wordCount: 48 + idx * 140, speakerCount: item.2.count)
+                        ),
+                        directoryPath: dir.path
+                    )
+                }
+                store.setPreviewMeeting(
+                    doc: MeetingTranscriptDocument(id: "preview-home-b-0", title: "", createdAt: ""),
+                    notes: "",
+                    sessions: sessions
+                )
+                store.selectMeeting(id: nil)
+                store.ambientSnapshot.isEnabled = true
+                store.ambientSnapshot.phase = .idleListening
+                if let url = Self.syntheticCoverURL(name: "home-thermal-glass-landscape", palette: ["teal", "amber", "cobalt"], landscape: true) {
                     let todayKey = HomeDayCoverEvolution.dayKey(for: Date())
                     store.previewHomeCoverURL = url
                     store.previewHomeCoverManifest = HomeDayCoverManifest(
@@ -1598,16 +1643,93 @@ final class WindowPreviewTests: XCTestCase {
         return list
     }
 
-    private static func syntheticCoverURL(name: String, palette: [String]) -> URL? {
+    private static func syntheticCoverURL(name: String, palette: [String], landscape: Bool = false) -> URL? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yap-preview-covers", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("\(name)-v2.png")
-        guard let png = CoverImageQA.renderFallbackGradientPNG(paletteNames: palette, width: 256, height: 256) else {
-            return nil
-        }
+        let tag = landscape ? "v3" : "v2"
+        let url = dir.appendingPathComponent("\(name)-\(tag).png")
+        let width = landscape ? LocalImageGenerator.landscapeCoverWidth : 256
+        let height = landscape ? LocalImageGenerator.landscapeCoverHeight : 256
+        let png: Data? = landscape
+            ? renderTexturedLandscapeCoverPNG(paletteNames: palette, width: width, height: height)
+            : CoverImageQA.renderFallbackGradientPNG(paletteNames: palette, width: width, height: height)
+        guard let png else { return nil }
         try? png.write(to: url, options: .atomic)
         _ = CoverColorPalette.extractAndCache(forImageAt: url, pngData: png)
         return url
+    }
+
+    /// Renders a rich textured 2:1 landscape cover with crisp fluted glass ribs and luminous arcs
+    /// so off-screen progressive-blur previews genuinely demonstrate crisp-crown → deep-blur progression.
+    private static func renderTexturedLandscapeCoverPNG(paletteNames: [String], width: Int, height: Int) -> Data? {
+        let p = CoverArtDirector.rgb(forColorName: paletteNames.first ?? "teal")
+        let s = CoverArtDirector.rgb(forColorName: paletteNames.dropFirst().first ?? "amber")
+        let a = CoverArtDirector.rgb(forColorName: paletteNames.last ?? "cobalt")
+
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: width * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else { return nil }
+
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+
+        let bg1 = CGColor(colorSpace: cs, components: [p.r * 0.22, p.g * 0.24, p.b * 0.28, 1.0])!
+        let bg2 = CGColor(colorSpace: cs, components: [a.r * 0.28, a.g * 0.30, a.b * 0.36, 1.0])!
+        if let grad = CGGradient(colorsSpace: cs, colors: [bg1, bg2] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: w, y: h), options: [])
+        }
+
+        // Luminous multi-lobe blooms across upper right & center-top
+        let lobes: [(CGFloat, CGFloat, CGFloat, CoverColorPalette.RGBColor, CGFloat)] = [
+            (0.76, 0.72, 0.36, s, 0.85),
+            (0.56, 0.66, 0.30, p, 0.72),
+            (0.28, 0.58, 0.34, a, 0.68),
+            (0.88, 0.48, 0.24, p, 0.60),
+        ]
+        for (cx, cy, rad, rgb, alpha) in lobes {
+            let c0 = CGColor(colorSpace: cs, components: [rgb.r, rgb.g, rgb.b, alpha])!
+            let c1 = CGColor(colorSpace: cs, components: [rgb.r, rgb.g, rgb.b, 0.0])!
+            if let radGrad = CGGradient(colorsSpace: cs, colors: [c0, c1] as CFArray, locations: [0, 1]) {
+                let pt = CGPoint(x: w * cx, y: h * cy)
+                ctx.drawRadialGradient(radGrad, startCenter: pt, startRadius: 0, endCenter: pt, endRadius: w * rad, options: [])
+            }
+        }
+
+        // Fine vertical fluted glass ribs + crisp diagonal contour ridges so sharp vs blurred regions are unmistakably visible.
+        let ribCount = 36
+        let ribW = w / CGFloat(ribCount)
+        for i in 0..<ribCount {
+            let x = CGFloat(i) * ribW
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 1, i % 2 == 0 ? 0.08 : 0.02])!)
+            ctx.fill(CGRect(x: x, y: 0, width: ribW * 0.35, height: h))
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0, 0, 0, 0.16])!)
+            ctx.fill(CGRect(x: x + ribW * 0.78, y: 0, width: ribW * 0.22, height: h))
+        }
+
+        ctx.setLineWidth(1.5)
+        for k in 0..<5 {
+            let yOff = h * (0.28 + CGFloat(k) * 0.13)
+            ctx.setStrokeColor(CGColor(colorSpace: cs, components: [s.r, s.g, s.b, 0.52 - CGFloat(k) * 0.06])!)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 0, y: yOff))
+            ctx.addCurve(
+                to: CGPoint(x: w, y: yOff + 42),
+                control1: CGPoint(x: w * 0.34, y: yOff + 68),
+                control2: CGPoint(x: w * 0.68, y: yOff - 52)
+            )
+            ctx.strokePath()
+        }
+
+        guard let cg = ctx.makeImage() else { return nil }
+        return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
     }
 
     private static func sampleVibesReport() -> VibeAnalytics.Report {
@@ -1646,6 +1768,13 @@ final class WindowPreviewTests: XCTestCase {
                 MeetingSegment(speakerId: "S2", speakerLabel: "Pooja", start: 28, end: 40, text: "The soft glow behind the Vibes artwork feels great.", channel: .system, emotion: "happy", emotionScore: 0.88),
                 MeetingSegment(speakerId: "S3", speakerLabel: "Mayank", start: 42, end: 56, text: "Let's test both dark and light mode renders.", channel: .system, emotion: "happy", emotionScore: 0.90),
                 MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 58, end: 72, text: "I think we can ship this right after tests pass.", channel: .mic, emotion: "neutral", emotionScore: 0.93),
+                MeetingSegment(speakerId: "S1", speakerLabel: "Bishal", start: 74, end: 88, text: "The right-rail composer gives meetings way more room.", channel: .system, emotion: "happy", emotionScore: 0.89),
+                MeetingSegment(speakerId: "S2", speakerLabel: "Pooja", start: 90, end: 104, text: "And the icon-only toolbar keeps everything calm.", channel: .system, emotion: "neutral", emotionScore: 0.92),
+                MeetingSegment(speakerId: "S3", speakerLabel: "Mayank", start: 106, end: 120, text: "Tab switching feels completely instant now too.", channel: .system, emotion: "surprised", emotionScore: 0.86),
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 122, end: 136, text: "Let's verify both dark and light mode before merging.", channel: .mic, emotion: "neutral", emotionScore: 0.94),
+                MeetingSegment(speakerId: "S1", speakerLabel: "Bishal", start: 138, end: 152, text: "Everything in the test suite is green.", channel: .system, emotion: "neutral", emotionScore: 0.91),
+                MeetingSegment(speakerId: "S2", speakerLabel: "Pooja", start: 154, end: 168, text: "Awesome, ready to cut the release.", channel: .system, emotion: "happy", emotionScore: 0.90),
+                MeetingSegment(speakerId: "S3", speakerLabel: "Mayank", start: 170, end: 184, text: "Ship it!", channel: .system, emotion: "happy", emotionScore: 0.92),
             ]
         )
         return VibeAnalytics.buildReport(history: history, meetings: [doc], now: now)

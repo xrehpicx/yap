@@ -5980,7 +5980,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 _ = try await LocalImageGenerator.shared.generateCoverWithQA(
                     brief: brief,
                     destinationURL: outputURL,
-                    seed: Flux2PromptSanitizer.stableSeed(from: ["home", dayKey, "v\(nextVersionNumber)", aesthetic.rawValue]),
+                    seed: Flux2PromptSanitizer.stableSeed(from: ["home", LocalImageGenerator.landscapeCoverCacheVersion, dayKey, "v\(nextVersionNumber)", aesthetic.rawValue]),
+                    width: LocalImageGenerator.landscapeCoverWidth,
+                    height: LocalImageGenerator.landscapeCoverHeight,
                     forceRegenerate: manual,
                     backgroundCover: true,
                     version: nextVersionNumber,
@@ -5993,7 +5995,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                 wordsToday: metrics.wordsToday,
                                 lastHourWords: metrics.lastHourWords,
                                 hour: hour,
-                                correctiveClause: corrective
+                                correctiveClause: corrective,
+                                isLandscape: true
                             )
                         }
                         return initialPrompt

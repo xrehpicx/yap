@@ -40,8 +40,17 @@ enum VibePersonaGenerator {
     // MARK: Cache
 
     static func loadCached(from url: URL = defaultCacheURL) -> VibePersona? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(VibePersona.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(VibePersona.self, from: data)
+        else { return nil }
+        let cleanTagline = sanitizeSecondPersonTagline(decoded.tagline)
+        if cleanTagline == decoded.tagline { return decoded }
+        return VibePersona(
+            title: decoded.title,
+            tagline: cleanTagline,
+            fingerprint: decoded.fingerprint,
+            generatedAt: decoded.generatedAt
+        )
     }
 
     static func save(_ persona: VibePersona, to url: URL = defaultCacheURL) {
@@ -91,7 +100,7 @@ enum VibePersonaGenerator {
 
         let complete = completer ?? { messages in await defaultCompleter(messages: messages, force: force) }
         guard let raw = await complete(messages(for: report)),
-              let parsed = parse(raw, forbiddenName: report.subjectName)
+              let parsed = parse(raw, forbiddenName: report.subjectName, enforceSecondPerson: false)
         else { return nil }
 
         let persona = VibePersona(
@@ -124,7 +133,7 @@ enum VibePersonaGenerator {
 
         let complete = completer ?? { messages in await defaultCompleter(messages: messages, force: force) }
         guard let raw = await complete(messages(for: report)),
-              let parsed = parse(raw, forbiddenName: report.subjectName)
+              let parsed = parse(raw, forbiddenName: report.subjectName, enforceSecondPerson: !report.isPersonProfile)
         else { return nil }
 
         let persona = VibePersona(
@@ -150,12 +159,15 @@ enum VibePersonaGenerator {
     // MARK: Prompt
 
     static func messages(for report: VibeAnalytics.Report) -> [[String: String]] {
+        let voiceRule = report.isPersonProfile
+            ? "Describe this meeting participant's speaking style concisely and objectively."
+            : "Write the tagline in direct 2nd-person voice addressing the user as 'You' (e.g., 'You speak quickly at 143 wpm...'), NEVER 3rd-person ('This speaker...', 'The speaker...', 'They speak...', or bare 'Speaks...')."
         let system = """
         You name a person's speaking style from their voice stats. Reply with ONLY strict JSON: \
         {"title":"<2-3 vivid words>","tagline":"<1 crisp punchy sentence, max 115 chars>"}. \
         The title is a fresh, specific speaking-style archetype in Title Case (describe HOW they talk: \
         pace, brevity, questions, cadence, composure — NEVER meeting topics or their proper name). \
-        The tagline must cite one or two of the real numbers. \
+        \(voiceRule) The tagline must cite one or two of the real numbers. \
         Never use: Zen Operator, Ambient, AI, synergy, passionate communicator, quotes inside values, emojis, or hashtags.
         """
         return [
@@ -190,10 +202,96 @@ enum VibePersonaGenerator {
         return lines.joined(separator: "\n")
     }
 
+    // MARK: Second-Person Copy Sanitizer
+
+    private static let thirdToSecondPersonVerbs: [String: String] = [
+        "speaks": "speak",
+        "delivers": "deliver",
+        "keeps": "keep",
+        "asks": "ask",
+        "moves": "move",
+        "leads": "lead",
+        "brings": "bring",
+        "stays": "stay",
+        "prefers": "prefer",
+        "uses": "use",
+        "lands": "land",
+        "cuts": "cut",
+        "holds": "hold",
+        "drives": "drive",
+        "maintains": "maintain",
+        "communicates": "communicate",
+        "balances": "balance",
+        "leans": "lean",
+        "sets": "set",
+        "pairs": "pair",
+        "packs": "pack",
+        "favors": "favor",
+        "favours": "favour",
+        "talks": "talk",
+        "writes": "write",
+        "ships": "ship",
+        "steers": "steer",
+        "builds": "build",
+        "shares": "share",
+        "weighs": "weigh",
+        "lifts": "lift",
+        "pushes": "push",
+        "guides": "guide",
+        "anchors": "anchor",
+        "frames": "frame",
+        "carries": "carry",
+        "is": "are",
+        "has": "have",
+        "does": "do",
+    ]
+
+    /// Rewrites accidental 3rd-person prefixes (`"This speaker delivers..."`, `"The speaker speaks..."`,
+    /// `"They speak..."`, or bare `"Speaks quickly..."`) into direct 2nd-person voice (`"You deliver..."`,
+    /// `"You speak quickly..."`) while leaving metric-led and already 2nd-person taglines untouched.
+    static func sanitizeSecondPersonTagline(_ raw: String) -> String {
+        let trimmed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !trimmed.isEmpty else { return trimmed }
+
+        let lower = trimmed.lowercased()
+        let subjectPrefixes = ["this speaker ", "the speaker ", "this person ", "they "]
+        for prefix in subjectPrefixes where lower.hasPrefix(prefix) {
+            let remainder = String(trimmed.dropFirst(prefix.count))
+            return "You " + conjugateFirstVerbToSecondPerson(remainder)
+        }
+
+        // Bare 3rd-person verb start (e.g. "Speaks quickly with minimal filler...").
+        let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        if let first = parts.first,
+           let baseVerb = thirdToSecondPersonVerbs[first.lowercased()]
+        {
+            if parts.count > 1 {
+                return "You \(baseVerb) \(parts[1])"
+            }
+            return "You \(baseVerb)"
+        }
+
+        return trimmed
+    }
+
+    private static func conjugateFirstVerbToSecondPerson(_ clause: String) -> String {
+        let parts = clause.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard let first = parts.first else { return clause }
+        let key = first.lowercased()
+        if let mapped = thirdToSecondPersonVerbs[key] {
+            return parts.count > 1 ? "\(mapped) \(parts[1])" : mapped
+        }
+        return clause
+    }
+
     // MARK: Parse
 
     /// Extracts and validates `{"title","tagline"}` from a model reply (tolerates ``` fences and chatter).
-    static func parse(_ raw: String, forbiddenName: String? = nil) -> (title: String, tagline: String)? {
+    static func parse(
+        _ raw: String,
+        forbiddenName: String? = nil,
+        enforceSecondPerson: Bool = true
+    ) -> (title: String, tagline: String)? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         text = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
         guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close else { return nil }
@@ -205,7 +303,8 @@ enum VibePersonaGenerator {
 
         let title = rawTitle.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
-        let tagline = rawTagline.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let cleanedTagline = rawTagline.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let tagline = enforceSecondPerson ? sanitizeSecondPersonTagline(cleanedTagline) : cleanedTagline
 
         let titleWords = title.split(separator: " ").count
         guard (2...4).contains(titleWords), title.count <= 34 else { return nil }

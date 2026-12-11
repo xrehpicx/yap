@@ -295,30 +295,131 @@ struct HomeStatsData {
 struct HomeStatsHeader: View {
     @ObservedObject var store: AppStore
     let style: HomeStatsStyle
+    var isActiveTab: Bool = true
     let onSelectMeeting: (String) -> Void
 
     var body: some View {
-        // Ticks once a minute so the "now" caret walks along the day.
-        TimelineView(.everyMinute) { context in
-            let data = HomeStatsData(store: store, now: context.date)
-            Group {
-                switch style {
-                case .timeline: StatsTimeline(data: data, onSelectMeeting: onSelectMeeting)
-                case .figures: StatsFigures(data: data, onSelectMeeting: onSelectMeeting)
-                case .cadence: StatsCadence(data: data, onSelectMeeting: onSelectMeeting)
-                case .sentence: StatsSentence(data: data, onSelectMeeting: onSelectMeeting)
-                case .waveform: StatsWaveform(data: data, onSelectMeeting: onSelectMeeting)
-                case .heatmap: StatsHeatmap(data: data, onSelectMeeting: onSelectMeeting)
-                case .rhythm: StatsRhythm(data: data, onSelectMeeting: onSelectMeeting)
-                case .telemetry: StatsTelemetry(data: data, onSelectMeeting: onSelectMeeting)
-                case .chapters: StatsChapters(data: data, onSelectMeeting: onSelectMeeting)
-                case .tokens: StatsTokens(data: data, onSelectMeeting: onSelectMeeting)
+        if isActiveTab {
+            // Ticks once a minute while Home is visible so the "now" caret walks along the day.
+            TimelineView(.everyMinute) { context in
+                content(at: context.date)
+            }
+        } else {
+            // Static snapshot when Home is hidden in the persistent tab ZStack -> 0% idle timer wakeups.
+            content(at: Date())
+        }
+    }
+
+    private func content(at date: Date) -> some View {
+        let data = HomeStatsData(store: store, now: date)
+        return Group {
+            switch style {
+            case .timeline: StatsTimeline(data: data, onSelectMeeting: onSelectMeeting)
+            case .figures: StatsFigures(data: data, onSelectMeeting: onSelectMeeting)
+            case .cadence: StatsCadence(data: data, onSelectMeeting: onSelectMeeting)
+            case .sentence: StatsSentence(data: data, onSelectMeeting: onSelectMeeting)
+            case .waveform: StatsWaveform(data: data, onSelectMeeting: onSelectMeeting)
+            case .heatmap: StatsHeatmap(data: data, onSelectMeeting: onSelectMeeting)
+            case .rhythm: StatsRhythm(data: data, onSelectMeeting: onSelectMeeting)
+            case .telemetry: StatsTelemetry(data: data, onSelectMeeting: onSelectMeeting)
+            case .chapters: StatsChapters(data: data, onSelectMeeting: onSelectMeeting)
+            case .tokens: StatsTokens(data: data, onSelectMeeting: onSelectMeeting)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(data.accessibilitySummary)
+    }
+}
+
+/// Compact inline popover for switching between all 10 `HomeStatsStyle` layouts and toggling header visibility.
+/// Bound to `@AppStorage` and mirrored into `AppStore` so Settings and Home stay instantly in sync.
+struct HomeStatsLayoutSwitcherPopover: View {
+    @ObservedObject var store: AppStore
+    @AppStorage(HomeStatsStyle.storageKey) private var storedStyleRaw: String = HomeStatsStyle.timeline.rawValue
+    @AppStorage(HomeStatsStyle.visibilityKey) private var storedVisible: Bool = true
+    var onDismiss: () -> Void = {}
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hoveredStyle: HomeStatsStyle? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Home header")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { store.showsHomeStats },
+                    set: { shown in
+                        storedVisible = shown
+                        store.setShowsHomeStats(shown)
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help("Show or hide the Home stats header")
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
+
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+
+            VStack(spacing: 1.5) {
+                ForEach(HomeStatsStyle.allCases) { style in
+                    let selected = store.homeStatsStyle == style
+                    let hovered = hoveredStyle == style
+                    Button {
+                        storedStyleRaw = style.rawValue
+                        if !store.showsHomeStats {
+                            storedVisible = true
+                            store.setShowsHomeStats(true)
+                        }
+                        store.setHomeStatsStyle(style)
+                        onDismiss()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Palette.accent)
+                                .frame(width: 12)
+                                .opacity(selected ? 1 : 0)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(style.title)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                Text(style.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(
+                                    selected
+                                        ? Palette.accent.opacity(scheme == .dark ? 0.14 : 0.10)
+                                        : (hovered ? Color.primary.opacity(scheme == .dark ? 0.07 : 0.05) : .clear)
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveredStyle = $0 ? style : (hoveredStyle == style ? nil : hoveredStyle) }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(data.accessibilitySummary)
+            .opacity(store.showsHomeStats ? 1.0 : 0.55)
         }
+        .padding(10)
+        .frame(width: 248)
+        .background(VibePalette.popoverSurface(scheme))
     }
 }
 

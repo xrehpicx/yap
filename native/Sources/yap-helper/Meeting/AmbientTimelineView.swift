@@ -13,6 +13,7 @@ struct AmbientTimelineView: View {
     }
 
     @ObservedObject var store: AppStore
+    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -71,8 +72,9 @@ struct AmbientTimelineView: View {
     private static let centerReserve: CGFloat = 236
     private static let centerReserveWithSleeve: CGFloat = 276
 
-    init(store: AppStore) {
+    init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
+        self.isActiveTab = isActiveTab
         let preview = store.ambientPreview
         _expandedId = State(initialValue: preview?.expandedId)
         _filter = State(initialValue: preview?.showsSaved == true ? .saved : .all)
@@ -264,6 +266,19 @@ struct AmbientTimelineView: View {
             }
         }
         .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
+        .onChange(of: isActiveTab) { _, active in
+            if active {
+                consumeJump()
+                pushWindowBackdrop()
+            } else {
+                player.stop()
+                if unlockedSession != nil {
+                    expandedId = nil
+                    focus = nil
+                    lockActiveUnlockedSession()
+                }
+            }
+        }
         .onDisappear {
             player.stop()
             if unlockedSession != nil {
@@ -401,7 +416,7 @@ struct AmbientTimelineView: View {
                 .onDisappear { store.ambientCoverBackdrop = nil }
 
                 AmbientHeaderHairline(
-                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
+                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: isActiveTab && !reduceMotion)
 
                 stream(items: items, proxy: proxy)
             }
@@ -474,7 +489,7 @@ struct AmbientTimelineView: View {
                                 image: activeDayCoverImage,
                                 palette: activeDayPalette,
                                 fallbackColors: fallbackGradient,
-                                size: 48,
+                                size: 44,
                                 cornerRadius: 7,
                                 glowStyle: .ambientSmall,
                                 isGenerating: isGeneratingDayCover,
@@ -498,6 +513,7 @@ struct AmbientTimelineView: View {
                                 versionDirectory: LocalImageGenerator.ambientCoversDirectory,
                                 isRegenerating: isGeneratingDayCover,
                                 canRegenerate: LocalImageGenerator.isCached && store.ambientPreview == nil,
+                                isLandscape: true,
                                 onSelectVersion: { entry in
                                     selectDayCoverVersion(entry, dayKey: dayID)
                                 },
@@ -659,9 +675,12 @@ struct AmbientTimelineView: View {
             ? WindowCoverBackdrop(
                 imagePath: activeDayCoverPath,
                 palette: activeDayPalette,
-                height: 176,
-                opacity: 0.52,
-                revision: dayCoverRevision
+                height: 196,
+                opacity: 0.56,
+                revision: dayCoverRevision,
+                maskOpaqueStop: 0.42,
+                scrimStyle: .standard,
+                blurStyle: .progressiveCrown
             )
             : nil
         if store.ambientCoverBackdrop != next {
@@ -702,6 +721,10 @@ struct AmbientTimelineView: View {
     private func syncAndEvolveDayCover(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) async {
         // Preview mode uses injected deterministic artwork without touching disk or MLX.
         if let previewURL = store.ambientPreview?.coverImageURL {
+            if activeDayCoverPath == previewURL.standardizedFileURL.path, activeDayCoverImage != nil {
+                pushWindowBackdrop()
+                return
+            }
             applyDayCover(
                 dayKey: LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar),
                 url: previewURL,
@@ -853,13 +876,15 @@ struct AmbientTimelineView: View {
         let destURL = AmbientDayCoverEvolution.versionImageURL(dayKey: dayID, version: nextVersion)
         let seed = forceRegenerate
             ? UInt64.random(in: 1...UInt64(UInt32.max))
-            : Flux2PromptSanitizer.stableSeed(from: ["ambient-day", LocalImageGenerator.coverCacheVersion, dayID, "v\(nextVersion)"])
+            : Flux2PromptSanitizer.stableSeed(from: ["ambient-day", LocalImageGenerator.landscapeCoverCacheVersion, dayID, "v\(nextVersion)"])
 
         do {
             _ = try await LocalImageGenerator.shared.generateCoverWithQA(
                 brief: brief,
                 destinationURL: destURL,
                 seed: seed,
+                width: LocalImageGenerator.landscapeCoverWidth,
+                height: LocalImageGenerator.landscapeCoverHeight,
                 forceRegenerate: true,
                 backgroundCover: !forceRegenerate,
                 version: nextVersion,
@@ -919,9 +944,13 @@ struct AmbientTimelineView: View {
         switch snap.phase {
         case .capturingEpisode:
             HStack(spacing: 7) {
-                AmbientCaret(animate: !reduceMotion)
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
+                AmbientCaret(animate: isActiveTab && !reduceMotion)
+                if isActiveTab {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
+                    }
+                } else {
+                    statusTitle("Capturing", monospacedDigits: true)
                 }
                 if pending > 0 { statusDetail("transcribing \(pending)") }
             }

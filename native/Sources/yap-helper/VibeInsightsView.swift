@@ -5,13 +5,17 @@ import SwiftUI
 
 struct VibeInsightsView: View {
     @ObservedObject var store: AppStore
+    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var report: VibeAnalytics.Report?
     @State private var loading = false
+    @State private var reportDirty = false
+    @State private var hasLoadedCachedPersonas = false
     @State private var copiedCard = false
     @State private var showInfo = false
+    @State private var showLayoutPicker = false
     @State private var customPersona: VibePersona?
     @State private var regenerating = false
     @State private var selectedSpeakerID: String?
@@ -19,7 +23,7 @@ struct VibeInsightsView: View {
     @State private var regeneratingSpeaker = false
     @State private var copiedSpeakerCard = false
     @State private var reloadTask: Task<Void, Never>?
-    /// Adaptive 3-stop palette & artwork state for the inline `148×148` Voice DNA persona sleeve.
+    /// Adaptive 3-stop palette & `768×384` (`2:1`) landscape artwork state for the full-bleed Vibes crown backdrop.
     @State private var vibeCoverPalette: CoverColorPalette? = nil
     @State private var vibeCoverImage: NSImage? = nil
     @State private var vibeCoverPath: String? = nil
@@ -28,8 +32,9 @@ struct VibeInsightsView: View {
     @State private var isGeneratingVibeCover = false
     @State private var showVibeCoverPopover = false
 
-    init(store: AppStore) {
+    init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
+        self.isActiveTab = isActiveTab
         if let previewReport = store.previewVibesReport {
             _report = State(initialValue: previewReport)
         }
@@ -51,8 +56,27 @@ struct VibeInsightsView: View {
         var line: String
     }
 
+    /// `v3` (`768×384` landscape) primary manifest; `v2` remains readable as instant fallback.
     private static var vibeCoverManifestURL: URL {
-        LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-v2-manifest.json")
+        LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.landscapeCoverCacheVersion)-manifest.json")
+    }
+
+    private static var legacyV2VibeCoverManifestURL: URL {
+        LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.coverCacheVersion)-manifest.json")
+    }
+
+    private static func loadVibeCoverManifest() -> (manifest: VibeCoverManifest, isLegacyV2: Bool)? {
+        if let data = try? Data(contentsOf: vibeCoverManifestURL),
+           let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data)
+        {
+            return (decoded, false)
+        }
+        if let data = try? Data(contentsOf: legacyV2VibeCoverManifestURL),
+           let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data)
+        {
+            return (decoded, true)
+        }
+        return nil
     }
 
     private var actions: VibeActions {
@@ -61,7 +85,16 @@ struct VibeInsightsView: View {
             scanStatus: store.vibeScanStatus,
             copiedCard: copiedCard,
             canScanModel: MeetingEmotionAnalyzer.isModelCached,
+            isActiveTab: isActiveTab,
+            selectedLayout: store.vibeLayoutStyle,
             showInfo: $showInfo,
+            showLayoutPicker: $showLayoutPicker,
+            onSelectLayout: { style in
+                showLayoutPicker = false
+                withAnimation(.snappy(duration: 0.18)) {
+                    store.setVibeLayoutStyle(style)
+                }
+            },
             onScanUntagged: { store.scanUntaggedMeetingsForMood(forceRescan: false) },
             onRescanAll: { store.scanUntaggedMeetingsForMood(forceRescan: true) },
             onShare: {
@@ -127,11 +160,34 @@ struct VibeInsightsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VibePalette.paper(scheme))
         .onAppear {
-            if customPersona == nil { customPersona = VibePersonaGenerator.loadCached() }
-            if speakerPersonas.isEmpty { speakerPersonas = VibePersonaGenerator.loadCachedSpeakers() }
+            if !hasLoadedCachedPersonas && store.previewVibesReport == nil {
+                hasLoadedCachedPersonas = true
+                Task.detached(priority: .userInitiated) {
+                    let cached = VibePersonaGenerator.loadCached()
+                    let speakers = VibePersonaGenerator.loadCachedSpeakers()
+                    await MainActor.run {
+                        if self.customPersona == nil { self.customPersona = cached }
+                        if self.speakerPersonas.isEmpty { self.speakerPersonas = speakers }
+                    }
+                }
+            }
             pushVibesBackdrop()
-            if store.previewVibesReport == nil {
+            if store.previewVibesReport == nil && (report == nil || reportDirty) {
+                reportDirty = false
                 reloadReport(debounced: false)
+            }
+        }
+        .onChange(of: isActiveTab) { _, active in
+            if active {
+                pushVibesBackdrop()
+                if store.previewVibesReport == nil && (report == nil || reportDirty) {
+                    reportDirty = false
+                    reloadReport(debounced: false)
+                }
+            } else {
+                showInfo = false
+                showLayoutPicker = false
+                showVibeCoverPopover = false
             }
         }
         .onDisappear {
@@ -141,10 +197,17 @@ struct VibeInsightsView: View {
         }
         .onChange(of: store.config.vibeAlbumArtEnabled) { _, _ in pushVibesBackdrop() }
         .onChange(of: selectedSpeakerID) { _, _ in pushVibesBackdrop() }
-        .onChange(of: store.historyRevision) { _, _ in if store.previewVibesReport == nil { reloadReport(debounced: true) } }
-        .onChange(of: store.meetingsRevision) { _, _ in if store.previewVibesReport == nil { reloadReport(debounced: true) } }
+        .onChange(of: store.historyRevision) { _, _ in
+            guard store.previewVibesReport == nil else { return }
+            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+        }
+        .onChange(of: store.meetingsRevision) { _, _ in
+            guard store.previewVibesReport == nil else { return }
+            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+        }
         .onChange(of: store.vibeScanInProgress) { _, scanning in
-            if !scanning && store.previewVibesReport == nil { reloadReport(debounced: false) }
+            guard !scanning && store.previewVibesReport == nil else { return }
+            if isActiveTab { reloadReport(debounced: false) } else { reportDirty = true }
         }
     }
 
@@ -197,9 +260,12 @@ struct VibeInsightsView: View {
             ? WindowCoverBackdrop(
                 imagePath: vibeCoverPath,
                 palette: vibeCoverPalette,
-                height: 292,
-                opacity: 0.60,
-                revision: vibeCoverRevision
+                height: 288,
+                opacity: 0.56,
+                revision: vibeCoverRevision,
+                maskOpaqueStop: 0.36,
+                scrimStyle: .standard,
+                blurStyle: .progressiveCrown
             )
             : nil
         if store.vibesCoverBackdrop != next {
@@ -243,10 +309,10 @@ struct VibeInsightsView: View {
 
         let arch = report.displayArchetype
         let chill = report.yourChillScore
-        let manifest: VibeCoverManifest? = (try? Data(contentsOf: Self.vibeCoverManifestURL))
-            .flatMap { try? JSONDecoder().decode(VibeCoverManifest.self, from: $0) }
+        let loaded = Self.loadVibeCoverManifest()
 
-        if let manifest {
+        if let loaded {
+            let manifest = loaded.manifest
             let existingURL = LocalImageGenerator.vibeCoversDirectory.appendingPathComponent(manifest.fileName)
             let exists = FileManager.default.fileExists(atPath: existingURL.path)
             if exists && vibeCoverPath != existingURL.standardizedFileURL.path {
@@ -257,9 +323,10 @@ struct VibeInsightsView: View {
                 vibeCoverPalette = nil
                 pushVibesBackdrop()
             }
-            // Refresh rule: repaint only on archetype title change OR chill score move >= 8 points (or manual force).
+            // Refresh rule: repaint on archetype title change, chill score move >= 8 points, legacy v2 -> v3 upgrade, or manual force.
             let shouldRepaint = force
                 || !exists
+                || loaded.isLegacyV2
                 || manifest.archetypeTitle != arch.title
                 || abs(manifest.chillScore - chill) >= 8
             if !shouldRepaint {
@@ -278,17 +345,19 @@ struct VibeInsightsView: View {
         let brief = await CoverArtDirector.direct(input: input)
         if Task.isCancelled { return }
 
-        let hash = Flux2PromptSanitizer.contentHash(parts: [LocalImageGenerator.coverCacheVersion, arch.title, "\(chill / 8)"])
+        let hash = Flux2PromptSanitizer.contentHash(parts: [LocalImageGenerator.landscapeCoverCacheVersion, arch.title, "\(chill / 8)"])
         let destURL = LocalImageGenerator.vibeCoverURL(identifier: "self", contentHash: hash)
         let seed = force
             ? UInt64.random(in: 1...UInt64(UInt32.max))
-            : Flux2PromptSanitizer.stableSeed(from: ["vibe-persona", LocalImageGenerator.coverCacheVersion, arch.title, hash])
+            : Flux2PromptSanitizer.stableSeed(from: ["vibe-persona", LocalImageGenerator.landscapeCoverCacheVersion, arch.title, hash])
 
         do {
             _ = try await LocalImageGenerator.shared.generateCoverWithQA(
                 brief: brief,
                 destinationURL: destURL,
                 seed: seed,
+                width: LocalImageGenerator.landscapeCoverWidth,
+                height: LocalImageGenerator.landscapeCoverHeight,
                 forceRegenerate: force,
                 backgroundCover: !force,
                 recordHistory: true
@@ -335,8 +404,9 @@ struct VibeInsightsView: View {
 
     private func emptyState(report: VibeAnalytics.Report) -> some View {
         VStack(spacing: 14) {
-            HStack {
+            HStack(spacing: 4) {
                 Spacer()
+                VibeLayoutSwitcherButton(actions: actions)
                 VibeInfoTrigger(report: report, actions: actions)
             }
             .padding(.horizontal, 24)
@@ -511,7 +581,11 @@ private struct VibeActions {
     let copiedCard: Bool
     let canScanModel: Bool
     var isExportSnapshot: Bool = false
+    var isActiveTab: Bool = true
+    var selectedLayout: VibeLayoutStyle = .almanac
     let showInfo: Binding<Bool>
+    var showLayoutPicker: Binding<Bool> = .constant(false)
+    var onSelectLayout: (VibeLayoutStyle) -> Void = { _ in }
     let onScanUntagged: () -> Void
     let onRescanAll: () -> Void
     let onShare: () -> Void
@@ -525,11 +599,94 @@ private struct VibeActions {
         copiedCard: false,
         canScanModel: false,
         isExportSnapshot: true,
+        isActiveTab: false,
+        selectedLayout: .almanac,
         showInfo: .constant(false),
+        showLayoutPicker: .constant(false),
+        onSelectLayout: { _ in },
         onScanUntagged: {},
         onRescanAll: {},
         onShare: {}
     )
+}
+
+private struct VibeLayoutSwitcherButton: View {
+    let actions: VibeActions
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        if !actions.isExportSnapshot {
+            Button {
+                actions.showLayoutPicker.wrappedValue.toggle()
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: (hovering || actions.showLayoutPicker.wrappedValue) ? 0.92 : 0.52))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill((hovering || actions.showLayoutPicker.wrappedValue) ? VibePalette.ink(scheme, opacity: 0.08) : .clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help("Switch Vibes layout · \(actions.selectedLayout.title)")
+            .accessibilityLabel("Switch Vibes layout")
+            .popover(isPresented: actions.showLayoutPicker, arrowEdge: .bottom) {
+                VibeLayoutSwitcherPopover(
+                    selection: actions.selectedLayout,
+                    onSelect: actions.onSelectLayout
+                )
+            }
+        }
+    }
+}
+
+private struct VibeCoverInspectButton: View {
+    let heroCover: VibeHeroCoverContext
+    let accentColor: Color
+    let archetypeTitle: String
+    let isExportSnapshot: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        if !isExportSnapshot {
+            Button {
+                heroCover.showPopover.wrappedValue.toggle()
+            } label: {
+                Image(systemName: "photo")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: (hovering || heroCover.showPopover.wrappedValue) ? 0.92 : 0.52))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill((hovering || heroCover.showPopover.wrappedValue) ? VibePalette.ink(scheme, opacity: 0.08) : .clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help("Inspect Voice DNA landscape artwork")
+            .accessibilityLabel("Voice DNA artwork for \(archetypeTitle)")
+            .popover(isPresented: heroCover.showPopover, arrowEdge: .bottom) {
+                CoverArtPopover(
+                    image: heroCover.image,
+                    fallbackColors: heroCover.fallbackColors,
+                    captionLine: heroCover.captionLine,
+                    accentColor: accentColor,
+                    suggestedSaveName: "yap-vibe-\(archetypeTitle.lowercased().replacingOccurrences(of: " ", with: "-")).png",
+                    eyebrowLabel: "Voice DNA artwork",
+                    isRegenerating: heroCover.isGenerating,
+                    canRegenerate: heroCover.canRegenerate,
+                    isLandscape: true,
+                    onRegenerate: heroCover.onRegenerate
+                )
+            }
+        }
+    }
 }
 
 private struct VibeInfoTrigger: View {
@@ -545,8 +702,12 @@ private struct VibeInfoTrigger: View {
             } label: {
                 Image(systemName: "info.circle")
                     .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(VibePalette.ink(scheme, opacity: hovering ? 0.92 : 0.48))
-                    .frame(width: 22, height: 22)
+                    .foregroundStyle(VibePalette.ink(scheme, opacity: (hovering || actions.showInfo.wrappedValue) ? 0.92 : 0.52))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill((hovering || actions.showInfo.wrappedValue) ? VibePalette.ink(scheme, opacity: 0.08) : .clear)
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -571,53 +732,131 @@ private struct VibeInfoTrigger: View {
     }
 }
 
+/// Pure icon-only top-right action bar (`photo`, `square.grid.2x2`, `square.and.arrow.up`, `arrow.clockwise`, `info.circle`).
+/// Zero bulky text pills and zero `"Mood 3/3..."` clipping — active scans show a crisp progress ring + tooltip.
 private struct VibeActionLinkStrip: View {
     let report: VibeAnalytics.Report
     let actions: VibeActions
+    var heroCover: VibeHeroCoverContext? = nil
+    var coverAccent: Color = Palette.accent
     var compact: Bool = false
 
     @Environment(\.colorScheme) private var scheme
+    @State private var hoveringShare = false
+    @State private var hoveringRefresh = false
 
     var body: some View {
         if !actions.isExportSnapshot {
-            HStack(spacing: compact ? 8 : 11) {
-                if actions.isScanning {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text(actions.scanStatus ?? "Scanning…")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.62))
-                    }
-                } else if report.untaggedMeetingCount > 0 && actions.canScanModel {
-                    Button(action: actions.onScanUntagged) {
-                        Text("Scan \(report.untaggedMeetingCount) →")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Palette.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Scan \(report.untaggedMeetingCount) untagged meeting\(report.untaggedMeetingCount == 1 ? "" : "s") with SenseVoice locally")
-                } else if actions.canScanModel && report.taggedMeetingCount > 0 {
-                    Button(action: actions.onRescanAll) {
-                        Text("Rescan")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Re-run local SenseVoice mood tagging across all meetings")
+            HStack(spacing: compact ? 2 : 4) {
+                if let heroCover {
+                    VibeCoverInspectButton(
+                        heroCover: heroCover,
+                        accentColor: coverAccent,
+                        archetypeTitle: report.displayArchetype.title,
+                        isExportSnapshot: actions.isExportSnapshot
+                    )
                 }
+
+                VibeLayoutSwitcherButton(actions: actions)
 
                 if report.totalYourSamples > 0 {
                     Button(action: actions.onShare) {
-                        Text(actions.copiedCard ? "Copied image" : "Share")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(actions.copiedCard ? VibePalette.mood(.happy, scheme) : VibePalette.ink(scheme, opacity: 0.68))
+                        Image(systemName: actions.copiedCard ? "checkmark" : "square.and.arrow.up")
+                            .font(.system(size: 12, weight: actions.copiedCard ? .semibold : .regular))
+                            .foregroundStyle(
+                                actions.copiedCard
+                                    ? VibePalette.mood(.happy, scheme)
+                                    : VibePalette.ink(scheme, opacity: hoveringShare ? 0.92 : 0.52)
+                            )
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(hoveringShare ? VibePalette.ink(scheme, opacity: 0.08) : .clear)
+                            )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Copy Vibes UI image to clipboard")
-                    VibeRegenerateButton(actions: actions)
+                    .onHover { hoveringShare = $0 }
+                    .help(actions.copiedCard ? "Copied Vibes card image" : "Copy Vibes image to clipboard")
+                    .accessibilityLabel("Share Voice Vibes")
+
+                    refreshOrScanButton
                 }
 
                 VibeInfoTrigger(report: report, actions: actions)
+            }
+            .fixedSize()
+        }
+    }
+
+    private var refreshOrScanButton: some View {
+        let isBusy = actions.isScanning || actions.isRegenerating
+        let hasUntagged = report.untaggedMeetingCount > 0 && actions.canScanModel
+        let tooltip: String = {
+            if actions.isScanning {
+                return actions.scanStatus ?? "Scanning meeting moods locally…"
+            }
+            if actions.isRegenerating {
+                return "Regenerating persona with the on-device model…"
+            }
+            if hasUntagged {
+                return "Refresh vibe · \(report.untaggedMeetingCount) unscanned meeting\(report.untaggedMeetingCount == 1 ? "" : "s") (right-click to scan)"
+            }
+            return "Refresh vibe with on-device model (right-click to rescan moods)"
+        }()
+
+        return Button {
+            if hasUntagged && !actions.isScanning {
+                actions.onScanUntagged()
+            } else {
+                actions.onRegenerate()
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.74)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: hoveringRefresh ? 0.92 : 0.52))
+                    }
+                }
+                .frame(width: 24, height: 24)
+
+                if !isBusy && hasUntagged {
+                    Circle()
+                        .fill(Palette.accent)
+                        .frame(width: 5, height: 5)
+                        .offset(x: -3, y: 3)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hoveringRefresh ? VibePalette.ink(scheme, opacity: 0.08) : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .onHover { hoveringRefresh = $0 }
+        .help(tooltip)
+        .accessibilityLabel(isBusy ? (actions.scanStatus ?? "Scanning") : "Refresh vibe")
+        .contextMenu {
+            Button("Regenerate persona copy") {
+                actions.onRegenerate()
+            }
+            if actions.canScanModel {
+                if report.untaggedMeetingCount > 0 {
+                    Button("Scan \(report.untaggedMeetingCount) unread meeting\(report.untaggedMeetingCount == 1 ? "" : "s")") {
+                        actions.onScanUntagged()
+                    }
+                }
+                Button("Rescan all meetings for mood") {
+                    actions.onRescanAll()
+                }
             }
         }
     }
@@ -639,18 +878,31 @@ private struct BlinkingCaret: View {
     let height: CGFloat
     var width: CGFloat = 2
     var color: Color = Palette.accent
+    var animate: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dim = false
 
     var body: some View {
+        let shouldBlink = animate && !reduceMotion
         RoundedRectangle(cornerRadius: 0.5)
             .fill(color)
             .frame(width: width, height: height)
-            .opacity(reduceMotion ? 1.0 : (dim ? 0.12 : 1.0))
+            .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
             .onAppear {
-                guard !reduceMotion else { return }
+                guard shouldBlink else { return }
                 withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
                     dim = true
+                }
+            }
+            .onChange(of: shouldBlink) { _, active in
+                if active {
+                    withAnimation(.easeInOut(duration: 0.53).repeatForever(autoreverses: true)) {
+                        dim = true
+                    }
+                } else {
+                    withAnimation(.linear(duration: 0.1)) {
+                        dim = false
+                    }
                 }
             }
     }
@@ -854,48 +1106,11 @@ private struct AlmanacVibeLayout: View {
         let coverAccent = heroCover?.palette?.accentColor(for: scheme) ?? Palette.accent
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // Hero: inline 148×148 floating sleeve left of `89 | % chill | Rapid Directive` (zero duplicate card!)
-                if let heroCover, !actions.isExportSnapshot {
-                    HStack(alignment: .center, spacing: 24) {
-                        Button {
-                            heroCover.showPopover.wrappedValue.toggle()
-                        } label: {
-                            FramelessAlbumSleeve(
-                                image: heroCover.image,
-                                palette: heroCover.palette,
-                                fallbackColors: heroCover.fallbackColors,
-                                size: 148,
-                                cornerRadius: 11,
-                                glowStyle: .vibesFloating,
-                                isGenerating: heroCover.isGenerating,
-                                imageRevision: heroCover.revision
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .help("Open Voice DNA cover")
-                        .accessibilityLabel("Voice DNA cover for \(report.displayArchetype.title)")
-                        .popover(isPresented: heroCover.showPopover, arrowEdge: .bottom) {
-                            CoverArtPopover(
-                                image: heroCover.image,
-                                fallbackColors: heroCover.fallbackColors,
-                                captionLine: heroCover.captionLine,
-                                accentColor: coverAccent,
-                                suggestedSaveName: "yap-vibe-\(report.displayArchetype.title.lowercased().replacingOccurrences(of: " ", with: "-")).png",
-                                isRegenerating: heroCover.isGenerating,
-                                canRegenerate: heroCover.canRegenerate,
-                                onRegenerate: heroCover.onRegenerate
-                            )
-                        }
-
-                        heroContentStack(ruleColor: coverAccent, spacing: 15)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 22)
-                } else {
-                    almanacSection(nil, showTopRule: false) {
-                        heroContentStack(ruleColor: Palette.accent, spacing: 10)
-                    }
-                }
+                // Option 2: Full-bleed dimmed progressive-blur crown behind V2 "One left edge" editorial stack
+                // with `89 | % chill` anchored cleanly on the far right and icon-only top-right chrome.
+                heroContentStack(ruleColor: coverAccent)
+                    .padding(.top, 18)
+                    .padding(.bottom, 22)
 
                 almanacSection("Last 14 days") {
                     let maxDay = max(1, report.timeline.map(\.total).max() ?? 1)
@@ -999,60 +1214,87 @@ private struct AlmanacVibeLayout: View {
                 }
             }
             .padding(.horizontal, 27)
-            .padding(.top, heroCover != nil ? 0 : 20)
+            .padding(.top, 0)
             .padding(.bottom, 20)
         }
     }
 
-    private func heroContentStack(ruleColor: Color, spacing: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: spacing) {
-            HStack(alignment: .top, spacing: 12) {
-                HStack(alignment: .center, spacing: 4) {
-                    Text("\(report.yourChillScore)")
-                        .font(.system(size: 70, weight: .ultraLight).monospacedDigit())
-                        .foregroundStyle(VibePalette.ink(scheme))
-                        .tracking(-2.5)
-                    BlinkingCaret(height: 48, width: 1.25, color: ruleColor.opacity(0.85))
-                        .padding(.leading, 2)
-                    Text("% chill")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.56))
-                        .padding(.top, 26)
-                        .padding(.leading, 3)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
+    private func heroContentStack(ruleColor: Color) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top, spacing: 24) {
+                // Left column: ONE unified left edge, zero clipping.
+                VStack(alignment: .leading, spacing: 0) {
                     Text(report.displayArchetype.title)
-                        .font(.system(size: 21, design: .serif))
+                        .font(.system(size: 24, design: .serif))
                         .italic()
                         .foregroundStyle(VibePalette.ink(scheme))
-                    Text("\(report.displayArchetype.tagline)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.80))
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(report.displayArchetype.tagline)
+                        .font(.system(size: 13))
+                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.84))
+                        .lineSpacing(2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 5)
+
                     VoiceDNAStrip(dna: report.voiceDNA)
-                        .padding(.top, 2)
-                }
-                .padding(.top, 5)
-                .padding(.leading, 6)
+                        .padding(.top, 7)
 
-                Spacer(minLength: 8)
-                VibeActionLinkStrip(report: report, actions: actions)
-                    .padding(.top, 6)
+                    if let comp = report.chillComparison {
+                        Rectangle()
+                            .fill(VibePalette.hairline(scheme))
+                            .frame(height: 0.5)
+                            .padding(.top, 12)
+                            .padding(.bottom, 10)
+
+                        (
+                            Text(comp.headline)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(VibePalette.ink(scheme))
+                            + Text(" — \(comp.detail)")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(VibePalette.ink(scheme, opacity: 0.68))
+                        )
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Far right: icon-only action bar cleanly above `89 | % chill`.
+                VStack(alignment: .trailing, spacing: 12) {
+                    VibeActionLinkStrip(
+                        report: report,
+                        actions: actions,
+                        heroCover: heroCover,
+                        coverAccent: ruleColor
+                    )
+
+                    HStack(alignment: .center, spacing: 4) {
+                        Text("\(report.yourChillScore)")
+                            .font(.system(size: 70, weight: .ultraLight).monospacedDigit())
+                            .foregroundStyle(VibePalette.ink(scheme))
+                            .tracking(-2.5)
+                        BlinkingCaret(
+                            height: 48,
+                            width: 1.25,
+                            color: ruleColor.opacity(0.88),
+                            animate: actions.isActiveTab && !actions.isExportSnapshot
+                        )
+                        .padding(.leading, 2)
+                        Text("% chill")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
+                            .padding(.top, 26)
+                            .padding(.leading, 3)
+                    }
+                    .fixedSize()
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
-            if let comp = report.chillComparison {
-                HStack(spacing: 4) {
-                    Text(comp.headline)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(VibePalette.ink(scheme))
-                    Text("— \(comp.detail)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.64))
-                        .lineLimit(2)
-                }
-            }
-
+            // Bottom full-width dotted ledger
             HStack(spacing: 24) {
                 ledgerSplitRow(
                     label: "Dictations",
@@ -1229,6 +1471,7 @@ private struct PortraitFieldVibeLayout: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                            VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                         }
                     }
@@ -1602,6 +1845,7 @@ private struct InstrumentVibeLayout: View {
                         }
                         hardwareKey(actions.copiedCard ? "Copied" : "Share", action: actions.onShare)
                         VibeRegenerateButton(actions: actions)
+                        VibeLayoutSwitcherButton(actions: actions)
                         VibeInfoTrigger(report: report, actions: actions)
                     }
                 }
@@ -2080,6 +2324,7 @@ private struct JournalVibeLayout: View {
                     VStack(spacing: 10) {
                         Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
                         HStack {
+                            VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                             Text("100% local")
                                 .font(.system(size: 10))
@@ -2162,6 +2407,7 @@ private struct PosterVibeLayout: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(VibePalette.ink(scheme))
                             Spacer()
+                            VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                         }
 
@@ -2408,6 +2654,7 @@ private struct OrbitVibeLayout: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 Spacer()
+                                VibeLayoutSwitcherButton(actions: actions)
                                 VibeInfoTrigger(report: report, actions: actions)
                             }
                             Text(report.displayArchetype.title)
@@ -2715,6 +2962,7 @@ private struct SpotlightVibeLayout: View {
                         .buttonStyle(MatteButtonStyle())
                     }
 
+                    VibeLayoutSwitcherButton(actions: actions)
                     VibeInfoTrigger(report: report, actions: actions)
                 }
                 .padding(.top, 4)

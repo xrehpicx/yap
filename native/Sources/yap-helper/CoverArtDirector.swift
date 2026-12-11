@@ -66,7 +66,7 @@ struct CoverArtBrief: Codable, Equatable, Sendable {
     /// Deterministic non-human FLUX.2-Klein prompt built from the structured brief.
     /// Bans `"album cover"`, `"vinyl cover"`, `"still life"`, `"studio"`, and `"street"`
     /// so FLUX.2-Klein always renders a full-bleed dark edge-to-edge photograph with zero humans.
-    func buildFluxPrompt(correctiveClause: String? = nil) -> String {
+    func buildFluxPrompt(correctiveClause: String? = nil, isLandscape: Bool = false) -> String {
         let cleanTexture = Flux2PromptSanitizer.stripBannedFraming(texture)
         let cleanSubject = Flux2PromptSanitizer.stripBannedFraming(subject)
         let cleanLight = Flux2PromptSanitizer.stripBannedFraming(light)
@@ -76,12 +76,13 @@ struct CoverArtBrief: Codable, Equatable, Sendable {
         let paletteJoined = cleanPalette.isEmpty
             ? "deep sapphire, cyan and warm amber"
             : Self.joinPalette(cleanPalette)
+        let frameDesc = isLandscape ? "wide 2:1 panoramic landscape frame" : "square frame"
 
         var body =
             "\(cleanTexture.isEmpty ? "Extreme close-up macro" : cleanTexture) photograph of \(cleanSubject.isEmpty ? "overlapping sapphire glass lenses" : cleanSubject), "
             + "\(cleanLight.isEmpty ? "a single warm grazing beam in deep shadow" : cleanLight), "
             + "\(paletteJoined) on a dark ground, rich saturated colour, high detail. "
-            + "The scene fills the entire square frame edge to edge with no border, no frame, no vignette, no text, no lettering, no people."
+            + "The scene fills the entire \(frameDesc) edge to edge with no border, no frame, no vignette, no text, no lettering, no people."
         if let correctiveClause, !correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             body += " \(correctiveClause.trimmingCharacters(in: .whitespacesAndNewlines))."
         }
@@ -1226,21 +1227,44 @@ enum AmbientDayCoverEvolution {
         manifest.lastRunAt = now
     }
 
-    // MARK: - Disk Manifest Helpers
+    // MARK: - Disk Manifest Helpers (v3 landscape primary, v2 square instant fallback)
 
-    static func manifestURL(dayKey: String, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> URL {
-        directory.appendingPathComponent("day-\(dayKey)-v2-manifest.json")
+    static func manifestURL(
+        dayKey: String,
+        versionTag: String = LocalImageGenerator.landscapeCoverCacheVersion,
+        directory: URL = LocalImageGenerator.ambientCoversDirectory
+    ) -> URL {
+        directory.appendingPathComponent("day-\(dayKey)-\(versionTag)-manifest.json")
     }
 
-    static func versionImageURL(dayKey: String, version: Int, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> URL {
-        directory.appendingPathComponent("day-\(dayKey)-v2-v\(version).png")
+    static func versionImageURL(
+        dayKey: String,
+        version: Int,
+        versionTag: String = LocalImageGenerator.landscapeCoverCacheVersion,
+        directory: URL = LocalImageGenerator.ambientCoversDirectory
+    ) -> URL {
+        directory.appendingPathComponent("day-\(dayKey)-\(versionTag)-v\(version).png")
+    }
+
+    static func hasLandscapeV3Manifest(
+        dayKey: String,
+        directory: URL = LocalImageGenerator.ambientCoversDirectory
+    ) -> Bool {
+        FileManager.default.fileExists(
+            atPath: manifestURL(dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory).path
+        )
     }
 
     static func loadManifest(dayKey: String, todayKey: String, directory: URL = LocalImageGenerator.ambientCoversDirectory) -> AmbientDayCoverManifest {
-        let url = manifestURL(dayKey: dayKey, directory: directory)
+        let v3URL = manifestURL(dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
+        let v2URL = manifestURL(dayKey: dayKey, versionTag: LocalImageGenerator.coverCacheVersion, directory: directory)
         var manifest: AmbientDayCoverManifest
-        if let data = try? Data(contentsOf: url),
+        if let data = try? Data(contentsOf: v3URL),
            let decoded = try? JSONDecoder().decode(AmbientDayCoverManifest.self, from: data)
+        {
+            manifest = decoded
+        } else if let data = try? Data(contentsOf: v2URL),
+                  let decoded = try? JSONDecoder().decode(AmbientDayCoverManifest.self, from: data)
         {
             manifest = decoded
         } else {
@@ -1252,7 +1276,7 @@ enum AmbientDayCoverEvolution {
 
     static func saveManifest(_ manifest: AmbientDayCoverManifest, directory: URL = LocalImageGenerator.ambientCoversDirectory) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = manifestURL(dayKey: manifest.dayKey, directory: directory)
+        let url = manifestURL(dayKey: manifest.dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
         if let data = try? JSONEncoder().encode(manifest) {
             try? data.write(to: url, options: .atomic)
         }
