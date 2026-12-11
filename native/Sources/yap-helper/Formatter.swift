@@ -28,6 +28,7 @@ enum Formatter {
         text = retractCues(text)
         text = fillerWords(text)
         text = slashPaths(text)
+        text = repairTechHomophones(text)
         text = canonicalBrands(text)
         text = indefiniteArticles(text)
         text = consistentAcronyms(text)
@@ -77,10 +78,47 @@ enum Formatter {
         text = cleanDoubleTo(text)
         text = selfCorrections(text)
         text = retractCues(text)
+        text = repairTechHomophones(text)
         text = tidy(text)
         if hadTrailingSpace, !text.isEmpty, !text.hasSuffix(" ") {
             text.append(" ")
         }
+        return text
+    }
+
+    // MARK: - Deterministic Tech Homophone Repairs
+
+    private static let pseudoSudoSuffixPhrase = regex(
+        #"\b(pseudo)(\s+(?:access|password|passwords|command|commands|mode|privilege|privileges|permission|permissions))\b"#
+    )
+    private static let pseudoSudoPrefixPhrase = regex(
+        #"\b(run|with)(\s+)(pseudo)(\s+)(?!(?:code|random|class|classes|element|elements|science|number|numbers)\b)"#
+    )
+
+    /// Repairs unambiguous ASR `"pseudo"` → `"sudo"` homophone phrases while preserving capitalization
+    /// and never touching genuine `"pseudocode"`, `"pseudo-code"`, `"pseudo random"`, or `"pseudonym"`.
+    static func repairTechHomophones(_ input: String) -> String {
+        guard input.range(of: "pseudo", options: .caseInsensitive) != nil else { return input }
+        var text = input
+
+        func matchedSudoCase(for surface: String) -> String {
+            if surface.allSatisfy({ !$0.isLetter || $0.isUppercase }) { return "SUDO" }
+            if surface.first?.isUppercase == true { return "Sudo" }
+            return "sudo"
+        }
+
+        for match in pseudoSudoSuffixPhrase.matches(in: text, range: text.fullRange).reversed() {
+            guard let pseudoRange = Range(match.range(at: 1), in: text) else { continue }
+            let replacement = matchedSudoCase(for: String(text[pseudoRange]))
+            text.replaceSubrange(pseudoRange, with: replacement)
+        }
+
+        for match in pseudoSudoPrefixPhrase.matches(in: text, range: text.fullRange).reversed() {
+            guard let pseudoRange = Range(match.range(at: 3), in: text) else { continue }
+            let replacement = matchedSudoCase(for: String(text[pseudoRange]))
+            text.replaceSubrange(pseudoRange, with: replacement)
+        }
+
         return text
     }
 

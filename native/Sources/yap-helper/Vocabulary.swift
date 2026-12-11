@@ -22,8 +22,25 @@ enum Vocabulary {
     /// ASR reliably recognizes Yap itself instead of mishearing it as e.g. "Bob".
     static let builtInTerms: [String] = ["Yap"]
 
+    /// Additional built-in bias terms included when dictating into developer, coding, or terminal apps
+    /// so frequent CLI homophones (e.g. `"sudo"` vs `"pseudo"`) recognize accurately.
+    static let builtInDeveloperTerms: [String] = ["sudo"]
+
+    /// Returns the built-in vocabulary bias terms active for the frontmost app bundle identifier.
+    static func builtInTerms(forBundleIdentifier bundleIdentifier: String?) -> [String] {
+        if DictationStyle.forApp(bundleIdentifier: bundleIdentifier) == .technical {
+            return builtInTerms + builtInDeveloperTerms
+        }
+        return builtInTerms
+    }
+
     /// Terms from the given text, most frequent first, after any the user always wants.
-    static func terms(in texts: [String], always: [String] = [], includeBuiltIn: Bool = true) -> [String] {
+    static func terms(
+        in texts: [String],
+        always: [String] = [],
+        includeBuiltIn: Bool = true,
+        bundleIdentifier: String? = nil
+    ) -> [String] {
         var counts: [String: Int] = [:]
         var firstSeen: [String: Int] = [:]
         for text in texts {
@@ -36,7 +53,7 @@ enum Vocabulary {
             }
         }
         let ranked = counts.keys.sorted { (counts[$0]!, -firstSeen[$0]!) > (counts[$1]!, -firstSeen[$1]!) }
-        let trailingBuiltIn = includeBuiltIn ? builtInTerms : []
+        let trailingBuiltIn = includeBuiltIn ? builtInTerms(forBundleIdentifier: bundleIdentifier) : []
         let reservedForBuiltIn = trailingBuiltIn.filter { builtIn in
             !always.contains(where: { $0.caseInsensitiveCompare(builtIn) == .orderedSame })
         }.count

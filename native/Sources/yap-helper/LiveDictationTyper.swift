@@ -54,6 +54,46 @@ struct StablePrefixConsensus: Sendable {
     static let shiftLagHoldSeconds: TimeInterval = 1.0
     /// Number of consecutive identical passes required before applying a 1-word live replace.
     static let singleWordReplaceRequiredPasses = 3
+    /// Bare vocal hesitation fillers suppressed at the streaming boundary so they never flash into
+    /// the user's text field mid-take.
+    static let streamingHesitationFillers: Set<String> = [
+        "uh", "um", "uhh", "umm", "er", "erm", "ah", "hmm",
+    ]
+    /// Lowercase 2-letter consonant-only non-word fragments emitted by ASR on aborted false starts
+    /// (e.g. `"tr"` before `"use"`). Uppercase acronyms (`"PR"`, `"DR"`, `"ST"`, `"SH"`) are preserved.
+    static let streamingTruncatedFragments: Set<String> = [
+        "tr", "st", "sh", "th", "wh", "pr", "fr", "br", "cr", "dr", "gr", "pl", "cl", "fl", "sl",
+        "ch", "sp", "sc", "sk", "sm", "sn", "sw", "bl", "gl", "wr", "kn",
+    ]
+    private static let streamingTrailingPunctuation = CharacterSet(charactersIn: ".,!?;:…—–-")
+
+    static func isStreamingBareFiller(_ rawToken: String) -> Bool {
+        guard !rawToken.contains("/") else { return false }
+        return streamingHesitationFillers.contains(normalizeToken(rawToken))
+    }
+
+    static func isStreamingTruncatedFragment(_ rawToken: String) -> Bool {
+        guard !rawToken.contains("/"), !rawToken.contains("-"), !rawToken.contains("_") else {
+            return false
+        }
+        let stripped = rawToken.trimmingCharacters(in: streamingTrailingPunctuation)
+        guard !stripped.isEmpty, stripped.allSatisfy({ $0.isASCII && $0.isLetter && $0.isLowercase }) else {
+            return false
+        }
+        return streamingTruncatedFragments.contains(stripped)
+    }
+
+    static func isStreamingSingleConsonantFragment(_ rawToken: String) -> Bool {
+        guard !rawToken.contains("/"), !rawToken.contains("-"), !rawToken.contains("_") else {
+            return false
+        }
+        let stripped = rawToken.trimmingCharacters(in: streamingTrailingPunctuation)
+        guard stripped.count == 1,
+              let ch = stripped.first,
+              ch.isASCII && ch.isLetter && ch.isLowercase
+        else { return false }
+        return !"aeiou".contains(ch)
+    }
 
     let stabilityLag: Int
     let pauseFlushSilenceSeconds: Double
@@ -137,14 +177,35 @@ struct StablePrefixConsensus: Sendable {
         let prevAnchor: Int?
 
         if emittedWords.isEmpty {
-            currAnchor = 0
-            prevAnchor = 0
+            if !consumedNormalized.isEmpty {
+                if norm.starts(with: consumedNormalized) {
+                    currAnchor = consumedNormalized.count
+                    prevAnchor = previousNormalized.starts(with: consumedNormalized) ? consumedNormalized.count : nil
+                } else {
+                    // ASR dropped leading suppressed filler/fragment tokens; re-anchor from index 0.
+                    consumedNormalized.removeAll(keepingCapacity: true)
+                    currAnchor = 0
+                    prevAnchor = 0
+                }
+            } else {
+                currAnchor = 0
+                prevAnchor = 0
+            }
             pendingReplacement = nil
         } else if emittedWords.count == 1 {
             // NEVER search/anchor on a floating 1-word match. Only advance from exact start-of-utterance
-            // prefix (index 0) when only 1 word has been emitted so far.
+            // prefix (accounting for any suppressed leading filler/fragment tokens in `consumedNormalized`).
             let target0 = Self.normalizeToken(emittedWords[0])
-            if norm.first == target0, previousNormalized.first == target0 {
+            if consumedNormalized.count >= 2, norm.starts(with: consumedNormalized) {
+                currAnchor = consumedNormalized.count
+                if previousNormalized.starts(with: consumedNormalized) {
+                    prevAnchor = consumedNormalized.count
+                } else if previousNormalized.first == target0 {
+                    prevAnchor = 1
+                } else {
+                    prevAnchor = nil
+                }
+            } else if norm.first == target0, previousNormalized.first == target0 {
                 currAnchor = 1
                 prevAnchor = 1
             } else {
@@ -263,15 +324,57 @@ struct StablePrefixConsensus: Sendable {
             )
         }
 
-        // Emit strictly AFTER `currAnchorEnd`, passing every word through the Boundary Stutter Guard.
+        // Hold back trailing bare vocal hesitation fillers and 1–2 letter consonant-only non-word
+        // fragments at the streaming boundary until a later ASR update confirms or replaces them.
+        var emitCount = confirmedCount
+        while emitCount > 0 {
+            let tailIndex = currAnchorEnd + emitCount - 1
+            let tailWord = words[tailIndex]
+            let isAtHypothesisTail = (tailIndex == words.count - 1)
+            if Self.isStreamingBareFiller(tailWord)
+                || Self.isStreamingTruncatedFragment(tailWord)
+                || (isAtHypothesisTail && Self.isStreamingSingleConsonantFragment(tailWord))
+            {
+                emitCount -= 1
+            } else {
+                break
+            }
+        }
+        guard emitCount > 0 else {
+            return ConsensusUpdate(
+                appendWords: [],
+                replaceLastWord: nil,
+                didIndexShift: didShift,
+                didPauseFlush: false,
+                suppressedStutters: 0
+            )
+        }
+
+        // Emit strictly AFTER `currAnchorEnd`, passing every word through the Boundary Stutter Guard
+        // and streaming bare-filler / truncated-fragment filter.
         var newlyConfirmed: [String] = []
-        newlyConfirmed.reserveCapacity(confirmedCount)
+        newlyConfirmed.reserveCapacity(emitCount)
         var suppressed = 0
 
-        for offset in 0..<confirmedCount {
-            let candidate = words[currAnchorEnd + offset]
-            let candidateNorm = norm[currAnchorEnd + offset]
+        for offset in 0..<emitCount {
+            let wordIdx = currAnchorEnd + offset
+            let candidate = words[wordIdx]
+            let candidateNorm = norm[wordIdx]
             consumedNormalized.append(candidateNorm)
+
+            if Self.isStreamingBareFiller(candidate) || Self.isStreamingTruncatedFragment(candidate) {
+                suppressed += 1
+                continue
+            }
+            if Self.isStreamingSingleConsonantFragment(candidate),
+               wordIdx + 1 < words.count,
+               let ch = candidateNorm.first,
+               norm[wordIdx + 1].count > 1,
+               norm[wordIdx + 1].first == ch
+            {
+                suppressed += 1
+                continue
+            }
 
             if let prevEmitted = emittedWords.last,
                Formatter.wouldCollapseStutter(previous: prevEmitted, candidate: candidate)
@@ -284,7 +387,7 @@ struct StablePrefixConsensus: Sendable {
             newlyConfirmed.append(candidate)
         }
 
-        expectedEndIndex = currAnchorEnd + confirmedCount
+        expectedEndIndex = currAnchorEnd + emitCount
         if effectiveLag == 0, !newlyConfirmed.isEmpty {
             didPauseFlush = true
         }
@@ -362,6 +465,9 @@ struct StablePrefixConsensus: Sendable {
 
         guard !candidateNorm.isEmpty,
               candidateNorm != oldNorm,
+              !Self.isStreamingBareFiller(candidateRaw),
+              !Self.isStreamingTruncatedFragment(candidateRaw),
+              !Self.isStreamingSingleConsonantFragment(candidateRaw),
               !Formatter.wouldCollapseStutter(previous: emittedWords[emittedWords.count - 2], candidate: candidateRaw)
         else {
             pendingReplacement = nil
@@ -1115,6 +1221,10 @@ enum KeyUpSuffixDiff {
     /// Extended backspace cap when reconciling an active-sentence spoken self-correction
     /// (e.g. `"10 minutes? No, 20 minutes."` → `"20 minutes?"`).
     static let maxSelfCorrectionBackspaces = 120
+    /// Extended backspace cap for faithful single-paragraph polish/cleanup reconciliations
+    /// (e.g. mid-sentence filler removal, homophone repair, compound merges) executed via fast
+    /// chunked backspace + Unicode bursts (`<= 30 ms`). Never crosses `\n` paragraph breaks.
+    static let maxSingleParagraphPolishBackspaces = 240
 
     private static let selfCorrectionSingleCues: Set<String> = [
         "no", "actually", "wait", "sorry", "instead", "not", "nevermind",
@@ -1214,6 +1324,24 @@ enum KeyUpSuffixDiff {
             }
         }
 
+        // 1d. Single-paragraph polish reconciliation: when an LLM or deterministic polish cleans
+        //     mid-sentence words (e.g. `", "` -> `" for "`, `"pseudo"` -> `"sudo"`, `"uh tr"`
+        //     stripped, `"pass key"` -> `"passkey"`), reconcile cleanly from `common` via fast
+        //     chunked backspace + Unicode bursts instead of discarding the entire rewrite.
+        //     Strictly preserves multi-paragraph (`\n`) boundaries, `userTouched` (`allowBackspaces
+        //     == false`), and pure early capitalization/comma drift.
+        if exactBackspaces <= maxSingleParagraphPolishBackspaces,
+           !alreadyTyped.contains("\n"),
+           !finalText.contains("\n"),
+           isSingleParagraphPolish(alreadyTyped: alreadyTyped, finalText: finalText)
+        {
+            return KeyUpPatch(
+                backspaceCount: exactBackspaces,
+                textToInsert: String(fChars[common...]),
+                preservedEarlyParagraph: false
+            )
+        }
+
         // 2. Paragraph-preservation anchor: an early word/capitalization/comma changed in a long
         //    dictation (e.g. "hello world ... feature " -> "Hello world, ... feature tomorrow.").
         //    Align on the trailing words of `alreadyTyped` inside `finalText` so we NEVER delete
@@ -1249,6 +1377,70 @@ enum KeyUpSuffixDiff {
             }
         }
         return false
+    }
+
+    private static let polishFillerSingleTokens: Set<String> = [
+        "uh", "um", "uhh", "umm", "er", "erm", "ah", "hmm", "like",
+    ]
+
+    private static func stripPolishFillers(_ tokens: [String]) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(tokens.count)
+        var i = 0
+        while i < tokens.count {
+            if i + 1 < tokens.count, tokens[i] == "you", tokens[i + 1] == "know" {
+                i += 2
+                continue
+            }
+            if polishFillerSingleTokens.contains(tokens[i]) {
+                i += 1
+                continue
+            }
+            result.append(tokens[i])
+            i += 1
+        }
+        return result
+    }
+
+    private static func isSingleParagraphPolish(alreadyTyped: String, finalText: String) -> Bool {
+        let aTrimmed = alreadyTyped.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fTrimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !aTrimmed.isEmpty, !fTrimmed.isEmpty else { return false }
+
+        let lenRatio = Double(fTrimmed.count) / Double(aTrimmed.count)
+        guard (0.55...1.45).contains(lenRatio) else { return false }
+
+        let aNorm = wordSpans(in: alreadyTyped).map(\.normalized)
+        let fNorm = wordSpans(in: finalText).map(\.normalized)
+        guard !aNorm.isEmpty, !fNorm.isEmpty else { return false }
+
+        // If every word of `alreadyTyped` (except possibly the single trailing word) already matches
+        // the exact prefix of `finalText`, only early capitalization/comma drift occurred — let
+        // `computeAnchoredTailPatch` preserve the early paragraph with zero/minimal backspaces.
+        if aNorm.count <= fNorm.count, Array(fNorm.prefix(aNorm.count)) == aNorm {
+            return false
+        }
+        if aNorm.count >= 2, aNorm.count - 1 <= fNorm.count,
+           Array(fNorm.prefix(aNorm.count - 1)) == Array(aNorm.dropLast())
+        {
+            return false
+        }
+
+        let aContent = stripPolishFillers(aNorm)
+        let fContent = stripPolishFillers(fNorm)
+        guard !aContent.isEmpty, !fContent.isEmpty else { return false }
+
+        var fCounts: [String: Int] = [:]
+        for token in fContent { fCounts[token, default: 0] += 1 }
+        var matched = 0
+        for token in aContent {
+            if let remaining = fCounts[token], remaining > 0 {
+                matched += 1
+                fCounts[token] = remaining - 1
+            }
+        }
+        let overlap = Double(matched) / Double(min(aContent.count, fContent.count))
+        return overlap >= 0.50
     }
 
     private static let tokenPunctuationSet = CharacterSet(charactersIn: ".,!?;:\"'()[]{}—–-…“”‘’`")

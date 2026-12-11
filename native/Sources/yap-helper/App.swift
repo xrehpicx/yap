@@ -1481,7 +1481,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let started = Date()
             let texts = readScreen ? ScreenContext.visibleText() : []
             let readMs = Self.milliseconds(since: started)
-            var vocabulary = ScreenVocabulary(texts: texts, always: always, supportsInlineCode: inlineCode)
+            var vocabulary = ScreenVocabulary(
+                texts: texts, always: always, supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
             if await transcriber.supportsVocabulary {
                 // Learned specs first: they carry Class A aliases, and Class B terms stay canonical-only.
                 let learnedSpecs = Array(learned.vocabSpecs.suffix(40))
