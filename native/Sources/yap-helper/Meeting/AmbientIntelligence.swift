@@ -1522,7 +1522,8 @@ struct HomeOpenLoopsStrip: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
             .transition(.opacity)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(
@@ -1711,7 +1712,7 @@ private struct OpenLoopPill: View {
                 }
                 .opacity(isDone ? 0.62 : 1)
                 .lineLimit(1)
-                .fixedSize()
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, 11)
                 .frame(height: 24)
                 .contentShape(Rectangle())

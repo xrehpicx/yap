@@ -463,14 +463,17 @@ struct AppleMusicCoverBackdrop: View {
 
         ZStack {
             if let blurred = blurredImage {
-                Image(nsImage: blurred)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fill)
-                    .scaleEffect(blurStyle == .uniform ? 1.16 : 1.0)
-                    .opacity(effectiveOpacity)
-                    .id(transitionKey)
-                    .transition(.opacity)
+                Color.clear
+                    .overlay {
+                        Image(nsImage: blurred)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .scaleEffect(blurStyle == .uniform ? 1.16 : 1.0)
+                            .opacity(effectiveOpacity)
+                            .id(transitionKey)
+                            .transition(.opacity)
+                    }
             } else if let palette {
                 // Smooth fallback atmosphere when only palette is resolved (before cover PNG decodes).
                 let top = palette.clampedWashRGB(palette.dominant, isDark: isDark).swiftUIColor
