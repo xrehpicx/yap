@@ -88,19 +88,19 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     func reset() {
         stop()
         loadGeneration &+= 1
-        sessionId = nil
+        if sessionId != nil { sessionId = nil }
         loadedRevisionKey = nil
         sessionDirectory = nil
         originalAudioURL = nil
         isolatedVoicesURL = nil
-        isLoading = false
-        isAvailable = false
-        audioURL = nil
-        waveformBins = []
-        micWaveformBins = []
-        sysWaveformBins = []
-        currentTime = 0
-        duration = 0
+        if isLoading { isLoading = false }
+        if isAvailable { isAvailable = false }
+        if audioURL != nil { audioURL = nil }
+        if !waveformBins.isEmpty { waveformBins = [] }
+        if !micWaveformBins.isEmpty { micWaveformBins = [] }
+        if !sysWaveformBins.isEmpty { sysWaveformBins = [] }
+        if currentTime != 0 { currentTime = 0 }
+        if duration != 0 { duration = 0 }
         player = nil
         resetMixerState()
     }
@@ -504,9 +504,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private func clearClipMetadata() {
         pendingClip = nil
-        loadingClipId = nil
-        activeClipId = nil
-        activeClipRange = nil
+        if loadingClipId != nil { loadingClipId = nil }
+        if activeClipId != nil { activeClipId = nil }
+        if activeClipRange != nil { activeClipRange = nil }
     }
 
     // MARK: - Per-Speaker Mute / Solo & On-Device Voice Isolation (LocalVQE)
@@ -680,13 +680,13 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private func resetMixerState() {
         isolationTask?.cancel()
         isolationTask = nil
-        mutedSpeakerIds = []
-        muteBackgroundSounds = false
-        voiceIsolationEnabled = false
-        isIsolatingVoices = false
-        voiceIsolationProgress = 0
-        voiceIsolationStatus = nil
-        hasCachedIsolatedVoices = false
+        if !mutedSpeakerIds.isEmpty { mutedSpeakerIds = [] }
+        if muteBackgroundSounds { muteBackgroundSounds = false }
+        if voiceIsolationEnabled { voiceIsolationEnabled = false }
+        if isIsolatingVoices { isIsolatingVoices = false }
+        if voiceIsolationProgress != 0 { voiceIsolationProgress = 0 }
+        if voiceIsolationStatus != nil { voiceIsolationStatus = nil }
+        if hasCachedIsolatedVoices { hasCachedIsolatedVoices = false }
         mixerPlan = .passThrough
         peerMutedAudioSpans = []
     }
@@ -783,16 +783,16 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         player?.stop()
         player = nil
         clearClipMetadata()
-        isLoading = false
-        isPlaying = false
-        isAvailable = false
-        audioURL = nil
-        waveformBins = []
-        micWaveformBins = []
-        sysWaveformBins = []
-        currentTime = 0
-        duration = 0
-        sessionId = nil
+        if isLoading { isLoading = false }
+        if isPlaying { isPlaying = false }
+        if isAvailable { isAvailable = false }
+        if audioURL != nil { audioURL = nil }
+        if !waveformBins.isEmpty { waveformBins = [] }
+        if !micWaveformBins.isEmpty { micWaveformBins = [] }
+        if !sysWaveformBins.isEmpty { sysWaveformBins = [] }
+        if currentTime != 0 { currentTime = 0 }
+        if duration != 0 { duration = 0 }
+        if sessionId != nil { sessionId = nil }
     }
 
     // MARK: - Real Audio Waveform Envelope Extraction

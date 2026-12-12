@@ -354,10 +354,8 @@ struct MeetingSessionRecord: Codable, Equatable, Identifiable, Sendable {
     var isEncrypted: Bool = false
 
     var createdDate: Date? {
-        Self.isoFormatter.date(from: createdAt)
+        PageLoading.parseISO8601Date(createdAt)
     }
-
-    private static let isoFormatter = ISO8601DateFormatter()
 
     init(
         id: String,

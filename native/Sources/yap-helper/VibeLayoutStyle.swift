@@ -597,19 +597,24 @@ struct VibeHowItWorksPopover: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var phase: CGFloat = 0
 
-    private var shouldAnimateTrace: Bool {
-        WindowAnimationGate.shouldAnimate(
-            isActiveTab: true,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
+    var body: some View {
+        TabVisibilityReader { _, windowOnScreen in
+            let shouldAnimateTrace = WindowAnimationGate.shouldAnimate(
+                isActiveTab: true,
+                isWindowOnScreen: windowOnScreen,
+                isWindowKey: activeState == .key,
+                reduceMotion: reduceMotion
+            )
+            popoverContent
+                .onAppear { syncPhase(active: shouldAnimateTrace) }
+                .onChange(of: shouldAnimateTrace) { _, active in syncPhase(active: active) }
+                .onDisappear { syncPhase(active: false) }
+        }
     }
 
-    var body: some View {
+    private var popoverContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             // Editorial header
             HStack(alignment: .firstTextBaseline) {
@@ -692,9 +697,6 @@ struct VibeHowItWorksPopover: View {
         .padding(18)
         .frame(width: 344)
         .background(VibePalette.popoverSurface(scheme))
-        .onAppear { syncPhase(active: shouldAnimateTrace) }
-        .onChange(of: shouldAnimateTrace) { _, active in syncPhase(active: active) }
-        .onDisappear { syncPhase(active: false) }
     }
 
     private func syncPhase(active: Bool) {

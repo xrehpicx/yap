@@ -715,8 +715,6 @@ struct FramelessAlbumSleeve: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -727,87 +725,89 @@ struct FramelessAlbumSleeve: View {
         let dominantColor = palette?.dominant.swiftUIColor ?? fallbackColors.0
         let secondaryColor = palette?.accent.swiftUIColor ?? fallbackColors.1
         let accentColor = thirdFallbackColor ?? fallbackColors.1
-        let shouldAnimateFluid = WindowAnimationGate.shouldAnimate(
-            isActiveTab: isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
 
         ZStack(alignment: .bottomTrailing) {
             // 1. Rich dark-grounded fallback gradient (or 20 Hz liquid-mesh painting animation while generating).
             if isGenerating && image == nil {
-                if !shouldAnimateFluid {
-                    ZStack {
-                        LinearGradient(
-                            colors: [fallbackColors.0, fallbackColors.1],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        RadialGradient(
-                            colors: [accentColor.opacity(0.62), Color.clear],
-                            center: UnitPoint(x: 0.72, y: 0.28),
-                            startRadius: 2,
-                            endRadius: size * 0.85
-                        )
-                    }
-                } else {
-                    // Strictly mounted only while generating with no image, key window, active tab -> 0% idle CPU/GPU.
-                    TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateFluid)) { context in
-                        let t = context.date.timeIntervalSinceReferenceDate
-                        // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
-                        let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)
-                        let y1 = 0.5 + 0.28 * cos(t * 0.23 + 0.9)
-                        let x2 = 0.5 + 0.32 * cos(t * 0.21 + 2.1)
-                        let y2 = 0.5 + 0.30 * sin(t * 0.27 + 1.4)
-                        let x3 = 0.5 + 0.26 * sin(t * 0.19 - 1.2)
-                        let y3 = 0.5 + 0.26 * cos(t * 0.24 + 0.5)
-                        let x4 = 0.5 + 0.22 * cos(t * 0.17 + 3.4)
-                        let y4 = 0.5 + 0.24 * sin(t * 0.22 - 0.8)
-
-                        // Subtle breathing luminance & organic scale modulation.
-                        let breathe = 0.86 + 0.14 * (0.5 + 0.5 * sin(t * 0.48))
-                        let glowScale = 0.94 + 0.10 * (0.5 + 0.5 * sin(t * 0.36 + 1.2))
-                        let blurRadius = max(10, size * 0.24)
-
+                TabVisibilityReader { isActiveTab, windowOnScreen in
+                    let shouldAnimateFluid = WindowAnimationGate.shouldAnimate(
+                        isActiveTab: isActiveTab,
+                        isWindowOnScreen: windowOnScreen,
+                        isWindowKey: activeState == .key,
+                        reduceMotion: reduceMotion
+                    )
+                    if !shouldAnimateFluid {
                         ZStack {
-                            // Solid full-bleed deep ground behind the blurred fluid layer so edges never fade out.
                             LinearGradient(
-                                colors: [fallbackColors.0, fallbackColors.0.opacity(0.88), fallbackColors.1.opacity(0.55)],
+                                colors: [fallbackColors.0, fallbackColors.1],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
+                            RadialGradient(
+                                colors: [accentColor.opacity(0.62), Color.clear],
+                                center: UnitPoint(x: 0.72, y: 0.28),
+                                startRadius: 2,
+                                endRadius: size * 0.85
+                            )
+                        }
+                    } else {
+                        // Strictly mounted only while generating with no image, key window, active tab -> 0% idle CPU/GPU.
+                        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateFluid)) { context in
+                            let t = context.date.timeIntervalSinceReferenceDate
+                            // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
+                            let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)
+                            let y1 = 0.5 + 0.28 * cos(t * 0.23 + 0.9)
+                            let x2 = 0.5 + 0.32 * cos(t * 0.21 + 2.1)
+                            let y2 = 0.5 + 0.30 * sin(t * 0.27 + 1.4)
+                            let x3 = 0.5 + 0.26 * sin(t * 0.19 - 1.2)
+                            let y3 = 0.5 + 0.26 * cos(t * 0.24 + 0.5)
+                            let x4 = 0.5 + 0.22 * cos(t * 0.17 + 3.4)
+                            let y4 = 0.5 + 0.24 * sin(t * 0.22 - 0.8)
 
-                            // Multi-layer diffused liquid color pools melting seamlessly inside the clipped sleeve.
+                            // Subtle breathing luminance & organic scale modulation.
+                            let breathe = 0.86 + 0.14 * (0.5 + 0.5 * sin(t * 0.48))
+                            let glowScale = 0.94 + 0.10 * (0.5 + 0.5 * sin(t * 0.36 + 1.2))
+                            let blurRadius = max(10, size * 0.24)
+
                             ZStack {
-                                RadialGradient(
-                                    colors: [fallbackColors.1.opacity(0.92 * breathe), fallbackColors.1.opacity(0.35), Color.clear],
-                                    center: UnitPoint(x: x1, y: y1),
-                                    startRadius: 0,
-                                    endRadius: size * 0.88 * glowScale
+                                // Solid full-bleed deep ground behind the blurred fluid layer so edges never fade out.
+                                LinearGradient(
+                                    colors: [fallbackColors.0, fallbackColors.0.opacity(0.88), fallbackColors.1.opacity(0.55)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
                                 )
-                                RadialGradient(
-                                    colors: [accentColor.opacity(0.86 * breathe), accentColor.opacity(0.30), Color.clear],
-                                    center: UnitPoint(x: x2, y: y2),
-                                    startRadius: 0,
-                                    endRadius: size * 0.82
-                                )
-                                RadialGradient(
-                                    colors: [dominantColor.opacity(0.74), Color.clear],
-                                    center: UnitPoint(x: x3, y: y3),
-                                    startRadius: 0,
-                                    endRadius: size * 0.76
-                                )
-                                RadialGradient(
-                                    colors: [Color.white.opacity(0.22 * breathe), accentColor.opacity(0.14), Color.clear],
-                                    center: UnitPoint(x: x4, y: y4),
-                                    startRadius: 0,
-                                    endRadius: size * 0.58 * glowScale
-                                )
+
+                                // Multi-layer diffused liquid color pools melting seamlessly inside the clipped sleeve.
+                                ZStack {
+                                    RadialGradient(
+                                        colors: [fallbackColors.1.opacity(0.92 * breathe), fallbackColors.1.opacity(0.35), Color.clear],
+                                        center: UnitPoint(x: x1, y: y1),
+                                        startRadius: 0,
+                                        endRadius: size * 0.88 * glowScale
+                                    )
+                                    RadialGradient(
+                                        colors: [accentColor.opacity(0.86 * breathe), accentColor.opacity(0.30), Color.clear],
+                                        center: UnitPoint(x: x2, y: y2),
+                                        startRadius: 0,
+                                        endRadius: size * 0.82
+                                    )
+                                    RadialGradient(
+                                        colors: [dominantColor.opacity(0.74), Color.clear],
+                                        center: UnitPoint(x: x3, y: y3),
+                                        startRadius: 0,
+                                        endRadius: size * 0.76
+                                    )
+                                    RadialGradient(
+                                        colors: [Color.white.opacity(0.22 * breathe), accentColor.opacity(0.14), Color.clear],
+                                        center: UnitPoint(x: x4, y: y4),
+                                        startRadius: 0,
+                                        endRadius: size * 0.58 * glowScale
+                                    )
+                                }
+                                .scaleEffect(1.22)
+                                .blur(radius: blurRadius)
+                                .drawingGroup()
                             }
-                            .scaleEffect(1.22)
-                            .blur(radius: blurRadius)
-                            .drawingGroup()
                         }
                     }
                 }

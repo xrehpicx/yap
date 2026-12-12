@@ -435,9 +435,11 @@ struct HomeNotetakerView: View {
     var windowChrome: WindowChrome? = nil
     /// True in Home Option B when Record & Ambient live in the right rail and this column is dedicated to Meetings.
     var embeddedInRightRail: Bool = false
+    /// When true, this instance stays locked to `libraryCanvas` inside `IsolatedHomeLibraryContainer`
+    /// so opening a meeting or speaker profile never tears down the library list or duplicates detail state.
+    var libraryOnly: Bool = false
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
 
     private enum LivePane: String, CaseIterable {
         case transcript = "Live Transcript"
@@ -640,37 +642,48 @@ struct HomeNotetakerView: View {
     }
 
     private var canvasWithCoverLifecycle: some View {
-        activeCanvas
+        let nearbyDemandKey = libraryOnly ? "meetings-library" : "meetings"
+        return activeCanvas
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                TabActivityObserver(
+                    onAppearActive: {
+                        // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
+                        store.onSetNearbyDemand?(nearbyDemandKey, true)
+                    },
+                    onChange: { active in
+                        if active {
+                            store.onSetNearbyDemand?(nearbyDemandKey, true)
+                            listCoverPrefetcher.pumpIfNeeded()
+                        } else {
+                            if !libraryOnly {
+                                audioPlayer.stop()
+                            }
+                            listCoverPrefetcher.pauseAndClearQueue()
+                            store.onSetNearbyDemand?(nearbyDemandKey, false)
+                        }
+                    }
+                )
+            }
             .onAppear {
                 if store.meetingSessions.isEmpty {
                     store.reloadMeetings()
                 }
-                syncAudioPlayerToSelectedMeeting()
-                if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
-                // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
-                if isActiveTab {
-                    store.onSetNearbyDemand?("meetings", true)
+                if !libraryOnly {
+                    syncAudioPlayerToSelectedMeeting()
+                    if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
                 }
                 listCoverPrefetcher.extraBusyCheck = { [store] in
                     store.isRecordingMeeting || store.isFinalizingMeeting || !store.finalizingMeetingIds.isEmpty
                 }
             }
-            .onChange(of: isActiveTab) { _, active in
-                if active {
-                    store.onSetNearbyDemand?("meetings", true)
-                    listCoverPrefetcher.pumpIfNeeded()
-                } else {
-                    audioPlayer.stop()
-                    listCoverPrefetcher.pauseAndClearQueue()
-                    store.onSetNearbyDemand?("meetings", false)
-                }
-            }
             .onDisappear {
-                audioPlayer.stop()
+                if !libraryOnly {
+                    audioPlayer.stop()
+                    transcriptCache = TranscriptLayoutCache()
+                }
                 listCoverPrefetcher.pauseAndClearQueue()
-                store.onSetNearbyDemand?("meetings", false)
-                transcriptCache = TranscriptLayoutCache()
+                store.onSetNearbyDemand?(nearbyDemandKey, false)
             }
             .onChange(of: store.config.meetingAlbumArtEnabled) { _, enabled in
                 if !enabled { listCoverPrefetcher.pauseAndClearQueue() }
@@ -703,6 +716,7 @@ struct HomeNotetakerView: View {
                 VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
             .onChange(of: store.selectedMeetingDocument?.id) { _, id in
+                guard !libraryOnly else { return }
                 if activeMeetingCoverMeetingId != id {
                     clearActiveMeetingCoverState()
                 }
@@ -720,7 +734,7 @@ struct HomeNotetakerView: View {
                 }
             }
             .onChange(of: audioPlayer.isAvailable) { _, ready in
-                guard ready, let pending = store.pendingMeetingJump,
+                guard !libraryOnly, ready, let pending = store.pendingMeetingJump,
                       pending.meetingId == store.selectedMeetingDocument?.id
                 else { return }
                 // Audio finished loading after the transcript: now it can actually play.
@@ -730,19 +744,24 @@ struct HomeNotetakerView: View {
                     segmentId: pending.segmentId)
             }
             .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
+                guard !libraryOnly else { return }
                 syncAudioPlayerToSelectedMeeting()
             }
             .onChange(of: store.selectedMeetingDocument?.metrics.durationSeconds) { _, _ in
+                guard !libraryOnly else { return }
                 syncAudioPlayerToSelectedMeeting()
             }
             .onChange(of: store.isRecordingMeeting) { _, isRec in
                 if isRec {
-                    audioPlayer.reset()
+                    if !libraryOnly {
+                        audioPlayer.reset()
+                    }
                 } else {
                     listCoverPrefetcher.pumpIfNeeded()
                 }
             }
             .onChange(of: store.meetingMomentJump) { _, jump in
+                guard !libraryOnly else { return }
                 handleMomentJump(jump)
             }
             .task(id: librarySearchTaskKey) {
@@ -806,7 +825,9 @@ struct HomeNotetakerView: View {
     @ViewBuilder
     private var activeCanvas: some View {
         VStack(spacing: 0) {
-            if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
+            if libraryOnly {
+                libraryCanvas
+            } else if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
                 liveRecordingCanvas
             } else if store.showingSpeakerProfiles {
                 if selectedProfileName != nil || isCreatingNewProfile {
@@ -1552,7 +1573,7 @@ struct HomeNotetakerView: View {
 
                     if showArtColumn {
                         MeetingRowSleeve(
-                            url: rowCoverURL, revision: rowRevision, active: isActiveTab,
+                            url: rowCoverURL, revision: rowRevision,
                             canGenerate: store.imageModelAvailable, generating: isRowPainting,
                             fallback: fallbackTriad
                         ) {
@@ -3249,26 +3270,12 @@ struct HomeNotetakerView: View {
     }
 
     private var liveLevelMeters: some View {
-        let shouldTick = isActiveTab && windowOnScreen && !store.isMeetingPaused
-        return Group {
-            if shouldTick {
-                TimelineView(.animation(minimumInterval: 0.1, paused: !shouldTick)) { _ in
-                    HStack(spacing: 8) {
-                        meterPill(label: "Mic", value: store.meetingMicLevelProvider?() ?? 0)
-                        if store.meetingActiveCaptureMode == .dualChannel {
-                            meterPill(label: "Call", value: store.meetingSystemLevelProvider?() ?? 0)
-                        }
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    meterPill(label: "Mic", value: 0)
-                    if store.meetingActiveCaptureMode == .dualChannel {
-                        meterPill(label: "Call", value: 0)
-                    }
-                }
-            }
-        }
+        MeetingLiveLevelMetersView(
+            isMeetingPaused: store.isMeetingPaused,
+            dualChannel: store.meetingActiveCaptureMode == .dualChannel,
+            micLevel: store.meetingMicLevelProvider,
+            sysLevel: store.meetingSystemLevelProvider
+        )
     }
 
     private func meterPill(label: String, value: Float) -> some View {
@@ -5520,33 +5527,107 @@ private struct PlayheadClockObserver<Content: View>: View {
     }
 }
 
+private struct MeetingLiveLevelMetersView: View {
+    let isMeetingPaused: Bool
+    let dualChannel: Bool
+    let micLevel: (() -> Float)?
+    let sysLevel: (() -> Float)?
+
+    var body: some View {
+        if isMeetingPaused {
+            HStack(spacing: 8) {
+                meterPill(label: "Mic", value: 0)
+                if dualChannel {
+                    meterPill(label: "Call", value: 0)
+                }
+            }
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldTick = isActiveTab && windowOnScreen
+                if shouldTick {
+                    TimelineView(.animation(minimumInterval: 0.1, paused: !shouldTick)) { _ in
+                        HStack(spacing: 8) {
+                            meterPill(label: "Mic", value: micLevel?() ?? 0)
+                            if dualChannel {
+                                meterPill(label: "Call", value: sysLevel?() ?? 0)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        meterPill(label: "Mic", value: 0)
+                        if dualChannel {
+                            meterPill(label: "Call", value: 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func meterPill(label: String, value: Float) -> some View {
+        let clamped = CGFloat(min(1, max(0, value)))
+        return HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.1))
+                    if clamped > 0.015 {
+                        Capsule().fill(Palette.accent)
+                            .frame(width: max(3, geo.size.width * clamped))
+                    }
+                }
+            }
+            .frame(width: 28, height: 4)
+        }
+    }
+}
+
 /// Keep decode completions local to a visible thumbnail. Updating the shared prefetch queue
 /// on every cache miss would invalidate the entire library and restart the row task.
 private struct MeetingRowSleeve: View {
     let url: URL?
     let revision: Int
-    let active: Bool
     let canGenerate: Bool
     let generating: Bool
     let fallback: (Color, Color, Color)
     let onMissing: () -> Void
-    @State private var decoded: (url: URL, asset: CoverAsset)?
+    @State private var decoded: (url: URL, revision: Int, asset: CoverAsset)?
+    @State private var attemptedKey: String?
 
     var body: some View {
-        let asset = decoded?.url == url ? decoded?.asset : url.flatMap(CoverAsset.memory)
+        let asset = (decoded?.url == url && decoded?.revision == revision) ? decoded?.asset : url.flatMap(CoverAsset.memory)
+        let targetKey = url.map { "\($0.path)|\(revision)|\(canGenerate)" }
         FramelessAlbumSleeve(
             image: asset?.image, palette: asset?.palette,
             fallbackColors: (fallback.0, fallback.1), thirdFallbackColor: fallback.2,
             size: 46, cornerRadius: 7, glowStyle: .crispThumb,
             isGenerating: generating, imageRevision: revision
         )
-        .task(id: "\(url?.path ?? "")|\(revision)|\(active)|\(canGenerate)") {
-            guard active, let url else { decoded = nil; return }
-            let loaded = await PageLoading.run { CoverAsset.load(url) }
-            guard !Task.isCancelled else { return }
-            decoded = loaded.map { (url, $0) }
-            if loaded == nil && canGenerate { onMissing() }
+        .background {
+            if let url, let targetKey, asset == nil, attemptedKey != targetKey {
+                TabVisibilityReader { active, _ in
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .task(id: "\(targetKey)|\(active)") {
+                            guard active else { return }
+                            if decoded?.url == url, decoded?.revision == revision { return }
+                            let loaded = await PageLoading.run { CoverAsset.load(url) }
+                            guard !Task.isCancelled else { return }
+                            decoded = loaded.map { (url, revision, $0) }
+                            attemptedKey = targetKey
+                            if loaded == nil && canGenerate { onMissing() }
+                        }
+                }
+            }
         }
-        .onDisappear { decoded = nil }
+        .onDisappear {
+            decoded = nil
+            attemptedKey = nil
+        }
     }
 }

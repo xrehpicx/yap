@@ -298,24 +298,16 @@ struct HomeStatsHeader: View {
     var isActiveTab: Bool = true
     let onSelectMeeting: (String) -> Void
 
-    var body: some View {
-        if isActiveTab && store.isMainWindowVisibleOnScreen {
-            // Ticks once a minute while Home is visible on screen so the "now" caret walks along the day.
-            TimelineView(.everyMinute) { context in
-                content(at: context.date)
-            }
-        } else {
-            // Static snapshot when Home is hidden or window occluded -> 0% idle timer wakeups.
-            content(at: Date())
-        }
-    }
-
     @State private var prepared: HomeStatsData?
+    @State private var minuteBucket: Int = Int(Date().timeIntervalSince1970 / 60)
+    @State private var refreshNonce = 0
+    @State private var activity = TabActivityState()
 
-    private func content(at date: Date) -> some View {
-        let key = "\(Int(date.timeIntervalSince1970 / 60))|\(store.historyRevision)|\(store.timelineRevision)|\(isActiveTab)"
-        let data = prepared ?? HomeStatsData(stats: store.stats, days: [], sessions: [], now: date)
-        return Group {
+    var body: some View {
+        let now = Date(timeIntervalSince1970: TimeInterval(minuteBucket * 60))
+        let key = "\(minuteBucket)|\(store.historyRevision)|\(store.timelineRevision)|\(refreshNonce)"
+        let data = prepared ?? HomeStatsData(stats: store.stats, days: [], sessions: [], now: now)
+        Group {
             switch style {
             case .timeline: StatsTimeline(data: data, onSelectMeeting: onSelectMeeting)
             case .figures: StatsFigures(data: data, onSelectMeeting: onSelectMeeting)
@@ -332,13 +324,67 @@ struct HomeStatsHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(data.accessibilitySummary)
+        .background {
+            HomeStatsMinuteTicker(
+                minuteBucket: $minuteBucket,
+                activity: activity,
+                onActivateDirty: { refreshNonce &+= 1 }
+            )
+        }
         .task(id: key) {
-            guard isActiveTab else { return }
+            guard activity.isActive else {
+                activity.isDirty = true
+                return
+            }
+            activity.isDirty = false
             let stats = store.stats, days = store.historyDays, sessions = store.meetingSessions
+            let sampleDate = Date()
             let snapshot = await PageLoading.run {
-                HomeStatsData(stats: stats, days: days, sessions: sessions, now: date)
+                HomeStatsData(stats: stats, days: days, sessions: sessions, now: sampleDate)
             }
             if !Task.isCancelled { prepared = snapshot }
+        }
+    }
+}
+
+/// Zero-size minute ticker mounted only while Home is active and on screen (0% idle wakeups when
+/// hidden or occluded) so `HomeStatsHeader` keeps its structural identity across tab switches.
+private struct HomeStatsMinuteTicker: View {
+    @Binding var minuteBucket: Int
+    let activity: TabActivityState
+    let onActivateDirty: () -> Void
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            Group {
+                if isActiveTab && windowOnScreen {
+                    TimelineView(.everyMinute) { context in
+                        let bucket = Int(context.date.timeIntervalSince1970 / 60)
+                        Color.clear
+                            .frame(width: 0, height: 0)
+                            .onChange(of: bucket) { _, next in
+                                if minuteBucket != next { minuteBucket = next }
+                            }
+                    }
+                } else {
+                    Color.clear.frame(width: 0, height: 0)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear {
+                activity.isActive = isActiveTab
+            }
+            .onChange(of: isActiveTab) { _, active in
+                activity.isActive = active
+                guard active else { return }
+                let nowBucket = Int(Date().timeIntervalSince1970 / 60)
+                if minuteBucket != nowBucket {
+                    minuteBucket = nowBucket
+                } else if activity.isDirty {
+                    onActivateDirty()
+                }
+            }
         }
     }
 }
@@ -2002,29 +2048,26 @@ struct StatsCaret: View {
     var blinks = true
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
 
-    private var shouldBlink: Bool {
-        blinks && WindowAnimationGate.shouldAnimate(
-            isActiveTab: isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        Capsule()
-            .fill(Palette.accent)
-            .frame(width: width, height: height)
-            .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
-            .frame(width: width, height: height)
-            .accessibilityHidden(true)
-            .onAppear { syncAnimation(active: shouldBlink) }
-            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            let shouldBlink = blinks && WindowAnimationGate.shouldAnimate(
+                isActiveTab: isActiveTab,
+                isWindowOnScreen: windowOnScreen,
+                isWindowKey: activeState == .key,
+                reduceMotion: reduceMotion
+            )
+            Capsule()
+                .fill(Palette.accent)
+                .frame(width: width, height: height)
+                .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
+                .frame(width: width, height: height)
+                .accessibilityHidden(true)
+                .onAppear { syncAnimation(active: shouldBlink) }
+                .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+                .onDisappear { syncAnimation(active: false) }
+        }
     }
 
     private func syncAnimation(active: Bool) {

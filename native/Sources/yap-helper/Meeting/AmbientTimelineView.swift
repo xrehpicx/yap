@@ -13,11 +13,14 @@ struct AmbientTimelineView: View {
     }
 
     @ObservedObject var store: AppStore
+    @ObservedObject private var navigation: AppStore.AmbientNavigationModel
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var playback = AmbientPlayback()
+    @State private var activity = TabActivityState()
+    @State private var docsReloadNonce = 0
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
     @State private var expandedId: String?
     @State private var filter: Filter
@@ -75,7 +78,11 @@ struct AmbientTimelineView: View {
 
     init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
+        _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
         self.isActiveTab = isActiveTab
+        let state = TabActivityState()
+        state.isActive = isActiveTab
+        _activity = State(initialValue: state)
         let preview = store.ambientPreview
         _expandedId = State(initialValue: preview?.expandedId)
         _filter = State(initialValue: preview?.showsSaved == true ? .saved : .all)
@@ -174,7 +181,7 @@ struct AmbientTimelineView: View {
     }
 
     private var docsLoadKey: String {
-        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? trimmedQuery : "")|\(filter == .saved)|\(isActiveTab)"
+        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? trimmedQuery : "")|\(filter == .saved)|\(docsReloadNonce)"
     }
 
     private func lookup(_ id: String) -> AmbientTimelineMoment? {
@@ -198,7 +205,7 @@ struct AmbientTimelineView: View {
 
     // MARK: Body
 
-    var body: some View {
+    private var rootContent: some View {
         Group {
             if let focus, let m = focusedMoment {
                 conversation(m, focus: focus)
@@ -212,10 +219,42 @@ struct AmbientTimelineView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
         .background { shortcuts }
-        .task(id: docsLoadKey) { if isActiveTab { await loadDocs() } }
-        .task(id: "\(focus?.sessionId ?? expandedId ?? "")|\(store.timelineRevision)|\(store.meetingsRevision)|\(isActiveTab)") {
+        .background {
+            TabActivityObserver(
+                onAppearActive: {
+                    activity.isActive = true
+                },
+                onChange: { active in
+                    activity.isActive = active
+                    if active {
+                        consumeJump()
+                        pushWindowBackdrop()
+                        if activity.isDirty {
+                            activity.isDirty = false
+                            docsReloadNonce &+= 1
+                        }
+                    } else {
+                        player.stop()
+                        if unlockedSession != nil {
+                            expandedId = nil
+                            focus = nil
+                            lockActiveUnlockedSession()
+                        }
+                    }
+                }
+            )
+        }
+        .task(id: docsLoadKey) {
+            if activity.isActive {
+                activity.isDirty = false
+                await loadDocs()
+            } else {
+                activity.isDirty = true
+            }
+        }
+        .task(id: "\(focus?.sessionId ?? expandedId ?? "")|\(store.timelineRevision)|\(store.meetingsRevision)|\(docsReloadNonce)") {
             // Search caps previews at 40. An explicit selection always gets its own priority read.
-            guard isActiveTab, store.ambientPreview == nil, let id = focus?.sessionId ?? expandedId,
+            guard activity.isActive, store.ambientPreview == nil, let id = focus?.sessionId ?? expandedId,
                   docs[id] == nil, let m = lookup(id), !m.record.isEncrypted else { return }
             let doc = await PageLoading.run {
                 MeetingStore.loadTranscript(in: URL(fileURLWithPath: m.record.directoryPath, isDirectory: true))
@@ -223,7 +262,11 @@ struct AmbientTimelineView: View {
             guard !Task.isCancelled, docs[id] == nil, lookup(id)?.record.isEncrypted == false else { return }
             if let doc { docs[id] = doc } else { missingDocs.insert(id) }
         }
-        .onChange(of: expandedId) { old, new in
+    }
+
+    var body: some View {
+        rootContent
+            .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
             if let old, old != new, player.sessionId == old { player.stop() }
             if old != new, player.activeClipId != nil || player.loadingClipId != nil {
@@ -273,20 +316,7 @@ struct AmbientTimelineView: View {
                 lockActiveUnlockedSession()
             }
         }
-        .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
-        .onChange(of: isActiveTab) { _, active in
-            if active {
-                consumeJump()
-                pushWindowBackdrop()
-            } else {
-                player.stop()
-                if unlockedSession != nil {
-                    expandedId = nil
-                    focus = nil
-                    lockActiveUnlockedSession()
-                }
-            }
-        }
+        .onChange(of: navigation.pendingAmbientJump) { _, _ in consumeJump() }
         .onDisappear {
             if store.ambientPreview == nil {
                 docs = [:]
@@ -419,12 +449,15 @@ struct AmbientTimelineView: View {
                         lastObservedSpeechEndedAt = Date()
                     }
                 }
-                .task(id: "\(watchKey)|\(page.day.timeIntervalSince1970)|\(isActiveTab)") {
-                    guard isActiveTab, page.day == selectedDay else { return }
+                .task(id: "\(watchKey)|\(page.day.timeIntervalSince1970)|\(docsReloadNonce)") {
+                    guard activity.isActive, page.day == selectedDay else {
+                        if !activity.isActive { activity.isDirty = true }
+                        return
+                    }
                     await syncAndEvolveDayCover(items: items, dayMoments: dayMoments)
                 }
-                .task(id: "\(watchKey)|\(docsGeneration)|\(isActiveTab)") {
-                    guard isActiveTab, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
+                .task(id: "\(watchKey)|\(docsGeneration)|\(docsReloadNonce)") {
+                    guard activity.isActive, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
                     let day = selectedDay, calendar = calendar, info = rowInfo
                     let fallback = await PageLoading.run {
                         CoverArtDirector.fallbackBrief(for: Self.dayArtInput(
@@ -442,7 +475,7 @@ struct AmbientTimelineView: View {
                 }
 
                 AmbientHeaderHairline(
-                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: isActiveTab && !reduceMotion)
+                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
 
                 stream(items: items, proxy: proxy)
             }
@@ -971,14 +1004,8 @@ struct AmbientTimelineView: View {
         switch snap.phase {
         case .capturingEpisode:
             HStack(spacing: 7) {
-                AmbientCaret(animate: isActiveTab && !reduceMotion)
-                if isActiveTab && store.isMainWindowVisibleOnScreen {
-                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                        statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
-                    }
-                } else {
-                    statusTitle("Capturing", monospacedDigits: true)
-                }
+                AmbientCaret(animate: !reduceMotion)
+                AmbientLiveCapturingTitle(capturingStartedAt: snap.capturingStartedAt)
                 if pending > 0 { statusDetail("transcribing \(pending)") }
             }
         case .pausedForManualMeeting:
@@ -2185,5 +2212,28 @@ struct AmbientTimelineView: View {
     private func elapsed(since start: Date?, now: Date) -> String {
         guard let start else { return "0:00" }
         return AmbientFormat.clock(now.timeIntervalSince(start))
+    }
+}
+
+private struct AmbientLiveCapturingTitle: View {
+    let capturingStartedAt: Date?
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            if isActiveTab && windowOnScreen {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let clock = capturingStartedAt.map { AmbientFormat.clock(ctx.date.timeIntervalSince($0)) } ?? "0:00"
+                    Text("Capturing · \(clock)")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .layoutPriority(1)
+                }
+            } else {
+                Text("Capturing")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+            }
+        }
     }
 }

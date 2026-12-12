@@ -1,13 +1,119 @@
 import AppKit
+import SwiftUI
 
 /// Snapshot view inputs before calling this. The work closure never inherits SwiftUI's main actor.
 /// Propagate cancellation so a superseded day/search can stop between files or rows.
 enum PageLoading {
+    private static let isoDateLock = NSLock()
+    private static let isoFormatter = ISO8601DateFormatter()
+    private static let isoDateCache: NSCache<NSString, NSDate> = {
+        let cache = NSCache<NSString, NSDate>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    static func parseISO8601Date(_ raw: String) -> Date? {
+        guard !raw.isEmpty else { return nil }
+        let key = raw as NSString
+        if let cached = isoDateCache.object(forKey: key) {
+            return cached as Date
+        }
+        isoDateLock.lock()
+        let parsed = isoFormatter.date(from: raw)
+        isoDateLock.unlock()
+        if let parsed {
+            isoDateCache.setObject(parsed as NSDate, forKey: key)
+        }
+        return parsed
+    }
+
     static func run<Value: Sendable>(
         _ work: @escaping @Sendable () -> Value
     ) async -> Value {
         let task = Task.detached(priority: .userInitiated, operation: work)
         return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+}
+
+/// Per-tab visibility observable injected once by reference via `EnvironmentValues.yapTabVisibility`.
+/// Because the environment stores the immutable reference rather than changing `Bool` values on the
+/// root `EnvironmentValues`, toggling tabs or window occlusion never invalidates unrelated `@Environment`
+/// readers (such as `@Environment(\.colorScheme)`) across hundreds of views in the tab.
+final class TabVisibilityModel: ObservableObject {
+    @Published var isActive: Bool
+    @Published var isWindowOnScreen: Bool
+
+    init(isActive: Bool, isWindowOnScreen: Bool) {
+        self.isActive = isActive
+        self.isWindowOnScreen = isWindowOnScreen
+    }
+}
+
+private struct YapTabVisibilityKey: EnvironmentKey {
+    static let defaultValue: TabVisibilityModel? = nil
+}
+
+extension EnvironmentValues {
+    var yapTabVisibility: TabVisibilityModel? {
+        get { self[YapTabVisibilityKey.self] }
+        set { self[YapTabVisibilityKey.self] = newValue }
+    }
+}
+
+/// Observes `TabVisibilityModel` when hosted inside `IsolatedTabContainer`, falling back to
+/// `yapIsActiveTab` / `yapWindowOnScreen` for standalone previews and unit tests.
+struct TabVisibilityReader<Content: View>: View {
+    @Environment(\.yapTabVisibility) private var model
+    @Environment(\.yapIsActiveTab) private var fallbackActive
+    @Environment(\.yapWindowOnScreen) private var fallbackOnScreen
+    @ViewBuilder let content: (_ isActiveTab: Bool, _ isWindowOnScreen: Bool) -> Content
+
+    var body: some View {
+        if let model {
+            Observed(model: model, content: content)
+        } else {
+            content(fallbackActive, fallbackOnScreen)
+        }
+    }
+
+    private struct Observed: View {
+        @ObservedObject var model: TabVisibilityModel
+        @ViewBuilder let content: (_ isActiveTab: Bool, _ isWindowOnScreen: Bool) -> Content
+
+        var body: some View {
+            content(model.isActive, model.isWindowOnScreen)
+        }
+    }
+}
+
+/// Non-observed per-tab activity box held in `@State` so lifecycle callbacks can check
+/// whether the tab is active or dirty without triggering SwiftUI body invalidations on tab switches.
+final class TabActivityState {
+    var isActive = true
+    var isDirty = false
+}
+
+/// Zero-size observer that reacts to tab activation transitions without making the
+/// enclosing tab view depend on tab visibility inside its own `body`.
+struct TabActivityObserver: View {
+    var onAppearActive: (() -> Void)? = nil
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, _ in
+            Color.clear
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .onAppear {
+                    if isActiveTab {
+                        onAppearActive?()
+                    }
+                }
+                .onChange(of: isActiveTab) { _, active in
+                    onChange(active)
+                }
+        }
     }
 }
 

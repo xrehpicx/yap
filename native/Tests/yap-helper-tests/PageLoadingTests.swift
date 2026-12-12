@@ -238,4 +238,381 @@ final class PageLoadingTests: XCTestCase {
         }
         window.contentView = nil
     }
+
+    @MainActor
+    func testPageOpenLatencyBreakdown() throws {
+        struct Measurement {
+            var mutateMs: Double
+            var layoutMs: Double
+            var displayMs: Double
+            var nextTurnMs: Double
+            var settleMs: Double
+            var firstFrameMs: Double { mutateMs + layoutMs + displayMs }
+        }
+
+        func ms(_ d: Duration) -> Double {
+            Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+        }
+
+        func makeStore(withCovers: Bool, coverURL: URL?) -> (AppStore, MeetingTranscriptDocument, MeetingTranscriptDocument) {
+            var config = Config()
+            config.meetingAlbumArtEnabled = withCovers
+            config.vibeAlbumArtEnabled = withCovers
+            config.ambientAlbumArtEnabled = withCovers
+            var state = DaemonState()
+            state.phase = "ready"
+            state.modelReady = true
+            state.accessibility = true
+            state.microphone = "granted"
+            let store = AppStore(config: config, state: state)
+            store.fnKeyFree = true
+            store.showOnboarding = false
+            store.skipDiskAgentSkillRefresh = true
+            store.skipDiskMeetingReload = true
+
+            let cal = Calendar.current
+            let now = Date()
+            let iso = ISO8601DateFormatter()
+            let nowStr = iso.string(from: now)
+
+            // 1,000-turn primary meeting & ambient episode (2 chapters)
+            let turns: [MeetingSegment] = (0..<1000).map { i in
+                let start = Double(i * 3 + (i >= 500 ? 300 : 0))
+                return MeetingSegment(
+                    id: String(i),
+                    speakerId: i % 3 == 0 ? "YOU" : "SPK_\(i % 3)",
+                    start: start,
+                    end: start + 2.2,
+                    text: "one two three four five six seven eight"
+                )
+            }
+            let speakers = [
+                MeetingSpeaker(id: "YOU", displayName: "You", isYou: true, totalSpeakingSeconds: 1100),
+                MeetingSpeaker(id: "SPK_1", displayName: "Alex", isYou: false, totalSpeakingSeconds: 950),
+                MeetingSpeaker(id: "SPK_2", displayName: "Sam", isYou: false, totalSpeakingSeconds: 950),
+            ]
+            let longMeeting = MeetingTranscriptDocument(
+                id: "bench-long-meeting",
+                title: "Quarterly Architecture Review",
+                createdAt: nowStr,
+                endedAt: iso.string(from: now.addingTimeInterval(3300)),
+                status: .completed,
+                speakers: speakers,
+                segments: turns,
+                metrics: MeetingQualityMetadata(durationSeconds: 3300, wordCount: 8000)
+            )
+            var longEpisode = longMeeting
+            longEpisode.id = "bench-long-episode"
+            longEpisode.title = "Ambient — Long Episode"
+            longEpisode.isAmbient = true
+
+            // Realistic Home library: 30 formal meetings + 16 ambient moments across 3 days
+            var allSessions: [MeetingSessionRecord] = [
+                MeetingStore.summaryRecord(for: longEpisode, directoryPath: ""),
+                MeetingStore.summaryRecord(for: longMeeting, directoryPath: ""),
+            ]
+            var ambientDocs: [String: MeetingTranscriptDocument] = [longEpisode.id: longEpisode]
+            for i in 0..<29 {
+                let d = now.addingTimeInterval(-Double((i + 1) * 7200))
+                let doc = MeetingTranscriptDocument(
+                    id: "bench-mtg-\(i)",
+                    title: "Project Sync #\(i + 1)",
+                    createdAt: iso.string(from: d),
+                    endedAt: iso.string(from: d.addingTimeInterval(1800)),
+                    status: .completed,
+                    speakers: speakers,
+                    segments: Array(turns.prefix(12)),
+                    metrics: MeetingQualityMetadata(durationSeconds: 1800, wordCount: 96)
+                )
+                allSessions.append(MeetingStore.summaryRecord(for: doc, directoryPath: ""))
+            }
+            for i in 0..<15 {
+                let d = now.addingTimeInterval(-Double((i + 1) * 1800))
+                let ep = MeetingTranscriptDocument(
+                    id: "bench-amb-\(i)",
+                    title: "Hallway chat #\(i + 1)",
+                    createdAt: iso.string(from: d),
+                    endedAt: iso.string(from: d.addingTimeInterval(240)),
+                    status: .completed,
+                    speakers: speakers,
+                    segments: Array(turns.prefix(20)),
+                    metrics: MeetingQualityMetadata(durationSeconds: 240, wordCount: 160),
+                    isAmbient: true
+                )
+                allSessions.append(MeetingStore.summaryRecord(for: ep, directoryPath: ""))
+                if cal.isDateInToday(d) {
+                    ambientDocs[ep.id] = ep
+                }
+            }
+
+            let cues = (0..<6).map { i in
+                AmbientTimelineCue(
+                    id: "cue-\(i)",
+                    kind: "door_knock",
+                    symbol: "bell",
+                    title: "Door knock",
+                    detail: "Hallway",
+                    at: now.addingTimeInterval(-Double((i + 1) * 1200)),
+                    sessionId: nil,
+                    confidence: 0.9
+                )
+            }
+            let loops = (0..<4).map { i in
+                AmbientOpenLoop(
+                    id: "loop-\(i)",
+                    text: "Follow up on item \(i + 1) before Friday",
+                    withSpeaker: "Alex",
+                    sessionId: longEpisode.id,
+                    sessionTitle: "Long Episode",
+                    timestampSeconds: Double(60 + i * 30),
+                    createdAt: nowStr,
+                    completed: false
+                )
+            }
+
+            var preview = AmbientTimelinePreview(docs: ambientDocs)
+            if withCovers, let coverURL {
+                preview.coverImageURL = coverURL
+                store.previewHomeCoverURL = coverURL
+                store.previewMeetingCoverURL = coverURL
+                store.previewVibesCoverURL = coverURL
+            }
+            store.setPreviewAmbient(sessions: allSessions, cues: cues, loops: loops, snapshot: .init(), timeline: preview)
+
+            // 200 history entries spread across 5 days
+            let history: [HistoryEntry] = (0..<200).map { i in
+                let d = now.addingTimeInterval(-Double(i) * 1800)
+                return HistoryEntry(
+                    at: iso.string(from: d),
+                    text: "Dictation \(i): shipping instant macOS tab switching without burning idle CPU.",
+                    raw: nil,
+                    audioSeconds: 2.5,
+                    transcribeMs: 42 + Double(i % 25),
+                    delivery: "typed",
+                    emotion: i % 4 == 0 ? "happy" : (i % 4 == 1 ? "neutral" : "calm")
+                )
+            }
+            store.setHistory(history, now: now)
+            store.previewVibesReport = VibeAnalytics.buildReport(history: history, meetings: [longMeeting])
+            store.previewAudioState = (3300, 120, [], [])
+
+            if withCovers, let coverURL, let asset = CoverAsset.load(coverURL) {
+                _ = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: coverURL, style: .progressiveHome, isDark: true)
+                _ = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: coverURL, style: .progressiveCrown, isDark: true)
+                _ = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: coverURL, style: .uniform, isDark: true)
+                store.homeCoverImage = asset.image
+                store.homeCoverBackdrop = WindowCoverBackdrop(
+                    imagePath: coverURL.path, palette: asset.palette, height: 224,
+                    opacity: 0.56, revision: 1, maskOpaqueStop: 0.44, scrimStyle: .horizon, blurStyle: .progressiveHome
+                )
+            }
+            return (store, longMeeting, longEpisode)
+        }
+
+        let coverDir = try directory()
+        let coverURL = coverDir.appendingPathComponent("bench-cover.png")
+        let png = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["cobalt", "amber"], width: 768, height: 384))
+        try png.write(to: coverURL)
+
+        let (store, doc, episode) = makeStore(withCovers: true, coverURL: coverURL)
+        let frame = NSRect(x: -10000, y: -10000, width: 840, height: 560)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+
+        let tCreate = ContinuousClock.now
+        let host = NSHostingView(rootView: MainWindowView(store: store))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: frame.size)
+        window.contentView = host
+        let constructMs = ms(tCreate.duration(to: .now))
+
+        let tInitLayout = ContinuousClock.now
+        host.layoutSubtreeIfNeeded()
+        let initLayoutMs = ms(tInitLayout.duration(to: .now))
+
+        let tInitDisplay = ContinuousClock.now
+        window.displayIfNeeded()
+        CATransaction.flush()
+        let initDisplayMs = ms(tInitDisplay.duration(to: .now))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        CATransaction.flush()
+
+        print(String(format: "BENCH Initial Home: construct=%.2fms layout=%.2fms display=%.2fms total=%.2fms",
+                     constructMs, initLayoutMs, initDisplayMs, constructMs + initLayoutMs + initDisplayMs))
+
+        func measure(_ label: String, settleWindow: TimeInterval = 0.10, _ change: () -> Void) -> Measurement {
+            let t0 = ContinuousClock.now
+            change()
+            let t1 = ContinuousClock.now
+            host.layoutSubtreeIfNeeded()
+            let t2 = ContinuousClock.now
+            window.displayIfNeeded()
+            CATransaction.flush()
+            let t3 = ContinuousClock.now
+
+            var nextTurn = Duration.zero
+            var turnFired = false
+            let turnStart = ContinuousClock.now
+            DispatchQueue.main.async {
+                nextTurn = turnStart.duration(to: .now)
+                turnFired = true
+            }
+            let turnDeadline = Date().addingTimeInterval(0.05)
+            while !turnFired && Date() < turnDeadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
+            }
+
+            if settleWindow > 0 {
+                RunLoop.main.run(until: Date().addingTimeInterval(settleWindow))
+            }
+            let tSettle = ContinuousClock.now
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            let settleMs = ms(tSettle.duration(to: .now))
+
+            let m = Measurement(
+                mutateMs: ms(t0.duration(to: t1)),
+                layoutMs: ms(t1.duration(to: t2)),
+                displayMs: ms(t2.duration(to: t3)),
+                nextTurnMs: ms(nextTurn),
+                settleMs: settleMs
+            )
+            print(String(format: "BENCH %-24s firstFrame=%6.2fms (mutate=%5.2f layout=%6.2f display=%5.2f) nextTurn=%5.2fms settle=%6.2fms",
+                         (label as NSString).utf8String!,
+                         m.firstFrameMs, m.mutateMs, m.layoutMs, m.displayMs, m.nextTurnMs, m.settleMs))
+            return m
+        }
+
+        // Cold visits
+        _ = measure("Cold History") { store.selectedTab = .history }
+        _ = measure("Cold Settings") { store.selectedTab = .settings }
+        _ = measure("Settings -> Models") { store.selectedSettingsCategory = .models }
+        _ = measure("Settings -> Meetings") { store.selectedSettingsCategory = .meetings }
+        _ = measure("Settings -> Shortcuts") { store.selectedSettingsCategory = .shortcuts }
+        _ = measure("Cold Vibes") { store.selectedTab = .vibes }
+        _ = measure("Cold Ambient") { store.selectedTab = .ambient }
+        _ = measure("Cold Conversation") {
+            store.pendingAmbientJump = AmbientJumpTarget(sessionId: episode.id, timestampSeconds: nil, openFocusedView: true)
+        }
+        _ = measure("Home (from Ambient)") { store.selectedTab = .home }
+        _ = measure("Open Meeting (1k)") {
+            store.setPreviewMeeting(doc: doc, notes: "- Launch checklist\n- [02:00] Key decision", moments: [
+                MeetingMoment(id: "m1", timestampSeconds: 120, windowStart: 115, windowEnd: 125, userNote: "Key decision", sourceQuote: nil, speakerNames: ["You"])
+            ])
+        }
+        _ = measure("Back to Library") { store.selectMeeting(id: nil) }
+
+        // Warm tab switches (5 passes, report median & max)
+        let warmTabs: [AppStore.Tab] = [.history, .settings, .vibes, .ambient, .home]
+        var samples: [AppStore.Tab: [Measurement]] = [:]
+        for pass in 0..<5 {
+            for tab in warmTabs {
+                let m = measure("Warm[\(pass)] \(tab.rawValue)", settleWindow: 0.02) {
+                    store.selectedTab = tab
+                }
+                samples[tab, default: []].append(m)
+            }
+        }
+
+        for tab in warmTabs {
+            let list = samples[tab] ?? []
+            let firstFrames = list.map(\.firstFrameMs).sorted()
+            let layouts = list.map(\.layoutMs).sorted()
+            let displays = list.map(\.displayMs).sorted()
+            let settles = list.map(\.settleMs).sorted()
+            let mid = firstFrames.count / 2
+            print(String(format: "SUMMARY Warm %-10s medianFirst=%6.2fms (layout=%5.2f display=%5.2f) maxFirst=%6.2fms medianSettle=%5.2fms",
+                         (tab.rawValue as NSString).utf8String!,
+                         firstFrames[mid], layouts[mid], displays[mid], firstFrames.last ?? 0, settles[mid]))
+        }
+
+        if ProcessInfo.processInfo.environment["YAP_PROFILE_LOOP"] == "1" {
+            for _ in 0..<60 {
+                for tab in warmTabs {
+                    store.selectedTab = tab
+                    host.layoutSubtreeIfNeeded()
+                    window.displayIfNeeded()
+                    CATransaction.flush()
+                }
+            }
+        }
+
+        window.contentView = nil
+    }
+
+    @MainActor
+    func testNavigationAndBackdropModelsDoNotTriggerAppStoreObjectWillChange() {
+        let store = AppStore(config: Config(), state: DaemonState())
+        var rootInvalidations = 0
+        var tabInvalidations = 0
+        var settingsNavInvalidations = 0
+        var backdropInvalidations = 0
+        var ambientNavInvalidations = 0
+
+        let c1 = store.objectWillChange.sink { rootInvalidations += 1 }
+        let c2 = store.tabSelection.objectWillChange.sink { tabInvalidations += 1 }
+        let c3 = store.settingsNavigation.objectWillChange.sink { settingsNavInvalidations += 1 }
+        let c4 = store.coverBackdrops.objectWillChange.sink { backdropInvalidations += 1 }
+        let c5 = store.ambientNavigation.objectWillChange.sink { ambientNavInvalidations += 1 }
+        defer { _ = (c1, c2, c3, c4, c5) }
+
+        store.selectedTab = .history
+        store.selectedTab = .settings
+        store.selectedTab = .settings // idempotent no-op
+        XCTAssertEqual(tabInvalidations, 2)
+
+        store.selectedSettingsCategory = .models
+        store.selectedSettingsCategory = .models // idempotent no-op
+        store.focusUpdatesPending = true
+        store.focusSettingsAnchor = "shortcuts"
+        XCTAssertEqual(settingsNavInvalidations, 3)
+
+        let backdrop = WindowCoverBackdrop(
+            imagePath: "/tmp/synthetic-cover.png",
+            palette: nil,
+            height: 224,
+            opacity: 0.5,
+            revision: 1,
+            maskOpaqueStop: 0.44,
+            scrimStyle: .horizon,
+            blurStyle: .progressiveHome
+        )
+        store.homeCoverBackdrop = backdrop
+        store.ambientCoverBackdrop = backdrop
+        store.vibesCoverBackdrop = backdrop
+        store.meetingDetailCoverBackdrop = backdrop
+        store.meetingDetailCoverId = "m-1"
+        store.meetingDetailGeneratingCoverId = "m-1"
+        XCTAssertEqual(backdropInvalidations, 6)
+
+        store.pendingAmbientJump = AmbientJumpTarget(sessionId: "a-1", timestampSeconds: 12, openFocusedView: true)
+        XCTAssertEqual(ambientNavInvalidations, 1)
+
+        XCTAssertEqual(rootInvalidations, 0, "Navigation and cover backdrop mutations must stay off AppStore.objectWillChange")
+    }
+
+    @MainActor
+    func testMeetingAudioPlayerStopIsNoOpWhenIdle() {
+        let player = MeetingAudioPlayer()
+        var invalidations = 0
+        let cancellable = player.objectWillChange.sink { invalidations += 1 }
+        defer { _ = cancellable }
+
+        player.stop()
+        player.reset()
+        XCTAssertEqual(invalidations, 0, "Stopping or resetting an already-idle audio player must not invalidate observing views")
+    }
+
+    func testPageLoadingISO8601CacheParsesAndMatchesFormatter() {
+        let formatter = ISO8601DateFormatter()
+        let raw = "2026-12-12T09:15:30Z"
+        let expected = formatter.date(from: raw)
+        XCTAssertNotNil(expected)
+        XCTAssertEqual(PageLoading.parseISO8601Date(raw), expected)
+        XCTAssertEqual(PageLoading.parseISO8601Date(raw), expected)
+        XCTAssertNil(PageLoading.parseISO8601Date(""))
+        XCTAssertNil(PageLoading.parseISO8601Date("not-a-date"))
+    }
 }

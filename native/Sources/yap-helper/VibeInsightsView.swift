@@ -11,7 +11,7 @@ struct VibeInsightsView: View {
 
     @State private var report: VibeAnalytics.Report?
     @State private var loading = false
-    @State private var reportDirty = false
+    @State private var activity = TabActivityState()
     @State private var hasLoadedCachedPersonas = false
     @State private var copiedCard = false
     @State private var showInfo = false
@@ -37,7 +37,10 @@ struct VibeInsightsView: View {
         _store = ObservedObject(wrappedValue: store)
         self.isActiveTab = isActiveTab
         _report = State(initialValue: store.previewVibesReport ?? store.lastVibeReport)
-        _reportDirty = State(initialValue: store.previewVibesReport == nil)
+        let state = TabActivityState()
+        state.isActive = isActiveTab
+        state.isDirty = store.previewVibesReport == nil
+        _activity = State(initialValue: state)
     }
 
     private struct VibeCoverManifest: Codable {
@@ -150,6 +153,22 @@ struct VibeInsightsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VibePalette.paper(scheme))
+        .background {
+            TabActivityObserver { active in
+                activity.isActive = active
+                if active {
+                    pushVibesBackdrop()
+                    if store.previewVibesReport == nil && (report == nil || activity.isDirty) {
+                        activity.isDirty = false
+                        reloadReport(debounced: false)
+                    }
+                } else {
+                    if showInfo { showInfo = false }
+                    if showLayoutPicker { showLayoutPicker = false }
+                    if showVibeCoverPopover { showVibeCoverPopover = false }
+                }
+            }
+        }
         .onAppear {
             if !hasLoadedCachedPersonas && store.previewVibesReport == nil {
                 hasLoadedCachedPersonas = true
@@ -163,22 +182,9 @@ struct VibeInsightsView: View {
                 }
             }
             pushVibesBackdrop()
-            if store.previewVibesReport == nil && (report == nil || reportDirty) {
-                reportDirty = false
+            if store.previewVibesReport == nil && (report == nil || activity.isDirty) {
+                activity.isDirty = false
                 reloadReport(debounced: false)
-            }
-        }
-        .onChange(of: isActiveTab) { _, active in
-            if active {
-                pushVibesBackdrop()
-                if store.previewVibesReport == nil && (report == nil || reportDirty) {
-                    reportDirty = false
-                    reloadReport(debounced: false)
-                }
-            } else {
-                showInfo = false
-                showLayoutPicker = false
-                showVibeCoverPopover = false
             }
         }
         .onDisappear {
@@ -190,15 +196,15 @@ struct VibeInsightsView: View {
         .onChange(of: selectedSpeakerID) { _, _ in pushVibesBackdrop() }
         .onChange(of: store.historyRevision) { _, _ in
             guard store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: true) } else { activity.isDirty = true }
         }
         .onChange(of: store.meetingsRevision) { _, _ in
             guard store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: true) } else { activity.isDirty = true }
         }
         .onChange(of: store.vibeScanInProgress) { _, scanning in
             guard !scanning && store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: false) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: false) } else { activity.isDirty = true }
         }
     }
 
@@ -886,27 +892,30 @@ private struct BlinkingCaret: View {
     var animate: Bool = true
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
 
-    private var shouldBlink: Bool {
-        WindowAnimationGate.shouldAnimate(
-            isActiveTab: animate && isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        RoundedRectangle(cornerRadius: 0.5)
-            .fill(color)
-            .frame(width: width, height: height)
-            .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
-            .onAppear { syncAnimation(active: shouldBlink) }
-            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        if !animate {
+            RoundedRectangle(cornerRadius: 0.5)
+                .fill(color)
+                .frame(width: width, height: height)
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldBlink = WindowAnimationGate.shouldAnimate(
+                    isActiveTab: isActiveTab,
+                    isWindowOnScreen: windowOnScreen,
+                    isWindowKey: activeState == .key,
+                    reduceMotion: reduceMotion
+                )
+                RoundedRectangle(cornerRadius: 0.5)
+                    .fill(color)
+                    .frame(width: width, height: height)
+                    .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
+                    .onAppear { syncAnimation(active: shouldBlink) }
+                    .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+                    .onDisappear { syncAnimation(active: false) }
+            }
+        }
     }
 
     private func syncAnimation(active: Bool) {
@@ -2618,16 +2627,9 @@ private struct OrbitVibeLayout: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var hoveredSpeakerID: String?
 
     var body: some View {
-        let orbitActive = WindowAnimationGate.shouldAnimate(
-            isActiveTab: actions.isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
         GeometryReader { geo in
             HStack(spacing: 0) {
                 // Left orbital field
@@ -2639,13 +2641,21 @@ private struct OrbitVibeLayout: View {
                         endRadius: 220
                     )
 
-                    if !orbitActive {
-                        orbitCanvas(phaseDegrees: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !orbitActive)) { tl in
-                            let secs = tl.date.timeIntervalSinceReferenceDate
-                            let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
-                            orbitCanvas(phaseDegrees: deg)
+                    TabVisibilityReader { isActiveTab, windowOnScreen in
+                        let orbitActive = WindowAnimationGate.shouldAnimate(
+                            isActiveTab: isActiveTab && actions.isActiveTab,
+                            isWindowOnScreen: windowOnScreen,
+                            isWindowKey: activeState == .key,
+                            reduceMotion: reduceMotion
+                        )
+                        if !orbitActive {
+                            orbitCanvas(phaseDegrees: 0)
+                        } else {
+                            TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !orbitActive)) { tl in
+                                let secs = tl.date.timeIntervalSinceReferenceDate
+                                let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
+                                orbitCanvas(phaseDegrees: deg)
+                            }
                         }
                     }
 

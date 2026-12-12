@@ -785,8 +785,6 @@ struct AmbientDayScrubber: View {
     var nowPillTextColor: Color = .white
     let onSelectMoment: (String) -> Void
     let onSelectMeeting: (String) -> Void
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private static let baselineY: CGFloat = 22
     private static let hitHeight: CGFloat = 17
@@ -868,13 +866,15 @@ struct AmbientDayScrubber: View {
                 }
 
                 if isLive {
-                    if isActiveTab && windowOnScreen {
-                        TimelineView(.everyMinute) { ctx in
-                            nowPill(at: x(ctx.date), date: ctx.date, width: width)
+                    TabVisibilityReader { isActiveTab, windowOnScreen in
+                        if isActiveTab && windowOnScreen {
+                            TimelineView(.everyMinute) { ctx in
+                                nowPill(at: x(ctx.date), date: ctx.date, width: width)
+                            }
+                        } else {
+                            let now = Date()
+                            nowPill(at: x(now), date: now, width: width)
                         }
-                    } else {
-                        let now = Date()
-                        nowPill(at: x(now), date: now, width: width)
                     }
                 }
             }
@@ -1119,27 +1119,30 @@ struct AmbientCaret: View {
     let animate: Bool
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var on = true
 
-    private var shouldAnimate: Bool {
-        WindowAnimationGate.shouldAnimate(
-            isActiveTab: animate && isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
-            .fill(Palette.accent)
-            .frame(width: 2, height: 12)
-            .opacity(shouldAnimate ? (on ? 1 : 0.15) : 1)
-            .onAppear { syncAnimation(active: shouldAnimate) }
-            .onChange(of: shouldAnimate) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        if !animate {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(Palette.accent)
+                .frame(width: 2, height: 12)
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldAnimate = WindowAnimationGate.shouldAnimate(
+                    isActiveTab: isActiveTab,
+                    isWindowOnScreen: windowOnScreen,
+                    isWindowKey: activeState == .key,
+                    reduceMotion: reduceMotion
+                )
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(Palette.accent)
+                    .frame(width: 2, height: 12)
+                    .opacity(shouldAnimate ? (on ? 1 : 0.15) : 1)
+                    .onAppear { syncAnimation(active: shouldAnimate) }
+                    .onChange(of: shouldAnimate) { _, active in syncAnimation(active: active) }
+                    .onDisappear { syncAnimation(active: false) }
+            }
+        }
     }
 
     private func syncAnimation(active: Bool) {
@@ -1162,40 +1165,42 @@ struct AmbientHeaderHairline: View {
     let animate: Bool
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var sweep = false
 
-    private var shouldSweep: Bool {
-        isFinalizing && WindowAnimationGate.shouldAnimate(
-            isActiveTab: animate && isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            ZStack(alignment: .leading) {
-                Rectangle().fill(isFinalizing ? Palette.accent.opacity(0.28) : Surface.faintHairline(scheme))
-                if isFinalizing {
-                    Rectangle()
-                        .fill(Palette.accent)
-                        .frame(width: shouldSweep ? width * 0.22 : width)
-                        .opacity(shouldSweep ? 1 : 0.6)
-                        .offset(x: shouldSweep ? (sweep ? width : -width * 0.22) : 0)
+        if !isFinalizing {
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldSweep = WindowAnimationGate.shouldAnimate(
+                    isActiveTab: animate && isActiveTab,
+                    isWindowOnScreen: windowOnScreen,
+                    isWindowKey: activeState == .key,
+                    reduceMotion: reduceMotion
+                )
+                GeometryReader { geo in
+                    let width = geo.size.width
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Palette.accent.opacity(0.28))
+                        Rectangle()
+                            .fill(Palette.accent)
+                            .frame(width: shouldSweep ? width * 0.22 : width)
+                            .opacity(shouldSweep ? 1 : 0.6)
+                            .offset(x: shouldSweep ? (sweep ? width : -width * 0.22) : 0)
+                    }
+                    .clipped()
                 }
+                .frame(height: 1.5)
+                .accessibilityHidden(false)
+                .accessibilityLabel("Finalizing clips")
+                .onAppear { syncSweep(active: shouldSweep) }
+                .onChange(of: shouldSweep) { _, active in syncSweep(active: active) }
+                .onDisappear { syncSweep(active: false) }
             }
-            .clipped()
         }
-        .frame(height: isFinalizing ? 1.5 : 0.5)
-        .accessibilityHidden(!isFinalizing)
-        .accessibilityLabel("Finalizing clips")
-        .onAppear { syncSweep(active: shouldSweep) }
-        .onChange(of: shouldSweep) { _, active in syncSweep(active: active) }
-        .onDisappear { syncSweep(active: false) }
     }
 
     private func syncSweep(active: Bool) {
