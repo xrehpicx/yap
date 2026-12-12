@@ -3,6 +3,17 @@ import SwiftUI
 
 // MARK: - Ambient Timeline (single unified day stream)
 
+/// Invalidating on tab exit also rejects a late response to an earlier prompt
+/// when the user has since requested the very same moment again.
+struct AmbientUnlockRequest {
+    let sessionID: String
+    let id = UUID()
+
+    func accepts(_ response: UUID, tab: AppStore.Tab) -> Bool {
+        id == response && tab == .ambient
+    }
+}
+
 /// One calm, chronological page for everything Ambient heard: spoken moments, room cues, formal
 /// meeting markers and collapsed quiet stretches on a single rail. The centered header carries
 /// the day, the live status and the day scrubber; `Saved` swaps the day for a cross-day shelf.
@@ -39,7 +50,8 @@ struct AmbientTimelineView: View {
     @State private var consumedJumpId: UUID?
     /// At most ONE Secure Enclave–encrypted Ambient moment unlocked in memory for a single access.
     @State private var unlockedSession: UnlockedAmbientSession?
-    @State private var unlockingId: String?
+    @State private var unlockRequest: AmbientUnlockRequest?
+    private var unlockingId: String? { unlockRequest?.sessionID }
     @State private var unlockErrorId: String?
     @State private var unlockErrorMessage: String?
     /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
@@ -93,7 +105,7 @@ struct AmbientTimelineView: View {
         }
         // An Open Loop jump that switched tabs lands on its moment from the very first frame.
         if let jump = store.pendingAmbientJump,
-           let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient })
+           let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient && !$0.isEncrypted })
         {
             _selectedDay = State(initialValue: Calendar.current.startOfDay(for: AmbientTimelineStore.span(of: rec).lowerBound))
             _expandedId = State(initialValue: rec.id)
@@ -172,11 +184,25 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// Search renders every match (including open-loop-only hits), but only preloads
+    /// the first 40 documents. An expanded result must always be loaded.
+    static func searchDocuments(_ matches: [AmbientTimelineMoment], expandedID: String?) -> [AmbientTimelineMoment] {
+        var documents = Array(matches.prefix(40))
+        if let expandedID, !documents.contains(where: { $0.id == expandedID }),
+           let expanded = matches.first(where: { $0.id == expandedID }) {
+            documents.append(expanded)
+        }
+        return documents
+    }
+
     /// Moments whose transcripts the current page needs.
     private var visibleMoments: [AmbientTimelineMoment] {
         if isSearching {
-            let q = trimmedQuery
-            return Array(allMoments.filter { MeetingStore.searchMatch(query: q, in: $0.record) != nil }.prefix(40))
+            let matches = searchGroups.flatMap(\.items).compactMap { item -> AmbientTimelineMoment? in
+                if case .moment(let moment) = item { return moment }
+                return nil
+            }
+            return Self.searchDocuments(matches, expandedID: expandedId)
         }
         if filter == .saved { return allMoments.filter(\.record.isAudioProtected) }
         return allMoments.filter { calendar.isDate($0.start, inSameDayAs: selectedDay) }
@@ -214,7 +240,7 @@ struct AmbientTimelineView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
-        .background { shortcuts }
+        .background { if isActiveTab { shortcuts } }
         .task(id: docsLoadKey) { await loadDocs() }
         .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
@@ -229,6 +255,7 @@ struct AmbientTimelineView: View {
             }
         }
         .onChange(of: focus) { old, new in
+            pushWindowBackdrop()
             if new != nil { player.stopClip() }
             if let unlocked = unlockedSession, old?.sessionId == unlocked.sessionId, new == nil,
                expandedId != unlocked.sessionId
@@ -254,11 +281,13 @@ struct AmbientTimelineView: View {
             player.stopClip()
         }
         .onAppear { consumeJump() }
+        .onChange(of: store.meetingsRevision) { _, _ in consumeJump() }
         // A voice sample in a speaker popover never plays over the moment.
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            unlockRequest = nil
             if unlockedSession != nil {
                 expandedId = nil
                 focus = nil
@@ -271,6 +300,9 @@ struct AmbientTimelineView: View {
                 consumeJump()
                 pushWindowBackdrop()
             } else {
+                searchFocused = false
+                showDayCoverPopover = false
+                unlockRequest = nil
                 player.stop()
                 if unlockedSession != nil {
                     expandedId = nil
@@ -280,6 +312,10 @@ struct AmbientTimelineView: View {
             }
         }
         .onDisappear {
+            unlockRequest = nil
+            docs = [:]
+            missingDocs = []
+            store.ambientCoverBackdrop = nil
             player.stop()
             if unlockedSession != nil {
                 expandedId = nil
@@ -323,6 +359,10 @@ struct AmbientTimelineView: View {
     }
 
     private func openFocus(_ m: AmbientTimelineMoment, at transcriptTime: Double?) {
+        if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
+            unlockMoment(m, openFocusedAt: transcriptTime ?? 0)
+            return
+        }
         withAnimation(.easeOut(duration: 0.18)) {
             expandedId = m.id
             focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: transcriptTime)
@@ -336,20 +376,23 @@ struct AmbientTimelineView: View {
     /// Applies an Open Loop (or other) jump: the moment's day, the full stream, the moment open,
     /// and the focused reader when asked for. Never routes through MEETINGS.
     private func consumeJump() {
-        guard let jump = store.pendingAmbientJump else { return }
-        store.pendingAmbientJump = nil
-        guard jump.id != consumedJumpId else { return }
-        consumedJumpId = jump.id
+        guard isActiveTab, let jump = store.pendingAmbientJump else { return }
+        if jump.id == consumedJumpId {
+            store.pendingAmbientJump = nil
+            return
+        }
         guard let m = allMoments.first(where: { $0.id == jump.sessionId })
             ?? savedItems.first(where: { $0.id == jump.sessionId }).map(moment(for:))
         else { return }
+        store.pendingAmbientJump = nil
+        consumedJumpId = jump.id
         query = ""
         searchFocused = false
         searchOpen = false
         filter = .all
         selectedDay = calendar.startOfDay(for: m.start)
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
-            unlockMoment(m, openFocusedAt: jump.openFocusedView ? jump.timestampSeconds : nil)
+            unlockMoment(m, openFocusedAt: jump.openFocusedView ? (jump.timestampSeconds ?? 0) : nil)
         } else {
             expandedId = m.id
             focus = jump.openFocusedView
@@ -413,13 +456,6 @@ struct AmbientTimelineView: View {
                 .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
                 .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
                 .onAppear { pushWindowBackdrop() }
-                .onDisappear {
-                    store.ambientCoverBackdrop = nil
-                    if store.ambientPreview == nil {
-                        docs = [:]
-                        missingDocs = []
-                    }
-                }
 
                 AmbientHeaderHairline(
                     isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: isActiveTab && !reduceMotion)
@@ -673,7 +709,7 @@ struct AmbientTimelineView: View {
 
     @MainActor
     private func pushWindowBackdrop() {
-        let shouldShow = filter == .all
+        let shouldShow = focusedMoment == nil && filter == .all
             && !isSearching
             && store.config.ambientAlbumArtEnabled
             && (activeDayCoverPath != nil || activeDayPalette != nil)
@@ -1217,7 +1253,7 @@ struct AmbientTimelineView: View {
                 .frame(height: searchFocused ? 1 : 0.5)
         }
         .onAppear {
-            DispatchQueue.main.async { searchFocused = true }
+            DispatchQueue.main.async { if store.selectedTab == .ambient { searchFocused = true } }
         }
     }
 
@@ -1372,7 +1408,8 @@ struct AmbientTimelineView: View {
     private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil) {
         guard unlockingId == nil else { return }
         lockActiveUnlockedSession()
-        unlockingId = m.id
+        let request = AmbientUnlockRequest(sessionID: m.id)
+        unlockRequest = request
         unlockErrorId = nil
         unlockErrorMessage = nil
         let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
@@ -1381,7 +1418,8 @@ struct AmbientTimelineView: View {
             do {
                 let session = try AmbientVault.unlockSession(in: dir, reason: reason)
                 await MainActor.run {
-                    unlockingId = nil
+                    guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
+                    unlockRequest = nil
                     unlockedSession = session
                     docs[m.id] = session.doc
                     docsGeneration &+= 1
@@ -1394,12 +1432,14 @@ struct AmbientTimelineView: View {
                 }
             } catch let err as AmbientVaultError where err == .authenticationCanceled {
                 await MainActor.run {
-                    unlockingId = nil
+                    guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
+                    unlockRequest = nil
                 }
             } catch {
                 let msg = error.localizedDescription
                 await MainActor.run {
-                    unlockingId = nil
+                    guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
+                    unlockRequest = nil
                     unlockErrorId = m.id
                     unlockErrorMessage = msg
                 }
@@ -2057,12 +2097,13 @@ struct AmbientTimelineView: View {
             return (out, missing, audio, AmbientTimelineStore.savedItems(from: sessions))
         }.value
         guard !Task.isCancelled else { return }
-        docs.merge(loaded.docs) { _, new in new }
+        // The stream and focused reader share this cache. Replace the requested
+        // documents atomically, retaining only an explicitly unlocked session.
+        var refreshed = loaded.docs
+        if let unlockedSession { refreshed[unlockedSession.sessionId] = unlockedSession.doc }
+        docs = refreshed
         missingDocs = loaded.missing
-        sessionsWithAudio.formUnion(loaded.audio)
-        for (id, _) in wanted where !loaded.audio.contains(id) {
-            sessionsWithAudio.remove(id)
-        }
+        sessionsWithAudio = loaded.audio
         savedItems = loaded.saved
         docsGeneration &+= 1
     }

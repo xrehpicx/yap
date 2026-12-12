@@ -56,7 +56,7 @@ final class CollabDiscovery: @unchecked Sendable {
     struct Settings: Equatable, Sendable {
         /// Advertise this Mac so others can find it (browsing works either way).
         var visible = true
-        /// Include AWDL (peer-to-peer Wi-Fi) when browsing. Only while a Meetings view, sync sheet,
+        /// Include AWDL (peer-to-peer Wi-Fi) when browsing. Only while Home, Ambient, a sync sheet,
         /// or room is open, so an idle Mac never hops Wi-Fi channels in the background during calls.
         var peerToPeer = false
         /// Include AWDL (peer-to-peer Wi-Fi) on the inbound listener when `visible` is true so
@@ -361,6 +361,12 @@ final class CollabDiscovery: @unchecked Sendable {
         emitLocked()
     }
 
+    static func quality(_ peer: NearbyPeer) -> Int {
+        guard peer.isCompatible else { return 0 }
+        guard peer.isAmbientListening else { return 1 }
+        return peer.ambientSessionToken == nil ? 2 : 3
+    }
+
     private func applyResultsLocked(_ results: Set<NWBrowser.Result>) {
         var nextPeers: [String: NearbyPeer] = [:]
         var nextEndpoints: [String: NWEndpoint] = [:]
@@ -369,6 +375,9 @@ final class CollabDiscovery: @unchecked Sendable {
             var txt: [String: String] = [:]
             if case .bonjour(let record) = result.metadata { txt = record.dictionary }
             guard let peer = Self.peer(serviceName: name, txt: txt, ownTokens: ownTokens) else { continue }
+            // The same service may arrive over LAN and AWDL. An incomplete result
+            // must not overwrite a live TXT record just because Set order changed.
+            if let prior = nextPeers[peer.id], Self.quality(prior) >= Self.quality(peer) { continue }
             nextPeers[peer.id] = peer
             nextEndpoints[peer.id] = result.endpoint
         }

@@ -61,9 +61,18 @@ struct NearbyAmbientListener: Identifiable, Equatable, Sendable {
 
     var id: String { peerId }
 
+    func confirms(_ ack: AmbientMuteAck) -> Bool {
+        // A blank token is valid only for a peer that never advertised a session.
+        ack.active && (ack.sessionToken == sessionToken || (ack.sessionToken.isEmpty && sessionToken == peerId))
+    }
+
+    var canPromptForMute: Bool {
+        !isMutedByMe && !isPendingMute && lastMuteError == nil && muteScope != .always
+    }
+
     /// Confirmed muted on the listener (ack received, not pending, no delivery error).
     var isConfirmedMuted: Bool {
-        (isMutedByMe || isTalkMuteActive) && !isPendingMute && lastMuteError == nil
+        isMutedByMe && !isPendingMute && lastMuteError == nil
     }
 }
 
@@ -83,6 +92,67 @@ struct NearbyAmbientStoppedNotice: Equatable, Sendable {
     var stoppedAt: Date
 }
 
+/// Stabilize only the Ambient UI. Never keep a stale endpoint available for dialing.
+/// Missing Bonjour results (including a browser restart) are not evidence of a stop.
+struct NearbyAmbientPresence {
+    static let grace: TimeInterval = 5
+    static let noticeDuration: TimeInterval = 4
+    private var peers: [String: NearbyPeer] = [:]
+    private var deadlines: [String: Date] = [:]
+    private var inactiveSince: [String: Date] = [:]
+    private(set) var notice: NearbyAmbientStoppedNotice?
+
+    var nextDeadline: Date? {
+        let dismissal = notice?.stoppedAt.addingTimeInterval(Self.noticeDuration)
+        return [deadlines.values.min(), dismissal].compactMap { $0 }.min()
+    }
+
+    mutating func update(_ snapshot: NearbySnapshot, now: Date) -> [NearbyPeer] {
+        guard snapshot.isBrowsing, !snapshot.permissionDenied else {
+            self = Self()
+            return []
+        }
+        let compatible = snapshot.peers.filter(\.isCompatible)
+        let active = compatible.filter(\.isAmbientListening)
+        let liveIDs = Set(active.map(\.id))
+        let sessions = Set(active.compactMap(\.ambientSessionToken))
+        for var peer in active {
+            // Preserve the listening stretch through a partial TXT refresh.
+            if peer.ambientSessionToken == nil { peer.ambientSessionToken = peers[peer.id]?.ambientSessionToken }
+            if peer.displayName == nil { peer.displayName = peers[peer.id]?.displayName }
+            peers[peer.id] = peer
+            deadlines[peer.id] = nil
+            inactiveSince[peer.id] = nil
+        }
+        var stopped: NearbyPeer?
+        for (id, peer) in peers where !liveIDs.contains(id) {
+            // Advertised peer IDs rotate every 15 minutes. Do not retain a ghost row
+            // for a stretch now advertised under another token or transfer its trust.
+            let rotated = peer.ambientSessionToken.map(sessions.contains) == true
+            let inactive = compatible.contains { $0.id == id && !$0.isAmbientListening }
+            if inactive && inactiveSince[id] == nil { inactiveSince[id] = now }
+            if !inactive { inactiveSince[id] = nil }
+            let deadline = deadlines[id] ?? now.addingTimeInterval(Self.grace)
+            if !rotated && now < deadline {
+                deadlines[id] = deadline
+                continue
+            }
+            if !rotated, let since = inactiveSince[id], now.timeIntervalSince(since) >= Self.grace {
+                stopped = peer
+            }
+            inactiveSince[id] = nil
+            peers[id] = nil
+            deadlines[id] = nil
+        }
+        if !peers.isEmpty || (notice.map { now.timeIntervalSince($0.stoppedAt) >= Self.noticeDuration } ?? false) {
+            notice = nil
+        } else if let stopped {
+            notice = NearbyAmbientStoppedNotice(displayName: stopped.displayName ?? "Nearby Mac", stoppedAt: now)
+        }
+        return peers.values.sorted { $0.id < $1.id }
+    }
+}
+
 /// Pending request waiting for the user to finish a 5-second Voice ID check or switch to Talk-mute.
 struct NearbyAmbientVoiceCheckRequest: Identifiable, Equatable, Sendable {
     var id = UUID()
@@ -91,6 +161,15 @@ struct NearbyAmbientVoiceCheckRequest: Identifiable, Equatable, Sendable {
     var primaryDisplayName: String
     var scope: AmbientMuteScope
     var eraseLastSeconds: Double? = nil
+
+    enum DeliveryStatus { case pending, confirmed, unconfirmed }
+
+    func deliveryStatus(in listeners: [NearbyAmbientListener]) -> DeliveryStatus {
+        let targets = listeners.filter { peerIds.contains($0.peerId) }
+        guard !targets.isEmpty, targets.count == peerIds.count else { return .unconfirmed }
+        if targets.contains(where: \.isPendingMute) { return .pending }
+        return targets.allSatisfy { $0.isConfirmedMuted && $0.muteScope == scope } ? .confirmed : .unconfirmed
+    }
 }
 
 /// Live state of the 5-second inline voice check sheet/popover.
@@ -98,7 +177,7 @@ enum NearbyAmbientQuickVoiceCheckState: Equatable, Sendable {
     case choose
     case recording(startedAt: Date, duration: TimeInterval, level: Double)
     case processing
-    case succeeded(listenerName: String, scope: AmbientMuteScope)
+    case enrolled
     case failed(String)
 }
 

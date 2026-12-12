@@ -87,6 +87,8 @@ final class AppStore: ObservableObject {
 
         /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
         static let primary: [Tab] = [.home, .vibes, .history, .settings]
+
+        var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
     }
 
     enum SettingsCategory: String, CaseIterable, Identifiable {
@@ -519,6 +521,10 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func removeMeetingLoops(id: String, from url: URL = AmbientOpenLoopStore.defaultURL) {
+        openLoops = AmbientOpenLoopStore.prune(sessionIds: [id], in: url)
+    }
+
     func deleteOpenLoop(id: String) {
         let removed = openLoops.first(where: { $0.id == id })
         openLoops = AmbientOpenLoopStore.delete(id: id)
@@ -558,10 +564,30 @@ final class AppStore: ObservableObject {
     @Published var activeAmbientMutedPeerSummaries: [AmbientMutedPeerSummary] = []
     /// When true, the Option C Nearby Ambient status rail is folded into a compact TopBar chip.
     @Published var nearbyAmbientRailHidden: Bool = false
+    func dismissNearbyAmbientRail() {
+        if nearbyAmbientListeners.isEmpty {
+            recentlyStoppedAmbientListener = nil
+        } else {
+            nearbyAmbientRailHidden = true
+        }
+    }
+
+    func revealNearbyAmbientRail() {
+        if !selectedTab.showsNearbyAmbientRail { selectedTab = .ambient }
+        nearbyAmbientRailHidden = false
+    }
+
     /// Short transient notice (~4 s) shown in the rail after a nearby Ambient listener stops.
     @Published var recentlyStoppedAmbientListener: NearbyAmbientStoppedNotice? = nil
     /// Non-nil presents the No-Voice-ID quick setup sheet/popover before sending a self-mute.
-    @Published var nearbyAmbientVoiceCheckTarget: NearbyAmbientVoiceCheckRequest? = nil
+    @Published var nearbyAmbientVoiceCheckTarget: NearbyAmbientVoiceCheckRequest? = nil {
+        didSet {
+            if let oldValue, oldValue.id != nearbyAmbientVoiceCheckTarget?.id {
+                onCancelQuickVoiceCheck?()
+                nearbyAmbientQuickVoiceCheckState = .choose
+            }
+        }
+    }
     /// Live phase of the 5-second voice check inside `NearbyAmbientVoiceCheckSheet`.
     @Published var nearbyAmbientQuickVoiceCheckState: NearbyAmbientQuickVoiceCheckState = .choose
     @Published var roomJoinPhase: RoomJoinPhase = .idle
@@ -574,6 +600,7 @@ final class AppStore: ObservableObject {
     /// Whether the walkthrough (or Settings) has explained Nearby; discovery waits for it.
     @Published private(set) var nearbyIntroSeen: Bool = UserDefaults.standard.bool(forKey: AppStore.nearbyIntroKey)
     @Published var selectedMeetingId: String? = nil
+    @Published private(set) var loadingMeetingDetail = false
     @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
     @Published var selectedMeetingNotes: String = ""
@@ -628,6 +655,9 @@ final class AppStore: ObservableObject {
     var hookApprovalStates: [String: HookApprovalStatus] { hooksSnapshot.approvals }
     var recentHookRuns: [HookRunRecord] { hooksSnapshot.recentRuns }
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
+    // A detail selection supersedes an older detail read, never the library refresh
+    // requested just before it (e.g. finalize, rename or promote and open).
+    private var libraryLoadGeneration: UInt64 = 0
     private var meetingLoadGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
     var skipDiskMeetingReload: Bool = false
@@ -1101,20 +1131,22 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func reloadMeetings() {
+    func reloadMeetings(root: URL = MeetingStore.rootDirectory) {
         guard !skipDiskMeetingReload else { return }
-        meetingLoadGeneration &+= 1
+        libraryLoadGeneration &+= 1
+        let libraryGen = libraryLoadGeneration
         let gen = meetingLoadGeneration
         let activeId = activeMeetingId
         let finalizingIds = finalizingMeetingIds
         let currentSel = selectedMeetingId
+        if currentSel != nil && selectedMeetingDocument == nil { loadingMeetingDetail = true }
 
         meetingIOQueue.async { [weak self] in
             let sessions = MeetingStore.listSessions(
-                activeSessionId: activeId,
+                root: root, activeSessionId: activeId,
                 activeFinalizingIds: finalizingIds
             )
-            let profiles = SpeakerVoiceprintStore.load()
+            let profiles = SpeakerVoiceprintStore.load(root: root)
             var counts: [String: Int] = [:]
             if !profiles.isEmpty {
                 let profileKeys = Set(profiles.map { $0.name.lowercased() })
@@ -1131,7 +1163,7 @@ final class AppStore: ObservableObject {
             let moments: [MeetingMoment]
             let roomVoiceIDs: [VoiceprintSyncCard]
             if let currentSel {
-                let dir = MeetingStore.sessionDirectory(id: currentSel)
+                let dir = MeetingStore.sessionDirectory(id: currentSel, root: root)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
                 liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
@@ -1146,9 +1178,10 @@ final class AppStore: ObservableObject {
             }
             let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
-                guard let self, self.meetingLoadGeneration == gen else { return }
+                guard let self, self.libraryLoadGeneration == libraryGen else { return }
                 if sessions != self.meetingSessions {
                     self.meetingSessions = sessions
+                    self.meetingsRevision &+= 1
                 }
                 if storageStats != self.meetingStorageStats {
                     self.meetingStorageStats = storageStats
@@ -1159,7 +1192,8 @@ final class AppStore: ObservableObject {
                 if counts != self.speakerMeetingCounts {
                     self.speakerMeetingCounts = counts
                 }
-                if self.selectedMeetingId == currentSel {
+                if self.meetingLoadGeneration == gen, self.selectedMeetingId == currentSel {
+                    self.loadingMeetingDetail = false
                     self.selectedMeetingDocument = doc
                     self.selectedMeetingLiveSegments = liveSegs
                     if self.selectedMeetingMoments != moments {
@@ -1201,14 +1235,19 @@ final class AppStore: ObservableObject {
     /// Releases heavy transient caches (loaded full meeting transcript, decoded cover images,
     /// history cache) when the main window closes so menu-bar idle RAM stays minimal.
     func releaseWindowTransientCaches() {
+        nearbyAmbientVoiceCheckTarget = nil
+        libraryLoadGeneration &+= 1
         meetingLoadGeneration &+= 1
+        loadingMeetingDetail = false
         selectedMeetingDocument = nil
         selectedMeetingLiveSegments = []
         selectedMeetingNotes = ""
         selectedMeetingMoments = []
         selectedMeetingRoomVoiceIDs = []
-        selectedMeetingAgentSurface = nil
-        selectedMeetingAgentPanelState = MeetingAgentPanelState()
+        resetAgentPanelsForSelection(pendingDecision: selectedMeetingId != nil)
+        meetingDetailCoverId = nil
+        meetingDetailGeneratingCoverId = nil
+        homeCoverManifest = nil
         homeCoverImage = nil
         homeCoverBackdrop = nil
         ambientCoverBackdrop = nil
@@ -1225,6 +1264,7 @@ final class AppStore: ObservableObject {
         let gen = meetingLoadGeneration
         let changed = selectedMeetingId != id
         selectedMeetingId = id
+        loadingMeetingDetail = id != nil
         if changed {
             meetingNotesPaneOverride = nil
             resetAgentPanelsForSelection(pendingDecision: id != nil)
@@ -1233,32 +1273,33 @@ final class AppStore: ObservableObject {
             viewingLiveMeeting = false
             showingSpeakerProfiles = false
         }
-        guard let id else {
+        if changed || id == nil {
             selectedMeetingDocument = nil
             selectedMeetingLiveSegments = []
             selectedMeetingNotes = ""
             selectedMeetingMoments = []
-            return
+            selectedMeetingRoomVoiceIDs = []
         }
-        if changed {
-            selectedMeetingNotes = ""
-            selectedMeetingMoments = []
-        }
+        guard let id else { return }
         meetingIOQueue.async { [weak self] in
             let dir = MeetingStore.sessionDirectory(id: id)
             let doc = MeetingStore.loadTranscript(in: dir)
             let notes = MeetingStore.loadNotes(in: dir)
             let liveSegs = doc == nil ? MeetingStore.readLiveSegments(in: dir) : []
             let moments = MeetingStore.loadMoments(in: dir)
+            let roomVoiceIDs = doc?.collab != nil
+                ? CollabRoomVoiceIDs.unsaved(in: dir, local: SpeakerVoiceprintStore.load()) : []
             let surface = MeetingAgentPanelStore.loadSurface(in: dir)
             var panelState = MeetingAgentPanelStore.loadState(in: dir)
             if let surface { panelState.prune(against: surface) }
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
+                self.loadingMeetingDetail = false
                 self.selectedMeetingDocument = doc
                 self.selectedMeetingLiveSegments = liveSegs
                 self.selectedMeetingNotes = notes
                 self.selectedMeetingMoments = moments
+                self.selectedMeetingRoomVoiceIDs = roomVoiceIDs
                 self.applyAgentPanels(meetingId: id, surface: surface, state: panelState)
             }
         }
@@ -1385,7 +1426,9 @@ final class AppStore: ObservableObject {
         timeline: AmbientTimelinePreview? = nil
     ) {
         skipDiskMeetingReload = true
+        libraryLoadGeneration &+= 1
         meetingLoadGeneration &+= 1
+        loadingMeetingDetail = false
         meetingSessions = sessions
         ambientCues = cues
         openLoops = loops
@@ -1403,7 +1446,9 @@ final class AppStore: ObservableObject {
         panelState: MeetingAgentPanelState = MeetingAgentPanelState()
     ) {
         skipDiskMeetingReload = true
+        libraryLoadGeneration &+= 1
         meetingLoadGeneration &+= 1
+        loadingMeetingDetail = false
         if !sessions.isEmpty { meetingSessions = sessions }
         selectedMeetingId = doc.id
         selectedMeetingDocument = doc
@@ -1590,6 +1635,18 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var pendingSettingsSection: String? { focusUpdatesPending ? "updates" : focusSettingsAnchor }
+
+    func prepareSettingsNavigation(search: inout String) -> String? {
+        guard let target = pendingSettingsSection else { return nil }
+        // A retained search can exclude the requested section from the Form entirely.
+        search = ""
+        if let category = SettingsCategory.forAnchor(target), selectedSettingsCategory != category {
+            selectedSettingsCategory = category
+        }
+        return target
+    }
+
     /// Shows the Updates section of Settings, banner and all.
     func revealUpdates() {
         dismissedUpdateTag = nil
@@ -1598,9 +1655,10 @@ final class AppStore: ObservableObject {
         focusUpdatesPending = true
     }
 
-    func clearHistory() {
-        History.clear()
-        setHistory([])
+    func clearHistory(at url: URL = Paths.history) {
+        History.clear(at: url)
+        setHistory(History.entries(limit: 200, from: url))
+        historyRevision &+= 1
     }
 
     var usesFnKey: Bool {
@@ -2453,7 +2511,7 @@ struct MainWindowView: View {
                 VStack(spacing: 0) {
                     if !store.isInMeetingFocusWorkspace {
                         TopBar(store: store, chrome: chrome)
-                        if store.selectedTab == .home || store.selectedTab == .ambient {
+                        if store.selectedTab.showsNearbyAmbientRail {
                             NearbyAmbientStatusRail(store: store)
                         }
                     }
@@ -2484,6 +2542,15 @@ struct MainWindowView: View {
         .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
         .ignoresSafeArea()
         .tint(Palette.accent)
+        // Both destinations own the same rail. Switching between them must not restart
+        // the AWDL browser, including when Home's meeting subviews are replaced.
+        .onChange(of: !store.showOnboarding && store.selectedTab.showsNearbyAmbientRail, initial: true) { _, active in
+            store.onSetNearbyDemand?("meetings", active)
+        }
+        .onDisappear { store.onSetNearbyDemand?("meetings", false) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            store.reloadHistory()
+        }
         .sheet(item: $store.nearbyAmbientVoiceCheckTarget) { request in
             NearbyAmbientVoiceCheckSheet(store: store, request: request)
         }
@@ -2704,6 +2771,12 @@ private struct TopBar: View {
             )
         }
         .frame(height: chrome.barHeight)
+        .onChange(of: store.showsHomeHeaderChrome) { _, visible in
+            if !visible {
+                showHomeCoverPopover = false
+                showHomeHeaderLayoutPopover = false
+            }
+        }
         .zIndex(10)
         .overlay(alignment: .bottom) {
             // Only the scrolling tabs without a full-bleed cover backdrop need an edge to scroll under.
@@ -3639,7 +3712,7 @@ private struct HomeView: View {
 
                         if useSplitRail {
                             VStack(spacing: 8) {
-                                HomeRecordComposerCard(store: store)
+                                HomeRecordComposerCard(store: store, railWidth: railWidth)
                                 HomeCompactAmbientBar(store: store)
                                 if store.historyEntries.isEmpty {
                                     Stage {
@@ -4439,10 +4512,15 @@ private struct HistoryView: View {
         }
         .background {
             // ⌘F, without a visible button.
-            Button("Search") { searchFocused = true }
-                .keyboardShortcut("f", modifiers: .command)
-                .opacity(0)
-                .accessibilityHidden(true)
+            if isActiveTab {
+                Button("Search") { searchFocused = true }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onChange(of: isActiveTab) { _, active in
+            if !active { searchFocused = false }
         }
         .alert("Clear your dictation history?", isPresented: $confirmClear) {
             Button("Cancel", role: .cancel) {}
@@ -5153,20 +5231,10 @@ private struct SettingsView: View {
     private static let updatesAnchor = "updates"
 
     private func scrollToPendingSection(_ proxy: ScrollViewProxy) {
-        let target: String?
-        if store.focusUpdatesPending {
-            target = Self.updatesAnchor
-        } else {
-            target = store.focusSettingsAnchor
-        }
-        guard let target else { return }
-        if let category = AppStore.SettingsCategory.forAnchor(target),
-            store.selectedSettingsCategory != category
-        {
-            store.selectedSettingsCategory = category
-        }
+        guard let target = store.prepareSettingsNavigation(search: &searchQuery) else { return }
         // After this layout pass, so the section has a place to scroll to.
         DispatchQueue.main.async {
+            guard store.pendingSettingsSection == target else { return }
             withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
             store.focusUpdatesPending = false
             store.focusSettingsAnchor = nil

@@ -523,7 +523,7 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
 
     /// `11:24 AM`: full wall-clock time of the resolving moment, for the popover.
     var suggestedDoneTimeLabel: String? {
-        suggestedDoneDate.map { AmbientFormat.time.string(from: $0) }
+        suggestedDoneDate.map { Self.dateTimeLabel($0) }
     }
 
     /// The wording re-extraction produces for this loop.
@@ -545,7 +545,18 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
 
     /// `11:42 AM`, for the context popover.
     var spokenTimeLabel: String {
-        spokenAt.map { AmbientFormat.time.string(from: $0) } ?? MeetingFormatting.clock(timestampSeconds)
+        spokenAt.map { Self.dateTimeLabel($0) } ?? MeetingFormatting.clock(timestampSeconds)
+    }
+
+    static func dateTimeLabel(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let clock = AmbientFormat.time.string(from: date)
+        if calendar.isDate(date, inSameDayAs: now) { return clock }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday, \(clock)" }
+        let day = calendar.isDate(date, equalTo: now, toGranularity: .year)
+            ? AmbientFormat.monthDay.string(from: date)
+            : date.formatted(date: .abbreviated, time: .omitted)
+        return "\(day), \(clock)"
     }
 
     /// `11:42a` / `3:05p`.
@@ -1567,6 +1578,7 @@ private struct OpenLoopGroupHeader: View {
                     .foregroundStyle(hovering ? Color.primary : Color.secondary)
                     .lineLimit(1)
                 Text("· \(group.timeLabel)")
+                    .layoutPriority(1)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
