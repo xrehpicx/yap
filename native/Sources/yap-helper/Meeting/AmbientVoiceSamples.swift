@@ -14,48 +14,190 @@ struct AmbientVoiceSample: Identifiable, Equatable, Sendable {
     /// The clip in the playback file: just this speaker's turn, capped at `maxClipSeconds`.
     let audioStart: Double
     let audioEnd: Double
+    /// True when this clip fell back to an overlapping turn because no clean solo turn existed.
+    var isOverlap: Bool = false
 }
 
 enum AmbientVoiceSamples {
     static let limit = 3
     static let minDuration: Double = 1.2
+    /// Minimum duration for Tier 2 (short clean) and Tier 3 (overlap) fallback clips.
+    static let minFallbackDuration: Double = 0.2
     static let maxClipSeconds: Double = 8
-    /// Kept after the turn ends so its last word is not clipped.
+    /// Kept after a normal (`>= 1.0 s`) turn ends so its last word is not clipped.
     static let tailSeconds: Double = 0.15
+    /// Turns shorter than this receive gentle lead-in and extra tail padding for voice legibility.
+    static let shortClipThreshold: Double = 1.0
+    static let shortLeadSeconds: Double = 0.15
+    static let shortTailSeconds: Double = 0.25
 
-    /// The speaker's longest clean turns (non-provisional, not overlapping someone else, at least
-    /// `minDuration`, with audio kept), the best `limit` of them in the order they were said.
+    /// Picks up to `limit` playable clips of `speakerId` in spoken order, preferring the cleanest
+    /// longest turns and falling back through progressively relaxed tiers so short, overlapping,
+    /// or live provisional speakers still have a playable voice clip:
+    /// - Tier 1: non-provisional, non-overlap, duration >= `minDuration` (default 1.2 s)
+    /// - Tier 2: non-provisional, non-overlap, duration >= 0.2 s
+    /// - Tier 3: non-provisional (allowing overlap), duration >= 0.2 s
+    /// - Tier 4: any spoken turn for `speakerId` with audio kept (including provisional or < 0.2 s)
     static func pick(
         speakerId: String,
         in doc: MeetingTranscriptDocument,
         limit: Int = limit,
         minDuration: Double = minDuration
     ) -> [AmbientVoiceSample] {
+        guard limit > 0 else { return [] }
         let clock: AmbientMomentClock? = doc.isAmbient ? AmbientMomentClock(doc: doc, fallbackDuration: 0) : nil
         func audioTime(_ t: Double) -> Double? { clock.map { $0.audioTime(for: t) } ?? max(0, t) }
         func display(_ t: Double) -> Double { clock?.display(t) ?? max(0, t) }
 
-        let candidates = doc.segments.filter { seg in
-            seg.speakerId == speakerId && !seg.isProvisional && !seg.isOverlap
-                && seg.end - seg.start >= minDuration
+        let eligible = doc.segments.filter { seg in
+            seg.speakerId == speakerId
+                && !seg.isPeerMuted
+                && seg.end > seg.start
                 && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && audioTime(seg.start) != nil
         }
+        guard !eligible.isEmpty else { return [] }
+
+        let tier1 = eligible.filter { !$0.isProvisional && !$0.isOverlap && ($0.end - $0.start) >= minDuration }
+        let candidates: [MeetingSegment]
+        if !tier1.isEmpty {
+            candidates = tier1
+        } else {
+            let tier2 = eligible.filter { !$0.isProvisional && !$0.isOverlap && ($0.end - $0.start) >= minFallbackDuration }
+            if !tier2.isEmpty {
+                candidates = tier2
+            } else {
+                let tier3 = eligible.filter { !$0.isProvisional && ($0.end - $0.start) >= minFallbackDuration }
+                candidates = !tier3.isEmpty ? tier3 : eligible
+            }
+        }
+
         let best = candidates
             .sorted { ($0.end - $0.start) != ($1.end - $1.start) ? ($0.end - $0.start) > ($1.end - $1.start) : $0.start < $1.start }
-            .prefix(max(0, limit))
+            .prefix(limit)
             .sorted { $0.start < $1.start }
         return best.compactMap { seg in
             guard let a = audioTime(seg.start) else { return nil }
-            let length = min(maxClipSeconds, seg.end - seg.start + tailSeconds)
+            let duration = seg.end - seg.start
+            let clipStart: Double
+            let clipEnd: Double
+            if duration < shortClipThreshold {
+                let lead = min(shortLeadSeconds, a)
+                clipStart = max(0, a - lead)
+                let length = min(maxClipSeconds, lead + duration + shortTailSeconds)
+                clipEnd = clipStart + length
+            } else {
+                clipStart = a
+                let length = min(maxClipSeconds, duration + tailSeconds)
+                clipEnd = clipStart + length
+            }
             return AmbientVoiceSample(
                 id: seg.id,
                 start: seg.start,
                 timeLabel: AmbientFormat.clock(display(seg.start)),
                 text: seg.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                audioStart: a,
-                audioEnd: a + length)
+                audioStart: clipStart,
+                audioEnd: clipEnd,
+                isOverlap: seg.isOverlap)
         }
+    }
+
+    /// Total duration (seconds) currently available in raw `mic/*.wav` or `sys/*.wav` spool chunks,
+    /// inspected read-only via file sizes so an actively recording chunk is never mutated.
+    static func spoolDurationSeconds(in sessionDir: URL, sampleRate: Double = Double(AmbientEpisodeSpool.sampleRate)) -> Double {
+        max(
+            channelSpoolDurationSeconds(in: sessionDir.appendingPathComponent("mic", isDirectory: true), sampleRate: sampleRate),
+            channelSpoolDurationSeconds(in: sessionDir.appendingPathComponent("sys", isDirectory: true), sampleRate: sampleRate)
+        )
+    }
+
+    /// Extracts `[start, end]` seconds from raw `mic/*.wav` (and `sys/*.wav` if present) into a
+    /// self-contained 16 kHz PCM16 mono WAV `Data` purely read-only, without repairing or touching
+    /// any open WAV headers on disk. Used for live/in-progress recordings whose `audio.m4a` does
+    /// not yet cover a newly spoken clip.
+    static func extractLiveSpoolClipWAV(
+        in sessionDir: URL,
+        start: Double,
+        end: Double,
+        sampleRate: Int = AmbientEpisodeSpool.sampleRate
+    ) -> Data? {
+        guard end > start, sampleRate > 0 else { return nil }
+        let startFrame = max(0, Int((start * Double(sampleRate)).rounded(.down)))
+        let endFrame = max(startFrame + 1, Int((end * Double(sampleRate)).rounded(.up)))
+        let wantedFrames = endFrame - startFrame
+
+        let rawMic = readChannelSlice(
+            in: sessionDir.appendingPathComponent("mic", isDirectory: true),
+            startFrame: startFrame,
+            frameCount: wantedFrames)
+        let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
+        let sys = readChannelSlice(
+            in: sessionDir.appendingPathComponent("sys", isDirectory: true),
+            startFrame: startFrame,
+            frameCount: wantedFrames)
+        let mixed = MeetingStore.mixForPlayback(mic: mic, sys: sys)
+        guard !mixed.isEmpty else { return nil }
+        return encodePCM16WAV(samples: mixed, sampleRate: sampleRate)
+    }
+
+    private static func sortedWAVChunks(in dir: URL) -> [(url: URL, frames: Int)] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return []
+        }
+        let headerSize = 44
+        let bytesPerSample = 2
+        return entries
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { url in
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                    ?? ((try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0)
+                let frames = max(0, (size - headerSize) / bytesPerSample)
+                return frames > 0 ? (url, frames) : nil
+            }
+    }
+
+    private static func channelSpoolDurationSeconds(in dir: URL, sampleRate: Double) -> Double {
+        let totalFrames = sortedWAVChunks(in: dir).reduce(0) { $0 + $1.frames }
+        return totalFrames > 0 && sampleRate > 0 ? Double(totalFrames) / sampleRate : 0
+    }
+
+    private static func readChannelSlice(in dir: URL, startFrame: Int, frameCount: Int) -> [Float] {
+        guard frameCount > 0 else { return [] }
+        let chunks = sortedWAVChunks(in: dir)
+        guard !chunks.isEmpty else { return [] }
+        let endFrame = startFrame + frameCount
+        var cursor = 0
+        var out: [Float] = []
+        out.reserveCapacity(frameCount)
+        for (url, chunkFrames) in chunks {
+            let chunkStart = cursor
+            let chunkEnd = cursor + chunkFrames
+            cursor = chunkEnd
+            guard chunkEnd > startFrame else { continue }
+            guard chunkStart < endFrame else { break }
+            let localOffset = max(0, startFrame - chunkStart)
+            let localCount = min(chunkEnd, endFrame) - (chunkStart + localOffset)
+            if localCount > 0, let slice = try? PCM16WAVFile.readFloats(from: url, offsetFrames: localOffset, maxFrames: localCount) {
+                out.append(contentsOf: slice)
+            }
+        }
+        return out
+    }
+
+    static func encodePCM16WAV(samples: [Float], sampleRate: Int = AmbientEpisodeSpool.sampleRate) -> Data {
+        let dataBytes = UInt32(min(UInt64(UInt32.max - 36), UInt64(samples.count * 2)))
+        var data = Data(capacity: 44 + Int(dataBytes))
+        data.append(PCM16WAVFile.makeHeader(dataBytes: dataBytes, sampleRate: sampleRate))
+        var pcm = [Int16](repeating: 0, count: samples.count)
+        for i in samples.indices {
+            let clamped = max(-1.0, min(1.0, samples[i]))
+            let scaled = clamped >= 1.0 ? Float(Int16.max) : clamped * 32768.0
+            pcm[i] = Int16(scaled).littleEndian
+        }
+        pcm.withUnsafeBytes { data.append(contentsOf: $0) }
+        return data
     }
 }
 
@@ -71,6 +213,8 @@ final class AmbientClipPlayer: ObservableObject {
 
     private var player: AVAudioPlayer?
     private var url: URL?
+    private var dataRef: Data?
+    private var clipIdForPlayer: String?
     private var timer: Timer?
     private var stopAt: Double = 0
 
@@ -80,15 +224,62 @@ final class AmbientClipPlayer: ObservableObject {
             return
         }
         stop()
-        if self.url != url || player == nil {
+        if self.url != url || self.dataRef != nil || self.clipIdForPlayer != nil || player == nil {
             player = try? AVAudioPlayer(contentsOf: url)
             player?.prepareToPlay()
             self.url = url
+            self.dataRef = nil
+            self.clipIdForPlayer = nil
         }
-        guard let player, sample.audioStart < player.duration else { return }
+        startPlayback(sample, start: sample.audioStart, end: sample.audioEnd)
+    }
+
+    /// Plays one clip directly from in-memory session audio (e.g. an unlocked `AmbientVault`
+    /// moment) without ever writing plaintext audio to disk.
+    func toggle(_ sample: AmbientVoiceSample, data: Data) {
+        if playingId == sample.id {
+            stop()
+            return
+        }
+        stop()
+        guard !data.isEmpty else { return }
+        if self.url != nil || self.clipIdForPlayer != nil || self.dataRef != data || player == nil {
+            player = try? AVAudioPlayer(data: data)
+            player?.prepareToPlay()
+            self.url = nil
+            self.dataRef = data
+            self.clipIdForPlayer = nil
+        }
+        startPlayback(sample, start: sample.audioStart, end: sample.audioEnd)
+    }
+
+    /// Plays a pre-sliced single-clip audio buffer (e.g. extracted read-only from a live spool)
+    /// from `0` to the end of the buffer.
+    func toggleClip(_ sample: AmbientVoiceSample, wavData: Data) {
+        if playingId == sample.id {
+            stop()
+            return
+        }
+        stop()
+        guard !wavData.isEmpty else { return }
+        if self.clipIdForPlayer != sample.id || self.dataRef != wavData || player == nil {
+            player = try? AVAudioPlayer(data: wavData)
+            player?.prepareToPlay()
+            self.url = nil
+            self.dataRef = wavData
+            self.clipIdForPlayer = sample.id
+        }
+        guard let player else { return }
+        startPlayback(sample, start: 0, end: player.duration)
+    }
+
+    private func startPlayback(_ sample: AmbientVoiceSample, start: Double, end: Double) {
+        guard let player, start < player.duration else { return }
+        let targetStop = min(player.duration, end)
+        guard targetStop > start else { return }
         NotificationCenter.default.post(name: .yapVoiceSampleWillPlay, object: self)
-        player.currentTime = sample.audioStart
-        stopAt = min(player.duration, sample.audioEnd)
+        player.currentTime = start
+        stopAt = targetStop
         guard player.play() else { return }
         playingId = sample.id
         let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.tick() }
@@ -101,6 +292,15 @@ final class AmbientClipPlayer: ObservableObject {
         timer = nil
         player?.pause()
         playingId = nil
+    }
+
+    /// Stops playback and immediately drops any buffered in-memory audio (such as decrypted vault bytes).
+    func reset() {
+        stop()
+        player = nil
+        url = nil
+        dataRef = nil
+        clipIdForPlayer = nil
     }
 
     private func tick() {
