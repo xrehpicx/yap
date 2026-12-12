@@ -160,13 +160,15 @@ struct MeetingSideNotesPane: View {
 /// banner if a meeting is currently recording while the user browses Home.
 struct HomeRecordComposerCard: View {
     @ObservedObject var store: AppStore
+    let railWidth: CGFloat
+    private var compact: Bool { railWidth < 288 }
     @Environment(\.colorScheme) private var scheme
     @State private var newTitle = ""
 
     var body: some View {
         if store.isRecordingMeeting {
             Button {
-                store.selectedMeetingId = nil
+                store.selectMeeting(id: nil)
                 store.viewingLiveMeeting = true
             } label: {
                 let bannerShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -199,7 +201,7 @@ struct HomeRecordComposerCard: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    TextField("Meeting title (optional)", text: $newTitle)
+                    TextField(compact ? "Meeting title" : "Meeting title (optional)", text: $newTitle)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .onSubmit { startMeeting() }
@@ -237,7 +239,7 @@ struct HomeRecordComposerCard: View {
                     .fixedSize()
                     .help("Captures call audio when in a meeting, or uses your room mic for in-person talks (ignores music apps)")
 
-                    Button("Online Call") {
+                    Button(compact ? "Call" : "Online Call") {
                         store.updateConfig {
                             $0.meetingCaptureAuto = false
                             $0.meetingCaptureMode = .dualChannel
@@ -248,7 +250,7 @@ struct HomeRecordComposerCard: View {
                     .fixedSize()
                     .help("Always captures both your microphone ('You') and all system audio")
 
-                    Button("Room Mic") {
+                    Button(compact ? "Room" : "Room Mic") {
                         store.updateConfig {
                             $0.meetingCaptureAuto = false
                             $0.meetingCaptureMode = .singleMic
@@ -314,7 +316,7 @@ struct HomeRecordComposerCard: View {
 
     private func startMeeting() {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.selectedMeetingId = nil
+        store.selectMeeting(id: nil)
         store.showingSpeakerProfiles = false
         store.viewingLiveMeeting = true
         store.onStartMeeting?(trimmed)
@@ -356,6 +358,19 @@ struct HomeCompactAmbientBar: View {
         store.ambientSnapshot.isRunningOrFinalizing || todaysAmbientMomentsCount > 0
     }
 
+    static func subtitle(_ snapshot: AmbientRecordingController.Snapshot, count: Int) -> String {
+        if case .finalizing(let n) = snapshot.phase { return "\(n) left" }
+        if snapshot.isPrivacyMuted { return "Muted" }
+        switch snapshot.phase {
+        case .pausedForManualMeeting, .pausedClamshell: return "Paused"
+        case .sleeping: return "Sleeping"
+        case .privacyMuted: return "Muted"
+        default: break
+        }
+        if count > 0 { return "\(count) moment\(count == 1 ? "" : "s")" }
+        return snapshot.isActivelyListening ? "Listening" : "Off"
+    }
+
     var body: some View {
         if isVisible {
             let snap = store.ambientSnapshot
@@ -369,15 +384,10 @@ struct HomeCompactAmbientBar: View {
             let isCapturing = snap.isEnabled && !isMuted && snap.isCapturing
             let recordingRed = Color(red: 0.92, green: 0.27, blue: 0.23)
             let dotColor: Color = {
-                if !snap.isEnabled || isMuted { return Color.secondary.opacity(0.45) }
+                if !snap.isActivelyListening { return Color.secondary.opacity(0.45) }
                 return isCapturing ? recordingRed : Color(red: 0.19, green: 0.82, blue: 0.35)
             }()
-            let subtitleText: String = {
-                if isFinalizingOff { return "\(snap.pendingSlicesCount) left" }
-                if isMuted { return "Muted" }
-                if count > 0 { return "\(count) moment\(count == 1 ? "" : "s")" }
-                return snap.isEnabled ? "Listening" : "Off"
-            }()
+            let subtitleText = Self.subtitle(snap, count: count)
 
             HStack(spacing: 6) {
                 Button {
@@ -655,28 +665,21 @@ struct HomeNotetakerView: View {
                 }
                 syncAudioPlayerToSelectedMeeting()
                 if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
-                // Nearby Macs are found faster (over AWDL) only while Meetings is on screen.
-                if isActiveTab {
-                    store.onSetNearbyDemand?("meetings", true)
-                }
                 listCoverPrefetcher.extraBusyCheck = { [store] in
                     store.isRecordingMeeting || store.isFinalizingMeeting || !store.finalizingMeetingIds.isEmpty
                 }
             }
             .onChange(of: isActiveTab) { _, active in
                 if active {
-                    store.onSetNearbyDemand?("meetings", true)
                     listCoverPrefetcher.pumpIfNeeded()
                 } else {
                     audioPlayer.stop()
                     listCoverPrefetcher.pauseAndClearQueue()
-                    store.onSetNearbyDemand?("meetings", false)
                 }
             }
             .onDisappear {
                 audioPlayer.stop()
                 listCoverPrefetcher.pauseAndClearQueue()
-                store.onSetNearbyDemand?("meetings", false)
                 transcriptCache = TranscriptLayoutCache()
             }
             .onChange(of: store.config.meetingAlbumArtEnabled) { _, enabled in
@@ -825,7 +828,9 @@ struct HomeNotetakerView: View {
             } else if let selId = store.selectedMeetingId,
                       let rec = store.meetingSessions.first(where: { $0.id == selId })
             {
-                if rec.status == .finalizing {
+                if rec.status == .completed && store.loadingMeetingDetail {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if rec.status == .finalizing {
                     finalizingCanvas(rec)
                 } else {
                     interruptedCanvas(rec)
@@ -844,7 +849,7 @@ struct HomeNotetakerView: View {
                 if store.isRecordingMeeting {
                     // Active recording return banner when browsing past meetings mid-call.
                     Button {
-                        store.selectedMeetingId = nil
+                        store.selectMeeting(id: nil)
                         store.viewingLiveMeeting = true
                     } label: {
                         let bannerShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1277,7 +1282,7 @@ struct HomeNotetakerView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(recordingRed.opacity(0.14)))
-                    } else if snap.isEnabled && !isMuted {
+                    } else if snap.isActivelyListening {
                         Circle().fill(statusDotColor).frame(width: 5.5, height: 5.5)
                     }
                     Text("Timeline")

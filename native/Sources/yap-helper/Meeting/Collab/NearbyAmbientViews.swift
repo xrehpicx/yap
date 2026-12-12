@@ -17,6 +17,13 @@ enum NearbyAmbientCopy {
         AmbientFormat.time.string(from: date)
     }
 
+    static func menuStatus(_ listener: NearbyAmbientListener) -> String {
+        if let error = listener.lastMuteError { return error }
+        if listener.isPendingMute { return "Muting…" }
+        if listener.isConfirmedMuted { return "Muted · \(scopeLabel(listener.muteScope))" }
+        return "Listening since \(shortTime(listener.firstSeenAt))"
+    }
+
     static func duration(_ seconds: Double) -> String {
         let s = max(1, Int(seconds.rounded()))
         if s < 60 { return "\(s)s" }
@@ -155,7 +162,7 @@ struct NearbyAmbientStatusRail: View {
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 hideButton
-            } else if listener.isTalkMuteActive {
+            } else if listener.isTalkMuteActive && listener.isConfirmedMuted {
                 shieldMark
                 Text("Muting you while you talk")
                     .font(.system(size: 11.5, weight: .medium))
@@ -268,11 +275,8 @@ struct NearbyAmbientStatusRail: View {
                 railAction("Unmute all") {
                     store.onUnmuteSelfFromAllAmbient?()
                 }
-            } else {
-                muteControl(
-                    label: "Mute me on all",
-                    peerIds: listeners.filter { !$0.isConfirmedMuted }.map(\.peerId)
-                )
+            } else if !stillListening.isEmpty {
+                muteControl(label: "Mute me on all", peerIds: stillListening.map(\.peerId))
             }
             hideButton
         }
@@ -426,7 +430,7 @@ struct NearbyAmbientStatusRail: View {
     private var hideButton: some View {
         Button {
             withAnimation(.easeOut(duration: 0.16)) {
-                store.nearbyAmbientRailHidden = true
+                store.dismissNearbyAmbientRail()
             }
         } label: {
             Image(systemName: "xmark")
@@ -436,8 +440,8 @@ struct NearbyAmbientStatusRail: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Hide rail into title bar")
-        .accessibilityLabel("Hide nearby ambient rail")
+        .help(listeners.isEmpty ? "Dismiss notice" : "Hide rail into title bar")
+        .accessibilityLabel(listeners.isEmpty ? "Dismiss notice" : "Hide nearby ambient rail")
     }
 
     private var orangeCaretMark: some View {
@@ -489,7 +493,7 @@ struct NearbyAmbientTitleBarChip: View {
         if store.nearbyAmbientRailHidden, !listeners.isEmpty {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
-                    store.nearbyAmbientRailHidden = false
+                    store.revealNearbyAmbientRail()
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -556,8 +560,16 @@ struct NearbyAmbientVoiceCheckSheet: View {
                 recordingBody(startedAt: startedAt, duration: duration, level: level)
             case .processing:
                 processingBody
-            case .succeeded(let name, let scope):
-                succeededBody(listenerName: name, scope: scope)
+            case .enrolled:
+                switch request.deliveryStatus(in: store.nearbyAmbientListeners) {
+                case .confirmed:
+                    succeededBody(listenerName: request.primaryDisplayName, scope: request.scope)
+                case .pending:
+                    processingBody
+                case .unconfirmed:
+                    Text("Voice ID saved. Couldn’t confirm the mute on every requested Mac.")
+                    Button("Done") { dismiss() }
+                }
             case .failed(let message):
                 failedBody(message: message)
             }
@@ -738,7 +750,7 @@ struct NearbyAmbientVoiceCheckSheet: View {
         HStack(spacing: 10) {
             ProgressView().controlSize(.small)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Saving Voice ID…")
+                Text(store.nearbyAmbientQuickVoiceCheckState == .enrolled ? "Waiting for mute confirmation…" : "Saving Voice ID…")
                     .font(.system(size: 13, weight: .semibold))
                 Text("Muting you on \(request.primaryDisplayName)’s Mac right away.")
                     .font(.system(size: 11.5))
@@ -793,9 +805,7 @@ struct NearbyAmbientVoiceCheckSheet: View {
     }
 
     private func dismiss() {
-        store.onCancelQuickVoiceCheck?()
         store.nearbyAmbientVoiceCheckTarget = nil
-        store.nearbyAmbientQuickVoiceCheckState = .choose
     }
 }
 
@@ -808,6 +818,18 @@ final class NearbyAmbientToastModel: ObservableObject {
         case prompt(peerId: String, displayName: String)
         case pending(peerId: String, displayName: String)
         case confirmed(peerId: String, displayName: String, scope: AmbientMuteScope, erased: Bool)
+
+        func isCurrent(in listeners: [NearbyAmbientListener]) -> Bool {
+            switch self {
+            case .prompt(let id, _):
+                return listeners.contains { $0.peerId == id && $0.canPromptForMute }
+            case .pending(let id, _):
+                // The listener update arrives just before the acknowledgment callback.
+                return listeners.contains { $0.peerId == id && ($0.isPendingMute || $0.isConfirmedMuted) }
+            case .confirmed(let id, _, let scope, _):
+                return listeners.contains { $0.peerId == id && ($0.isPendingMute || ($0.isConfirmedMuted && $0.muteScope == scope)) }
+            }
+        }
     }
 
     @Published var stage: Stage? = nil
@@ -1008,14 +1030,13 @@ final class NearbyAmbientToastController {
         isDictating: Bool,
         now: Date = Date()
     ) {
-        guard !isMainWindowVisible else {
-            deferredListener = nil
-            return
-        }
+        if isMainWindowVisible || model.stage?.isCurrent(in: listeners) == false { dismiss() }
+        deferredListener = nil
+        guard !isMainWindowVisible, model.stage == nil else { return }
         let dayKey = Self.dayKey(for: now)
         let seen = seenDayMap()
         guard let candidate = listeners.first(where: { listener in
-            guard !listener.isMutedByMe, !listener.isPendingMute, listener.muteScope != .always else { return false }
+            guard listener.canPromptForMute else { return false }
             let key = Self.storageKey(for: listener)
             return seen[key] != dayKey
         }) else {
@@ -1035,9 +1056,12 @@ final class NearbyAmbientToastController {
         isDictating: Bool,
         now: Date = Date()
     ) {
-        guard !isDictating, !isMainWindowVisible, let deferred = deferredListener else { return }
+        guard !isDictating, let deferred = deferredListener else { return }
         deferredListener = nil
-        if let fresh = listeners.first(where: { $0.peerId == deferred.peerId && !$0.isMutedByMe && $0.muteScope != .always }) {
+        guard !isMainWindowVisible, model.stage == nil else { return }
+        if let fresh = listeners.first(where: {
+            $0.peerId == deferred.peerId && $0.sessionToken == deferred.sessionToken && $0.canPromptForMute
+        }) {
             presentPrompt(for: fresh, now: now)
         }
     }
@@ -1062,6 +1086,7 @@ final class NearbyAmbientToastController {
     }
 
     func dismiss() {
+        deferredListener = nil
         dismissWork?.cancel()
         dismissWork = nil
         model.stage = nil
@@ -1200,9 +1225,7 @@ struct NearbyAmbientMenuBlockView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(listener.isConfirmedMuted
-                            ? "Muted · \(NearbyAmbientCopy.scopeLabel(listener.muteScope))"
-                            : "Listening since \(NearbyAmbientCopy.shortTime(listener.firstSeenAt))")
+                        Text(NearbyAmbientCopy.menuStatus(listener))
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1219,6 +1242,7 @@ struct NearbyAmbientMenuBlockView: View {
                             .controlSize(.mini)
                     } else {
                         Button("Mute myself") { onMute(listener.peerId) }
+                            .disabled(listener.isPendingMute)
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                     }

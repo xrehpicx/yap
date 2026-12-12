@@ -41,7 +41,10 @@ final class WindowPreviewTests: XCTestCase {
             }),
             ("home", Self.compact, { _ in }),
             // Open loops as compact pills straight on Home: no card, no header, context tags.
-            ("home-open-loops", Self.compact, { $0.openLoops = Self.sampleOpenLoops() }),
+            ("home-open-loops", Self.compact, { store in
+                let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
+                store.openLoops = Self.sampleOpenLoops(on: yesterday)
+            }),
             // More than six loops: the rest fold into a quiet "+N more".
             ("home-open-loops-overflow", Self.compact, { store in
                 let base = Self.sampleOpenLoops()
@@ -902,9 +905,9 @@ final class WindowPreviewTests: XCTestCase {
     }
 
     /// Made-up open loops with the conversation around each.
-    private static func sampleOpenLoops() -> [AmbientOpenLoop] {
+    private static func sampleOpenLoops(on date: Date = Date()) -> [AmbientOpenLoop] {
         let cal = Calendar.current
-        let started = cal.date(bySettingHour: 11, minute: 40, second: 0, of: Date()) ?? Date()
+        let started = cal.date(bySettingHour: 11, minute: 40, second: 0, of: date) ?? date
         let iso = ISO8601DateFormatter().string(from: started)
         typealias Line = AmbientOpenLoop.ContextLine
         return [

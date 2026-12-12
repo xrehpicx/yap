@@ -958,6 +958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         windowController = SettingsWindowController(store: store) { [weak self] isOpen in
             NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
+            if isOpen { self?.nearbyAmbientToast.dismiss() }
             self?.windowIsOpen = isOpen
             self?.updatePanelWatcher()
         }
@@ -4495,7 +4496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func openActiveMeetingFromMenu() {
         store?.showingSpeakerProfiles = false
-        store?.selectedMeetingId = nil
+        store?.selectMeeting(id: nil)
         store?.viewingLiveMeeting = meetingController.isRecording
         openSettings(tab: .home)
     }
@@ -4578,7 +4579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingHUDMinimized = false
             meetingHUDExplicitlyShown = false
             store?.showingSpeakerProfiles = false
-            store?.selectedMeetingId = nil
+            store?.selectMeeting(id: nil)
             store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = ""
             resetActiveMeetingMoments(sessionId: meetingController.activeSessionID, moments: [])
@@ -4630,7 +4631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             meetingHUDMinimized = false
             meetingHUDExplicitlyShown = false
             store?.showingSpeakerProfiles = false
-            store?.selectedMeetingId = nil
+            store?.selectMeeting(id: nil)
             store?.viewingLiveMeeting = true
             store?.activeMeetingNotes = resumed.existingNotes
             resetActiveMeetingMoments(sessionId: resumed.id, moments: MeetingStore.loadMoments(in: dir))
@@ -4738,6 +4739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         do {
             try MeetingStore.deleteSession(id: id, activeSessionId: meetingController.activeSessionID)
+            store?.removeMeetingLoops(id: id)
             if store?.selectedMeetingId == id {
                 store?.selectMeeting(id: nil)
             }
@@ -5667,34 +5669,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let embedding = try SelfVoiceEnrollment.extractEmbedding(samples16k: samples16k, executable: executable)
-                _ = SpeakerVoiceprintStore.upsertSelfSample(
+                let profiles = SpeakerVoiceprintStore.upsertSelfSample(
                     name: name,
                     embedding: embedding,
                     label: String(format: "Quick voice check (%.0f s)", dur)
                 )
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self, let request, self.store?.nearbyAmbientVoiceCheckTarget?.id == request.id else { return }
+                    guard SpeakerVoiceprintStore.selfEntry(in: profiles)?.hasVoiceprint == true else {
+                        self.store?.nearbyAmbientQuickVoiceCheckState = .failed("Couldn’t save Voice ID.")
+                        return
+                    }
                     self.store?.reloadMeetings()
                     self.collab.refreshSelfVoiceCard()
-                    if let request {
-                        for peerId in request.peerIds {
-                            self.collab.muteSelfFromAmbient(
-                                peerId: peerId,
-                                scope: request.scope,
-                                eraseLastSeconds: request.eraseLastSeconds
-                            )
-                        }
-                        self.store?.nearbyAmbientQuickVoiceCheckState = .succeeded(
-                            listenerName: request.primaryDisplayName,
-                            scope: request.scope
+                    for peerId in request.peerIds {
+                        self.collab.muteSelfFromAmbient(
+                            peerId: peerId,
+                            scope: request.scope,
+                            eraseLastSeconds: request.eraseLastSeconds
                         )
-                    } else {
-                        self.store?.nearbyAmbientVoiceCheckTarget = nil
-                        self.store?.nearbyAmbientQuickVoiceCheckState = .choose
                     }
+                    self.store?.nearbyAmbientQuickVoiceCheckState = .enrolled
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard let request, self?.store?.nearbyAmbientVoiceCheckTarget?.id == request.id else { return }
                     self?.store?.nearbyAmbientQuickVoiceCheckState = .failed(error.localizedDescription)
                 }
             }

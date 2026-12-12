@@ -251,10 +251,14 @@ struct VibeInsightsView: View {
         )
     }
 
+    static func showsCover(enabled: Bool, samples: Int, speakerID: String?) -> Bool {
+        enabled && samples > 0 && speakerID == nil
+    }
+
     @MainActor
     private func pushVibesBackdrop() {
-        let show = store.config.vibeAlbumArtEnabled
-            && selectedSpeakerID == nil
+        let show = Self.showsCover(enabled: store.config.vibeAlbumArtEnabled,
+                                   samples: report?.totalYourSamples ?? 0, speakerID: selectedSpeakerID)
             && (vibeCoverPath != nil || vibeCoverPalette != nil)
         let next: WindowCoverBackdrop? = show
             ? WindowCoverBackdrop(
@@ -485,7 +489,12 @@ struct VibeInsightsView: View {
             let built = VibeAnalytics.buildReport(history: entries, meetings: docs, youAliases: selfAliases)
             if Task.isCancelled { return }
             await MainActor.run {
+                guard !Task.isCancelled else { return }
+                if let selectedSpeakerID, built.speakerProfile(for: selectedSpeakerID) == nil {
+                    self.selectedSpeakerID = nil
+                }
                 self.report = built
+                self.pushVibesBackdrop()
                 self.loading = false
                 self.refreshPersonaIfStale(for: built)
             }
