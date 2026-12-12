@@ -891,7 +891,9 @@ final class WindowPreviewTests: XCTestCase {
                 store.config.ambientAlbumArtEnabled = mode != "disabled"
                 if mode != "missing" { store.ambientPreview?.coverImageURL = url }
                 store.openOpenLoopSession(id: "amb-long", at: 1988)
-                let image = try render(store, size: CGSize(width: 780, height: 640), appearance: appearance)
+                // Capture the completed artwork crossfade and background chapter preparation.
+                let image = try renderView(MainWindowView(store: store), size: CGSize(width: 780, height: 640),
+                                           appearance: appearance, settle: 1.0)
                 if mode == "cover" {
                     XCTAssertEqual(store.activeWindowCoverBackdrop?.imagePath, url.standardizedFileURL.path)
                     XCTAssertEqual(store.activeWindowCoverBackdrop?.blurStyle, .progressiveCrown)
@@ -1472,7 +1474,7 @@ final class WindowPreviewTests: XCTestCase {
     }
 
     @MainActor
-    private func renderView<V: View>(_ view: V, size: CGSize, appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
+    private func renderView<V: View>(_ view: V, size: CGSize, appearance: NSAppearance.Name, settle: TimeInterval = 0.1) throws -> NSBitmapImageRep {
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: appearance)
@@ -1482,7 +1484,7 @@ final class WindowPreviewTests: XCTestCase {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         // Let `onChange(initial:)` and the first layout pass settle.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        RunLoop.main.run(until: Date().addingTimeInterval(settle))
         host.layoutSubtreeIfNeeded()
 
         let bitmap = try XCTUnwrap(
