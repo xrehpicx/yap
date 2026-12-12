@@ -281,7 +281,9 @@ struct AmbientMomentDrawer: View {
                         store: store,
                         scheme: scheme,
                         onPlay: { play(fromTranscript: seg.start) },
-                        onPause: { if isThis, player.isPlaying { player.togglePlayPause() } }
+                        onPause: { if isThis, player.isPlaying { player.togglePlayPause() } },
+                        unlockedDoc: doc,
+                        unlockedSession: unlockedSession
                     )
                     .equatable()
                     .id("turn-\(moment.id)-\(seg.id)")
@@ -499,6 +501,7 @@ struct AmbientTurnRow: View, Equatable {
             && lhs.timeLabel == rhs.timeLabel && lhs.hasAudio == rhs.hasAudio && lhs.isActive == rhs.isActive
             && lhs.isBookmarked == rhs.isBookmarked && lhs.sessionId == rhs.sessionId && lhs.scheme == rhs.scheme
             && (lhs.onPause == nil) == (rhs.onPause == nil)
+            && (lhs.unlockedSession === rhs.unlockedSession)
     }
 
     let segment: MeetingSegment
@@ -515,6 +518,8 @@ struct AmbientTurnRow: View, Equatable {
     let onPlay: () -> Void
     /// Pauses playback when this turn is the one playing (the play button turns into pause).
     var onPause: (() -> Void)? = nil
+    var unlockedDoc: MeetingTranscriptDocument? = nil
+    var unlockedSession: UnlockedAmbientSession? = nil
 
     /// The play / pause button at the very start of the row.
     static let playWidth: CGFloat = 16
@@ -546,7 +551,9 @@ struct AmbientTurnRow: View, Equatable {
                 directory: directory,
                 store: store,
                 font: .system(size: 11, weight: .semibold),
-                color: speakerColor
+                color: speakerColor,
+                unlockedDoc: unlockedDoc,
+                unlockedSession: unlockedSession
             )
             .frame(width: Self.speakerWidth, alignment: .leading)
             .padding(.trailing, 8)

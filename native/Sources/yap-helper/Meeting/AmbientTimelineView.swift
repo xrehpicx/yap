@@ -1632,7 +1632,10 @@ struct AmbientTimelineView: View {
                         store: store,
                         font: font,
                         color: Color.secondary.opacity(0.75),
-                        interactive: speaker.isUnnamed || speaker.isUnsure
+                        interactive: speaker.isUnnamed || speaker.isUnsure,
+                        unlockedDoc: doc,
+                        unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
+                        onRequestUnlock: m.record.isEncrypted ? { unlockMoment(m) } : nil
                     )
                 }
                 if summary.overflow > 0 { Text(" +\(summary.overflow)") }

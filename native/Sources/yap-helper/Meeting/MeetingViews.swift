@@ -4820,6 +4820,7 @@ struct HomeNotetakerView: View {
             profiles: store.speakerProfiles,
             scheme: scheme,
             turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
+            doc: doc,
             onGuessConfirm: { name, addSample in
                 store.onConfirmAmbientSpeaker?(doc.id, seg.speakerId, name, addSample)
             },
@@ -5317,6 +5318,7 @@ private struct TranscriptTurnRowContainer: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     let scheme: ColorScheme
     let turnText: Text
+    var doc: MeetingTranscriptDocument? = nil
     let onGuessConfirm: (_ name: String, _ addSampleToVoiceID: Bool) -> Void
     let onGuessUnknown: () -> Void
     let onGuessRename: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
@@ -5398,7 +5400,8 @@ private struct TranscriptTurnRowContainer: View {
                     showingGuess = false
                     onGuessUnknown()
                 },
-                onCancel: { showingGuess = false }
+                onCancel: { showingGuess = false },
+                unlockedDoc: doc
             )
         }
         .contextMenu { speakerMenuItems }

@@ -296,6 +296,10 @@ struct AmbientSpeakerToken: View {
     var font: Font = .system(size: 10, design: .monospaced)
     var color: Color = .secondary
     var interactive = true
+    var unlockedDoc: MeetingTranscriptDocument? = nil
+    var unlockedAudioData: Data? = nil
+    var unlockedSession: UnlockedAmbientSession? = nil
+    var onRequestUnlock: (() -> Void)? = nil
 
     @State private var renaming = false
     @State private var hovering = false
@@ -325,7 +329,11 @@ struct AmbientSpeakerToken: View {
                             renaming = false
                             store.onMarkAmbientSpeakerUnknown?(sessionId, speaker.id)
                         },
-                        onCancel: { renaming = false }
+                        onCancel: { renaming = false },
+                        unlockedDoc: unlockedDoc,
+                        unlockedAudioData: unlockedAudioData,
+                        unlockedSession: unlockedSession,
+                        onRequestUnlock: onRequestUnlock
                     )
                 }
         } else {
@@ -404,10 +412,26 @@ struct AmbientSpeakerRenamePopover: View {
     let onCancel: () -> Void
     /// Preview/test override for the "Hear this voice" clips (skips reading the transcript).
     var voiceSamplesOverride: [AmbientVoiceSample]? = nil
+    /// Optional in-memory transcript (e.g. from an already-unlocked AmbientVault moment or live cache).
+    var unlockedDoc: MeetingTranscriptDocument? = nil
+    /// Optional in-memory decrypted audio data (played from RAM without touching disk).
+    var unlockedAudioData: Data? = nil
+    /// Optional unlocked AmbientVault session handle (provides `doc` and lazy RAM audio decryption).
+    var unlockedSession: UnlockedAmbientSession? = nil
+    /// Optional callback to unlock a vault-sealed moment via Touch ID.
+    var onRequestUnlock: (() -> Void)? = nil
+    /// Preview/test override to show the sealed-vault unlock prompt under "Hear this voice".
+    var vaultSealedOverride: Bool = false
 
     @Environment(\.colorScheme) private var scheme
     @State private var samples: [AmbientVoiceSample] = []
     @State private var samplesAudioURL: URL?
+    @State private var samplesAudioURLDuration: Double?
+    @State private var samplesAudioData: Data?
+    @State private var hasLiveSpoolAudio = false
+    @State private var liveClipCache: [String: Data] = [:]
+    @State private var isVaultSealed = false
+    @State private var unlockingVault = false
     @StateObject private var clips = AmbientClipPlayer()
     @State private var name = ""
     @State private var isMe = false
@@ -462,6 +486,11 @@ struct AmbientSpeakerRenamePopover: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
 
+                if showsSamples {
+                    voiceSamples
+                    Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                }
+
                 VStack(alignment: .leading, spacing: 2) {
                     DecisionRow(title: "Confirm \(guess.assumedName)", detail: nil, kind: .primary) {
                         confirm(guess.assumedName)
@@ -496,12 +525,9 @@ struct AmbientSpeakerRenamePopover: View {
                 Text(speaker.isUnnamed ? "Name this voice" : "Rename speaker")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-            }
 
-            if showsSamples {
-                voiceSamples
-                if guess != nil {
-                    Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                if showsSamples {
+                    voiceSamples
                 }
             }
 
@@ -572,13 +598,19 @@ struct AmbientSpeakerRenamePopover: View {
             isMe = speaker.isYou
             if guess == nil { DispatchQueue.main.async { nameFocused = true } }
         }
-        .onDisappear { clips.stop() }
-        .task { await loadSamples() }
+        .onDisappear {
+            clips.reset()
+            samplesAudioData = nil
+            liveClipCache = [:]
+        }
+        .task(id: sampleLoadKey) { await loadSamples() }
         .task {
             if let voiceprintOverride {
                 hasCentroid = voiceprintOverride
             } else if speaker.hasEmbedding {
                 hasCentroid = true
+            } else if let doc = unlockedDoc ?? unlockedSession?.doc {
+                hasCentroid = !(doc.speakers.first { $0.id == speaker.id }?.embedding ?? []).isEmpty
             } else {
                 let dir = directory
                 let id = speaker.id
@@ -596,11 +628,32 @@ struct AmbientSpeakerRenamePopover: View {
 
     // MARK: Hear this voice
 
-    private var showsSamples: Bool {
-        !samples.isEmpty && (samplesAudioURL != nil || voiceSamplesOverride != nil)
+    private var sampleLoadKey: String {
+        let unlockedId = unlockedSession?.sessionId ?? ""
+        let hasData = unlockedAudioData != nil ? 1 : 0
+        let hasDoc = unlockedDoc != nil ? 1 : 0
+        return "\(directory.path)|\(speaker.id)|\(unlockedId)|\(hasData)|\(hasDoc)"
     }
 
-    /// Up to three clean clips of just this speaker, each stopping before anyone else talks.
+    private var activeSamples: [AmbientVoiceSample] {
+        voiceSamplesOverride ?? samples
+    }
+
+    private var isSealedForSamples: Bool {
+        vaultSealedOverride || isVaultSealed
+    }
+
+    private var showsSamples: Bool {
+        if let voiceSamplesOverride {
+            return !voiceSamplesOverride.isEmpty
+        }
+        if isSealedForSamples {
+            return true
+        }
+        return !activeSamples.isEmpty && (samplesAudioURL != nil || samplesAudioData != nil || hasLiveSpoolAudio)
+    }
+
+    /// Up to three playable clips of this speaker, or an unlock row when the moment is sealed in AmbientVault.
     private var voiceSamples: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text("Hear this voice")
@@ -608,9 +661,15 @@ struct AmbientSpeakerRenamePopover: View {
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 6)
                 .padding(.bottom, 2)
-            ForEach(samples) { sample in
-                VoiceSampleRow(sample: sample, isPlaying: clips.playingId == sample.id) {
-                    if let url = samplesAudioURL { clips.toggle(sample, url: url) }
+            if isSealedForSamples {
+                VaultUnlockSampleRow(isUnlocking: unlockingVault) {
+                    unlockVaultForSamples()
+                }
+            } else {
+                ForEach(activeSamples) { sample in
+                    VoiceSampleRow(sample: sample, isPlaying: clips.playingId == sample.id) {
+                        toggleSample(sample)
+                    }
                 }
             }
         }
@@ -619,24 +678,181 @@ struct AmbientSpeakerRenamePopover: View {
         .accessibilityLabel("Voice samples")
     }
 
-    /// Reads the transcript and finds the playback audio off the main thread. With no audio on
-    /// this Mac the section stays hidden.
+    private func toggleSample(_ sample: AmbientVoiceSample) {
+        if clips.playingId == sample.id {
+            clips.stop()
+            return
+        }
+        if let data = samplesAudioData {
+            clips.toggle(sample, data: data)
+            return
+        }
+        if let url = samplesAudioURL,
+           samplesAudioURLDuration == nil || sample.audioStart < (samplesAudioURLDuration ?? .infinity)
+        {
+            clips.toggle(sample, url: url)
+            return
+        }
+        guard hasLiveSpoolAudio else { return }
+        if let cached = liveClipCache[sample.id] {
+            clips.toggleClip(sample, wavData: cached)
+            return
+        }
+        let dir = directory
+        Task.detached(priority: .userInitiated) {
+            let wav = AmbientVoiceSamples.extractLiveSpoolClipWAV(in: dir, start: sample.audioStart, end: sample.audioEnd)
+            await MainActor.run {
+                guard let wav, !wav.isEmpty else { return }
+                liveClipCache[sample.id] = wav
+                clips.toggleClip(sample, wavData: wav)
+            }
+        }
+    }
+
+    private func unlockVaultForSamples() {
+        if let onRequestUnlock {
+            onRequestUnlock()
+            return
+        }
+        guard !unlockingVault else { return }
+        unlockingVault = true
+        let dir = directory
+        let id = speaker.id
+        Task.detached(priority: .userInitiated) {
+            let unlocked = try? AmbientVault.unlockSession(in: dir, reason: "Unlock moment to hear voice clip")
+            let picked = unlocked.map { AmbientVoiceSamples.pick(speakerId: id, in: $0.doc) } ?? []
+            let audioData = picked.isEmpty ? nil : unlocked?.decryptAudioData()
+            await MainActor.run {
+                unlockingVault = false
+                if unlocked != nil {
+                    isVaultSealed = false
+                    samples = picked
+                    samplesAudioData = audioData
+                    samplesAudioURL = nil
+                    samplesAudioURLDuration = nil
+                    hasLiveSpoolAudio = false
+                }
+            }
+        }
+    }
+
+    /// Reads the transcript (or uses the already-unlocked in-memory document) and locates playback
+    /// audio off the main thread: RAM audio for unlocked AmbientVault moments, on-disk playback
+    /// audio for regular sessions, or read-only live spool slices for in-progress recordings.
     private func loadSamples() async {
         if let voiceSamplesOverride {
             samples = voiceSamplesOverride
+            isVaultSealed = false
             return
         }
         let dir = directory
         let id = speaker.id
-        let loaded = await Task.detached(priority: .userInitiated) { () -> ([AmbientVoiceSample], URL?) in
-            guard let doc = MeetingStore.loadTranscript(in: dir) else { return ([], nil) }
+        let passedDoc = unlockedDoc
+        let passedAudioData = unlockedAudioData
+        let passedSession = unlockedSession
+        struct LoadedSamples: Sendable {
+            let samples: [AmbientVoiceSample]
+            let url: URL?
+            let urlDuration: Double?
+            let audioData: Data?
+            let hasLiveSpool: Bool
+            let isSealed: Bool
+        }
+        let loaded = await Task.detached(priority: .userInitiated) { () -> LoadedSamples in
+            let hasUnlockedAccess = passedAudioData != nil || passedSession != nil
+            if !hasUnlockedAccess, AmbientVault.isSessionEncrypted(in: dir) {
+                return LoadedSamples(samples: [], url: nil, urlDuration: nil, audioData: nil, hasLiveSpool: false, isSealed: true)
+            }
+            guard let doc = passedDoc ?? passedSession?.doc ?? MeetingStore.loadTranscript(in: dir) else {
+                return LoadedSamples(samples: [], url: nil, urlDuration: nil, audioData: nil, hasLiveSpool: false, isSealed: false)
+            }
             let picked = AmbientVoiceSamples.pick(speakerId: id, in: doc)
-            guard !picked.isEmpty else { return ([], nil) }
-            return (picked, MeetingStore.ensurePlaybackAudio(in: dir))
+            guard !picked.isEmpty else {
+                return LoadedSamples(samples: [], url: nil, urlDuration: nil, audioData: nil, hasLiveSpool: false, isSealed: false)
+            }
+            if let data = passedAudioData, !data.isEmpty {
+                return LoadedSamples(samples: picked, url: nil, urlDuration: nil, audioData: data, hasLiveSpool: false, isSealed: false)
+            }
+            if let session = passedSession {
+                let data = session.decryptAudioData()
+                return LoadedSamples(samples: picked, url: nil, urlDuration: nil, audioData: data, hasLiveSpool: false, isSealed: false)
+            }
+            let fm = FileManager.default
+            let isLiveLocked = MeetingStore.isSessionLocked(dir)
+            let existingURL: URL? = {
+                let m4a = dir.appendingPathComponent("audio.m4a")
+                if let size = (try? fm.attributesOfItem(atPath: m4a.path)[.size] as? NSNumber)?.intValue, size > 256 {
+                    return m4a
+                }
+                let wav = dir.appendingPathComponent("audio.wav")
+                if let size = (try? fm.attributesOfItem(atPath: wav.path)[.size] as? NSNumber)?.intValue, size > 44 {
+                    return wav
+                }
+                return nil
+            }()
+            let playbackURL: URL? = isLiveLocked ? existingURL : (existingURL ?? MeetingStore.ensurePlaybackAudio(in: dir))
+            let urlDuration = playbackURL.flatMap { MeetingStorageTier.audioDurationSeconds(of: $0) }
+            let needsLiveSpool = playbackURL == nil
+                || (urlDuration != nil && picked.contains { $0.audioStart >= (urlDuration ?? 0) })
+            let spoolDur = needsLiveSpool ? AmbientVoiceSamples.spoolDurationSeconds(in: dir) : 0
+            let minClipStart = picked.map(\.audioStart).min() ?? .infinity
+            let hasLiveSpool = spoolDur > minClipStart
+            return LoadedSamples(
+                samples: picked,
+                url: playbackURL,
+                urlDuration: urlDuration,
+                audioData: nil,
+                hasLiveSpool: hasLiveSpool,
+                isSealed: false)
         }.value
         guard !Task.isCancelled else { return }
-        samples = loaded.0
-        samplesAudioURL = loaded.1
+        samples = loaded.samples
+        samplesAudioURL = loaded.url
+        samplesAudioURLDuration = loaded.urlDuration
+        samplesAudioData = loaded.audioData
+        hasLiveSpoolAudio = loaded.hasLiveSpool
+        isVaultSealed = loaded.isSealed
+    }
+
+    private struct VaultUnlockSampleRow: View {
+        let isUnlocking: Bool
+        let action: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: action) {
+                HStack(alignment: .center, spacing: 7) {
+                    if isUnlocking {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.65)
+                            .frame(width: 10, height: 10)
+                    } else {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(hovering ? Palette.accent : Color.primary.opacity(0.45))
+                            .frame(width: 10)
+                    }
+                    Text(isUnlocking ? "Unlocking moment…" : "Unlock moment to hear clip")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.primary.opacity(hovering ? 0.92 : 0.72))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 21)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(hovering ? Color.primary.opacity(0.05) : Color.clear))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isUnlocking)
+            .onHover { hovering = $0 }
+            .help("Authenticate with Touch ID to decrypt this moment’s audio in memory")
+            .accessibilityLabel("Unlock moment to hear clip")
+        }
     }
 
     /// `▶ 0:09  “The most funniest story I came across…”`: the whole row plays (or stops) the clip.
@@ -663,6 +879,12 @@ struct AmbientSpeakerRenamePopover: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
+                    if sample.isOverlap {
+                        Text("overlap")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.quaternary)
+                            .fixedSize()
+                    }
                 }
                 .padding(.horizontal, 6)
                 .frame(height: 21)
@@ -674,7 +896,7 @@ struct AmbientSpeakerRenamePopover: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(isPlaying ? "Stop" : "Hear this voice at \(sample.timeLabel)")
+            .help(isPlaying ? "Stop" : (sample.isOverlap ? "Hear this voice at \(sample.timeLabel) (overlapping speech)" : "Hear this voice at \(sample.timeLabel)"))
             .accessibilityLabel("\(isPlaying ? "Stop" : "Play") sample at \(sample.timeLabel): \(sample.text)")
         }
     }

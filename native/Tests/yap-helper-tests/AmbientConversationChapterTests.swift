@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 
 @testable import yap_helper
@@ -222,5 +223,170 @@ final class AmbientVoiceSampleTests: XCTestCase {
         let samples = AmbientVoiceSamples.pick(speakerId: "S1", in: doc(ambient: false))
         XCTAssertEqual(samples.map(\.audioStart), [5, 31, 70])
         XCTAssertTrue(AmbientVoiceSamples.pick(speakerId: "nobody", in: doc(ambient: false)).isEmpty)
+    }
+
+    func testShortTurnBelowMinDurationProducesPaddedPlayableClip() {
+        // Reproduces the `Hitesh ?` (~1s of turns) case: turns < 1.2s must fall back to Tier 2
+        // with gentle lead/tail padding so the voice is still audible and recognizable.
+        var d = MeetingTranscriptDocument(
+            id: "short-doc", title: "Short", createdAt: "", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S3", displayName: "Hitesh")],
+            segments: [
+                MeetingSegment(id: "near0", speakerId: "S3", start: 0.05, end: 0.65, text: "Yeah"),
+                MeetingSegment(id: "mid", speakerId: "S3", start: 12.0, end: 12.8, text: "Sounds good"),
+            ],
+            soundEvents: [], isAmbient: true)
+        d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+
+        let samples = AmbientVoiceSamples.pick(speakerId: "S3", in: d)
+        XCTAssertEqual(samples.map(\.id), ["near0", "mid"])
+        XCTAssertEqual(samples.map(\.isOverlap), [false, false])
+
+        // Near-zero clip clamps audioStart to 0 (lead = 0.05) and keeps 0.25s tail.
+        XCTAssertEqual(samples[0].audioStart, 0.0, accuracy: 0.001)
+        XCTAssertEqual(samples[0].audioEnd, 0.90, accuracy: 0.001)
+
+        // 0.8s clip at 12.0s gets 0.15s lead and 0.25s tail -> [11.85, 13.05].
+        XCTAssertEqual(samples[1].audioStart, 11.85, accuracy: 0.001)
+        XCTAssertEqual(samples[1].audioEnd, 13.05, accuracy: 0.001)
+    }
+
+    func testOverlapOnlySpeakerFallsBackWhileCleanTurnsStayPreferred() {
+        var d = MeetingTranscriptDocument(
+            id: "ov-doc", title: "Overlap", createdAt: "", captureMode: .singleMic,
+            speakers: [
+                MeetingSpeaker(id: "OV", displayName: "Speaker 2"),
+                MeetingSpeaker(id: "MIX", displayName: "Speaker 3"),
+            ],
+            segments: [
+                // OV only ever talks during overlaps.
+                MeetingSegment(id: "ov1", speakerId: "OV", start: 4.0, end: 6.5, text: "Hold on a second", isOverlap: true),
+                MeetingSegment(id: "ov2", speakerId: "OV", start: 14.0, end: 15.0, text: "Right there", isOverlap: true),
+                // MIX has one clean short turn (0.9s) plus a much longer overlap turn (8s):
+                // clean Tier 2 must still be preferred over Tier 3 overlap.
+                MeetingSegment(id: "mix-clean", speakerId: "MIX", start: 20.0, end: 20.9, text: "Got it", isOverlap: false),
+                MeetingSegment(id: "mix-ov", speakerId: "MIX", start: 25.0, end: 33.0, text: "Longer overlapping reply", isOverlap: true),
+            ],
+            soundEvents: [], isAmbient: true)
+        d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+
+        let ovSamples = AmbientVoiceSamples.pick(speakerId: "OV", in: d)
+        XCTAssertEqual(ovSamples.map(\.id), ["ov1", "ov2"])
+        XCTAssertTrue(ovSamples.allSatisfy(\.isOverlap))
+        XCTAssertEqual(ovSamples[0].audioStart, 4.0, accuracy: 0.001)
+        XCTAssertEqual(ovSamples[0].audioEnd, 6.65, accuracy: 0.001)
+
+        let mixSamples = AmbientVoiceSamples.pick(speakerId: "MIX", in: d)
+        XCTAssertEqual(mixSamples.map(\.id), ["mix-clean"])
+        XCTAssertFalse(mixSamples[0].isOverlap)
+    }
+
+    func testProvisionalOnlyAndUltraShortSpeakerFallBackToTier4() {
+        var d = MeetingTranscriptDocument(
+            id: "live-doc", title: "Live", createdAt: "", captureMode: .singleMic,
+            speakers: [
+                MeetingSpeaker(id: "PROV", displayName: "Speaker 4"),
+                MeetingSpeaker(id: "TINY", displayName: "Speaker 5"),
+            ],
+            segments: [
+                MeetingSegment(id: "p1", speakerId: "PROV", start: 8.0, end: 10.5, text: "Testing live mic", isProvisional: true),
+                MeetingSegment(id: "t1", speakerId: "TINY", start: 15.0, end: 15.15, text: "Hi"),
+            ],
+            soundEvents: [], isAmbient: true)
+        d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+
+        let provSamples = AmbientVoiceSamples.pick(speakerId: "PROV", in: d)
+        XCTAssertEqual(provSamples.map(\.id), ["p1"])
+        XCTAssertEqual(provSamples[0].audioStart, 8.0, accuracy: 0.001)
+        XCTAssertEqual(provSamples[0].audioEnd, 10.65, accuracy: 0.001)
+
+        let tinySamples = AmbientVoiceSamples.pick(speakerId: "TINY", in: d)
+        XCTAssertEqual(tinySamples.map(\.id), ["t1"])
+        XCTAssertEqual(tinySamples[0].audioStart, 14.85, accuracy: 0.001)
+        XCTAssertEqual(tinySamples[0].audioEnd, 15.40, accuracy: 0.001)
+    }
+
+    func testZeroDurationPeerMutedBlankAndPreAudioOffsetReturnEmpty() {
+        var d = MeetingTranscriptDocument(
+            id: "empty-doc", title: "Empty", createdAt: "", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Speaker 1")],
+            segments: [
+                MeetingSegment(id: "zero", speakerId: "S1", start: 50.0, end: 50.0, text: "Zero length"),
+                MeetingSegment(id: "neg", speakerId: "S1", start: 55.0, end: 54.0, text: "Negative length"),
+                MeetingSegment(id: "blank", speakerId: "S1", start: 60.0, end: 64.0, text: "   \n "),
+                MeetingSegment(id: "muted", speakerId: "S1", start: 70.0, end: 75.0, text: "Redacted", isPeerMutedRedaction: true),
+                MeetingSegment(id: "pre", speakerId: "S1", start: 10.0, end: 15.0, text: "Before kept audio"),
+            ],
+            soundEvents: [], isAmbient: true)
+        d.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        d.audioStartOffsetSeconds = 40.0
+
+        XCTAssertTrue(AmbientVoiceSamples.pick(speakerId: "S1", in: d).isEmpty)
+    }
+
+    func testUnlockedVaultAudioDataAndLiveSpoolExtractionArePlayable() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-voice-samples-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1. Live unclosed spool WAV (header dataBytes left at 0, simulating active recording).
+        let micDir = tmp.appendingPathComponent("mic", isDirectory: true)
+        try FileManager.default.createDirectory(at: micDir, withIntermediateDirectories: true)
+        let chunkURL = micDir.appendingPathComponent("chunk_0000.wav")
+        let sampleRate = 16_000
+        let totalSamples = sampleRate * 3 // 3.0 seconds
+        var tone = [Float](repeating: 0, count: totalSamples)
+        for i in 0..<totalSamples {
+            tone[i] = 0.25 * sin(2.0 * .pi * 440.0 * Float(i) / Float(sampleRate))
+        }
+        var unclosed = PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: sampleRate)
+        var pcm = [Int16](repeating: 0, count: totalSamples)
+        for i in 0..<totalSamples { pcm[i] = Int16(tone[i] * 32767.0).littleEndian }
+        pcm.withUnsafeBytes { unclosed.append(contentsOf: $0) }
+        try unclosed.write(to: chunkURL)
+
+        XCTAssertEqual(AmbientVoiceSamples.spoolDurationSeconds(in: tmp), 3.0, accuracy: 0.01)
+
+        let clipWAV = try XCTUnwrap(AmbientVoiceSamples.extractLiveSpoolClipWAV(in: tmp, start: 0.5, end: 1.5))
+        let clipPlayer = try AVAudioPlayer(data: clipWAV)
+        XCTAssertEqual(clipPlayer.duration, 1.0, accuracy: 0.05)
+
+        // Confirm read-only extraction never mutated the open chunk's 0-byte WAV header.
+        let diskHeader = try Data(contentsOf: chunkURL).subdata(in: 40..<44)
+        let recordedDataBytes = diskHeader.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        XCTAssertEqual(recordedDataBytes, 0, "Live spool extraction must remain strictly read-only")
+
+        // 2. AmbientVault sealed -> unlocked in-RAM audio data decodes cleanly for AmbientClipPlayer.
+        let vaultDir = tmp.appendingPathComponent("vault-session", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let wavData = AmbientVoiceSamples.encodePCM16WAV(samples: tone, sampleRate: sampleRate)
+        try wavData.write(to: vaultDir.appendingPathComponent("audio.wav"))
+        var doc = MeetingTranscriptDocument(
+            id: "vault-1", title: "Vault", createdAt: "", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "S1", displayName: "Hitesh")],
+            segments: [MeetingSegment(id: "s1", speakerId: "S1", start: 0.4, end: 1.2, text: "Hey there")],
+            soundEvents: [], isAmbient: true)
+        doc.ambientClockVersion = MeetingTranscriptDocument.currentAmbientClockVersion
+        let backend = SoftwareVaultBackend()
+        _ = try AmbientVault.sealSession(in: vaultDir, doc: doc, backend: backend)
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: vaultDir))
+        XCTAssertNil(MeetingStore.loadTranscript(in: vaultDir))
+
+        let unlocked = try AmbientVault.unlockSession(in: vaultDir, reason: "test", backend: backend)
+        let picked = AmbientVoiceSamples.pick(speakerId: "S1", in: unlocked.doc)
+        XCTAssertEqual(picked.map(\.id), ["s1"])
+        let decryptedAudio = try XCTUnwrap(unlocked.decryptAudioData())
+        let ramPlayer = try AVAudioPlayer(data: decryptedAudio)
+        XCTAssertEqual(ramPlayer.duration, 3.0, accuracy: 0.05)
+
+        // Verify AmbientClipPlayer accepts in-memory Data and cleanly resets without crashing.
+        let clipController = AmbientClipPlayer()
+        clipController.toggle(picked[0], data: decryptedAudio)
+        clipController.stop()
+        XCTAssertNil(clipController.playingId)
+        clipController.toggleClip(picked[0], wavData: clipWAV)
+        clipController.reset()
+        XCTAssertNil(clipController.playingId)
     }
 }

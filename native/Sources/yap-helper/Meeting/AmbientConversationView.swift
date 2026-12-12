@@ -508,7 +508,9 @@ struct AmbientConversationView: View {
                         directory: directory,
                         store: store,
                         font: .system(size: 11, weight: .medium),
-                        color: Color.primary.opacity(0.85))
+                        color: Color.primary.opacity(0.85),
+                        unlockedDoc: doc,
+                        unlockedSession: unlockedSession)
                     Text(AmbientFormat.duration(seconds))
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.tertiary)
@@ -658,7 +660,9 @@ struct AmbientConversationView: View {
                     store: store,
                     scheme: scheme,
                     onPlay: { play(fromTranscript: seg.start, clock: clock) },
-                    onPause: { if isThis, player.isPlaying { player.togglePlayPause() } }
+                    onPause: { if isThis, player.isPlaying { player.togglePlayPause() } },
+                    unlockedDoc: doc,
+                    unlockedSession: unlockedSession
                 )
                 .equatable()
                 .padding(.vertical, 4)
