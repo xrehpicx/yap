@@ -19,16 +19,10 @@ struct ResourceTimelineSection: View {
     var isPreview: Bool = false
 
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.yapIsActiveTab) private var isActiveTab
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var selectedTrack: ChartTrack = .both
     @State private var hoveredSample: ResourceSample? = nil
     @State private var hoverNormalizedX: CGFloat? = nil
     @State private var confirmClear = false
-
-    private var liveRefreshActive: Bool {
-        !isPreview && isActiveTab && windowOnScreen
-    }
 
     private var summary: ResourceUsageSummary { monitor.summary }
     private var samples: [ResourceSample] { monitor.samples }
@@ -80,15 +74,9 @@ struct ResourceTimelineSection: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: liveRefreshActive) {
-            guard liveRefreshActive else { return }
-            monitor.beginUIObserving()
-            defer { monitor.endUIObserving() }
-            monitor.sampleNow(persist: false)
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard !Task.isCancelled else { break }
-                monitor.sampleNow(persist: false)
+        .background {
+            if !isPreview {
+                ResourceTimelineLiveRefresh(monitor: monitor)
             }
         }
         .alert("Clear Resource History?", isPresented: $confirmClear) {
@@ -694,5 +682,30 @@ struct ResourceTimelineSection: View {
             return hit
         }
         return ceil(padded / 200.0) * 200.0
+    }
+}
+
+private struct ResourceTimelineLiveRefresh: View {
+    let monitor: ResourceUsageMonitor
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            let liveRefreshActive = isActiveTab && windowOnScreen
+            Color.clear
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .task(id: liveRefreshActive) {
+                    guard liveRefreshActive else { return }
+                    monitor.beginUIObserving()
+                    defer { monitor.endUIObserving() }
+                    monitor.sampleNow(persist: false)
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        guard !Task.isCancelled else { break }
+                        monitor.sampleNow(persist: false)
+                    }
+                }
+        }
     }
 }

@@ -64,6 +64,7 @@ struct MeetingMultitrackTimeline: View {
     /// subviews observe `hover`, and the caches are plain memo tables.
     @State private var hover = TimelineHoverState()
     @State private var cache = TimelineModelCache()
+    @State private var snapshot: TimelineSnapshot?
     @State private var scrollMonitor = TimelineScrollMonitor()
 
     private let rowHeight: CGFloat = 29
@@ -87,7 +88,38 @@ struct MeetingMultitrackTimeline: View {
     // MARK: Body
 
     var body: some View {
-        let snap = cache.snapshot(doc: doc, audioDuration: audioPlayer.duration, pinned: selectedSpeakerFilter)
+        let duration = audioPlayer.duration
+        let pinned = selectedSpeakerFilter
+        let revision = store.documentRevision
+        let key = "\(doc.id)|\(store.documentRevision)|\(duration)|\(pinned ?? "")"
+        Group {
+            if let snapshot, snapshot.documentID == doc.id, snapshot.revision == store.documentRevision {
+                deck(snapshot)
+            } else {
+                Color.clear.frame(height: 136)
+            }
+        }
+        .onChange(of: doc.id) { _, _ in
+            zoomedViewport = nil
+            showAllSpeakers = false
+            soundCategory = nil
+            followPlayhead = true
+            hover.clear()
+        }
+        .onChange(of: selectedSpeakerFilter) { _, filter in
+            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: filter)
+        }
+        .task(id: key) {
+            guard snapshot?.key != key else { return }
+            let doc = doc
+            let result = await PageLoading.run {
+                TimelineModelCache.build(doc: doc, audioDuration: duration, pinned: pinned, key: key, revision: revision)
+            }
+            if !Task.isCancelled { snapshot = result }
+        }
+    }
+
+    private func deck(_ snap: TimelineSnapshot) -> some View {
         let search = cache.search(searchMatches)
         let vp = resolvedViewport(snap.duration)
         let colors = speakerColors(snap)
@@ -101,7 +133,7 @@ struct MeetingMultitrackTimeline: View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let _ = scrollMonitor.setHandler { event in handleScrollEvent(event) }
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             transportBar(snap: snap, vp: vp)
 
             hairline
@@ -152,20 +184,6 @@ struct MeetingMultitrackTimeline: View {
             audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
         }
         .onDisappear { scrollMonitor.remove() }
-        .onChange(of: doc.id) { _, _ in
-            zoomedViewport = nil
-            showAllSpeakers = false
-            soundCategory = nil
-            followPlayhead = true
-            hover.clear()
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
-        }
-        .onChange(of: doc.segments.count) { _, _ in
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
-        }
-        .onChange(of: selectedSpeakerFilter) { _, newFilter in
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: newFilter)
-        }
         .onChange(of: playhead.currentTime) { old, new in
             followPlayheadIfNeeded(old: old, new: new)
         }
@@ -1602,7 +1620,7 @@ struct MeetingMultitrackTimeline: View {
     /// Trackpad: horizontal swipe pans, pinch zooms around the pointer. Mouse: ⌘/⌥ + wheel zooms,
     /// plain wheel pans when zoomed (unless the lanes themselves need to scroll vertically).
     private func handleScrollEvent(_ event: NSEvent) -> Bool {
-        guard let x = hover.x, hover.width > 1, let snap = cache.lastSnapshot else { return false }
+        guard let x = hover.x, hover.width > 1, let snap = snapshot else { return false }
         let vp = resolvedViewport(snap.duration)
         let width = Double(hover.width)
         let anchor = vp.time(forX: Double(x), width: width)
@@ -1645,7 +1663,7 @@ struct MeetingMultitrackTimeline: View {
     /// search steps, moment ticks) that land outside the zoomed window.
     private func followPlayheadIfNeeded(old: Double, new: Double) {
         guard zoomedViewport != nil, !hover.isScrubbing, minimapDrag == nil,
-              let snap = cache.lastSnapshot else { return }
+              let snap = snapshot else { return }
         let vp = resolvedViewport(snap.duration)
         let jumped = abs(new - old) > 1.5
         guard (audioPlayer.isPlaying && followPlayhead) || jumped else { return }
@@ -1724,6 +1742,8 @@ private struct CanvasLane: Equatable {
 
 /// Everything derived from the transcript once (not per 30 Hz tick).
 struct TimelineSnapshot {
+    let documentID: String
+    let revision: Int
     let key: String
     let duration: Double
     let index: MeetingTimelineIndex
@@ -1747,15 +1767,9 @@ struct TimelineSearchInfo {
 /// Memo table for `TimelineSnapshot` and search ticks; a reference type so updating it during
 /// `body` never schedules another render.
 final class TimelineModelCache {
-    private(set) var lastSnapshot: TimelineSnapshot?
     private var lastSearch = TimelineSearchInfo()
 
-    func snapshot(doc: MeetingTranscriptDocument, audioDuration: Double, pinned: String?) -> TimelineSnapshot {
-        let segMax = doc.segments.last?.end ?? 0
-        let renames = doc.speakerRenames.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
-        let key = "\(doc.id)|\(doc.segments.count)|\(doc.speakers.count)|\(doc.soundEvents.count)|\(Int((audioDuration * 10).rounded()))|\(Int((doc.metrics.durationSeconds * 10).rounded()))|\(Int(segMax))|\(pinned ?? "")|\(renames)|\(Int((doc.metrics.processingSeconds * 100).rounded()))"
-        if let last = lastSnapshot, last.key == key { return last }
-
+    static func build(doc: MeetingTranscriptDocument, audioDuration: Double, pinned: String?, key: String, revision: Int) -> TimelineSnapshot {
         let index = MeetingTimelineIndex(doc.segments)
         let duration = max(0.5, max(audioDuration, max(doc.metrics.durationSeconds, index.segments.map(\.end).max() ?? 0)))
         var bySpeaker: [String: [MeetingSegment]] = [:]
@@ -1764,6 +1778,7 @@ final class TimelineModelCache {
         for (i, s) in doc.speakers.enumerated() { indexById[s.id] = i }
         let runs = MeetingSoundTimeline.runs(doc.soundEvents)
         let snap = TimelineSnapshot(
+            documentID: doc.id, revision: revision,
             key: key,
             duration: duration,
             index: index,
@@ -1777,7 +1792,6 @@ final class TimelineModelCache {
             runsByCategory: Dictionary(grouping: runs, by: \.category),
             hasMood: MeetingMoodTimeline.hasMood(index.segments),
             moodExpressiveCount: MeetingMoodTimeline.expressiveCount(index.segments))
-        lastSnapshot = snap
         return snap
     }
 
@@ -2476,49 +2490,56 @@ private struct LiveSegmentedMeterRow: View {
     let paused: Bool
     let levelProvider: (() -> Float)?
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private let barCount = 34
 
     var body: some View {
-        let shouldPause = paused || !windowOnScreen || !isActiveTab
         HStack(spacing: 7) {
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .frame(width: 22, alignment: .leading)
 
-            if shouldPause {
-                HStack(spacing: 0) {
-                    ForEach(0..<barCount, id: \.self) { i in
-                        Capsule()
-                            .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.12))
-                            .frame(width: 2.2, height: 3)
-                        if i < barCount - 1 { Spacer(minLength: 0) }
-                    }
-                }
-                .frame(height: 12)
+            if paused {
+                idleBars
             } else {
-                TimelineView(.animation(minimumInterval: 0.08)) { ctx in
-                    let level = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
-                    let t = ctx.date.timeIntervalSinceReferenceDate
-                    let litCount = Int((level * CGFloat(barCount)).rounded())
-                    HStack(spacing: 0) {
-                        ForEach(0..<barCount, id: \.self) { i in
-                            let isLit = i < litCount
-                            let wave = isLit ? (0.45 + 0.55 * CGFloat(abs(sin(t * 9.0 + Double(i) * 0.65)))) : 0
-                            let h: CGFloat = isLit ? max(4, min(12, 4 + 8 * wave * max(0.4, level))) : 3
-                            Capsule()
-                                .fill(isLit ? tint.opacity(0.88) : Color.primary.opacity(scheme == .dark ? 0.14 : 0.12))
-                                .frame(width: 2.2, height: h)
-                            if i < barCount - 1 { Spacer(minLength: 0) }
+                TabVisibilityReader { isActiveTab, windowOnScreen in
+                    if !windowOnScreen || !isActiveTab {
+                        idleBars
+                    } else {
+                        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+                            let level = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
+                            let t = ctx.date.timeIntervalSinceReferenceDate
+                            let litCount = Int((level * CGFloat(barCount)).rounded())
+                            HStack(spacing: 0) {
+                                ForEach(0..<barCount, id: \.self) { i in
+                                    let isLit = i < litCount
+                                    let wave = isLit ? (0.45 + 0.55 * CGFloat(abs(sin(t * 9.0 + Double(i) * 0.65)))) : 0
+                                    let h: CGFloat = isLit ? max(4, min(12, 4 + 8 * wave * max(0.4, level))) : 3
+                                    Capsule()
+                                        .fill(isLit ? tint.opacity(0.88) : Color.primary.opacity(scheme == .dark ? 0.14 : 0.12))
+                                        .frame(width: 2.2, height: h)
+                                    if i < barCount - 1 { Spacer(minLength: 0) }
+                                }
+                            }
+                            .frame(height: 12)
                         }
                     }
-                    .frame(height: 12)
                 }
             }
         }
+    }
+
+    private var idleBars: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<barCount, id: \.self) { i in
+                Capsule()
+                    .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.12))
+                    .frame(width: 2.2, height: 3)
+                if i < barCount - 1 { Spacer(minLength: 0) }
+            }
+        }
+        .frame(height: 12)
     }
 }
 
@@ -2541,7 +2562,7 @@ struct RecentDictationsCard: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let recent = Array(store.historyEntries.prefix(10))
+        let recent = Array(store.historyDays.lazy.flatMap(\.items).prefix(10))
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -2573,10 +2594,11 @@ struct RecentDictationsCard: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(recent) { entry in
-                        let hovered = hoveredID == entry.id
-                        let copied = copiedID == entry.id
-                        let clockText = entry.date.map { Self.timeFormatter.string(from: $0) } ?? ""
+                    ForEach(recent) { item in
+                        let entry = item.entry
+                        let hovered = hoveredID == item.id
+                        let copied = copiedID == item.id
+                        let clockText = item.time
                         HStack(alignment: .top, spacing: 6) {
                             VStack(alignment: .leading, spacing: 2.5) {
                                 Text(entry.text)
@@ -2599,9 +2621,9 @@ struct RecentDictationsCard: View {
                             Spacer(minLength: 4)
                             Button {
                                 store.onCopyText?(entry.text)
-                                copiedID = entry.id
+                                copiedID = item.id
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                                    if copiedID == entry.id { copiedID = nil }
+                                    if copiedID == item.id { copiedID = nil }
                                 }
                             } label: {
                                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -2619,9 +2641,9 @@ struct RecentDictationsCard: View {
                         .padding(.vertical, 8)
                         .background(hovered ? Surface.wash(scheme) : Color.clear)
                         .contentShape(Rectangle())
-                        .onHover { hoveredID = $0 ? entry.id : (hoveredID == entry.id ? nil : hoveredID) }
+                        .onHover { hoveredID = $0 ? item.id : (hoveredID == item.id ? nil : hoveredID) }
 
-                        if entry.id != recent.last?.id {
+                        if item.id != recent.last?.id {
                             Rectangle()
                                 .fill(Surface.faintHairline(scheme))
                                 .frame(height: 0.5)

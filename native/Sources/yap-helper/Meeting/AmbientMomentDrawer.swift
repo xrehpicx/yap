@@ -54,10 +54,12 @@ struct AmbientMomentDrawer: View {
         let lines: [AmbientTranscriptLine]
         let turnCount: Int
         let speakers: [String: AmbientSpeakerInfo]
-        let colors: [String: Color]
+        var colors: [String: Color]
         let bookmarkedIds: Set<String>
         let bookmarkedStarts: [Double]
         let stripKey: String
+        var index = MeetingTimelineIndex([])
+        var strip = AmbientSeekStrip.Summary([])
     }
 
     private var isThis: Bool { player.sessionId == moment.id }
@@ -67,44 +69,57 @@ struct AmbientMomentDrawer: View {
         "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")"
     }
 
-    /// The cached derivation when it is current, else a fresh one (the cache catches up in `onChange`).
     private var derived: Derived {
         if let cache, cache.key == derivedKey { return cache }
-        return makeDerived()
+        return Derived(
+            key: "", clock: AmbientMomentClock(total: moment.durationSeconds), runs: [], lines: [],
+            turnCount: 0, speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [],
+            stripKey: moment.id)
     }
 
     private var clock: AmbientMomentClock { derived.clock }
 
-    private func makeDerived() -> Derived {
-        guard let doc else {
-            return Derived(
-                key: derivedKey, clock: AmbientMomentClock(total: moment.durationSeconds), runs: [], lines: [],
-                turnCount: 0, speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [], stripKey: moment.id)
+    private func prepare() async {
+        guard let doc else { cache = nil; return }
+        let key = derivedKey
+        let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
+        let result = await PageLoading.run {
+            Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
+                             quotes: quotes, revision: revision)
         }
+        guard !Task.isCancelled else { return }
+        var ready = result
+        for speaker in ready.speakers.values {
+            ready.colors[speaker.id] = MeetingSpeakerPalette.textColor(
+                MeetingSpeakerPalette.color(
+                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
+                isYou: speaker.isYou, scheme: scheme)
+        }
+        cache = ready
+    }
+
+    nonisolated private static func makeDerived(
+        doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
+        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int
+    ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
             doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
-        var colors: [String: Color] = [:]
-        for speaker in speakerList {
-            colors[speaker.id] = MeetingSpeakerPalette.textColor(
-                MeetingSpeakerPalette.color(
-                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
-                isYou: speaker.isYou, scheme: scheme)
-        }
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
         return Derived(
-            key: derivedKey,
+            key: key,
             clock: clock,
             runs: runs,
             lines: lines,
             turnCount: lines.reduce(0) { $0 + ($1.isTurn ? 1 : 0) },
             speakers: Dictionary(speakerList.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
-            colors: colors,
+            colors: [:],
             bookmarkedIds: Set(quotes.compactMap(\.segmentId)),
             bookmarkedStarts: quotes.filter { $0.segmentId == nil }.map(\.timestampSeconds),
-            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)|\(MeetingMoodTimeline.expressiveCount(doc.segments))")
+            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)|\(MeetingMoodTimeline.expressiveCount(doc.segments))",
+            index: MeetingTimelineIndex(doc.segments), strip: .init(doc.segments))
     }
 
     var body: some View {
@@ -118,9 +133,11 @@ struct AmbientMomentDrawer: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
+                .disabled(doc != nil && derived.key.isEmpty)
 
-            if let doc {
+            if let doc, !derived.key.isEmpty {
                 AmbientSeekStrip(
+                    summary: derived.strip,
                     contentKey: derived.stripKey,
                     segments: doc.segments,
                     runs: derived.runs,
@@ -147,9 +164,9 @@ struct AmbientMomentDrawer: View {
             }
             consumePlayRequest()
         }
-        .onChange(of: derivedKey, initial: true) { _, _ in cache = makeDerived() }
+        .task(id: derivedKey) { await prepare() }
         .onChange(of: playRequest) { _, _ in consumePlayRequest() }
-        .onChange(of: doc != nil) { _, _ in consumePlayRequest() }
+        .onChange(of: derived.key) { _, _ in consumePlayRequest() }
         .onChange(of: player.isAvailable) { _, available in
             if available, isThis, let start = pendingAudioTime {
                 pendingAudioTime = nil
@@ -258,9 +275,9 @@ struct AmbientMomentDrawer: View {
         let clock = derived.clock
         let visible = showAllTurns ? derived.lines : Self.prefix(derived.lines, turns: Self.turnLimit)
         let activeId: String? = playhead.flatMap { t in
-            player.isPlaying ? MeetingAudioPlayer.activeSegmentID(in: doc.segments, at: t) : nil
+            player.isPlaying ? derived.index.activeSegmentID(at: t) : nil
         }
-        VStack(alignment: .leading, spacing: 4) {
+        LazyVStack(alignment: .leading, spacing: 4) {
             ForEach(visible) { line in
                 switch line {
                 case .turn(let seg):
@@ -317,7 +334,7 @@ struct AmbientMomentDrawer: View {
                             }
                         }
                     )
-                case .cue(let cue, let time):
+                case .cue(let cue, _):
                     let audioDur = max(0, clock.total - clock.audioOffset)
                     let resolvedTarget = AmbientCueClip.resolveTarget(
                         for: cue,
@@ -409,7 +426,7 @@ struct AmbientMomentDrawer: View {
         if let unlockedSession {
             player.loadDecrypted(
                 sessionId: moment.id,
-                audioData: unlockedSession.decryptAudioData(),
+                audioData: { unlockedSession.decryptAudioData() },
                 waveform: unlockedSession.waveform,
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? ""
@@ -443,7 +460,7 @@ struct AmbientMomentDrawer: View {
             player.playClipDecrypted(
                 id: clipId,
                 sessionId: moment.id,
-                audioData: unlockedSession.decryptAudioData(),
+                audioData: { unlockedSession.decryptAudioData() },
                 waveform: unlockedSession.waveform,
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? "",
@@ -462,7 +479,7 @@ struct AmbientMomentDrawer: View {
     }
 
     private func consumePlayRequest() {
-        guard let request = playRequest, request.sessionId == moment.id, doc != nil else { return }
+        guard let request = playRequest, request.sessionId == moment.id, !derived.key.isEmpty else { return }
         playRequest = nil
         if let segmentId = request.segmentId {
             showAllTurns = true

@@ -24,11 +24,14 @@ struct AmbientTimelineView: View {
     }
 
     @ObservedObject var store: AppStore
+    @ObservedObject private var navigation: AppStore.AmbientNavigationModel
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var playback = AmbientPlayback()
+    @State private var activity = TabActivityState()
+    @State private var docsReloadNonce = 0
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
     @State private var expandedId: String?
     @State private var filter: Filter
@@ -42,6 +45,7 @@ struct AmbientTimelineView: View {
     /// Bumped on every transcript reload, so an open drawer recomputes what it derives from them.
     @State private var docsGeneration = 0
     @State private var savedItems: [AmbientSavedItem]
+    @State private var quotesBySession: [String: [MeetingMoment]] = [:]
     @State private var playRequest: AmbientPlayRequest?
     @State private var confirmForget: AmbientTimelineMoment?
     /// The moment open in the focused conversation reader, which replaces the stream.
@@ -86,7 +90,11 @@ struct AmbientTimelineView: View {
 
     init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
+        _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
         self.isActiveTab = isActiveTab
+        let state = TabActivityState()
+        state.isActive = isActiveTab
+        _activity = State(initialValue: state)
         let preview = store.ambientPreview
         _expandedId = State(initialValue: preview?.expandedId)
         _filter = State(initialValue: preview?.showsSaved == true ? .saved : .all)
@@ -94,15 +102,6 @@ struct AmbientTimelineView: View {
         _savedItems = State(initialValue: preview?.savedItems ?? [])
         _query = State(initialValue: preview?.searchQuery ?? "")
         _searchOpen = State(initialValue: preview?.searchQuery != nil)
-        if let coverURL = preview?.coverImageURL,
-           let img = LocalImageGenerator.loadCachedImage(at: coverURL)
-        {
-            let pal = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
-            _activeDayCoverImage = State(initialValue: img)
-            _activeDayCoverPath = State(initialValue: coverURL.standardizedFileURL.path)
-            _activeDayPalette = State(initialValue: pal)
-            _activeDayCaptionLine = State(initialValue: preview?.coverCaptionLine ?? "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social.")
-        }
         // An Open Loop jump that switched tabs lands on its moment from the very first frame.
         if let jump = store.pendingAmbientJump,
            let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient && !$0.isEncrypted })
@@ -112,8 +111,8 @@ struct AmbientTimelineView: View {
             _filter = State(initialValue: .all)
             _query = State(initialValue: "")
             _searchOpen = State(initialValue: false)
-            _consumedJumpId = State(initialValue: jump.id)
-            if jump.openFocusedView {
+            _consumedJumpId = State(initialValue: rec.isEncrypted ? nil : jump.id)
+            if jump.openFocusedView && !rec.isEncrypted {
                 _focus = State(initialValue: AmbientConversationFocus(
                     sessionId: rec.id, timestampSeconds: jump.timestampSeconds))
             }
@@ -126,49 +125,58 @@ struct AmbientTimelineView: View {
     private var snap: AmbientRecordingController.Snapshot { store.ambientSnapshot }
     private var player: MeetingAudioPlayer { playback.player }
 
-    private var allMoments: [AmbientTimelineMoment] {
-        AmbientTimelineStore.moments(from: store.meetingSessions, loops: store.openLoops)
+    private typealias DayGroup = (day: Date, items: [AmbientTimelineItem])
+    private struct TimelinePage {
+        var day = Date.distantPast
+        var moments: [AmbientTimelineMoment] = []
+        var days: [Date] = []
+        var items: [AmbientTimelineItem] = []
+        var search: [DayGroup] = []
+        var query = ""
+        var stats = AmbientDayStats()
+        var dayMoments: [AmbientTimelineMoment] = []
+        var savedCount = 0
+        var revision = ""
     }
+
+    private struct RowInfo {
+        let speakers: [AmbientSpeakerInfo]
+        let mood: MeetingEmotion?
+        let glyphs: [(symbol: String, label: String)]
+        let muted: String?
+    }
+
+    @State private var page = TimelinePage()
+    @State private var loadedRevision: String?
+    @State private var fallbackBrief: CoverArtBrief?
+    @State private var rowInfo: [String: RowInfo] = [:]
+    private var allMoments: [AmbientTimelineMoment] { page.moments }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearching: Bool { searchOpen && !trimmedQuery.isEmpty }
 
-    private var days: [Date] {
-        var set = Set(AmbientTimelineStore.activeDays(moments: allMoments, cues: store.ambientCues))
-        set.insert(calendar.startOfDay(for: Date()))
-        set.insert(selectedDay)
-        return set.sorted(by: >)
-    }
-
-    private var dayItems: [AmbientTimelineItem] {
-        AmbientTimelineStore.dayItems(
-            for: selectedDay, moments: allMoments, cues: store.ambientCues, meetings: store.meetingSessions)
-    }
+    private var days: [Date] { page.days }
+    private var dayItems: [AmbientTimelineItem] { selectedDay == page.day ? page.items : [] }
 
     /// Saved entries across all days: each Saved moment and each saved quote counts once.
-    private var savedCount: Int {
-        store.meetingSessions.reduce(0) { total, rec in
-            guard rec.isAmbient, rec.status != .recording else { return total }
-            return total + (rec.isPinned ? 1 : 0) + rec.momentCount
-        }
-    }
-
-    private var quotesBySession: [String: [MeetingMoment]] {
-        Dictionary(savedItems.map { ($0.id, $0.moments) }, uniquingKeysWith: { a, _ in a })
-    }
+    private var savedCount: Int { page.savedCount }
 
     /// Search runs across every day, grouped by day, without quiet notes or meeting markers.
-    private var searchGroups: [(day: Date, items: [AmbientTimelineItem])] {
-        let q = trimmedQuery
+    private var searchGroups: [DayGroup] { page.search }
+
+    nonisolated private static func search(_ q: String, moments: [AmbientTimelineMoment],
+                                           cues: [AmbientTimelineCue], calendar: Calendar) -> [DayGroup] {
         guard !q.isEmpty else { return [] }
         let lower = q.lowercased()
         var items: [AmbientTimelineItem] = []
-        for m in allMoments where MeetingStore.searchMatch(query: q, in: m.record) != nil
-            || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) })
-        {
-            items.append(.moment(m))
+        for m in moments {
+            if Task.isCancelled { return [] }
+            if MeetingStore.searchMatch(query: q, in: m.record) != nil
+                || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) }) {
+                items.append(.moment(m))
+            }
         }
-        for c in store.ambientCues where c.title.lowercased().contains(lower) || c.detail.lowercased().contains(lower) {
+        for c in cues where c.title.lowercased().contains(lower) || c.detail.lowercased().contains(lower) {
             items.append(.cue(c))
         }
         let grouped = Dictionary(grouping: items) { calendar.startOfDay(for: $0.start) }
@@ -186,7 +194,7 @@ struct AmbientTimelineView: View {
 
     /// Search renders every match (including open-loop-only hits), but only preloads
     /// the first 40 documents. An expanded result must always be loaded.
-    static func searchDocuments(_ matches: [AmbientTimelineMoment], expandedID: String?) -> [AmbientTimelineMoment] {
+    nonisolated static func searchDocuments(_ matches: [AmbientTimelineMoment], expandedID: String?) -> [AmbientTimelineMoment] {
         var documents = Array(matches.prefix(40))
         if let expandedID, !documents.contains(where: { $0.id == expandedID }),
            let expanded = matches.first(where: { $0.id == expandedID }) {
@@ -195,24 +203,16 @@ struct AmbientTimelineView: View {
         return documents
     }
 
-    /// Moments whose transcripts the current page needs.
-    private var visibleMoments: [AmbientTimelineMoment] {
-        if isSearching {
-            let matches = searchGroups.flatMap(\.items).compactMap { item -> AmbientTimelineMoment? in
-                if case .moment(let moment) = item { return moment }
-                return nil
-            }
-            return Self.searchDocuments(matches, expandedID: expandedId)
-        }
-        if filter == .saved { return allMoments.filter(\.record.isAudioProtected) }
-        return allMoments.filter { calendar.isDate($0.start, inSameDayAs: selectedDay) }
+    private var docsLoadKey: String {
+        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? trimmedQuery : "")|\(filter == .saved)|\(docsReloadNonce)"
     }
 
-    /// Reloads transcripts and saved quotes whenever the page, a moment, or any rename / save /
-    /// turn bookmark (`meetingsRevision`) changes.
-    private var docsLoadKey: String {
-        visibleMoments.map { "\($0.id)@\($0.record.endedAt ?? "")#\($0.record.momentCount)" }.joined(separator: "|")
-            + "|\(expandedId ?? "")|\(focus?.sessionId ?? "")|\(store.meetingsRevision)|\(store.ambientCues.count)|\(isSearching ? trimmedQuery : "")|\(filter == .saved ? "saved" : "day")"
+    private func lookup(_ id: String) -> AmbientTimelineMoment? {
+        guard let record = store.meetingSessions.first(where: { $0.id == id && $0.isAmbient }) else { return nil }
+        if let existing = allMoments.first(where: { $0.id == id }), existing.record.isEncrypted == record.isEncrypted {
+            return existing
+        }
+        return AmbientTimelineStore.moments(from: [record], loops: store.openLoops).first
     }
 
     private var expandedMoment: AmbientTimelineMoment? {
@@ -221,13 +221,14 @@ struct AmbientTimelineView: View {
 
     private var focusedMoment: AmbientTimelineMoment? {
         guard let focus else { return nil }
-        if let m = allMoments.first(where: { $0.id == focus.sessionId }) { return m }
-        return savedItems.first { $0.id == focus.sessionId }.map(moment(for:))
+        guard let m = lookup(focus.sessionId),
+              !m.record.isEncrypted || unlockedSession?.sessionId == m.id else { return nil }
+        return m
     }
 
     // MARK: Body
 
-    var body: some View {
+    private var rootContent: some View {
         Group {
             if let focus, let m = focusedMoment {
                 conversation(m, focus: focus)
@@ -240,9 +241,58 @@ struct AmbientTimelineView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
-        .background { if isActiveTab { shortcuts } }
-        .task(id: docsLoadKey) { await loadDocs() }
-        .onChange(of: expandedId) { old, new in
+        .background { TabVisibilityReader { active, _ in if active { shortcuts } } }
+        .background {
+            TabActivityObserver(
+                onAppearActive: {
+                    activity.isActive = true
+                },
+                onChange: { active in
+                    activity.isActive = active
+                    if active {
+                        consumeJump()
+                        pushWindowBackdrop()
+                        if activity.isDirty {
+                            activity.isDirty = false
+                            docsReloadNonce &+= 1
+                        }
+                    } else {
+                        searchFocused = false
+                        showDayCoverPopover = false
+                        unlockRequest = nil
+                        player.stop()
+                        if unlockedSession != nil {
+                            expandedId = nil
+                            focus = nil
+                            lockActiveUnlockedSession()
+                        }
+                    }
+                }
+            )
+        }
+        .task(id: docsLoadKey) {
+            if activity.isActive {
+                activity.isDirty = false
+                await loadDocs()
+            } else {
+                activity.isDirty = true
+            }
+        }
+        .task(id: "\(focus?.sessionId ?? expandedId ?? "")|\(store.timelineRevision)|\(store.meetingsRevision)|\(docsReloadNonce)") {
+            // Search caps previews at 40. An explicit selection always gets its own priority read.
+            guard activity.isActive, store.ambientPreview == nil, let id = focus?.sessionId ?? expandedId,
+                  docs[id] == nil, let m = lookup(id), !m.record.isEncrypted else { return }
+            let doc = await PageLoading.run {
+                MeetingStore.loadTranscript(in: URL(fileURLWithPath: m.record.directoryPath, isDirectory: true))
+            }
+            guard !Task.isCancelled, docs[id] == nil, lookup(id)?.record.isEncrypted == false else { return }
+            if let doc { docs[id] = doc } else { missingDocs.insert(id) }
+        }
+    }
+
+    var body: some View {
+        rootContent
+            .onChange(of: expandedId) { old, new in
             // A closed drawer has no pause button, so its audio never keeps playing unseen.
             if let old, old != new, player.sessionId == old { player.stop() }
             if old != new, player.activeClipId != nil || player.loadingClipId != nil {
@@ -272,6 +322,7 @@ struct AmbientTimelineView: View {
                 activeDayCoverPath = nil
                 activeDayPalette = nil
                 activeDayCaptionLine = ""
+                fallbackBrief = nil
                 dayCoverManifest = nil
                 showDayCoverPopover = false
                 pushWindowBackdrop()
@@ -294,28 +345,15 @@ struct AmbientTimelineView: View {
                 lockActiveUnlockedSession()
             }
         }
-        .onChange(of: store.pendingAmbientJump) { _, _ in consumeJump() }
-        .onChange(of: isActiveTab) { _, active in
-            if active {
-                consumeJump()
-                pushWindowBackdrop()
-            } else {
-                searchFocused = false
-                showDayCoverPopover = false
-                unlockRequest = nil
-                player.stop()
-                if unlockedSession != nil {
-                    expandedId = nil
-                    focus = nil
-                    lockActiveUnlockedSession()
-                }
-            }
-        }
+        .onChange(of: navigation.pendingAmbientJump) { _, _ in consumeJump() }
         .onDisappear {
             unlockRequest = nil
-            docs = [:]
-            missingDocs = []
             store.ambientCoverBackdrop = nil
+            if store.ambientPreview == nil {
+                docs = [:]
+                rowInfo = [:]
+                missingDocs = []
+            }
             player.stop()
             if unlockedSession != nil {
                 expandedId = nil
@@ -379,12 +417,12 @@ struct AmbientTimelineView: View {
     /// Applies an Open Loop (or other) jump: the moment's day, the full stream, the moment open,
     /// and the focused reader when asked for. Never routes through MEETINGS.
     private func consumeJump() {
-        guard isActiveTab, let jump = store.pendingAmbientJump else { return }
+        guard activity.isActive, let jump = store.pendingAmbientJump else { return }
         if jump.id == consumedJumpId {
             store.pendingAmbientJump = nil
             return
         }
-        guard let m = allMoments.first(where: { $0.id == jump.sessionId })
+        guard let m = lookup(jump.sessionId)
             ?? savedItems.first(where: { $0.id == jump.sessionId }).map(moment(for:))
         else { return }
         store.pendingAmbientJump = nil
@@ -410,7 +448,7 @@ struct AmbientTimelineView: View {
         let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
         let daySecondaryAccent = activeDayPalette?.secondaryAccentColor(for: scheme)
         let nowTextColor = activeDayPalette?.playGlyphColor(for: scheme) ?? .white
-        let dayMoments = dayMomentsForCover(from: items)
+        let dayMoments = page.day == selectedDay ? page.dayMoments : []
         let watchKey = dayCoverWatchKey(dayMoments: dayMoments)
 
         return ScrollViewReader { proxy in
@@ -452,8 +490,22 @@ struct AmbientTimelineView: View {
                         lastObservedSpeechEndedAt = Date()
                     }
                 }
-                .task(id: watchKey) {
+                .task(id: "\(watchKey)|\(page.day.timeIntervalSince1970)|\(docsReloadNonce)") {
+                    guard activity.isActive, page.day == selectedDay else {
+                        if !activity.isActive { activity.isDirty = true }
+                        return
+                    }
                     await syncAndEvolveDayCover(items: items, dayMoments: dayMoments)
+                }
+                .task(id: "\(watchKey)|\(docsGeneration)|\(docsReloadNonce)") {
+                    guard activity.isActive, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
+                    let day = selectedDay, calendar = calendar, info = rowInfo
+                    let fallback = await PageLoading.run {
+                        CoverArtDirector.fallbackBrief(for: Self.dayArtInput(
+                            selectedDay: day, calendar: calendar, rowInfo: info,
+                            dayMoments: dayMoments, previousBrief: nil))
+                    }
+                    if !Task.isCancelled { fallbackBrief = fallback }
                 }
                 .onChange(of: filter) { _, _ in pushWindowBackdrop() }
                 .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
@@ -461,7 +513,7 @@ struct AmbientTimelineView: View {
                 .onAppear { pushWindowBackdrop() }
 
                 AmbientHeaderHairline(
-                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: isActiveTab && !reduceMotion)
+                    isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
 
                 stream(items: items, proxy: proxy)
             }
@@ -506,7 +558,7 @@ struct AmbientTimelineView: View {
     private func shouldShowDaySleeve(dayMoments: [AmbientTimelineMoment]) -> Bool {
         guard filter == .all, !isSearching, store.config.ambientAlbumArtEnabled else { return false }
         guard !dayMoments.isEmpty else { return false }
-        return activeDayCoverImage != nil || LocalImageGenerator.isCached || store.ambientPreview?.coverImageURL != nil
+        return activeDayCoverImage != nil || store.imageModelAvailable || store.ambientPreview?.coverImageURL != nil
     }
 
     private func centerStack(
@@ -516,7 +568,8 @@ struct AmbientTimelineView: View {
         reserve: CGFloat
     ) -> some View {
         let showsSaved = filter == .saved
-        let fallbackGradient = dayFallbackGradient(items: items, dayMoments: dayMoments)
+        let fallbackGradient = fallbackBrief.map { CoverFallbackGradient.colors(forBrief: $0) }
+            ?? CoverFallbackGradient.colors(forMeetingTitle: "Ambient", id: LocalImageGenerator.dayKey(for: selectedDay))
         let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
         let dayLabel = AmbientFormat.monthDay.string(from: selectedDay)
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
@@ -552,7 +605,7 @@ struct AmbientTimelineView: View {
                                 image: activeDayCoverImage,
                                 fallbackColors: fallbackGradient,
                                 captionLine: activeDayCaptionLine.isEmpty
-                                    ? dayFallbackBrief(items: items, dayMoments: dayMoments).line
+                                    ? (fallbackBrief?.line ?? dayLabel)
                                     : activeDayCaptionLine,
                                 accentColor: dayAccent,
                                 suggestedSaveName: "yap-day-\(dayID).png",
@@ -560,7 +613,7 @@ struct AmbientTimelineView: View {
                                 activeVersion: dayCoverManifest?.activeVersion,
                                 versionDirectory: LocalImageGenerator.ambientCoversDirectory,
                                 isRegenerating: isGeneratingDayCover,
-                                canRegenerate: LocalImageGenerator.isCached && store.ambientPreview == nil,
+                                canRegenerate: store.imageModelAvailable && store.ambientPreview == nil,
                                 isLandscape: true,
                                 onSelectVersion: { entry in
                                     selectDayCoverVersion(entry, dayKey: dayID)
@@ -587,7 +640,7 @@ struct AmbientTimelineView: View {
                         dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
                     }
 
-                    Text(statsLine(AmbientTimelineStore.stats(for: items)))
+                    Text(statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -612,7 +665,7 @@ struct AmbientTimelineView: View {
                         }
                     }
                     .frame(height: 24)
-                    Text(showsSaved ? savedStatsLine : statsLine(AmbientTimelineStore.stats(for: items)))
+                    Text(showsSaved ? savedStatsLine : statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -649,21 +702,14 @@ struct AmbientTimelineView: View {
 
     // MARK: - Ambient Day Cover Evolution (Today Only, Debounced, Max 4 Versions, Midnight Freeze)
 
-    private func dayMomentsForCover(from items: [AmbientTimelineItem]) -> [AmbientTimelineMoment] {
-        items.compactMap {
-            if case .moment(let m) = $0 { return m }
-            return nil
-        }
-    }
-
     private func dayCoverWatchKey(dayMoments: [AmbientTimelineMoment]) -> String {
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let latestId = dayMoments.first?.id ?? "none"
         return "\(dayID)|\(dayMoments.count)|\(latestId)|\(snap.isCapturing)|\(snap.pendingSlicesCount)|\(store.config.ambientAlbumArtEnabled)"
     }
 
-    private func dayArtInput(
-        items: [AmbientTimelineItem],
+    nonisolated private static func dayArtInput(
+        selectedDay: Date, calendar: Calendar, rowInfo: [String: RowInfo],
         dayMoments: [AmbientTimelineMoment],
         previousBrief: CoverArtBrief?
     ) -> CoverArtInput {
@@ -679,7 +725,7 @@ struct AmbientTimelineView: View {
         let speakerSet = Set(dayMoments.flatMap(\.record.speakerNames))
         var moodCounts: [String: Double] = [:]
         for m in dayMoments {
-            if let doc = docs[m.id], let dom = AmbientTimelineStore.dominantExpressiveMood(in: doc.segments) {
+            if let dom = rowInfo[m.id]?.mood {
                 moodCounts[dom.label.lowercased(), default: 0] += 1
             }
         }
@@ -703,14 +749,6 @@ struct AmbientTimelineView: View {
             recent: RecentCoverHistory.shared.recent(),
             previousBrief: previousBrief
         )
-    }
-
-    private func dayFallbackBrief(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> CoverArtBrief {
-        CoverArtDirector.fallbackBrief(for: dayArtInput(items: items, dayMoments: dayMoments, previousBrief: nil))
-    }
-
-    private func dayFallbackGradient(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> (Color, Color) {
-        CoverFallbackGradient.colors(forBrief: dayFallbackBrief(items: items, dayMoments: dayMoments))
     }
 
     private static func ambientBackdrop(path: String?, palette: CoverColorPalette?, revision: Int) -> WindowCoverBackdrop? {
@@ -760,10 +798,12 @@ struct AmbientTimelineView: View {
     }
 
     @MainActor
-    private func applyDayCover(dayKey: String?, url: URL, caption: String, manifest: AmbientDayCoverManifest?) {
+    private func applyDayCover(dayKey: String?, url: URL, caption: String, manifest: AmbientDayCoverManifest?) async {
         let dur = reduceMotion ? 0.2 : 0.6
-        let loadedImage = LocalImageGenerator.loadCachedImage(at: url)
-        let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: url)
+        let asset = await PageLoading.run { CoverAsset.load(url) }
+        guard !Task.isCancelled, dayKey == LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) else { return }
+        let loadedImage = asset?.image
+        let loadedPalette = asset?.palette
         withAnimation(.easeInOut(duration: dur)) {
             activeDayCoverDayKey = dayKey
             activeDayCoverImage = loadedImage
@@ -778,14 +818,16 @@ struct AmbientTimelineView: View {
 
     @MainActor
     private func selectDayCoverVersion(_ entry: CoverVersionEntry, dayKey: String) {
-        var manifest = dayCoverManifest ?? AmbientDayCoverEvolution.loadManifest(
-            dayKey: dayKey,
-            todayKey: LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
-        )
+        guard var manifest = dayCoverManifest, manifest.dayKey == dayKey else { return }
         manifest.activeVersion = entry.version
-        AmbientDayCoverEvolution.saveManifest(manifest)
-        let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
-        applyDayCover(dayKey: dayKey, url: url, caption: entry.line, manifest: manifest)
+        dayCoverManifest = manifest
+        let updated = manifest
+        Task {
+            await PageLoading.run { AmbientDayCoverEvolution.saveManifest(updated) }
+            guard dayCoverManifest?.activeVersion == entry.version else { return }
+            let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
+            await applyDayCover(dayKey: dayKey, url: url, caption: entry.line, manifest: updated)
+        }
     }
 
     @MainActor
@@ -796,7 +838,7 @@ struct AmbientTimelineView: View {
                 pushWindowBackdrop()
                 return
             }
-            applyDayCover(
+            await applyDayCover(
                 dayKey: LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar),
                 url: previewURL,
                 caption: store.ambientPreview?.coverCaptionLine ?? "Cosplay pricing, regional accents and a plan for Indiranagar. Loud, warm, social.",
@@ -817,14 +859,16 @@ struct AmbientTimelineView: View {
 
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
-        var manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID)
+        var manifest = await PageLoading.run { AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID) }
+        guard !Task.isCancelled else { return }
 
-        if let current = manifest.currentEntry,
-           let url = Optional(LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(current.fileName)),
-           FileManager.default.fileExists(atPath: url.path)
+        let currentURL = manifest.currentEntry.map { LocalImageGenerator.ambientCoversDirectory.appendingPathComponent($0.fileName) }
+        let exists = await PageLoading.run { currentURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+        guard !Task.isCancelled else { return }
+        if let current = manifest.currentEntry, let url = currentURL, exists
         {
             if activeDayCoverDayKey != dayID || activeDayCoverPath != url.standardizedFileURL.path {
-                applyDayCover(dayKey: dayID, url: url, caption: current.line, manifest: manifest)
+                await applyDayCover(dayKey: dayID, url: url, caption: current.line, manifest: manifest)
             } else {
                 dayCoverManifest = manifest
             }
@@ -841,7 +885,7 @@ struct AmbientTimelineView: View {
             pushWindowBackdrop()
         }
 
-        guard LocalImageGenerator.isCached, !dayMoments.isEmpty else { return }
+        guard !Task.isCancelled, !dayMoments.isEmpty, await PageLoading.run({ LocalImageGenerator.isCached }), !Task.isCancelled else { return }
         let isToday = calendar.isDateInToday(selectedDay)
 
         // Past days freeze at local midnight (only show existing frozen cover, never auto-evolve).
@@ -881,7 +925,9 @@ struct AmbientTimelineView: View {
                 let sleepSecs = max(1.0, min(rem + 1.0, 60.0))
                 try? await Task.sleep(for: .seconds(sleepSecs))
                 // Reload manifest in case another trigger updated it while waiting.
-                manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: LocalImageGenerator.dayKey(for: Date(), calendar: calendar))
+                guard !Task.isCancelled else { return }
+                let today = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
+                manifest = await PageLoading.run { AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: today) }
             case .deferredSpeechActive, .deferredDictationActive, .deferredPendingSlices:
                 // Will re-trigger automatically when snap.isCapturing / pendingSlicesCount changes.
                 try? await Task.sleep(for: .seconds(15))
@@ -893,11 +939,12 @@ struct AmbientTimelineView: View {
 
     @MainActor
     private func regenerateDayCoverManually(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) {
-        guard !isGeneratingDayCover, LocalImageGenerator.isCached else { return }
+        guard !isGeneratingDayCover, store.imageModelAvailable else { return }
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
-        let manifest = AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID)
         Task {
+            let manifest = await PageLoading.run { AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID) }
+            guard LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID else { return }
             await runDayEvolutionStep(
                 manifest: manifest,
                 items: items,
@@ -920,11 +967,13 @@ struct AmbientTimelineView: View {
 
         var manifest = initialManifest
         let dayID = manifest.dayKey
-        let input = dayArtInput(
-            items: items,
-            dayMoments: dayMoments,
-            previousBrief: forceRegenerate ? nil : manifest.lastBrief
-        )
+        let day = selectedDay, calendar = calendar, info = rowInfo
+        let previous = forceRegenerate ? nil : manifest.lastBrief
+        let input = await PageLoading.run {
+            Self.dayArtInput(selectedDay: day, calendar: calendar, rowInfo: info,
+                             dayMoments: dayMoments, previousBrief: previous)
+        }
+        guard !Task.isCancelled else { return }
         let brief = await CoverArtDirector.direct(input: input)
         if Task.isCancelled { return }
 
@@ -936,7 +985,8 @@ struct AmbientTimelineView: View {
                 now: Date(),
                 in: &manifest
             )
-            AmbientDayCoverEvolution.saveManifest(manifest)
+            let updated = manifest
+            await PageLoading.run { AmbientDayCoverEvolution.saveManifest(updated) }
             if LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID {
                 dayCoverManifest = manifest
             }
@@ -963,7 +1013,7 @@ struct AmbientTimelineView: View {
             )
             if Task.isCancelled { return }
             let now = Date()
-            let palette = CoverColorPalette.loadOrExtract(forImageAt: destURL)
+            let palette = await PageLoading.run { CoverColorPalette.loadOrExtract(forImageAt: destURL) }
             let entry = CoverVersionEntry(
                 version: nextVersion,
                 fileName: destURL.lastPathComponent,
@@ -981,15 +1031,18 @@ struct AmbientTimelineView: View {
                 now: now,
                 in: &manifest
             )
-            AmbientDayCoverEvolution.saveManifest(manifest)
-            for oldName in pruned {
-                let oldURL = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(oldName)
-                try? FileManager.default.removeItem(at: oldURL)
-                try? FileManager.default.removeItem(at: CoverColorPalette.sidecarURL(for: oldURL))
-                try? FileManager.default.removeItem(at: CoverImageMetadata.sidecarURL(for: oldURL))
+            let updated = manifest
+            await PageLoading.run {
+                AmbientDayCoverEvolution.saveManifest(updated)
+                for oldName in pruned {
+                    let oldURL = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(oldName)
+                    try? FileManager.default.removeItem(at: oldURL)
+                    try? FileManager.default.removeItem(at: CoverColorPalette.sidecarURL(for: oldURL))
+                    try? FileManager.default.removeItem(at: CoverImageMetadata.sidecarURL(for: oldURL))
+                }
             }
             guard LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID else { return }
-            applyDayCover(dayKey: dayID, url: destURL, caption: brief.line, manifest: manifest)
+            await applyDayCover(dayKey: dayID, url: destURL, caption: brief.line, manifest: manifest)
         } catch {
             // Keep the old cover calmly on deferral/error; will retry on the next quiet tick.
         }
@@ -1015,14 +1068,8 @@ struct AmbientTimelineView: View {
         switch snap.phase {
         case .capturingEpisode:
             HStack(spacing: 7) {
-                AmbientCaret(animate: isActiveTab && !reduceMotion)
-                if isActiveTab && store.isMainWindowVisibleOnScreen {
-                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                        statusTitle("Capturing · \(elapsed(since: snap.capturingStartedAt, now: ctx.date))", monospacedDigits: true)
-                    }
-                } else {
-                    statusTitle("Capturing", monospacedDigits: true)
-                }
+                AmbientCaret(animate: !reduceMotion)
+                AmbientLiveCapturingTitle(capturingStartedAt: snap.capturingStartedAt)
                 if pending > 0 { statusDetail("transcribing \(pending)") }
             }
         case .pausedForManualMeeting:
@@ -1304,7 +1351,9 @@ struct AmbientTimelineView: View {
 
     @ViewBuilder
     private func stream(items: [AmbientTimelineItem], proxy: ScrollViewProxy) -> some View {
-        if isSearching {
+        if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if isSearching {
             let groups = searchGroups
             if groups.isEmpty {
                 emptyNote("No moments match “\(trimmedQuery)”.")
@@ -1430,6 +1479,7 @@ struct AmbientTimelineView: View {
         guard let unlocked = unlockedSession else { return }
         if player.sessionId == unlocked.sessionId { player.reset() }
         docs[unlocked.sessionId] = nil
+        rowInfo[unlocked.sessionId] = nil
         unlockedSession = nil
         docsGeneration &+= 1
     }
@@ -1443,15 +1493,18 @@ struct AmbientTimelineView: View {
         unlockErrorId = nil
         unlockErrorMessage = nil
         let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+        let cues = store.ambientCues
         let reason = "Unlock Ambient moment (\(AmbientFormat.time.string(from: m.start)))"
         Task.detached(priority: .userInitiated) {
             do {
                 let session = try AmbientVault.unlockSession(in: dir, reason: reason)
+                let info = Self.info(session.doc, start: m.start, cues: cues)
                 await MainActor.run {
                     guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
                     unlockRequest = nil
                     unlockedSession = session
                     docs[m.id] = session.doc
+                    rowInfo[m.id] = info
                     docsGeneration &+= 1
                     withAnimation(.snappy(duration: 0.22)) {
                         expandedId = m.id
@@ -1485,6 +1538,7 @@ struct AmbientTimelineView: View {
         if expandedId == m.id { expandedId = nil }
         if focus?.sessionId == m.id { focus = nil }
         docs[m.id] = nil
+        rowInfo[m.id] = nil
         Task.detached(priority: .userInitiated) {
             _ = try? AmbientVault.sealSession(in: dir, doc: existingDoc)
             await MainActor.run {
@@ -1499,7 +1553,7 @@ struct AmbientTimelineView: View {
         let expanded = expandedId == m.id && !isLocked
         let doc = isLocked ? nil : docs[m.id]
         let quotes = isLocked ? [] : (quotesBySession[m.id] ?? [])
-        let mood = doc.flatMap { AmbientTimelineStore.dominantExpressiveMood(in: $0.segments) }
+        let mood = isLocked ? nil : rowInfo[m.id]?.mood
         return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
             if m.record.isEncrypted {
                 Image(systemName: isLocked ? "lock.fill" : "lock.open.fill")
@@ -1681,12 +1735,12 @@ struct AmbientTimelineView: View {
     /// guesses are dotted-underlined and open the naming popover.
     private func metaLine(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment]) -> some View {
         let font = Font.system(size: 10, design: .monospaced)
-        let speakers = doc.map(AmbientSpeakerInfo.list(for:)) ?? []
+        let speakers = doc == nil ? [] : (rowInfo[m.id]?.speakers ?? [])
         let summary = AmbientSpeakerSummary.plan(speakers)
         let shown = summary.shown
         let fallbackNames = doc == nil ? m.record.speakerNames.filter { !VibeAnalytics.isUnlabeledSpeakerName($0) } : []
         let quoteCount = max(quotes.count, m.record.momentCount)
-        let glyphs = doc.map { soundGlyphs(for: $0, moment: m) } ?? []
+        let glyphs = doc == nil ? [] : (rowInfo[m.id]?.glyphs ?? [])
         let directory = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
         return HStack(alignment: .firstTextBaseline, spacing: 0) {
             Text(AmbientFormat.duration(m.durationSeconds))
@@ -1720,7 +1774,7 @@ struct AmbientTimelineView: View {
             } else {
                 Text(" · \(m.record.wordCount) words")
             }
-            if let mutedSuffix = Self.mutedPeersMetaSuffix(for: doc) {
+            if doc != nil, let mutedSuffix = rowInfo[m.id]?.muted {
                 Text(" · \(mutedSuffix)")
             }
             if !glyphs.isEmpty {
@@ -1742,7 +1796,7 @@ struct AmbientTimelineView: View {
     }
 
     /// Quiet meta-line suffix when one or more nearby peers self-muted during this moment.
-    private static func mutedPeersMetaSuffix(for doc: MeetingTranscriptDocument?) -> String? {
+    nonisolated private static func mutedPeersMetaSuffix(for doc: MeetingTranscriptDocument?) -> String? {
         guard let doc else { return nil }
         var seen = Set<String>()
         var names: [String] = []
@@ -1757,9 +1811,9 @@ struct AmbientTimelineView: View {
     }
 
     /// Up to three distinct sounds heard in the moment, longest-running first.
-    private func soundGlyphs(for doc: MeetingTranscriptDocument, moment: AmbientTimelineMoment) -> [(symbol: String, label: String)] {
+    nonisolated private static func soundGlyphs(for doc: MeetingTranscriptDocument, start: Date, cues: [AmbientTimelineCue]) -> [(symbol: String, label: String)] {
         guard !doc.soundEvents.isEmpty else { return [] }
-        let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: store.ambientCues)
+        let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: start, cues: cues)
         var weight: [String: Double] = [:]
         var label: [String: String] = [:]
         for run in runs {
@@ -1914,7 +1968,7 @@ struct AmbientTimelineView: View {
             player.playClipDecrypted(
                 id: c.id,
                 sessionId: moment.id,
-                audioData: unlocked.decryptAudioData(),
+                audioData: { unlocked.decryptAudioData() },
                 waveform: unlocked.waveform,
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? "",
@@ -2079,65 +2133,95 @@ struct AmbientTimelineView: View {
         if expandedId == m.id { expandedId = nil }
         if focus?.sessionId == m.id { focus = nil }
         docs[m.id] = nil
+        rowInfo[m.id] = nil
         savedItems.removeAll { $0.id == m.id }
+        quotesBySession[m.id] = nil
+        loadedRevision = nil
         store.onForgetAmbientMoment?(m.id)
     }
 
-    /// Loads transcripts for the visible moments and the cross-day saved items (the same listing
-    /// `AppStore.ambientSavedItems()` returns), plus playable audio availability for cue rows,
-    /// off the main thread.
+    /// Derived once per document so timeline redraws never scan turns for each visible row.
+    nonisolated private static func info(_ doc: MeetingTranscriptDocument, start: Date, cues: [AmbientTimelineCue]) -> RowInfo {
+        RowInfo(speakers: AmbientSpeakerInfo.list(for: doc),
+                mood: AmbientTimelineStore.dominantExpressiveMood(in: doc.segments),
+                glyphs: soundGlyphs(for: doc, start: start, cues: cues), muted: mutedPeersMetaSuffix(for: doc))
+    }
+
     private func loadDocs() async {
-        if let preview = store.ambientPreview {
-            docs = preview.docs
-            savedItems = preview.savedItems
-            sessionsWithAudio = Set(preview.docs.keys)
-            return
-        }
-        var wantedById: [String: String] = [:]
-        for m in visibleMoments where !m.record.isEncrypted {
-            wantedById[m.id] = m.record.directoryPath
-        }
-        if let m = focusedMoment, !m.record.isEncrypted {
-            wantedById[m.id] = m.record.directoryPath
-        }
-        let visibleCues: [AmbientTimelineCue] = isSearching
-            ? searchGroups.flatMap(\.items).compactMap { if case .cue(let c) = $0 { return c } else { return nil } }
-            : dayItems.compactMap { if case .cue(let c) = $0 { return c } else { return nil } }
-        let moments = allMoments
-        for cue in visibleCues {
-            if let m = AmbientCueClip.matchingMoment(for: cue, in: moments), !m.record.isEncrypted {
-                wantedById[m.id] = m.record.directoryPath
+        let sessions = store.meetingSessions, loops = store.openLoops, cues = store.ambientCues
+        let day = selectedDay, calendar = calendar, query = isSearching ? trimmedQuery : ""
+        let saved = filter == .saved
+        let revision = "\(store.timelineRevision)|\(store.meetingsRevision)"
+        let previous = page.revision == revision ? page : nil
+        let next = await PageLoading.run {
+            let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
+            var days = Set(previous?.days ?? AmbientTimelineStore.activeDays(moments: moments, cues: cues, calendar: calendar))
+            days.insert(calendar.startOfDay(for: Date()))
+            days.insert(day)
+            let items = AmbientTimelineStore.dayItems(for: day, moments: moments, cues: cues, meetings: sessions, calendar: calendar)
+            let dayMoments = items.compactMap { item -> AmbientTimelineMoment? in
+                if case .moment(let m) = item { return m }
+                return nil
             }
-        }
-        let wanted = wantedById.map { ($0.key, $0.value) }
-        let sessions = store.meetingSessions
-        let loaded = await Task.detached(priority: .utility) {
-            () -> (docs: [String: MeetingTranscriptDocument], missing: Set<String>, audio: Set<String>, saved: [AmbientSavedItem]) in
-            var out: [String: MeetingTranscriptDocument] = [:]
-            var missing: Set<String> = []
-            var audio: Set<String> = []
-            for (id, path) in wanted {
-                let dir = URL(fileURLWithPath: path, isDirectory: true)
-                if let doc = MeetingStore.loadTranscript(in: dir) {
-                    out[id] = doc
-                } else {
-                    missing.insert(id)
-                }
-                if AmbientCueClip.hasPlayableAudio(in: dir) {
-                    audio.insert(id)
-                }
+            let count = previous?.savedCount ?? moments.reduce(0) {
+                $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount
             }
-            return (out, missing, audio, AmbientTimelineStore.savedItems(from: sessions))
-        }.value
+            return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
+                                search: Self.search(query, moments: moments, cues: cues, calendar: calendar),
+                                query: query, stats: AmbientTimelineStore.stats(for: items),
+                                dayMoments: dayMoments, savedCount: count, revision: revision)
+        }
         guard !Task.isCancelled else { return }
-        // The stream and focused reader share this cache. Replace the requested
-        // documents atomically, retaining only an explicitly unlocked session.
-        var refreshed = loaded.docs
-        if let unlockedSession { refreshed[unlockedSession.sessionId] = unlockedSession.doc }
-        docs = refreshed
-        missingDocs = loaded.missing
-        sessionsWithAudio = loaded.audio
-        savedItems = loaded.saved
+        page = next
+        let selectedID = focus?.sessionId ?? expandedId
+        let previewDocs = store.ambientPreview?.docs
+        let previewSaved = store.ambientPreview?.savedItems ?? (loadedRevision == revision ? savedItems : nil)
+        let loaded = await PageLoading.run {
+            let items = query.isEmpty ? next.items : next.search.flatMap(\.items)
+            var wanted = items.compactMap { item -> AmbientTimelineMoment? in
+                if case .moment(let m) = item { return m }
+                return nil
+            }
+            if !query.isEmpty { wanted = Self.searchDocuments(wanted, expandedID: selectedID) }
+            else if saved { wanted = next.moments.filter(\.record.isAudioProtected) }
+            for case .cue(let cue) in items {
+                if let m = AmbientCueClip.matchingMoment(for: cue, in: next.moments) { wanted.append(m) }
+            }
+            var docs = previewDocs ?? [:]
+            var info: [String: RowInfo] = [:]
+            var missing = Set<String>(), audio = Set(docs.keys), seen = Set<String>()
+            for m in wanted where !m.record.isEncrypted && seen.insert(m.id).inserted {
+                if Task.isCancelled { break }
+                if previewDocs == nil {
+                    let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+                    docs[m.id] = MeetingStore.loadTranscript(in: dir)
+                    if AmbientCueClip.hasPlayableAudio(in: dir) { audio.insert(m.id) }
+                }
+                if let doc = docs[m.id] { info[m.id] = Self.info(doc, start: m.start, cues: cues) }
+                else { missing.insert(m.id) }
+            }
+            let shelf = previewSaved ?? (Task.isCancelled ? [] : AmbientTimelineStore.savedItems(from: sessions))
+            let quotes = Dictionary(shelf.map { ($0.id, $0.moments) }, uniquingKeysWith: { a, _ in a })
+            return (docs, info, missing, audio, shelf, quotes)
+        }
+        guard !Task.isCancelled else { return }
+        // Replace the previous day's documents. Retain only a live unlock or explicit off-page jump.
+        var (nextDocs, info, _, _, _, _) = loaded
+        if let id = unlockedSession?.sessionId {
+            nextDocs[id] = docs[id]
+            info[id] = rowInfo[id]
+        }
+        if let id = focus?.sessionId ?? expandedId, nextDocs[id] == nil, !loaded.2.contains(id),
+           next.moments.contains(where: { $0.id == id && !$0.record.isEncrypted }) {
+            nextDocs[id] = docs[id]
+        }
+        docs = nextDocs
+        rowInfo = info
+        missingDocs = loaded.2
+        sessionsWithAudio = loaded.3
+        loadedRevision = revision
+        savedItems = loaded.4
+        quotesBySession = loaded.5
         docsGeneration &+= 1
     }
 
@@ -2201,5 +2285,28 @@ struct AmbientTimelineView: View {
     private func elapsed(since start: Date?, now: Date) -> String {
         guard let start else { return "0:00" }
         return AmbientFormat.clock(now.timeIntervalSince(start))
+    }
+}
+
+private struct AmbientLiveCapturingTitle: View {
+    let capturingStartedAt: Date?
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            if isActiveTab && windowOnScreen {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let clock = capturingStartedAt.map { AmbientFormat.clock(ctx.date.timeIntervalSince($0)) } ?? "0:00"
+                    Text("Capturing · \(clock)")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .layoutPriority(1)
+                }
+            } else {
+                Text("Capturing")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+            }
+        }
     }
 }

@@ -44,9 +44,13 @@ enum BlurredCoverBackdropCache {
         let path = url.standardizedFileURL.path
         let attrs = try? fileManager.attributesOfItem(atPath: path)
         let mtime = ((attrs?[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
-        let mtimeMs = Int64((mtime * 1000.0).rounded())
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(path)@\(mtimeMs)#\(fileSize)"
+        return "\(path)@\(mtime.bitPattern)-\(inode)#\(fileSize)"
+    }
+
+    static func cached(_ key: String, style: BackdropBlurStyle, isDark: Bool) -> NSImage? {
+        cache.object(forKey: (style == .uniform ? key : "\(key)|\(style.rawValue)|\(isDark ? "d" : "l")") as NSString)
     }
 
     static func blurredBackdrop(
@@ -439,25 +443,7 @@ struct AppleMusicCoverBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var blurredImage: NSImage? {
-        let isDark = scheme == .dark
-        if let imagePath {
-            return BlurredCoverBackdropCache.blurredBackdrop(
-                forFileAt: URL(fileURLWithPath: imagePath),
-                style: blurStyle,
-                isDark: isDark
-            )
-        }
-        if let image {
-            return BlurredCoverBackdropCache.blurredBackdrop(
-                for: image,
-                cacheKey: "mem-\(ObjectIdentifier(image))-\(revision)",
-                style: blurStyle,
-                isDark: isDark
-            )
-        }
-        return nil
-    }
+    @State private var rendered: (key: String, image: NSImage)?
 
     var body: some View {
         let isDark = scheme == .dark
@@ -475,6 +461,15 @@ struct AppleMusicCoverBackdrop: View {
         let crossfadeDuration = reduceMotion ? 0.2 : 0.65
         let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? (fallbackColors != nil ? "fallback" : "none"))|\(revision)|\(blurStyle.rawValue)"
 
+        let url = imagePath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+        let baseKey = url.flatMap { LocalImageGenerator.imageStamp(at: $0) }
+            ?? image.map { "mem-\(ObjectIdentifier($0))-\(revision)" }
+        let request = "\(transitionKey)|\(isDark)|\(baseKey ?? "")"
+        let blurredImage = rendered?.key == request ? rendered?.image : baseKey.flatMap {
+            BlurredCoverBackdropCache.cached($0, style: blurStyle, isDark: isDark)
+        }
+        let wash = palette ?? url.flatMap { CoverColorPalette.memoryPalette(at: $0) }
+
         ZStack {
             if let blurred = blurredImage {
                 Color.clear
@@ -488,7 +483,7 @@ struct AppleMusicCoverBackdrop: View {
                             .id(transitionKey)
                             .transition(.opacity)
                     }
-            } else if let palette {
+            } else if let palette = wash {
                 // Smooth fallback atmosphere when only palette is resolved (before cover PNG decodes).
                 let top = palette.clampedWashRGB(palette.dominant, isDark: isDark).swiftUIColor
                 let mid = palette.clampedWashRGB(palette.accent, isDark: isDark).swiftUIColor
@@ -530,7 +525,7 @@ struct AppleMusicCoverBackdrop: View {
             }
 
             // Scrim preserving chrome/text legibility across top nav bar + header.
-            if blurredImage != nil || palette != nil || fallbackColors != nil {
+            if blurredImage != nil || wash != nil || fallbackColors != nil {
                 if blurStyle != .uniform {
                     // Dimmed progressive-blur veil: subtle top veil so traffic lights, nav tabs & action icons
                     // pop effortlessly, clean open middle crown, calm blend into window surface at bottom.
@@ -621,6 +616,23 @@ struct AppleMusicCoverBackdrop: View {
             )
         )
         .animation(.easeInOut(duration: crossfadeDuration), value: transitionKey)
+        .task(id: request) {
+            guard blurredImage == nil else { return }
+            let source = image.map { CoverAsset(image: $0, palette: nil) }
+            let style = blurStyle
+            let result = await PageLoading.run { () -> CoverAsset? in
+                guard !Task.isCancelled else { return nil }
+                let output: NSImage?
+                if let url {
+                    output = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: url, style: style, isDark: isDark)
+                } else if let source, let baseKey {
+                    output = BlurredCoverBackdropCache.blurredBackdrop(for: source.image, cacheKey: baseKey, style: style, isDark: isDark)
+                } else { return nil }
+                return output.map { CoverAsset(image: $0, palette: nil) }
+            }
+            guard !Task.isCancelled, let result else { return }
+            withAnimation(.easeInOut(duration: crossfadeDuration)) { rendered = (request, result.image) }
+        }
         .allowsHitTesting(false)
     }
 }
@@ -703,8 +715,6 @@ struct FramelessAlbumSleeve: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -715,87 +725,89 @@ struct FramelessAlbumSleeve: View {
         let dominantColor = palette?.dominant.swiftUIColor ?? fallbackColors.0
         let secondaryColor = palette?.accent.swiftUIColor ?? fallbackColors.1
         let accentColor = thirdFallbackColor ?? fallbackColors.1
-        let shouldAnimateFluid = WindowAnimationGate.shouldAnimate(
-            isActiveTab: isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
 
         ZStack(alignment: .bottomTrailing) {
             // 1. Rich dark-grounded fallback gradient (or 20 Hz liquid-mesh painting animation while generating).
             if isGenerating && image == nil {
-                if !shouldAnimateFluid {
-                    ZStack {
-                        LinearGradient(
-                            colors: [fallbackColors.0, fallbackColors.1],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        RadialGradient(
-                            colors: [accentColor.opacity(0.62), Color.clear],
-                            center: UnitPoint(x: 0.72, y: 0.28),
-                            startRadius: 2,
-                            endRadius: size * 0.85
-                        )
-                    }
-                } else {
-                    // Strictly mounted only while generating with no image, key window, active tab -> 0% idle CPU/GPU.
-                    TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateFluid)) { context in
-                        let t = context.date.timeIntervalSinceReferenceDate
-                        // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
-                        let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)
-                        let y1 = 0.5 + 0.28 * cos(t * 0.23 + 0.9)
-                        let x2 = 0.5 + 0.32 * cos(t * 0.21 + 2.1)
-                        let y2 = 0.5 + 0.30 * sin(t * 0.27 + 1.4)
-                        let x3 = 0.5 + 0.26 * sin(t * 0.19 - 1.2)
-                        let y3 = 0.5 + 0.26 * cos(t * 0.24 + 0.5)
-                        let x4 = 0.5 + 0.22 * cos(t * 0.17 + 3.4)
-                        let y4 = 0.5 + 0.24 * sin(t * 0.22 - 0.8)
-
-                        // Subtle breathing luminance & organic scale modulation.
-                        let breathe = 0.86 + 0.14 * (0.5 + 0.5 * sin(t * 0.48))
-                        let glowScale = 0.94 + 0.10 * (0.5 + 0.5 * sin(t * 0.36 + 1.2))
-                        let blurRadius = max(10, size * 0.24)
-
+                TabVisibilityReader { isActiveTab, windowOnScreen in
+                    let shouldAnimateFluid = WindowAnimationGate.shouldAnimate(
+                        isActiveTab: isActiveTab,
+                        isWindowOnScreen: windowOnScreen,
+                        isWindowKey: activeState == .key,
+                        reduceMotion: reduceMotion
+                    )
+                    if !shouldAnimateFluid {
                         ZStack {
-                            // Solid full-bleed deep ground behind the blurred fluid layer so edges never fade out.
                             LinearGradient(
-                                colors: [fallbackColors.0, fallbackColors.0.opacity(0.88), fallbackColors.1.opacity(0.55)],
+                                colors: [fallbackColors.0, fallbackColors.1],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
+                            RadialGradient(
+                                colors: [accentColor.opacity(0.62), Color.clear],
+                                center: UnitPoint(x: 0.72, y: 0.28),
+                                startRadius: 2,
+                                endRadius: size * 0.85
+                            )
+                        }
+                    } else {
+                        // Strictly mounted only while generating with no image, key window, active tab -> 0% idle CPU/GPU.
+                        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateFluid)) { context in
+                            let t = context.date.timeIntervalSinceReferenceDate
+                            // Slow organic Lissajous orbits with incommensurate ratios for continuous serene drift.
+                            let x1 = 0.5 + 0.30 * sin(t * 0.29) * cos(t * 0.13 + 0.4)
+                            let y1 = 0.5 + 0.28 * cos(t * 0.23 + 0.9)
+                            let x2 = 0.5 + 0.32 * cos(t * 0.21 + 2.1)
+                            let y2 = 0.5 + 0.30 * sin(t * 0.27 + 1.4)
+                            let x3 = 0.5 + 0.26 * sin(t * 0.19 - 1.2)
+                            let y3 = 0.5 + 0.26 * cos(t * 0.24 + 0.5)
+                            let x4 = 0.5 + 0.22 * cos(t * 0.17 + 3.4)
+                            let y4 = 0.5 + 0.24 * sin(t * 0.22 - 0.8)
 
-                            // Multi-layer diffused liquid color pools melting seamlessly inside the clipped sleeve.
+                            // Subtle breathing luminance & organic scale modulation.
+                            let breathe = 0.86 + 0.14 * (0.5 + 0.5 * sin(t * 0.48))
+                            let glowScale = 0.94 + 0.10 * (0.5 + 0.5 * sin(t * 0.36 + 1.2))
+                            let blurRadius = max(10, size * 0.24)
+
                             ZStack {
-                                RadialGradient(
-                                    colors: [fallbackColors.1.opacity(0.92 * breathe), fallbackColors.1.opacity(0.35), Color.clear],
-                                    center: UnitPoint(x: x1, y: y1),
-                                    startRadius: 0,
-                                    endRadius: size * 0.88 * glowScale
+                                // Solid full-bleed deep ground behind the blurred fluid layer so edges never fade out.
+                                LinearGradient(
+                                    colors: [fallbackColors.0, fallbackColors.0.opacity(0.88), fallbackColors.1.opacity(0.55)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
                                 )
-                                RadialGradient(
-                                    colors: [accentColor.opacity(0.86 * breathe), accentColor.opacity(0.30), Color.clear],
-                                    center: UnitPoint(x: x2, y: y2),
-                                    startRadius: 0,
-                                    endRadius: size * 0.82
-                                )
-                                RadialGradient(
-                                    colors: [dominantColor.opacity(0.74), Color.clear],
-                                    center: UnitPoint(x: x3, y: y3),
-                                    startRadius: 0,
-                                    endRadius: size * 0.76
-                                )
-                                RadialGradient(
-                                    colors: [Color.white.opacity(0.22 * breathe), accentColor.opacity(0.14), Color.clear],
-                                    center: UnitPoint(x: x4, y: y4),
-                                    startRadius: 0,
-                                    endRadius: size * 0.58 * glowScale
-                                )
+
+                                // Multi-layer diffused liquid color pools melting seamlessly inside the clipped sleeve.
+                                ZStack {
+                                    RadialGradient(
+                                        colors: [fallbackColors.1.opacity(0.92 * breathe), fallbackColors.1.opacity(0.35), Color.clear],
+                                        center: UnitPoint(x: x1, y: y1),
+                                        startRadius: 0,
+                                        endRadius: size * 0.88 * glowScale
+                                    )
+                                    RadialGradient(
+                                        colors: [accentColor.opacity(0.86 * breathe), accentColor.opacity(0.30), Color.clear],
+                                        center: UnitPoint(x: x2, y: y2),
+                                        startRadius: 0,
+                                        endRadius: size * 0.82
+                                    )
+                                    RadialGradient(
+                                        colors: [dominantColor.opacity(0.74), Color.clear],
+                                        center: UnitPoint(x: x3, y: y3),
+                                        startRadius: 0,
+                                        endRadius: size * 0.76
+                                    )
+                                    RadialGradient(
+                                        colors: [Color.white.opacity(0.22 * breathe), accentColor.opacity(0.14), Color.clear],
+                                        center: UnitPoint(x: x4, y: y4),
+                                        startRadius: 0,
+                                        endRadius: size * 0.58 * glowScale
+                                    )
+                                }
+                                .scaleEffect(1.22)
+                                .blur(radius: blurRadius)
+                                .drawingGroup()
                             }
-                            .scaleEffect(1.22)
-                            .blur(radius: blurRadius)
-                            .drawingGroup()
                         }
                     }
                 }
@@ -845,7 +857,7 @@ struct FramelessAlbumSleeve: View {
             .allowsHitTesting(false)
 
             // 4. Optional hover-to-regenerate button (Meeting Detail).
-            if showHoverRegenerate && isHovered && !isGenerating && LocalImageGenerator.isCached, let onRegenerate {
+            if showHoverRegenerate && isHovered && !isGenerating, let onRegenerate {
                 Button(action: onRegenerate) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))
@@ -985,6 +997,7 @@ struct FramelessAlbumSleeve: View {
 /// - Optional last-4 version strip (`34×34` thumbs, active ring, version/time label)
 /// - `Regenerate` and `Save image…` actions.
 struct CoverArtPopover: View {
+    @State private var loadedThumbs: [URL: NSImage] = [:]
     let image: NSImage?
     let fallbackColors: (Color, Color)
     let captionLine: String
@@ -1001,7 +1014,7 @@ struct CoverArtPopover: View {
     var onStepAesthetic: ((Int) -> Void)? = nil
     var isRegenerating: Bool = false
     var showRegenerateButton: Bool = true
-    var canRegenerate: Bool = LocalImageGenerator.isCached
+    var canRegenerate: Bool = false
     /// When `true` (Home, Ambient, Voice Vibes `768×384`), renders a sleek `2:1` landscape preview card (`276×138`) instead of a square.
     var isLandscape: Bool = false
     var onSelectVersion: ((CoverVersionEntry) -> Void)? = nil
@@ -1073,12 +1086,12 @@ struct CoverArtPopover: View {
                     ForEach(displayedVersions) { entry in
                         let isCur = entry.version == current?.version
                         let thumbURL = dir.appendingPathComponent(entry.fileName)
-                        let thumbImg = LocalImageGenerator.loadCachedImage(at: thumbURL)
+                        let thumbImg = LocalImageGenerator.memoryImage(at: thumbURL)
                         Button {
                             onSelectVersion?(entry)
                         } label: {
                             Group {
-                                if let thumbImg {
+                                if let thumbImg = loadedThumbs[thumbURL] ?? thumbImg {
                                     Image(nsImage: thumbImg)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
@@ -1099,6 +1112,11 @@ struct CoverArtPopover: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .task(id: thumbURL) {
+                            guard thumbImg == nil else { return }
+                            let asset = await PageLoading.run { CoverAsset.load(thumbURL) }
+                            if !Task.isCancelled { loadedThumbs[thumbURL] = asset?.image }
+                        }
                         .help("Version \(entry.version) · \(entry.momentCount) \(versionCountUnit) · \(Self.timeFormatter.string(from: entry.updatedAt))")
                     }
 
@@ -1329,6 +1347,17 @@ struct ResolvedMeetingCover {
 /// Pure, unit-testable resolver guaranteeing that in-memory `activeMeetingCover*` state for Meeting A
 /// can NEVER bleed onto Meeting B when switching meetings, during deferral, or while generating.
 enum MeetingCoverStateResolver {
+    /// SwiftUI may ask on every hover/playhead change. Disk validation belongs to the detail task.
+    static func memory(
+        forMeetingId id: String, active: MeetingCoverActiveState, albumArtEnabled: Bool,
+        previewCoverURL: URL?, diskCoverURL: URL?
+    ) -> ResolvedMeetingCover {
+        resolve(forMeetingId: id, active: active, albumArtEnabled: albumArtEnabled,
+                previewCoverURL: previewCoverURL, diskCoverURL: diskCoverURL,
+                loadImage: LocalImageGenerator.memoryImage, loadPalette: CoverColorPalette.memoryPalette,
+                loadCaption: { _ in nil }, fileExists: { LocalImageGenerator.memoryImage(at: $0) != nil })
+    }
+
     static func resolve(
         forMeetingId meetingId: String,
         active: MeetingCoverActiveState,
@@ -1428,11 +1457,10 @@ final class MeetingListCoverPrefetchQueue: ObservableObject {
                 && !LocalImageGenerator.isDictationHotkeyCurrentlyHeld
                 && LocalImageGenerator.secondsSinceLastDictationHotkey() >= AmbientDayCoverEvolution.dictationHotkeyCooldownSeconds
         },
+        // The row task already checked the file on a worker. A generated cover warms memory.
         coverExistsOnDisk: @escaping (MeetingCoverPrefetchItem) -> Bool = { item in
-            let url = LocalImageGenerator.meetingCoverURL(
-                meetingDirectory: URL(fileURLWithPath: item.directoryPath, isDirectory: true)
-            )
-            return FileManager.default.fileExists(atPath: url.path)
+            LocalImageGenerator.memoryImage(at: LocalImageGenerator.meetingCoverURL(
+                meetingDirectory: URL(fileURLWithPath: item.directoryPath, isDirectory: true))) != nil
         },
         renderCover: @escaping (MeetingCoverPrefetchItem) async throws -> Void = { item in
             try await MeetingListCoverPrefetchQueue.defaultRender(item)
@@ -1561,7 +1589,7 @@ final class MeetingListCoverPrefetchQueue: ObservableObject {
         }
     }
 
-    private static func defaultRender(_ item: MeetingCoverPrefetchItem) async throws {
+    nonisolated private static func defaultRender(_ item: MeetingCoverPrefetchItem) async throws {
         let dir = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
         let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
         let iso = ISO8601DateFormatter()

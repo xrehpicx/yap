@@ -54,7 +54,7 @@ enum HomeStatsStyle: String, Codable, CaseIterable, Identifiable {
 
 // MARK: - Shared data
 
-/// Everything the header styles draw, worked out once per redraw from what `AppStore` already holds.
+/// Immutable inputs for the Home header. Rebuild only when the minute or source data changes.
 struct HomeStatsData {
     struct Dictation: Identifiable {
         let id: String
@@ -137,8 +137,8 @@ struct HomeStatsData {
         CGFloat(min(1, max(0, (minute - startMinute) / span)))
     }
 
-    init(store: AppStore, now: Date = Date(), calendar: Calendar = .current) {
-        let stats = store.stats
+    init(stats: DictationStats, days: [HistoryDay], sessions: [MeetingSessionRecord],
+         now: Date = Date(), calendar: Calendar = .current) {
         title = stats.title
         dictationCount = stats.dictations
         words = stats.words
@@ -148,21 +148,21 @@ struct HomeStatsData {
         nowMinute = now.timeIntervalSince(dayStart) / 60
 
         // `historyDays` already carries parsed dates, so nothing is re-parsed on redraw.
-        let todayItems = store.historyDays.first { $0.title == "Today" }?.items ?? []
+        let todayItems = days.first { $0.title == "Today" }?.items ?? []
         dictations = todayItems.compactMap { item in
             guard let date = item.date, calendar.isDate(date, inSameDayAs: now) else { return nil }
             return Dictation(
                 id: item.id,
                 minute: date.timeIntervalSince(dayStart) / 60,
-                words: item.entry.text.split(whereSeparator: \.isWhitespace).count)
+                words: item.wordCount)
         }
         .sorted { $0.minute < $1.minute }
 
         // Items are newest first; keep the latest timings and draw them oldest to newest.
-        let latest = store.historyDays.lazy.flatMap(\.items).prefix(Self.latencyWindow).compactMap(\.entry.transcribeMs)
+        let latest = days.lazy.flatMap(\.items).prefix(Self.latencyWindow).compactMap(\.entry.transcribeMs)
         recentLatencies = Array(latest).reversed()
 
-        meetings = store.meetingSessions.formalMeetings.compactMap { session in
+        meetings = sessions.formalMeetings.compactMap { session in
             guard let date = session.createdDate, calendar.isDate(date, inSameDayAs: now) else { return nil }
             let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
             return Meeting(
@@ -298,21 +298,16 @@ struct HomeStatsHeader: View {
     var isActiveTab: Bool = true
     let onSelectMeeting: (String) -> Void
 
-    var body: some View {
-        if isActiveTab && store.isMainWindowVisibleOnScreen {
-            // Ticks once a minute while Home is visible on screen so the "now" caret walks along the day.
-            TimelineView(.everyMinute) { context in
-                content(at: context.date)
-            }
-        } else {
-            // Static snapshot when Home is hidden or window occluded -> 0% idle timer wakeups.
-            content(at: Date())
-        }
-    }
+    @State private var prepared: HomeStatsData?
+    @State private var minuteBucket: Int = Int(Date().timeIntervalSince1970 / 60)
+    @State private var refreshNonce = 0
+    @State private var activity = TabActivityState()
 
-    private func content(at date: Date) -> some View {
-        let data = HomeStatsData(store: store, now: date)
-        return Group {
+    var body: some View {
+        let now = Date(timeIntervalSince1970: TimeInterval(minuteBucket * 60))
+        let key = "\(minuteBucket)|\(store.historyRevision)|\(store.timelineRevision)|\(refreshNonce)"
+        let data = prepared ?? HomeStatsData(stats: store.stats, days: [], sessions: [], now: now)
+        Group {
             switch style {
             case .timeline: StatsTimeline(data: data, onSelectMeeting: onSelectMeeting)
             case .figures: StatsFigures(data: data, onSelectMeeting: onSelectMeeting)
@@ -329,6 +324,68 @@ struct HomeStatsHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(data.accessibilitySummary)
+        .background {
+            HomeStatsMinuteTicker(
+                minuteBucket: $minuteBucket,
+                activity: activity,
+                onActivateDirty: { refreshNonce &+= 1 }
+            )
+        }
+        .task(id: key) {
+            guard activity.isActive else {
+                activity.isDirty = true
+                return
+            }
+            activity.isDirty = false
+            let stats = store.stats, days = store.historyDays, sessions = store.meetingSessions
+            let sampleDate = Date()
+            let snapshot = await PageLoading.run {
+                HomeStatsData(stats: stats, days: days, sessions: sessions, now: sampleDate)
+            }
+            if !Task.isCancelled { prepared = snapshot }
+        }
+    }
+}
+
+/// Zero-size minute ticker mounted only while Home is active and on screen (0% idle wakeups when
+/// hidden or occluded) so `HomeStatsHeader` keeps its structural identity across tab switches.
+private struct HomeStatsMinuteTicker: View {
+    @Binding var minuteBucket: Int
+    let activity: TabActivityState
+    let onActivateDirty: () -> Void
+
+    var body: some View {
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            Group {
+                if isActiveTab && windowOnScreen {
+                    TimelineView(.everyMinute) { context in
+                        let bucket = Int(context.date.timeIntervalSince1970 / 60)
+                        Color.clear
+                            .frame(width: 0, height: 0)
+                            .onChange(of: bucket) { _, next in
+                                if minuteBucket != next { minuteBucket = next }
+                            }
+                    }
+                } else {
+                    Color.clear.frame(width: 0, height: 0)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear {
+                activity.isActive = isActiveTab
+            }
+            .onChange(of: isActiveTab) { _, active in
+                activity.isActive = active
+                guard active else { return }
+                let nowBucket = Int(Date().timeIntervalSince1970 / 60)
+                if minuteBucket != nowBucket {
+                    minuteBucket = nowBucket
+                } else if activity.isDirty {
+                    onActivateDirty()
+                }
+            }
+        }
     }
 }
 
@@ -1991,29 +2048,26 @@ struct StatsCaret: View {
     var blinks = true
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
 
-    private var shouldBlink: Bool {
-        blinks && WindowAnimationGate.shouldAnimate(
-            isActiveTab: isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        Capsule()
-            .fill(Palette.accent)
-            .frame(width: width, height: height)
-            .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
-            .frame(width: width, height: height)
-            .accessibilityHidden(true)
-            .onAppear { syncAnimation(active: shouldBlink) }
-            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            let shouldBlink = blinks && WindowAnimationGate.shouldAnimate(
+                isActiveTab: isActiveTab,
+                isWindowOnScreen: windowOnScreen,
+                isWindowKey: activeState == .key,
+                reduceMotion: reduceMotion
+            )
+            Capsule()
+                .fill(Palette.accent)
+                .frame(width: width, height: height)
+                .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
+                .frame(width: width, height: height)
+                .accessibilityHidden(true)
+                .onAppear { syncAnimation(active: shouldBlink) }
+                .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+                .onDisappear { syncAnimation(active: false) }
+        }
     }
 
     private func syncAnimation(active: Bool) {

@@ -513,7 +513,7 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
     var isVisibleOnStrip: Bool { !completed || completionSource != nil }
 
     var suggestedDoneDate: Date? {
-        suggestedDoneAt.flatMap { Self.iso.date(from: $0) }
+        suggestedDoneAt.flatMap { PageLoading.parseISO8601Date($0) }
     }
 
     /// `11:24a`: compact wall-clock time of the resolving moment.
@@ -530,7 +530,7 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
     var extractedText: String { originalText ?? text }
 
     var createdDate: Date? {
-        Self.iso.date(from: createdAt)
+        PageLoading.parseISO8601Date(createdAt)
     }
 
     /// When it was said on the wall clock: the session start plus the offset into it.
@@ -624,7 +624,6 @@ struct AmbientOpenLoop: Codable, Identifiable, Equatable, Sendable {
     }
 
     private static let danglingWords: Set<String> = ["this", "that", "it", "link", "them", "these", "those"]
-    private static let iso = ISO8601DateFormatter()
 }
 
 enum AmbientOpenLoopStore {
@@ -1453,7 +1452,7 @@ struct HomeOpenLoopsStrip: View {
     }
 
     private var groups: [AmbientOpenLoopGroup] {
-        AmbientOpenLoopStore.grouped(loops: stripItems, sessions: store.meetingSessions)
+        store.homeOpenLoopGroups
     }
 
     /// Slices grouped loops to `collapsedLimit` total pills when collapsed, keeping group headers intact.

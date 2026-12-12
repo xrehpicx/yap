@@ -11,7 +11,7 @@ struct VibeInsightsView: View {
 
     @State private var report: VibeAnalytics.Report?
     @State private var loading = false
-    @State private var reportDirty = false
+    @State private var activity = TabActivityState()
     @State private var hasLoadedCachedPersonas = false
     @State private var copiedCard = false
     @State private var showInfo = false
@@ -29,24 +29,18 @@ struct VibeInsightsView: View {
     @State private var vibeCoverPath: String? = nil
     @State private var vibeCoverCaption: String = ""
     @State private var vibeCoverRevision = 0
+    @State private var fallbackBrief: CoverArtBrief?
     @State private var isGeneratingVibeCover = false
     @State private var showVibeCoverPopover = false
 
     init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
         self.isActiveTab = isActiveTab
-        if let previewReport = store.previewVibesReport {
-            _report = State(initialValue: previewReport)
-        }
-        if let coverURL = store.previewVibesCoverURL,
-           let img = LocalImageGenerator.loadCachedImage(at: coverURL)
-        {
-            let pal = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
-            _vibeCoverImage = State(initialValue: img)
-            _vibeCoverPath = State(initialValue: coverURL.standardizedFileURL.path)
-            _vibeCoverPalette = State(initialValue: pal)
-            _vibeCoverCaption = State(initialValue: CoverImageMetadata.load(forImageAt: coverURL)?.line ?? "Fast razor-sharp streaks of crimson and amber light in calm composure.")
-        }
+        _report = State(initialValue: store.previewVibesReport ?? store.lastVibeReport)
+        let state = TabActivityState()
+        state.isActive = isActiveTab
+        state.isDirty = store.previewVibesReport == nil
+        _activity = State(initialValue: state)
     }
 
     private struct VibeCoverManifest: Codable {
@@ -57,15 +51,15 @@ struct VibeInsightsView: View {
     }
 
     /// `v3` (`768×384` landscape) primary manifest; `v2` remains readable as instant fallback.
-    private static var vibeCoverManifestURL: URL {
+    nonisolated private static var vibeCoverManifestURL: URL {
         LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.landscapeCoverCacheVersion)-manifest.json")
     }
 
-    private static var legacyV2VibeCoverManifestURL: URL {
+    nonisolated private static var legacyV2VibeCoverManifestURL: URL {
         LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.coverCacheVersion)-manifest.json")
     }
 
-    private static func loadVibeCoverManifest() -> (manifest: VibeCoverManifest, isLegacyV2: Bool)? {
+    nonisolated private static func loadVibeCoverManifest() -> (manifest: VibeCoverManifest, isLegacyV2: Bool)? {
         if let data = try? Data(contentsOf: vibeCoverManifestURL),
            let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data)
         {
@@ -84,7 +78,7 @@ struct VibeInsightsView: View {
             isScanning: store.vibeScanInProgress,
             scanStatus: store.vibeScanStatus,
             copiedCard: copiedCard,
-            canScanModel: MeetingEmotionAnalyzer.isModelCached,
+            canScanModel: store.enhancementModelState(.senseVoice).isReady,
             isActiveTab: isActiveTab,
             selectedLayout: store.vibeLayoutStyle,
             showInfo: $showInfo,
@@ -159,6 +153,22 @@ struct VibeInsightsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VibePalette.paper(scheme))
+        .background {
+            TabActivityObserver { active in
+                activity.isActive = active
+                if active {
+                    pushVibesBackdrop()
+                    if store.previewVibesReport == nil && (report == nil || activity.isDirty) {
+                        activity.isDirty = false
+                        reloadReport(debounced: false)
+                    }
+                } else {
+                    if showInfo { showInfo = false }
+                    if showLayoutPicker { showLayoutPicker = false }
+                    if showVibeCoverPopover { showVibeCoverPopover = false }
+                }
+            }
+        }
         .onAppear {
             if !hasLoadedCachedPersonas && store.previewVibesReport == nil {
                 hasLoadedCachedPersonas = true
@@ -172,22 +182,9 @@ struct VibeInsightsView: View {
                 }
             }
             pushVibesBackdrop()
-            if store.previewVibesReport == nil && (report == nil || reportDirty) {
-                reportDirty = false
+            if store.previewVibesReport == nil && (report == nil || activity.isDirty) {
+                activity.isDirty = false
                 reloadReport(debounced: false)
-            }
-        }
-        .onChange(of: isActiveTab) { _, active in
-            if active {
-                pushVibesBackdrop()
-                if store.previewVibesReport == nil && (report == nil || reportDirty) {
-                    reportDirty = false
-                    reloadReport(debounced: false)
-                }
-            } else {
-                showInfo = false
-                showLayoutPicker = false
-                showVibeCoverPopover = false
             }
         }
         .onDisappear {
@@ -199,19 +196,19 @@ struct VibeInsightsView: View {
         .onChange(of: selectedSpeakerID) { _, _ in pushVibesBackdrop() }
         .onChange(of: store.historyRevision) { _, _ in
             guard store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: true) } else { activity.isDirty = true }
         }
         .onChange(of: store.meetingsRevision) { _, _ in
             guard store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: true) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: true) } else { activity.isDirty = true }
         }
         .onChange(of: store.vibeScanInProgress) { _, scanning in
             guard !scanning && store.previewVibesReport == nil else { return }
-            if isActiveTab { reloadReport(debounced: false) } else { reportDirty = true }
+            if activity.isActive { reloadReport(debounced: false) } else { activity.isDirty = true }
         }
     }
 
-    private func vibeArtInput(for report: VibeAnalytics.Report) -> CoverArtInput {
+    nonisolated private static func vibeArtInput(for report: VibeAnalytics.Report) -> CoverArtInput {
         let arch = report.displayArchetype
         let moodLabel = report.yourOverall.dominantMood.label.lowercased()
         let chill = report.yourChillScore
@@ -233,17 +230,18 @@ struct VibeInsightsView: View {
 
     private func makeVibeHeroCoverContext(report: VibeAnalytics.Report) -> VibeHeroCoverContext? {
         guard store.config.vibeAlbumArtEnabled && report.totalYourSamples > 0 else { return nil }
-        let hasCoverOrModel = vibeCoverImage != nil || LocalImageGenerator.isCached || store.previewVibesCoverURL != nil
+        let hasCoverOrModel = vibeCoverImage != nil || store.imageModelAvailable || store.previewVibesCoverURL != nil
         guard hasCoverOrModel else { return nil }
-        let fallbackBrief = CoverArtDirector.fallbackBrief(for: vibeArtInput(for: report))
+        let fallbackColors = fallbackBrief.map { CoverFallbackGradient.colors(forBrief: $0) }
+            ?? CoverFallbackGradient.colors(forMeetingTitle: report.displayArchetype.title, id: "vibes")
         return VibeHeroCoverContext(
             image: vibeCoverImage,
             palette: vibeCoverPalette,
-            fallbackColors: CoverFallbackGradient.colors(forBrief: fallbackBrief),
-            captionLine: vibeCoverCaption.isEmpty ? fallbackBrief.line : vibeCoverCaption,
+            fallbackColors: fallbackColors,
+            captionLine: vibeCoverCaption.isEmpty ? (fallbackBrief?.line ?? report.displayArchetype.tagline) : vibeCoverCaption,
             isGenerating: isGeneratingVibeCover,
             revision: vibeCoverRevision,
-            canRegenerate: LocalImageGenerator.isCached && store.previewVibesCoverURL == nil,
+            canRegenerate: store.imageModelAvailable && store.previewVibesCoverURL == nil,
             showPopover: $showVibeCoverPopover,
             onRegenerate: {
                 Task { await syncOrGenerateVibeCover(report: report, force: true) }
@@ -278,10 +276,12 @@ struct VibeInsightsView: View {
     }
 
     @MainActor
-    private func applyVibeCover(url: URL, caption: String) {
+    private func applyVibeCover(url: URL, caption: String) async {
         let dur = reduceMotion ? 0.2 : 0.6
-        let img = LocalImageGenerator.loadCachedImage(at: url)
-        let pal = CoverColorPalette.loadOrExtract(forImageAt: url)
+        let asset = await PageLoading.run { CoverAsset.load(url) }
+        guard !Task.isCancelled else { return }
+        let img = asset?.image
+        let pal = asset?.palette
         withAnimation(.easeInOut(duration: dur)) {
             vibeCoverImage = img
             vibeCoverPath = img != nil ? url.standardizedFileURL.path : nil
@@ -294,11 +294,16 @@ struct VibeInsightsView: View {
 
     @MainActor
     private func syncOrGenerateVibeCover(report: VibeAnalytics.Report, force: Bool) async {
+        let input = await PageLoading.run { Self.vibeArtInput(for: report) }
+        guard !Task.isCancelled else { return }
+        fallbackBrief = await PageLoading.run { CoverArtDirector.fallbackBrief(for: input) }
+        guard !Task.isCancelled else { return }
         if let previewURL = store.previewVibesCoverURL {
-            applyVibeCover(
+            let caption = await PageLoading.run { CoverImageMetadata.load(forImageAt: previewURL)?.line }
+            await applyVibeCover(
                 url: previewURL,
-                caption: CoverImageMetadata.load(forImageAt: previewURL)?.line
-                    ?? CoverArtDirector.fallbackBrief(for: vibeArtInput(for: report)).line
+                caption: caption
+                    ?? fallbackBrief?.line ?? report.displayArchetype.tagline
             )
             return
         }
@@ -313,14 +318,16 @@ struct VibeInsightsView: View {
 
         let arch = report.displayArchetype
         let chill = report.yourChillScore
-        let loaded = Self.loadVibeCoverManifest()
+        let loaded = await PageLoading.run { Self.loadVibeCoverManifest() }
+        guard !Task.isCancelled else { return }
 
         if let loaded {
             let manifest = loaded.manifest
             let existingURL = LocalImageGenerator.vibeCoversDirectory.appendingPathComponent(manifest.fileName)
-            let exists = FileManager.default.fileExists(atPath: existingURL.path)
+            let exists = await PageLoading.run { FileManager.default.fileExists(atPath: existingURL.path) }
+            guard !Task.isCancelled else { return }
             if exists && vibeCoverPath != existingURL.standardizedFileURL.path {
-                applyVibeCover(url: existingURL, caption: manifest.line)
+                await applyVibeCover(url: existingURL, caption: manifest.line)
             } else if !exists && vibeCoverPath != nil {
                 vibeCoverImage = nil
                 vibeCoverPath = nil
@@ -341,11 +348,10 @@ struct VibeInsightsView: View {
         // Never trigger real GPU generation during off-screen preview renders without a preview URL.
         guard store.previewVibesReport == nil else { return }
 
-        guard LocalImageGenerator.isCached, !isGeneratingVibeCover else { return }
+        guard !Task.isCancelled, await PageLoading.run({ LocalImageGenerator.isCached }), !Task.isCancelled, !isGeneratingVibeCover else { return }
         isGeneratingVibeCover = true
         defer { isGeneratingVibeCover = false }
 
-        let input = vibeArtInput(for: report)
         let brief = await CoverArtDirector.direct(input: input)
         if Task.isCancelled { return }
 
@@ -373,14 +379,15 @@ struct VibeInsightsView: View {
                 fileName: destURL.lastPathComponent,
                 line: brief.line
             )
-            if let encoded = try? JSONEncoder().encode(nextManifest) {
+            await PageLoading.run {
+                guard let encoded = try? JSONEncoder().encode(nextManifest) else { return }
                 try? FileManager.default.createDirectory(
                     at: LocalImageGenerator.vibeCoversDirectory,
                     withIntermediateDirectories: true
                 )
                 try? encoded.write(to: Self.vibeCoverManifestURL, options: .atomic)
             }
-            applyVibeCover(url: destURL, caption: brief.line)
+            await applyVibeCover(url: destURL, caption: brief.line)
         } catch {
             // Keep existing cover calmly on busy/deferral; retries on next appearance.
         }
@@ -430,7 +437,7 @@ struct VibeInsightsView: View {
                     .italic()
                     .foregroundStyle(VibePalette.ink(scheme))
                 Text(
-                    MeetingEmotionAnalyzer.isModelCached
+                    store.enhancementModelState(.senseVoice).isReady
                         ? "Every dictation (on any model) and meeting turn is tagged locally on your Mac with SenseVoice. Scan your past meetings to populate your circle right away."
                         : "SenseVoice is downloading locally in the background. Once ready, every dictation and meeting turn will populate your chill index and named circle."
                 )
@@ -439,7 +446,7 @@ struct VibeInsightsView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
 
-                if report.untaggedMeetingCount > 0 && MeetingEmotionAnalyzer.isModelCached && !store.vibeScanInProgress {
+                if report.untaggedMeetingCount > 0 && store.enhancementModelState(.senseVoice).isReady && !store.vibeScanInProgress {
                     Button {
                         store.scanUntaggedMeetingsForMood(forceRescan: false)
                     } label: {
@@ -468,6 +475,7 @@ struct VibeInsightsView: View {
     private func reloadReport(debounced: Bool = false) {
         reloadTask?.cancel()
         if report == nil { loading = true }
+        let cache = store.vibeTranscripts
         reloadTask = Task.detached(priority: .userInitiated) {
             if debounced {
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -475,11 +483,12 @@ struct VibeInsightsView: View {
             }
             let entries = History.entries(limit: 1000)
             let summaries = MeetingStore.listSessions()
-            let docs: [MeetingTranscriptDocument] = summaries.compactMap { summary in
-                guard !summary.isEncrypted else { return nil }
-                return MeetingStore.loadTranscript(in: MeetingStore.sessionDirectory(id: summary.id))
+            var docs: [MeetingTranscriptDocument] = []
+            for summary in summaries {
+                if Task.isCancelled { return }
+                let dir = MeetingStore.sessionDirectory(id: summary.id)
+                if let doc = cache.document(in: dir, encrypted: summary.isEncrypted) { docs.append(doc) }
             }
-            if Task.isCancelled { return }
             let selfAliases = Set(
                 SpeakerVoiceprintStore.load()
                     .filter { $0.isSelf == true }
@@ -493,6 +502,7 @@ struct VibeInsightsView: View {
                 if let selectedSpeakerID, built.speakerProfile(for: selectedSpeakerID) == nil {
                     self.selectedSpeakerID = nil
                 }
+                self.store.lastVibeReport = built
                 self.report = built
                 self.pushVibesBackdrop()
                 self.loading = false
@@ -890,27 +900,30 @@ private struct BlinkingCaret: View {
     var animate: Bool = true
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
 
-    private var shouldBlink: Bool {
-        WindowAnimationGate.shouldAnimate(
-            isActiveTab: animate && isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        RoundedRectangle(cornerRadius: 0.5)
-            .fill(color)
-            .frame(width: width, height: height)
-            .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
-            .onAppear { syncAnimation(active: shouldBlink) }
-            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        if !animate {
+            RoundedRectangle(cornerRadius: 0.5)
+                .fill(color)
+                .frame(width: width, height: height)
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldBlink = WindowAnimationGate.shouldAnimate(
+                    isActiveTab: isActiveTab,
+                    isWindowOnScreen: windowOnScreen,
+                    isWindowKey: activeState == .key,
+                    reduceMotion: reduceMotion
+                )
+                RoundedRectangle(cornerRadius: 0.5)
+                    .fill(color)
+                    .frame(width: width, height: height)
+                    .opacity(shouldBlink ? (dim ? 0.14 : 1.0) : 1.0)
+                    .onAppear { syncAnimation(active: shouldBlink) }
+                    .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+                    .onDisappear { syncAnimation(active: false) }
+            }
+        }
     }
 
     private func syncAnimation(active: Bool) {
@@ -2622,16 +2635,9 @@ private struct OrbitVibeLayout: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
     @State private var hoveredSpeakerID: String?
 
     var body: some View {
-        let orbitActive = WindowAnimationGate.shouldAnimate(
-            isActiveTab: actions.isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
         GeometryReader { geo in
             HStack(spacing: 0) {
                 // Left orbital field
@@ -2643,13 +2649,21 @@ private struct OrbitVibeLayout: View {
                         endRadius: 220
                     )
 
-                    if !orbitActive {
-                        orbitCanvas(phaseDegrees: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !orbitActive)) { tl in
-                            let secs = tl.date.timeIntervalSinceReferenceDate
-                            let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
-                            orbitCanvas(phaseDegrees: deg)
+                    TabVisibilityReader { isActiveTab, windowOnScreen in
+                        let orbitActive = WindowAnimationGate.shouldAnimate(
+                            isActiveTab: isActiveTab && actions.isActiveTab,
+                            isWindowOnScreen: windowOnScreen,
+                            isWindowKey: activeState == .key,
+                            reduceMotion: reduceMotion
+                        )
+                        if !orbitActive {
+                            orbitCanvas(phaseDegrees: 0)
+                        } else {
+                            TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !orbitActive)) { tl in
+                                let secs = tl.date.timeIntervalSinceReferenceDate
+                                let deg = (secs / 120.0).truncatingRemainder(dividingBy: 1.0) * 360.0
+                                orbitCanvas(phaseDegrees: deg)
+                            }
                         }
                     }
 

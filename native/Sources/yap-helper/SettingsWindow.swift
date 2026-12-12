@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Which side of the meeting companion rail is showing.
@@ -152,8 +153,59 @@ final class AppStore: ObservableObject {
         }
     }
 
-    @Published var selectedTab: Tab = .home
-    @Published var selectedSettingsCategory: SettingsCategory = .shortcuts
+    /// Dedicated tab-selection observable so switching tabs invalidates only window chrome and
+    /// `IsolatedTabContainer`, never the SwiftUI view graphs of all 5 mounted tabs.
+    final class TabSelectionModel: ObservableObject {
+        @Published var selectedTab: Tab = .home
+    }
+
+    /// Dedicated Settings-category/anchor observable so navigating Settings never invalidates
+    /// Home, Vibes, History, Ambient, or window chrome.
+    final class SettingsNavigationModel: ObservableObject {
+        @Published var selectedCategory: SettingsCategory = .shortcuts
+        @Published var focusUpdatesPending = false
+        @Published var focusSettingsAnchor: String? = nil
+    }
+
+    /// Dedicated cover-backdrop observable so async backdrop loads only invalidate backdrop overlays
+    /// and the Home cover trigger, never all 5 mounted tabs.
+    final class CoverBackdropModel: ObservableObject {
+        @Published var homeCoverBackdrop: WindowCoverBackdrop? = nil
+        @Published var ambientCoverBackdrop: WindowCoverBackdrop? = nil
+        @Published var vibesCoverBackdrop: WindowCoverBackdrop? = nil
+        @Published var meetingDetailCoverId: String? = nil
+        @Published var meetingDetailCoverBackdrop: WindowCoverBackdrop? = nil
+        @Published var meetingDetailGeneratingCoverId: String? = nil
+    }
+
+    /// Dedicated Ambient jump-target observable so opening a conversation never invalidates
+    /// hidden tabs.
+    final class AmbientNavigationModel: ObservableObject {
+        @Published var pendingAmbientJump: AmbientJumpTarget? = nil
+    }
+
+    let tabSelection = TabSelectionModel()
+    let settingsNavigation = SettingsNavigationModel()
+    let coverBackdrops = CoverBackdropModel()
+    let ambientNavigation = AmbientNavigationModel()
+
+    var selectedTab: Tab {
+        get { tabSelection.selectedTab }
+        set {
+            if tabSelection.selectedTab != newValue {
+                tabSelection.selectedTab = newValue
+            }
+        }
+    }
+
+    var selectedSettingsCategory: SettingsCategory {
+        get { settingsNavigation.selectedCategory }
+        set {
+            if settingsNavigation.selectedCategory != newValue {
+                settingsNavigation.selectedCategory = newValue
+            }
+        }
+    }
     /// Live AppKit window visibility/occlusion tracking (defaults to `true` for off-screen preview tests).
     @Published var isMainWindowVisibleOnScreen: Bool = true
     @Published var isMainWindowKey: Bool = true
@@ -180,6 +232,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var historyEntries: [HistoryEntry] = []
     /// The history grouped by day, with dates parsed once rather than on every redraw.
     @Published private(set) var historyDays: [HistoryDay] = []
+    private(set) var historyFilters = HistorySnapshot.FilterSummary()
     @Published private(set) var stats = DictationStats()
     @Published private(set) var modelMeasuredStats: [String: ModelMeasuredStats] = [:]
     /// The latest take, kept only in memory so the window can show it landing.
@@ -207,8 +260,22 @@ final class AppStore: ObservableObject {
         }
     }
     /// Set to scroll Settings to a specific section; cleared once it has scrolled.
-    @Published var focusUpdatesPending = false
-    @Published var focusSettingsAnchor: String? = nil
+    var focusUpdatesPending: Bool {
+        get { settingsNavigation.focusUpdatesPending }
+        set {
+            if settingsNavigation.focusUpdatesPending != newValue {
+                settingsNavigation.focusUpdatesPending = newValue
+            }
+        }
+    }
+    var focusSettingsAnchor: String? {
+        get { settingsNavigation.focusSettingsAnchor }
+        set {
+            if settingsNavigation.focusSettingsAnchor != newValue {
+                settingsNavigation.focusSettingsAnchor = newValue
+            }
+        }
+    }
     /// Corrections learned from the user's edits (pending and active; forgotten ones are hidden).
     @Published var learned: [LearnedEntry] = []
     /// Set when a correction is newly remembered, until Settings → Vocabulary is viewed.
@@ -248,25 +315,84 @@ final class AppStore: ObservableObject {
     @Published var vibeScanInProgress: Bool = false
     @Published var vibeScanStatus: String? = nil
     /// Active full-bleed Apple Music cover backdrops for top-bar surfaces (Home Horizon, Ambient & Voice Vibes).
-    @Published var homeCoverBackdrop: WindowCoverBackdrop? = nil
+    var homeCoverBackdrop: WindowCoverBackdrop? {
+        get { coverBackdrops.homeCoverBackdrop }
+        set {
+            if coverBackdrops.homeCoverBackdrop != newValue {
+                coverBackdrops.homeCoverBackdrop = newValue
+            }
+        }
+    }
     @Published var homeCoverManifest: HomeDayCoverManifest? = nil
     @Published var homeCoverImage: NSImage? = nil
     @Published var homeCoverRevision: Int = 0
     @Published var isGeneratingHomeCover: Bool = false
-    @Published var ambientCoverBackdrop: WindowCoverBackdrop? = nil
-    @Published var vibesCoverBackdrop: WindowCoverBackdrop? = nil
+    var ambientCoverBackdrop: WindowCoverBackdrop? {
+        get { coverBackdrops.ambientCoverBackdrop }
+        set {
+            if coverBackdrops.ambientCoverBackdrop != newValue {
+                coverBackdrops.ambientCoverBackdrop = newValue
+            }
+        }
+    }
+    var vibesCoverBackdrop: WindowCoverBackdrop? {
+        get { coverBackdrops.vibesCoverBackdrop }
+        set {
+            if coverBackdrops.vibesCoverBackdrop != newValue {
+                coverBackdrops.vibesCoverBackdrop = newValue
+            }
+        }
+    }
     /// Active Meeting Detail cover state pushed by `HomeNotetakerView` so the full-width outer
     /// workspace backdrop (spanning Meeting Detail + Notes companion rail) stays live-synced.
-    @Published var meetingDetailCoverId: String? = nil
-    @Published var meetingDetailCoverBackdrop: WindowCoverBackdrop? = nil
-    @Published var meetingDetailGeneratingCoverId: String? = nil
+    var meetingDetailCoverId: String? {
+        get { coverBackdrops.meetingDetailCoverId }
+        set {
+            if coverBackdrops.meetingDetailCoverId != newValue {
+                coverBackdrops.meetingDetailCoverId = newValue
+            }
+        }
+    }
+    var meetingDetailCoverBackdrop: WindowCoverBackdrop? {
+        get { coverBackdrops.meetingDetailCoverBackdrop }
+        set {
+            if coverBackdrops.meetingDetailCoverBackdrop != newValue {
+                coverBackdrops.meetingDetailCoverBackdrop = newValue
+            }
+        }
+    }
+    var meetingDetailGeneratingCoverId: String? {
+        get { coverBackdrops.meetingDetailGeneratingCoverId }
+        set {
+            if coverBackdrops.meetingDetailGeneratingCoverId != newValue {
+                coverBackdrops.meetingDetailGeneratingCoverId = newValue
+            }
+        }
+    }
 
     /// Test/preview hooks so off-screen WindowPreviewTests never trigger disk/GPU cover generation.
     var previewHomeCoverURL: URL? = nil
     var previewHomeCoverManifest: HomeDayCoverManifest? = nil
     var previewHistoryDayCovers: [String: URL] = [:]
-    private var historyDayCoverLookupCache: [String: (url: URL, manifest: HomeDayCoverManifest)?] = [:]
-    private var historyDayCoverCacheRevision: Int = -1
+    private var homeCoverTask: Task<Void, Never>?
+    private var historyTask: Task<Void, Never>?
+    @Published private(set) var imageModelAvailable = false
+    @Published private(set) var rewriteEngineAvailable = false
+    private var availabilityTask: Task<Void, Never>?
+    var lastVibeReport: VibeAnalytics.Report?
+    let vibeTranscripts = VibeTranscriptCache()
+
+    func refreshModelAvailability() {
+        availabilityTask?.cancel()
+        availabilityTask = Task { @MainActor [weak self] in
+            let (image, rewrite) = await PageLoading.run {
+                (LocalImageGenerator.isCached, SpeechRewriter.isEngineAvailable)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if imageModelAvailable != image { imageModelAvailable = image }
+            if rewriteEngineAvailable != rewrite { rewriteEngineAvailable = rewrite }
+        }
+    }
 
     var onRegenerateHomeCover: (() -> Void)?
     var onStepHomeCoverAesthetic: ((Int) -> Void)?
@@ -305,76 +431,23 @@ final class AppStore: ObservableObject {
     /// Reads ONLY an already-cached Home cover from disk (or preview override) — zero GPU work.
     /// Before 150 words / when no cover exists for today, clears the backdrop so Home stays 100% clean.
     func refreshCachedHomeCover(now: Date = Date(), calendar: Calendar = .current) {
-        if let previewURL = previewHomeCoverURL,
-           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
-        {
-            let palette = CoverColorPalette.loadOrExtract(forImageAt: previewURL)
-            homeCoverManifest = previewHomeCoverManifest
-            homeCoverImage = img
-            homeCoverBackdrop = WindowCoverBackdrop(
-                imagePath: previewURL.path,
-                palette: palette,
-                height: 224,
-                opacity: 0.56,
-                revision: homeCoverRevision,
-                maskOpaqueStop: 0.44,
-                scrimStyle: .horizon,
-                blurStyle: .progressiveHome
-            )
-            return
+        homeCoverTask?.cancel()
+        let preview = previewHomeCoverURL
+        let manifest = previewHomeCoverManifest
+        homeCoverTask = Task { @MainActor [weak self] in
+            let result = await PageLoading.run {
+                DaySleeve.load(dayKey: HomeDayCoverEvolution.dayKey(for: now, calendar: calendar),
+                               preview: preview, manifest: manifest)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.homeCoverManifest = result?.manifest
+            self.homeCoverImage = result?.asset.image
+            self.homeCoverBackdrop = result.map {
+                WindowCoverBackdrop(imagePath: $0.url.path, palette: $0.asset.palette, height: 224,
+                                    opacity: 0.56, revision: self.homeCoverRevision, maskOpaqueStop: 0.44,
+                                    scrimStyle: .horizon, blurStyle: .progressiveHome)
+            }
         }
-
-        let dayKey = HomeDayCoverEvolution.dayKey(for: now, calendar: calendar)
-        if let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
-           let img = LocalImageGenerator.loadCachedImage(at: cached.url)
-        {
-            let palette = CoverColorPalette.loadOrExtract(forImageAt: cached.url)
-            homeCoverManifest = cached.manifest
-            homeCoverImage = img
-            homeCoverBackdrop = WindowCoverBackdrop(
-                imagePath: cached.url.path,
-                palette: palette,
-                height: 224,
-                opacity: 0.56,
-                revision: homeCoverRevision,
-                maskOpaqueStop: 0.44,
-                scrimStyle: .horizon,
-                blurStyle: .progressiveHome
-            )
-        } else {
-            homeCoverManifest = nil
-            homeCoverImage = nil
-            homeCoverBackdrop = nil
-        }
-    }
-
-    /// Read-only lookup for subtle History day chapter sleeves — memoized in memory per `homeCoverRevision`
-    /// so History scrolling and tab switches do zero synchronous disk reads and never trigger GPU generation.
-    func cachedHistoryDayCover(forDayKey dayKey: String?) -> (image: NSImage, url: URL, manifest: HomeDayCoverManifest?)? {
-        guard let dayKey, !dayKey.isEmpty else { return nil }
-        if let previewURL = previewHistoryDayCovers[dayKey],
-           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
-        {
-            return (img, previewURL, nil)
-        }
-        if historyDayCoverCacheRevision != homeCoverRevision {
-            historyDayCoverLookupCache.removeAll(keepingCapacity: true)
-            historyDayCoverCacheRevision = homeCoverRevision
-        }
-        if let memo = historyDayCoverLookupCache[dayKey] {
-            guard let entry = memo,
-                  let img = LocalImageGenerator.loadCachedImage(at: entry.url)
-            else { return nil }
-            return (img, entry.url, entry.manifest)
-        }
-        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
-              let img = LocalImageGenerator.loadCachedImage(at: cached.url)
-        else {
-            historyDayCoverLookupCache[dayKey] = .some(nil)
-            return nil
-        }
-        historyDayCoverLookupCache[dayKey] = (cached.url, cached.manifest)
-        return (img, cached.url, cached.manifest)
     }
 
     /// Computes today's dictation word volume, last-60-minute pace, and peak hour for Home cover prompts & captions.
@@ -385,9 +458,9 @@ final class AppStore: ObservableObject {
         var lastHourWords = 0
         var wordsByHour: [Int: Int] = [:]
 
-        for entry in historyEntries {
-            guard let date = entry.date, date >= startOfToday else { continue }
-            let count = entry.text.split(whereSeparator: \.isWhitespace).count
+        for item in historyDays.lazy.flatMap(\.items) {
+            guard let date = item.date, date >= startOfToday else { continue }
+            let count = item.wordCount
             guard count > 0 else { continue }
             wordsToday += count
             if date >= hourCutoff {
@@ -401,10 +474,29 @@ final class AppStore: ObservableObject {
         return (wordsToday, lastHourWords, peakHour)
     }
     var onTestTTSVoice: (() -> Void)?
-    @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
+    private(set) var timelineRevision = 0
+    private var cachedOpenLoopGroups: (revision: Int, groups: [AmbientOpenLoopGroup])?
+    @Published private(set) var homeLibrary = HomeLibrarySnapshot()
+    @Published private(set) var meetingSessions: [MeetingSessionRecord] = [] {
+        didSet { timelineRevision &+= 1 }
+    }
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
-    @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load()
-    @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues()
+    @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load() {
+        didSet { timelineRevision &+= 1 }
+    }
+
+    var homeOpenLoopGroups: [AmbientOpenLoopGroup] {
+        if let cached = cachedOpenLoopGroups, cached.revision == timelineRevision {
+            return cached.groups
+        }
+        let stripItems = openLoops.filter(\.isVisibleOnStrip)
+        let groups = AmbientOpenLoopStore.grouped(loops: stripItems, sessions: meetingSessions)
+        cachedOpenLoopGroups = (timelineRevision, groups)
+        return groups
+    }
+    @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues() {
+        didSet { timelineRevision &+= 1 }
+    }
     var onPinAmbientNow: (() -> Void)?
     var onForgetAmbientMoment: ((String) -> Void)?
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
@@ -469,7 +561,14 @@ final class AppStore: ObservableObject {
     }
 
     /// A request for the Ambient tab to open one moment (consumed by `AmbientTimelineView`).
-    @Published var pendingAmbientJump: AmbientJumpTarget? = nil
+    var pendingAmbientJump: AmbientJumpTarget? {
+        get { ambientNavigation.pendingAmbientJump }
+        set {
+            if ambientNavigation.pendingAmbientJump != newValue {
+                ambientNavigation.pendingAmbientJump = newValue
+            }
+        }
+    }
 
     /// Opens an ambient moment on the Ambient tab, never in MEETINGS: the timeline switches to its
     /// day and expands it, and with `focused` opens the conversation reader scoped to the
@@ -600,8 +699,11 @@ final class AppStore: ObservableObject {
     /// Whether the walkthrough (or Settings) has explained Nearby; discovery waits for it.
     @Published private(set) var nearbyIntroSeen: Bool = UserDefaults.standard.bool(forKey: AppStore.nearbyIntroKey)
     @Published var selectedMeetingId: String? = nil
+    @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil {
+        didSet { documentRevision &+= 1 }
+    }
+    private(set) var documentRevision = 0
     @Published private(set) var loadingMeetingDetail = false
-    @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
     @Published var selectedMeetingNotes: String = ""
     /// Per-meeting manual override for the right-hand Notes pane while reviewing a saved meeting.
@@ -654,11 +756,12 @@ final class AppStore: ObservableObject {
     var hooksDocument: HookStoreDocument { hooksSnapshot.document }
     var hookApprovalStates: [String: HookApprovalStatus] { hooksSnapshot.approvals }
     var recentHookRuns: [HookRunRecord] { hooksSnapshot.recentRuns }
+    private let selectionQueue = DispatchQueue(label: "yap.meeting.selection", qos: .userInitiated)
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     // A detail selection supersedes an older detail read, never the library refresh
     // requested just before it (e.g. finalize, rename or promote and open).
     private var libraryLoadGeneration: UInt64 = 0
-    private var meetingLoadGeneration: UInt64 = 0
+    private var selectionGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
     var skipDiskMeetingReload: Bool = false
     /// Disables live filesystem agent probing in deterministic UI preview tests.
@@ -996,7 +1099,7 @@ final class AppStore: ObservableObject {
         self.config = config
         self.state = state
         self.showOnboarding = !UserDefaults.standard.bool(forKey: "yap.completedOnboarding")
-        setHistory(History.entries(limit: 200))
+        reloadHistory()
     }
 
     func completeOnboarding() {
@@ -1015,8 +1118,14 @@ final class AppStore: ObservableObject {
     }
 
     func reloadHistory() {
-        setHistory(History.entries(limit: 200))
-        historyRevision &+= 1
+        historyTask?.cancel()
+        historyTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let snapshot = await PageLoading.run { HistorySnapshot(History.entries(limit: 200)) }
+            guard !Task.isCancelled, let self else { return }
+            self.applyHistory(snapshot)
+            self.historyRevision &+= 1
+        }
     }
 
     /// Retroactively tags meetings on disk with SenseVoice mood labels
@@ -1135,17 +1244,21 @@ final class AppStore: ObservableObject {
         guard !skipDiskMeetingReload else { return }
         libraryLoadGeneration &+= 1
         let libraryGen = libraryLoadGeneration
-        let gen = meetingLoadGeneration
         let activeId = activeMeetingId
         let finalizingIds = finalizingMeetingIds
         let currentSel = selectedMeetingId
-        if currentSel != nil && selectedMeetingDocument == nil { loadingMeetingDetail = true }
+        let selection = selectionGeneration
+        let previousDoc = selectedMeetingDocument
+        let previousSessions = meetingSessions
+        let refreshingSelection = !loadingMeetingDetail
 
         meetingIOQueue.async { [weak self] in
             let sessions = MeetingStore.listSessions(
                 root: root, activeSessionId: activeId,
                 activeFinalizingIds: finalizingIds
             )
+            let sessionsChanged = previousSessions != sessions
+            let library = HomeLibrarySnapshot(sessions, excluding: activeId)
             let profiles = SpeakerVoiceprintStore.load(root: root)
             var counts: [String: Int] = [:]
             if !profiles.isEmpty {
@@ -1162,7 +1275,7 @@ final class AppStore: ObservableObject {
             let liveSegs: [MeetingSegment]
             let moments: [MeetingMoment]
             let roomVoiceIDs: [VoiceprintSyncCard]
-            if let currentSel {
+            if let currentSel, refreshingSelection {
                 let dir = MeetingStore.sessionDirectory(id: currentSel, root: root)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
@@ -1176,10 +1289,12 @@ final class AppStore: ObservableObject {
                 moments = []
                 roomVoiceIDs = []
             }
+            let documentChanged = previousDoc != doc
             let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
                 guard let self, self.libraryLoadGeneration == libraryGen else { return }
-                if sessions != self.meetingSessions {
+                self.homeLibrary = library
+                if sessionsChanged {
                     self.meetingSessions = sessions
                     self.meetingsRevision &+= 1
                 }
@@ -1192,9 +1307,8 @@ final class AppStore: ObservableObject {
                 if counts != self.speakerMeetingCounts {
                     self.speakerMeetingCounts = counts
                 }
-                if self.meetingLoadGeneration == gen, self.selectedMeetingId == currentSel {
-                    self.loadingMeetingDetail = false
-                    self.selectedMeetingDocument = doc
+                if refreshingSelection, self.selectionGeneration == selection, self.selectedMeetingId == currentSel {
+                    if documentChanged { self.selectedMeetingDocument = doc }
                     self.selectedMeetingLiveSegments = liveSegs
                     if self.selectedMeetingMoments != moments {
                         self.selectedMeetingMoments = moments
@@ -1237,7 +1351,7 @@ final class AppStore: ObservableObject {
     func releaseWindowTransientCaches() {
         nearbyAmbientVoiceCheckTarget = nil
         libraryLoadGeneration &+= 1
-        meetingLoadGeneration &+= 1
+        selectionGeneration &+= 1
         loadingMeetingDetail = false
         selectedMeetingDocument = nil
         selectedMeetingLiveSegments = []
@@ -1253,19 +1367,24 @@ final class AppStore: ObservableObject {
         ambientCoverBackdrop = nil
         vibesCoverBackdrop = nil
         meetingDetailCoverBackdrop = nil
-        historyDayCoverLookupCache.removeAll(keepingCapacity: false)
+        homeCoverTask?.cancel()
+        lastVibeReport = nil
+        vibeTranscripts.clear()
         setHistory([])
         BlurredCoverBackdropCache.removeAll()
         LocalImageGenerator.clearDecodedImageCache()
     }
 
     func selectMeeting(id: String?) {
-        meetingLoadGeneration &+= 1
-        let gen = meetingLoadGeneration
+        // A library refresh must never cancel an explicit navigation (or vice versa).
+        selectionGeneration &+= 1
+        let gen = selectionGeneration
         let changed = selectedMeetingId != id
         selectedMeetingId = id
         loadingMeetingDetail = id != nil
         if changed {
+            selectedMeetingDocument = nil
+            selectedMeetingLiveSegments = []
             meetingNotesPaneOverride = nil
             resetAgentPanelsForSelection(pendingDecision: id != nil)
         }
@@ -1281,7 +1400,7 @@ final class AppStore: ObservableObject {
             selectedMeetingRoomVoiceIDs = []
         }
         guard let id else { return }
-        meetingIOQueue.async { [weak self] in
+        selectionQueue.async { [weak self] in
             let dir = MeetingStore.sessionDirectory(id: id)
             let doc = MeetingStore.loadTranscript(in: dir)
             let notes = MeetingStore.loadNotes(in: dir)
@@ -1293,7 +1412,7 @@ final class AppStore: ObservableObject {
             var panelState = MeetingAgentPanelStore.loadState(in: dir)
             if let surface { panelState.prune(against: surface) }
             DispatchQueue.main.async {
-                guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
+                guard let self, self.selectionGeneration == gen, self.selectedMeetingId == id else { return }
                 self.loadingMeetingDetail = false
                 self.selectedMeetingDocument = doc
                 self.selectedMeetingLiveSegments = liveSegs
@@ -1427,8 +1546,9 @@ final class AppStore: ObservableObject {
     ) {
         skipDiskMeetingReload = true
         libraryLoadGeneration &+= 1
-        meetingLoadGeneration &+= 1
+        selectionGeneration &+= 1
         loadingMeetingDetail = false
+        homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
         meetingSessions = sessions
         ambientCues = cues
         openLoops = loops
@@ -1447,9 +1567,12 @@ final class AppStore: ObservableObject {
     ) {
         skipDiskMeetingReload = true
         libraryLoadGeneration &+= 1
-        meetingLoadGeneration &+= 1
+        selectionGeneration &+= 1
         loadingMeetingDetail = false
-        if !sessions.isEmpty { meetingSessions = sessions }
+        if !sessions.isEmpty {
+            homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
+            meetingSessions = sessions
+        }
         selectedMeetingId = doc.id
         selectedMeetingDocument = doc
         selectedMeetingLiveSegments = []
@@ -1464,26 +1587,38 @@ final class AppStore: ObservableObject {
 
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
     func setHistory(_ entries: [HistoryEntry], now: Date = Date()) {
-        let days = HistoryDay.group(entries, now: now)
-        if entries != historyEntries {
-            historyEntries = entries
-            modelMeasuredStats = ModelMeasuredStats.compute(from: entries)
+        historyTask?.cancel()
+        applyHistory(HistorySnapshot(entries, now: now))
+        historyRevision &+= 1
+    }
+
+    private func applyHistory(_ snapshot: HistorySnapshot) {
+        if snapshot.entries != historyEntries {
+            historyFilters = snapshot.filters
+            historyEntries = snapshot.entries
+            modelMeasuredStats = snapshot.measured
         }
-        if days != historyDays {
-            historyDays = days
-            stats = DictationStats(days: days)
+        if snapshot.days != historyDays {
+            historyDays = snapshot.days
+            stats = snapshot.stats
         }
     }
 
+    private var systemChecksTask: Task<Void, Never>?
+
     func refreshSystemChecks() {
-        let loginItem = LoginItem.isEnabled
-        if loginItemEnabled != loginItem { loginItemEnabled = loginItem }
-        let fnFree = SystemChecks.isFnKeyFree
-        if fnKeyFree != fnFree { fnKeyFree = fnFree }
+        systemChecksTask?.cancel()
+        systemChecksTask = Task { @MainActor [weak self] in
+            let (loginItem, fnFree) = await PageLoading.run { (LoginItem.isEnabled, SystemChecks.isFnKeyFree) }
+            guard !Task.isCancelled, let self else { return }
+            if loginItemEnabled != loginItem { loginItemEnabled = loginItem }
+            if fnKeyFree != fnFree { fnKeyFree = fnFree }
+        }
         modelCacheStamp &+= 1
     }
 
     func setLoginItem(_ enabled: Bool) {
+        systemChecksTask?.cancel()
         let previous = loginItemEnabled
         if let error = LoginItem.setEnabled(enabled) {
             loginItemNote = error.localizedDescription
@@ -1658,7 +1793,6 @@ final class AppStore: ObservableObject {
     func clearHistory(at url: URL = Paths.history) {
         History.clear(at: url)
         setHistory(History.entries(limit: 200, from: url))
-        historyRevision &+= 1
     }
 
     var usesFnKey: Bool {
@@ -1893,6 +2027,34 @@ struct LastDictation: Equatable {
     let at: Date
 }
 
+struct HistorySnapshot {
+    struct FilterSummary {
+        var moodCounts: [MeetingEmotion: Int] = [:]
+        var notMeCount = 0
+        var hasAnyMood = false
+    }
+
+    private(set) var filters = FilterSummary()
+    let entries: [HistoryEntry]
+    let days: [HistoryDay]
+    let measured: [String: ModelMeasuredStats]
+    let stats: DictationStats
+
+    init(_ entries: [HistoryEntry], now: Date = Date()) {
+        self.entries = entries
+        days = HistoryDay.group(entries, now: now)
+        measured = ModelMeasuredStats.compute(from: entries)
+        stats = DictationStats(days: days)
+        for entry in entries {
+            if !entry.isByMe { filters.notMeCount += 1 }
+            if let emotion = entry.parsedEmotion {
+                filters.hasAnyMood = true
+                if entry.isByMe { filters.moodCounts[emotion, default: 0] += 1 }
+            }
+        }
+    }
+}
+
 /// One dictation with its date already parsed.
 struct HistoryItem: Identifiable, Equatable {
     let entry: HistoryEntry
@@ -1900,6 +2062,7 @@ struct HistoryItem: Identifiable, Equatable {
     let time: String
     /// The time for today's dictations and the date for older ones.
     let stamp: String
+    let wordCount: Int
 
     var id: String { entry.id }
 }
@@ -1920,7 +2083,8 @@ struct HistoryDay: Identifiable, Equatable {
             let dayKey = date.map { HomeDayCoverEvolution.dayKey(for: $0, calendar: calendar) }
             let time = date?.formatted(date: .omitted, time: .shortened) ?? ""
             let stamp = title == "Today" ? time : date?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
-            let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp)
+            let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp,
+                                   wordCount: entry.text.split(whereSeparator: \.isWhitespace).count)
             if days.last?.title == title {
                 days[days.count - 1].items.append(item)
             } else {
@@ -1957,7 +2121,7 @@ struct DictationStats: Equatable {
         let items = today.isEmpty ? days.flatMap(\.items) : today
         title = today.isEmpty ? "Recently" : "Today"
         dictations = items.count
-        words = items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+        words = items.reduce(0) { $0 + $1.wordCount }
         let timings = items.compactMap(\.entry.transcribeMs)
         averageMs = timings.isEmpty ? nil : Int((timings.reduce(0, +) / Double(timings.count)).rounded())
     }
@@ -2165,8 +2329,12 @@ private struct VisualEffectSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
+        if nsView.material != material { nsView.material = material }
+        if nsView.blendingMode != blendingMode { nsView.blendingMode = blendingMode }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSVisualEffectView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 }
 
@@ -2222,26 +2390,23 @@ enum Surface {
 private struct Blink<Content: View>: View {
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
     @State private var dim = false
     @ViewBuilder var content: Content
 
-    private var shouldBlink: Bool {
-        WindowAnimationGate.shouldAnimate(
-            isActiveTab: isActiveTab,
-            isWindowOnScreen: windowOnScreen,
-            isWindowKey: activeState == .key,
-            reduceMotion: reduceMotion
-        )
-    }
-
     var body: some View {
-        content
-            .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
-            .onAppear { syncAnimation(active: shouldBlink) }
-            .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
-            .onDisappear { syncAnimation(active: false) }
+        TabVisibilityReader { isActiveTab, windowOnScreen in
+            let shouldBlink = WindowAnimationGate.shouldAnimate(
+                isActiveTab: isActiveTab,
+                isWindowOnScreen: windowOnScreen,
+                isWindowKey: activeState == .key,
+                reduceMotion: reduceMotion
+            )
+            content
+                .opacity(shouldBlink ? (dim ? 0.25 : 1.0) : 1.0)
+                .onAppear { syncAnimation(active: shouldBlink) }
+                .onChange(of: shouldBlink) { _, active in syncAnimation(active: active) }
+                .onDisappear { syncAnimation(active: false) }
+        }
     }
 
     private func syncAnimation(active: Bool) {
@@ -2486,22 +2651,12 @@ struct MainWindowView: View {
             .allowsHitTesting(false)
 
             // Full-bleed dimmed progressive-blur cover atmosphere behind titlebar + header (Home B1, Ambient & Vibes).
-            if !store.showOnboarding, !store.isInMeetingFocusWorkspace, let backdrop = store.activeWindowCoverBackdrop {
-                VStack(spacing: 0) {
-                    AppleMusicCoverBackdrop(
-                        image: nil,
-                        imagePath: backdrop.imagePath,
-                        palette: backdrop.palette,
-                        height: backdrop.height,
-                        opacity: backdrop.opacity,
-                        revision: backdrop.revision,
-                        maskOpaqueStop: backdrop.maskOpaqueStop,
-                        scrimStyle: backdrop.scrimStyle,
-                        blurStyle: backdrop.blurStyle
-                    )
-                    Spacer(minLength: 0)
-                }
-                .allowsHitTesting(false)
+            if !store.showOnboarding {
+                WindowCoverBackdropOverlay(
+                    store: store,
+                    tabSelection: store.tabSelection,
+                    coverBackdrops: store.coverBackdrops
+                )
             }
 
             if store.showOnboarding {
@@ -2509,22 +2664,20 @@ struct MainWindowView: View {
                     .transition(.opacity)
             } else {
                 VStack(spacing: 0) {
-                    if !store.isInMeetingFocusWorkspace {
-                        TopBar(store: store, chrome: chrome)
-                        if store.selectedTab.showsNearbyAmbientRail {
-                            NearbyAmbientStatusRail(store: store)
-                        }
-                    }
+                    MainWindowTopChrome(
+                        store: store,
+                        tabSelection: store.tabSelection,
+                        chrome: chrome
+                    )
                     if store.showsUpdateBanner {
                         UpdateBanner(store: store)
                             .transition(.opacity.combined(with: .offset(y: -6)))
                     }
                     // Each tab runs in its own isolated NSHostingView with AppKit `isHidden = !isActive`:
-                    // instant 0 ms tab switching while AppKit completely skips layout, display-list
-                    // diffing, and CoreAnimation commits on hidden tabs.
-                    IsolatedTabContainer(
-                        selectedTab: store.selectedTab,
+                    // instant tab switching while hidden tabs skip layout and SwiftUI graph diffing.
+                    IsolatedTabContainerHost(
                         store: store,
+                        tabSelection: store.tabSelection,
                         chrome: chrome,
                         isWindowOnScreen: store.isMainWindowVisibleOnScreen,
                         colorScheme: scheme
@@ -2532,22 +2685,18 @@ struct MainWindowView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
                 }
-                .animation(.easeOut(duration: 0.18), value: store.isInMeetingFocusWorkspace)
                 .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
-                .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientRailHidden)
-                .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientListeners.isEmpty)
                 .transition(.opacity)
             }
+        }
+        .onAppear { store.refreshModelAvailability() }
+        .onChange(of: store.config.localLLMModel) { _, _ in store.refreshModelAvailability() }
+        .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.modelStatusDidChangeNotification)) { _ in
+            store.refreshModelAvailability()
         }
         .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
         .ignoresSafeArea()
         .tint(Palette.accent)
-        // Both destinations own the same rail. Switching between them must not restart
-        // the AWDL browser, including when Home's meeting subviews are replaced.
-        .onChange(of: !store.showOnboarding && store.selectedTab.showsNearbyAmbientRail, initial: true) { _, active in
-            store.onSetNearbyDemand?("meetings", active)
-        }
-        .onDisappear { store.onSetNearbyDemand?("meetings", false) }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             store.reloadHistory()
         }
@@ -2557,17 +2706,119 @@ struct MainWindowView: View {
     }
 }
 
-/// Per-tab visibility state injected into each isolated `NSHostingView` so toggling tabs updates
-/// only the outgoing and incoming tabs without replacing `rootView` or dropping `@State`.
-private final class IsolatedTabVisibility: ObservableObject {
-    @Published var isActive: Bool
-    @Published var isWindowOnScreen: Bool
+private struct WindowCoverBackdropOverlay: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    @ObservedObject var coverBackdrops: AppStore.CoverBackdropModel
+
+    var body: some View {
+        let _ = tabSelection.selectedTab
+        let _ = coverBackdrops.homeCoverBackdrop
+        let _ = coverBackdrops.ambientCoverBackdrop
+        let _ = coverBackdrops.vibesCoverBackdrop
+        if !store.isInMeetingFocusWorkspace, let backdrop = store.activeWindowCoverBackdrop {
+            VStack(spacing: 0) {
+                AppleMusicCoverBackdrop(
+                    image: nil,
+                    imagePath: backdrop.imagePath,
+                    palette: backdrop.palette,
+                    height: backdrop.height,
+                    opacity: backdrop.opacity,
+                    revision: backdrop.revision,
+                    maskOpaqueStop: backdrop.maskOpaqueStop,
+                    scrimStyle: backdrop.scrimStyle,
+                    blurStyle: backdrop.blurStyle
+                )
+                Spacer(minLength: 0)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct MainWindowTopChrome: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    let chrome: WindowChrome
+
+    var body: some View {
+        let selectedTab = tabSelection.selectedTab
+        let inMeetingFocus = store.isInMeetingFocusWorkspace
+        VStack(spacing: 0) {
+            if !inMeetingFocus {
+                TopBar(
+                    store: store,
+                    tabSelection: tabSelection,
+                    coverBackdrops: store.coverBackdrops,
+                    chrome: chrome
+                )
+                if selectedTab.showsNearbyAmbientRail {
+                    NearbyAmbientStatusRail(store: store)
+                }
+            }
+        }
+        // Both destinations own the same rail. Switching between them must not restart
+        // the AWDL browser, including when Home's meeting subviews are replaced.
+        .onChange(of: selectedTab.showsNearbyAmbientRail, initial: true) { _, active in
+            store.onSetNearbyDemand?("meetings", active)
+        }
+        .onDisappear { store.onSetNearbyDemand?("meetings", false) }
+        .animation(.easeOut(duration: 0.18), value: inMeetingFocus)
+        .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientRailHidden)
+        .animation(.easeOut(duration: 0.18), value: store.nearbyAmbientListeners.isEmpty)
+    }
+}
+
+private struct IsolatedTabContainerHost: View {
+    let store: AppStore
+    @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    let chrome: WindowChrome
+    let isWindowOnScreen: Bool
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        IsolatedTabContainer(
+            selectedTab: tabSelection.selectedTab,
+            store: store,
+            chrome: chrome,
+            isWindowOnScreen: isWindowOnScreen,
+            colorScheme: colorScheme
+        )
+    }
+}
+
+/// Appearance-only observable for each isolated tab host so `colorScheme` changes propagate cleanly
+/// while tab activation / window occlusion stay on `TabVisibilityModel` (immutable environment reference).
+private final class IsolatedTabAppearance: ObservableObject {
     @Published var colorScheme: ColorScheme
 
-    init(isActive: Bool, isWindowOnScreen: Bool, colorScheme: ColorScheme) {
-        self.isActive = isActive
-        self.isWindowOnScreen = isWindowOnScreen
+    init(colorScheme: ColorScheme) {
         self.colorScheme = colorScheme
+    }
+}
+
+private struct IsolatedTabContent: View, Equatable {
+    let tab: AppStore.Tab
+    let store: AppStore
+    let chrome: WindowChrome
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tab == rhs.tab && lhs.store === rhs.store && lhs.chrome == rhs.chrome
+    }
+
+    var body: some View {
+        switch tab {
+        case .home:
+            HomeView(store: store, chrome: chrome)
+        case .vibes:
+            VibeInsightsView(store: store)
+        case .history:
+            HistoryView(store: store)
+        case .settings:
+            SettingsView(store: store)
+        case .ambient:
+            AmbientTimelineView(store: store)
+        }
     }
 }
 
@@ -2575,35 +2826,49 @@ private struct IsolatedTabRootView: View {
     let tab: AppStore.Tab
     let store: AppStore
     let chrome: WindowChrome
-    @ObservedObject var visibility: IsolatedTabVisibility
+    let visibility: TabVisibilityModel
+    @ObservedObject var appearance: IsolatedTabAppearance
 
     var body: some View {
-        Group {
-            switch tab {
-            case .home:
-                HomeView(store: store, chrome: chrome, isActiveTab: visibility.isActive)
-            case .vibes:
-                VibeInsightsView(store: store, isActiveTab: visibility.isActive)
-            case .history:
-                HistoryView(store: store, isActiveTab: visibility.isActive)
-            case .settings:
-                SettingsView(store: store, isActiveTab: visibility.isActive)
-            case .ambient:
-                AmbientTimelineView(store: store, isActiveTab: visibility.isActive)
-            }
+        IsolatedTabContent(tab: tab, store: store, chrome: chrome)
+            .equatable()
+            .environment(\.yapTabVisibility, visibility)
+            .environment(\.colorScheme, appearance.colorScheme)
+            .tint(Palette.accent)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// `NSHostingView` subclass that defers AppKit layout while hidden so background `AppStore` updates
+/// never force synchronous SwiftUI layout on inactive tabs, while still allowing one deactivation
+/// flush so idle-gating modifiers and Touch ID auto-relock run immediately.
+private final class IsolatedTabHostingView<Content: View>: NSHostingView<Content> {
+    var allowHiddenLayoutPass = false
+    private var hasDeferredHiddenLayout = false
+
+    override func layout() {
+        if isHidden && !allowHiddenLayoutPass {
+            hasDeferredHiddenLayout = true
+            return
         }
-        .environment(\.yapIsActiveTab, visibility.isActive)
-        .environment(\.yapWindowOnScreen, visibility.isWindowOnScreen)
-        .environment(\.colorScheme, visibility.colorScheme)
-        .tint(Palette.accent)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        allowHiddenLayoutPass = false
+        hasDeferredHiddenLayout = false
+        super.layout()
+    }
+
+    func resumeFromHiddenIfNeeded() {
+        if hasDeferredHiddenLayout {
+            hasDeferredHiddenLayout = false
+            needsLayout = true
+        }
     }
 }
 
 private final class IsolatedTabContainerNSView: NSView {
     private struct TabEntry {
-        let host: NSHostingView<IsolatedTabRootView>
-        let visibility: IsolatedTabVisibility
+        let host: IsolatedTabHostingView<IsolatedTabRootView>
+        let visibility: TabVisibilityModel
+        let appearance: IsolatedTabAppearance
     }
 
     private var entries: [AppStore.Tab: TabEntry] = [:]
@@ -2626,44 +2891,57 @@ private final class IsolatedTabContainerNSView: NSView {
         colorScheme: ColorScheme
     ) {
         if entries[selectedTab] == nil {
-            let visibility = IsolatedTabVisibility(
+            let visibility = TabVisibilityModel(
                 isActive: true,
-                isWindowOnScreen: isWindowOnScreen,
-                colorScheme: colorScheme
+                isWindowOnScreen: isWindowOnScreen
             )
+            let appearance = IsolatedTabAppearance(colorScheme: colorScheme)
             let root = IsolatedTabRootView(
                 tab: selectedTab,
                 store: store,
                 chrome: chrome,
-                visibility: visibility
+                visibility: visibility,
+                appearance: appearance
             )
-            let host = NSHostingView(rootView: root)
+            let host = IsolatedTabHostingView(rootView: root)
             host.sizingOptions = []
             host.safeAreaRegions = []
             host.translatesAutoresizingMaskIntoConstraints = true
-            host.autoresizingMask = [.width, .height]
+            host.autoresizingMask = []
             host.frame = bounds
             addSubview(host)
-            entries[selectedTab] = TabEntry(host: host, visibility: visibility)
+            entries[selectedTab] = TabEntry(host: host, visibility: visibility, appearance: appearance)
         }
 
         activeTab = selectedTab
         for (tab, entry) in entries {
             let isActive = (tab == selectedTab)
+            let wasHidden = entry.host.isHidden
             if entry.visibility.isActive != isActive {
                 entry.visibility.isActive = isActive
+                if !isActive {
+                    entry.host.allowHiddenLayoutPass = true
+                }
             }
             if entry.visibility.isWindowOnScreen != isWindowOnScreen {
                 entry.visibility.isWindowOnScreen = isWindowOnScreen
+                if !isActive {
+                    entry.host.allowHiddenLayoutPass = true
+                }
             }
-            if entry.visibility.colorScheme != colorScheme {
-                entry.visibility.colorScheme = colorScheme
+            if entry.appearance.colorScheme != colorScheme {
+                entry.appearance.colorScheme = colorScheme
             }
             if entry.host.isHidden != !isActive {
                 entry.host.isHidden = !isActive
             }
-            if isActive && entry.host.frame != bounds {
-                entry.host.frame = bounds
+            if isActive {
+                if wasHidden {
+                    entry.host.resumeFromHiddenIfNeeded()
+                }
+                if entry.host.frame != bounds {
+                    entry.host.frame = bounds
+                }
             }
         }
     }
@@ -2697,12 +2975,18 @@ private struct IsolatedTabContainer: NSViewRepresentable {
             colorScheme: colorScheme
         )
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: IsolatedTabContainerNSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
 }
 
 // MARK: - Top bar
 
 private struct TopBar: View {
     @ObservedObject var store: AppStore
+    @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    @ObservedObject var coverBackdrops: AppStore.CoverBackdropModel
     let chrome: WindowChrome
     @Environment(\.colorScheme) private var scheme
     @State private var showHomeCoverPopover = false
@@ -2738,6 +3022,10 @@ private struct TopBar: View {
     }
 
     var body: some View {
+        let selectedTab = tabSelection.selectedTab
+        let _ = coverBackdrops.homeCoverBackdrop
+        let _ = coverBackdrops.ambientCoverBackdrop
+        let _ = coverBackdrops.vibesCoverBackdrop
         ZStack {
             HStack(spacing: 8) {
                 Spacer(minLength: chrome.leadingInset)
@@ -2760,7 +3048,7 @@ private struct TopBar: View {
             // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
             // with matched-geometry sliding thumb across all five destinations.
             TabSwitcher(
-                selection: $store.selectedTab,
+                selection: $tabSelection.selectedTab,
                 ambientEnabled: Binding(
                     get: { store.config.ambientEnabled },
                     set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
@@ -2783,8 +3071,8 @@ private struct TopBar: View {
             Rectangle()
                 .fill(Surface.faintHairline(scheme))
                 .frame(height: 0.5)
-                .opacity((store.selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
-                .animation(.easeOut(duration: 0.14), value: store.selectedTab)
+                .opacity((selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
+                .animation(.easeOut(duration: 0.14), value: selectedTab)
                 .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
         }
     }
@@ -2827,31 +3115,7 @@ private struct TopBar: View {
 
     /// Quiet `24×24` photo/art trigger in the empty right titlebar corner when Home has today's cover.
     private var homeCoverTriggerButton: some View {
-        let manifest = store.homeCoverManifest
-        let activeVer = manifest?.currentEntry
-        let versionNumber = activeVer?.version ?? 1
         let activeAesthetic = store.config.homeCoverAesthetic
-        let metrics = store.todayDictationMetrics()
-        let hour = Calendar.current.component(.hour, from: Date())
-        let caption: String = {
-            if let existing = activeVer?.captionLine, !existing.isEmpty {
-                return existing
-            }
-            return HomeDayCoverEvolution.captionLine(
-                wordsToday: max(metrics.wordsToday, activeVer?.wordsThen ?? 0),
-                peakHour: metrics.peakHour,
-                lastHourWords: metrics.lastHourWords,
-                hour: hour
-            )
-        }()
-        let versions: [CoverVersionEntry] = (manifest?.versions ?? []).map(\.asCoverVersionEntry)
-        let eyebrow = "Today’s cover · version \(versionNumber) of the day"
-        let saveName = "yap-home-\(manifest?.dayKey ?? HomeDayCoverEvolution.dayKey(for: Date()))-v\(versionNumber)"
-        let fallbackColors: (Color, Color) = (
-            Color(red: 0.11, green: 0.12, blue: 0.16),
-            Color(red: 0.26, green: 0.18, blue: 0.22)
-        )
-
         return Button {
             showHomeCoverPopover.toggle()
         } label: {
@@ -2879,35 +3143,70 @@ private struct TopBar: View {
         .onHover { hoveringHomeCoverTrigger = $0 }
         .help("Today’s cover · \(activeAesthetic.displayName)")
         .popover(isPresented: $showHomeCoverPopover, arrowEdge: .bottom) {
-            CoverArtPopover(
-                image: store.homeCoverImage,
-                fallbackColors: fallbackColors,
-                captionLine: caption,
-                accentColor: Palette.accent,
-                suggestedSaveName: saveName,
-                eyebrowLabel: eyebrow,
-                versions: versions,
-                activeVersion: activeVer?.version,
-                versionDirectory: LocalImageGenerator.homeCoversDirectory,
-                versionCountUnit: "words",
-                aestheticLabel: activeAesthetic.displayName,
-                onStepAesthetic: { delta in
-                    store.onStepHomeCoverAesthetic?(delta)
-                },
-                isRegenerating: store.isGeneratingHomeCover,
-                showRegenerateButton: true,
-                canRegenerate: LocalImageGenerator.isCached,
-                isLandscape: true,
-                onSelectVersion: { entry in
-                    if let match = manifest?.versions.first(where: { $0.version == entry.version }) {
-                        store.onSelectHomeCoverVersion?(match)
-                    }
-                },
-                onRegenerate: {
-                    store.onRegenerateHomeCover?()
-                }
-            )
+            HomeCoverArtPopoverContent(store: store)
         }
+    }
+}
+
+/// Computes cover caption and today's dictation metrics lazily only when the user actually opens
+/// the Home cover popover, avoiding an O(N) history scan on every `TopBar` redraw.
+private struct HomeCoverArtPopoverContent: View {
+    @ObservedObject var store: AppStore
+
+    var body: some View {
+        let manifest = store.homeCoverManifest
+        let activeVer = manifest?.currentEntry
+        let versionNumber = activeVer?.version ?? 1
+        let activeAesthetic = store.config.homeCoverAesthetic
+        let caption: String = {
+            if let existing = activeVer?.captionLine, !existing.isEmpty {
+                return existing
+            }
+            let metrics = store.todayDictationMetrics()
+            let hour = Calendar.current.component(.hour, from: Date())
+            return HomeDayCoverEvolution.captionLine(
+                wordsToday: max(metrics.wordsToday, activeVer?.wordsThen ?? 0),
+                peakHour: metrics.peakHour,
+                lastHourWords: metrics.lastHourWords,
+                hour: hour
+            )
+        }()
+        let versions: [CoverVersionEntry] = (manifest?.versions ?? []).map(\.asCoverVersionEntry)
+        let eyebrow = "Today’s cover · version \(versionNumber) of the day"
+        let saveName = "yap-home-\(manifest?.dayKey ?? HomeDayCoverEvolution.dayKey(for: Date()))-v\(versionNumber)"
+        let fallbackColors: (Color, Color) = (
+            Color(red: 0.11, green: 0.12, blue: 0.16),
+            Color(red: 0.26, green: 0.18, blue: 0.22)
+        )
+
+        CoverArtPopover(
+            image: store.homeCoverImage,
+            fallbackColors: fallbackColors,
+            captionLine: caption,
+            accentColor: Palette.accent,
+            suggestedSaveName: saveName,
+            eyebrowLabel: eyebrow,
+            versions: versions,
+            activeVersion: activeVer?.version,
+            versionDirectory: LocalImageGenerator.homeCoversDirectory,
+            versionCountUnit: "words",
+            aestheticLabel: activeAesthetic.displayName,
+            onStepAesthetic: { delta in
+                store.onStepHomeCoverAesthetic?(delta)
+            },
+            isRegenerating: store.isGeneratingHomeCover,
+            showRegenerateButton: true,
+            canRegenerate: store.imageModelAvailable,
+            isLandscape: true,
+            onSelectVersion: { entry in
+                if let match = manifest?.versions.first(where: { $0.version == entry.version }) {
+                    store.onSelectHomeCoverVersion?(match)
+                }
+            },
+            onRegenerate: {
+                store.onRegenerateHomeCover?()
+            }
+        )
     }
 }
 
@@ -3525,7 +3824,6 @@ private struct ShortcutsStage: View {
 private struct HomeView: View {
     @ObservedObject var store: AppStore
     var chrome: WindowChrome = WindowChrome()
-    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
 
     private enum Status {
@@ -3611,130 +3909,29 @@ private struct HomeView: View {
         isLiveMeetingFocus || isSavedMeetingFocus
     }
 
-    /// True on the main Home library screen (Day Ribbon + flush Meetings & Recent Dictations).
-    private func defaultUpgradeBanner(_ notice: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return HStack(spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Palette.accent)
-            Text(notice)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.primary.opacity(0.9))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 6)
-            Button("Settings") {
-                store.dismissDefaultUpgradeNotice()
-                store.selectedTab = .settings
-                store.selectedSettingsCategory = .dictation
-            }
-            .buttonStyle(QuietButtonStyle())
-            Button("Got it") {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    store.dismissDefaultUpgradeNotice()
-                }
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(shape.fill(Surface.card(scheme)))
-        .overlay(shape.strokeBorder(Palette.accent.opacity(0.28), lineWidth: 0.6))
-    }
-
     private var showsLibraryDashboard: Bool {
         showsNotetaker && !isInMeetingFocusWorkspace && !store.showingSpeakerProfiles && !store.needsPermission
     }
 
+    /// Keep the library dashboard mounted (hidden, with `isActive = false` -> 0% idle CPU) while
+    /// reviewing a meeting or speaker profiles so "Back to Meetings" is instant and preserves scroll.
+    private var keepsLibraryDashboardAlive: Bool {
+        showsNotetaker && !store.needsPermission
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if showsLibraryDashboard, let notice = store.defaultUpgradeNotice {
-                defaultUpgradeBanner(notice)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .transition(.opacity)
-            }
-
-            if showsLibraryDashboard && store.showsHomeStats {
-                HomeStatsHeader(store: store, style: store.homeStatsStyle, isActiveTab: isActiveTab) { meetingId in
-                    store.showingSpeakerProfiles = false
-                    store.viewingLiveMeeting = false
-                    store.selectMeeting(id: meetingId)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
-                .contentShape(Rectangle())
-                .contextMenu {
-                    ForEach(HomeStatsStyle.allCases) { style in
-                        Button {
-                            store.setHomeStatsStyle(style)
-                        } label: {
-                            if store.homeStatsStyle == style {
-                                Label(style.title, systemImage: "checkmark")
-                            } else {
-                                Text(style.title)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Hide header") {
-                        store.setShowsHomeStats(false)
-                    }
-                }
-                .transition(.opacity)
-            }
-
-            if showsLibraryDashboard {
-                // Home Option B: Dedicated Meetings column (with any ambient follow-up cues at its top) on the left +
-                // compact Record card, single-row Ambient status bar, and Recent dictations in the right rail
-                // (responsive single-column fallback below 640 pt).
-                GeometryReader { geo in
-                    let useSplitRail = geo.size.width >= 640
-                    let railWidth: CGFloat = geo.size.width >= 760 ? 288 : max(248, min(288, geo.size.width * 0.37))
-                    HStack(alignment: .top, spacing: 0) {
-                        VStack(spacing: 0) {
-                            HomeOpenLoopsStrip(store: store) { sessionId, timestamp in
-                                // Ambient loops open their conversation on the Ambient tab, never in MEETINGS.
-                                store.openOpenLoopSession(id: sessionId, at: timestamp)
-                            }
-                            HomeNotetakerView(
-                                store: store,
-                                sideBySideNotesActive: false,
-                                windowChrome: nil,
-                                embeddedInRightRail: useSplitRail,
-                                isActiveTab: isActiveTab
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: geo.size.height, alignment: .top)
-                        .clipped()
-
-                        if useSplitRail {
-                            VStack(spacing: 8) {
-                                HomeRecordComposerCard(store: store, railWidth: railWidth)
-                                HomeCompactAmbientBar(store: store)
-                                if store.historyEntries.isEmpty {
-                                    Stage {
-                                        DictationStage(store: store, scripted: false).transition(.opacity)
-                                    }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                } else {
-                                    RecentDictationsCard(store: store)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                        .transition(.opacity)
-                                }
-                            }
-                            .padding(.trailing, 12)
-                            .padding(.top, 10)
-                            .padding(.bottom, 12)
-                            .frame(width: railWidth + 12, height: geo.size.height, alignment: .top)
-                        }
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-                }
+        ZStack {
+            if keepsLibraryDashboardAlive {
+                IsolatedHomeLibraryContainer(
+                    store: store,
+                    visible: showsLibraryDashboard,
+                    colorScheme: scheme
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+                .allowsHitTesting(showsLibraryDashboard)
+            }
+
+            if !showsLibraryDashboard {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
                         if showsNotetaker {
@@ -3742,8 +3939,7 @@ private struct HomeView: View {
                                 store: store,
                                 sideBySideNotesActive: isInMeetingFocusWorkspace,
                                 windowChrome: isInMeetingFocusWorkspace ? chrome : nil,
-                                embeddedInRightRail: false,
-                                isActiveTab: isActiveTab
+                                embeddedInRightRail: false
                             )
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
@@ -3799,45 +3995,16 @@ private struct HomeView: View {
                        let doc = store.selectedMeetingDocument,
                        store.config.meetingAlbumArtEnabled
                     {
-                        let liveBackdrop = store.meetingDetailCoverId == doc.id ? store.meetingDetailCoverBackdrop : nil
-                        let diskCoverURL = LocalImageGenerator.meetingCoverURL(
-                            meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
+                        MeetingDetailBackdropOverlay(
+                            store: store,
+                            coverBackdrops: store.coverBackdrops,
+                            doc: doc
                         )
-                        let resolvedCover = MeetingCoverStateResolver.resolve(
-                            forMeetingId: doc.id,
-                            active: MeetingCoverActiveState(
-                                meetingId: liveBackdrop != nil ? doc.id : nil,
-                                image: nil,
-                                path: liveBackdrop?.imagePath,
-                                palette: liveBackdrop?.palette,
-                                caption: ""
-                            ),
-                            albumArtEnabled: store.config.meetingAlbumArtEnabled,
-                            previewCoverURL: store.previewMeetingCoverURL,
-                            diskCoverURL: diskCoverURL
-                        )
-                        let isGenerating = store.meetingDetailGeneratingCoverId == doc.id
-                        let showLivingFallback = isGenerating && resolvedCover.path == nil && resolvedCover.palette == nil
-                        if resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallback {
-                            let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
-                            AppleMusicCoverBackdrop(
-                                image: resolvedCover.image,
-                                imagePath: resolvedCover.path,
-                                palette: resolvedCover.palette,
-                                fallbackColors: showLivingFallback ? (fallbackTriad.0, fallbackTriad.2) : nil,
-                                height: 300,
-                                opacity: 0.62,
-                                revision: liveBackdrop?.revision ?? 0
-                            )
-                            .allowsHitTesting(false)
-                        }
                     }
                 }
                 .animation(.snappy(duration: 0.22), value: store.showsSavedMeetingCompanionRail)
             }
         }
-        .animation(.snappy(duration: 0.24), value: store.homeStatsStyle)
-        .animation(.snappy(duration: 0.2), value: store.showsHomeStats)
         .onAppear {
             store.refreshCachedHomeCover()
         }
@@ -3876,6 +4043,335 @@ private struct HomeView: View {
             .buttonStyle(MatteButtonStyle())
         case .listening, .transcribing, .loading, .ready:
             EmptyView()
+        }
+    }
+}
+
+private struct HomeLibraryDashboardView: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    private func defaultUpgradeBanner(_ notice: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+            Text(notice)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("Settings") {
+                store.dismissDefaultUpgradeNotice()
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .dictation
+            }
+            .buttonStyle(QuietButtonStyle())
+            Button("Got it") {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.dismissDefaultUpgradeNotice()
+                }
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Palette.accent.opacity(0.28), lineWidth: 0.6))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let notice = store.defaultUpgradeNotice {
+                defaultUpgradeBanner(notice)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .transition(.opacity)
+            }
+
+            if store.showsHomeStats {
+                HomeStatsHeader(store: store, style: store.homeStatsStyle) { meetingId in
+                    store.showingSpeakerProfiles = false
+                    store.viewingLiveMeeting = false
+                    store.selectMeeting(id: meetingId)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    ForEach(HomeStatsStyle.allCases) { style in
+                        Button {
+                            store.setHomeStatsStyle(style)
+                        } label: {
+                            if store.homeStatsStyle == style {
+                                Label(style.title, systemImage: "checkmark")
+                            } else {
+                                Text(style.title)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Hide header") {
+                        store.setShowsHomeStats(false)
+                    }
+                }
+                .transition(.opacity)
+            }
+
+            // Home Option B: Dedicated Meetings column (with any ambient follow-up cues at its top) on the left +
+            // compact Record card, single-row Ambient status bar, and Recent dictations in the right rail
+            // (responsive single-column fallback below 640 pt).
+            GeometryReader { geo in
+                let useSplitRail = geo.size.width >= 640
+                let railWidth: CGFloat = geo.size.width >= 760 ? 288 : max(248, min(288, geo.size.width * 0.37))
+                HStack(alignment: .top, spacing: 0) {
+                    VStack(spacing: 0) {
+                        HomeOpenLoopsStrip(store: store) { sessionId, timestamp in
+                            // Ambient loops open their conversation on the Ambient tab, never in MEETINGS.
+                            store.openOpenLoopSession(id: sessionId, at: timestamp)
+                        }
+                        HomeNotetakerView(
+                            store: store,
+                            sideBySideNotesActive: false,
+                            windowChrome: nil,
+                            embeddedInRightRail: useSplitRail,
+                            libraryOnly: true
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: geo.size.height, alignment: .top)
+                    .clipped()
+
+                    if useSplitRail {
+                        VStack(spacing: 8) {
+                            HomeRecordComposerCard(store: store, railWidth: railWidth)
+                            HomeCompactAmbientBar(store: store)
+                            if store.historyEntries.isEmpty {
+                                Stage {
+                                    DictationStage(store: store, scripted: false).transition(.opacity)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                RecentDictationsCard(store: store)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .padding(.trailing, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 12)
+                        .frame(width: railWidth + 12, height: geo.size.height, alignment: .top)
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .animation(.snappy(duration: 0.24), value: store.homeStatsStyle)
+        .animation(.snappy(duration: 0.2), value: store.showsHomeStats)
+    }
+}
+
+private struct HomeLibraryRootView: View {
+    let store: AppStore
+    let visibility: TabVisibilityModel
+    @ObservedObject var appearance: IsolatedTabAppearance
+
+    var body: some View {
+        HomeLibraryDashboardView(store: store)
+            .environment(\.yapTabVisibility, visibility)
+            .environment(\.colorScheme, appearance.colorScheme)
+            .tint(Palette.accent)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private final class IsolatedHomeLibraryNSView: NSView {
+    private var host: IsolatedTabHostingView<HomeLibraryRootView>?
+    private var visibility: TabVisibilityModel?
+    private var tabAppearance: IsolatedTabAppearance?
+    private weak var observedParent: TabVisibilityModel?
+    private var cancellables: Set<AnyCancellable> = []
+    private var isLibraryVisible = false
+    private var parentActive = true
+    private var parentOnScreen = true
+
+    override func layout() {
+        super.layout()
+        guard let host, !host.isHidden else { return }
+        if host.frame != bounds {
+            host.frame = bounds
+            host.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func updateEffectiveVisibility() {
+        guard let host, let visibility else { return }
+        let effectiveActive = isLibraryVisible && parentActive
+        if visibility.isActive != effectiveActive {
+            visibility.isActive = effectiveActive
+            if !effectiveActive {
+                host.allowHiddenLayoutPass = true
+            }
+        }
+        if visibility.isWindowOnScreen != parentOnScreen {
+            visibility.isWindowOnScreen = parentOnScreen
+            if !effectiveActive {
+                host.allowHiddenLayoutPass = true
+            }
+        }
+    }
+
+    func sync(
+        store: AppStore,
+        visible: Bool,
+        colorScheme: ColorScheme,
+        parentVisibility: TabVisibilityModel?,
+        fallbackActive: Bool,
+        fallbackOnScreen: Bool
+    ) {
+        isLibraryVisible = visible
+        if observedParent !== parentVisibility {
+            observedParent = parentVisibility
+            cancellables.removeAll()
+            if let parentVisibility {
+                parentActive = parentVisibility.isActive
+                parentOnScreen = parentVisibility.isWindowOnScreen
+                parentVisibility.$isActive
+                    .dropFirst()
+                    .sink { [weak self] active in
+                        self?.parentActive = active
+                        self?.updateEffectiveVisibility()
+                    }
+                    .store(in: &cancellables)
+                parentVisibility.$isWindowOnScreen
+                    .dropFirst()
+                    .sink { [weak self] onScreen in
+                        self?.parentOnScreen = onScreen
+                        self?.updateEffectiveVisibility()
+                    }
+                    .store(in: &cancellables)
+            } else {
+                parentActive = fallbackActive
+                parentOnScreen = fallbackOnScreen
+            }
+        } else if parentVisibility == nil {
+            parentActive = fallbackActive
+            parentOnScreen = fallbackOnScreen
+        }
+
+        if host == nil && visible {
+            let vis = TabVisibilityModel(isActive: parentActive, isWindowOnScreen: parentOnScreen)
+            let app = IsolatedTabAppearance(colorScheme: colorScheme)
+            let root = HomeLibraryRootView(store: store, visibility: vis, appearance: app)
+            let created = IsolatedTabHostingView(rootView: root)
+            created.sizingOptions = []
+            created.safeAreaRegions = []
+            created.translatesAutoresizingMaskIntoConstraints = true
+            created.autoresizingMask = []
+            created.frame = bounds
+            addSubview(created)
+            host = created
+            visibility = vis
+            tabAppearance = app
+        }
+
+        guard let host, let tabAppearance else { return }
+        let wasHidden = host.isHidden
+        if tabAppearance.colorScheme != colorScheme {
+            tabAppearance.colorScheme = colorScheme
+        }
+        updateEffectiveVisibility()
+        if host.isHidden != !visible {
+            host.isHidden = !visible
+        }
+        if visible {
+            if wasHidden {
+                host.resumeFromHiddenIfNeeded()
+            }
+            if host.frame != bounds {
+                host.frame = bounds
+            }
+        }
+    }
+}
+
+private struct IsolatedHomeLibraryContainer: NSViewRepresentable {
+    let store: AppStore
+    let visible: Bool
+    let colorScheme: ColorScheme
+    @Environment(\.yapTabVisibility) private var parentVisibility
+    @Environment(\.yapIsActiveTab) private var fallbackActive
+    @Environment(\.yapWindowOnScreen) private var fallbackOnScreen
+
+    func makeNSView(context: Context) -> IsolatedHomeLibraryNSView {
+        let view = IsolatedHomeLibraryNSView(frame: .zero)
+        view.sync(
+            store: store,
+            visible: visible,
+            colorScheme: colorScheme,
+            parentVisibility: parentVisibility,
+            fallbackActive: fallbackActive,
+            fallbackOnScreen: fallbackOnScreen
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: IsolatedHomeLibraryNSView, context: Context) {
+        nsView.sync(
+            store: store,
+            visible: visible,
+            colorScheme: colorScheme,
+            parentVisibility: parentVisibility,
+            fallbackActive: fallbackActive,
+            fallbackOnScreen: fallbackOnScreen
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: IsolatedHomeLibraryNSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
+private struct MeetingDetailBackdropOverlay: View {
+    let store: AppStore
+    @ObservedObject var coverBackdrops: AppStore.CoverBackdropModel
+    let doc: MeetingTranscriptDocument
+
+    var body: some View {
+        let liveBackdrop = coverBackdrops.meetingDetailCoverId == doc.id ? coverBackdrops.meetingDetailCoverBackdrop : nil
+        let diskCoverURL = LocalImageGenerator.meetingCoverURL(
+            meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
+        )
+        let resolvedCover = MeetingCoverStateResolver.memory(
+            forMeetingId: doc.id,
+            active: MeetingCoverActiveState(
+                meetingId: liveBackdrop != nil ? doc.id : nil,
+                image: nil,
+                path: liveBackdrop?.imagePath,
+                palette: liveBackdrop?.palette,
+                caption: ""
+            ),
+            albumArtEnabled: store.config.meetingAlbumArtEnabled,
+            previewCoverURL: store.previewMeetingCoverURL,
+            diskCoverURL: diskCoverURL
+        )
+        let isGenerating = coverBackdrops.meetingDetailGeneratingCoverId == doc.id
+        let showLivingFallback = isGenerating && resolvedCover.path == nil && resolvedCover.palette == nil
+        if resolvedCover.path != nil || resolvedCover.palette != nil || showLivingFallback {
+            let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
+            AppleMusicCoverBackdrop(
+                image: resolvedCover.image,
+                imagePath: resolvedCover.path,
+                palette: resolvedCover.palette,
+                fallbackColors: showLivingFallback ? (fallbackTriad.0, fallbackTriad.2) : nil,
+                height: 300,
+                opacity: 0.62,
+                revision: liveBackdrop?.revision ?? 0
+            )
+            .allowsHitTesting(false)
         }
     }
 }
@@ -4123,7 +4619,7 @@ private struct RecentStage: View {
                     RecentHeader(store: store)
                 } content: {
                     VStack(spacing: 0) {
-                        ForEach(store.historyDays.flatMap(\.items).prefix(rows)) { item in
+                        ForEach(Array(store.historyDays.lazy.flatMap(\.items).prefix(rows))) { item in
                             RecentRow(item: item) { store.onCopyText?(item.entry.text) }
                         }
                         Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
@@ -4188,16 +4684,22 @@ private struct LevelBars: View {
     let active: Bool
     let busy: Bool
     let levelProvider: (() -> Float)?
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
-    @Environment(\.yapIsActiveTab) private var isActiveTab
 
     var body: some View {
-        let shouldTick = (active || busy) && isActiveTab && windowOnScreen
         Group {
-            if shouldTick {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldTick)) { timeline in
-                    Canvas { context, size in
-                        draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+            if active || busy {
+                TabVisibilityReader { isActiveTab, windowOnScreen in
+                    let shouldTick = isActiveTab && windowOnScreen
+                    if shouldTick {
+                        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldTick)) { timeline in
+                            Canvas { context, size in
+                                draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+                            }
+                        }
+                    } else {
+                        Canvas { context, size in
+                            draw(in: &context, size: size, time: 0)
+                        }
                     }
                 }
             } else {
@@ -4404,7 +4906,6 @@ private struct PermissionCard<Trailing: View>: View {
 
 private struct HistoryView: View {
     @ObservedObject var store: AppStore
-    var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
     @State private var moodFilter: MeetingEmotion? = nil
@@ -4415,34 +4916,18 @@ private struct HistoryView: View {
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasActiveFilter: Bool { moodFilter != nil || onlyNotMe }
 
-    private struct FilterSummary {
-        var moodCounts: [MeetingEmotion: Int] = [:]
-        var notMeCount: Int = 0
-        var hasAnyMood: Bool = false
+    private struct Filter: Equatable {
+        let query: String
+        let mood: MeetingEmotion?
+        let notMe: Bool
+        let revision: Int
     }
+    @State private var filtered: (key: Filter, days: [HistoryDay])?
 
-    private var filterSummary: FilterSummary {
-        var summary = FilterSummary()
-        for entry in store.historyEntries {
-            if !entry.isByMe {
-                summary.notMeCount += 1
-            } else if let emotion = entry.parsedEmotion {
-                summary.moodCounts[emotion, default: 0] += 1
-                summary.hasAnyMood = true
-            }
-            if entry.parsedEmotion != nil {
-                summary.hasAnyMood = true
-            }
-        }
-        return summary
-    }
-
-    private var matchingDays: [HistoryDay] {
-        let query = trimmedQuery
-        let mood = moodFilter
-        let notMe = onlyNotMe
-        guard !query.isEmpty || mood != nil || notMe else { return store.historyDays }
-        return store.historyDays.compactMap { day in
+    nonisolated private static func matchingDays(_ days: [HistoryDay], filter: Filter) -> [HistoryDay] {
+        let query = filter.query, mood = filter.mood, notMe = filter.notMe
+        return days.compactMap { day in
+            guard !Task.isCancelled else { return nil }
             let items = day.items.filter { item in
                 let e = item.entry
                 if notMe && e.isByMe { return false }
@@ -4461,8 +4946,11 @@ private struct HistoryView: View {
     }
 
     var body: some View {
-        let days = matchingDays
-        let summary = filterSummary
+        let filter = Filter(query: trimmedQuery, mood: moodFilter, notMe: onlyNotMe, revision: store.historyRevision)
+        let searching = !filter.query.isEmpty || hasActiveFilter
+        let waiting = searching && filtered?.key != filter
+        let days = searching ? (filtered?.days ?? []) : store.historyDays
+        let summary = store.historyFilters
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -4481,7 +4969,9 @@ private struct HistoryView: View {
             .padding(.top, 10)
             .padding(.bottom, 8)
 
-            if days.isEmpty {
+            if waiting {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if days.isEmpty {
                 emptyState
             } else {
                 ScrollView {
@@ -4512,15 +5002,23 @@ private struct HistoryView: View {
         }
         .background {
             // ⌘F, without a visible button.
-            if isActiveTab {
-                Button("Search") { searchFocused = true }
+            TabVisibilityReader { active, _ in
+                if active {
+                    Button("Search") { searchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
                     .opacity(0)
                     .accessibilityHidden(true)
+                }
+            }
+            TabActivityObserver { active in
+                if !active { searchFocused = false }
             }
         }
-        .onChange(of: isActiveTab) { _, active in
-            if !active { searchFocused = false }
+        .task(id: filter) {
+            guard searching else { filtered = nil; return }
+            let source = store.historyDays
+            let result = await PageLoading.run { Self.matchingDays(source, filter: filter) }
+            if !Task.isCancelled { filtered = (filter, result) }
         }
         .alert("Clear your dictation history?", isPresented: $confirmClear) {
             Button("Cancel", role: .cancel) {}
@@ -4572,7 +5070,7 @@ private struct HistoryView: View {
         .animation(.easeOut(duration: 0.12), value: searchFocused)
     }
 
-    private func filterBar(summary: FilterSummary) -> some View {
+    private func filterBar(summary: HistorySnapshot.FilterSummary) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 historyFilterPill(
@@ -4691,6 +5189,21 @@ private struct HistoryView: View {
     }
 }
 
+private struct DaySleeve: Sendable {
+    let url: URL
+    let asset: CoverAsset
+    let manifest: HomeDayCoverManifest?
+
+    static func load(dayKey: String, preview: URL?, manifest: HomeDayCoverManifest? = nil) -> Self? {
+        if let preview, let asset = CoverAsset.load(preview) {
+            return Self(url: preview, asset: asset, manifest: manifest)
+        }
+        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
+              let asset = CoverAsset.load(cached.url) else { return nil }
+        return Self(url: cached.url, asset: asset, manifest: cached.manifest)
+    }
+}
+
 private struct HistoryDaySectionHeader: View {
     let day: HistoryDay
     let isFirst: Bool
@@ -4700,10 +5213,12 @@ private struct HistoryDaySectionHeader: View {
     @State private var showCoverPopover = false
     @State private var selectedVersion: Int? = nil
 
+    @State private var sleeve: DaySleeve?
+    @State private var versionImage: NSImage?
+
     var body: some View {
-        let cached = store.cachedHistoryDayCover(forDayKey: day.dayKey)
         HStack(spacing: 7) {
-            if let cached {
+            if let cached = sleeve {
                 let manifest = cached.manifest
                 let activeEntry: HomeDayCoverVersion? = {
                     if let selectedVersion, let found = manifest?.versions.first(where: { $0.version == selectedVersion }) {
@@ -4711,17 +5226,8 @@ private struct HistoryDaySectionHeader: View {
                     }
                     return manifest?.currentEntry
                 }()
-                let displayedImage: NSImage = {
-                    if let activeEntry,
-                       let img = LocalImageGenerator.loadCachedImage(
-                           at: LocalImageGenerator.homeCoversDirectory.appendingPathComponent(activeEntry.fileName)
-                       )
-                    {
-                        return img
-                    }
-                    return cached.image
-                }()
-                let dayWords = day.items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+                let displayedImage = versionImage ?? cached.asset.image
+                let dayWords = day.items.reduce(0) { $0 + $1.wordCount }
                 let aesthetic = activeEntry?.aesthetic ?? manifest?.aesthetic ?? store.config.homeCoverAesthetic
                 let caption: String = {
                     if let existing = activeEntry?.captionLine, !existing.isEmpty {
@@ -4746,8 +5252,8 @@ private struct HistoryDaySectionHeader: View {
                     showCoverPopover.toggle()
                 } label: {
                     FramelessAlbumSleeve(
-                        image: cached.image,
-                        palette: CoverColorPalette.loadOrExtract(forImageAt: cached.url),
+                        image: cached.asset.image,
+                        palette: cached.asset.palette,
                         fallbackColors: (
                             Color(red: 0.11, green: 0.12, blue: 0.16),
                             Color(red: 0.24, green: 0.18, blue: 0.22)
@@ -4792,6 +5298,23 @@ private struct HistoryDaySectionHeader: View {
         .padding(.top, isFirst ? 2 : 12)
         .padding(.bottom, 4)
         .background(Surface.windowTint(scheme))
+        .task(id: "\(day.dayKey ?? "")|\(store.homeCoverRevision)") {
+            guard let key = day.dayKey else { sleeve = nil; return }
+            let preview = store.previewHistoryDayCovers[key]
+            let loaded = await PageLoading.run { DaySleeve.load(dayKey: key, preview: preview) }
+            guard !Task.isCancelled else { return }
+            selectedVersion = nil
+            versionImage = nil
+            sleeve = loaded
+        }
+        .task(id: selectedVersion) {
+            guard let selectedVersion,
+                  let entry = sleeve?.manifest?.versions.first(where: { $0.version == selectedVersion }) else { return }
+            let asset = await PageLoading.run {
+                CoverAsset.load(LocalImageGenerator.homeCoversDirectory.appendingPathComponent(entry.fileName))
+            }
+            if !Task.isCancelled { versionImage = asset?.image }
+        }
     }
 }
 
@@ -4933,7 +5456,7 @@ private struct HistoryRow: View {
 
 private struct SettingsView: View {
     @ObservedObject var store: AppStore
-    var isActiveTab: Bool = true
+    @ObservedObject private var navigation: AppStore.SettingsNavigationModel
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
@@ -4945,6 +5468,11 @@ private struct SettingsView: View {
     @State private var searchQuery = ""
     @State private var confirmForgetAllLearned = false
     @Environment(\.colorScheme) private var scheme
+
+    init(store: AppStore) {
+        _store = ObservedObject(wrappedValue: store)
+        _navigation = ObservedObject(wrappedValue: store.settingsNavigation)
+    }
 
     private let presets: [(label: String, spec: String)] = [
         ("fn", "fn"),
@@ -5069,13 +5597,13 @@ private struct SettingsView: View {
                                 if ids.contains("app") { appSection.id("app") }
                             }
                         } else {
-                            switch store.selectedSettingsCategory {
+                            switch navigation.selectedCategory {
                             case .shortcuts:
                                 hotkeySection.id("hotkey")
                             case .models:
                                 ModelStorageSection(store: store).id("storage")
                                 individualModelsDisclosureSection
-                                if showIndividualModels || isIndividualModelAnchor(store.focusSettingsAnchor) {
+                                if showIndividualModels || isIndividualModelAnchor(navigation.focusSettingsAnchor) {
                                     modelSection.id("model")
                                     LocalLLMModelSection(store: store).id("localllm")
                                     LocalImageModelSection(store: store).id("imggen")
@@ -5114,12 +5642,12 @@ private struct SettingsView: View {
                     .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onAppear {
-                        if isIndividualModelAnchor(store.focusSettingsAnchor) { showIndividualModels = true }
+                        if isIndividualModelAnchor(navigation.focusSettingsAnchor) { showIndividualModels = true }
                         scrollToPendingSection(proxy)
                     }
-                    .onChange(of: store.focusUpdatesPending) { scrollToPendingSection(proxy) }
-                    .onChange(of: store.focusSettingsAnchor) {
-                        if isIndividualModelAnchor(store.focusSettingsAnchor) { showIndividualModels = true }
+                    .onChange(of: navigation.focusUpdatesPending) { scrollToPendingSection(proxy) }
+                    .onChange(of: navigation.focusSettingsAnchor) {
+                        if isIndividualModelAnchor(navigation.focusSettingsAnchor) { showIndividualModels = true }
                         scrollToPendingSection(proxy)
                     }
                 }
@@ -5182,11 +5710,11 @@ private struct SettingsView: View {
                     ForEach(AppStore.SettingsCategory.allCases) { category in
                         SettingsSidebarRow(
                             category: category,
-                            selected: store.selectedSettingsCategory == category,
+                            selected: navigation.selectedCategory == category,
                             badgeCount: badgeCount(for: category),
                             showAttentionDot: showsAttentionDot(for: category)
                         ) {
-                            store.selectedSettingsCategory = category
+                            navigation.selectedCategory = category
                         }
                     }
                 }
@@ -5690,6 +6218,7 @@ private struct SettingsView: View {
             ForEach(ModelID.speedPresets, id: \.self) { model in
                 ModelRow(
                     model: model,
+                    cacheStamp: store.modelCacheStamp,
                     showUnderlyingModelName: true,
                     selected: store.config.model == model.rawValue,
                     ready: store.state.modelReady,
@@ -5736,6 +6265,7 @@ private struct SettingsView: View {
                         ForEach(ModelID.otherModels, id: \.self) { model in
                             ModelRow(
                                 model: model,
+                                cacheStamp: store.modelCacheStamp,
                                 showUnderlyingModelName: false,
                                 selected: store.config.model == model.rawValue,
                                 ready: store.state.modelReady,
@@ -5942,7 +6472,7 @@ private struct SettingsView: View {
     }
 
     private var localPolishNote: String {
-        if DictationRewriter.isAvailable {
+        if store.rewriteEngineAvailable {
             return "Uses your on-device MLX model (Settings → Models) for grammar, self-correction, and app-aware tone — runs speculatively while you finish speaking (~0–16 ms at key-up)."
         }
         return "No local language model is available in this build. Falls back cleanly to standard formatting."
@@ -5960,13 +6490,11 @@ private struct SettingsView: View {
     }
 
     private var resourceTimelineSection: some View {
-        let resourcesVisible = isActiveTab && (store.selectedSettingsCategory == .resources || !trimmedSearch.isEmpty)
-        return ResourceTimelineSection(
+        ResourceTimelineSection(
             monitor: store.resourcePreviewMonitor ?? ResourceUsageMonitor.shared,
             referenceNow: store.resourcePreviewNow,
             isPreview: store.resourcePreviewMonitor != nil
         )
-        .environment(\.yapIsActiveTab, resourcesVisible)
     }
 
     private var homeSection: some View {
@@ -6183,13 +6711,8 @@ private struct SettingsView: View {
             ))
 
             ForEach(store.config.sendApps.filter { $0 != "*" }, id: \.self) { bundleID in
-                HStack(spacing: 8) {
-                    AppIconView(bundleID: bundleID)
-                    Text(appDisplayName(for: bundleID))
-                    Spacer()
-                    RemoveButton(label: "Remove \(appDisplayName(for: bundleID))") {
-                        store.updateConfig { $0.sendApps.removeAll { $0 == bundleID } }
-                    }
+                AutoSendAppRow(bundleID: bundleID) {
+                    store.updateConfig { $0.sendApps.removeAll { $0 == bundleID } }
                 }
             }
 
@@ -6459,11 +6982,6 @@ private struct SettingsView: View {
         }
     }
 
-    private func appDisplayName(for bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
-        return FileManager.default.displayName(atPath: url.path)
-    }
-
     private func addWord() {
         let trimmed = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -6628,6 +7146,7 @@ struct ModelMeasuredStats: Equatable {
 
 private struct ModelRow: View {
     let model: ModelID
+    let cacheStamp: Int
     let showUnderlyingModelName: Bool
     let selected: Bool
     let ready: Bool
@@ -6638,8 +7157,9 @@ private struct ModelRow: View {
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
+    @State private var cached = false
+
     var body: some View {
-        let cached = model.isCached
         let profile = model.speedProfile
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
@@ -6741,6 +7261,11 @@ private struct ModelRow: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .task(id: "\(cacheStamp)|\(ready)") {
+            let model = model
+            let value = await PageLoading.run { model.isCached }
+            if !Task.isCancelled { cached = value }
+        }
         .onTapGesture {
             if cached && !selected {
                 onSelect()
@@ -6917,20 +7442,35 @@ struct FlowLayout: Layout {
     }
 }
 
-private struct AppIconView: View {
+private struct AutoSendAppRow: View {
     let bundleID: String
+    let remove: () -> Void
+    private struct AppInfo: @unchecked Sendable {
+        let name: String
+        let icon: NSImage
+    }
+    @State private var app: AppInfo?
 
     var body: some View {
-        let image: NSImage = {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                return NSWorkspace.shared.icon(forFile: url.path)
+        let name = app?.name ?? bundleID
+        HStack(spacing: 8) {
+            (app.map { Image(nsImage: $0.icon) } ?? Image(systemName: "app"))
+                .resizable()
+                .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+            Text(name)
+            Spacer()
+            RemoveButton(label: "Remove \(name)", action: remove)
+        }
+        .task(id: bundleID) {
+            let id = bundleID
+            let result = await PageLoading.run { () -> AppInfo? in
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
+                return AppInfo(name: FileManager.default.displayName(atPath: url.path),
+                               icon: NSWorkspace.shared.icon(forFile: url.path))
             }
-            return NSImage(systemSymbolName: "app", accessibilityDescription: nil) ?? NSImage()
-        }()
-        Image(nsImage: image)
-            .resizable()
-            .frame(width: 18, height: 18)
-            .accessibilityHidden(true)
+            if !Task.isCancelled { app = result }
+        }
     }
 }
 

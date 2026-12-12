@@ -347,12 +347,7 @@ struct HomeCompactAmbientBar: View {
     @ObservedObject var store: AppStore
     @Environment(\.colorScheme) private var scheme
 
-    private var todaysAmbientMomentsCount: Int {
-        let cal = Calendar.current
-        return store.meetingSessions.ambientMoments.reduce(0) { count, rec in
-            count + ((rec.createdDate.map(cal.isDateInToday) ?? false) ? 1 : 0)
-        }
-    }
+    private var todaysAmbientMomentsCount: Int { store.homeLibrary.todayCount }
 
     private var isVisible: Bool {
         store.ambientSnapshot.isRunningOrFinalizing || todaysAmbientMomentsCount > 0
@@ -450,9 +445,11 @@ struct HomeNotetakerView: View {
     var windowChrome: WindowChrome? = nil
     /// True in Home Option B when Record & Ambient live in the right rail and this column is dedicated to Meetings.
     var embeddedInRightRail: Bool = false
+    /// When true, this instance stays locked to `libraryCanvas` inside `IsolatedHomeLibraryContainer`
+    /// so opening a meeting or speaker profile never tears down the library list or duplicates detail state.
+    var libraryOnly: Bool = false
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.yapWindowOnScreen) private var windowOnScreen
 
     private enum LivePane: String, CaseIterable {
         case transcript = "Live Transcript"
@@ -489,10 +486,10 @@ struct HomeNotetakerView: View {
 
     private struct TranscriptLayoutCache {
         var key: String = ""
+        var moodReadout: String = ""
         var filteredSegments: [MeetingSegment] = []
         var displayBlocks: [TranscriptDisplayBlock] = []
         var blockIdForSegment: [String: String] = [:]
-        var speakerMetaById: [String: TranscriptSpeakerMeta] = [:]
         /// O(log N) active-turn lookup over `filteredSegments` for 30 Hz playback highlighting.
         var timelineIndex = MeetingTimelineIndex([])
     }
@@ -627,9 +624,7 @@ struct HomeNotetakerView: View {
             librarySearchCompletedQuery = ""
             return
         }
-        let savedSessions = store.meetingSessions.formalMeetings.filter {
-            $0.id != store.activeMeetingId && $0.status != .recording
-        }
+        let savedSessions = store.homeLibrary.sessions
         try? await Task.sleep(nanoseconds: 120_000_000)
         guard !Task.isCancelled else { return }
         let computed: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = await Task.detached(
@@ -657,30 +652,40 @@ struct HomeNotetakerView: View {
     }
 
     private var canvasWithCoverLifecycle: some View {
-        activeCanvas
+        return activeCanvas
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                TabActivityObserver(
+                    onChange: { active in
+                        if active {
+                            listCoverPrefetcher.pumpIfNeeded()
+                        } else {
+                            if !libraryOnly {
+                                audioPlayer.stop()
+                            }
+                            listCoverPrefetcher.pauseAndClearQueue()
+                        }
+                    }
+                )
+            }
             .onAppear {
                 if store.meetingSessions.isEmpty {
                     store.reloadMeetings()
                 }
-                syncAudioPlayerToSelectedMeeting()
-                if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
+                if !libraryOnly {
+                    syncAudioPlayerToSelectedMeeting()
+                    if let previewSearch = store.previewTranscriptSearch { searchQuery = previewSearch }
+                }
                 listCoverPrefetcher.extraBusyCheck = { [store] in
                     store.isRecordingMeeting || store.isFinalizingMeeting || !store.finalizingMeetingIds.isEmpty
                 }
             }
-            .onChange(of: isActiveTab) { _, active in
-                if active {
-                    listCoverPrefetcher.pumpIfNeeded()
-                } else {
-                    audioPlayer.stop()
-                    listCoverPrefetcher.pauseAndClearQueue()
-                }
-            }
             .onDisappear {
-                audioPlayer.stop()
+                if !libraryOnly {
+                    audioPlayer.stop()
+                    transcriptCache = TranscriptLayoutCache()
+                }
                 listCoverPrefetcher.pauseAndClearQueue()
-                transcriptCache = TranscriptLayoutCache()
             }
             .onChange(of: store.config.meetingAlbumArtEnabled) { _, enabled in
                 if !enabled { listCoverPrefetcher.pauseAndClearQueue() }
@@ -695,12 +700,13 @@ struct HomeNotetakerView: View {
 
     private func handleCoverPaletteNotification(_ note: Notification) {
         guard let path = note.object as? String else { return }
+        let url = URL(fileURLWithPath: path, isDirectory: false)
+        let parent = url.deletingLastPathComponent()
+        guard LocalImageGenerator.meetingCoverURL(meetingDirectory: parent).lastPathComponent == url.lastPathComponent else { return }
+        let directory = parent.path
         if let matching = store.meetingSessions.first(where: { session in
             guard !session.directoryPath.isEmpty else { return false }
-            let expected = LocalImageGenerator.meetingCoverURL(
-                meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true)
-            ).standardizedFileURL.path
-            return expected == path
+            return session.directoryPath == directory
         }) {
             listCoverPrefetcher.markCoverUpdated(meetingId: matching.id)
         }
@@ -712,6 +718,7 @@ struct HomeNotetakerView: View {
                 VoiceprintSyncSheet(store: store) { showVoiceprintSync = false }
             }
             .onChange(of: store.selectedMeetingDocument?.id) { _, id in
+                guard !libraryOnly else { return }
                 if activeMeetingCoverMeetingId != id {
                     clearActiveMeetingCoverState()
                 }
@@ -729,7 +736,7 @@ struct HomeNotetakerView: View {
                 }
             }
             .onChange(of: audioPlayer.isAvailable) { _, ready in
-                guard ready, let pending = store.pendingMeetingJump,
+                guard !libraryOnly, ready, let pending = store.pendingMeetingJump,
                       pending.meetingId == store.selectedMeetingDocument?.id
                 else { return }
                 // Audio finished loading after the transcript: now it can actually play.
@@ -739,19 +746,24 @@ struct HomeNotetakerView: View {
                     segmentId: pending.segmentId)
             }
             .onChange(of: store.selectedMeetingDocument?.endedAt) { _, _ in
+                guard !libraryOnly else { return }
                 syncAudioPlayerToSelectedMeeting()
             }
             .onChange(of: store.selectedMeetingDocument?.metrics.durationSeconds) { _, _ in
+                guard !libraryOnly else { return }
                 syncAudioPlayerToSelectedMeeting()
             }
             .onChange(of: store.isRecordingMeeting) { _, isRec in
                 if isRec {
-                    audioPlayer.reset()
+                    if !libraryOnly {
+                        audioPlayer.reset()
+                    }
                 } else {
                     listCoverPrefetcher.pumpIfNeeded()
                 }
             }
             .onChange(of: store.meetingMomentJump) { _, jump in
+                guard !libraryOnly else { return }
                 handleMomentJump(jump)
             }
             .task(id: librarySearchTaskKey) {
@@ -815,7 +827,9 @@ struct HomeNotetakerView: View {
     @ViewBuilder
     private var activeCanvas: some View {
         VStack(spacing: 0) {
-            if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
+            if libraryOnly {
+                libraryCanvas
+            } else if store.isRecordingMeeting && store.viewingLiveMeeting && !store.showingSpeakerProfiles {
                 liveRecordingCanvas
             } else if store.showingSpeakerProfiles {
                 if selectedProfileName != nil || isCreatingNewProfile {
@@ -825,6 +839,9 @@ struct HomeNotetakerView: View {
                 }
             } else if let doc = store.selectedMeetingDocument {
                 meetingDetailCanvas(doc)
+            } else if store.loadingMeetingDetail, store.selectedMeetingId != nil {
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let selId = store.selectedMeetingId,
                       let rec = store.meetingSessions.first(where: { $0.id == selId })
             {
@@ -929,13 +946,11 @@ struct HomeNotetakerView: View {
             }
 
             // MEETINGS stays clean: ambient moments live only on the Ambient Timeline.
-            let savedSessions = store.meetingSessions.formalMeetings.filter {
-                $0.id != store.activeMeetingId && $0.status != .recording
-            }
+            let savedSessions = store.homeLibrary.sessions
             let libQuery = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let matchedSessions: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = {
                 if libQuery.isEmpty {
-                    return savedSessions.map { ($0, nil) }
+                    return []
                 }
                 if librarySearchCompletedQuery == libQuery {
                     return librarySearchResults
@@ -1043,7 +1058,7 @@ struct HomeNotetakerView: View {
                         .accessibilityLabel("Search meetings")
                     }
 
-                    if savedSessions.filter({ $0.status == .completed }).count >= 2 {
+                    if store.homeLibrary.completedCount >= 2 {
                         Button {
                             if isCombiningMeetings {
                                 exitCombineMode()
@@ -1094,13 +1109,13 @@ struct HomeNotetakerView: View {
 
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        if matchedSessions.isEmpty {
+                        if !libQuery.isEmpty && matchedSessions.isEmpty {
                             Text("No meetings match “\(libQuery)”.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 20)
                         } else if libQuery.isEmpty {
-                            let dayGroups = groupSessionsByDay(savedSessions)
+                            let dayGroups = store.homeLibrary.groups
                             if dayGroups.count > 1 {
                                 ForEach(dayGroups, id: \.dayKey) { group in
                                     HStack(spacing: 7) {
@@ -1128,14 +1143,11 @@ struct HomeNotetakerView: View {
                                     }
                                 }
                             } else {
-                                ForEach(Array(matchedSessions.enumerated()), id: \.element.session.id) { idx, item in
-                                    let prevId = idx > 0 ? matchedSessions[idx - 1].session.id : nil
+                                ForEach(Array(savedSessions.enumerated()), id: \.element.id) { idx, session in
                                     meetingLibraryRow(
-                                        item.session,
-                                        match: item.match,
-                                        query: libQuery,
+                                        session,
                                         showTopDivider: idx > 0,
-                                        previousSessionId: prevId
+                                        previousSessionId: idx > 0 ? savedSessions[idx - 1].id : nil
                                     )
                                 }
                             }
@@ -1160,71 +1172,15 @@ struct HomeNotetakerView: View {
         }
     }
 
-    private struct MeetingDayGroup {
-        let dayKey: String
-        let label: String
-        let sessions: [MeetingSessionRecord]
-    }
-
-    private static let meetingGroupDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "EEE, MMM d"
-        return f
-    }()
-
-    private static let meetingGroupKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    private func groupSessionsByDay(_ sessions: [MeetingSessionRecord]) -> [MeetingDayGroup] {
-        let cal = Calendar.current
-        let dayFmt = Self.meetingGroupDayFormatter
-        let keyFmt = Self.meetingGroupKeyFormatter
-
-        var groups: [MeetingDayGroup] = []
-        var indexByKey: [String: Int] = [:]
-        for session in sessions {
-            let date = session.createdDate ?? Date.distantPast
-            let key = keyFmt.string(from: date)
-            let label: String
-            if cal.isDateInToday(date) {
-                label = "Today"
-            } else if cal.isDateInYesterday(date) {
-                label = "Yesterday"
-            } else {
-                label = dayFmt.string(from: date)
-            }
-            if let idx = indexByKey[key] {
-                let existing = groups[idx]
-                groups[idx] = MeetingDayGroup(dayKey: key, label: existing.label, sessions: existing.sessions + [session])
-            } else {
-                indexByKey[key] = groups.count
-                groups.append(MeetingDayGroup(dayKey: key, label: label, sessions: [session]))
-            }
-        }
-        return groups
-    }
-
-    /// Today's ambient moments (for the compact Home summary).
-    private var todaysAmbientMoments: [MeetingSessionRecord] {
-        let cal = Calendar.current
-        return store.meetingSessions.ambientMoments.filter { rec in
-            rec.createdDate.map(cal.isDateInToday) ?? false
-        }
-    }
-
     /// Shown while Ambient runs, while it is still finalizing after being switched off,
     /// or when today already has moments to jump back into.
     private var showsAmbientStrip: Bool {
-        store.ambientSnapshot.isRunningOrFinalizing || !todaysAmbientMoments.isEmpty
+        store.ambientSnapshot.isRunningOrFinalizing || store.homeLibrary.todayCount > 0
     }
 
     private var ambientStatusBar: some View {
         let snap = store.ambientSnapshot
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let today = todaysAmbientMoments
         let isMuted = snap.isPrivacyMuted
         let isFinalizingOff: Bool = {
             if case .finalizing = snap.phase { return true }
@@ -1245,7 +1201,7 @@ struct HomeNotetakerView: View {
             if isFinalizingOff {
                 return "Mic off · \(snap.pendingSlicesCount) slice\(snap.pendingSlicesCount == 1 ? "" : "s") remaining"
             }
-            let count = today.count
+            let count = store.homeLibrary.todayCount
             let summary = count == 0 ? "" : "\(count) moment\(count == 1 ? "" : "s") today"
             if snap.isEnabled, !snap.routeReason.isEmpty {
                 return summary.isEmpty ? snap.routeReason : "\(summary) · \(snap.routeReason)"
@@ -1576,16 +1532,14 @@ struct HomeNotetakerView: View {
         let prevSelectedForCombine = isCombiningMeetings && (previousSessionId.map { selectedCombineIds.contains($0) } ?? false)
         let showArtColumn = store.config.meetingAlbumArtEnabled
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        let stamp = MeetingFormatting.shortDateTime(session.createdAt)
+        let stamp = store.homeLibrary.stamps[session.id] ?? MeetingFormatting.shortDateTime(session.createdAt)
         let rowCoverURL: URL? = (showArtColumn && !session.directoryPath.isEmpty)
             ? LocalImageGenerator.meetingCoverURL(meetingDirectory: URL(fileURLWithPath: session.directoryPath, isDirectory: true))
             : nil
         let rowRevision = listCoverPrefetcher.coverRevisions[session.id] ?? 0
         let isRowPainting = (listCoverPrefetcher.activeMeetingId == session.id)
-        let rowImage: NSImage? = rowCoverURL.flatMap { LocalImageGenerator.loadCachedImage(at: $0) }
-        let rowPalette: CoverColorPalette? = rowImage != nil ? rowCoverURL.flatMap { CoverColorPalette.loadOrExtract(forImageAt: $0) } : nil
+        let rowPalette = rowCoverURL.flatMap { CoverColorPalette.memoryPalette(at: $0) }
         let fallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: session.title, id: session.id)
-        let fallbackGradient = (fallbackTriad.0, fallbackTriad.1)
         let hoverPrimary: Color = rowPalette.map {
             $0.clampedWashRGB($0.dominant, isDark: scheme == .dark).swiftUIColor
         } ?? fallbackTriad.1
@@ -1622,17 +1576,13 @@ struct HomeNotetakerView: View {
                     }
 
                     if showArtColumn {
-                        FramelessAlbumSleeve(
-                            image: rowImage,
-                            palette: rowPalette,
-                            fallbackColors: fallbackGradient,
-                            thirdFallbackColor: fallbackTriad.2,
-                            size: 46,
-                            cornerRadius: 7,
-                            glowStyle: .crispThumb,
-                            isGenerating: isRowPainting,
-                            imageRevision: rowRevision
-                        )
+                        MeetingRowSleeve(
+                            url: rowCoverURL, revision: rowRevision,
+                            canGenerate: store.imageModelAvailable, generating: isRowPainting,
+                            fallback: fallbackTriad
+                        ) {
+                            enqueueMissingCover(session)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
@@ -1745,28 +1695,6 @@ struct HomeNotetakerView: View {
             .buttonStyle(.plain)
             .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
         }
-        .onAppear {
-            guard showArtColumn,
-                  rowImage == nil,
-                  session.status == .completed,
-                  !session.id.hasPrefix("preview-"),
-                  !session.directoryPath.isEmpty,
-                  store.previewMeetingCoverURL == nil,
-                  store.previewAudioState == nil,
-                  store.previewTimeline == nil,
-                  store.previewTranscriptSearch == nil,
-                  LocalImageGenerator.isCached
-            else { return }
-            listCoverPrefetcher.rowAppeared(MeetingCoverPrefetchItem(
-                id: session.id,
-                title: session.title,
-                directoryPath: session.directoryPath,
-                createdAt: session.createdAt,
-                durationSeconds: session.durationSeconds,
-                speakerCount: session.speakerCount,
-                wordCount: session.wordCount
-            ))
-        }
         .onDisappear {
             listCoverPrefetcher.rowDisappeared(id: session.id)
         }
@@ -1809,6 +1737,27 @@ struct HomeNotetakerView: View {
                 }
             }
         }
+    }
+
+    private func enqueueMissingCover(_ session: MeetingSessionRecord) {
+        guard session.status == .completed,
+              !session.id.hasPrefix("preview-"),
+              !session.directoryPath.isEmpty,
+              store.previewMeetingCoverURL == nil,
+              store.previewAudioState == nil,
+              store.previewTimeline == nil,
+              store.previewTranscriptSearch == nil,
+              store.imageModelAvailable
+        else { return }
+        listCoverPrefetcher.rowAppeared(MeetingCoverPrefetchItem(
+            id: session.id,
+            title: session.title,
+            directoryPath: session.directoryPath,
+            createdAt: session.createdAt,
+            durationSeconds: session.durationSeconds,
+            speakerCount: session.speakerCount,
+            wordCount: session.wordCount
+        ))
     }
 
     private var emptyLibraryState: some View {
@@ -2201,7 +2150,7 @@ struct HomeNotetakerView: View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let previewCoverURL = store.previewMeetingCoverURL
         let diskCoverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: doc.id))
-        let resolvedCover = MeetingCoverStateResolver.resolve(
+        let resolvedCover = MeetingCoverStateResolver.memory(
             forMeetingId: doc.id,
             active: MeetingCoverActiveState(
                 meetingId: activeMeetingCoverMeetingId,
@@ -2216,10 +2165,8 @@ struct HomeNotetakerView: View {
         )
         let isGeneratingThisCover = (generatingCoverMeetingId == doc.id)
         let resolvedDetailPalette = resolvedCover.palette
-        let layoutKey = "\(doc.id)|\(doc.segments.count)|\(doc.pauseEvents.count)|\(doc.speakerRenames.count)|\(doc.speakerSuggestions?.count ?? 0)|\(store.speakerProfiles.count)|\(query)|\(selectedSpeakerFilter ?? "")|\(resolvedDetailPalette?.dominant.hex ?? ""):\(resolvedDetailPalette?.accent.hex ?? "")|\(scheme == .dark ? "d" : "l")"
-        let layout = transcriptCache.key == layoutKey
-            ? transcriptCache
-            : buildTranscriptLayout(doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: layoutKey, palette: resolvedDetailPalette)
+        let layoutKey = "\(store.documentRevision)|\(doc.id)|\(query)|\(selectedSpeakerFilter ?? "")"
+        let layout = transcriptCache.key == layoutKey ? transcriptCache : TranscriptLayoutCache()
         let filteredSegments = layout.filteredSegments
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -2264,7 +2211,7 @@ struct HomeNotetakerView: View {
                         store.onResumeMeeting?(doc.id)
                     }
                     .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
-                    if store.meetingSessions.filter({ $0.status == .completed }).count >= 2 {
+                    if store.homeLibrary.completedCount >= 2 {
                         Button("Combine with Another Meeting…") {
                             let currentId = doc.id
                             closeMeetingDetail()
@@ -2274,7 +2221,7 @@ struct HomeNotetakerView: View {
                             combineErrorMessage = nil
                         }
                     }
-                    if MeetingTitleGenerator.isAvailable {
+                    if store.rewriteEngineAvailable {
                         Button("Generate Title") {
                             store.onGenerateMeetingTitle?(doc.id)
                         }
@@ -2357,10 +2304,10 @@ struct HomeNotetakerView: View {
             let resolvedCoverPalette = resolvedCover.palette
             let resolvedCoverCaption = resolvedCover.caption
             let showDetailSleeve = store.config.meetingAlbumArtEnabled
-                && (resolvedCoverImage != nil || LocalImageGenerator.isCached || previewCoverURL != nil)
+                && (resolvedCoverImage != nil || store.imageModelAvailable || previewCoverURL != nil)
             let meetingFallbackTriad = CoverFallbackGradient.triad(forMeetingTitle: doc.title, id: doc.id)
             let meetingFallbackColors = (meetingFallbackTriad.0, meetingFallbackTriad.1)
-            let moodReadout = meetingMoodReadout(for: doc)
+            let moodReadout = layout.moodReadout
             let coverAccent = resolvedCoverPalette?.accentColor(for: scheme) ?? Palette.accent
 
             HStack(alignment: .center, spacing: 18) {
@@ -2377,7 +2324,7 @@ struct HomeNotetakerView: View {
                             cornerRadius: 10,
                             glowStyle: .heroMedium,
                             isGenerating: isGeneratingThisCover,
-                            showHoverRegenerate: previewCoverURL == nil,
+                            showHoverRegenerate: store.imageModelAvailable && previewCoverURL == nil,
                             imageRevision: activeMeetingCoverRevision,
                             onRegenerate: {
                                 Task { await loadOrGenerateMeetingCover(for: doc, force: true) }
@@ -2392,11 +2339,11 @@ struct HomeNotetakerView: View {
                             image: resolvedCoverImage,
                             fallbackColors: meetingFallbackColors,
                             captionLine: resolvedCoverCaption
-                                ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line,
+                                ?? doc.title,
                             accentColor: coverAccent,
                             suggestedSaveName: "yap-meeting-\(doc.id).png",
                             isRegenerating: isGeneratingThisCover,
-                            canRegenerate: LocalImageGenerator.isCached && previewCoverURL == nil,
+                            canRegenerate: store.imageModelAvailable && previewCoverURL == nil,
                             onRegenerate: {
                                 Task { await loadOrGenerateMeetingCover(for: doc, force: true) }
                             }
@@ -2507,6 +2454,14 @@ struct HomeNotetakerView: View {
             .padding(.top, 6)
             .padding(.horizontal, 18)
             .padding(.bottom, 18)
+            }
+            .task(id: layoutKey) {
+                guard transcriptCache.key != layoutKey else { return }
+                let filter = selectedSpeakerFilter
+                let result = await PageLoading.run {
+                    Self.buildTranscriptLayout(doc: doc, query: query, speakerFilter: filter, key: layoutKey)
+                }
+                if !Task.isCancelled { transcriptCache = result }
             }
             .task(id: "\(doc.id)|\(doc.title)|\(store.config.meetingAlbumArtEnabled)") {
                 await loadOrGenerateMeetingCover(for: doc, force: false)
@@ -2763,7 +2718,9 @@ struct HomeNotetakerView: View {
 
                 // Full-width scrollable transcript turns
                 let visiblePauseEvents = (query.isEmpty && selectedSpeakerFilter == nil) ? doc.pauseEvents : []
-                if filteredSegments.isEmpty && visiblePauseEvents.isEmpty {
+                if layout.key != layoutKey {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if filteredSegments.isEmpty && visiblePauseEvents.isEmpty {
                     VStack(spacing: 6) {
                         Spacer()
                         Text("No matching turns")
@@ -2782,7 +2739,7 @@ struct HomeNotetakerView: View {
                 } else {
                     let displayBlocks = layout.displayBlocks
                     let blockIdForSegment = layout.blockIdForSegment
-                    let speakerMetaById = layout.speakerMetaById
+                    let speakerMetaById = speakerMetadata(doc: doc, palette: resolvedDetailPalette)
 
                     PlayheadClockObserver(clock: audioPlayer.clock) { currentTime in
                         let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || currentTime > 0)
@@ -2847,16 +2804,7 @@ struct HomeNotetakerView: View {
                                 }
                             }
                             .onAppear {
-                                if transcriptCache.key != layoutKey {
-                                    transcriptCache = layout
-                                }
-                                if let id = momentHighlightSegmentId { proxy.scrollTo(id, anchor: .center) }
-                            }
-                            .onChange(of: layoutKey) { _, newKey in
-                                if transcriptCache.key != newKey {
-                                    transcriptCache = buildTranscriptLayout(
-                                        doc: doc, query: query, speakerFilter: selectedSpeakerFilter, key: newKey)
-                                }
+                                if let id = momentHighlightSegmentId { proxy.scrollTo(blockIdForSegment[id] ?? id, anchor: .center) }
                             }
                         }
                     }
@@ -2900,7 +2848,7 @@ struct HomeNotetakerView: View {
 
     // MARK: - Meeting Cover Art Direction & Speaker Lane Tinting
 
-    private func meetingMoodReadout(for doc: MeetingTranscriptDocument) -> String {
+    nonisolated private static func meetingMoodReadout(for doc: MeetingTranscriptDocument) -> String {
         let emotions = doc.segments.compactMap(\.emotion).map { $0.lowercased() }.filter { !$0.isEmpty }
         guard !emotions.isEmpty else { return "" }
         var counts: [String: Int] = [:]
@@ -2946,7 +2894,7 @@ struct HomeNotetakerView: View {
         return speakerColor(forLabel: label, fallbackIndex: index, isYou: false)
     }
 
-    private func meetingCoverArtInput(for doc: MeetingTranscriptDocument) -> CoverArtInput {
+    nonisolated private static func meetingCoverArtInput(for doc: MeetingTranscriptDocument) -> CoverArtInput {
         let iso = ISO8601DateFormatter()
         let created = iso.date(from: doc.createdAt) ?? Date()
         var moodCounts: [String: Double] = [:]
@@ -3012,14 +2960,18 @@ struct HomeNotetakerView: View {
         }
 
         if let previewURL = store.previewMeetingCoverURL {
-            let img = LocalImageGenerator.loadCachedImage(at: previewURL)
-            let pal = CoverColorPalette.loadOrExtract(forImageAt: previewURL)
+            let (asset, caption) = await PageLoading.run {
+                (CoverAsset.load(previewURL), CoverImageMetadata.load(forImageAt: previewURL)?.line
+                    ?? CoverArtDirector.fallbackBrief(for: Self.meetingCoverArtInput(for: doc)).line)
+            }
+            guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
+            let img = asset?.image
+            let pal = asset?.palette
             activeMeetingCoverMeetingId = doc.id
             activeMeetingCoverImage = img
             activeMeetingCoverPath = img != nil ? previewURL.standardizedFileURL.path : nil
             activeMeetingCoverPalette = pal
-            activeMeetingCoverCaption = CoverImageMetadata.load(forImageAt: previewURL)?.line
-                ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+            activeMeetingCoverCaption = caption
             syncOuterMeetingBackdrop(for: doc.id)
             return
         }
@@ -3032,10 +2984,14 @@ struct HomeNotetakerView: View {
         let meetingDir = MeetingStore.sessionDirectory(id: doc.id)
         let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: meetingDir)
 
-        if let cached = LocalImageGenerator.loadCachedImage(at: coverURL) {
-            let pal = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
-            let meta = CoverImageMetadata.load(forImageAt: coverURL)
-            let caption = meta?.line ?? CoverArtDirector.fallbackBrief(for: meetingCoverArtInput(for: doc)).line
+        let (asset, caption) = await PageLoading.run { () -> (CoverAsset?, String) in
+            guard let asset = CoverAsset.load(coverURL) else { return (nil, "") }
+            return (asset, CoverImageMetadata.load(forImageAt: coverURL)?.line
+                ?? CoverArtDirector.fallbackBrief(for: Self.meetingCoverArtInput(for: doc)).line)
+        }
+        guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
+        if let cached = asset?.image {
+            let pal = asset?.palette
             if !force {
                 withAnimation(.easeInOut(duration: 0.45)) {
                     activeMeetingCoverMeetingId = doc.id
@@ -3065,7 +3021,9 @@ struct HomeNotetakerView: View {
             return
         }
 
-        guard LocalImageGenerator.isCached else {
+        let available = await PageLoading.run { LocalImageGenerator.isCached }
+        guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
+        guard available else {
             if !force {
                 activeMeetingCoverMeetingId = doc.id
                 activeMeetingCoverImage = nil
@@ -3089,7 +3047,7 @@ struct HomeNotetakerView: View {
             }
         }
 
-        let input = meetingCoverArtInput(for: doc)
+        let input = await PageLoading.run { Self.meetingCoverArtInput(for: doc) }
         let brief = await CoverArtDirector.direct(input: input)
         guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
 
@@ -3110,9 +3068,10 @@ struct HomeNotetakerView: View {
             // so returning via `< Meetings` immediately displays the newly generated/regenerated cover.
             listCoverPrefetcher.markCoverUpdated(meetingId: doc.id)
             guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
-            let loadedImg = result.nsImage ?? LocalImageGenerator.loadCachedImage(at: coverURL)
-            let loadedPalette = CoverColorPalette.loadOrExtract(forImageAt: coverURL)
-                ?? CoverColorPalette.extract(fromPNGData: result.pngData)
+            let saved = await PageLoading.run { CoverAsset.load(coverURL) }
+            guard !Task.isCancelled, store.selectedMeetingDocument?.id == doc.id else { return }
+            let loadedImg = saved?.image ?? result.nsImage
+            let loadedPalette = saved?.palette
             withAnimation(.easeInOut(duration: 0.6)) {
                 activeMeetingCoverMeetingId = doc.id
                 activeMeetingCoverImage = loadedImg
@@ -3315,26 +3274,12 @@ struct HomeNotetakerView: View {
     }
 
     private var liveLevelMeters: some View {
-        let shouldTick = isActiveTab && windowOnScreen && !store.isMeetingPaused
-        return Group {
-            if shouldTick {
-                TimelineView(.animation(minimumInterval: 0.1, paused: !shouldTick)) { _ in
-                    HStack(spacing: 8) {
-                        meterPill(label: "Mic", value: store.meetingMicLevelProvider?() ?? 0)
-                        if store.meetingActiveCaptureMode == .dualChannel {
-                            meterPill(label: "Call", value: store.meetingSystemLevelProvider?() ?? 0)
-                        }
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    meterPill(label: "Mic", value: 0)
-                    if store.meetingActiveCaptureMode == .dualChannel {
-                        meterPill(label: "Call", value: 0)
-                    }
-                }
-            }
-        }
+        MeetingLiveLevelMetersView(
+            isMeetingPaused: store.isMeetingPaused,
+            dualChannel: store.meetingActiveCaptureMode == .dualChannel,
+            micLevel: store.meetingMicLevelProvider,
+            sysLevel: store.meetingSystemLevelProvider
+        )
     }
 
     private func meterPill(label: String, value: Float) -> some View {
@@ -4544,7 +4489,7 @@ struct HomeNotetakerView: View {
     /// Groups consecutive turns from distinct speakers that genuinely overlap in time into a single
     /// simultaneous-speech cluster (capped in span/size so lively meetings never collapse into one card),
     /// and interleaves any pause/resume audit markers chronologically.
-    private static func groupTranscriptBlocks(
+    nonisolated private static func groupTranscriptBlocks(
         _ segments: [MeetingSegment],
         pauseEvents: [MeetingPauseEvent] = []
     ) -> [TranscriptDisplayBlock] {
@@ -4634,13 +4579,7 @@ struct HomeNotetakerView: View {
         .padding(.vertical, 3)
     }
 
-    private func buildTranscriptLayout(
-        doc: MeetingTranscriptDocument,
-        query: String,
-        speakerFilter: String?,
-        key: String,
-        palette: CoverColorPalette? = nil
-    ) -> TranscriptLayoutCache {
+    private func speakerMetadata(doc: MeetingTranscriptDocument, palette: CoverColorPalette?) -> [String: TranscriptSpeakerMeta] {
         var metaById: [String: TranscriptSpeakerMeta] = [:]
         metaById.reserveCapacity(doc.speakers.count)
         for (idx, spk) in doc.speakers.enumerated() {
@@ -4663,10 +4602,16 @@ struct HomeNotetakerView: View {
             )
         }
 
+        return metaById
+    }
+
+    nonisolated private static func buildTranscriptLayout(
+        doc: MeetingTranscriptDocument, query: String, speakerFilter: String?, key: String
+    ) -> TranscriptLayoutCache {
         let filteredSegments = doc.segments.filter { seg in
             if let spk = speakerFilter, seg.speakerId != spk { return false }
             if !query.isEmpty {
-                let label = metaById[seg.speakerId]?.label ?? doc.resolvedLabel(for: seg.speakerId)
+                let label = doc.resolvedLabel(for: seg.speakerId)
                 return seg.text.localizedCaseInsensitiveContains(query)
                     || label.localizedCaseInsensitiveContains(query)
             }
@@ -4687,10 +4632,10 @@ struct HomeNotetakerView: View {
         }
         return TranscriptLayoutCache(
             key: key,
+            moodReadout: meetingMoodReadout(for: doc),
             filteredSegments: filteredSegments,
             displayBlocks: displayBlocks,
             blockIdForSegment: blockIdForSegment,
-            speakerMetaById: metaById,
             timelineIndex: MeetingTimelineIndex(filteredSegments)
         )
     }
@@ -5210,7 +5155,7 @@ struct HomeNotetakerView: View {
         guard !title.isEmpty else { return }
         let oldTitle = store.selectedMeetingDocument?.title
         store.onRenameMeetingTitle?(docId, title)
-        if oldTitle != title, store.config.meetingAlbumArtEnabled, LocalImageGenerator.isCached,
+        if oldTitle != title, store.config.meetingAlbumArtEnabled, store.imageModelAvailable,
            var doc = store.selectedMeetingDocument, doc.id == docId
         {
             doc.title = title
@@ -5586,5 +5531,110 @@ private struct PlayheadClockObserver<Content: View>: View {
 
     var body: some View {
         content(clock.currentTime)
+    }
+}
+
+private struct MeetingLiveLevelMetersView: View {
+    let isMeetingPaused: Bool
+    let dualChannel: Bool
+    let micLevel: (() -> Float)?
+    let sysLevel: (() -> Float)?
+
+    var body: some View {
+        if isMeetingPaused {
+            HStack(spacing: 8) {
+                meterPill(label: "Mic", value: 0)
+                if dualChannel {
+                    meterPill(label: "Call", value: 0)
+                }
+            }
+        } else {
+            TabVisibilityReader { isActiveTab, windowOnScreen in
+                let shouldTick = isActiveTab && windowOnScreen
+                if shouldTick {
+                    TimelineView(.animation(minimumInterval: 0.1, paused: !shouldTick)) { _ in
+                        HStack(spacing: 8) {
+                            meterPill(label: "Mic", value: micLevel?() ?? 0)
+                            if dualChannel {
+                                meterPill(label: "Call", value: sysLevel?() ?? 0)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        meterPill(label: "Mic", value: 0)
+                        if dualChannel {
+                            meterPill(label: "Call", value: 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func meterPill(label: String, value: Float) -> some View {
+        let clamped = CGFloat(min(1, max(0, value)))
+        return HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.1))
+                    if clamped > 0.015 {
+                        Capsule().fill(Palette.accent)
+                            .frame(width: max(3, geo.size.width * clamped))
+                    }
+                }
+            }
+            .frame(width: 28, height: 4)
+        }
+    }
+}
+
+/// Keep decode completions local to a visible thumbnail. Updating the shared prefetch queue
+/// on every cache miss would invalidate the entire library and restart the row task.
+private struct MeetingRowSleeve: View {
+    let url: URL?
+    let revision: Int
+    let canGenerate: Bool
+    let generating: Bool
+    let fallback: (Color, Color, Color)
+    let onMissing: () -> Void
+    @State private var decoded: (url: URL, revision: Int, asset: CoverAsset)?
+    @State private var attemptedKey: String?
+
+    var body: some View {
+        let asset = (decoded?.url == url && decoded?.revision == revision) ? decoded?.asset : url.flatMap(CoverAsset.memory)
+        let targetKey = url.map { "\($0.path)|\(revision)|\(canGenerate)" }
+        FramelessAlbumSleeve(
+            image: asset?.image, palette: asset?.palette,
+            fallbackColors: (fallback.0, fallback.1), thirdFallbackColor: fallback.2,
+            size: 46, cornerRadius: 7, glowStyle: .crispThumb,
+            isGenerating: generating, imageRevision: revision
+        )
+        .background {
+            if let url, let targetKey, asset == nil, attemptedKey != targetKey {
+                TabVisibilityReader { active, _ in
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .task(id: "\(targetKey)|\(active)") {
+                            guard active else { return }
+                            if decoded?.url == url, decoded?.revision == revision { return }
+                            let loaded = await PageLoading.run { CoverAsset.load(url) }
+                            guard !Task.isCancelled else { return }
+                            decoded = loaded.map { (url, revision, $0) }
+                            attemptedKey = targetKey
+                            if loaded == nil && canGenerate { onMissing() }
+                        }
+                }
+            }
+        }
+        .onDisappear {
+            decoded = nil
+            attemptedKey = nil
+        }
     }
 }
