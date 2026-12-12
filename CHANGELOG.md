@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.54
+
+- Switch tabs faster and keep the interface responsive while Yap prepares artwork, transcripts, search results and history.
+- Listen before confirming a speaker in Ambient. Short, overlapping and provisional turns are available when clean samples are scarce. Unlocked recordings play from memory.
+- Keep Nearby Ambient status consistent between Home and Ambient. Follow-ups now distinguish yesterday and older dates.
+- Use the earlier-day arrow beside landscape artwork, see aligned cue rows and keep the original conversation layout with a softly blurred day cover.
+- Fix stale meeting details, delayed conversation jumps, hidden-tab shortcuts and late unlock responses.
+
 ## 0.1.14
 
 - **Native Multitrack + Scratchpad Meeting Workspace with Real Audio Waveforms:** Redesigned the Home & Meeting views in native SwiftUI with a live Notes scratchpad + transcript rail, a Today activity ribbon, and a Multitrack review timeline backed by real per-channel (`MIC` / `SYS`) RMS waveforms, `S` solo speaker filtering, scrubbing, and synchronized word-level karaoke highlighting during meeting audio playback (`audio.m4a`).
