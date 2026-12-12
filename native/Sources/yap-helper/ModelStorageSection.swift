@@ -15,9 +15,7 @@ struct ModelStorageSection: View {
     }
 
     private var recommendation: ModelTierRecommendation {
-        storage.hasLoadedSnapshot
-            ? snapshot.recommendation
-            : ModelTierRecommender.recommendCurrent()
+        snapshot.recommendation
     }
 
     private var activeTier: ModelStorageTier {
@@ -35,14 +33,17 @@ struct ModelStorageSection: View {
 
     var body: some View {
         Section {
-            storageBarHeader
-
-            VStack(spacing: 8) {
-                ForEach(ModelStorageTier.allCases) { tier in
-                    tierCard(tier)
+            if storage.hasLoadedSnapshot {
+                storageBarHeader
+                VStack(spacing: 8) {
+                    ForEach(ModelStorageTier.allCases) { tier in
+                        tierCard(tier)
+                    }
                 }
+                .padding(.vertical, 2)
+            } else {
+                ProgressView("Checking storage…").controlSize(.small)
             }
-            .padding(.vertical, 2)
 
             if let err = storage.statusError {
                 HStack(spacing: 6) {
@@ -104,7 +105,7 @@ struct ModelStorageSection: View {
         let smartBytes = snapshot.bytesByTier[.smart] ?? 0
         let studioBytes = snapshot.bytesByTier[.studio] ?? 0
         let totalUsed = coreBytes + smartBytes + studioBytes
-        let freeBytes = storage.hasLoadedSnapshot ? snapshot.freeDiskBytes : recommendation.freeDiskBytes
+        let freeBytes = snapshot.freeDiskBytes
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {

@@ -64,6 +64,7 @@ struct MeetingMultitrackTimeline: View {
     /// subviews observe `hover`, and the caches are plain memo tables.
     @State private var hover = TimelineHoverState()
     @State private var cache = TimelineModelCache()
+    @State private var snapshot: TimelineSnapshot?
     @State private var scrollMonitor = TimelineScrollMonitor()
 
     private let rowHeight: CGFloat = 29
@@ -87,7 +88,38 @@ struct MeetingMultitrackTimeline: View {
     // MARK: Body
 
     var body: some View {
-        let snap = cache.snapshot(doc: doc, audioDuration: audioPlayer.duration, pinned: selectedSpeakerFilter)
+        let duration = audioPlayer.duration
+        let pinned = selectedSpeakerFilter
+        let revision = store.documentRevision
+        let key = "\(doc.id)|\(store.documentRevision)|\(duration)|\(pinned ?? "")"
+        Group {
+            if let snapshot, snapshot.documentID == doc.id, snapshot.revision == store.documentRevision {
+                deck(snapshot)
+            } else {
+                Color.clear.frame(height: 136)
+            }
+        }
+        .onChange(of: doc.id) { _, _ in
+            zoomedViewport = nil
+            showAllSpeakers = false
+            soundCategory = nil
+            followPlayhead = true
+            hover.clear()
+        }
+        .onChange(of: selectedSpeakerFilter) { _, filter in
+            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: filter)
+        }
+        .task(id: key) {
+            guard snapshot?.key != key else { return }
+            let doc = doc
+            let result = await PageLoading.run {
+                TimelineModelCache.build(doc: doc, audioDuration: duration, pinned: pinned, key: key, revision: revision)
+            }
+            if !Task.isCancelled { snapshot = result }
+        }
+    }
+
+    private func deck(_ snap: TimelineSnapshot) -> some View {
         let search = cache.search(searchMatches)
         let vp = resolvedViewport(snap.duration)
         let colors = speakerColors(snap)
@@ -101,7 +133,7 @@ struct MeetingMultitrackTimeline: View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let _ = scrollMonitor.setHandler { event in handleScrollEvent(event) }
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             transportBar(snap: snap, vp: vp)
 
             hairline
@@ -152,20 +184,6 @@ struct MeetingMultitrackTimeline: View {
             audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
         }
         .onDisappear { scrollMonitor.remove() }
-        .onChange(of: doc.id) { _, _ in
-            zoomedViewport = nil
-            showAllSpeakers = false
-            soundCategory = nil
-            followPlayhead = true
-            hover.clear()
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
-        }
-        .onChange(of: doc.segments.count) { _, _ in
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: selectedSpeakerFilter)
-        }
-        .onChange(of: selectedSpeakerFilter) { _, newFilter in
-            audioPlayer.updateMixerContext(segments: doc.segments, soloSpeakerId: newFilter)
-        }
         .onChange(of: playhead.currentTime) { old, new in
             followPlayheadIfNeeded(old: old, new: new)
         }
@@ -1602,7 +1620,7 @@ struct MeetingMultitrackTimeline: View {
     /// Trackpad: horizontal swipe pans, pinch zooms around the pointer. Mouse: ⌘/⌥ + wheel zooms,
     /// plain wheel pans when zoomed (unless the lanes themselves need to scroll vertically).
     private func handleScrollEvent(_ event: NSEvent) -> Bool {
-        guard let x = hover.x, hover.width > 1, let snap = cache.lastSnapshot else { return false }
+        guard let x = hover.x, hover.width > 1, let snap = snapshot else { return false }
         let vp = resolvedViewport(snap.duration)
         let width = Double(hover.width)
         let anchor = vp.time(forX: Double(x), width: width)
@@ -1645,7 +1663,7 @@ struct MeetingMultitrackTimeline: View {
     /// search steps, moment ticks) that land outside the zoomed window.
     private func followPlayheadIfNeeded(old: Double, new: Double) {
         guard zoomedViewport != nil, !hover.isScrubbing, minimapDrag == nil,
-              let snap = cache.lastSnapshot else { return }
+              let snap = snapshot else { return }
         let vp = resolvedViewport(snap.duration)
         let jumped = abs(new - old) > 1.5
         guard (audioPlayer.isPlaying && followPlayhead) || jumped else { return }
@@ -1724,6 +1742,8 @@ private struct CanvasLane: Equatable {
 
 /// Everything derived from the transcript once (not per 30 Hz tick).
 struct TimelineSnapshot {
+    let documentID: String
+    let revision: Int
     let key: String
     let duration: Double
     let index: MeetingTimelineIndex
@@ -1747,15 +1767,9 @@ struct TimelineSearchInfo {
 /// Memo table for `TimelineSnapshot` and search ticks; a reference type so updating it during
 /// `body` never schedules another render.
 final class TimelineModelCache {
-    private(set) var lastSnapshot: TimelineSnapshot?
     private var lastSearch = TimelineSearchInfo()
 
-    func snapshot(doc: MeetingTranscriptDocument, audioDuration: Double, pinned: String?) -> TimelineSnapshot {
-        let segMax = doc.segments.last?.end ?? 0
-        let renames = doc.speakerRenames.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
-        let key = "\(doc.id)|\(doc.segments.count)|\(doc.speakers.count)|\(doc.soundEvents.count)|\(Int((audioDuration * 10).rounded()))|\(Int((doc.metrics.durationSeconds * 10).rounded()))|\(Int(segMax))|\(pinned ?? "")|\(renames)|\(Int((doc.metrics.processingSeconds * 100).rounded()))"
-        if let last = lastSnapshot, last.key == key { return last }
-
+    static func build(doc: MeetingTranscriptDocument, audioDuration: Double, pinned: String?, key: String, revision: Int) -> TimelineSnapshot {
         let index = MeetingTimelineIndex(doc.segments)
         let duration = max(0.5, max(audioDuration, max(doc.metrics.durationSeconds, index.segments.map(\.end).max() ?? 0)))
         var bySpeaker: [String: [MeetingSegment]] = [:]
@@ -1764,6 +1778,7 @@ final class TimelineModelCache {
         for (i, s) in doc.speakers.enumerated() { indexById[s.id] = i }
         let runs = MeetingSoundTimeline.runs(doc.soundEvents)
         let snap = TimelineSnapshot(
+            documentID: doc.id, revision: revision,
             key: key,
             duration: duration,
             index: index,
@@ -1777,7 +1792,6 @@ final class TimelineModelCache {
             runsByCategory: Dictionary(grouping: runs, by: \.category),
             hasMood: MeetingMoodTimeline.hasMood(index.segments),
             moodExpressiveCount: MeetingMoodTimeline.expressiveCount(index.segments))
-        lastSnapshot = snap
         return snap
     }
 

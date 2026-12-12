@@ -1112,9 +1112,19 @@ enum MeetingFormatting {
         return date.formatted(date: .omitted, time: .shortened)
     }
 
+    private static let dateParser = ISO8601DateFormatter()
+    private static let dateAndTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, h:mm a"
+        return formatter
+    }()
+
     static func shortDateTime(_ iso: String, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let parser = ISO8601DateFormatter()
-        guard let date = parser.date(from: iso) else { return "" }
+        guard let date = dateParser.date(from: iso) else { return "" }
+        return shortDateTime(date, now: now, calendar: calendar)
+    }
+
+    static func shortDateTime(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
         let timeStr = date.formatted(date: .omitted, time: .shortened)
         if calendar.isDate(date, inSameDayAs: now) {
             return "Today, \(timeStr)"
@@ -1124,9 +1134,7 @@ enum MeetingFormatting {
         {
             return "Yesterday, \(timeStr)"
         }
-        let f = DateFormatter()
-        f.dateFormat = "MMM d, h:mm a"
-        return f.string(from: date)
+        return dateAndTime.string(from: date)
     }
 }
 

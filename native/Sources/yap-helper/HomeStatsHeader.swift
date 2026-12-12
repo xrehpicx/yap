@@ -54,7 +54,7 @@ enum HomeStatsStyle: String, Codable, CaseIterable, Identifiable {
 
 // MARK: - Shared data
 
-/// Everything the header styles draw, worked out once per redraw from what `AppStore` already holds.
+/// Immutable inputs for the Home header. Rebuild only when the minute or source data changes.
 struct HomeStatsData {
     struct Dictation: Identifiable {
         let id: String
@@ -137,8 +137,8 @@ struct HomeStatsData {
         CGFloat(min(1, max(0, (minute - startMinute) / span)))
     }
 
-    init(store: AppStore, now: Date = Date(), calendar: Calendar = .current) {
-        let stats = store.stats
+    init(stats: DictationStats, days: [HistoryDay], sessions: [MeetingSessionRecord],
+         now: Date = Date(), calendar: Calendar = .current) {
         title = stats.title
         dictationCount = stats.dictations
         words = stats.words
@@ -148,21 +148,21 @@ struct HomeStatsData {
         nowMinute = now.timeIntervalSince(dayStart) / 60
 
         // `historyDays` already carries parsed dates, so nothing is re-parsed on redraw.
-        let todayItems = store.historyDays.first { $0.title == "Today" }?.items ?? []
+        let todayItems = days.first { $0.title == "Today" }?.items ?? []
         dictations = todayItems.compactMap { item in
             guard let date = item.date, calendar.isDate(date, inSameDayAs: now) else { return nil }
             return Dictation(
                 id: item.id,
                 minute: date.timeIntervalSince(dayStart) / 60,
-                words: item.entry.text.split(whereSeparator: \.isWhitespace).count)
+                words: item.wordCount)
         }
         .sorted { $0.minute < $1.minute }
 
         // Items are newest first; keep the latest timings and draw them oldest to newest.
-        let latest = store.historyDays.lazy.flatMap(\.items).prefix(Self.latencyWindow).compactMap(\.entry.transcribeMs)
+        let latest = days.lazy.flatMap(\.items).prefix(Self.latencyWindow).compactMap(\.entry.transcribeMs)
         recentLatencies = Array(latest).reversed()
 
-        meetings = store.meetingSessions.formalMeetings.compactMap { session in
+        meetings = sessions.formalMeetings.compactMap { session in
             guard let date = session.createdDate, calendar.isDate(date, inSameDayAs: now) else { return nil }
             let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
             return Meeting(
@@ -310,8 +310,11 @@ struct HomeStatsHeader: View {
         }
     }
 
+    @State private var prepared: HomeStatsData?
+
     private func content(at date: Date) -> some View {
-        let data = HomeStatsData(store: store, now: date)
+        let key = "\(Int(date.timeIntervalSince1970 / 60))|\(store.historyRevision)|\(store.timelineRevision)|\(isActiveTab)"
+        let data = prepared ?? HomeStatsData(stats: store.stats, days: [], sessions: [], now: date)
         return Group {
             switch style {
             case .timeline: StatsTimeline(data: data, onSelectMeeting: onSelectMeeting)
@@ -329,6 +332,14 @@ struct HomeStatsHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(data.accessibilitySummary)
+        .task(id: key) {
+            guard isActiveTab else { return }
+            let stats = store.stats, days = store.historyDays, sessions = store.meetingSessions
+            let snapshot = await PageLoading.run {
+                HomeStatsData(stats: stats, days: days, sessions: sessions, now: date)
+            }
+            if !Task.isCancelled { prepared = snapshot }
+        }
     }
 }
 

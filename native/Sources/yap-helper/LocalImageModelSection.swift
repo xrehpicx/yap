@@ -177,10 +177,10 @@ final class LocalImageModelState: ObservableObject {
 
     func refresh() {
         Task { [weak self] in
-            let cached = LocalImageGenerator.isCached
-            let inYap = LocalImageGenerator.isCachedInYapDirectory
-            let hf = LocalImageGenerator.isUsingHuggingFaceCache
-            let size = LocalImageGenerator.cachedSizeBytes()
+            let (cached, inYap, hf, size) = await PageLoading.run {
+                (LocalImageGenerator.isCached, LocalImageGenerator.isCachedInYapDirectory,
+                 LocalImageGenerator.isUsingHuggingFaceCache, LocalImageGenerator.cachedSizeBytes())
+            }
             let activeProgress = await LocalImageGenerator.shared.currentDownloadProgress()
             guard let self else { return }
             self.isCached = cached

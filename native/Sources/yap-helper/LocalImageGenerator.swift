@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 import SwiftUI
 
 // MARK: - Strict Non-Human Prompt Guardrail & Surface Prompt Builders
@@ -1031,8 +1032,18 @@ actor LocalImageGenerator {
     nonisolated static let decodedImageCacheCountLimit = 40
     nonisolated static let decodedImageCacheTotalCostLimit = 24 * 1024 * 1024 // 24 MB max decoded cover RAM
 
-    private nonisolated(unsafe) static let decodedImageCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
+    private final class DecodedCover {
+        let stamp: String
+        let image: NSImage
+
+        init(stamp: String, image: NSImage) {
+            self.stamp = stamp
+            self.image = image
+        }
+    }
+
+    private nonisolated(unsafe) static let decodedImageCache: NSCache<NSString, DecodedCover> = {
+        let c = NSCache<NSString, DecodedCover>()
         c.countLimit = decodedImageCacheCountLimit
         c.totalCostLimit = decodedImageCacheTotalCostLimit
         return c
@@ -1046,28 +1057,30 @@ actor LocalImageGenerator {
         decodedImageCache.removeAllObjects()
     }
 
+    /// Render-time read. NSCache synchronizes lookups without locking around I/O or decoding.
+    nonisolated static func memoryImage(at url: URL) -> NSImage? {
+        decodedImageCache.object(forKey: url.path as NSString)?.image
+    }
+
+    nonisolated static func imageStamp(at url: URL) -> String? {
+        decodedImageCache.object(forKey: url.path as NSString)?.stamp
+    }
+
+    /// Worker-only validating read. Force ImageIO to decompress now, before SwiftUI draws the image.
     nonisolated static func loadCachedImage(at url: URL) -> NSImage? {
-        let path = url.standardizedFileURL.path
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return nil }
-        let mtime = ((attrs[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else { return nil }
-        let cacheKey = "\(path)@\(Int64((mtime * 1000.0).rounded()))#\(size)" as NSString
-        if let hit = decodedImageCache.object(forKey: cacheKey) {
-            return hit
+        let path = url.path as NSString
+        let stamp = BlurredCoverBackdropCache.cacheKey(forFileAt: url)
+        if let hit = decodedImageCache.object(forKey: path), hit.stamp == stamp { return hit.image }
+        decodedImageCache.removeObject(forKey: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else {
+            CoverColorPalette.invalidateCache(forImageAt: url)
+            return nil
         }
-        guard let data = try? Data(contentsOf: url),
-              let img = NSImage(data: data)
-        else { return nil }
-        let pixelCost: Int
-        if let rep = img.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
-            pixelCost = rep.pixelsWide * rep.pixelsHigh * 4
-        } else {
-            pixelCost = max(data.count, Int(img.size.width * img.size.height * 4))
-        }
-        decodedImageCache.setObject(img, forKey: cacheKey, cost: max(1, pixelCost))
-        return img
+        let image = NSImage(cgImage: cg, size: .zero)
+        decodedImageCache.setObject(DecodedCover(stamp: stamp, image: image), forKey: path, cost: cg.bytesPerRow * cg.height)
+        return image
     }
 
     // MARK: - Single-Flight & Download State
@@ -2356,14 +2369,30 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
 
     // MARK: - Memory + Sidecar (`cover-palette.json`) Cache
 
-    private struct CacheEntry {
+    private final class CacheEntry {
         let mtime: TimeInterval
         let fileSize: Int64
+        let inode: UInt64
         let palette: CoverColorPalette
+
+        init(mtime: TimeInterval, fileSize: Int64, inode: UInt64, palette: CoverColorPalette) {
+            self.mtime = mtime
+            self.fileSize = fileSize
+            self.inode = inode
+            self.palette = palette
+        }
     }
 
     private static let cacheLock = NSLock()
-    private nonisolated(unsafe) static var memoryCache: [String: CacheEntry] = [:]
+    private static let memoryCache: NSCache<NSString, CacheEntry> = {
+        let cache = NSCache<NSString, CacheEntry>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func memoryPalette(at url: URL) -> CoverColorPalette? {
+        cacheLock.withLock { memoryCache.object(forKey: url.path as NSString)?.palette }
+    }
 
     /// Returns `cover-palette.json` right beside `cover.png`, or `<stem>-palette.json` for shared cover folders.
     static func sidecarURL(for imageURL: URL) -> URL {
@@ -2376,31 +2405,32 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
 
     /// Loads the cached palette for an image on disk (memory -> `cover-palette.json` -> fast < 2 ms extraction + save).
     static func loadOrExtract(forImageAt imageURL: URL) -> CoverColorPalette? {
-        let key = imageURL.standardizedFileURL.path
+        let key = imageURL.path
         let fm = FileManager.default
         guard let imgAttrs = try? fm.attributesOfItem(atPath: key),
               let imgMod = (imgAttrs[.modificationDate] as? Date)?.timeIntervalSince1970
         else { return nil }
         let imgSize = (imgAttrs[.size] as? NSNumber)?.int64Value ?? 0
 
-        // 1. In-memory cache hit (validates mtime + size so regenerated covers immediately update).
+        let inode = (imgAttrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        // Also detect an atomic replacement with the same mtime and size.
         cacheLock.lock()
-        let memHit = memoryCache[key]
+        let memHit = memoryCache.object(forKey: key as NSString)
         cacheLock.unlock()
-        if let memHit, abs(memHit.mtime - imgMod) < 0.001, memHit.fileSize == imgSize {
+        if let memHit, memHit.mtime == imgMod, memHit.fileSize == imgSize, memHit.inode == inode {
             return memHit.palette
         }
 
         // 2. Persistent sidecar (`cover-palette.json`) hit if newer than or equal to the PNG.
         let sidecar = sidecarURL(for: imageURL)
-        if let scAttrs = try? fm.attributesOfItem(atPath: sidecar.path),
+        if memHit == nil, let scAttrs = try? fm.attributesOfItem(atPath: sidecar.path),
            let scMod = (scAttrs[.modificationDate] as? Date)?.timeIntervalSince1970,
            scMod + 0.01 >= imgMod,
            let scData = try? Data(contentsOf: sidecar),
            let decoded = try? JSONDecoder().decode(CoverColorPalette.self, from: scData)
         {
             cacheLock.lock()
-            memoryCache[key] = CacheEntry(mtime: imgMod, fileSize: imgSize, palette: decoded)
+            memoryCache.setObject(CacheEntry(mtime: imgMod, fileSize: imgSize, inode: inode, palette: decoded), forKey: key as NSString)
             cacheLock.unlock()
             return decoded
         }
@@ -2414,7 +2444,7 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
     @discardableResult
     static func extractAndCache(forImageAt imageURL: URL, pngData: Data) -> CoverColorPalette? {
         guard let palette = extract(fromPNGData: pngData) else { return nil }
-        let key = imageURL.standardizedFileURL.path
+        let key = imageURL.path
         let fm = FileManager.default
         let attrs = try? fm.attributesOfItem(atPath: key)
         let mtime = ((attrs?[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
@@ -2423,16 +2453,17 @@ struct CoverColorPalette: Codable, Equatable, Sendable {
         if let encoded = try? JSONEncoder().encode(palette) {
             try? encoded.write(to: sidecarURL(for: imageURL), options: .atomic)
         }
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         cacheLock.lock()
-        memoryCache[key] = CacheEntry(mtime: mtime, fileSize: fileSize, palette: palette)
+        memoryCache.setObject(CacheEntry(mtime: mtime, fileSize: fileSize, inode: inode, palette: palette), forKey: key as NSString)
         cacheLock.unlock()
         return palette
     }
 
     static func invalidateCache(forImageAt imageURL: URL) {
-        let key = imageURL.standardizedFileURL.path
+        let key = imageURL.path
         cacheLock.lock()
-        memoryCache.removeValue(forKey: key)
+        memoryCache.removeObject(forKey: key as NSString)
         cacheLock.unlock()
     }
 }

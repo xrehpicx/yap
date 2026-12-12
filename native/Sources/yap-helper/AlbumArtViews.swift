@@ -44,9 +44,13 @@ enum BlurredCoverBackdropCache {
         let path = url.standardizedFileURL.path
         let attrs = try? fileManager.attributesOfItem(atPath: path)
         let mtime = ((attrs?[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
-        let mtimeMs = Int64((mtime * 1000.0).rounded())
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(path)@\(mtimeMs)#\(fileSize)"
+        return "\(path)@\(mtime.bitPattern)-\(inode)#\(fileSize)"
+    }
+
+    static func cached(_ key: String, style: BackdropBlurStyle, isDark: Bool) -> NSImage? {
+        cache.object(forKey: (style == .uniform ? key : "\(key)|\(style.rawValue)|\(isDark ? "d" : "l")") as NSString)
     }
 
     static func blurredBackdrop(
@@ -439,25 +443,7 @@ struct AppleMusicCoverBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var blurredImage: NSImage? {
-        let isDark = scheme == .dark
-        if let imagePath {
-            return BlurredCoverBackdropCache.blurredBackdrop(
-                forFileAt: URL(fileURLWithPath: imagePath),
-                style: blurStyle,
-                isDark: isDark
-            )
-        }
-        if let image {
-            return BlurredCoverBackdropCache.blurredBackdrop(
-                for: image,
-                cacheKey: "mem-\(ObjectIdentifier(image))-\(revision)",
-                style: blurStyle,
-                isDark: isDark
-            )
-        }
-        return nil
-    }
+    @State private var rendered: (key: String, image: NSImage)?
 
     var body: some View {
         let isDark = scheme == .dark
@@ -475,6 +461,15 @@ struct AppleMusicCoverBackdrop: View {
         let crossfadeDuration = reduceMotion ? 0.2 : 0.65
         let transitionKey = "\(imagePath ?? "none")|\(palette?.dominant.hex ?? (fallbackColors != nil ? "fallback" : "none"))|\(revision)|\(blurStyle.rawValue)"
 
+        let url = imagePath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+        let baseKey = url.flatMap { LocalImageGenerator.imageStamp(at: $0) }
+            ?? image.map { "mem-\(ObjectIdentifier($0))-\(revision)" }
+        let request = "\(transitionKey)|\(isDark)|\(baseKey ?? "")"
+        let blurredImage = rendered?.key == request ? rendered?.image : baseKey.flatMap {
+            BlurredCoverBackdropCache.cached($0, style: blurStyle, isDark: isDark)
+        }
+        let wash = palette ?? url.flatMap { CoverColorPalette.memoryPalette(at: $0) }
+
         ZStack {
             if let blurred = blurredImage {
                 Color.clear
@@ -488,7 +483,7 @@ struct AppleMusicCoverBackdrop: View {
                             .id(transitionKey)
                             .transition(.opacity)
                     }
-            } else if let palette {
+            } else if let palette = wash {
                 // Smooth fallback atmosphere when only palette is resolved (before cover PNG decodes).
                 let top = palette.clampedWashRGB(palette.dominant, isDark: isDark).swiftUIColor
                 let mid = palette.clampedWashRGB(palette.accent, isDark: isDark).swiftUIColor
@@ -530,7 +525,7 @@ struct AppleMusicCoverBackdrop: View {
             }
 
             // Scrim preserving chrome/text legibility across top nav bar + header.
-            if blurredImage != nil || palette != nil || fallbackColors != nil {
+            if blurredImage != nil || wash != nil || fallbackColors != nil {
                 if blurStyle != .uniform {
                     // Dimmed progressive-blur veil: subtle top veil so traffic lights, nav tabs & action icons
                     // pop effortlessly, clean open middle crown, calm blend into window surface at bottom.
@@ -621,6 +616,23 @@ struct AppleMusicCoverBackdrop: View {
             )
         )
         .animation(.easeInOut(duration: crossfadeDuration), value: transitionKey)
+        .task(id: request) {
+            guard blurredImage == nil else { return }
+            let source = image.map { CoverAsset(image: $0, palette: nil) }
+            let style = blurStyle
+            let result = await PageLoading.run { () -> CoverAsset? in
+                guard !Task.isCancelled else { return nil }
+                let output: NSImage?
+                if let url {
+                    output = BlurredCoverBackdropCache.blurredBackdrop(forFileAt: url, style: style, isDark: isDark)
+                } else if let source, let baseKey {
+                    output = BlurredCoverBackdropCache.blurredBackdrop(for: source.image, cacheKey: baseKey, style: style, isDark: isDark)
+                } else { return nil }
+                return output.map { CoverAsset(image: $0, palette: nil) }
+            }
+            guard !Task.isCancelled, let result else { return }
+            withAnimation(.easeInOut(duration: crossfadeDuration)) { rendered = (request, result.image) }
+        }
         .allowsHitTesting(false)
     }
 }
@@ -845,7 +857,7 @@ struct FramelessAlbumSleeve: View {
             .allowsHitTesting(false)
 
             // 4. Optional hover-to-regenerate button (Meeting Detail).
-            if showHoverRegenerate && isHovered && !isGenerating && LocalImageGenerator.isCached, let onRegenerate {
+            if showHoverRegenerate && isHovered && !isGenerating, let onRegenerate {
                 Button(action: onRegenerate) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))
@@ -985,6 +997,7 @@ struct FramelessAlbumSleeve: View {
 /// - Optional last-4 version strip (`34×34` thumbs, active ring, version/time label)
 /// - `Regenerate` and `Save image…` actions.
 struct CoverArtPopover: View {
+    @State private var loadedThumbs: [URL: NSImage] = [:]
     let image: NSImage?
     let fallbackColors: (Color, Color)
     let captionLine: String
@@ -1001,7 +1014,7 @@ struct CoverArtPopover: View {
     var onStepAesthetic: ((Int) -> Void)? = nil
     var isRegenerating: Bool = false
     var showRegenerateButton: Bool = true
-    var canRegenerate: Bool = LocalImageGenerator.isCached
+    var canRegenerate: Bool = false
     /// When `true` (Home, Ambient, Voice Vibes `768×384`), renders a sleek `2:1` landscape preview card (`276×138`) instead of a square.
     var isLandscape: Bool = false
     var onSelectVersion: ((CoverVersionEntry) -> Void)? = nil
@@ -1073,12 +1086,12 @@ struct CoverArtPopover: View {
                     ForEach(displayedVersions) { entry in
                         let isCur = entry.version == current?.version
                         let thumbURL = dir.appendingPathComponent(entry.fileName)
-                        let thumbImg = LocalImageGenerator.loadCachedImage(at: thumbURL)
+                        let thumbImg = LocalImageGenerator.memoryImage(at: thumbURL)
                         Button {
                             onSelectVersion?(entry)
                         } label: {
                             Group {
-                                if let thumbImg {
+                                if let thumbImg = loadedThumbs[thumbURL] ?? thumbImg {
                                     Image(nsImage: thumbImg)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
@@ -1099,6 +1112,11 @@ struct CoverArtPopover: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .task(id: thumbURL) {
+                            guard thumbImg == nil else { return }
+                            let asset = await PageLoading.run { CoverAsset.load(thumbURL) }
+                            if !Task.isCancelled { loadedThumbs[thumbURL] = asset?.image }
+                        }
                         .help("Version \(entry.version) · \(entry.momentCount) \(versionCountUnit) · \(Self.timeFormatter.string(from: entry.updatedAt))")
                     }
 
@@ -1329,6 +1347,17 @@ struct ResolvedMeetingCover {
 /// Pure, unit-testable resolver guaranteeing that in-memory `activeMeetingCover*` state for Meeting A
 /// can NEVER bleed onto Meeting B when switching meetings, during deferral, or while generating.
 enum MeetingCoverStateResolver {
+    /// SwiftUI may ask on every hover/playhead change. Disk validation belongs to the detail task.
+    static func memory(
+        forMeetingId id: String, active: MeetingCoverActiveState, albumArtEnabled: Bool,
+        previewCoverURL: URL?, diskCoverURL: URL?
+    ) -> ResolvedMeetingCover {
+        resolve(forMeetingId: id, active: active, albumArtEnabled: albumArtEnabled,
+                previewCoverURL: previewCoverURL, diskCoverURL: diskCoverURL,
+                loadImage: LocalImageGenerator.memoryImage, loadPalette: CoverColorPalette.memoryPalette,
+                loadCaption: { _ in nil }, fileExists: { LocalImageGenerator.memoryImage(at: $0) != nil })
+    }
+
     static func resolve(
         forMeetingId meetingId: String,
         active: MeetingCoverActiveState,
@@ -1428,11 +1457,10 @@ final class MeetingListCoverPrefetchQueue: ObservableObject {
                 && !LocalImageGenerator.isDictationHotkeyCurrentlyHeld
                 && LocalImageGenerator.secondsSinceLastDictationHotkey() >= AmbientDayCoverEvolution.dictationHotkeyCooldownSeconds
         },
+        // The row task already checked the file on a worker. A generated cover warms memory.
         coverExistsOnDisk: @escaping (MeetingCoverPrefetchItem) -> Bool = { item in
-            let url = LocalImageGenerator.meetingCoverURL(
-                meetingDirectory: URL(fileURLWithPath: item.directoryPath, isDirectory: true)
-            )
-            return FileManager.default.fileExists(atPath: url.path)
+            LocalImageGenerator.memoryImage(at: LocalImageGenerator.meetingCoverURL(
+                meetingDirectory: URL(fileURLWithPath: item.directoryPath, isDirectory: true))) != nil
         },
         renderCover: @escaping (MeetingCoverPrefetchItem) async throws -> Void = { item in
             try await MeetingListCoverPrefetchQueue.defaultRender(item)
@@ -1561,7 +1589,7 @@ final class MeetingListCoverPrefetchQueue: ObservableObject {
         }
     }
 
-    private static func defaultRender(_ item: MeetingCoverPrefetchItem) async throws {
+    nonisolated private static func defaultRender(_ item: MeetingCoverPrefetchItem) async throws {
         let dir = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
         let coverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: dir)
         let iso = ISO8601DateFormatter()

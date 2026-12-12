@@ -53,24 +53,41 @@ struct AmbientConversationView: View {
     @State private var pendingAudioTime: Double?
     @State private var triedLoading = false
     @State private var cache: Derived?
+    @State private var searchResult: (key: SearchKey, rows: [Row])?
 
     /// Seconds of air kept around a conversation when it is scoped.
-    static let scopePad: Double = 1
+    nonisolated static let scopePad: Double = 1
     static let skipSeconds: Double = 10
     static let horizontalPadding: CGFloat = 26
 
-    private struct Derived {
+    struct Derived {
         let key: String
         let clock: AmbientMomentClock
-        let runs: [MeetingSoundRun]
         let lines: [AmbientTranscriptLine]
         let chapters: [AmbientConversationChapter]
         let speakerList: [AmbientSpeakerInfo]
         let speakers: [String: AmbientSpeakerInfo]
-        let colors: [String: Color]
+        var colors: [String: Color]
         let bookmarkedIds: Set<String>
         let bookmarkedStarts: [Double]
         let stripKey: String
+        var index = MeetingTimelineIndex([])
+        var pages: [Int: Page] = [:]
+        var focusSegment: MeetingSegment?
+    }
+
+    /// Scoped rows and speaker durations live only for this reader's current document.
+    struct Page {
+        var rows: [Row] = []
+        var speakers: [(AmbientSpeakerInfo, Double)] = []
+        var runs: [MeetingSoundRun] = []
+        var strip = AmbientSeekStrip.Summary([])
+    }
+
+    private struct SearchKey: Equatable {
+        let revision: String
+        let chapter: Int
+        let query: String
     }
 
     /// The part of the moment on screen: transcript-time bounds and the clock the strip and
@@ -85,7 +102,7 @@ struct AmbientConversationView: View {
     }
 
     /// One row of the reader.
-    private enum Row: Identifiable {
+    enum Row: Identifiable {
         case line(AmbientTranscriptLine)
         /// The start of a conversation when reading the whole episode, after `quiet` seconds of
         /// silence (nil for the first one).
@@ -111,44 +128,88 @@ struct AmbientConversationView: View {
 
     private var derived: Derived {
         if let cache, cache.key == derivedKey { return cache }
-        return makeDerived()
+        return Derived(
+            key: "", clock: AmbientMomentClock(total: moment.durationSeconds), lines: [],
+            chapters: [], speakerList: [], speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [],
+            stripKey: moment.id)
     }
 
-    private func makeDerived() -> Derived {
-        guard let doc else {
-            return Derived(
-                key: derivedKey, clock: AmbientMomentClock(total: moment.durationSeconds), runs: [], lines: [],
-                chapters: [], speakerList: [], speakers: [:], colors: [:], bookmarkedIds: [], bookmarkedStarts: [],
-                stripKey: moment.id)
+    private func prepare() async {
+        guard let doc else { cache = nil; return }
+        let key = derivedKey
+        let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
+        let timestamp = focus.timestampSeconds
+        let result = await PageLoading.run {
+            var prepared = Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
+                             quotes: quotes, revision: revision)
+            if let timestamp, let id = AmbientTimelineStore.segmentId(nearest: timestamp, in: doc.segments) {
+                prepared.focusSegment = doc.segments.first { $0.id == id }
+            }
+            return prepared
         }
+        guard !Task.isCancelled else { return }
+        var ready = result
+        for speaker in ready.speakers.values {
+            ready.colors[speaker.id] = MeetingSpeakerPalette.textColor(
+                MeetingSpeakerPalette.color(
+                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
+                isYou: speaker.isYou, scheme: scheme)
+        }
+        cache = ready
+    }
+
+    nonisolated static func makeDerived(
+        doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
+        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int
+    ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
             doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
-        var colors: [String: Color] = [:]
-        for speaker in speakerList {
-            colors[speaker.id] = MeetingSpeakerPalette.textColor(
-                MeetingSpeakerPalette.color(
-                    forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
-                isYou: speaker.isYou, scheme: scheme)
-        }
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
-        return Derived(
-            key: derivedKey,
+        var result = Derived(
+            key: key,
             clock: clock,
-            runs: runs,
             lines: lines,
             chapters: AmbientTimelineStore.chapters(for: doc, sessionStart: moment.start),
             speakerList: speakerList,
             speakers: Dictionary(speakerList.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
-            colors: colors,
+            colors: [:],
             bookmarkedIds: Set(quotes.compactMap(\.segmentId)),
             bookmarkedStarts: quotes.filter { $0.segmentId == nil }.map(\.timestampSeconds),
-            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)")
+            stripKey: "\(moment.id)|\(revision)|\(doc.segments.count)|\(tagged)", index: MeetingTimelineIndex(doc.segments))
+        let all = Self.scope(result, chapterIndex: nil)
+        result.pages[-1] = Page(rows: wholeEpisodeRows(derived: result, scope: all),
+                                speakers: speakerList.map { ($0, $0.seconds) }, runs: runs.filter { all.contains($0.start) },
+                                strip: .init(doc.segments))
+        if result.chapters.count >= 2 {
+            // Lines are sorted. Walk the episode once, preserving one second of padding per chapter.
+            var cursor = 0
+            for chapter in result.chapters {
+                if Task.isCancelled { break }
+                let scope = Self.scope(result, chapterIndex: chapter.index)
+                while cursor < lines.count, lines[cursor].time < scope.lo - 0.01 { cursor += 1 }
+                let start = cursor
+                while cursor < lines.count, lines[cursor].time <= scope.hi + 0.01 { cursor += 1 }
+                var seconds: [String: Double] = [:]
+                for seg in chapter.segments { seconds[seg.speakerId, default: 0] += max(0, seg.end - seg.start) }
+                let speakers = speakerList.compactMap { speaker in seconds[speaker.id].map { (speaker, $0) } }
+                    .sorted { $0.1 > $1.1 }
+                let slice = lines[start..<cursor]
+                result.pages[chapter.index] = Page(rows: slice.map(Row.line), speakers: speakers,
+                    runs: slice.compactMap { if case .sound(let run) = $0 { return run }; return nil },
+                    strip: .init(chapter.segments))
+            }
+        }
+        return result
     }
 
     private func scope(_ derived: Derived) -> Scope {
+        Self.scope(derived, chapterIndex: chapterIndex)
+    }
+
+    nonisolated private static func scope(_ derived: Derived, chapterIndex: Int?) -> Scope {
         let clock = derived.clock
         guard derived.chapters.count >= 2, let i = chapterIndex, derived.chapters.indices.contains(i) else {
             return Scope(lo: clock.base, hi: clock.base + clock.total, viewClock: clock, chapter: nil)
@@ -184,10 +245,10 @@ struct AmbientConversationView: View {
                         if derived.chapters.count >= 2 {
                             chapterBar(derived: derived)
                         }
-                        if doc != nil {
+                        if !derived.key.isEmpty {
                             audioBar(derived: derived, scope: scope, playhead: playhead)
                         }
-                        if doc != nil {
+                        if !derived.key.isEmpty {
                             speakerAndSearchRow(derived: derived, scope: scope)
                         }
                     }
@@ -205,7 +266,7 @@ struct AmbientConversationView: View {
 
                 content(derived: derived, scope: scope, playhead: playhead)
             }
-            .onChange(of: "\(focus.nonce)|\(doc != nil)|\(derived.chapters.count)", initial: true) { _, _ in
+            .onChange(of: "\(focus.nonce)|\(derived.key)", initial: true) { _, _ in
                 applyFocus(proxy: proxy)
             }
         }
@@ -217,7 +278,19 @@ struct AmbientConversationView: View {
                     currentTime: previewPlayback.currentTime, micBins: [], sysBins: [])
             }
         }
-        .onChange(of: derivedKey, initial: true) { _, _ in cache = makeDerived() }
+        .task(id: derivedKey) { await prepare() }
+        .task(id: searchKey(derived, scope)) {
+            let key = searchKey(derived, scope)
+            guard !key.revision.isEmpty, !key.query.isEmpty, let doc else { searchResult = nil; return }
+            let rows = await PageLoading.run {
+                (derived.pages[key.chapter]?.rows ?? []).filter { row in
+                    guard !Task.isCancelled, case .line(.turn(let seg)) = row else { return false }
+                    let name = derived.speakers[seg.speakerId]?.name ?? doc.resolvedLabel(for: seg.speakerId)
+                    return seg.text.lowercased().contains(key.query) || name.lowercased().contains(key.query)
+                }
+            }
+            if !Task.isCancelled { searchResult = (key, rows) }
+        }
         .onChange(of: player.isAvailable) { _, available in
             if available, isThis, let start = pendingAudioTime {
                 pendingAudioTime = nil
@@ -385,7 +458,8 @@ struct AmbientConversationView: View {
 
     private func select(chapter: Int?) {
         guard chapter != chapterIndex else { return }
-        withAnimation(.easeOut(duration: 0.16)) { chapterIndex = chapter }
+        pendingAudioTime = nil
+        chapterIndex = chapter
         // A scoped strip never plays a different conversation's audio.
         if isThis, player.isPlaying { player.togglePlayPause() }
     }
@@ -401,7 +475,7 @@ struct AmbientConversationView: View {
         let headInScope = playhead.flatMap { scope.contains($0) ? $0 : nil }
         let shownTime = headInScope.map { viewClock.display($0) } ?? 0
         let segments = scope.chapter?.segments ?? (doc?.segments ?? [])
-        let runs = derived.runs.filter { scope.contains($0.start) }
+        let page = derived.pages[scope.chapter?.index ?? -1]
         return HStack(spacing: 12) {
             Button { togglePlay(scope: scope, clock: clock) } label: {
                 Group {
@@ -434,9 +508,10 @@ struct AmbientConversationView: View {
                 .fixedSize()
 
             AmbientSeekStrip(
+                summary: page?.strip ?? .init([]),
                 contentKey: "\(derived.stripKey)|\(scope.chapter?.id ?? "all")",
                 segments: segments,
-                runs: runs,
+                runs: page?.runs ?? [],
                 clock: viewClock,
                 playhead: headInScope,
                 scheme: scheme,
@@ -473,14 +548,7 @@ struct AmbientConversationView: View {
     // MARK: Speakers + search
 
     private func speakerAndSearchRow(derived: Derived, scope: Scope) -> some View {
-        let inScope = scope.chapter.map { chapter in
-            var seconds: [String: Double] = [:]
-            for seg in chapter.segments { seconds[seg.speakerId, default: 0] += max(0, seg.end - seg.start) }
-            return derived.speakerList
-                .filter { seconds[$0.id] != nil }
-                .sorted { (seconds[$0.id] ?? 0) > (seconds[$1.id] ?? 0) }
-                .map { ($0, seconds[$0.id] ?? 0) }
-        } ?? derived.speakerList.map { ($0, $0.seconds) }
+        let inScope = derived.pages[scope.chapter?.index ?? -1]?.speakers ?? []
         return HStack(alignment: .center, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 speakerChips(Array(inScope.prefix(5)), derived: derived, overflow: max(0, inScope.count - 5))
@@ -563,12 +631,11 @@ struct AmbientConversationView: View {
     @ViewBuilder
     private func content(derived: Derived, scope: Scope, playhead: Double?) -> some View {
         if let doc {
-            let rows = self.rows(derived: derived, scope: scope, doc: doc)
-            if rows.isEmpty {
-                note(trimmedQuery.isEmpty ? "Nothing was said in this stretch." : "No lines match “\(trimmedQuery)”.")
-            } else {
+            let key = searchKey(derived, scope)
+            let rows = key.query.isEmpty ? derived.pages[key.chapter]?.rows : (searchResult?.key == key ? searchResult?.rows : nil)
+            if let rows, !rows.isEmpty {
                 let activeId: String? = playhead.flatMap { t in
-                    player.isPlaying ? MeetingAudioPlayer.activeSegmentID(in: doc.segments, at: t) : nil
+                    player.isPlaying ? derived.index.activeSegmentID(at: t) : nil
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -580,6 +647,11 @@ struct AmbientConversationView: View {
                     .padding(.trailing, Self.horizontalPadding)
                     .padding(.vertical, 14)
                 }
+                .id(key.chapter)
+            } else if rows == nil {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                note(trimmedQuery.isEmpty ? "Nothing was said in this stretch." : "No lines match “\(trimmedQuery)”.")
             }
         } else if isMissing {
             note("This moment’s transcript isn’t on this Mac any more.")
@@ -598,15 +670,11 @@ struct AmbientConversationView: View {
             .padding(24)
     }
 
-    private func rows(derived: Derived, scope: Scope, doc: MeetingTranscriptDocument) -> [Row] {
-        let q = trimmedQuery.lowercased()
-        if !q.isEmpty {
-            return derived.lines.compactMap { line -> Row? in
-                guard case .turn(let seg) = line, scope.contains(seg.start) else { return nil }
-                let name = (derived.speakers[seg.speakerId]?.name ?? doc.resolvedLabel(for: seg.speakerId)).lowercased()
-                return seg.text.lowercased().contains(q) || name.contains(q) ? .line(line) : nil
-            }
-        }
+    private func searchKey(_ derived: Derived, _ scope: Scope) -> SearchKey {
+        SearchKey(revision: derived.key, chapter: scope.chapter?.index ?? -1, query: trimmedQuery.lowercased())
+    }
+
+    nonisolated private static func wholeEpisodeRows(derived: Derived, scope: Scope) -> [Row] {
         let visible = derived.lines.filter { scope.contains($0.time) }
         guard scope.chapter == nil, derived.chapters.count >= 2 else { return visible.map(Row.line) }
         // The whole episode: a heading where each conversation begins, with the quiet before it.
@@ -755,7 +823,7 @@ struct AmbientConversationView: View {
     /// Scopes to the conversation holding the clicked time, marks the turn it points at, scrolls
     /// there and starts playing (once per focus).
     private func applyFocus(proxy: ScrollViewProxy) {
-        guard let doc, appliedFocus != focus.nonce else { return }
+        guard doc != nil, !derived.key.isEmpty, appliedFocus != focus.nonce else { return }
         appliedFocus = focus.nonce
         let derived = self.derived
         guard let t = focus.timestampSeconds else {
@@ -764,7 +832,7 @@ struct AmbientConversationView: View {
         }
         chapterIndex = derived.chapters.count >= 2
             ? AmbientTimelineStore.chapterIndex(containing: t, in: derived.chapters) : nil
-        let segId = AmbientTimelineStore.segmentId(nearest: t, in: doc.segments)
+        let segId = derived.focusSegment?.id
         highlightedId = segId
         if let segId {
             DispatchQueue.main.async {
@@ -773,7 +841,7 @@ struct AmbientConversationView: View {
         }
         // Previews never touch audio on disk.
         guard store.ambientPreview == nil else { return }
-        let start = segId.flatMap { id in doc.segments.first { $0.id == id }?.start } ?? t
+        let start = derived.focusSegment?.start ?? t
         play(fromTranscript: max(start, derived.clock.base + derived.clock.audioOffset), clock: derived.clock)
     }
 
@@ -806,7 +874,7 @@ struct AmbientConversationView: View {
         if let unlockedSession {
             player.loadDecrypted(
                 sessionId: moment.id,
-                audioData: unlockedSession.decryptAudioData(),
+                audioData: { unlockedSession.decryptAudioData() },
                 waveform: unlockedSession.waveform,
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? ""
@@ -839,7 +907,7 @@ struct AmbientConversationView: View {
             player.playClipDecrypted(
                 id: clipId,
                 sessionId: moment.id,
-                audioData: unlockedSession.decryptAudioData(),
+                audioData: { unlockedSession.decryptAudioData() },
                 waveform: unlockedSession.waveform,
                 fallbackDuration: moment.durationSeconds,
                 revision: moment.record.endedAt ?? "",

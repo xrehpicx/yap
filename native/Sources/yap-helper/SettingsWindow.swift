@@ -178,6 +178,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var historyEntries: [HistoryEntry] = []
     /// The history grouped by day, with dates parsed once rather than on every redraw.
     @Published private(set) var historyDays: [HistoryDay] = []
+    private(set) var historyFilters = HistorySnapshot.FilterSummary()
     @Published private(set) var stats = DictationStats()
     @Published private(set) var modelMeasuredStats: [String: ModelMeasuredStats] = [:]
     /// The latest take, kept only in memory so the window can show it landing.
@@ -263,8 +264,25 @@ final class AppStore: ObservableObject {
     var previewHomeCoverURL: URL? = nil
     var previewHomeCoverManifest: HomeDayCoverManifest? = nil
     var previewHistoryDayCovers: [String: URL] = [:]
-    private var historyDayCoverLookupCache: [String: (url: URL, manifest: HomeDayCoverManifest)?] = [:]
-    private var historyDayCoverCacheRevision: Int = -1
+    private var homeCoverTask: Task<Void, Never>?
+    private var historyTask: Task<Void, Never>?
+    @Published private(set) var imageModelAvailable = false
+    @Published private(set) var rewriteEngineAvailable = false
+    private var availabilityTask: Task<Void, Never>?
+    var lastVibeReport: VibeAnalytics.Report?
+    let vibeTranscripts = VibeTranscriptCache()
+
+    func refreshModelAvailability() {
+        availabilityTask?.cancel()
+        availabilityTask = Task { @MainActor [weak self] in
+            let (image, rewrite) = await PageLoading.run {
+                (LocalImageGenerator.isCached, SpeechRewriter.isEngineAvailable)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if imageModelAvailable != image { imageModelAvailable = image }
+            if rewriteEngineAvailable != rewrite { rewriteEngineAvailable = rewrite }
+        }
+    }
 
     var onRegenerateHomeCover: (() -> Void)?
     var onStepHomeCoverAesthetic: ((Int) -> Void)?
@@ -303,76 +321,23 @@ final class AppStore: ObservableObject {
     /// Reads ONLY an already-cached Home cover from disk (or preview override) — zero GPU work.
     /// Before 150 words / when no cover exists for today, clears the backdrop so Home stays 100% clean.
     func refreshCachedHomeCover(now: Date = Date(), calendar: Calendar = .current) {
-        if let previewURL = previewHomeCoverURL,
-           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
-        {
-            let palette = CoverColorPalette.loadOrExtract(forImageAt: previewURL)
-            homeCoverManifest = previewHomeCoverManifest
-            homeCoverImage = img
-            homeCoverBackdrop = WindowCoverBackdrop(
-                imagePath: previewURL.path,
-                palette: palette,
-                height: 224,
-                opacity: 0.56,
-                revision: homeCoverRevision,
-                maskOpaqueStop: 0.44,
-                scrimStyle: .horizon,
-                blurStyle: .progressiveHome
-            )
-            return
+        homeCoverTask?.cancel()
+        let preview = previewHomeCoverURL
+        let manifest = previewHomeCoverManifest
+        homeCoverTask = Task { @MainActor [weak self] in
+            let result = await PageLoading.run {
+                DaySleeve.load(dayKey: HomeDayCoverEvolution.dayKey(for: now, calendar: calendar),
+                               preview: preview, manifest: manifest)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.homeCoverManifest = result?.manifest
+            self.homeCoverImage = result?.asset.image
+            self.homeCoverBackdrop = result.map {
+                WindowCoverBackdrop(imagePath: $0.url.path, palette: $0.asset.palette, height: 224,
+                                    opacity: 0.56, revision: self.homeCoverRevision, maskOpaqueStop: 0.44,
+                                    scrimStyle: .horizon, blurStyle: .progressiveHome)
+            }
         }
-
-        let dayKey = HomeDayCoverEvolution.dayKey(for: now, calendar: calendar)
-        if let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
-           let img = LocalImageGenerator.loadCachedImage(at: cached.url)
-        {
-            let palette = CoverColorPalette.loadOrExtract(forImageAt: cached.url)
-            homeCoverManifest = cached.manifest
-            homeCoverImage = img
-            homeCoverBackdrop = WindowCoverBackdrop(
-                imagePath: cached.url.path,
-                palette: palette,
-                height: 224,
-                opacity: 0.56,
-                revision: homeCoverRevision,
-                maskOpaqueStop: 0.44,
-                scrimStyle: .horizon,
-                blurStyle: .progressiveHome
-            )
-        } else {
-            homeCoverManifest = nil
-            homeCoverImage = nil
-            homeCoverBackdrop = nil
-        }
-    }
-
-    /// Read-only lookup for subtle History day chapter sleeves — memoized in memory per `homeCoverRevision`
-    /// so History scrolling and tab switches do zero synchronous disk reads and never trigger GPU generation.
-    func cachedHistoryDayCover(forDayKey dayKey: String?) -> (image: NSImage, url: URL, manifest: HomeDayCoverManifest?)? {
-        guard let dayKey, !dayKey.isEmpty else { return nil }
-        if let previewURL = previewHistoryDayCovers[dayKey],
-           let img = LocalImageGenerator.loadCachedImage(at: previewURL)
-        {
-            return (img, previewURL, nil)
-        }
-        if historyDayCoverCacheRevision != homeCoverRevision {
-            historyDayCoverLookupCache.removeAll(keepingCapacity: true)
-            historyDayCoverCacheRevision = homeCoverRevision
-        }
-        if let memo = historyDayCoverLookupCache[dayKey] {
-            guard let entry = memo,
-                  let img = LocalImageGenerator.loadCachedImage(at: entry.url)
-            else { return nil }
-            return (img, entry.url, entry.manifest)
-        }
-        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
-              let img = LocalImageGenerator.loadCachedImage(at: cached.url)
-        else {
-            historyDayCoverLookupCache[dayKey] = .some(nil)
-            return nil
-        }
-        historyDayCoverLookupCache[dayKey] = (cached.url, cached.manifest)
-        return (img, cached.url, cached.manifest)
     }
 
     /// Computes today's dictation word volume, last-60-minute pace, and peak hour for Home cover prompts & captions.
@@ -383,9 +348,9 @@ final class AppStore: ObservableObject {
         var lastHourWords = 0
         var wordsByHour: [Int: Int] = [:]
 
-        for entry in historyEntries {
-            guard let date = entry.date, date >= startOfToday else { continue }
-            let count = entry.text.split(whereSeparator: \.isWhitespace).count
+        for item in historyDays.lazy.flatMap(\.items) {
+            guard let date = item.date, date >= startOfToday else { continue }
+            let count = item.wordCount
             guard count > 0 else { continue }
             wordsToday += count
             if date >= hourCutoff {
@@ -399,10 +364,18 @@ final class AppStore: ObservableObject {
         return (wordsToday, lastHourWords, peakHour)
     }
     var onTestTTSVoice: (() -> Void)?
-    @Published private(set) var meetingSessions: [MeetingSessionRecord] = []
+    private(set) var timelineRevision = 0
+    @Published private(set) var homeLibrary = HomeLibrarySnapshot()
+    @Published private(set) var meetingSessions: [MeetingSessionRecord] = [] {
+        didSet { timelineRevision &+= 1 }
+    }
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
-    @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load()
-    @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues()
+    @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load() {
+        didSet { timelineRevision &+= 1 }
+    }
+    @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues() {
+        didSet { timelineRevision &+= 1 }
+    }
     var onPinAmbientNow: (() -> Void)?
     var onForgetAmbientMoment: ((String) -> Void)?
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
@@ -574,7 +547,11 @@ final class AppStore: ObservableObject {
     /// Whether the walkthrough (or Settings) has explained Nearby; discovery waits for it.
     @Published private(set) var nearbyIntroSeen: Bool = UserDefaults.standard.bool(forKey: AppStore.nearbyIntroKey)
     @Published var selectedMeetingId: String? = nil
-    @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil
+    @Published private(set) var selectedMeetingDocument: MeetingTranscriptDocument? = nil {
+        didSet { documentRevision &+= 1 }
+    }
+    private(set) var documentRevision = 0
+    @Published private(set) var loadingMeeting = false
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
     @Published var selectedMeetingNotes: String = ""
     /// Per-meeting manual override for the right-hand Notes pane while reviewing a saved meeting.
@@ -627,8 +604,10 @@ final class AppStore: ObservableObject {
     var hooksDocument: HookStoreDocument { hooksSnapshot.document }
     var hookApprovalStates: [String: HookApprovalStatus] { hooksSnapshot.approvals }
     var recentHookRuns: [HookRunRecord] { hooksSnapshot.recentRuns }
+    private let selectionQueue = DispatchQueue(label: "yap.meeting.selection", qos: .userInitiated)
     private let meetingIOQueue = DispatchQueue(label: "yap.meeting.store.io", qos: .userInitiated)
     private var meetingLoadGeneration: UInt64 = 0
+    private var selectionGeneration: UInt64 = 0
     /// Disables background disk reloads in deterministic UI preview tests.
     var skipDiskMeetingReload: Bool = false
     /// Disables live filesystem agent probing in deterministic UI preview tests.
@@ -966,7 +945,7 @@ final class AppStore: ObservableObject {
         self.config = config
         self.state = state
         self.showOnboarding = !UserDefaults.standard.bool(forKey: "yap.completedOnboarding")
-        setHistory(History.entries(limit: 200))
+        reloadHistory()
     }
 
     func completeOnboarding() {
@@ -985,8 +964,14 @@ final class AppStore: ObservableObject {
     }
 
     func reloadHistory() {
-        setHistory(History.entries(limit: 200))
-        historyRevision &+= 1
+        historyTask?.cancel()
+        historyTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let snapshot = await PageLoading.run { HistorySnapshot(History.entries(limit: 200)) }
+            guard !Task.isCancelled, let self else { return }
+            self.applyHistory(snapshot)
+            self.historyRevision &+= 1
+        }
     }
 
     /// Retroactively tags meetings on disk with SenseVoice mood labels
@@ -1108,12 +1093,18 @@ final class AppStore: ObservableObject {
         let activeId = activeMeetingId
         let finalizingIds = finalizingMeetingIds
         let currentSel = selectedMeetingId
+        let selection = selectionGeneration
+        let previousDoc = selectedMeetingDocument
+        let previousSessions = meetingSessions
+        let refreshingSelection = !loadingMeeting
 
         meetingIOQueue.async { [weak self] in
             let sessions = MeetingStore.listSessions(
                 activeSessionId: activeId,
                 activeFinalizingIds: finalizingIds
             )
+            let sessionsChanged = previousSessions != sessions
+            let library = HomeLibrarySnapshot(sessions, excluding: activeId)
             let profiles = SpeakerVoiceprintStore.load()
             var counts: [String: Int] = [:]
             if !profiles.isEmpty {
@@ -1130,7 +1121,7 @@ final class AppStore: ObservableObject {
             let liveSegs: [MeetingSegment]
             let moments: [MeetingMoment]
             let roomVoiceIDs: [VoiceprintSyncCard]
-            if let currentSel {
+            if let currentSel, refreshingSelection {
                 let dir = MeetingStore.sessionDirectory(id: currentSel)
                 doc = MeetingStore.loadTranscript(in: dir)
                 notes = MeetingStore.loadNotes(in: dir)
@@ -1144,10 +1135,12 @@ final class AppStore: ObservableObject {
                 moments = []
                 roomVoiceIDs = []
             }
+            let documentChanged = previousDoc != doc
             let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
                 guard let self, self.meetingLoadGeneration == gen else { return }
-                if sessions != self.meetingSessions {
+                self.homeLibrary = library
+                if sessionsChanged {
                     self.meetingSessions = sessions
                 }
                 if storageStats != self.meetingStorageStats {
@@ -1159,8 +1152,8 @@ final class AppStore: ObservableObject {
                 if counts != self.speakerMeetingCounts {
                     self.speakerMeetingCounts = counts
                 }
-                if self.selectedMeetingId == currentSel {
-                    self.selectedMeetingDocument = doc
+                if refreshingSelection, self.selectionGeneration == selection, self.selectedMeetingId == currentSel {
+                    if documentChanged { self.selectedMeetingDocument = doc }
                     self.selectedMeetingLiveSegments = liveSegs
                     if self.selectedMeetingMoments != moments {
                         self.selectedMeetingMoments = moments
@@ -1202,6 +1195,8 @@ final class AppStore: ObservableObject {
     /// history cache) when the main window closes so menu-bar idle RAM stays minimal.
     func releaseWindowTransientCaches() {
         meetingLoadGeneration &+= 1
+        selectionGeneration &+= 1
+        loadingMeeting = false
         selectedMeetingDocument = nil
         selectedMeetingLiveSegments = []
         selectedMeetingNotes = ""
@@ -1214,18 +1209,24 @@ final class AppStore: ObservableObject {
         ambientCoverBackdrop = nil
         vibesCoverBackdrop = nil
         meetingDetailCoverBackdrop = nil
-        historyDayCoverLookupCache.removeAll(keepingCapacity: false)
+        homeCoverTask?.cancel()
+        lastVibeReport = nil
+        vibeTranscripts.clear()
         setHistory([])
         BlurredCoverBackdropCache.removeAll()
         LocalImageGenerator.clearDecodedImageCache()
     }
 
     func selectMeeting(id: String?) {
-        meetingLoadGeneration &+= 1
-        let gen = meetingLoadGeneration
+        // A library refresh must never cancel an explicit navigation (or vice versa).
+        selectionGeneration &+= 1
+        let gen = selectionGeneration
         let changed = selectedMeetingId != id
         selectedMeetingId = id
+        loadingMeeting = id != nil
         if changed {
+            selectedMeetingDocument = nil
+            selectedMeetingLiveSegments = []
             meetingNotesPaneOverride = nil
             resetAgentPanelsForSelection(pendingDecision: id != nil)
         }
@@ -1244,7 +1245,7 @@ final class AppStore: ObservableObject {
             selectedMeetingNotes = ""
             selectedMeetingMoments = []
         }
-        meetingIOQueue.async { [weak self] in
+        selectionQueue.async { [weak self] in
             let dir = MeetingStore.sessionDirectory(id: id)
             let doc = MeetingStore.loadTranscript(in: dir)
             let notes = MeetingStore.loadNotes(in: dir)
@@ -1254,7 +1255,8 @@ final class AppStore: ObservableObject {
             var panelState = MeetingAgentPanelStore.loadState(in: dir)
             if let surface { panelState.prune(against: surface) }
             DispatchQueue.main.async {
-                guard let self, self.meetingLoadGeneration == gen, self.selectedMeetingId == id else { return }
+                guard let self, self.selectionGeneration == gen, self.selectedMeetingId == id else { return }
+                self.loadingMeeting = false
                 self.selectedMeetingDocument = doc
                 self.selectedMeetingLiveSegments = liveSegs
                 self.selectedMeetingNotes = notes
@@ -1386,6 +1388,9 @@ final class AppStore: ObservableObject {
     ) {
         skipDiskMeetingReload = true
         meetingLoadGeneration &+= 1
+        selectionGeneration &+= 1
+        loadingMeeting = false
+        homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
         meetingSessions = sessions
         ambientCues = cues
         openLoops = loops
@@ -1404,7 +1409,12 @@ final class AppStore: ObservableObject {
     ) {
         skipDiskMeetingReload = true
         meetingLoadGeneration &+= 1
-        if !sessions.isEmpty { meetingSessions = sessions }
+        selectionGeneration &+= 1
+        loadingMeeting = false
+        if !sessions.isEmpty {
+            homeLibrary = HomeLibrarySnapshot(sessions, excluding: activeMeetingId)
+            meetingSessions = sessions
+        }
         selectedMeetingId = doc.id
         selectedMeetingDocument = doc
         selectedMeetingLiveSegments = []
@@ -1419,26 +1429,38 @@ final class AppStore: ObservableObject {
 
     /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
     func setHistory(_ entries: [HistoryEntry], now: Date = Date()) {
-        let days = HistoryDay.group(entries, now: now)
-        if entries != historyEntries {
-            historyEntries = entries
-            modelMeasuredStats = ModelMeasuredStats.compute(from: entries)
+        historyTask?.cancel()
+        applyHistory(HistorySnapshot(entries, now: now))
+        historyRevision &+= 1
+    }
+
+    private func applyHistory(_ snapshot: HistorySnapshot) {
+        if snapshot.entries != historyEntries {
+            historyFilters = snapshot.filters
+            historyEntries = snapshot.entries
+            modelMeasuredStats = snapshot.measured
         }
-        if days != historyDays {
-            historyDays = days
-            stats = DictationStats(days: days)
+        if snapshot.days != historyDays {
+            historyDays = snapshot.days
+            stats = snapshot.stats
         }
     }
 
+    private var systemChecksTask: Task<Void, Never>?
+
     func refreshSystemChecks() {
-        let loginItem = LoginItem.isEnabled
-        if loginItemEnabled != loginItem { loginItemEnabled = loginItem }
-        let fnFree = SystemChecks.isFnKeyFree
-        if fnKeyFree != fnFree { fnKeyFree = fnFree }
+        systemChecksTask?.cancel()
+        systemChecksTask = Task { @MainActor [weak self] in
+            let (loginItem, fnFree) = await PageLoading.run { (LoginItem.isEnabled, SystemChecks.isFnKeyFree) }
+            guard !Task.isCancelled, let self else { return }
+            if loginItemEnabled != loginItem { loginItemEnabled = loginItem }
+            if fnKeyFree != fnFree { fnKeyFree = fnFree }
+        }
         modelCacheStamp &+= 1
     }
 
     func setLoginItem(_ enabled: Bool) {
+        systemChecksTask?.cancel()
         let previous = loginItemEnabled
         if let error = LoginItem.setEnabled(enabled) {
             loginItemNote = error.localizedDescription
@@ -1835,6 +1857,34 @@ struct LastDictation: Equatable {
     let at: Date
 }
 
+struct HistorySnapshot {
+    struct FilterSummary {
+        var moodCounts: [MeetingEmotion: Int] = [:]
+        var notMeCount = 0
+        var hasAnyMood = false
+    }
+
+    private(set) var filters = FilterSummary()
+    let entries: [HistoryEntry]
+    let days: [HistoryDay]
+    let measured: [String: ModelMeasuredStats]
+    let stats: DictationStats
+
+    init(_ entries: [HistoryEntry], now: Date = Date()) {
+        self.entries = entries
+        days = HistoryDay.group(entries, now: now)
+        measured = ModelMeasuredStats.compute(from: entries)
+        stats = DictationStats(days: days)
+        for entry in entries {
+            if !entry.isByMe { filters.notMeCount += 1 }
+            if let emotion = entry.parsedEmotion {
+                filters.hasAnyMood = true
+                if entry.isByMe { filters.moodCounts[emotion, default: 0] += 1 }
+            }
+        }
+    }
+}
+
 /// One dictation with its date already parsed.
 struct HistoryItem: Identifiable, Equatable {
     let entry: HistoryEntry
@@ -1842,6 +1892,7 @@ struct HistoryItem: Identifiable, Equatable {
     let time: String
     /// The time for today's dictations and the date for older ones.
     let stamp: String
+    let wordCount: Int
 
     var id: String { entry.id }
 }
@@ -1862,7 +1913,8 @@ struct HistoryDay: Identifiable, Equatable {
             let dayKey = date.map { HomeDayCoverEvolution.dayKey(for: $0, calendar: calendar) }
             let time = date?.formatted(date: .omitted, time: .shortened) ?? ""
             let stamp = title == "Today" ? time : date?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
-            let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp)
+            let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp,
+                                   wordCount: entry.text.split(whereSeparator: \.isWhitespace).count)
             if days.last?.title == title {
                 days[days.count - 1].items.append(item)
             } else {
@@ -1899,7 +1951,7 @@ struct DictationStats: Equatable {
         let items = today.isEmpty ? days.flatMap(\.items) : today
         title = today.isEmpty ? "Recently" : "Today"
         dictations = items.count
-        words = items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+        words = items.reduce(0) { $0 + $1.wordCount }
         let timings = items.compactMap(\.entry.transcribeMs)
         averageMs = timings.isEmpty ? nil : Int((timings.reduce(0, +) / Double(timings.count)).rounded())
     }
@@ -2481,6 +2533,11 @@ struct MainWindowView: View {
                 .transition(.opacity)
             }
         }
+        .onAppear { store.refreshModelAvailability() }
+        .onChange(of: store.config.localLLMModel) { _, _ in store.refreshModelAvailability() }
+        .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.modelStatusDidChangeNotification)) { _ in
+            store.refreshModelAvailability()
+        }
         .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
         .ignoresSafeArea()
         .tint(Palette.accent)
@@ -2823,7 +2880,7 @@ private struct TopBar: View {
                 },
                 isRegenerating: store.isGeneratingHomeCover,
                 showRegenerateButton: true,
-                canRegenerate: LocalImageGenerator.isCached,
+                canRegenerate: store.imageModelAvailable,
                 isLandscape: true,
                 onSelectVersion: { entry in
                     if let match = manifest?.versions.first(where: { $0.version == entry.version }) {
@@ -3730,7 +3787,7 @@ private struct HomeView: View {
                         let diskCoverURL = LocalImageGenerator.meetingCoverURL(
                             meetingDirectory: MeetingStore.sessionDirectory(id: doc.id)
                         )
-                        let resolvedCover = MeetingCoverStateResolver.resolve(
+                        let resolvedCover = MeetingCoverStateResolver.memory(
                             forMeetingId: doc.id,
                             active: MeetingCoverActiveState(
                                 meetingId: liveBackdrop != nil ? doc.id : nil,
@@ -4050,7 +4107,7 @@ private struct RecentStage: View {
                     RecentHeader(store: store)
                 } content: {
                     VStack(spacing: 0) {
-                        ForEach(store.historyDays.flatMap(\.items).prefix(rows)) { item in
+                        ForEach(Array(store.historyDays.lazy.flatMap(\.items).prefix(rows))) { item in
                             RecentRow(item: item) { store.onCopyText?(item.entry.text) }
                         }
                         Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
@@ -4342,34 +4399,18 @@ private struct HistoryView: View {
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasActiveFilter: Bool { moodFilter != nil || onlyNotMe }
 
-    private struct FilterSummary {
-        var moodCounts: [MeetingEmotion: Int] = [:]
-        var notMeCount: Int = 0
-        var hasAnyMood: Bool = false
+    private struct Filter: Equatable {
+        let query: String
+        let mood: MeetingEmotion?
+        let notMe: Bool
+        let revision: Int
     }
+    @State private var filtered: (key: Filter, days: [HistoryDay])?
 
-    private var filterSummary: FilterSummary {
-        var summary = FilterSummary()
-        for entry in store.historyEntries {
-            if !entry.isByMe {
-                summary.notMeCount += 1
-            } else if let emotion = entry.parsedEmotion {
-                summary.moodCounts[emotion, default: 0] += 1
-                summary.hasAnyMood = true
-            }
-            if entry.parsedEmotion != nil {
-                summary.hasAnyMood = true
-            }
-        }
-        return summary
-    }
-
-    private var matchingDays: [HistoryDay] {
-        let query = trimmedQuery
-        let mood = moodFilter
-        let notMe = onlyNotMe
-        guard !query.isEmpty || mood != nil || notMe else { return store.historyDays }
-        return store.historyDays.compactMap { day in
+    nonisolated private static func matchingDays(_ days: [HistoryDay], filter: Filter) -> [HistoryDay] {
+        let query = filter.query, mood = filter.mood, notMe = filter.notMe
+        return days.compactMap { day in
+            guard !Task.isCancelled else { return nil }
             let items = day.items.filter { item in
                 let e = item.entry
                 if notMe && e.isByMe { return false }
@@ -4388,8 +4429,11 @@ private struct HistoryView: View {
     }
 
     var body: some View {
-        let days = matchingDays
-        let summary = filterSummary
+        let filter = Filter(query: trimmedQuery, mood: moodFilter, notMe: onlyNotMe, revision: store.historyRevision)
+        let searching = !filter.query.isEmpty || hasActiveFilter
+        let waiting = searching && filtered?.key != filter
+        let days = searching ? (filtered?.days ?? []) : store.historyDays
+        let summary = store.historyFilters
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -4408,7 +4452,9 @@ private struct HistoryView: View {
             .padding(.top, 10)
             .padding(.bottom, 8)
 
-            if days.isEmpty {
+            if waiting {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if days.isEmpty {
                 emptyState
             } else {
                 ScrollView {
@@ -4443,6 +4489,12 @@ private struct HistoryView: View {
                 .keyboardShortcut("f", modifiers: .command)
                 .opacity(0)
                 .accessibilityHidden(true)
+        }
+        .task(id: filter) {
+            guard searching else { filtered = nil; return }
+            let source = store.historyDays
+            let result = await PageLoading.run { Self.matchingDays(source, filter: filter) }
+            if !Task.isCancelled { filtered = (filter, result) }
         }
         .alert("Clear your dictation history?", isPresented: $confirmClear) {
             Button("Cancel", role: .cancel) {}
@@ -4494,7 +4546,7 @@ private struct HistoryView: View {
         .animation(.easeOut(duration: 0.12), value: searchFocused)
     }
 
-    private func filterBar(summary: FilterSummary) -> some View {
+    private func filterBar(summary: HistorySnapshot.FilterSummary) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 historyFilterPill(
@@ -4613,6 +4665,21 @@ private struct HistoryView: View {
     }
 }
 
+private struct DaySleeve: Sendable {
+    let url: URL
+    let asset: CoverAsset
+    let manifest: HomeDayCoverManifest?
+
+    static func load(dayKey: String, preview: URL?, manifest: HomeDayCoverManifest? = nil) -> Self? {
+        if let preview, let asset = CoverAsset.load(preview) {
+            return Self(url: preview, asset: asset, manifest: manifest)
+        }
+        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
+              let asset = CoverAsset.load(cached.url) else { return nil }
+        return Self(url: cached.url, asset: asset, manifest: cached.manifest)
+    }
+}
+
 private struct HistoryDaySectionHeader: View {
     let day: HistoryDay
     let isFirst: Bool
@@ -4622,10 +4689,12 @@ private struct HistoryDaySectionHeader: View {
     @State private var showCoverPopover = false
     @State private var selectedVersion: Int? = nil
 
+    @State private var sleeve: DaySleeve?
+    @State private var versionImage: NSImage?
+
     var body: some View {
-        let cached = store.cachedHistoryDayCover(forDayKey: day.dayKey)
         HStack(spacing: 7) {
-            if let cached {
+            if let cached = sleeve {
                 let manifest = cached.manifest
                 let activeEntry: HomeDayCoverVersion? = {
                     if let selectedVersion, let found = manifest?.versions.first(where: { $0.version == selectedVersion }) {
@@ -4633,17 +4702,8 @@ private struct HistoryDaySectionHeader: View {
                     }
                     return manifest?.currentEntry
                 }()
-                let displayedImage: NSImage = {
-                    if let activeEntry,
-                       let img = LocalImageGenerator.loadCachedImage(
-                           at: LocalImageGenerator.homeCoversDirectory.appendingPathComponent(activeEntry.fileName)
-                       )
-                    {
-                        return img
-                    }
-                    return cached.image
-                }()
-                let dayWords = day.items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+                let displayedImage = versionImage ?? cached.asset.image
+                let dayWords = day.items.reduce(0) { $0 + $1.wordCount }
                 let aesthetic = activeEntry?.aesthetic ?? manifest?.aesthetic ?? store.config.homeCoverAesthetic
                 let caption: String = {
                     if let existing = activeEntry?.captionLine, !existing.isEmpty {
@@ -4668,8 +4728,8 @@ private struct HistoryDaySectionHeader: View {
                     showCoverPopover.toggle()
                 } label: {
                     FramelessAlbumSleeve(
-                        image: cached.image,
-                        palette: CoverColorPalette.loadOrExtract(forImageAt: cached.url),
+                        image: cached.asset.image,
+                        palette: cached.asset.palette,
                         fallbackColors: (
                             Color(red: 0.11, green: 0.12, blue: 0.16),
                             Color(red: 0.24, green: 0.18, blue: 0.22)
@@ -4714,6 +4774,23 @@ private struct HistoryDaySectionHeader: View {
         .padding(.top, isFirst ? 2 : 12)
         .padding(.bottom, 4)
         .background(Surface.windowTint(scheme))
+        .task(id: "\(day.dayKey ?? "")|\(store.homeCoverRevision)") {
+            guard let key = day.dayKey else { sleeve = nil; return }
+            let preview = store.previewHistoryDayCovers[key]
+            let loaded = await PageLoading.run { DaySleeve.load(dayKey: key, preview: preview) }
+            guard !Task.isCancelled else { return }
+            selectedVersion = nil
+            versionImage = nil
+            sleeve = loaded
+        }
+        .task(id: selectedVersion) {
+            guard let selectedVersion,
+                  let entry = sleeve?.manifest?.versions.first(where: { $0.version == selectedVersion }) else { return }
+            let asset = await PageLoading.run {
+                CoverAsset.load(LocalImageGenerator.homeCoversDirectory.appendingPathComponent(entry.fileName))
+            }
+            if !Task.isCancelled { versionImage = asset?.image }
+        }
     }
 }
 
@@ -5622,6 +5699,7 @@ private struct SettingsView: View {
             ForEach(ModelID.speedPresets, id: \.self) { model in
                 ModelRow(
                     model: model,
+                    cacheStamp: store.modelCacheStamp,
                     showUnderlyingModelName: true,
                     selected: store.config.model == model.rawValue,
                     ready: store.state.modelReady,
@@ -5668,6 +5746,7 @@ private struct SettingsView: View {
                         ForEach(ModelID.otherModels, id: \.self) { model in
                             ModelRow(
                                 model: model,
+                                cacheStamp: store.modelCacheStamp,
                                 showUnderlyingModelName: false,
                                 selected: store.config.model == model.rawValue,
                                 ready: store.state.modelReady,
@@ -5874,7 +5953,7 @@ private struct SettingsView: View {
     }
 
     private var localPolishNote: String {
-        if DictationRewriter.isAvailable {
+        if store.rewriteEngineAvailable {
             return "Uses your on-device MLX model (Settings → Models) for grammar, self-correction, and app-aware tone — runs speculatively while you finish speaking (~0–16 ms at key-up)."
         }
         return "No local language model is available in this build. Falls back cleanly to standard formatting."
@@ -6115,13 +6194,8 @@ private struct SettingsView: View {
             ))
 
             ForEach(store.config.sendApps.filter { $0 != "*" }, id: \.self) { bundleID in
-                HStack(spacing: 8) {
-                    AppIconView(bundleID: bundleID)
-                    Text(appDisplayName(for: bundleID))
-                    Spacer()
-                    RemoveButton(label: "Remove \(appDisplayName(for: bundleID))") {
-                        store.updateConfig { $0.sendApps.removeAll { $0 == bundleID } }
-                    }
+                AutoSendAppRow(bundleID: bundleID) {
+                    store.updateConfig { $0.sendApps.removeAll { $0 == bundleID } }
                 }
             }
 
@@ -6391,11 +6465,6 @@ private struct SettingsView: View {
         }
     }
 
-    private func appDisplayName(for bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
-        return FileManager.default.displayName(atPath: url.path)
-    }
-
     private func addWord() {
         let trimmed = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -6560,6 +6629,7 @@ struct ModelMeasuredStats: Equatable {
 
 private struct ModelRow: View {
     let model: ModelID
+    let cacheStamp: Int
     let showUnderlyingModelName: Bool
     let selected: Bool
     let ready: Bool
@@ -6570,8 +6640,9 @@ private struct ModelRow: View {
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
+    @State private var cached = false
+
     var body: some View {
-        let cached = model.isCached
         let profile = model.speedProfile
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
@@ -6673,6 +6744,11 @@ private struct ModelRow: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .task(id: "\(cacheStamp)|\(ready)") {
+            let model = model
+            let value = await PageLoading.run { model.isCached }
+            if !Task.isCancelled { cached = value }
+        }
         .onTapGesture {
             if cached && !selected {
                 onSelect()
@@ -6849,20 +6925,35 @@ struct FlowLayout: Layout {
     }
 }
 
-private struct AppIconView: View {
+private struct AutoSendAppRow: View {
     let bundleID: String
+    let remove: () -> Void
+    private struct AppInfo: @unchecked Sendable {
+        let name: String
+        let icon: NSImage
+    }
+    @State private var app: AppInfo?
 
     var body: some View {
-        let image: NSImage = {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                return NSWorkspace.shared.icon(forFile: url.path)
+        let name = app?.name ?? bundleID
+        HStack(spacing: 8) {
+            (app.map { Image(nsImage: $0.icon) } ?? Image(systemName: "app"))
+                .resizable()
+                .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+            Text(name)
+            Spacer()
+            RemoveButton(label: "Remove \(name)", action: remove)
+        }
+        .task(id: bundleID) {
+            let id = bundleID
+            let result = await PageLoading.run { () -> AppInfo? in
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
+                return AppInfo(name: FileManager.default.displayName(atPath: url.path),
+                               icon: NSWorkspace.shared.icon(forFile: url.path))
             }
-            return NSImage(systemSymbolName: "app", accessibilityDescription: nil) ?? NSImage()
-        }()
-        Image(nsImage: image)
-            .resizable()
-            .frame(width: 18, height: 18)
-            .accessibilityHidden(true)
+            if !Task.isCancelled { app = result }
+        }
     }
 }
 

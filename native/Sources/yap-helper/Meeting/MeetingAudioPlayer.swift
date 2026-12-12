@@ -187,13 +187,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                     self.duration = p.duration > 0 ? p.duration : max(0, fallbackDuration)
                     self.isAvailable = true
                     self.applyMixerGain(at: self.currentTime)
-                    if let pending = self.pendingClip {
-                        self.pendingClip = nil
-                        self.loadingClipId = nil
-                        if let range = pending.resolveRange(self.duration) {
-                            self.startBoundedPlayback(clipId: pending.clipId, range: range)
-                        }
-                    }
+                    self.startPendingClip()
                 } else {
                     self.player = nil
                     self.audioURL = nil
@@ -214,20 +208,23 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// plaintext audio never touches disk. Calling `reset()` immediately releases the player.
     func loadDecrypted(
         sessionId: String,
-        audioData: Data?,
+        audioData: @escaping @Sendable () -> Data?,
         waveform: WaveformCache?,
         fallbackDuration: Double,
         revision: String = ""
     ) {
+        let key = "\(sessionId)|decrypted|\(revision)"
+        if self.sessionId == sessionId, loadedRevisionKey == key, isLoading { return }
         stop()
         loadGeneration &+= 1
         self.sessionId = sessionId
-        self.loadedRevisionKey = "\(sessionId)|decrypted|\(revision)"
+        self.loadedRevisionKey = key
         self.sessionDirectory = nil
         self.originalAudioURL = nil
         self.isolatedVoicesURL = nil
         self.hasCachedIsolatedVoices = false
-        self.isLoading = false
+        self.player = nil
+        self.isAvailable = false
         self.audioURL = nil
         self.currentTime = 0
         self.waveformBins = waveform?.mixed ?? []
@@ -235,19 +232,34 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         self.sysWaveformBins = waveform?.sys ?? []
         self.resetMixerState()
 
-        if let audioData, !audioData.isEmpty, let p = try? AVAudioPlayer(data: audioData) {
-            p.enableRate = true
-            p.prepareToPlay()
-            p.delegate = self
-            p.rate = playbackRate
-            self.player = p
-            self.duration = p.duration > 0 ? p.duration : max(0, fallbackDuration)
-            self.isAvailable = true
-            self.applyMixerGain(at: 0)
-        } else {
-            self.player = nil
-            self.duration = max(0, fallbackDuration)
-            self.isAvailable = false
+        let generation = loadGeneration
+        isLoading = true
+        duration = max(0, fallbackDuration)
+        prepQueue.async { [weak self] in
+            let prepared = audioData().flatMap { try? AVAudioPlayer(data: $0) }
+            prepared?.enableRate = true
+            prepared?.prepareToPlay()
+            DispatchQueue.main.async {
+                guard let self, self.loadGeneration == generation else { return }
+                self.isLoading = false
+                guard let prepared else { self.clearClipMetadata(); return }
+                prepared.delegate = self
+                prepared.rate = self.playbackRate
+                self.player = prepared
+                if prepared.duration > 0 { self.duration = prepared.duration }
+                self.isAvailable = true
+                self.applyMixerGain(at: 0)
+                self.startPendingClip()
+            }
+        }
+    }
+
+    private func startPendingClip() {
+        guard let pending = pendingClip else { return }
+        pendingClip = nil
+        loadingClipId = nil
+        if let range = pending.resolveRange(duration) {
+            startBoundedPlayback(clipId: pending.clipId, range: range)
         }
     }
 
@@ -389,7 +401,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     func playClipDecrypted(
         id clipId: String,
         sessionId: String,
-        audioData: Data?,
+        audioData: @escaping @Sendable () -> Data?,
         waveform: WaveformCache?,
         fallbackDuration: Double,
         revision: String = "",
@@ -404,6 +416,9 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                 fallbackDuration: fallbackDuration,
                 revision: revision
             )
+            pendingClip = PendingClip(clipId: clipId, resolveRange: resolveRange)
+            loadingClipId = clipId
+            return
         } else {
             stopClip()
             if isPlaying {
@@ -708,16 +723,28 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
 
+    private var swapGeneration = 0
+
     private func swapAudioSource(to url: URL) {
+        swapGeneration &+= 1
+        let request = swapGeneration
+        let generation = loadGeneration
+        prepQueue.async { [weak self] in
+            guard let next = try? AVAudioPlayer(contentsOf: url) else { return }
+            next.enableRate = true
+            next.prepareToPlay()
+            DispatchQueue.main.async {
+                guard let self, self.loadGeneration == generation, self.swapGeneration == request else { return }
+                self.installSource(next, url: url)
+            }
+        }
+    }
+
+    private func installSource(_ nextPlayer: AVAudioPlayer, url: URL) {
         let wasPlaying = isPlaying
         let savedTime = player?.currentTime ?? currentTime
-        let savedRate = playbackRate
-        guard let nextPlayer = try? AVAudioPlayer(contentsOf: url) else { return }
         nextPlayer.delegate = self
-        nextPlayer.enableRate = true
-        nextPlayer.rate = savedRate
-        nextPlayer.prepareToPlay()
-
+        nextPlayer.rate = playbackRate
         player?.stop()
         player = nextPlayer
         audioURL = url

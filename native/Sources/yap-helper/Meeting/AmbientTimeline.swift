@@ -126,6 +126,7 @@ enum AmbientTimelineStore {
     static let quietGapThreshold: TimeInterval = 5 * 60
     static let cueRetentionDays = 30
     static let maxCues = 600
+    private static let iso = ISO8601DateFormatter()
 
     static var cuesURL: URL {
         Paths.support
@@ -277,7 +278,6 @@ enum AmbientTimelineStore {
 
     /// Wall-clock span of an ambient session (created → last commit).
     static func span(of record: MeetingSessionRecord) -> ClosedRange<Date> {
-        let iso = ISO8601DateFormatter()
         let start = iso.date(from: record.createdAt) ?? Date.distantPast
         var end = record.endedAt.flatMap { iso.date(from: $0) } ?? start
         if end < start { end = start }
@@ -333,7 +333,6 @@ enum AmbientTimelineStore {
 
     /// Wall-clock span of a formal meeting. Unlike an ambient moment it is not capped at 30 min.
     static func meetingSpan(of record: MeetingSessionRecord) -> ClosedRange<Date> {
-        let iso = ISO8601DateFormatter()
         let start = iso.date(from: record.createdAt) ?? Date.distantPast
         var end = record.endedAt.flatMap { iso.date(from: $0) } ?? start
         if end <= start, record.durationSeconds > 0 {

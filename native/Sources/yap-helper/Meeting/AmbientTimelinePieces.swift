@@ -979,6 +979,17 @@ struct AmbientDayScrubber: View {
 /// One 4 pt strip under a moment's actions: the mood ribbon, tiny sound ticks above it, and the
 /// playhead. Click or drag to seek. With no expressive turns it settles into a hairline scrubber.
 struct AmbientSeekStrip: View {
+    struct Summary {
+        let hasMood: Bool
+        let muted: [MeetingSegment]
+
+        init(_ segments: [MeetingSegment]) {
+            hasMood = MeetingMoodTimeline.expressiveCount(segments) > 0
+            muted = segments.filter(\.isPeerMuted)
+        }
+    }
+
+    let summary: Summary
     let contentKey: String
     let segments: [MeetingSegment]
     let runs: [MeetingSoundRun]
@@ -994,8 +1005,6 @@ struct AmbientSeekStrip: View {
     private static let height: CGFloat = 18
     private static let stripHeight: CGFloat = 4
 
-    private var hasMood: Bool { MeetingMoodTimeline.expressiveCount(segments) > 0 }
-
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -1004,7 +1013,7 @@ struct AmbientSeekStrip: View {
             let notKept = clock.audioOffset > 0 ? CGFloat(clock.audioOffset / clock.total) * width : 0
             let headX = playhead.map { CGFloat(clock.fraction($0)) * width }
             ZStack(alignment: .topLeading) {
-                if hasMood {
+                if summary.hasMood {
                     MoodRibbonCanvas(
                         contentKey: contentKey,
                         segments: segments,
@@ -1041,7 +1050,7 @@ struct AmbientSeekStrip: View {
                 }
 
                 // Peer-muted silenced stretches: drawn as calm dotted gaps along the seek strip.
-                ForEach(segments.filter(\.isPeerMuted)) { seg in
+                ForEach(summary.muted) { seg in
                     let x0 = CGFloat(clock.fraction(seg.start)) * width
                     let x1 = CGFloat(clock.fraction(seg.end)) * width
                     let spanW = max(6, x1 - x0)
