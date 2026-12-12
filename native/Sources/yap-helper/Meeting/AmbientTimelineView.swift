@@ -780,19 +780,26 @@ struct AmbientTimelineView: View {
             return
         }
         let day = LocalImageGenerator.dayKey(for: moment.start, calendar: calendar)
-        if store.ambientPreview != nil || (activeDayCoverDayKey == day && activeDayCoverPath != nil) {
+        if activeDayCoverDayKey == day && activeDayCoverPath != nil {
             if store.ambientCoverBackdrop != dayBackdrop { store.ambientCoverBackdrop = dayBackdrop }
             return
         }
         store.ambientCoverBackdrop = nil
         let today = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
-        let cover = await Task.detached(priority: .userInitiated) { () -> (String, CoverColorPalette?)? in
-            let manifest = AmbientDayCoverEvolution.loadManifest(dayKey: day, todayKey: today)
-            guard let entry = manifest.currentEntry else { return nil }
-            let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
+        let previewURL = store.ambientPreview?.coverImageURL
+        if store.ambientPreview != nil && previewURL == nil { return }
+        let cover = await PageLoading.run { () -> (String, CoverColorPalette?)? in
+            let url: URL
+            if let previewURL {
+                url = previewURL
+            } else {
+                let manifest = AmbientDayCoverEvolution.loadManifest(dayKey: day, todayKey: today)
+                guard let entry = manifest.currentEntry else { return nil }
+                url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
+            }
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             return (url.standardizedFileURL.path, CoverColorPalette.loadOrExtract(forImageAt: url))
-        }.value
+        }
         guard !Task.isCancelled, focus?.nonce == request, store.config.ambientAlbumArtEnabled, let cover else { return }
         store.ambientCoverBackdrop = Self.ambientBackdrop(path: cover.0, palette: cover.1, revision: 0)
     }
