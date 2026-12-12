@@ -875,6 +875,32 @@ final class WindowPreviewTests: XCTestCase {
         print("Window previews: \(directory.path)")
     }
 
+    @MainActor
+    func testAmbientConversationCover() throws {
+        let url = try XCTUnwrap(Self.syntheticCoverURL(
+            name: "ambient-day-landscape", palette: ["magenta", "cobalt", "gold"], landscape: true))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            for mode in ["cover", "missing", "disabled"] {
+                let store = Self.sampleStore()
+                Self.seedAmbient(store, phase: .idleListening, pending: 0, longEpisode: true)
+                store.config.ambientAlbumArtEnabled = mode != "disabled"
+                if mode != "missing" { store.ambientPreview?.coverImageURL = url }
+                store.openOpenLoopSession(id: "amb-long", at: 1988)
+                let image = try render(store, size: CGSize(width: 780, height: 640), appearance: appearance)
+                if mode == "cover" {
+                    XCTAssertEqual(store.activeWindowCoverBackdrop?.imagePath, url.standardizedFileURL.path)
+                    XCTAssertEqual(store.activeWindowCoverBackdrop?.blurStyle, .progressiveCrown)
+                } else {
+                    XCTAssertNil(store.activeWindowCoverBackdrop)
+                }
+                try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                    .write(to: directory.appendingPathComponent("ambient-reader-\(mode)-\(name).png"))
+            }
+        }
+    }
+
     /// Made-up open loops with the conversation around each.
     private static func sampleOpenLoops() -> [AmbientOpenLoop] {
         let cal = Calendar.current

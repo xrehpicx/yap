@@ -280,6 +280,7 @@ struct AmbientTimelineView: View {
             }
         }
         .onDisappear {
+            store.ambientCoverBackdrop = nil
             player.stop()
             if unlockedSession != nil {
                 expandedId = nil
@@ -316,10 +317,13 @@ struct AmbientTimelineView: View {
             focus: focus,
             previewPlayback: store.ambientPreview?.playback,
             unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
-            dayPalette: activeDayPalette,
+            dayPalette: store.config.ambientAlbumArtEnabled ? store.ambientCoverBackdrop?.palette : nil,
             onBack: { closeFocus() },
             onForget: { confirmForget = m }
         )
+        .task(id: store.config.ambientAlbumArtEnabled) {
+            await showConversationCover(for: m, request: focus.nonce)
+        }
     }
 
     private func openFocus(_ m: AmbientTimelineMoment, at transcriptTime: Double?) {
@@ -414,7 +418,6 @@ struct AmbientTimelineView: View {
                 .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
                 .onAppear { pushWindowBackdrop() }
                 .onDisappear {
-                    store.ambientCoverBackdrop = nil
                     if store.ambientPreview == nil {
                         docs = [:]
                         missingDocs = []
@@ -501,6 +504,9 @@ struct AmbientTimelineView: View {
                                 isGenerating: isGeneratingDayCover,
                                 imageRevision: dayCoverRevision
                             )
+                            // Aspect-fill crops the landscape art visually, but its hit area
+                            // otherwise extends across the adjacent Earlier day button.
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("Open \(dayLabel) cover")
@@ -671,27 +677,50 @@ struct AmbientTimelineView: View {
         CoverFallbackGradient.colors(forBrief: dayFallbackBrief(items: items, dayMoments: dayMoments))
     }
 
+    private static func ambientBackdrop(path: String?, palette: CoverColorPalette?, revision: Int) -> WindowCoverBackdrop? {
+        guard path != nil || palette != nil else { return nil }
+        return WindowCoverBackdrop(
+            imagePath: path, palette: palette, height: 196, opacity: 0.56,
+            revision: revision, maskOpaqueStop: 0.42, scrimStyle: .standard, blurStyle: .progressiveCrown
+        )
+    }
+
+    private var dayBackdrop: WindowCoverBackdrop? {
+        Self.ambientBackdrop(path: activeDayCoverPath, palette: activeDayPalette, revision: dayCoverRevision)
+    }
+
     @MainActor
     private func pushWindowBackdrop() {
-        let shouldShow = filter == .all
-            && !isSearching
-            && store.config.ambientAlbumArtEnabled
-            && (activeDayCoverPath != nil || activeDayPalette != nil)
-        let next: WindowCoverBackdrop? = shouldShow
-            ? WindowCoverBackdrop(
-                imagePath: activeDayCoverPath,
-                palette: activeDayPalette,
-                height: 196,
-                opacity: 0.56,
-                revision: dayCoverRevision,
-                maskOpaqueStop: 0.42,
-                scrimStyle: .standard,
-                blurStyle: .progressiveCrown
-            )
-            : nil
-        if store.ambientCoverBackdrop != next {
-            store.ambientCoverBackdrop = next
+        guard focusedMoment == nil else { return }
+        let next = filter == .all && !isSearching && store.config.ambientAlbumArtEnabled ? dayBackdrop : nil
+        if store.ambientCoverBackdrop != next { store.ambientCoverBackdrop = next }
+    }
+
+    /// Saved, search and Home jumps may open a different day without ever mounting its timeline.
+    /// Only read existing artwork here. Generation belongs to the timeline.
+    @MainActor
+    private func showConversationCover(for moment: AmbientTimelineMoment, request: UUID) async {
+        guard focus?.nonce == request, !Task.isCancelled else { return }
+        guard store.config.ambientAlbumArtEnabled else {
+            store.ambientCoverBackdrop = nil
+            return
         }
+        let day = LocalImageGenerator.dayKey(for: moment.start, calendar: calendar)
+        if store.ambientPreview != nil || (activeDayCoverDayKey == day && activeDayCoverPath != nil) {
+            if store.ambientCoverBackdrop != dayBackdrop { store.ambientCoverBackdrop = dayBackdrop }
+            return
+        }
+        store.ambientCoverBackdrop = nil
+        let today = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
+        let cover = await Task.detached(priority: .userInitiated) { () -> (String, CoverColorPalette?)? in
+            let manifest = AmbientDayCoverEvolution.loadManifest(dayKey: day, todayKey: today)
+            guard let entry = manifest.currentEntry else { return nil }
+            let url = LocalImageGenerator.ambientCoversDirectory.appendingPathComponent(entry.fileName)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (url.standardizedFileURL.path, CoverColorPalette.loadOrExtract(forImageAt: url))
+        }.value
+        guard !Task.isCancelled, focus?.nonce == request, store.config.ambientAlbumArtEnabled, let cover else { return }
+        store.ambientCoverBackdrop = Self.ambientBackdrop(path: cover.0, palette: cover.1, revision: 0)
     }
 
     @MainActor
@@ -1315,15 +1344,16 @@ struct AmbientTimelineView: View {
         time: String,
         timeColor: Color = .secondary,
         topPadding: CGFloat,
+        alignment: VerticalAlignment = .top,
         @ViewBuilder marker: () -> Marker,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: alignment, spacing: 0) {
             Text(time)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(timeColor)
                 .frame(width: Self.timeWidth, alignment: .trailing)
-                .padding(.top, 1)
+                .padding(.top, alignment == .top ? 1 : 0)
             marker()
                 .frame(width: Self.railColumnWidth, height: 14)
             content()
@@ -1712,7 +1742,7 @@ struct AmbientTimelineView: View {
             return "No audio kept for this event"
         }()
 
-        return railRow(time: AmbientFormat.time.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3) {
+        return railRow(time: AmbientFormat.time.string(from: c.at), timeColor: .secondary.opacity(0.7), topPadding: 3, alignment: .center) {
             Image(systemName: c.symbol)
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(VibePalette.mood(.neutral, scheme))
@@ -1738,7 +1768,7 @@ struct AmbientTimelineView: View {
 
     @ViewBuilder
     private func cueRowLabel(_ c: AmbientTimelineCue, moment: AmbientTimelineMoment?) -> some View {
-        let textRow = HStack(spacing: 6) {
+        let textRow = HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(c.isNameCall ? c.title : "\(c.title) detected")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)

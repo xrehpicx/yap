@@ -194,9 +194,6 @@ struct AmbientConversationView: View {
                     .padding(.horizontal, Self.horizontalPadding)
                     .padding(.bottom, 10)
                 }
-                .background(
-                    CoverPaletteBackdropWash(palette: dayPalette, intensity: 0.9)
-                )
                 .animation(.easeInOut(duration: 0.35), value: dayPalette)
 
                 Rectangle()
