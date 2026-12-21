@@ -208,8 +208,8 @@ private struct VibesScreen: View {
     private var sourceFooter: some View {
         VStack(alignment: .leading, spacing: 10) {
             if snapshot.hasMacData {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(macLine(now: context.date))
+                YapTicker(interval: 30) { now in
+                    Text(macLine(now: now))
                 }
                 if snapshot.isPartial {
                     Text("\(snapshot.macName) is still reading recent meetings. Some moods and sounds will fill in shortly.")
@@ -705,7 +705,8 @@ struct VibeMeetingRow: View {
                         palette: meeting.displayPalette,
                         glyph: meeting.glyph,
                         glyphSize: 20,
-                        cornerRadius: 10
+                        cornerRadius: 10,
+                        pixels: 56 * 3
                     )
                 }
             }
@@ -804,7 +805,8 @@ struct VibeAllDaysView: View {
                         glyph: day.glyph,
                         glyphSize: 20,
                         cornerRadius: 10,
-                        localCoverFilename: day.localCoverFilename
+                        localCoverFilename: day.localCoverFilename,
+                        pixels: 56 * 3
                     )
                     .frame(width: 56, height: 56)
                     VStack(alignment: .leading, spacing: 3) {

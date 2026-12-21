@@ -182,13 +182,15 @@ struct YapArtworkView: View {
     var glyphSize: CGFloat = 28
     /// A photo in `visual-moments/` to show as the cover.
     var localCoverFilename: String?
+    /// It is drawn small, or blurred: a small picture will do.
+    private let isSmall: Bool
+    /// A photo is decoded no larger than this on a side.
+    private let localCoverPixels: Int
 
-    @EnvironmentObject private var sync: YapSyncManager
+    // The sync manager is asked for covers in `load` and not observed: a page has a dozen
+    // of these, and none of them shows whether a sync is going on.
     @State private var image: UIImage?
     @State private var shownID: String?
-
-    /// A cover is drawn at most this large, like the Mac's.
-    private static let localCoverPixels = YapArtworkCache.maxPixels
 
     private static func localID(_ filename: String) -> String {
         "photo:\(filename)"
@@ -199,8 +201,15 @@ struct YapArtworkView: View {
         palette: YapVibesPalette,
         glyph: String? = nil,
         glyphSize: CGFloat = 28,
-        localCoverFilename: String? = nil
+        localCoverFilename: String? = nil,
+        pixels: Int = YapArtworkCache.maxPixels
     ) {
+        // A small sleeve, or the wash behind a page, takes the thumbnail every other small
+        // photo is drawn from. Never larger than the Mac's covers.
+        let isSmall = pixels <= YapArtworkCache.smallPixels
+        let localCoverPixels = isSmall ? YapVisualThumbnail.pixelSize : YapArtworkCache.maxPixels
+        self.isSmall = isSmall
+        self.localCoverPixels = localCoverPixels
         self.reference = reference
         self.palette = palette
         self.glyph = glyph
@@ -208,12 +217,12 @@ struct YapArtworkView: View {
         self.localCoverFilename = localCoverFilename
         // A cover that is already decoded is there on the first frame, with no fade.
         if let localCoverFilename, let photo = YapVisualImageLoader.shared.memoryImage(
-            filename: localCoverFilename, maxPixel: Self.localCoverPixels
+            filename: localCoverFilename, maxPixel: localCoverPixels
         ) {
             _image = State(initialValue: photo)
             _shownID = State(initialValue: Self.localID(localCoverFilename))
         } else {
-            let ready = reference.flatMap { YapArtworkCache.shared.memoryImage(for: $0.id) }
+            let ready = reference.flatMap { YapArtworkCache.shared.memoryImage(for: $0.id, small: isSmall) }
             _image = State(initialValue: ready)
             _shownID = State(initialValue: ready == nil ? nil : reference?.id)
         }
@@ -253,7 +262,7 @@ struct YapArtworkView: View {
         // The real photo first. If its file is gone, the Mac's cover is what is left.
         if let localCoverFilename {
             let photo = await YapVisualImageLoader.shared.image(
-                filename: localCoverFilename, maxPixel: Self.localCoverPixels
+                filename: localCoverFilename, maxPixel: localCoverPixels
             )
             if Task.isCancelled { return }
             if let photo {
@@ -271,17 +280,20 @@ struct YapArtworkView: View {
             shownID = nil
             return
         }
+        let sync = YapAppModel.shared.sync
         let cache = sync.artwork
         if shownID != reference.id {
             // A different cover: never leave the last one up under a new title.
-            image = cache.memoryImage(for: reference.id)
+            image = cache.memoryImage(for: reference.id, small: isSmall)
             shownID = reference.id
         }
-        if image == nil, let cached = await cache.cachedImage(for: reference.id), !Task.isCancelled {
+        if image == nil, let cached = await cache.cachedImage(for: reference.id, small: isSmall), !Task.isCancelled {
             show(cached)
         }
         if image != nil, await cache.isCurrent(reference) { return }
-        let fresh = await cache.image(for: reference, policy: .ifStale, fetch: sync.artworkFetcher)
+        let fresh = await cache.image(
+            for: reference, policy: .ifStale, small: isSmall, fetch: sync.artworkFetcher
+        )
         if let fresh, !Task.isCancelled {
             show(fresh)
         }
@@ -304,6 +316,8 @@ struct VibeCover: View {
     var cornerRadius: CGFloat = 12
     /// A day's real photo, shown in place of the Mac's cover.
     var localCoverFilename: String?
+    /// No cover is decoded larger than it needs to be for this many pixels on a side.
+    var pixels: Int = YapArtworkCache.maxPixels
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -312,7 +326,8 @@ struct VibeCover: View {
             palette: palette,
             glyph: glyph,
             glyphSize: glyphSize,
-            localCoverFilename: localCoverFilename
+            localCoverFilename: localCoverFilename,
+            pixels: pixels
         )
             .aspectRatio(1, contentMode: .fit)
             .clipShape(shape)

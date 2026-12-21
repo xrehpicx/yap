@@ -27,6 +27,11 @@ actor YapArtworkCache {
     static let maxBytes = 40 * 1024 * 1024
     /// No cover is decoded larger than this on its longest side. The Mac sends 1024 at most.
     static let maxPixels = 1024
+    /// The size a cover is decoded at for a list's sleeve and for the wash behind a page.
+    /// At full size a cover takes 4 MB in memory: a list of twenty of them pushed each
+    /// other out, and was decoded again each time it was scrolled. As large as the
+    /// widgets' copy, which can be made from it.
+    static let smallPixels = YapWidgetArtwork.maxPixels
     /// Posted when a copy for the widgets was written or removed, on whatever thread that
     /// happened. `YapWidgetReloader` reloads Today's Vibe for it.
     static let widgetArtworkDidChange = Notification.Name("com.yap-dictate.ios.widgetArtworkDidChange")
@@ -71,18 +76,39 @@ actor YapArtworkCache {
             cache.totalCostLimit = 64 * 1024 * 1024
             return cache
         }()
+        private var memoryWarning: NSObjectProtocol?
 
-        func image(_ id: String) -> UIImage? {
-            cache.object(forKey: id as NSString)
+        init() {
+            // What is on screen is held by the views that show it.
+            memoryWarning = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.removeAll()
+            }
         }
 
-        func set(_ image: UIImage, id: String) {
+        deinit {
+            memoryWarning.map(NotificationCenter.default.removeObserver)
+        }
+
+        private static func key(_ id: String, small: Bool) -> NSString {
+            (small ? "\(id)@small" : id) as NSString
+        }
+
+        /// The full cover does for a small one when it is what there is.
+        func image(_ id: String, small: Bool) -> UIImage? {
+            if small, let image = cache.object(forKey: Self.key(id, small: true)) { return image }
+            return cache.object(forKey: Self.key(id, small: false))
+        }
+
+        func set(_ image: UIImage, id: String, small: Bool) {
             let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
-            cache.setObject(image, forKey: id as NSString, cost: max(1, pixels * 4))
+            cache.setObject(image, forKey: Self.key(id, small: small), cost: max(1, pixels * 4))
         }
 
         func remove(_ id: String) {
-            cache.removeObject(forKey: id as NSString)
+            cache.removeObject(forKey: Self.key(id, small: false))
+            cache.removeObject(forKey: Self.key(id, small: true))
         }
 
         func removeAll() {
@@ -103,14 +129,14 @@ actor YapArtworkCache {
     // MARK: - Reading
 
     /// A cover that is already decoded, without waiting.
-    nonisolated func memoryImage(for id: String) -> UIImage? {
-        memory.image(id)
+    nonisolated func memoryImage(for id: String, small: Bool = false) -> UIImage? {
+        memory.image(id, small: small)
     }
 
     /// The cover on disk, whatever its version, without asking the Mac.
-    func cachedImage(for id: String) -> UIImage? {
+    func cachedImage(for id: String, small: Bool = false) -> UIImage? {
         guard YapArtwork.isValidID(id) else { return nil }
-        if let image = memory.image(id) {
+        if let image = memory.image(id, small: small) {
             // Decoded already, so the file is not read, and the widgets' copy would be
             // forgotten: never marked as used, and never made again once it had to make
             // room. A cover Yap goes on showing from memory stays a cover on the widget,
@@ -118,7 +144,7 @@ actor YapArtworkCache {
             refreshWidgetCopy(of: id, decoded: image)
             return image
         }
-        return loadFromDisk(id)
+        return loadFromDisk(id, small: small)
     }
 
     /// Whether the cover on disk is the version `reference` names.
@@ -132,25 +158,28 @@ actor YapArtworkCache {
 
     /// The cover for `reference`: from disk when that is good enough, from the Mac otherwise.
     /// When the Mac cannot be reached, whatever is on disk is still returned.
-    func image(for reference: YapArtworkReference, policy: Policy = .ifStale, fetch: Fetcher?) async -> UIImage? {
-        await load(reference, policy: policy, fetch: fetch).0
+    func image(
+        for reference: YapArtworkReference, policy: Policy = .ifStale, small: Bool = false, fetch: Fetcher?
+    ) async -> UIImage? {
+        await load(reference, policy: policy, small: small, fetch: fetch).0
     }
 
     /// As `image(for:)`, and says what happened.
     func load(
         _ reference: YapArtworkReference,
         policy: Policy = .ifStale,
+        small: Bool = false,
         fetch: Fetcher?
     ) async -> (UIImage?, Outcome) {
         let id = reference.id
         // An id that is not 32 lowercase hex characters never becomes a file name or a path.
         guard YapArtwork.isValidID(id) else { return (nil, .failed) }
 
-        if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {
+        if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id, small: small) {
             return (image, .cached)
         }
         guard let fetch else {
-            let image = cachedImage(for: id)
+            let image = cachedImage(for: id, small: small)
             return (image, image == nil ? .failed : .cached)
         }
         // Several views asking for the same cover share one request.
@@ -185,7 +214,9 @@ actor YapArtworkCache {
         case .image(let data, let newEtag)?:
             guard let image = Self.decode(data) else { return (cachedImage(for: id), .failed) }
             store(data, etag: newEtag, id: id)
-            memory.set(image, id: id)
+            // The small one there may be is of the version before.
+            memory.remove(id)
+            memory.set(image, id: id, small: false)
             mirrorForWidgets(data, id: id)
             return (image, .downloaded)
         case nil:
@@ -209,14 +240,14 @@ actor YapArtworkCache {
         return text
     }
 
-    private func loadFromDisk(_ id: String) -> UIImage? {
+    private func loadFromDisk(_ id: String, small: Bool) -> UIImage? {
         guard let data = try? Data(contentsOf: imageURL(id), options: .mappedIfSafe) else { return nil }
-        guard let image = Self.decode(data) else {
+        guard let image = Self.decode(data, maxPixels: small ? Self.smallPixels : Self.maxPixels) else {
             // Not an image any more: forget it so it is downloaded again.
             removeFiles(id)
             return nil
         }
-        memory.set(image, id: id)
+        memory.set(image, id: id, small: small)
         touch(id)
         refreshWidgetCopy(of: id, data: data)
         return image
@@ -397,7 +428,7 @@ actor YapArtworkCache {
 
     /// Decodes at most `maxPixels` on the longest side, ready to draw. `nil` for anything
     /// that is not an image.
-    private static func decode(_ data: Data) -> UIImage? {
+    private static func decode(_ data: Data, maxPixels: Int = maxPixels) -> UIImage? {
         guard !data.isEmpty, data.count <= YapArtwork.maxBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0 else { return nil }

@@ -114,9 +114,7 @@ public struct YapDictationItem: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var wordCount: Int {
-        formattedText
-            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-            .count
+        YapLocalVibesBuilder.wordCount(formattedText)
     }
 }
 

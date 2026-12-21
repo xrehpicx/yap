@@ -900,7 +900,7 @@ struct KeyboardSandboxView: View {
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                     // Re-read every 20 s so the end of the window shows up unprompted.
-                    TimelineView(.periodic(from: .now, by: 20)) { _ in
+                    YapTicker(interval: 20) { _ in
                         Text(bridgeStatus)
                             .monospacedDigit()
                     }
@@ -934,7 +934,12 @@ struct KeyboardSandboxView: View {
             sandbox.session.settings.themeVariant(field: sandbox.appearance, fallbackIsDark: colorScheme == .dark)
         )
         return YapKeyboardSurfaceRepresentable(session: sandbox.session) {
-            keyboardChrome
+            // Only the drawn keyboard follows the words and the level, not the page.
+            YapObserving(model.levelMeter) { meter in
+                YapObserving(model.liveText) { heard in
+                    keyboardChrome(liveText: heard.text, level: meter.level)
+                }
+            }
         }
         .frame(height: sandbox.keyboardHeight)
         .padding(.horizontal, 3)
@@ -957,11 +962,11 @@ struct KeyboardSandboxView: View {
         return live
     }
 
-    private var keyboardChrome: some View {
+    private func keyboardChrome(liveText: String, level: Double) -> some View {
         YapKeyboardView(
             phase: previewPhase,
-            liveText: model.livePartialText,
-            audioLevel: model.audioLevel,
+            liveText: liveText,
+            audioLevel: level,
             note: sandbox.note,
             showsResultActions: sandbox.showsResultActions && model.sandboxLastResult != nil,
             needsInputModeSwitchKey: false,

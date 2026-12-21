@@ -30,12 +30,7 @@ public enum YapWidgetSnapshotBuilder {
             return "Yesterday"
         }
         guard let date = YapVibesDates.date(fromDayKey: key, calendar: calendar) else { return key }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "MMM d"
-        return formatter.string(from: date)
+        return YapDayFormatters.string(from: date, pattern: "MMM d", calendar: calendar)
     }
 
     /// The calendar a Vibes snapshot counts its days in: the paired computer's time zone

@@ -380,12 +380,31 @@ public enum YapLocalVibesBuilder {
     }
 
     static func wordCount(_ text: String) -> Int {
-        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        // Most of what is said is plain ASCII, where a word ends at a byte.
+        if let count = asciiWordCount(text) { return count }
+        return text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    /// The words of a text that is all ASCII, or `nil` for one that is not.
+    private static func asciiWordCount(_ text: String) -> Int? {
+        var text = text
+        return text.withUTF8 { bytes in
+            var words = 0
+            var isInWord = false
+            for byte in bytes {
+                guard byte < 0x80 else { return nil }
+                // Space, and tab through carriage return.
+                let isSpace = byte == 0x20 || (0x09...0x0D).contains(byte)
+                if !isSpace, !isInWord { words += 1 }
+                isInWord = !isSpace
+            }
+            return words
+        }
     }
 
     /// One line, at most `limit` characters.
     static func line(_ text: String, limit: Int) -> String {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let flat = YapOneLine.of(text, atLeast: limit + 1)
         return flat.count > limit ? String(flat.prefix(limit - 1)) + "…" : flat
     }
 }

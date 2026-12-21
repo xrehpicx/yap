@@ -28,7 +28,24 @@ public enum YapTheme {
     public static let textTertiary = Color(uiColor: .tertiaryLabel)
 }
 
+private struct YapMotionSuspendedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+public extension EnvironmentValues {
+    /// Nobody can see this part of the app right now, so nothing in it is to move by
+    /// itself. Off unless the app says otherwise; Yap Keyboard never does.
+    var yapMotionSuspended: Bool {
+        get { self[YapMotionSuspendedKey.self] }
+        set { self[YapMotionSuspendedKey.self] = newValue }
+    }
+}
+
 /// Thin audio bars that follow the input level. Monochrome by default.
+///
+/// Drawn in one `Canvas`: the bars change height some twelve times a second, and as views
+/// of their own each change was a layout pass over all of them. With Reduce Motion on they
+/// follow the level and do not ripple.
 public struct YapWaveformView: View {
     public var level: Double
     public var isActive: Bool
@@ -37,6 +54,9 @@ public struct YapWaveformView: View {
     public var maxBarHeight: CGFloat
     public var barWidth: CGFloat
     public var spacing: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapMotionSuspended) private var isSuspended
 
     public init(
         level: Double,
@@ -57,18 +77,26 @@ public struct YapWaveformView: View {
     }
 
     public var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08, paused: !isActive)) { timeline in
-            let phase = timeline.date.timeIntervalSinceReferenceDate * 6.5
-            HStack(alignment: .center, spacing: spacing) {
-                ForEach(0..<barCount, id: \.self) { index in
-                    Capsule()
-                        .fill(tint.opacity(isActive ? 0.9 : 0.3))
-                        .frame(width: barWidth, height: barHeight(index: index, phase: phase))
+        TimelineView(.animation(minimumInterval: 0.08, paused: !isActive || reduceMotion || isSuspended)) { timeline in
+            let phase = reduceMotion ? 0.9 : timeline.date.timeIntervalSinceReferenceDate * 6.5
+            Canvas { context, size in
+                let shading = GraphicsContext.Shading.color(tint.opacity(isActive ? 0.9 : 0.3))
+                for index in 0..<max(0, barCount) {
+                    let height = barHeight(index: index, phase: phase)
+                    let bar = CGRect(
+                        x: CGFloat(index) * (barWidth + spacing), y: (size.height - height) / 2,
+                        width: barWidth, height: height
+                    )
+                    context.fill(Path(roundedRect: bar, cornerRadius: barWidth / 2), with: shading)
                 }
             }
-            .frame(height: maxBarHeight)
+            .frame(width: width, height: maxBarHeight)
         }
         .accessibilityHidden(true)
+    }
+
+    private var width: CGFloat {
+        CGFloat(max(0, barCount)) * barWidth + CGFloat(max(0, barCount - 1)) * spacing
     }
 
     private func barHeight(index: Int, phase: Double) -> CGFloat {

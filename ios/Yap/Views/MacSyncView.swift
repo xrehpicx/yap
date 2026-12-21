@@ -72,8 +72,8 @@ struct MacSyncView: View {
                     model.selectedTab = .ambient
                 } label: {
                     LabeledContent {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text(YapElapsedFormat.clock(remote.elapsed(at: context.date)))
+                        YapTicker(isRunning: !remote.status.isPaused) { now in
+                            Text(YapElapsedFormat.clock(remote.elapsed(at: now)))
                                 .monospacedDigit()
                         }
                     } label: {
@@ -137,8 +137,8 @@ struct MacSyncView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Sync Now")
-                        TimelineView(.periodic(from: .now, by: 20)) { context in
-                            Text(statusText(now: context.date))
+                        YapTicker(interval: 20) { now in
+                            Text(statusText(now: now))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }

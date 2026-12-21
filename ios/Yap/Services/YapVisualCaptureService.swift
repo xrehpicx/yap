@@ -32,8 +32,10 @@ final class YapVisualCaptureService: ObservableObject {
     @Published private(set) var readingIDs: Set<UUID> = []
     /// The photo a voice caption is being recorded for, and what has been heard so far.
     @Published private(set) var captioningID: UUID?
-    @Published private(set) var captionPartial = ""
-    @Published private(set) var captionLevel: Double = 0
+    /// Both change ten times a second while a caption is being said, and every photo on the
+    /// timeline observes this service: only the caption's own row observes these.
+    let captionText = YapLiveText()
+    let captionMeter = YapLevelMeter()
 
     let store: YapSharedStore
     let mediaSync: YapVisualMediaSync
@@ -584,8 +586,8 @@ final class YapVisualCaptureService: ObservableObject {
         guard let app, canRecordCaption else { return }
         let id = moment.id
         captioningID = id
-        captionPartial = ""
-        captionLevel = 0.2
+        captionText.set("")
+        captionMeter.set(0.2)
         YapHaptics.light()
         yapLog(.app, "camera.caption_start", ["kind": moment.kind.rawValue])
 
@@ -600,9 +602,9 @@ final class YapVisualCaptureService: ObservableObject {
             onPartial: { [weak self] partial, level in
                 guard let self, self.captioningID == id else { return }
                 if !partial.isEmpty {
-                    self.captionPartial = partial
+                    self.captionText.set(partial)
                 }
-                self.captionLevel = level
+                self.captionMeter.set(level)
             },
             onComplete: { [weak self] rawText, _, _ in
                 self?.voiceCaptionEnded(id: id, rawText: rawText)
@@ -628,7 +630,7 @@ final class YapVisualCaptureService: ObservableObject {
         guard captioningID != nil else { return }
         captionStop?.cancel()
         captioningID = nil
-        captionPartial = ""
+        captionText.set("")
         app?.speechService.cancelDictation()
     }
 
@@ -636,16 +638,16 @@ final class YapVisualCaptureService: ObservableObject {
         guard captioningID != nil else { return }
         captionStop?.cancel()
         captioningID = nil
-        captionPartial = ""
-        captionLevel = 0
+        captionText.set("")
+        captionMeter.set(0)
     }
 
     private func voiceCaptionEnded(id: UUID, rawText: String) {
         guard captioningID == id else { return }
         captionStop?.cancel()
         captioningID = nil
-        captionPartial = ""
-        captionLevel = 0
+        captionText.set("")
+        captionMeter.set(0)
         let formatted: String
         if let app {
             formatted = app.formatter.format(
@@ -670,80 +672,47 @@ final class YapVisualCaptureService: ObservableObject {
 
 /// Decodes stored photos at the size they are drawn at, away from the main thread, and keeps
 /// the decoded ones in memory so a timeline of thumbnails scrolls without reading the disk.
+/// How many are decoded at once, and how many are kept, is `YapDecodedImageCache`'s.
 final class YapVisualImageLoader: @unchecked Sendable {
     static let shared = YapVisualImageLoader()
 
-    private let cache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 80
-        cache.totalCostLimit = 72 * 1024 * 1024
-        return cache
-    }()
-    /// The sizes a photo was decoded at, so all of them can be dropped with the photo.
-    private let lock = NSLock()
-    private var sizes: [String: Set<Int>] = [:]
-    /// How often each photo was dropped, so one decoded across a `forget` is not kept.
-    private var forgotten: [String: Int] = [:]
+    private let cache = YapDecodedImageCache<UIImage>(
+        limits: .init(count: 80, cost: 72 * 1024 * 1024, decodes: 3)
+    )
+    private var memoryWarning: NSObjectProtocol?
 
-    private static func key(_ filename: String, _ maxPixel: Int) -> NSString {
-        "\(filename)@\(maxPixel)" as NSString
+    private init() {
+        // iOS ends an app that holds on to its pictures when memory is short. What is on
+        // screen is held by the views that show it.
+        memoryWarning = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+        ) { [cache] _ in
+            cache.trim(toFraction: 0)
+        }
     }
 
     /// A photo that is already decoded, without waiting.
     func memoryImage(filename: String, maxPixel: Int) -> UIImage? {
-        cache.object(forKey: Self.key(filename, maxPixel))
+        cache.ready(filename, size: maxPixel)
     }
 
-    /// The photo, at most `maxPixel` on its long edge. `nil` when its file is gone.
+    /// The photo, at most `maxPixel` on its long edge. `nil` when its file is gone, or when
+    /// the task asking was cancelled first.
     func image(filename: String, maxPixel: Int, store: YapSharedStore = .shared) async -> UIImage? {
         if let ready = memoryImage(filename: filename, maxPixel: maxPixel) {
             return ready
         }
         guard let url = store.visualMomentImageURL(filename: filename) else { return nil }
-        let generation = forgetCount(filename)
-        let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+        return await cache.image(filename, size: maxPixel) {
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let image = YapVisualImageProcessor.decode(data, maxPixel: maxPixel) else { return nil }
-            return UIImage(cgImage: image)
-        }.value
-        guard let decoded else { return nil }
-        // Deleted while it was being decoded: shown this once, and not kept.
-        guard isCurrent(filename, generation) else { return decoded }
-        let pixels = Int(decoded.size.width * decoded.scale) * Int(decoded.size.height * decoded.scale)
-        cache.setObject(decoded, forKey: Self.key(filename, maxPixel), cost: max(1, pixels * 4))
-        remember(filename, maxPixel)
-        // `forget` may have run between the check and the two lines above.
-        if !isCurrent(filename, generation) {
-            forget(filename: filename)
+            return (UIImage(cgImage: image), image.width * image.height * 4)
         }
-        return decoded
     }
 
     /// Drops every decoded size of a photo that was deleted or pruned.
     func forget(filename: String) {
-        lock.lock()
-        let known = sizes.removeValue(forKey: filename) ?? []
-        forgotten[filename, default: 0] += 1
-        lock.unlock()
-        for size in known {
-            cache.removeObject(forKey: Self.key(filename, size))
-        }
-    }
-
-    private func forgetCount(_ filename: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return forgotten[filename] ?? 0
-    }
-
-    private func isCurrent(_ filename: String, _ generation: Int) -> Bool {
-        forgetCount(filename) == generation
-    }
-
-    private func remember(_ filename: String, _ maxPixel: Int) {
-        lock.lock()
-        sizes[filename, default: []].insert(maxPixel)
-        lock.unlock()
+        cache.forget(filename)
     }
 }
 

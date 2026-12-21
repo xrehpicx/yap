@@ -637,12 +637,7 @@ public enum YapMeetingLibrary {
             return "Yesterday"
         }
         guard let date = YapVibesDates.date(fromDayKey: key, calendar: calendar) else { return key }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "EEE, MMM d"
-        return formatter.string(from: date)
+        return YapDayFormatters.string(from: date, pattern: "EEE, MMM d", calendar: calendar)
     }
 
     /// The turn a mark points at: the last one that had started when it was made.

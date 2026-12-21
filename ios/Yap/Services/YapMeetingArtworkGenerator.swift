@@ -41,6 +41,20 @@ final class YapMeetingArtworkGenerator: Sendable {
             cache.totalCostLimit = 48 * 1024 * 1024
             return cache
         }()
+        private var memoryWarning: NSObjectProtocol?
+
+        init() {
+            // What is on screen is held by the views that show it.
+            memoryWarning = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.removeImages()
+            }
+        }
+
+        deinit {
+            memoryWarning.map(NotificationCenter.default.removeObserver)
+        }
 
         func image(_ key: String) -> UIImage? {
             images.object(forKey: key as NSString)

@@ -80,6 +80,13 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
 
 // MARK: - Capture Session
 
+/// The zoom as a pinch or a ramp moves it, once a frame. Apart from the controller, which
+/// the whole camera screen observes, glass and all: only the lens picker follows this.
+final class YapCameraZoomLevel: ObservableObject {
+    /// As the device counts it (`videoZoomFactor`).
+    @Published fileprivate(set) var raw: CGFloat = 1.0
+}
+
 /// Owns the `AVCaptureSession`. Everything that touches the session happens on one serial
 /// queue; what the views read is published on the main thread.
 ///
@@ -107,8 +114,12 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var device: AVCaptureDevice?
     /// The stops of the lens picker. Empty on the front camera, which has no picker.
     @Published private(set) var lensOptions: [YapCameraLensOption] = []
-    /// The camera's zoom right now, as the device counts it (`videoZoomFactor`).
-    @Published private(set) var currentRawZoom: CGFloat = 1.0
+    /// The camera's zoom right now.
+    let zoomLevel = YapCameraZoomLevel()
+    private(set) var currentRawZoom: CGFloat {
+        get { zoomLevel.raw }
+        set { zoomLevel.raw = newValue }
+    }
     /// The device zoom factor that is 1× to the user: 2.0 on a camera with an ultra-wide.
     @Published private(set) var wideRawZoom: CGFloat = 1.0
     /// As far as a pinch zooms in: ten times the main lens.
@@ -936,7 +947,12 @@ struct YapCameraCaptureView: View {
     /// `5`. The one the camera is on is filled and says the zoom as it is right now, so
     /// `1×`, or `1.4×` after a pinch.
     private var lensPicker: some View {
-        let zoom = Double(camera.currentRawZoom)
+        YapObserving(camera.zoomLevel) { level in
+            lensStops(zoom: Double(level.raw))
+        }
+    }
+
+    private func lensStops(zoom: Double) -> some View {
         let activeID = camera.zoomSetup.activeLensID(forRawZoom: zoom)
         return HStack(spacing: 4) {
             ForEach(camera.lensOptions) { option in
@@ -1198,7 +1214,7 @@ struct YapCameraCaptureHost: ViewModifier {
     @ObservedObject private var visual = YapVisualCaptureService.shared
 
     func body(content: Content) -> some View {
-        content.fullScreenCover(isPresented: $visual.isCameraPresented) {
+        content.yapSuspendsMotion(visual.isCameraPresented).fullScreenCover(isPresented: $visual.isCameraPresented) {
             YapCameraCaptureView()
                 .environmentObject(model)
                 .environmentObject(model.sync)

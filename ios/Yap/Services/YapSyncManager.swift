@@ -178,6 +178,15 @@ final class YapSyncManager: ObservableObject {
         UIDevice.current.name
     }
 
+    /// Sets a published value when it is another one. `@Published` announces every value it
+    /// is given, the one it has included, and Settings, Vibes and Dictation are drawn again
+    /// for each announcement.
+    private func publish<Value: Equatable>(_ value: ReferenceWritableKeyPath<YapSyncManager, Value>, _ next: Value) {
+        if self[keyPath: value] != next {
+            self[keyPath: value] = next
+        }
+    }
+
     // MARK: - Discovery
 
     func startBrowsing() {
@@ -197,7 +206,10 @@ final class YapSyncManager: ObservableObject {
                 )
             }
             Task { @MainActor [weak self] in
-                self?.discovered = macs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                self?.publish(
+                    \.discovered,
+                    macs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                )
             }
         }
         browser.stateUpdateHandler = { [weak self] newState in
@@ -205,13 +217,13 @@ final class YapSyncManager: ObservableObject {
                 guard let self else { return }
                 switch newState {
                 case .ready:
-                    self.isBrowsing = true
-                    self.browseError = nil
+                    self.publish(\.isBrowsing, true)
+                    self.publish(\.browseError, nil)
                 case .waiting(let error), .failed(let error):
-                    self.isBrowsing = false
-                    self.browseError = Self.describeBrowse(error)
+                    self.publish(\.isBrowsing, false)
+                    self.publish(\.browseError, Self.describeBrowse(error))
                 case .cancelled:
-                    self.isBrowsing = false
+                    self.publish(\.isBrowsing, false)
                 default:
                     break
                 }
@@ -224,8 +236,8 @@ final class YapSyncManager: ObservableObject {
     func stopBrowsing() {
         browser?.cancel()
         browser = nil
-        isBrowsing = false
-        discovered = []
+        publish(\.isBrowsing, false)
+        publish(\.discovered, [])
     }
 
     private static func describeBrowse(_ error: NWError) -> String {
@@ -309,7 +321,7 @@ final class YapSyncManager: ObservableObject {
                 preference.noteNewlyPairedMac()
             }
         }
-        activity = .idle
+        publish(\.activity, .idle)
         if settingsChanged {
             onDataMerged?()
         }
@@ -364,7 +376,7 @@ final class YapSyncManager: ObservableObject {
         }
         commit(next)
         updateComputePreference { _ in }
-        activity = .idle
+        publish(\.activity, .idle)
         if settingsChanged {
             onDataMerged?()
         }
@@ -391,7 +403,7 @@ final class YapSyncManager: ObservableObject {
         forgetMacVibes(keepingPrivateCovers: true)
         saveAwayHostInSettings(next.primaryMac?.awayEndpoint)
         commit(next)
-        activity = .idle
+        publish(\.activity, .idle)
         onDataMerged?()
         Task { @MainActor [weak self] in
             await self?.syncNow(full: true)
@@ -543,7 +555,7 @@ final class YapSyncManager: ObservableObject {
             return
         }
         isSyncing = true
-        activity = .syncing
+        publish(\.activity, .syncing)
         defer {
             isSyncing = false
             if syncAgainWhenDone {
@@ -890,7 +902,7 @@ final class YapSyncManager: ObservableObject {
             }
         }
         commit(next)
-        activity = .idle
+        publish(\.activity, .idle)
         checkComputeIfStale()
 
         if changed {
@@ -1064,7 +1076,7 @@ final class YapSyncManager: ObservableObject {
         var next = store.loadSyncState()
         next.lastErrorMessage = message
         commit(next)
-        activity = .failed(message)
+        publish(\.activity, .failed(message))
     }
 
     /// The Primary Sync Mac no longer accepts this iPhone, or its token is gone. It is
@@ -1091,7 +1103,7 @@ final class YapSyncManager: ObservableObject {
         next.lastErrorMessage = message
         commit(next)
         updateComputePreference { _ in }
-        activity = .failed(message)
+        publish(\.activity, .failed(message))
         if settingsChanged {
             onDataMerged?()
         }
@@ -1108,7 +1120,9 @@ final class YapSyncManager: ObservableObject {
         store.saveSyncState(next)
         let previousPrimary = state.primaryMac?.id
         let previousMacs = Set(state.macs.map(\.id))
-        state = next
+        if next != state {
+            state = next
+        }
         // Every way a Mac stops being paired or stops being the primary comes through
         // here: Unpair, the last Mac going, a Mac that no longer takes this iPhone's token,
         // another Mac made the primary.

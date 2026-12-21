@@ -42,6 +42,26 @@ struct LiveMeetingView: View {
     /// The photo opened from the strip.
     @State private var viewingPhoto: YapVisualMoment?
 
+    /// The meeting's own turns out of the whole timeline, and who has which color. Every
+    /// letter typed into the notes draws the page again, and neither changes with it.
+    private struct TurnsKey: Equatable {
+        var timeline: [YapTranscriptTurn]
+        var meetingID: UUID
+    }
+
+    private struct MeetingTurns {
+        var turns: [YapTranscriptTurn]
+        var tints: [String: YapSpeakerTint]
+    }
+
+    private struct RowKey: Equatable {
+        var turn: YapTranscriptTurn
+        var tint: YapSpeakerTint
+        var stamp: String
+    }
+
+    @State private var turnsMemo = YapMemo<TurnsKey, MeetingTurns>()
+
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
     }
@@ -87,7 +107,11 @@ struct LiveMeetingView: View {
     }
 
     private func workspace(_ meeting: YapMeetingSession) -> some View {
-        let turns = model.turns.filter { $0.sessionId == meeting.id }
+        let key = TurnsKey(timeline: model.turns, meetingID: meeting.id)
+        let said = turnsMemo.value(for: key) {
+            let turns = key.timeline.filter { $0.sessionId == key.meetingID }
+            return MeetingTurns(turns: turns, tints: YapSpeakerPalette.tints(for: turns.map(\.speaker)))
+        }
         let marks = model.bookmarks.filter { $0.sessionId == meeting.id }.count
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
@@ -111,7 +135,7 @@ struct LiveMeetingView: View {
 
             switch tab {
             case .transcript:
-                transcript(turns, start: meeting.startedAt)
+                transcript(said.turns, tints: said.tints, start: meeting.startedAt)
             case .notes:
                 notes
             }
@@ -232,24 +256,27 @@ struct LiveMeetingView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                YapPulsingDot(isActive: !model.isMeetingPaused)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
+            YapTicker(anchor: model.meetingClockAnchor, isRunning: model.isMeetingClockRunning) { now in
+                let elapsed = YapEditorialFormat.clock(model.meetingElapsed(at: now) ?? 0)
+                HStack(spacing: 7) {
+                    YapPulsingDot(isActive: !model.isMeetingPaused)
+                    Text(elapsed)
                         .font(.yap(17, .semibold, mono: true, relativeTo: .headline, limit: 1.2))
                         .foregroundStyle(YapEditorialPalette.ink)
                 }
+                .padding(.horizontal, 11)
+                .frame(minHeight: 36)
+                .background(YapEditorialPalette.accent.opacity(scheme == .dark ? 0.18 : 0.12), in: Capsule())
+                .overlay { Capsule().strokeBorder(YapEditorialPalette.accent.opacity(0.34), lineWidth: 0.6) }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(model.isMeetingPaused ? "Paused" : "Recording")
+                .accessibilityValue(elapsed)
+                .accessibilityIdentifier("live_meeting_clock")
             }
-            .padding(.horizontal, 11)
-            .frame(minHeight: 36)
-            .background(YapEditorialPalette.accent.opacity(scheme == .dark ? 0.18 : 0.12), in: Capsule())
-            .overlay { Capsule().strokeBorder(YapEditorialPalette.accent.opacity(0.34), lineWidth: 0.6) }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(model.isMeetingPaused ? "Paused" : "Recording")
-            .accessibilityValue(YapEditorialFormat.clock(model.meetingElapsed() ?? 0))
-            .accessibilityIdentifier("live_meeting_clock")
 
-            YapLiveLevelBar(level: model.audioLevel, isActive: !model.isMeetingPaused, segments: 12)
+            YapObserving(model.levelMeter) { meter in
+                YapLiveLevelBar(level: meter.level, isActive: !model.isMeetingPaused, segments: 12)
+            }
 
             Spacer(minLength: 4)
 
@@ -362,24 +389,30 @@ struct LiveMeetingView: View {
     }
 
     @ViewBuilder
-    private func transcript(_ turns: [YapTranscriptTurn], start: Date) -> some View {
+    private func transcript(
+        _ turns: [YapTranscriptTurn], tints: [String: YapSpeakerTint], start: Date
+    ) -> some View {
         if isPrivacyLocked {
             lockedPlaceholder(
                 "The meeting is still being recorded. Its transcript is on its page once the lock is off.",
                 identifier: "live_meeting_locked"
             )
         } else {
-            let tints = YapSpeakerPalette.tints(for: turns.map(\.speaker))
             ScrollViewReader { scroller in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(turns) { turn in
-                            MeetingTurnRow(
+                            let key = RowKey(
                                 turn: turn,
                                 tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints),
-                                stamp: YapEditorialFormat.clock(turn.timestamp.timeIntervalSince(start)),
-                                onCopy: { model.copyToClipboard(turn.text) }
+                                stamp: YapEditorialFormat.clock(turn.timestamp.timeIntervalSince(start))
                             )
+                            YapStable(key) {
+                                MeetingTurnRow(
+                                    turn: turn, tint: key.tint, stamp: key.stamp,
+                                    onCopy: { model.copyToClipboard(turn.text) }
+                                )
+                            }
                         }
                         // What is being said has no words yet: it is written down when the
                         // sentence ends.
@@ -430,12 +463,14 @@ struct LiveMeetingView: View {
     private var notesEditor: some View {
         ZStack(alignment: .topLeading) {
             if notesDraft.text.isEmpty {
-                Text("Notes for this meeting. Tap + \(YapEditorialFormat.clock(model.meetingElapsed() ?? 0)) below to start a line at the current time.")
-                    .font(.yap(16, relativeTo: .body))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, YapEditorialPalette.margin + 5)
-                    .padding(.vertical, 18)
-                    .allowsHitTesting(false)
+                YapTicker(anchor: model.meetingClockAnchor, isRunning: model.isMeetingClockRunning) { now in
+                    Text("Notes for this meeting. Tap + \(YapEditorialFormat.clock(model.meetingElapsed(at: now) ?? 0)) below to start a line at the current time.")
+                }
+                .font(.yap(16, relativeTo: .body))
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, YapEditorialPalette.margin + 5)
+                .padding(.vertical, 18)
+                .allowsHitTesting(false)
             }
             TextEditor(text: $notesDraft.text)
                 .font(.yap(16, relativeTo: .body))
@@ -472,9 +507,9 @@ struct LiveMeetingView: View {
                 tab = .notes
                 notesFocused = true
             } label: {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
+                YapTicker(anchor: model.meetingClockAnchor, isRunning: model.isMeetingClockRunning) { now in
                     Label {
-                        Text(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
+                        Text(YapEditorialFormat.clock(model.meetingElapsed(at: now) ?? 0))
                             .font(.yap(14, .medium, mono: true, relativeTo: .subheadline, limit: 1.2))
                     } icon: {
                         Image(systemName: "plus")

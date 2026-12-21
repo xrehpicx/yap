@@ -13,6 +13,7 @@
 		384C0BBAACA845A7E9CE0440 /* YapRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */; };
 		AB984602D4A90DA12D48CD0E /* DictateTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8002CFD2DB59202856A5626E /* DictateTabView.swift */; };
 		44C340D28F0D2AD739A4EBAC /* AmbientTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */; };
+		F1A7A2000000000000000001 /* YapLiveSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A7A1000000000000000001 /* YapLiveSurface.swift */; };
 		D9B1A2000000000000000001 /* YapEditorialDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000001 /* YapEditorialDesign.swift */; };
 		D9B1A2000000000000000002 /* MeetingsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000002 /* MeetingsTabView.swift */; };
 		D9B1A2000000000000000003 /* MeetingDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000003 /* MeetingDetailView.swift */; };
@@ -247,6 +248,7 @@
 		4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapRootView.swift"; path = "Yap/Views/YapRootView.swift"; sourceTree = "<group>"; };
 		8002CFD2DB59202856A5626E /* DictateTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DictateTabView.swift"; path = "Yap/Views/DictateTabView.swift"; sourceTree = "<group>"; };
 		918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientTabView.swift"; path = "Yap/Views/AmbientTabView.swift"; sourceTree = "<group>"; };
+		F1A7A1000000000000000001 /* YapLiveSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveSurface.swift"; path = "Yap/Views/YapLiveSurface.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000001 /* YapEditorialDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEditorialDesign.swift"; path = "Yap/Views/YapEditorialDesign.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000002 /* MeetingsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MeetingsTabView.swift"; path = "Yap/Views/MeetingsTabView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000003 /* MeetingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MeetingDetailView.swift"; path = "Yap/Views/MeetingDetailView.swift"; sourceTree = "<group>"; };
@@ -474,6 +476,7 @@
 				4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */,
 				8002CFD2DB59202856A5626E /* DictateTabView.swift */,
 				918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */,
+				F1A7A1000000000000000001 /* YapLiveSurface.swift */,
 				D9B1A1000000000000000001 /* YapEditorialDesign.swift */,
 				D9B1A1000000000000000002 /* MeetingsTabView.swift */,
 				D9B1A1000000000000000003 /* MeetingDetailView.swift */,
@@ -922,6 +925,7 @@
 				384C0BBAACA845A7E9CE0440 /* YapRootView.swift in Sources */,
 				AB984602D4A90DA12D48CD0E /* DictateTabView.swift in Sources */,
 				44C340D28F0D2AD739A4EBAC /* AmbientTabView.swift in Sources */,
+				F1A7A2000000000000000001 /* YapLiveSurface.swift in Sources */,
 				D9B1A2000000000000000001 /* YapEditorialDesign.swift in Sources */,
 				D9B1A2000000000000000002 /* MeetingsTabView.swift in Sources */,
 				D9B1A2000000000000000003 /* MeetingDetailView.swift in Sources */,

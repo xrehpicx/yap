@@ -128,10 +128,30 @@ final class YapAppModel: ObservableObject {
             }
         }
     }
-    @Published var livePartialText: String = ""
+    /// The words as they come in, and the microphone's level. They change ten times a
+    /// second while somebody dictates, so they are not published here: every tab observes
+    /// this model and would be drawn again for each of them. What shows them observes
+    /// `liveText` and `levelMeter` (`YapObserving`).
+    let liveText = YapLiveText()
+    let levelMeter = YapLevelMeter()
+    /// Some words are in. This is what a page is laid out by, and it changes twice a
+    /// dictation.
+    @Published private(set) var hasLiveText = false
+    var livePartialText: String {
+        get { liveText.text }
+        set {
+            liveText.set(newValue)
+            if hasLiveText == newValue.isEmpty {
+                hasLiveText = !newValue.isEmpty
+            }
+        }
+    }
+    var audioLevel: Double {
+        get { levelMeter.level }
+        set { levelMeter.set(newValue) }
+    }
     @Published var currentRawText: String = ""
     @Published var currentFormattedText: String = ""
-    @Published var audioLevel: Double = 0
     @Published var dictationStatusBanner: String? = nil
     /// The words are in and are being cleaned up: the formatting models, then the polish.
     @Published private(set) var isPolishingDictation: Bool = false
@@ -169,7 +189,9 @@ final class YapAppModel: ObservableObject {
     }
 
     // Keyboard Voice Bridge State
-    @Published var keyboardSession: YapKeyboardSessionState = YapKeyboardSessionState()
+    /// What Yap Keyboard was last told. Written several times a second while it dictates and
+    /// shown nowhere in Yap, so it is not published.
+    private(set) var keyboardSession: YapKeyboardSessionState = YapKeyboardSessionState()
     /// End of the keep-warm window; `nil` while the bridge is off.
     @Published private(set) var bridgeWarmUntil: Date?
     /// Yap was opened by the keyboard and the user should head back to their app.
@@ -314,6 +336,7 @@ final class YapAppModel: ObservableObject {
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
     private var lastSessionWrite = Date.distantPast
     private var speechObservation: AnyCancellable?
+    private var dayObservation: AnyCancellable?
     private var liveActivityObservation: AnyCancellable?
     /// Whether the Ambient or Meeting activity shows its latest line or Quick Catch-Up.
     private var liveActivityPresentation = YapLiveActivityPresentation()
@@ -413,8 +436,16 @@ final class YapAppModel: ObservableObject {
         }
         self.keyboardSession = session
 
-        // Views read engine and model status through this object, so republish its changes.
-        speechObservation = speechService.objectWillChange.sink { [weak self] _ in
+        // Views read engine and model status through this object, so republish its changes:
+        // the ones that change something. The service says so each time a value is set, the
+        // same value included, and a download reports its progress many times a second.
+        speechObservation = Publishers.Merge4(
+            speechService.$parakeetStatus.removeDuplicates { $0.looksTheSame(as: $1) }.dropFirst().map { _ in () },
+            speechService.$isSpeakingCatchUp.removeDuplicates().dropFirst().map { _ in () },
+            speechService.$isEngineHot.removeDuplicates().dropFirst().map { _ in () },
+            speechService.$isAmbientCapturing.removeDuplicates().dropFirst().map { _ in () }
+        )
+        .sink { [weak self] in
             self?.objectWillChange.send()
         }
         speechService.onEngineLost = { [weak self] in
@@ -468,6 +499,12 @@ final class YapAppModel: ObservableObject {
         vibes.attach(to: self)
         YapVisualCaptureService.shared.attach(to: self)
         library.attach(to: self)
+        // "Today" is another day from here on, and nothing else says so.
+        dayObservation = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
         setupWidgetReloads()
         setupResourceMonitor()
 
@@ -2727,6 +2764,8 @@ final class YapAppModel: ObservableObject {
             ? meetingClock?.pause(at: now, reason: reason)
             : meetingClock?.resume(at: now, reason: reason)
         guard changed == true else { return }
+        // The clocks on screen stand still while this one does, and go on with it.
+        objectWillChange.send()
         if meetingClock?.isPaused == true {
             meetingWaveform.hold()
         }
@@ -3343,6 +3382,18 @@ final class YapAppModel: ObservableObject {
     func meetingElapsed(at now: Date = Date()) -> TimeInterval? {
         guard let meeting = activeMeeting else { return nil }
         return meetingClock?.elapsed(at: now) ?? max(0, now.timeIntervalSince(meeting.startedAt))
+    }
+
+    /// When the meeting's clock would have started had it never been paused: its seconds
+    /// turn over on whole seconds from here.
+    var meetingClockAnchor: Date? {
+        guard let meeting = activeMeeting else { return nil }
+        return meetingClock.map { $0.startedAt.addingTimeInterval($0.pausedTotal) } ?? meeting.startedAt
+    }
+
+    /// The meeting's clock is moving: not paused, by the button, a dictation or a call.
+    var isMeetingClockRunning: Bool {
+        activeMeeting != nil && meetingClock?.isPaused != true
     }
 
     // MARK: - A Paired Mac's Live Session

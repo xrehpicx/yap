@@ -832,7 +832,9 @@ public enum YapVibesDates {
 
     public static func date(fromISO text: String) -> Date? {
         guard !text.isEmpty else { return nil }
-        return wholeSeconds.date(from: text) ?? fractionalSeconds.date(from: text)
+        // Every row of Vibes and of the library reads one of these, and the formatter takes
+        // the better part of a millisecond for each.
+        return YapISODate.date(from: text) ?? wholeSeconds.date(from: text) ?? fractionalSeconds.date(from: text)
     }
 
     public static func iso(_ date: Date) -> String {
@@ -841,12 +843,7 @@ public enum YapVibesDates {
 
     /// "Friday, Jan 15", as the Mac titles a day.
     public static func dayTitle(for date: Date, calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "EEEE, MMM d"
-        return formatter.string(from: date)
+        return YapDayFormatters.string(from: date, pattern: "EEEE, MMM d", calendar: calendar)
     }
 }
 

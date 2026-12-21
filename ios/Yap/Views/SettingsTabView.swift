@@ -163,8 +163,8 @@ struct SettingsTabView: View {
                 identifier: "settings_mac_sync"
             ) {
                 // Re-read every 30 s so "Synced 2m ago" keeps moving.
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(syncSummary(now: context.date))
+                YapTicker(interval: 30) { now in
+                    Text(syncSummary(now: now))
                 }
             }
 

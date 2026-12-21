@@ -561,7 +561,9 @@ struct YapCoverPicture: View {
         if localCoverFilename == nil, let generated {
             YapGeneratedCoverImage(cover: generated, pixels: pixels)
         } else {
-            YapArtworkView(reference: reference, palette: palette, localCoverFilename: localCoverFilename)
+            YapArtworkView(
+                reference: reference, palette: palette, localCoverFilename: localCoverFilename, pixels: pixels
+            )
         }
     }
 }
@@ -826,71 +828,59 @@ struct YapAmbientCaret: View {
     var animate = true
     var height: CGFloat = 12
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDim = false
-
     var body: some View {
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
-            .fill(YapEditorialPalette.accent)
-            .frame(width: 2, height: height)
-            .opacity(animate && !reduceMotion && isDim ? 0.15 : 1)
-            .onAppear { sync() }
-            .onChange(of: animate) { _, _ in sync() }
-            .accessibilityHidden(true)
-    }
-
-    private func sync() {
-        var still = Transaction(animation: nil)
-        still.disablesAnimations = true
-        withTransaction(still) { isDim = false }
-        guard animate, !reduceMotion else { return }
-        withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-            isDim = true
-        }
+        YapBreathingMark(
+            color: YapEditorialPalette.accent, size: CGSize(width: 2, height: height), cornerRadius: 1,
+            isActive: animate, low: 0.15, duration: 0.55
+        )
     }
 }
 
-/// A dot that breathes while something is being recorded.
+/// A dot that breathes while something is being recorded, and is dim while it is paused.
 struct YapPulsingDot: View {
     var color: Color = YapEditorialPalette.accent
     var size: CGFloat = 8
     var isActive = true
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDim = false
-
     var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .opacity(isActive ? (isDim && !reduceMotion ? 0.35 : 1) : 0.35)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                    isDim = true
-                }
-            }
-            .accessibilityHidden(true)
+        YapBreathingMark(
+            color: color, size: CGSize(width: size, height: size), cornerRadius: size / 2,
+            isActive: isActive, low: 0.35, resting: isActive ? 1 : 0.35, duration: 0.9
+        )
     }
 }
 
-/// The microphone's level as a row of segments, lit from the left.
+/// The microphone's level as a row of segments, lit from the left. Drawn in one piece, and
+/// again only when another segment is to be lit.
 struct YapLiveLevelBar: View {
-    var level: Double
-    var isActive: Bool
-    var segments = 14
-    var tint: Color = YapEditorialPalette.accent
+    private let lit: Int
+    private let segments: Int
+    private let tint: Color
+
+    private static let segment = CGSize(width: 3, height: 12)
+    private static let gap: CGFloat = 2
+
+    init(level: Double, isActive: Bool, segments: Int = 14, tint: Color = YapEditorialPalette.accent) {
+        self.segments = max(1, segments)
+        self.tint = tint
+        lit = isActive ? Int((min(1, max(0, level * 1.25 + 0.08)) * Double(segments)).rounded()) : 0
+    }
 
     var body: some View {
-        let lit = isActive ? Int((min(1, max(0, level * 1.25 + 0.08)) * Double(segments)).rounded()) : 0
-        HStack(spacing: 2) {
-            ForEach(0..<segments, id: \.self) { index in
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(index < lit ? tint : YapEditorialPalette.control)
-                    .frame(width: 3, height: 12)
+        Canvas { context, _ in
+            for index in 0..<segments {
+                let rect = CGRect(
+                    origin: CGPoint(x: CGFloat(index) * (Self.segment.width + Self.gap), y: 0), size: Self.segment
+                )
+                context.fill(
+                    Path(roundedRect: rect, cornerRadius: 1),
+                    with: .color(index < lit ? tint : YapEditorialPalette.control)
+                )
             }
         }
-        .animation(.linear(duration: 0.12), value: lit)
+        .frame(
+            width: CGFloat(segments) * (Self.segment.width + Self.gap) - Self.gap, height: Self.segment.height
+        )
         .accessibilityHidden(true)
     }
 }

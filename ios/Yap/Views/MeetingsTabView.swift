@@ -73,14 +73,50 @@ private struct MeetingsLibraryView: View {
     @State private var deleting: YapMeetingLibraryEntry?
     @FocusState private var searchFocused: Bool
 
-    /// Meetings only: an Ambient moment is on the Ambient tab and in Vibes.
-    private var meetings: [YapMeetingLibraryEntry] {
-        library.entries.filter { !$0.isAmbient && !$0.isRecording }
+    /// What the list is made from. While a meeting is recorded the page is drawn again far
+    /// more often than any of it changes.
+    private struct Request: Equatable {
+        var entries: [YapMeetingLibraryEntry]
+        var filter: YapMeetingLibraryFilter
+        var query: String
+        /// "Today" and "Yesterday" move on at midnight.
+        var today: String
+    }
+
+    private struct Listing {
+        var count: Int
+        var days: [YapMeetingLibraryDay]
+    }
+
+    /// What one row shows.
+    private struct RowKey: Equatable {
+        var entry: YapMeetingLibraryEntry
+        var snippet: String?
+        var isPrivacyLocked: Bool
+        var hasRule: Bool
+    }
+
+    @State private var listingMemo = YapMemo<Request, Listing>()
+
+    private var listing: Listing {
+        let request = Request(
+            entries: library.entries, filter: filter, query: query,
+            today: YapVibesDates.dayKey(for: Date(), calendar: .current)
+        )
+        return listingMemo.value(for: request) {
+            // Meetings only: an Ambient moment is on the Ambient tab and in Vibes.
+            let meetings = request.entries.filter { !$0.isAmbient && !$0.isRecording }
+            return Listing(
+                count: meetings.count,
+                days: YapMeetingLibrary.days(
+                    YapMeetingLibrary.filtered(meetings, filter: request.filter, query: request.query)
+                )
+            )
+        }
     }
 
     var body: some View {
-        let all = meetings
-        let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query)
+        let listing = listing
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let remote = model.remoteMacSession {
@@ -98,23 +134,35 @@ private struct MeetingsLibraryView: View {
                         .accessibilityIdentifier("meetings_status_message")
                 }
 
-                header(count: all.count)
+                header(count: listing.count)
                     .padding(.top, 26)
 
-                if all.isEmpty {
+                if listing.count == 0 {
                     emptyLibrary
-                } else if shown.isEmpty {
+                } else if listing.days.isEmpty {
                     noMatches
                 } else {
-                    ForEach(YapMeetingLibrary.days(shown)) { day in
+                    ForEach(listing.days) { day in
                         dayHeader(day)
-                        ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
-                            if index > 0 {
-                                YapHairline(faint: true)
-                                    // Past the sleeve, so the covers stand in one column.
-                                    .padding(.leading, 68)
+                        ForEach(day.entries) { entry in
+                            let key = RowKey(
+                                entry: entry,
+                                snippet: entry.isLocked ? nil : YapMeetingLibrary.snippet(entry, for: query),
+                                isPrivacyLocked: model.settings.privacyLockEnabled,
+                                hasRule: entry.id != day.entries.first?.id
+                            )
+                            // One view for each meeting, rule and all: the list can then tell
+                            // how many it has without making every one of them.
+                            YapStable(key) {
+                                VStack(spacing: 0) {
+                                    if key.hasRule {
+                                        YapHairline(faint: true)
+                                            // Past the sleeve, so the covers stand in one column.
+                                            .padding(.leading, 68)
+                                    }
+                                    row(entry, snippet: key.snippet, isPrivacyLocked: key.isPrivacyLocked)
+                                }
                             }
-                            row(entry)
                         }
                     }
                 }
@@ -241,7 +289,7 @@ private struct MeetingsLibraryView: View {
     // MARK: Rows
 
     @ViewBuilder
-    private func row(_ entry: YapMeetingLibraryEntry) -> some View {
+    private func row(_ entry: YapMeetingLibraryEntry, snippet: String?, isPrivacyLocked: Bool) -> some View {
         if entry.isLocked {
             MeetingLibraryRow(entry: entry, snippet: nil, isPrivacyLocked: true)
                 .accessibilityIdentifier("meetings_row_locked")
@@ -249,8 +297,8 @@ private struct MeetingsLibraryView: View {
             NavigationLink(value: YapMeetingsRoute.meeting(entry.id)) {
                 MeetingLibraryRow(
                     entry: entry,
-                    snippet: YapMeetingLibrary.snippet(entry, for: query),
-                    isPrivacyLocked: model.settings.privacyLockEnabled
+                    snippet: snippet,
+                    isPrivacyLocked: isPrivacyLocked
                 )
             }
             .buttonStyle(MeetingRowButtonStyle())
@@ -599,12 +647,14 @@ struct MeetingRecordComposerCard: View {
             } label: {
                 HStack(spacing: 9) {
                     YapPulsingDot(isActive: !model.isMeetingPaused)
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("\(model.isMeetingPaused ? "Paused" : "Recording") \(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))")
+                    YapTicker(anchor: model.meetingClockAnchor, isRunning: model.isMeetingClockRunning) { now in
+                        Text("\(model.isMeetingPaused ? "Paused" : "Recording") \(YapEditorialFormat.clock(model.meetingElapsed(at: now) ?? 0))")
                             .font(.yap(15, .semibold, mono: true, relativeTo: .subheadline, limit: 1.2))
                             .foregroundStyle(YapEditorialPalette.ink)
                     }
-                    YapLiveLevelBar(level: model.audioLevel, isActive: !model.isMeetingPaused, segments: 10)
+                    YapObserving(model.levelMeter) { meter in
+                        YapLiveLevelBar(level: meter.level, isActive: !model.isMeetingPaused, segments: 10)
+                    }
                     Spacer(minLength: 4)
                     HStack(spacing: 3) {
                         Text("Open Live Workspace")

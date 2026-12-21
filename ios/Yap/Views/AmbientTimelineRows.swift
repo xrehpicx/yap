@@ -19,6 +19,13 @@ enum AmbientRailMetrics {
 /// moment is a solid capsule, a meeting a muted one, a thing left open an ochre tick, and
 /// while Yap is listening a pill marks now. Tapping a capsule brings its row up.
 struct AmbientDayScrubber: View {
+    /// What it is drawn from, and so when it is drawn again.
+    struct Shown: Equatable {
+        var day: YapAmbientDay
+        var isLive: Bool
+        var accent: Color
+    }
+
     let dayKey: String
     let items: [YapAmbientTimelineItem]
     let isLive: Bool
@@ -29,7 +36,7 @@ struct AmbientDayScrubber: View {
     /// A capsule is 3.5 pt tall and is hit over this much.
     private static let hitHeight: CGFloat = 30
 
-    private var range: ClosedRange<Date> {
+    private func range(at now: Date) -> ClosedRange<Date> {
         let calendar = Calendar.current
         let dayStart = YapVibesDates.date(fromDayKey: dayKey, calendar: calendar).map(calendar.startOfDay)
             ?? calendar.startOfDay(for: Date())
@@ -40,7 +47,7 @@ struct AmbientDayScrubber: View {
         lower = max(dayStart, calendar.dateInterval(of: .hour, for: lower)?.start ?? lower)
         var upperBase = real.map(\.end).max() ?? dayStart.addingTimeInterval(18 * 3600)
         if calendar.isDateInToday(dayStart) {
-            upperBase = max(upperBase, Date())
+            upperBase = max(upperBase, now)
         } else {
             upperBase = max(upperBase, dayStart.addingTimeInterval(18 * 3600))
         }
@@ -52,8 +59,21 @@ struct AmbientDayScrubber: View {
     }
 
     var body: some View {
+        // The scale ends with the hour it is, so while Yap listens it is drawn again as
+        // the hour turns.
+        YapTicker(
+            anchor: Calendar.current.dateInterval(of: .hour, for: Date())?.start, interval: 3600, isRunning: isLive
+        ) { now in
+            scale(at: now)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("The day at a glance")
+        .accessibilityIdentifier("ambient_day_scrubber")
+    }
+
+    private func scale(at now: Date) -> some View {
         GeometryReader { proxy in
-            let range = range
+            let range = range(at: now)
             let span = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
             let width = proxy.size.width
             let x: (Date) -> CGFloat = { date in
@@ -93,15 +113,12 @@ struct AmbientDayScrubber: View {
                 }
 
                 if isLive {
-                    TimelineView(.everyMinute) { context in
-                        nowPill(at: x(context.date), width: width)
+                    YapTicker(interval: 60) { now in
+                        nowPill(at: x(now), width: width)
                     }
                 }
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("The day at a glance")
-        .accessibilityIdentifier("ambient_day_scrubber")
     }
 
     @ViewBuilder
@@ -184,20 +201,36 @@ struct AmbientDayScrubber: View {
 // MARK: - Rail Row
 
 /// One thing on the rail: when it was, its mark on the hairline, and what it is.
+///
+/// It observes nothing: what it shows is `shown`, and it is drawn again when that changes
+/// (`YapStable`). The model is only there to be asked to do things.
 struct AmbientRailRow: View {
-    let item: YapAmbientTimelineItem
-    let isExpanded: Bool
-    let isPrivacyLocked: Bool
-    /// The day's color, for the wash behind an opened moment.
-    var wash: Color?
+    struct Shown: Equatable {
+        var item: YapAmbientTimelineItem
+        var isExpanded: Bool
+        var isPrivacyLocked: Bool
+        /// The day's color, for the wash behind an opened moment.
+        var wash: Color?
+        /// The photo's text is still being read.
+        var isReadingText: Bool
+        /// "Real-Photo Day Covers" is on.
+        var showsPhotoCovers: Bool
+    }
+
+    let shown: Shown
+    let model: YapAppModel
     let onToggle: () -> Void
     let onOpenPhoto: (YapVisualMoment) -> Void
     let onOpenMeeting: (YapAmbientMeetingMarker) -> Void
     let onToast: (String) -> Void
 
-    @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var visual = YapVisualCaptureService.shared
     @Environment(\.colorScheme) private var scheme
+
+    private var item: YapAmbientTimelineItem { shown.item }
+    private var isExpanded: Bool { shown.isExpanded }
+    private var isPrivacyLocked: Bool { shown.isPrivacyLocked }
+    private var wash: Color? { shown.wash }
+    private var visual: YapVisualCaptureService { .shared }
 
     var body: some View {
         switch item {
@@ -351,7 +384,7 @@ struct AmbientRailRow: View {
             .contextMenu { episodeMenu(episode) }
 
             if isExpanded {
-                AmbientMomentDrawer(episode: episode, wash: wash, onToast: onToast)
+                AmbientMomentDrawer(episode: episode, wash: wash, model: model, onToast: onToast)
                     .padding(.leading, AmbientRailMetrics.contentX - 10)
                     .padding(.bottom, 10)
                     .transition(.opacity)
@@ -389,8 +422,8 @@ struct AmbientRailRow: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             YapEditorialTag(title: moment.kind.displayLabel, systemImage: moment.kind.symbolName)
-                            if moment.useAsDayCover, moment.kind != .dayCover || !model.settings.useRealPhotoDayCovers {
-                                YapVibesCoverMark(isShownInVibes: model.settings.useRealPhotoDayCovers)
+                            if moment.useAsDayCover, moment.kind != .dayCover || !shown.showsPhotoCovers {
+                                YapVibesCoverMark(isShownInVibes: shown.showsPhotoCovers)
                             }
                         }
                         if let caption = moment.trimmedCaption {
@@ -408,7 +441,7 @@ struct AmbientRailRow: View {
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                                 .accessibilityIdentifier("ambient_visual_ocr")
-                        } else if visual.readingIDs.contains(moment.id) {
+                        } else if shown.isReadingText {
                             Text("Reading text…")
                                 .font(.yap(13, relativeTo: .footnote))
                                 .foregroundStyle(.secondary)
@@ -430,7 +463,7 @@ struct AmbientRailRow: View {
                 Label {
                     Text(moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover")
                     // The choice is kept, and Vibes does not show it while the switch is off.
-                    if !model.settings.useRealPhotoDayCovers, !moment.useAsDayCover {
+                    if !shown.showsPhotoCovers, !moment.useAsDayCover {
                         Text(YapPhotoCoverCopy.offNote)
                     }
                 } icon: {
@@ -547,9 +580,9 @@ private extension String {
 struct AmbientMomentDrawer: View {
     let episode: YapAmbientEpisode
     var wash: Color?
+    let model: YapAppModel
     let onToast: (String) -> Void
 
-    @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {

@@ -8,6 +8,8 @@ struct PrivacySettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @ObservedObject private var visual = YapVisualCaptureService.shared
+    /// Looked up once the page is up: the disk is not read while it is being drawn.
+    @State private var hasDiagnosticLog = true
 
     @State private var isConfirmingClearHistory = false
     @State private var isConfirmingClearTimeline = false
@@ -68,7 +70,12 @@ struct PrivacySettingsView: View {
                 Label("Share Diagnostic Log", systemImage: "square.and.arrow.up")
             }
             // Nothing has been logged yet on a first launch.
-            .disabled(!FileManager.default.fileExists(atPath: YapDiagnosticLog.shared.fileURL.path))
+            .disabled(!hasDiagnosticLog)
+            .task {
+                hasDiagnosticLog = await Task.detached {
+                    FileManager.default.fileExists(atPath: YapDiagnosticLog.shared.fileURL.path)
+                }.value
+            }
             .accessibilityIdentifier("privacy_share_diagnostics")
         } header: {
             Text("Diagnostics")

@@ -44,6 +44,14 @@ struct AmbientTabView: View {
         let id: UUID
     }
 
+    /// Every day gone through for the words searched for. Kept until the days or the words
+    /// are others: the page is drawn again for much else.
+    private struct Search: Equatable {
+        var days: [YapAmbientDay]
+        var query: String
+    }
+    @State private var searchMemo = YapMemo<Search, [YapAmbientDay]>()
+
     private var hasTimeline: Bool {
         !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty
     }
@@ -54,15 +62,6 @@ struct AmbientTabView: View {
 
     private var todayKey: String {
         YapVibesDates.dayKey(for: Date(), calendar: .current)
-    }
-
-    private var dayKey: String {
-        selectedDay ?? todayKey
-    }
-
-    /// Every day there is something from, and today, oldest first.
-    private var dayKeys: [String] {
-        Array(Set(library.ambientDays.map(\.key)).union([todayKey])).sorted()
     }
 
     var body: some View {
@@ -146,6 +145,9 @@ struct AmbientTabView: View {
     // MARK: - Page
 
     private func timelinePage(scroller: ScrollViewProxy) -> some View {
+        let todayKey = todayKey
+        let dayKey = selectedDay ?? todayKey
+        let steps = YapAmbientDaySteps(shown: dayKey, today: todayKey, days: library.ambientDays)
         let day = library.ambientDay(dayKey) ?? YapAmbientDay(key: dayKey, items: [])
         let vibesDay = model.vibes.snapshot.days.first { $0.date == dayKey }
         return ScrollView {
@@ -156,8 +158,8 @@ struct AmbientTabView: View {
                     day: day,
                     vibesDay: vibesDay,
                     isPrivacyLocked: isPrivacyLocked,
-                    earlier: dayKeys.last { $0 < dayKey },
-                    later: dayKeys.first { $0 > dayKey },
+                    earlier: steps.earlier,
+                    later: steps.later,
                     onSelect: { key in
                         withAnimation(.snappy(duration: 0.22)) {
                             select(day: key)
@@ -182,15 +184,18 @@ struct AmbientTabView: View {
                     searchResults(scroller: scroller)
                 } else {
                     if !day.isEmpty || dayKey == todayKey && model.isAmbientListening {
-                        AmbientDayScrubber(
-                            dayKey: dayKey,
-                            items: day.items,
-                            isLive: dayKey == todayKey && model.isAmbientListening,
-                            accent: scrubberAccent(vibesDay)
-                        ) { id in
-                            withAnimation(.snappy(duration: 0.3)) {
-                                filter = .all
-                                scroller.scrollTo(id, anchor: .top)
+                        let isLive = dayKey == todayKey && model.isAmbientListening
+                        let shown = AmbientDayScrubber.Shown(
+                            day: day, isLive: isLive, accent: scrubberAccent(vibesDay)
+                        )
+                        YapStable(shown) {
+                            AmbientDayScrubber(
+                                dayKey: dayKey, items: day.items, isLive: isLive, accent: shown.accent
+                            ) { id in
+                                withAnimation(.snappy(duration: 0.3)) {
+                                    filter = .all
+                                    scroller.scrollTo(id, anchor: .top)
+                                }
                             }
                         }
                         .frame(height: 46)
@@ -199,7 +204,7 @@ struct AmbientTabView: View {
 
                     let shown = YapAmbientTimeline.filtered(day.items, by: filter)
                     if shown.isEmpty {
-                        emptyState(day)
+                        emptyState(day, isToday: dayKey == todayKey)
                     } else {
                         rail(shown, palette: vibesDay?.displayPalette)
                             .padding(.top, 12)
@@ -376,8 +381,8 @@ struct AmbientTabView: View {
                         Text(model.speechService.isAmbientCapturePaused ? "Paused" : "Listening")
                             .font(.yap(15, .semibold, relativeTo: .subheadline))
                         if let since = model.ambientListeningSince, !model.speechService.isAmbientCapturePaused {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Text(YapElapsedFormat.clock(context.date.timeIntervalSince(since)))
+                            YapTicker(anchor: since) { now in
+                                Text(YapElapsedFormat.clock(now.timeIntervalSince(since)))
                                     .font(.yap(14, mono: true, relativeTo: .subheadline, limit: 1.2))
                                     .foregroundStyle(.secondary)
                             }
@@ -394,8 +399,8 @@ struct AmbientTabView: View {
             HStack(spacing: 8) {
                 YapPulsingDot(isActive: !model.isMeetingPaused)
                 VStack(alignment: .leading, spacing: 1) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("\(model.isMeetingPaused ? "Meeting Paused" : "Recording Meeting") \(YapElapsedFormat.clock(model.meetingElapsed(at: context.date) ?? 0))")
+                    YapTicker(anchor: model.meetingClockAnchor, isRunning: model.isMeetingClockRunning) { now in
+                        Text("\(model.isMeetingPaused ? "Meeting Paused" : "Recording Meeting") \(YapElapsedFormat.clock(model.meetingElapsed(at: now) ?? 0))")
                             .font(.yap(15, .semibold, relativeTo: .subheadline).monospacedDigit())
                     }
                     Text(model.activeMeeting?.title ?? "")
@@ -502,30 +507,38 @@ struct AmbientTabView: View {
     private func rail(_ items: [YapAmbientTimelineItem], palette: YapVibesPalette?) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(items) { item in
-                AmbientRailRow(
+                let shown = AmbientRailRow.Shown(
                     item: item,
                     isExpanded: expanded.contains(item.id),
                     isPrivacyLocked: isPrivacyLocked,
                     wash: palette?.dominant.color,
-                    onToggle: {
-                        withAnimation(.snappy(duration: 0.24)) {
-                            if expanded.contains(item.id) {
-                                expanded.remove(item.id)
-                            } else {
-                                expanded.insert(item.id)
-                            }
-                        }
-                    },
-                    onOpenPhoto: { openedPhoto = OpenedPhoto(id: $0.id) },
-                    onOpenMeeting: { meeting in
-                        if meeting.isRecording {
-                            model.showMeetingsTab(.meetings, route: .live)
-                        } else {
-                            model.ambientNavigation.path.append(.meeting(meeting.id))
-                        }
-                    },
-                    onToast: show
+                    isReadingText: item.visualID.map(visual.readingIDs.contains) ?? false,
+                    showsPhotoCovers: model.settings.useRealPhotoDayCovers
                 )
+                YapStable(shown) {
+                    AmbientRailRow(
+                        shown: shown,
+                        model: model,
+                        onToggle: {
+                            withAnimation(.snappy(duration: 0.24)) {
+                                if expanded.contains(item.id) {
+                                    expanded.remove(item.id)
+                                } else {
+                                    expanded.insert(item.id)
+                                }
+                            }
+                        },
+                        onOpenPhoto: { openedPhoto = OpenedPhoto(id: $0.id) },
+                        onOpenMeeting: { meeting in
+                            if meeting.isRecording {
+                                model.showMeetingsTab(.meetings, route: .live)
+                            } else {
+                                model.ambientNavigation.path.append(.meeting(meeting.id))
+                            }
+                        },
+                        onToast: show
+                    )
+                }
                 .id(item.id)
             }
         }
@@ -544,9 +557,12 @@ struct AmbientTabView: View {
     /// Every day's moments, meetings and photos that have the words searched for.
     @ViewBuilder
     private func searchResults(scroller: ScrollViewProxy) -> some View {
-        let found = library.ambientDays.compactMap { day -> (YapAmbientDay, [YapAmbientTimelineItem])? in
-            let items = YapAmbientTimeline.search(day.items.filter { !$0.isQuiet }, for: query)
-            return items.isEmpty ? nil : (day, items)
+        let search = Search(days: library.ambientDays, query: query)
+        let found = searchMemo.value(for: search) {
+            search.days.compactMap { day -> YapAmbientDay? in
+                let items = YapAmbientTimeline.search(day.items.filter { !$0.isQuiet }, for: search.query)
+                return items.isEmpty ? nil : YapAmbientDay(key: day.key, items: items)
+            }
         }
         if found.isEmpty {
             VStack(spacing: 6) {
@@ -562,14 +578,14 @@ struct AmbientTabView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("ambient_search_empty")
         } else {
-            ForEach(found, id: \.0.key) { day, items in
+            ForEach(found) { day in
                 Text(YapMeetingLibrary.dayLabel(day.key))
                     .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.3))
                     .foregroundStyle(.secondary)
                     .padding(.top, 18)
                     .padding(.bottom, 2)
                     .accessibilityAddTraits(.isHeader)
-                rail(items, palette: nil)
+                rail(day.items, palette: nil)
             }
         }
     }
@@ -581,7 +597,7 @@ struct AmbientTabView: View {
     }
 
     @ViewBuilder
-    private func emptyState(_ day: YapAmbientDay) -> some View {
+    private func emptyState(_ day: YapAmbientDay, isToday: Bool) -> some View {
         VStack(spacing: 8) {
             if !day.isEmpty {
                 // The day has something; the filter shows none of it.
@@ -593,7 +609,7 @@ struct AmbientTabView: View {
                     .font(.yap(14, relativeTo: .subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-            } else if dayKey == todayKey {
+            } else if isToday {
                 Text(isCapturing ? "Listening" : "Nothing Saved Yet Today")
                     .font(.yap(17, .semibold, relativeTo: .headline))
                 Text(isCapturing

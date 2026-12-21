@@ -61,8 +61,8 @@ struct YapResourceUsageSection: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sync Now")
-                    TimelineView(.periodic(from: .now, by: 20)) { context in
-                        Text(syncStatusText(now: context.date))
+                    YapTicker(interval: 20) { now in
+                        Text(syncStatusText(now: now))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

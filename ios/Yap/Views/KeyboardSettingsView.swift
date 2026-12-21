@@ -381,7 +381,7 @@ struct VoiceBridgeToggleRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Voice Bridge")
                 // Re-read every 20 s so "Paused" and the end of the window show up unprompted.
-                TimelineView(.periodic(from: .now, by: 20)) { _ in
+                YapTicker(interval: 20) { _ in
                     Text(status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)

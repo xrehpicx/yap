@@ -231,10 +231,11 @@ final class KeyboardThemeDeckView: UIView {
     private static let keyboardPadding: CGFloat = 10
     /// The height of the full preview: four rows of keys and the room round them. The
     /// same at every phone width, since a key is 43 pt tall at all of them.
-    static var keyboardHeight: CGFloat {
+    /// Worked out once, not each time the page is drawn.
+    static let keyboardHeight: CGFloat = {
         let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, showsMic: true))
         return snapshot.size.height - snapshot.accessoryBarFrame.maxY + keyboardPadding
-    }
+    }()
 
     /// The swatch before it is scaled to its card.
     static let swatchSize = CGSize(width: 258, height: 172)
@@ -332,7 +333,7 @@ final class KeyboardThemeDeckView: UIView {
             stage.setAffineTransform(.identity)
             stage.position = CGPoint(x: 0, y: Self.keyboardPadding / 2 - snapshot.deckFrame.minY)
         case .swatch:
-            snapshot = Self.swatchSnapshot()
+            snapshot = Self.swatchLayout
             let scale = bounds.width / Self.swatchSize.width
             stage.position = .zero
             stage.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
@@ -352,7 +353,8 @@ final class KeyboardThemeDeckView: UIView {
 
     /// Fourteen keys that between them show every kind a theme draws: letters with the
     /// top row's corners, Shift, the two home keys, Delete, 123, Space and Return.
-    private static func swatchSnapshot() -> YapKeyLayoutSnapshot {
+    /// The same for every theme, so all the swatches share one.
+    private static let swatchLayout: YapKeyLayoutSnapshot = {
         let base = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390))
         let keyWidth: CGFloat = 34
         let keyHeight: CGFloat = 42
@@ -401,7 +403,7 @@ final class KeyboardThemeDeckView: UIView {
             returnKey: YapReturnKeyState(),
             isCollapsed: false
         )
-    }
+    }()
 
     // MARK: Pressing the preview
 

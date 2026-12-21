@@ -329,9 +329,11 @@ struct YapVisualMomentDetailView: View {
                 let isCaptioning = visual.captioningID == moment.id
                 if isCaptioning {
                     // What has been heard so far.
-                    Text(visual.captionPartial.isEmpty ? "Listening…" : visual.captionPartial)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("visual_detail_caption_partial")
+                    YapObserving(visual.captionText) { heard in
+                        Text(heard.text.isEmpty ? "Listening…" : heard.text)
+                    }
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("visual_detail_caption_partial")
                 } else if let caption = moment.trimmedCaption {
                     Text(caption)
                         .textSelection(.enabled)
@@ -345,10 +347,12 @@ struct YapVisualMomentDetailView: View {
                         Label {
                             Text("Done")
                         } icon: {
-                            YapWaveformView(
-                                level: visual.captionLevel, isActive: true, barCount: 4,
-                                tint: YapTheme.control, maxBarHeight: 16, barWidth: 2.5, spacing: 2
-                            )
+                            YapObserving(visual.captionMeter) { meter in
+                                YapWaveformView(
+                                    level: meter.level, isActive: true, barCount: 4,
+                                    tint: YapTheme.control, maxBarHeight: 16, barWidth: 2.5, spacing: 2
+                                )
+                            }
                         }
                     } else {
                         YapRowLabel(moment.trimmedCaption == nil ? "Voice Caption" : "Redo Voice Caption", systemImage: "mic")
@@ -430,9 +434,11 @@ struct YapVisualMomentDetailView: View {
         }
         .listStyle(.insetGrouped)
         .task(id: moment.imageFilename) {
-            image = await YapVisualImageLoader.shared.image(
+            let loaded = await YapVisualImageLoader.shared.image(
                 filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge
             )
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
         .confirmationDialog("Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button("Delete Photo", role: .destructive) {

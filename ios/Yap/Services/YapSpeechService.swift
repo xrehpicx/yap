@@ -14,6 +14,14 @@ enum ParakeetModelStatus: Equatable {
     case ready
     case failed(String)
 
+    /// Whether a view would show the two alike: a download is shown in whole percents.
+    func looksTheSame(as other: ParakeetModelStatus) -> Bool {
+        if case .downloading = self, case .downloading = other {
+            return label == other.label
+        }
+        return self == other
+    }
+
     var label: String {
         switch self {
         case .notDownloaded:

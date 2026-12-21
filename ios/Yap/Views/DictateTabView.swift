@@ -30,6 +30,7 @@ struct DictateContentView: View {
     @State private var openedDictationID: UUID?
     @State private var query = ""
     @FocusState private var searchFocused: Bool
+    @State private var historyMemo = YapMemo<HistorySearch, [YapDictationItem]>()
 
     var body: some View {
         List {
@@ -120,7 +121,7 @@ struct DictateContentView: View {
     /// Words are coming in, or the ones that came in are being cleaned up. A finished
     /// dictation is not repeated up here: it is the first row under Recent.
     private var isLive: Bool {
-        (isAppDictation || model.isPolishingDictation) && !model.livePartialText.isEmpty
+        (isAppDictation || model.isPolishingDictation) && model.hasLiveText
     }
 
     /// A row that sits straight on the canvas: no fill, no separator of the list's own.
@@ -185,13 +186,15 @@ struct DictateContentView: View {
                     // trade places, so there is no empty band waiting for the waveform.
                     ZStack {
                         if isAppDictation {
-                            YapWaveformView(
-                                level: model.audioLevel,
-                                isActive: true,
-                                barCount: 17,
-                                tint: YapEditorialPalette.ink,
-                                maxBarHeight: 22
-                            )
+                            YapObserving(model.levelMeter) { meter in
+                                YapWaveformView(
+                                    level: meter.level,
+                                    isActive: true,
+                                    barCount: 17,
+                                    tint: YapEditorialPalette.ink,
+                                    maxBarHeight: 22
+                                )
+                            }
                             .transition(.opacity)
                         } else {
                             Text("Tap or Hold to Dictate")
@@ -367,7 +370,7 @@ struct DictateContentView: View {
     private var liveRow: some View {
         canvasRow(bottom: 10) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(model.livePartialText)
+                YapObserving(model.liveText) { Text($0.text) }
                     .font(.yap(16, relativeTo: .body))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -392,12 +395,26 @@ struct DictateContentView: View {
 
     // MARK: - Recent
 
+    private struct HistorySearch: Equatable {
+        var history: [YapDictationItem]
+        var query: String
+    }
+
+    private struct RecentKey: Equatable {
+        var item: YapDictationItem
+        var hasRule: Bool
+    }
+
     /// The newest thirty, or every dictation the search matches.
     private var shownHistory: [YapDictationItem] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return Array(model.history.prefix(30)) }
-        return model.history.filter {
-            $0.formattedText.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        let search = HistorySearch(
+            history: model.history, query: query.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        guard !search.query.isEmpty else { return Array(search.history.prefix(30)) }
+        return historyMemo.value(for: search) {
+            search.history.filter {
+                $0.formattedText.range(of: search.query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
         }
     }
 
@@ -438,39 +455,42 @@ struct DictateContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
+            ForEach(shown) { item in
+                let hasRule = item.id != shown.first?.id
                 canvasRow {
                     Button {
                         openedDictationID = item.id
                     } label: {
-                        VStack(spacing: 0) {
-                            if index > 0 {
-                                YapHairline(faint: true)
-                            }
-                            HStack(alignment: .center, spacing: 10) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(item.formattedText)
-                                        .font(.yap(16, relativeTo: .body))
-                                        .foregroundStyle(YapEditorialPalette.ink)
-                                        .lineLimit(4)
-                                        .multilineTextAlignment(.leading)
-                                    HStack(spacing: 5) {
-                                        Image(systemName: item.source.symbolName)
-                                            .imageScale(.small)
-                                        Text(rowCaption(for: item))
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                    }
-                                    .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                        YapStable(RecentKey(item: item, hasRule: hasRule)) {
+                            VStack(spacing: 0) {
+                                if hasRule {
+                                    YapHairline(faint: true)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "chevron.right")
-                                    .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
-                                    .foregroundStyle(.quaternary)
-                                    .accessibilityHidden(true)
+                                HStack(alignment: .center, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(item.formattedText)
+                                            .font(.yap(16, relativeTo: .body))
+                                            .foregroundStyle(YapEditorialPalette.ink)
+                                            .lineLimit(4)
+                                            .multilineTextAlignment(.leading)
+                                        HStack(spacing: 5) {
+                                            Image(systemName: item.source.symbolName)
+                                                .imageScale(.small)
+                                            Text(rowCaption(for: item))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                        .font(.yap(12, relativeTo: .caption1).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    Image(systemName: "chevron.right")
+                                        .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
+                                        .foregroundStyle(.quaternary)
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(.vertical, 12)
                             }
-                            .padding(.vertical, 12)
                         }
                         .contentShape(Rectangle())
                     }

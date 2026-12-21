@@ -3,6 +3,13 @@ import SwiftUI
 struct YapRootView: View {
     @EnvironmentObject private var model: YapAppModel
     @State private var isShowingOnboarding = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// A tab stays alive once it has been looked at. What moves in it stands still while
+    /// another tab is showing, and everything does while Yap is in the background.
+    private func isHidden(_ tab: YapTab) -> Bool {
+        scenePhase == .background || model.selectedTab != tab
+    }
 
     var body: some View {
         // Four tabs, Ambient first: it is where Yap opens. Dictation is the second half of
@@ -10,6 +17,7 @@ struct YapRootView: View {
         // take the whole screen.
         TabView(selection: $model.selectedTab) {
             AmbientTabView()
+                .yapSuspendsMotion(isHidden(.ambient))
                 .tint(YapTheme.control)
                 .tabItem {
                     Label("Ambient", systemImage: "waveform")
@@ -17,6 +25,7 @@ struct YapRootView: View {
                 .tag(YapTab.ambient)
 
             MeetingsTabView()
+                .yapSuspendsMotion(isHidden(.meetings))
                 .tint(YapTheme.control)
                 .tabItem {
                     Label("Meetings", systemImage: "person.2.wave.2")
@@ -24,6 +33,7 @@ struct YapRootView: View {
                 .tag(YapTab.meetings)
 
             VibesTabView()
+                .yapSuspendsMotion(isHidden(.vibes))
                 .tint(YapTheme.control)
                 .tabItem {
                     Label("Vibes", systemImage: "sparkles")
@@ -31,12 +41,15 @@ struct YapRootView: View {
                 .tag(YapTab.vibes)
 
             SettingsTabView()
+                .yapSuspendsMotion(isHidden(.settings))
                 .tint(YapTheme.control)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape")
                 }
                 .tag(YapTab.settings)
         }
+        // Under a page that covers the screen.
+        .yapSuspendsMotion(model.quickDictate != nil || isShowingOnboarding)
         // What the Meetings and Ambient tabs list, built once for both.
         .environmentObject(model.library)
         // The tab bar is the one place the brand orange shows as a tint: it marks the

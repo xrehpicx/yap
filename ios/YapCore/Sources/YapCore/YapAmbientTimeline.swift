@@ -28,17 +28,19 @@ public enum YapTurnIntent: String, CaseIterable, Sendable {
 /// Reads a decision, something to do, or a question off a turn: from the tags Yap gave it,
 /// and from a short list of phrases for the turns it did not tag.
 public enum YapTurnIntentReader {
-    private static let actionPhrases = [
+    private static let actionPhrases = YapPhraseMatcher([
         "i will ", "i'll ", "i’ll ", "we need to ", "i need to ", "need to send", "next step", "action item",
         "follow up", "follow-up", "to-do", "todo", "remind me", "let me send", "let me check", "can you send",
         "could you send", "please send", "by monday", "by tuesday", "by wednesday", "by thursday", "by friday",
         "by tomorrow", "by end of", "by eod",
-    ]
-    private static let decisionPhrases = [
+    ])
+    private static let decisionPhrases = YapPhraseMatcher([
         "we decided", "decided to", "let's go with", "let’s go with", "we'll go with", "we’ll go with",
         "we're going with", "we’re going with", "agreed", "final decision", "let's lock", "let’s lock",
         "settled on", "signed off", "approved",
-    ]
+    ])
+    /// What `line` takes off the front, in lower case.
+    private static let notePrefixes = ["next step:", "action item:", "action:", "decision:", "todo:", "to-do:"]
 
     public static func intents(of turn: YapTranscriptTurn) -> Set<YapTurnIntent> {
         intents(text: turn.text, tags: turn.soundTags)
@@ -53,20 +55,19 @@ public enum YapTurnIntentReader {
         // A question is not also a promise: "Can you send it by Friday?" is still open.
         guard !found.contains(.question) else { return found }
         let lower = " " + trimmed.lowercased()
-        if !found.contains(.action), actionPhrases.contains(where: lower.contains) { found.insert(.action) }
-        if !found.contains(.decision), decisionPhrases.contains(where: lower.contains) { found.insert(.decision) }
+        if !found.contains(.action), actionPhrases.matches(lower) { found.insert(.action) }
+        if !found.contains(.decision), decisionPhrases.matches(lower) { found.insert(.decision) }
         return found
     }
 
     /// The first sentence of `text`, at most `limit` characters, with what makes it a note
     /// instead of a quote taken off the front ("Next step: ", "Action item - ").
     public static func line(_ text: String, limit: Int = 120) -> String {
-        var flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        for prefix in ["Next step:", "Action item:", "Action:", "Decision:", "Todo:", "To-do:"] {
-            if flat.lowercased().hasPrefix(prefix.lowercased()) {
-                flat = String(flat.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                break
-            }
+        // With room for the longest prefix that is taken off below.
+        var flat = YapOneLine.of(text, atLeast: limit + 16)
+        let lower = flat.lowercased()
+        if let prefix = notePrefixes.first(where: lower.hasPrefix) {
+            flat = String(flat.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         }
         if let first = flat.first, first.isLowercase {
             flat = first.uppercased() + flat.dropFirst()
@@ -190,6 +191,12 @@ public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .bookmark(let bookmark): return bookmark.timestamp
         case .quiet(let gap): return gap.end
         }
+    }
+
+    /// The photo's own id, for a photo.
+    public var visualID: UUID? {
+        if case .visual(let moment) = self { return moment.id }
+        return nil
     }
 
     public var isQuiet: Bool {

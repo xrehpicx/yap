@@ -31,15 +31,17 @@ struct QuickDictateView: View {
         switch model.quickDictate {
         case .listening, .none:
             VStack(spacing: 28) {
-                YapWaveformView(
-                    level: model.audioLevel,
-                    isActive: model.isDictating,
-                    barCount: 21,
-                    tint: YapTheme.textPrimary,
-                    maxBarHeight: 64,
-                    barWidth: 4,
-                    spacing: 5
-                )
+                YapObserving(model.levelMeter) { meter in
+                    YapWaveformView(
+                        level: meter.level,
+                        isActive: model.isDictating,
+                        barCount: 21,
+                        tint: YapTheme.textPrimary,
+                        maxBarHeight: 64,
+                        barWidth: 4,
+                        spacing: 5
+                    )
+                }
                 HStack(spacing: 8) {
                     Circle()
                         .fill(YapTheme.recording)
@@ -48,13 +50,15 @@ struct QuickDictateView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                Text(model.livePartialText.isEmpty ? listeningPrompt : model.livePartialText)
-                    .font(.title3)
-                    .foregroundStyle(model.livePartialText.isEmpty ? .secondary : .primary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-                    .frame(minHeight: 84, alignment: .top)
-                    .accessibilityIdentifier("quick_dictate_live_text")
+                YapObserving(model.liveText) { heard in
+                    Text(heard.text.isEmpty ? listeningPrompt : heard.text)
+                        .foregroundStyle(heard.text.isEmpty ? .secondary : .primary)
+                }
+                .font(.title3)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+                .frame(minHeight: 84, alignment: .top)
+                .accessibilityIdentifier("quick_dictate_live_text")
             }
 
         case .formatting:

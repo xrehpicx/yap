@@ -2350,21 +2350,22 @@ final class YapWidgetFoundationTests: XCTestCase {
         // A cover that was downloaded is copied; one that was read has its copy seen to.
         let download = block(in: cache, from: "private func download(_ id: String, fetch: Fetcher) async -> (UIImage?, Outcome) {")
         XCTAssertTrue(download.contains("mirrorForWidgets(data, id: id)"))
-        XCTAssertTrue(block(in: cache, from: "private func loadFromDisk(_ id: String) -> UIImage? {")
+        XCTAssertTrue(block(in: cache, from: "private func loadFromDisk(_ id: String, small: Bool) -> UIImage? {")
             .contains("refreshWidgetCopy(of: id, data: data)"))
         // Read from memory as much as from its file: a cover that stayed decoded had its
         // copy neither marked as used nor made again once it was gone.
-        let cached = block(in: cache, from: "func cachedImage(for id: String) -> UIImage? {")
-        let inMemory = block(in: cached, from: "if let image = memory.image(id) {")
+        let cached = block(in: cache, from: "func cachedImage(for id: String, small: Bool = false) -> UIImage? {")
+        let inMemory = block(in: cached, from: "if let image = memory.image(id, small: small) {")
         let seenTo = try XCTUnwrap(inMemory.range(of: "refreshWidgetCopy(of: id, decoded: image)"))
         let handedBack = try XCTUnwrap(inMemory.range(of: "return image"))
         XCTAssertLessThan(seenTo.lowerBound, handedBack.lowerBound)
-        XCTAssertTrue(cached.contains("return loadFromDisk(id)"))
+        XCTAssertTrue(cached.contains("return loadFromDisk(id, small: small)"))
         // Every way a cover is handed out goes through one of the two.
-        XCTAssertEqual(cache.components(separatedBy: "memory.image(id)").count - 1, 2)
-        XCTAssertTrue(block(in: cache, from: "nonisolated func memoryImage(for id: String) -> UIImage? {").contains("memory.image(id)"))
+        XCTAssertEqual(cache.components(separatedBy: "memory.image(id, small: small)").count - 1, 2)
+        XCTAssertTrue(block(in: cache, from: "nonisolated func memoryImage(for id: String, small: Bool = false) -> UIImage? {")
+            .contains("memory.image(id, small: small)"))
         XCTAssertTrue(download.contains("if let image = cachedImage(for: id) {\n                return (image, .notModified)"))
-        XCTAssertTrue(cache.contains("if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {"))
+        XCTAssertTrue(cache.contains("if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id, small: small) {"))
 
         // Before a copy is written, the ones the widgets draw are marked as used, so they
         // are never the ones that make room for it.

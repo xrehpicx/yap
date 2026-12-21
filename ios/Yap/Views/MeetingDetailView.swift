@@ -61,6 +61,39 @@ struct MeetingDetailView: View {
     /// The Speaker Separation pack is on this iPhone. Looked up when the page appears.
     @State private var hasSpeakerModel = false
 
+    /// What the page works out from the whole transcript. Every letter typed into the title,
+    /// the search or the notes draws the page again, and none of this changes with it.
+    private struct Derived {
+        var tints: [String: YapSpeakerTint]
+        var shares: [YapSpeakerTalkShare]
+        /// The brief and the transcript as one text, or whichever there is.
+        var shareText: String?
+        var bands: [YapMoodBand]
+    }
+
+    private struct TurnKey: Equatable {
+        var turn: YapTranscriptTurn
+        var tint: YapSpeakerTint
+        var stamp: String
+        var rail: MeetingTurnRow.Rail?
+        var isMarked: Bool
+        var canRename: Bool
+    }
+
+    @State private var derivedMemo = YapMemo<YapMeetingLibraryEntry, Derived>()
+    @State private var transcriptMemo = YapMemo<YapTranscriptPage.Key, YapTranscriptPage>()
+
+    private func derived(_ entry: YapMeetingLibraryEntry) -> Derived {
+        derivedMemo.value(for: entry) {
+            Derived(
+                tints: YapSpeakerPalette.tints(for: entry.speakers),
+                shares: YapMeetingSpeakers.shares(turns: entry.turns),
+                shareText: shareText(entry),
+                bands: bands(entry)
+            )
+        }
+    }
+
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
     }
@@ -96,7 +129,7 @@ struct MeetingDetailView: View {
     // MARK: - Page
 
     private func page(_ entry: YapMeetingLibraryEntry) -> some View {
-        let tints = YapSpeakerPalette.tints(for: entry.speakers)
+        let tints = derived(entry).tints
         let palette = coverPalette(entry)
         return ScrollViewReader { scroller in
             ScrollView {
@@ -205,8 +238,11 @@ struct MeetingDetailView: View {
             // was typed a moment ago.
             if !titleFocused { titleDraft = entry.title }
             if !notesLoaded { loadNotes(entry) }
-            hasSpeakerModel = YapMobileDiarizer.isNeuralInstalled
             library.prepareCover(for: entry.id)
+        }
+        .task {
+            // Three files are looked for: not while the page is on its way in.
+            hasSpeakerModel = await Task.detached { YapMobileDiarizer.isNeuralInstalled }.value
         }
         .onChange(of: entry.title) { _, title in
             if !titleFocused { titleDraft = title }
@@ -224,6 +260,8 @@ struct MeetingDetailView: View {
                 }
                 notesLoaded = false
                 notesDraft = ""
+                derivedMemo.clear()
+                transcriptMemo.clear()
                 // Nor does anything else that names a speaker or quotes one stay up.
                 speakerFilter = nil
                 renamingSpeaker = nil
@@ -411,7 +449,7 @@ struct MeetingDetailView: View {
     /// buttons, glass where iOS has it. What quotes the meeting is not offered while
     /// Privacy Lock is on.
     private func actions(_ entry: YapMeetingLibraryEntry) -> some View {
-        let shareable = shareText(entry)
+        let shareable = derived(entry).shareText
         return HStack(spacing: 10) {
             if !isPrivacyLocked {
                 Button {
@@ -561,7 +599,7 @@ struct MeetingDetailView: View {
                         Label("Copy Transcript", systemImage: "text.quote")
                     }
                 }
-                if let text = shareText(entry) {
+                if let text = derived(entry).shareText {
                     ShareLink(item: text)
                 }
             }
@@ -640,7 +678,7 @@ struct MeetingDetailView: View {
     private func speakersCard(
         _ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], palette: YapVibesPalette, scroller: ScrollViewProxy
     ) -> some View {
-        let shares = YapMeetingSpeakers.shares(turns: entry.turns)
+        let shares = derived(entry).shares
         let speaking = entry.vibes?.speakingSeconds ?? 0
         let listening = entry.vibes?.listeningSeconds ?? 0
         let isIdentifying = entry.uuid != nil && model.identifyingSpeakersMeetingID == entry.uuid
@@ -820,7 +858,7 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func deck(_ entry: YapMeetingLibraryEntry, palette: YapVibesPalette) -> some View {
-        let bands = bands(entry)
+        let bands = derived(entry).bands
         let sounds = entry.vibes?.sounds ?? []
         if !bands.isEmpty || !sounds.isEmpty {
             // A cover the Mac painted lends its colors to the ribbon; otherwise the moods
@@ -881,31 +919,18 @@ struct MeetingDetailView: View {
 
     // MARK: - Transcript
 
-    /// The turns on screen: everybody's, or one speaker's.
-    private func shownTurns(_ entry: YapMeetingLibraryEntry) -> [YapTranscriptTurn] {
-        guard let speakerFilter else { return entry.turns }
-        return entry.turns.filter { YapSpeakerPalette.normalized($0.speaker) == speakerFilter }
-    }
-
-    private func matches(_ turns: [YapTranscriptTurn]) -> [UUID] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return [] }
-        return turns.filter {
-            $0.text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-                || $0.speaker.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-        }.map(\.id)
-    }
-
     @ViewBuilder
     private func transcript(
         _ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], scroller: ScrollViewProxy
     ) -> some View {
         if entry.hasTranscript {
-            let turns = shownTurns(entry)
-            let found = matches(turns)
-            let marked = Set(model.bookmarks
-                .filter { $0.sessionId != nil && $0.sessionId == entry.uuid }
-                .compactMap { YapMeetingLibrary.turn(for: $0, in: entry.turns)?.id })
+            let key = YapTranscriptPage.Key(
+                turns: entry.turns, bookmarks: model.bookmarks, sessionID: entry.uuid,
+                speaker: speakerFilter, query: query
+            )
+            let page = transcriptMemo.value(for: key) { YapTranscriptPage(key) }
+            let turns = page.turns
+            let found = page.found
             let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
             let canRename = canRenameSpeakers(entry)
 
@@ -959,18 +984,24 @@ struct MeetingDetailView: View {
 
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(turns) { turn in
-                    MeetingTurnRow(
+                    let key = TurnKey(
                         turn: turn,
                         tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints),
                         stamp: YapEditorialFormat.clock(turn.timestamp.timeIntervalSince(start)),
-                        rail: rail(turn.id, found: found),
-                        isMarked: marked.contains(turn.id),
-                        onCopy: {
-                            model.copyToClipboard(turn.text)
-                            show("Copied")
-                        },
-                        onRenameSpeaker: canRename ? { beginRenaming(turn.speaker) } : nil
+                        rail: focusedTurn == turn.id ? .focused : (page.isMatch(turn.id) ? .match : nil),
+                        isMarked: page.marked.contains(turn.id),
+                        canRename: canRename
                     )
+                    YapStable(key) {
+                        MeetingTurnRow(
+                            turn: turn, tint: key.tint, stamp: key.stamp, rail: key.rail, isMarked: key.isMarked,
+                            onCopy: {
+                                model.copyToClipboard(turn.text)
+                                show("Copied")
+                            },
+                            onRenameSpeaker: key.canRename ? { beginRenaming(turn.speaker) } : nil
+                        )
+                    }
                     .id(turn.id)
                 }
             }
@@ -1069,11 +1100,6 @@ struct MeetingDetailView: View {
         .accessibilityLabel("Filter by Speaker")
         .accessibilityValue(entry.speakers.first { YapSpeakerPalette.normalized($0) == speakerFilter } ?? "All Speakers")
         .accessibilityIdentifier("meeting_transcript_filter")
-    }
-
-    private func rail(_ id: UUID, found: [UUID]) -> MeetingTurnRow.Rail? {
-        if focusedTurn == id { return .focused }
-        return found.contains(id) ? .match : nil
     }
 
     private func step(_ by: Int, in found: [UUID], scroller: ScrollViewProxy) {

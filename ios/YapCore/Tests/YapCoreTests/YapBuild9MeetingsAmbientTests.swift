@@ -885,7 +885,10 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         XCTAssertFalse(notes.contains("TextEditor"))
         XCTAssertEqual(live.components(separatedBy: "TextEditor(").count - 1, 1)
         XCTAssertTrue(block(in: live, from: "private var notesEditor: some View {").contains("TextEditor(text: $notesDraft.text)"))
-        let transcript = block(in: live, from: "private func transcript(_ turns: [YapTranscriptTurn], start: Date) -> some View {")
+        let transcript = block(
+            in: live,
+            from: "_ turns: [YapTranscriptTurn], tints: [String: YapSpeakerTint], start: Date\n    ) -> some View {"
+        )
         XCTAssertTrue(transcript.contains("if isPrivacyLocked {\n            lockedPlaceholder("))
         XCTAssertTrue(live.contains("Text(\"Hidden by Privacy Lock\")"))
 

@@ -43,9 +43,6 @@ struct RemoteMacSessionBanner: View {
     /// "Show Live Activity".
     var onShowLiveActivity: (() -> Void)?
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPulsing = false
-
     private var isPaused: Bool {
         session.status.isPaused
     }
@@ -67,18 +64,7 @@ struct RemoteMacSessionBanner: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(session.isMeeting ? YapTheme.recording : YapTheme.accent)
-                .frame(width: 8, height: 8)
-                .opacity(isPaused ? 0.35 : (isPulsing ? 0.35 : 1))
-                .animation(
-                    isPaused || reduceMotion
-                        ? nil
-                        : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
-                    value: isPulsing
-                )
-                .onAppear { isPulsing = true }
-                .accessibilityHidden(true)
+            YapPulsingDot(color: session.isMeeting ? YapTheme.recording : YapTheme.accent, isActive: !isPaused)
 
             Image(systemName: session.resolvedIconSymbolName)
                 .foregroundStyle(.secondary)
@@ -100,8 +86,8 @@ struct RemoteMacSessionBanner: View {
 
             HStack(spacing: 4) {
                 // Ticks once a second, and not at all while the Mac is paused.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(YapElapsedFormat.clock(session.elapsed(at: context.date)))
+                YapTicker(isRunning: !isPaused) { now in
+                    Text(YapElapsedFormat.clock(session.elapsed(at: now)))
                         .monospacedDigit()
                 }
                 if let transport {
