@@ -335,7 +335,7 @@ enum MeetingTitleGenerator {
         messages.append(contentsOf: fewShotMessages)
         messages.append(["role": "user", "content": excerpt])
 
-        let raw = await SpeechRewriter.shared.complete(
+        let raw = await SpeechRewriter.shared.completeInBackground(
             messages: messages,
             maxTokens: 24,
             temperature: 0.1,

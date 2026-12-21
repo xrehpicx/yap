@@ -1479,6 +1479,9 @@ final class AppStore: ObservableObject {
                     let end = min(segmentsToScan.count, start + MoodScanScheduler.turnsPerChunk)
                     let chunk = Array(segmentsToScan[start..<end])
                     let analyzer = decision == .neuralEngine ? MeetingEmotionAnalyzer.shared : MeetingEmotionAnalyzer.offANE
+                    // One copy of SenseVoice at a time: drop the other the moment the scan switches.
+                    let idle = decision == .neuralEngine ? MeetingEmotionAnalyzer.offANE : MeetingEmotionAnalyzer.shared
+                    await idle.evictNow()
                     annotated += await analyzer.annotate(
                         segments: chunk, mic: mic, sys: sys, audioStartOffset: audioOffset)
                     start = end

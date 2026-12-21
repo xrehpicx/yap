@@ -502,6 +502,8 @@ final class MeetingSpeakerCollapseMigrationRunner: @unchecked Sendable {
 
                 do {
                     try proc.run()
+                    let hold = DictationPriority.shared.hold(proc)
+                    defer { DictationPriority.shared.release(hold) }
                     _ = outPipe.fileHandleForReading.readDataToEndOfFile()
                     proc.waitUntilExit()
                     errPipe.fileHandleForReading.readabilityHandler = nil

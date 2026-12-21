@@ -244,6 +244,29 @@ actor SpeechRewriter {
         nextRetryAfter = ok ? nil : Date().addingTimeInterval(Self.failureCooldownSeconds)
     }
 
+    /// Work nobody is waiting at a cursor for: titles, briefs, open loops, covers, catch-ups.
+    static let backgroundPriority = "background"
+
+    /// `complete` for background work. It never shares the GPU with a hold-to-talk take: it waits
+    /// for the take to end, and one that starts midway cancels the request (the engine stops at its
+    /// next token) and it is asked again afterwards. `maxDeferSeconds` bounds the wait for callers
+    /// with somebody watching; nil waits as long as it takes.
+    nonisolated func completeInBackground(
+        messages: [[String: String]],
+        maxTokens: Int,
+        temperature: Double = 0.0,
+        timeoutSeconds: Double = 3.0,
+        requestGroup: String? = nil,
+        maxDeferSeconds: Double? = nil,
+        dictation: DictationPriority = .shared
+    ) async -> String? {
+        await dictation.runWhenIdle(maxWait: maxDeferSeconds) {
+            await self.complete(
+                messages: messages, maxTokens: maxTokens, temperature: temperature,
+                timeoutSeconds: timeoutSeconds, priority: Self.backgroundPriority, requestGroup: requestGroup)
+        }
+    }
+
     /// Non-streaming chat completion against the shared loopback engine.
     /// Returns `nil` if the engine is not ready, errors, or times out.
     func complete(
@@ -420,13 +443,13 @@ actor SpeechRewriter {
             guard allowColdStart, Self.isModelCachedOnDisk else { return nil }
             guard await ensureReady(maxWaitSeconds: min(timeoutSeconds, 4.0)) else { return nil }
         }
-        return await complete(
+        return await completeInBackground(
             messages: messages,
             maxTokens: maxTokens,
             temperature: temperature,
             timeoutSeconds: timeoutSeconds,
-            priority: "background",
-            requestGroup: "cover-art-director"
+            requestGroup: "cover-art-director",
+            maxDeferSeconds: 30
         )
     }
 
@@ -449,7 +472,7 @@ actor SpeechRewriter {
             guard allowStartingEngine, await ensureReady(maxWaitSeconds: 20) else { return nil }
         }
         let messages = Self.openLoopMessages(rawClause: clause, contextTurns: contextTurns, sessionTitle: sessionTitle)
-        guard let raw = await complete(
+        guard let raw = await completeInBackground(
             messages: messages, maxTokens: Self.openLoopMaxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds)
         else { return nil }
         return Self.sanitizeOpenLoop(raw)
@@ -527,12 +550,11 @@ actor SpeechRewriter {
         }
         let messages = Self.openLoopCompletionMessages(
             loopText: cleanLoop, withSpeaker: withSpeaker, sessionTitle: sessionTitle, excerptTurns: excerptTurns)
-        guard let raw = await complete(
+        guard let raw = await completeInBackground(
             messages: messages,
             maxTokens: Self.openLoopCompletionMaxTokens,
             temperature: 0.0,
-            timeoutSeconds: timeoutSeconds,
-            priority: "background"
+            timeoutSeconds: timeoutSeconds
         ) else { return nil }
         return Self.parseOpenLoopCompletionVerdict(raw)
     }

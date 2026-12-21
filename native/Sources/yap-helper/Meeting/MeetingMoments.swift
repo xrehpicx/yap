@@ -519,11 +519,13 @@ enum MeetingMomentSummarizer {
         if let userNote, !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             user += "\n\nThe listener noted: \(userNote)"
         }
-        let raw = await SpeechRewriter.shared.complete(
+        let raw = await SpeechRewriter.shared.completeInBackground(
             messages: [["role": "system", "content": systemPrompt], ["role": "user", "content": user]],
             maxTokens: 64,
             temperature: 0.1,
-            timeoutSeconds: timeoutSeconds)
+            timeoutSeconds: timeoutSeconds,
+            // A finished meeting's summary is permanent and worth waiting for; a live draft is not.
+            maxDeferSeconds: startServerIfNeeded ? 120 : 10)
         return raw.flatMap(sanitize)
     }
 

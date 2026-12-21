@@ -629,50 +629,53 @@ enum MeetingRetentionManager {
         else { return 0 }
 
         struct Candidate {
-            let id: String
             let dir: URL
             let createdDate: Date
-            let isProtected: Bool
             let audioBytes: Int64
-            let textBytes: Int64
         }
 
-        let iso = ISO8601DateFormatter()
-        var candidates: [Candidate] = []
+        var measured: [(dir: URL, audioBytes: Int64)] = []
         var totalBytes: Int64 = 0
-
         for dir in dirs {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-            let id = dir.lastPathComponent
             let (audio, text) = measureSessionBytes(in: dir)
             totalBytes += audio + text
+            if audio > 0 { measured.append((dir, audio)) }
+        }
 
+        let ageCutoff: Date? = maxAudioAgeDays.flatMap { days in
+            days > 0 ? now.addingTimeInterval(-Double(days) * 86_400) : nil
+        }
+        // This runs after every Ambient commit, and almost always there is nothing to evict.
+        guard ageCutoff != nil || (budgetBytes > 0 && totalBytes > budgetBytes) else { return 0 }
+
+        // Order by the small `summary.json`; a transcript (often megabytes) is only decoded for a
+        // session about to lose its audio.
+        let iso = ISO8601DateFormatter()
+        var candidates: [Candidate] = []
+        for (dir, audio) in measured {
             // Never touch live, locked, or unfinalized sessions.
-            if id == activeSessionId || MeetingStore.isSessionLocked(dir) { continue }
-            guard let doc = MeetingStore.loadTranscript(in: dir), doc.status == .completed else { continue }
-            guard audio > 0 else { continue }
-
-            let created = iso.date(from: doc.createdAt) ?? Date.distantPast
-            // Saved (pinned) sessions and any session holding a saved moment / bookmarked turn
-            // keep their whole audio.
-            let isProtected = doc.isPinned || !MeetingStore.loadMoments(in: dir).isEmpty
+            if dir.lastPathComponent == activeSessionId || MeetingStore.isSessionLocked(dir) { continue }
+            guard let createdAt = MeetingStore.loadSummary(in: dir)?.createdAt
+                    ?? MeetingStore.loadTranscript(in: dir)?.createdAt
+            else { continue }
             candidates.append(Candidate(
-                id: id, dir: dir, createdDate: created, isProtected: isProtected,
-                audioBytes: audio, textBytes: text))
+                dir: dir, createdDate: iso.date(from: createdAt) ?? Date.distantPast, audioBytes: audio))
         }
 
         // Oldest first for LRU audio eviction.
         candidates.sort { $0.createdDate < $1.createdDate }
 
-        let ageCutoff: Date? = maxAudioAgeDays.flatMap { days in
-            days > 0 ? now.addingTimeInterval(-Double(days) * 86_400) : nil
-        }
-
         var evicted = 0
-        for c in candidates where !c.isProtected {
+        for c in candidates {
             let overBudget = budgetBytes > 0 && totalBytes > budgetBytes
             let expired = ageCutoff.map { c.createdDate < $0 } ?? false
             guard overBudget || expired else { continue }
+            // Saved (pinned) sessions and any session holding a saved moment / bookmarked turn
+            // keep their whole audio.
+            guard let doc = MeetingStore.loadTranscript(in: c.dir), doc.status == .completed,
+                  !doc.isPinned, MeetingStore.loadMoments(in: c.dir).isEmpty
+            else { continue }
 
             // Preserve waveform.json before removing audio so the visual timeline remains intact.
             if WaveformCache.load(in: c.dir) == nil {

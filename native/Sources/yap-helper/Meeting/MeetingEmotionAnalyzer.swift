@@ -387,8 +387,9 @@ actor DictationSpeakerVerifier {
 /// Picks how (and whether) the background "Reading the room" mood scan runs right now.
 /// - Yield while FLUX album art or an Ambient slice finalization holds the GPU / worker: the
 ///   off-ANE encoder sharing the GPU with them ran ~28× slower (56–137 s stalls).
+/// - Yield during a hold-to-talk take: even the CPU encoder competes with it for cores.
 /// - Idle Mac (no dictation, no live meeting): the Neural Engine instance (~0.05 s/turn).
-/// - Dictating / recording: the `.cpuOnly` off-ANE instance, so the ANE stays free for hold-to-talk
+/// - Recording a meeting: the `.cpuOnly` off-ANE instance, so the ANE stays free for hold-to-talk
 ///   and the main process never allocates Metal/MPSGraph `IOAccelerator` heaps.
 enum MoodScanScheduler {
     enum Decision: Equatable, Sendable {
@@ -397,8 +398,10 @@ enum MoodScanScheduler {
         case offANE
     }
 
-    static func decide(imageGenerating: Bool, ambientFinalizing: Bool, recordingOrDictating: Bool) -> Decision {
-        if imageGenerating || ambientFinalizing { return .yield }
+    static func decide(
+        imageGenerating: Bool, ambientFinalizing: Bool, recordingOrDictating: Bool, takeInFlight: Bool = false
+    ) -> Decision {
+        if imageGenerating || ambientFinalizing || takeInFlight { return .yield }
         return recordingOrDictating ? .offANE : .neuralEngine
     }
 
@@ -407,7 +410,8 @@ enum MoodScanScheduler {
         decide(
             imageGenerating: LocalImageGenerator.isGeneratingNow,
             ambientFinalizing: AmbientRecordingController.isFinalizingSliceNow,
-            recordingOrDictating: LocalImageGenerator.isRecordingOrDictating())
+            recordingOrDictating: LocalImageGenerator.isRecordingOrDictating(),
+            takeInFlight: DictationPriority.shared.isActive)
     }
 
     /// Turns per SenseVoice call, so the scan re-decides (and leaves the ANE) within ~1 s of

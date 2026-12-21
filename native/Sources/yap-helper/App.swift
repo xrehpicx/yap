@@ -171,6 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var pendingTargetPID: pid_t?
     private var phase = Phase.idle {
         didSet {
+            // First, so background model work gives way before anything below runs.
+            DictationPriority.shared.setActive(!phase.isIdle)
             if !phase.isIdle && oldValue.isIdle {
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
                 // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
@@ -257,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        IdleModelReclaimer.shared.start()
         DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()
@@ -3653,6 +3656,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let engine = hookEngine
             let analyzedApp = sendBundleID
             Task.detached(priority: .utility) { [weak self] in
+                // Mood and Voice ID load two models; back-to-back takes come first.
+                await DictationPriority.shared.waitUntilIdle(maxWait: 120)
                 let samples = preResampled ?? rawSegs.map { Recorder.resample($0) } ?? []
                 guard !samples.isEmpty else { return }
                 let moodTag = hasSenseVoice ? await MeetingEmotionAnalyzer.shared.classifyClip(samples) : nil

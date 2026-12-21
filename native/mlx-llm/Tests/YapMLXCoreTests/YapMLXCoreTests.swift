@@ -383,6 +383,32 @@ final class PromptLookupDrafterTests: XCTestCase {
         XCTAssertEqual(r.requestSeq, 3)
     }
 
+    /// "background" used to parse as `.normal`, which put titles and briefs ahead of the
+    /// speculative polish of a take in progress.
+    func testBackgroundRequestsRunAfterEverythingDictationAsksFor() async throws {
+        XCTAssertEqual(RequestPriority(rawLabel: "background"), .background)
+        XCTAssertEqual(RequestPriority(rawLabel: "low"), .speculative)
+        XCTAssertEqual(RequestPriority(rawLabel: nil), .normal)
+        XCTAssertLessThan(RequestPriority.background, .speculative)
+
+        let sched = GPUScheduler()
+        let running = try await sched.acquire(priority: .normal)
+        let order = OrderLog()
+        var tasks: [Task<Void, Error>] = []
+        for priority in [RequestPriority.background, .speculative, .normal, .final] {
+            tasks.append(Task {
+                let lease = try await sched.acquire(priority: priority)
+                await order.add("\(priority)")
+                await sched.release(lease)
+            })
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        await sched.release(running)
+        for task in tasks { try await task.value }
+        let entries = await order.entries
+        XCTAssertEqual(entries, ["final", "normal", "speculative", "background"])
+    }
+
     func testGPUSchedulerPriorityAndSuperseding() async throws {
         let sched = GPUScheduler()
         let first = try await sched.acquire(priority: .speculative, group: "t1", seq: 1)

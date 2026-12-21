@@ -154,7 +154,8 @@ enum VibePersonaGenerator {
             ready = await rewriter.ensureReady(maxWaitSeconds: 20)
         }
         guard ready else { return nil }
-        return await rewriter.complete(messages: messages, maxTokens: 90, temperature: 0.8, timeoutSeconds: 10)
+        return await rewriter.completeInBackground(
+            messages: messages, maxTokens: 90, temperature: 0.8, timeoutSeconds: 10, maxDeferSeconds: 60)
     }
 
     // MARK: Prompt

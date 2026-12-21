@@ -369,12 +369,19 @@ final class MeetingIPCServer: @unchecked Sendable {
 /// Neural Engine (`.cpuAndGPU` / `.cpuOnly`), keeping zero preview model memory in the menu bar
 /// daemon and freeing 100% of preview RAM immediately on `stop()`.
 final class MeetingPreviewWorkerClient: @unchecked Sendable {
+    /// Guards the state below. Held only for moments, never across worker I/O: `setSuspended`
+    /// takes it on the hotkey path, and a caption pass can take over a second.
     private let lock = NSLock()
+    /// Serializes requests: the worker answers one line per request, in order.
+    private let requestLock = NSLock()
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var stderrHandle: FileHandle?
+    /// Bumped on every termination so a request that outlived its worker leaves the next one alone.
+    private var generation = 0
     private var isClosed = false
+    /// A take is in flight. Outlives the process, so one launched mid-take starts out stopped.
     private var isSuspended = false
     private var sessionInitialized = false
     /// Test seam: overrides the worker executable/arguments (production launches
@@ -396,18 +403,14 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     func setSuspended(_ suspend: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        guard let proc = process, proc.isRunning else {
-            isSuspended = false
-            return
-        }
         guard isSuspended != suspend else { return }
-        let sig: Int32 = suspend ? SIGSTOP : SIGCONT
-        _ = kill(proc.processIdentifier, sig)
         isSuspended = suspend
+        guard let proc = process, proc.isRunning else { return }
+        _ = kill(proc.processIdentifier, suspend ? SIGSTOP : SIGCONT)
     }
 
     func ingestDiarizedAudio(
-        channel: MeetingChannel,
+        channel audioChannel: MeetingChannel,
         samples16k: [Float],
         startSeconds: Double,
         systemSamplesForBleed: [Float]? = nil
@@ -436,17 +439,12 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         }
         defer { if let bleedWav { try? FileManager.default.removeItem(at: bleedWav) } }
 
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed, !isSuspended else { return nil }
-
-        if process == nil || process?.isRunning == false {
-            guard launchLocked() else { return nil }
-            sessionInitialized = false
-        }
-        if !sessionInitialized {
-            guard sendInitLocked() else { return nil }
-            sessionInitialized = true
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        guard let channel = openChannel() else { return nil }
+        if channel.needsInit {
+            guard sendInit(over: channel) else { return nil }
+            markInitialized(channel)
         }
 
         struct AudioReq: Encodable {
@@ -464,12 +462,12 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         }
         let req = AudioReq(
             op: "audio",
-            channel: channel.rawValue,
+            channel: audioChannel.rawValue,
             wavPath: tmpWav.path,
             startSeconds: startSeconds,
             bleedWavPath: bleedWav?.path
         )
-        guard let lineData = sendJSONLocked(req),
+        guard let lineData = send(req, over: channel),
               let resp = try? JSONDecoder().decode(StreamResp.self, from: lineData),
               resp.ok
         else { return nil }
@@ -494,18 +492,13 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
             return nil
         }
 
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed, !isSuspended else { return nil }
-
-        if process == nil || process?.isRunning == false {
-            guard launchLocked() else { return nil }
-            sessionInitialized = false
-        }
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        guard let channel = openChannel() else { return nil }
 
         struct PreviewReq: Encodable { let wavPath: String }
         struct PreviewResp: Decodable { let text: String? }
-        guard let lineData = sendJSONLocked(PreviewReq(wavPath: tmpWav.path)),
+        guard let lineData = send(PreviewReq(wavPath: tmpWav.path), over: channel),
               let resp = try? JSONDecoder().decode(PreviewResp.self, from: lineData)
         else { return nil }
         return resp.text?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -538,48 +531,90 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         return stderrHandle
     }
 
-    private func sendInitLocked() -> Bool {
+    /// One running worker, as a request sees it.
+    private struct Channel {
+        let generation: Int
+        let stdin: FileHandle
+        let stdout: FileHandle
+        let needsInit: Bool
+        let captureMode: MeetingCaptureMode
+        let localDisplayName: String
+    }
+
+    /// The running worker, launched when needed. Nil once stopped, and during a take.
+    private func openChannel() -> Channel? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, !isSuspended else { return nil }
+        if process == nil || process?.isRunning == false {
+            if process != nil { terminateLocked() }
+            guard launchLocked() else { return nil }
+            sessionInitialized = false
+        }
+        guard let stdinHandle, let stdoutHandle else { return nil }
+        return Channel(
+            generation: generation, stdin: stdinHandle, stdout: stdoutHandle, needsInit: !sessionInitialized,
+            captureMode: sessionCaptureMode, localDisplayName: sessionLocalDisplayName)
+    }
+
+    /// The worker now knows the session it was opened for, unless that changed meanwhile.
+    private func markInitialized(_ channel: Channel) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == channel.generation, sessionCaptureMode == channel.captureMode,
+              sessionLocalDisplayName == channel.localDisplayName
+        else { return }
+        sessionInitialized = true
+    }
+
+    private func sendInit(over channel: Channel) -> Bool {
         struct InitReq: Encodable {
             let op: String
             let captureMode: String
             let localDisplayName: String
         }
         struct InitResp: Decodable { let ok: Bool }
-        guard let data = sendJSONLocked(InitReq(
+        guard let data = send(InitReq(
             op: "init",
-            captureMode: sessionCaptureMode.rawValue,
-            localDisplayName: sessionLocalDisplayName
-        )),
+            captureMode: channel.captureMode.rawValue,
+            localDisplayName: channel.localDisplayName
+        ), over: channel),
               let resp = try? JSONDecoder().decode(InitResp.self, from: data)
         else { return false }
         return resp.ok
     }
 
-    private func sendJSONLocked<T: Encodable>(_ payload: T) -> Data? {
-        guard let stdinHandle, let stdoutHandle else { return nil }
+    /// Caller holds `requestLock`, not `lock`.
+    private func send<T: Encodable>(_ payload: T, over channel: Channel) -> Data? {
         guard var line = try? JSONEncoder().encode(payload) else { return nil }
         line.append(0x0A)
-        do {
-            try stdinHandle.write(contentsOf: line)
-        } catch {
-            terminateLocked()
+        guard (try? channel.stdin.write(contentsOf: line)) != nil,
+              let reply = Self.readLine(from: channel.stdout.fileDescriptor)
+        else {
+            lock.lock()
+            if generation == channel.generation { terminateLocked() }
+            lock.unlock()
             return nil
         }
-        var lineData = Data()
+        return reply
+    }
+
+    /// One newline-terminated reply, or nil on EOF, a read error, or an oversized line. Reads in
+    /// blocks: the worker writes nothing between replies, so no byte of a later one is consumed.
+    static func readLine(from fd: Int32, limit: Int = 2_097_152) -> Data? {
+        var line = Data()
+        var block = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
-            let byte = (try? stdoutHandle.read(upToCount: 1)) ?? Data()
-            if byte.isEmpty {
-                terminateLocked()
-                return nil
+            let n = read(fd, &block, block.count)
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { return nil }
+            if let end = block[..<n].firstIndex(of: 0x0A) {
+                line.append(contentsOf: block[..<end])
+                return line
             }
-            if byte[0] == 0x0A { break }
-            lineData.append(byte)
-            if lineData.count > 2_097_152 {
-                terminateLocked()
-                return nil
-            }
+            line.append(contentsOf: block[..<n])
+            if line.count > limit { return nil }
         }
-        return lineData
     }
 
     private func launchLocked() -> Bool {
@@ -608,7 +643,7 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
             self.stdinHandle = inPipe.fileHandleForWriting
             self.stdoutHandle = outPipe.fileHandleForReading
             self.stderrHandle = errPipe.fileHandleForReading
-            self.isSuspended = false
+            if isSuspended { _ = kill(proc.processIdentifier, SIGSTOP) }
             return true
         } catch {
             PipeDrain.detach(errPipe.fileHandleForReading)
@@ -618,7 +653,8 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     }
 
     private func terminateLocked() {
-        try? stdinHandle?.close()
+        generation += 1
+        // Not closed here: a request may be writing to it. The pipe closes with its last user.
         stdinHandle = nil
         PipeDrain.detach(stdoutHandle)
         stdoutHandle = nil
@@ -631,7 +667,6 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
             if proc.isRunning { proc.terminate() }
             process = nil
         }
-        isSuspended = false
         sessionInitialized = false
     }
 }
@@ -1372,6 +1407,8 @@ final class MeetingController: @unchecked Sendable {
         }
         collabManager?.shutdown()
         finalizationQueue.removeAll()
+        // Quitting mid-take: a stopped child would never act on SIGTERM and would outlive Yap.
+        DictationPriority.shared.continueHeldProcesses()
         if let proc = activeFinalizeProcess, proc.isRunning {
             proc.terminate()
         }
@@ -1628,6 +1665,9 @@ final class MeetingController: @unchecked Sendable {
             }
             do {
                 try proc.run()
+                // Diarization and ASR use the Neural Engine for minutes; a take pauses them.
+                let hold = DictationPriority.shared.hold(proc)
+                defer { DictationPriority.shared.release(hold) }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5, execute: peakProbe)
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()

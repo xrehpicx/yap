@@ -311,6 +311,11 @@ final class LiveASRCommitTracker {
         firstTentativeWallSeconds = nil
     }
 
+    /// Moves the frontier past audio known to be silent, as a decode that found no words would.
+    func skipSilence(to endSample: Int64) {
+        commitFrontierSample = max(commitFrontierSample, endSample)
+    }
+
     var commitFrontierSeconds: Double {
         Double(commitFrontierSample) / Double(config.sampleRate)
     }
@@ -1170,6 +1175,29 @@ final class LiveSegmentStabilizer {
 /// Runs real-time diarized transcription + Voice ID inside the isolated `yap-helper meeting-preview`
 /// child process (0% ANE: Nemotron3 `.fast` on `.cpuOnly`, WeSpeaker on `.cpuOnly`, FluidMini/Pro
 /// ASR on `.cpuAndGPU` or `.cpuOnly`).
+/// Skips live ASR on a channel that has gone quiet. The first pass after `flushSeconds` of silence
+/// commits everything said so far; until sound returns, another pass can only decode more silence.
+struct LiveSilenceGate {
+    /// Below this a 20 ms frame is silence. Lower than the speech thresholds on purpose, so
+    /// anything that might be quiet speech is still decoded.
+    static let silenceRMS: Float = 0.0035
+
+    private(set) var flushed = false
+
+    mutating func reset() { flushed = false }
+
+    /// Whether to decode now that `chunk` has arrived and the audio ends in `trailingSilence` seconds of quiet.
+    mutating func shouldDecode(chunk: [Float], trailingSilence: Double, flushSeconds: Double) -> Bool {
+        if MeetingASRRunner.hasSpeechEnergy(chunk, thresholdRMS: Self.silenceRMS) {
+            flushed = false
+            return true
+        }
+        if flushed { return false }
+        flushed = trailingSilence >= flushSeconds
+        return true
+    }
+}
+
 final class LiveMeetingPreviewEngine {
     struct Configuration: Sendable {
         var captureMode: MeetingCaptureMode = .dualChannel
@@ -1213,6 +1241,8 @@ final class LiveMeetingPreviewEngine {
 
     private let diarizedASRTracker = LiveASRCommitTracker()
     private let micASRTracker = LiveASRCommitTracker()
+    private var diarizedSilenceGate = LiveSilenceGate()
+    private var micSilenceGate = LiveSilenceGate()
     /// Words committed by ASR that are waiting for the diarizer frontier (`word.end + 0.08 s`).
     private var pendingAttributionWords: [MeetingWord] = []
     private var lastSpeechSeconds: Double = 0
@@ -1323,6 +1353,8 @@ final class LiveMeetingPreviewEngine {
         probOriginSeconds = nil
         diarizedASRTracker.reset()
         micASRTracker.reset()
+        diarizedSilenceGate.reset()
+        micSilenceGate.reset()
         pendingAttributionWords.removeAll()
         lastSpeechSeconds = 0
     }
@@ -1371,7 +1403,14 @@ final class LiveMeetingPreviewEngine {
             let trailingSil = trailingSilenceSeconds(in: micAudioRing)
 
             let endSample = micAudioStartSample + Int64(micAudioRing.count)
+            let shouldDecode = micSilenceGate.shouldDecode(
+                chunk: cleanedMic, trailingSilence: trailingSil,
+                flushSeconds: micASRTracker.config.finalFlushSilenceSeconds)
             if !hasLocalSpeech && trailingSil < micASRTracker.config.finalFlushSilenceSeconds {
+                return reply
+            }
+            guard shouldDecode else {
+                micASRTracker.skipSilence(to: endSample)
                 return reply
             }
 
@@ -1472,7 +1511,16 @@ final class LiveMeetingPreviewEngine {
         let endSample = diarizedAudioStartSample + Int64(diarizedAudioRing.count)
         var tentativeWords: [MeetingWord] = []
 
-        if chunkHasEnergy || !pendingAttributionWords.isEmpty || trailingSil >= diarizedASRTracker.config.finalFlushSilenceSeconds {
+        // Nothing tentative is left once the gate closes, and words still waiting for the diarizer
+        // are attributed below whether or not this pass decodes.
+        let shouldDecode = diarizedSilenceGate.shouldDecode(
+            chunk: procAudio, trailingSilence: trailingSil,
+            flushSeconds: diarizedASRTracker.config.finalFlushSilenceSeconds)
+        if !shouldDecode {
+            diarizedASRTracker.skipSilence(to: endSample)
+        } else if chunkHasEnergy || !pendingAttributionWords.isEmpty
+            || trailingSil >= diarizedASRTracker.config.finalFlushSilenceSeconds
+        {
             let tASR = CFAbsoluteTimeGetCurrent()
             let (winStart, winEnd) = diarizedASRTracker.decodeWindowRange(
                 currentEndSample: endSample, utteranceFloorSample: diarizedAudioStartSample)

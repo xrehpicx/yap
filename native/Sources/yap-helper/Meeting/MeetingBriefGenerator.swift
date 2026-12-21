@@ -365,9 +365,9 @@ enum MeetingBriefGenerator {
                 doc: doc, notes: notes, maxChars: maxExcerptChars)
         else { return nil }
         guard await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
-        let raw = await SpeechRewriter.shared.complete(
+        let raw = await SpeechRewriter.shared.completeInBackground(
             messages: messages(excerpt: excerpt), maxTokens: 420, temperature: 0.1,
-            timeoutSeconds: timeoutSeconds, priority: "background", requestGroup: "meeting-brief")
+            timeoutSeconds: timeoutSeconds, requestGroup: "meeting-brief")
         await MeetingTitleServerLease.shared.release()
         return raw.flatMap(parse)
     }

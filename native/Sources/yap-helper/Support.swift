@@ -992,28 +992,82 @@ enum History {
         DictationAudioStore.remove(file: clip, historyURL: url)
     }
 
+    /// How far from the end of the file `rewriteRecentLine` looks before reading all of it.
+    private static let recentTailBytes = 256 * 1024
+
+    /// Replaces the newest line `transform` accepts. A take's own line is nearly always among the
+    /// last few, so only the end of the file is read, and an APFS clone with that end rewritten
+    /// takes the file's place: still one atomic rename, without copying years of history while a
+    /// paste waits on `ioQueue`. Caller is on `ioQueue`.
+    private static func rewriteRecentLine(in url: URL, _ transform: (Data) -> Data?) {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 0 else { return }
+        for limit in [UInt64(recentTailBytes), size] {
+            let start = size > limit ? size - limit : 0
+            guard (try? handle.seek(toOffset: start)) != nil, let tail = try? handle.readToEnd() else { return }
+            var end = tail.endIndex
+            while end > tail.startIndex {
+                if tail[end - 1] == 0x0A { end -= 1; continue }
+                let previous = tail[..<end].lastIndex(of: 0x0A)
+                // Without a newline before it this line may have begun earlier in the file.
+                if previous == nil, start > 0 { break }
+                let lineStart = previous.map { $0 + 1 } ?? tail.startIndex
+                if let replacement = transform(Data(tail[lineStart..<end])) {
+                    let rest = Data(tail[end...])
+                    replaceEnd(
+                        of: url, from: start + UInt64(lineStart - tail.startIndex),
+                        with: replacement + (rest.isEmpty ? Data([0x0A]) : rest))
+                    return
+                }
+                end = lineStart
+            }
+            if start == 0 { return }
+        }
+    }
+
+    private static func replaceEnd(of link: URL, from offset: UInt64, with bytes: Data) {
+        // Cloning a symlink clones the link, and the edit would then go straight into the real file.
+        let url = link.resolvingSymlinksInPath()
+        let staged = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp")
+        // `copyItem` clones on APFS (no data copied, permissions kept) and copies elsewhere.
+        guard (try? FileManager.default.copyItem(at: url, to: staged)) != nil else { return }
+        do {
+            let out = try FileHandle(forWritingTo: staged)
+            defer { try? out.close() }
+            try out.truncate(atOffset: offset)
+            try out.write(contentsOf: bytes)
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            return
+        }
+        if rename(staged.path, url.path) != 0 { try? FileManager.default.removeItem(at: staged) }
+    }
+
+    /// The history line of the take recorded at `timestamp`, changed by `edit`; nil for any other line.
+    private static func editedLine(
+        _ line: Data, at timestamp: String, text: String, _ edit: (inout [String: Any]) -> Void
+    ) -> Data? {
+        guard var entry = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              entry["at"] as? String == timestamp, entry["text"] as? String == text
+        else { return nil }
+        edit(&entry)
+        return try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys])
+    }
+
     /// Points a dictation's history line at the clip that was actually saved: another name when
     /// AAC fell back to WAV, or none when the clip could not be written.
     static func setAudioFile(_ file: String?, at timestamp: String, text: String, in url: URL = Paths.history) {
         ioQueue.sync {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
-            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-            for i in stride(from: lines.count - 1, through: 0, by: -1) {
-                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
-                      obj["at"] as? String == timestamp,
-                      obj["text"] as? String == text
-                else { continue }
-                if let file, DictationAudioStore.isSafeFilename(file) {
-                    obj["audioFile"] = file
-                } else {
-                    obj.removeValue(forKey: "audioFile")
+            rewriteRecentLine(in: url) { line in
+                editedLine(line, at: timestamp, text: text) { entry in
+                    if let file, DictationAudioStore.isSafeFilename(file) {
+                        entry["audioFile"] = file
+                    } else {
+                        entry.removeValue(forKey: "audioFile")
+                    }
                 }
-                guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                      let serialized = String(data: data, encoding: .utf8)
-                else { return }
-                lines[i] = serialized
-                try? Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
-                return
             }
         }
     }
@@ -1042,29 +1096,14 @@ enum History {
     ) {
         guard emotion != nil || speaker != nil || isYou != nil else { return }
         ioQueue.sync {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
-            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-            var updated = false
-            for i in stride(from: lines.count - 1, through: 0, by: -1) {
-                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
-                      obj["at"] as? String == timestamp,
-                      obj["text"] as? String == text
-                else { continue }
-                if let emotion { obj["emotion"] = emotion }
-                if let score { obj["emotionScore"] = (score * 1000).rounded() / 1000 }
-                if let speaker { obj["speaker"] = speaker }
-                if let isYou { obj["isYou"] = isYou }
-                if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                   let serialized = String(data: data, encoding: .utf8)
-                {
-                    lines[i] = serialized
-                    updated = true
+            rewriteRecentLine(in: url) { line in
+                editedLine(line, at: timestamp, text: text) { entry in
+                    if let emotion { entry["emotion"] = emotion }
+                    if let score { entry["emotionScore"] = (score * 1000).rounded() / 1000 }
+                    if let speaker { entry["speaker"] = speaker }
+                    if let isYou { entry["isYou"] = isYou }
                 }
-                break
             }
-            guard updated else { return }
-            let out = lines.joined(separator: "\n") + "\n"
-            try? Data(out.utf8).write(to: url, options: .atomic)
         }
     }
 

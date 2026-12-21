@@ -263,8 +263,18 @@ final class AmbientEpisodeSpool {
     /// Free space for "important" writes on the volume holding `url`, in bytes (nil if unknown).
     static func availableCapacity(at url: URL) -> Int64? {
         let probe = FileManager.default.fileExists(atPath: url.path) ? url : url.deletingLastPathComponent()
-        let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
+        let values = try? probe.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        return usableCapacity(
+            important: values?.volumeAvailableCapacityForImportantUsage, free: values?.volumeAvailableCapacity)
+    }
+
+    /// The "important" figure adds what macOS could purge to what is free, so it is never the
+    /// smaller one, except that it reads 0 while the purge service does not answer. Believing that
+    /// 0 made Ambient drop its audio on a Mac with 70 GB free.
+    static func usableCapacity(important: Int64?, free: Int?) -> Int64? {
+        guard let free else { return important }
+        return max(important ?? 0, Int64(free))
     }
 
     static let minimumFreeBytes: Int64 = 1024 * 1024 * 1024

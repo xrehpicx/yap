@@ -806,13 +806,14 @@ final class QuickRecapSummarizer: @unchecked Sendable {
             else { return nil }
         }
         guard !Task.isCancelled else { return nil }
-        return await engine.complete(
+        return await engine.completeInBackground(
             messages: messages,
             maxTokens: maxTokens,
             temperature: 0.1,
             timeoutSeconds: timeoutSeconds,
-            priority: "background",
-            requestGroup: "quick-recap"
+            requestGroup: "quick-recap",
+            // The panel is open: past this the extractive summary answers instead.
+            maxDeferSeconds: 4
         )
     }
 

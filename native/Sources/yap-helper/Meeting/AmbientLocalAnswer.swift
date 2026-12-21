@@ -76,10 +76,10 @@ final class AmbientLocalAnswer {
         if requireGemma {
             guard case .mlx(model: .gemma4_e2b, binary: _) = await engine.activeBackend else { return nil }
         }
-        return await engine.complete(messages: [
+        return await engine.completeInBackground(messages: [
             ["role": "system", "content": system],
             ["role": "user", "content": input]
-        ], maxTokens: 72, timeoutSeconds: 3, priority: "background", requestGroup: "ambient-answer")
+        ], maxTokens: 72, timeoutSeconds: 3, requestGroup: "ambient-answer", maxDeferSeconds: 5)
     }
 
     static func sanitize(_ raw: String) -> String? {

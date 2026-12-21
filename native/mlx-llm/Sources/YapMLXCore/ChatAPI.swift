@@ -14,6 +14,8 @@ public struct ChatMessage: Equatable, Hashable, Sendable {
 /// Scheduling priority for GPU inference requests.
 /// Higher priority requests jump ahead of queued lower-priority requests.
 public enum RequestPriority: Int, Comparable, Equatable, Sendable {
+    /// Titles, briefs, covers: never ahead of anything dictation asked for, speculation included.
+    case background = -1
     case speculative = 0
     case normal = 1
     case final = 2
@@ -24,6 +26,7 @@ public enum RequestPriority: Int, Comparable, Equatable, Sendable {
 
     public init(rawLabel: String?) {
         switch rawLabel?.lowercased() {
+        case "background": self = .background
         case "speculative", "low": self = .speculative
         case "final", "high": self = .final
         default: self = .normal
@@ -48,7 +51,7 @@ public struct ChatCompletionRequest: Equatable, Sendable {
     /// Optional draft hint text (e.g. previous partial rewrite or raw dictation input) used to seed
     /// prompt-lookup speculation without changing the greedy output distribution.
     public var draftHint: String?
-    /// Scheduling priority (`speculative`, `normal`, `final`).
+    /// Scheduling priority (`background`, `speculative`, `normal`, `final`).
     public var priority: RequestPriority = .normal
     /// Optional superseding group id (e.g. dictation take id). A newer `requestSeq` in the same
     /// group cancels older queued or in-flight requests in that group.

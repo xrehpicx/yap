@@ -155,6 +155,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         var homeCoversDir: URL
         /// `recent.md`, the rolling context coding agents read. A test names its own.
         var agentContextURL: URL
+        /// Where queued slices wait, sealed, while the Mac is too busy to finalize them. Not the
+        /// temporary folder: macOS empties that after a few days, and Low Power Mode can last longer.
+        var parkingRoot: URL = Paths.support
 
         init(
             meetingsRoot: URL = MeetingStore.rootDirectory,
@@ -247,9 +250,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     private let screenCollector = MeetingScreenContextCollector()
 
     private struct PendingSliceJob {
+        let id = UUID()
         let episodeToken: UUID
         let captureMode: MeetingCaptureMode
+        /// Holds no samples while `parked` does; read audio through `withAudioLoaded()`.
         var slice: SealedAudioSlice
+        var parked: AmbientParkedAudio?
         // A deferred job can outlive a session-scoped mute.
         var mutedWhenSealed = false
         let isEpisodeStart: Bool
@@ -265,7 +271,26 @@ final class AmbientRecordingController: @unchecked Sendable {
         var sliceWallClockStart: Double = Date().timeIntervalSince1970
         /// When the slice was sealed and queued (backlog diagnostics).
         var enqueuedAt: Date = Date()
+
+        var primarySampleCount: Int { parked?.primaryCount ?? slice.primarySamples.count }
+
+        var samplesInRAM: Int {
+            parked == nil ? slice.primarySamples.count + (slice.secondaryMicSamples?.count ?? 0) : 0
+        }
+
+        /// This job with its audio in memory. Nil when parked audio can no longer be read.
+        func withAudioLoaded() -> PendingSliceJob? {
+            guard let parked else { return self }
+            guard let audio = parked.load() else { return nil }
+            var job = self
+            job.slice = slice.withAudio(primary: audio.primary, secondary: audio.secondary)
+            job.parked = nil
+            return job
+        }
     }
+
+    /// Queued audio kept in RAM, in channel-seconds (about 38 MB). Slices behind it are parked.
+    static let maxQueuedAudioSecondsInRAM: Double = 600
 
     /// Audio-side state of one episode. Touched only on `ioQueue`.
     private final class EpisodeIO: @unchecked Sendable {
@@ -404,6 +429,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Longest a dictation/TTS `SIGSTOP` may hold the worker before it is resumed anyway.
     static let workerSuspendWatchdogSeconds: Double = 90
     private var pendingFinalizeSlices: [PendingSliceJob] = []
+    /// Jobs whose audio is being written out right now.
+    private var parkingJobs: Set<UUID> = []
     private var isDrainingFinalizeQueue = false
     /// The job the finalizer is working on right now (already removed from the queue above).
     private var inFlightFinalizeJob: PendingSliceJob?
@@ -459,6 +486,14 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// and read lock-free-ish from `workQueue` and the finalizer threads.
     private let dictationLock = NSLock()
     private var dictationOrTTSActive = false
+    private var dictationOrTTSActiveSince: TimeInterval = 0
+
+    /// A take or Read Aloud holds the finalizer off, for as long as it may hold the worker stopped.
+    private var dictationHoldsFinalizer: Bool {
+        dictationLock.lock(); defer { dictationLock.unlock() }
+        return dictationOrTTSActive
+            && ProcessInfo.processInfo.systemUptime - dictationOrTTSActiveSince < Self.workerSuspendWatchdogSeconds
+    }
 
     var isDictationOrTTSActive: Bool {
         dictationLock.lock(); defer { dictationLock.unlock() }
@@ -471,6 +506,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         dictationLock.lock()
         let changed = dictationOrTTSActive != active
         dictationOrTTSActive = active
+        if changed && active { dictationOrTTSActiveSince = ProcessInfo.processInfo.systemUptime }
         dictationLock.unlock()
         guard changed else { return }
         halCapture?.setDictationYield(active)
@@ -478,6 +514,12 @@ final class AmbientRecordingController: @unchecked Sendable {
             suspendWorkerForDictation()
         } else {
             resumeWorker(reason: "dictation ended")
+        }
+        // Slices sealed meanwhile wait in the queue: start on them once the takes have stopped, or
+        // when a long one runs out its hold.
+        let delay = active ? Self.workerSuspendWatchdogSeconds + 0.1 : DictationPriority.defaultSettleSeconds
+        workQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.drainFinalizeQueueLocked()
         }
     }
 
@@ -557,6 +599,10 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// fresh temp sandbox so a test can never sweep, rewrite or create real Meetings / cues / loops.
     static func testSafeStorage(_ storage: Storage, underTest: Bool = TestDataGuard.isRunningUnderXCTest) -> Storage {
         guard underTest else { return storage }
+        var storage = storage
+        if TestDataGuard.refusesToTouch(storage.parkingRoot, underTest: true) {
+            storage.parkingRoot = FileManager.default.temporaryDirectory
+        }
         let touchesReal = [storage.meetingsRoot, storage.cuesURL, storage.loopsURL]
             .contains { TestDataGuard.refusesToTouch($0, underTest: true) }
         // Photos and day covers are redirected the same way. They are only ever read or removed
@@ -570,7 +616,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
             Log.info("ambient: XCTest storage redirected away from the real support folder → \(sandbox.path)")
         }
-        return Storage(
+        var safe = Storage(
             meetingsRoot: TestDataGuard.refusesToTouch(storage.meetingsRoot, underTest: true)
                 ? sandbox.appendingPathComponent("Meetings", isDirectory: true) : storage.meetingsRoot,
             cuesURL: TestDataGuard.refusesToTouch(storage.cuesURL, underTest: true)
@@ -581,6 +627,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 ? sandbox.appendingPathComponent("SyncedMedia", isDirectory: true) : storage.mediaRoot,
             homeCoversDir: TestDataGuard.refusesToTouch(storage.homeCoversDir, underTest: true)
                 ? sandbox.appendingPathComponent("home/covers", isDirectory: true) : storage.homeCoversDir)
+        safe.parkingRoot = storage.parkingRoot
+        return safe
     }
 
     deinit {
@@ -673,6 +721,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             let sweepWorkers = hardwareEnabled
             ioQueue.async { [self] in
                 if sweepWorkers { Self.sweepOrphanedFinalizeWorkers() }
+                AmbientParkedAudio.sweepLeftovers(in: storage.parkingRoot)
                 AmbientLegacyClockRepair.repairAll(root: root)
                 sweepAndRecoverInterruptedEpisodesIO(root: root)
             }
@@ -698,19 +747,31 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Kills `ambient-finalize` workers orphaned by a crashed daemon (re-parented to launchd),
     /// including ones left `SIGSTOP`ped mid-dictation: `SIGCONT` first so `SIGTERM` is delivered.
     static func sweepOrphanedFinalizeWorkers() {
+        for pid in orphanedHelpers(matching: "ambient-finalize --idle-ttl") {
+            kill(pid, SIGCONT)
+            kill(pid, SIGTERM)
+            Log.info("ambient: terminated orphaned finalizer worker \(pid)")
+        }
+        // A meeting finalizer paused for a take when Yap crashed: let it run, as one that was not
+        // paused would have, instead of holding its models stopped until the next restart.
+        for pid in orphanedHelpers(matching: "meeting-finalize --session") { kill(pid, SIGCONT) }
+    }
+
+    /// Yap's own helper processes whose daemon is gone (re-parented to launchd).
+    private static func orphanedHelpers(matching arguments: String) -> [pid_t] {
         let ownName = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0]).lastPathComponent
-        guard let out = runCapturing("/usr/bin/pgrep", ["-P", "1", "-f", "ambient-finalize --idle-ttl"]) else { return }
+        guard let out = runCapturing("/usr/bin/pgrep", ["-P", "1", "-f", arguments]) else { return [] }
         let me = getpid()
+        var found: [pid_t] = []
         for pid in out.split(whereSeparator: \.isNewline).compactMap({ Int32($0.trimmingCharacters(in: .whitespaces)) })
         where pid != me {
             guard let comm = runCapturing("/bin/ps", ["-o", "comm=", "-p", "\(pid)"])?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                 URL(fileURLWithPath: comm).lastPathComponent == ownName
             else { continue }
-            kill(pid, SIGCONT)
-            kill(pid, SIGTERM)
-            Log.info("ambient: terminated orphaned finalizer worker \(pid)")
+            found.append(pid)
         }
+        return found
     }
 
     private static func runCapturing(_ tool: String, _ args: [String]) -> String? {
@@ -2358,6 +2419,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             sliceWallClockStart: sliceWallStart
         )
         pendingFinalizeSlices.append(job)
+        parkQueuedAudioLocked()
         ep.pendingJobs += 1
         ep.queuedEndSeconds = max(ep.queuedEndSeconds, relEnd)
 
@@ -2376,6 +2438,40 @@ final class AmbientRecordingController: @unchecked Sendable {
             return
         }
         drainFinalizeQueueLocked()
+    }
+
+    /// Moves queued audio past `maxQueuedAudioSecondsInRAM` out of memory, last to be finalized
+    /// first. The encryption and the write happen on `ioQueue`; a job that is dequeued or forgotten
+    /// meanwhile keeps its samples and drops the file.
+    private func parkQueuedAudioLocked() {
+        var budget = Int(Self.maxQueuedAudioSecondsInRAM * SealedAudioSlice.sampleRate)
+        for job in pendingFinalizeSlices {
+            let samples = job.samplesInRAM
+            budget -= samples
+            guard budget < 0, samples > 0, parkingJobs.insert(job.id).inserted else { continue }
+            let root = storage.parkingRoot
+            ioQueue.async { [weak self] in
+                let parked = AmbientParkedAudio(
+                    primary: job.slice.primarySamples, secondary: job.slice.secondaryMicSamples, root: root)
+                self?.workQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.parkingJobs.remove(job.id)
+                    guard let parked, let index = self.pendingFinalizeSlices.firstIndex(where: { $0.id == job.id })
+                    else { return }
+                    self.pendingFinalizeSlices[index].parked = parked
+                    self.pendingFinalizeSlices[index].slice = job.slice.withAudio(primary: [], secondary: nil)
+                }
+            }
+        }
+    }
+
+    /// Test seam: channel-seconds of queued audio in RAM, and how many queued slices are parked.
+    func queuedAudioForTesting() -> (secondsInRAM: Double, parked: Int) {
+        ioQueue.sync {}
+        return workQueue.sync {
+            (Double(pendingFinalizeSlices.reduce(0) { $0 + $1.samplesInRAM }) / SealedAudioSlice.sampleRate,
+             pendingFinalizeSlices.filter { $0.parked != nil }.count)
+        }
     }
 
     private func shouldDeferFinalization() -> Bool {
@@ -2441,7 +2537,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private func drainFinalizeQueueLocked() {
         guard !isDrainingFinalizeQueue, !drainGapPending, !pendingFinalizeSlices.isEmpty else { return }
-        guard !shouldDeferFinalization() else { return }
+        guard !shouldDeferFinalization(), !dictationHoldsFinalizer else { return }
         isDrainingFinalizeQueue = true
         let job = pendingFinalizeSlices.removeFirst()
         inFlightFinalizeJob = job
@@ -2553,7 +2649,8 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     // MARK: - Slice commit (finalizeQueue → workQueue stitch → ioQueue disk)
 
-    private func processSliceJob(_ job: PendingSliceJob) -> SliceOutcome {
+    private func processSliceJob(_ queued: PendingSliceJob) -> SliceOutcome {
+        guard let job = queued.withAudioLoaded() else { return .failed("queued audio could not be read back") }
         if let override = sliceFinalizerOverride {
             return override(job.slice)
         }
@@ -3023,11 +3120,14 @@ final class AmbientRecordingController: @unchecked Sendable {
         for job in jobs {
             guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken] else { continue }
             let start = job.slice.episodeRelativeStartSample
-            let end = start + Int64(job.slice.primarySamples.count)
+            let end = start + Int64(job.primarySampleCount)
             let already = coveredUntil(ep)
             covered[ep.token] = max(already, end)
             // Sealed while a peer was muted: only the diarized pass may touch this audio.
             guard !job.mutedWhenSealed, end > already else { continue }
+            // Older than the cap: `append` would drop it, so do not read parked audio back for it.
+            let endDate = clock(ep.createdAt).addingTimeInterval(Double(end) / rate)
+            guard endDate > earliest, let job = job.withAudioLoaded() else { continue }
             let relStart = Double(start) / rate
             let spans = job.excludedSpans.compactMap { pair -> (start: Double, end: Double)? in
                 pair.count == 2 && pair[1] > pair[0] ? (relStart + pair[0], relStart + pair[1]) : nil
@@ -3572,7 +3672,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         if let wf = spool.waveformCache() { WaveformCache.save(wf, in: dir) }
         let now = Date()
         let due = spool.durationSeconds <= 15 * 60 || io.lastAACAt.map { now.timeIntervalSince($0) >= 300 } ?? true
-        if due, MeetingStorageTier.writeCompactAAC(
+        // Re-encodes the whole episode so far; the next commit or the close does it if a take is on.
+        if due, !dictationHoldsFinalizer, MeetingStorageTier.writeCompactAAC(
             streamingFromWAVChunksIn: spool.micDirectory,
             mixingWith: spool.hasSystemChannel ? spool.sysDirectory : nil,
             to: dir.appendingPathComponent("audio.m4a"),

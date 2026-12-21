@@ -23,7 +23,7 @@ public final class CancellationFlag: @unchecked Sendable {
 
 /// Priority, group-superseding GPU scheduler.
 ///
-/// - Higher `RequestPriority` waiters (`.final` > `.normal` > `.speculative`) jump ahead of
+/// - Higher `RequestPriority` waiters (`.final` > `.normal` > `.speculative` > `.background`) jump ahead of
 ///   queued lower-priority requests.
 /// - Within the same `group`, a newer `seq` immediately cancels older queued waiters (without
 ///   letting them touch the GPU) and signals the older running request's `CancellationFlag` so it
