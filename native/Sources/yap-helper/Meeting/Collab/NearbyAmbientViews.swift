@@ -559,8 +559,12 @@ struct NearbyAmbientVoiceCheckSheet: View {
     static let recordingDuration: TimeInterval = 5.0
 
     var body: some View {
+        ObservedLeaf(store.live.voiceCheck) { check in sheet(check.state) }
+    }
+
+    private func sheet(_ state: NearbyAmbientQuickVoiceCheckState) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            switch store.nearbyAmbientQuickVoiceCheckState {
+            switch state {
             case .choose:
                 chooseBody
             case .recording(let startedAt, let duration, let level):

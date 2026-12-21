@@ -3,6 +3,11 @@ import SwiftUI
 
 // MARK: - Observable State for Speak-an-Image (`⌥⇧I`)
 
+/// The microphone level, sixteen times a second: observed by the bars alone, not the whole card.
+final class AudioLevelModel: ObservableObject {
+    @Published var value: Float = 0
+}
+
 final class SpeakImageOverlayModel: ObservableObject {
     enum Phase: Equatable {
         case hidden
@@ -21,7 +26,7 @@ final class SpeakImageOverlayModel: ObservableObject {
     @Published var palette: CoverColorPalette? = nil
     @Published var imageRevision: Int = 0
     @Published var generationSeconds: Double? = nil
-    @Published var audioLevel: Float = 0
+    let level = AudioLevelModel()
     @Published var copiedFeedback: Bool = false
     @Published var savedFeedback: Bool = false
     @Published var isRegenerating: Bool = false
@@ -452,16 +457,16 @@ struct SpeakImageOverlayView: View {
         case .listening:
             VStack(spacing: 16) {
                 // Live reactive audio level bars
-                HStack(spacing: 4) {
+                ObservedLeaf(model.level) { level in HStack(spacing: 4) {
                     ForEach(0..<9, id: \.self) { idx in
                         let centerDist = abs(CGFloat(idx) - 4.0) / 4.0
-                        let amp = max(0.18, CGFloat(model.audioLevel) * (1.15 - centerDist * 0.55))
+                        let amp = max(0.18, CGFloat(level.value) * (1.15 - centerDist * 0.55))
                         Capsule()
                             .fill(Color(red: 0.96, green: 0.72, blue: 0.36))
                             .frame(width: 4, height: 12 + amp * 38)
-                            .animation(.easeOut(duration: 0.08), value: model.audioLevel)
+                            .animation(.easeOut(duration: 0.08), value: level.value)
                     }
-                }
+                } }
                 .frame(height: 52)
                 Text("Speak a visual idea…")
                     .font(.system(size: 14, weight: .medium))

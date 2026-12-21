@@ -13,26 +13,17 @@ enum AmbientPhotoImageCache {
     /// Longest edge of the picture the lightbox shows.
     static let lightboxPixels = 1_600
 
-    private static let cache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 160
-        // Decoded bytes: a few lightbox pictures, or a great many thumbnails.
-        cache.totalCostLimit = 96 * 1024 * 1024
-        return cache
-    }()
+    /// Decoded bytes: a few lightbox pictures, or a great many thumbnails. Not an `NSCache`: an
+    /// evicted picture has to stay gone even when it was being decoded at that moment.
+    static let cache = BoundedImageCache(countLimit: 160, costLimit: 96 * 1024 * 1024)
 
-    /// A decoded image crossing from the loading task to the main thread.
-    private struct Decoded: @unchecked Sendable {
-        let image: CGImage
+    static func key(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> String {
+        "\(photo.id)|\(photo.bytes)|\(maxPixels)"
     }
 
-    static func key(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> NSString {
-        "\(photo.id)|\(photo.bytes)|\(maxPixels)" as NSString
-    }
-
-    /// The picture if it has been decoded at this size already. Main thread, no I/O.
+    /// The picture if it has been decoded at this size already. No I/O.
     static func cached(_ photo: AmbientSyncedPhoto, maxPixels: Int) -> NSImage? {
-        cache.object(forKey: key(photo, maxPixels: maxPixels))
+        cache.cached(key(photo, maxPixels: maxPixels))
     }
 
     /// Reads and downsamples off the calling thread. Nil for a file that is gone, is a link, is
@@ -42,29 +33,23 @@ enum AmbientPhotoImageCache {
         return PhoneSyncMediaImage.downsampled(data, maxPixels: maxPixels)
     }
 
-    /// The picture at `maxPixels` on its longest edge, decoded on a background task and kept.
+    /// The picture at `maxPixels` on its longest edge, decoded on a background task and kept. Nil
+    /// for one that was evicted while it was being decoded.
     static func image(for photo: AmbientSyncedPhoto, maxPixels: Int) async -> NSImage? {
-        if let hit = cached(photo, maxPixels: maxPixels) { return hit }
         let url = photo.imageURL
-        let decoded = await Task.detached(priority: .utility) { () -> Decoded? in
-            decode(url: url, maxPixels: maxPixels).map(Decoded.init(image:))
-        }.value
-        guard let decoded, !Task.isCancelled else { return nil }
-        let image = NSImage(
-            cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
-        cache.setObject(
-            image, forKey: key(photo, maxPixels: maxPixels), cost: decoded.image.bytesPerRow * decoded.image.height)
-        return image
+        return await cache.image(key(photo, maxPixels: maxPixels)) { decode(url: url, maxPixels: maxPixels) }
     }
 
-    /// Drops what was decoded for these photos: a moment locked again, or forgotten.
+    /// Drops what was decoded, and what is being decoded, for these photos: a moment locked
+    /// again, or forgotten.
     static func evict(_ photos: [AmbientSyncedPhoto]) {
-        for photo in photos {
-            for size in [thumbnailPixels, lightboxPixels] {
-                cache.removeObject(forKey: key(photo, maxPixels: size))
-            }
-        }
+        guard !photos.isEmpty else { return }
+        cache.evict(photos.flatMap { photo in
+            [thumbnailPixels, lightboxPixels].map { key(photo, maxPixels: $0) }
+        })
     }
+
+    static func removeAll() { cache.removeAll() }
 }
 
 /// One synced photo drawn small: a crisp rounded thumbnail, or a quiet glyph of its kind while

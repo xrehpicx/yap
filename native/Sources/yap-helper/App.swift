@@ -242,6 +242,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// text fits naturally into an existing sentence without adding any key-up latency.
     private var capturedInsertionContext: (take: Int, pid: pid_t, context: InsertionContext)?
     private weak var statusMenuItem: NSMenuItem?
+    private var statusMenuIsOpen = false
+    /// What the menu bar shows now, so nothing is set (and redrawn by the window server) twice.
+    private var shownMenuBarIcon: (MenuBarIcon.State, MenuBarIcon.NearbyAmbientBadge)?
+    private var shownStatusBarText: StatusBarText?
+
+    private struct StatusBarText: Equatable {
+        var clock: String?
+        var isPaused: Bool
+        var toolTip: String
+    }
     private weak var hintMenuItem: NSMenuItem?
     private weak var pauseMeetingMenuItem: NSMenuItem?
     private weak var stopMeetingMenuItem: NSMenuItem?
@@ -1781,7 +1791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.meetingController.stopForShutdown()
                 self?.recorder.discard()
                 self?.speaker.shutdown()
-                try? FileManager.default.removeItem(at: Paths.state)
+                DaemonStateWriter.shared.removeForQuit()
                 exit(0)
             }
             source.resume()
@@ -3906,7 +3916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.ambientEnabled = ambSnap.isEnabled
         state.ambientPhase = ambSnap.isEnabled ? ambSnap.phase.label : nil
         state.ambientRoute = ambSnap.isEnabled && !ambSnap.routeReason.isEmpty ? ambSnap.routeReason : nil
-        state.write()
+        DaemonStateWriter.shared.write(state)
         let icon: MenuBarIcon.State
         switch phase {
         case .recording: icon = .recording
@@ -3921,7 +3931,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard !listeners.isEmpty else { return .none }
             return listeners.allSatisfy(\.isConfirmedMuted) ? .muted : .listening
         }()
-        statusItem?.button?.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge)
+        if let button = statusItem?.button, shownMenuBarIcon?.0 != icon || shownMenuBarIcon?.1 != nearbyBadge {
+            shownMenuBarIcon = (icon, nearbyBadge)
+            button.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge)
+        }
         updateMeetingStatusBarButton()
         if phase.isIdle {
             nearbyAmbientToast.flushDeferredIfEligible(
@@ -3945,7 +3958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             case .idle: break
             }
             publish(\.config, config)
-            publish(\.state, state)
+            publish(\.state, state.shownInWindow)
             publish(\.phaseLabel, label)
             publish(\.statusColor, Color(nsColor: nsColor))
             publish(\.hotkeyDisplay, hotkey.primary.displayName)
@@ -4012,7 +4025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             menu.addItem(hint)
             hintMenuItem = hint
         }
-        updateStatusItems()
+        fillStatusItems()
         menu.addItem(.separator())
 
         // Nearby Ambient self-mute block (directly under the status row, visually separate from
@@ -4320,7 +4333,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Fills in the status line, also while the menu is open (the switch changes it in place).
+    /// Called every second of a meeting: a closed menu is not kept up to date, it is rebuilt when
+    /// it opens.
     private func updateStatusItems() {
+        if statusMenuIsOpen { fillStatusItems() }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem?.menu { statusMenuIsOpen = true }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === statusItem?.menu { statusMenuIsOpen = false }
+    }
+
+    private func fillStatusItems() {
         guard let status = statusMenuItem else { return }
         let (title, color) = statusLine()
         status.title = title
@@ -5221,6 +5248,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if meetingController.isRecording && !shouldShowMeetingHUD {
             let clock = MeetingFormatting.clock(meetingController.elapsedSeconds)
             let isPaused = meetingController.isPaused
+            let toolTip = isPaused
+                ? "Yap — Meeting Paused (\(clock)). Click for controls."
+                : "Yap — Recording Meeting (\(clock)). Click for controls."
+            let next = StatusBarText(clock: clock, isPaused: isPaused, toolTip: toolTip)
+            guard shownStatusBarText != next else { return }
+            shownStatusBarText = next
             statusItem.length = NSStatusItem.variableLength
             button.imagePosition = .imageLeading
             let attr = NSMutableAttributedString(
@@ -5237,18 +5270,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     .foregroundColor: NSColor.labelColor,
                 ]))
             button.attributedTitle = attr
-            button.toolTip = isPaused
-                ? "Yap — Meeting Paused (\(clock)). Click for controls."
-                : "Yap — Recording Meeting (\(clock)). Click for controls."
+            button.toolTip = toolTip
         } else {
-            statusItem.length = NSStatusItem.squareLength
-            button.attributedTitle = NSAttributedString(string: "")
-            button.title = ""
-            button.toolTip = meetingController.isRecording
+            let toolTip = meetingController.isRecording
                 ? (meetingController.isPaused
                     ? "Yap — Meeting Paused (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))"
                     : "Yap — Recording Meeting (\(MeetingFormatting.clock(meetingController.elapsedSeconds)))")
                 : "Yap"
+            let next = StatusBarText(clock: nil, isPaused: false, toolTip: toolTip)
+            guard shownStatusBarText != next else { return }
+            let hadClock = shownStatusBarText == nil || shownStatusBarText?.clock != nil
+            shownStatusBarText = next
+            if hadClock {
+                statusItem.length = NSStatusItem.squareLength
+                button.attributedTitle = NSAttributedString(string: "")
+                button.title = ""
+            }
+            button.toolTip = toolTip
         }
     }
 
@@ -6947,7 +6985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc private func quit() {
-        try? FileManager.default.removeItem(at: Paths.state)
+        DaemonStateWriter.shared.removeForQuit()
         NSApp.terminate(nil)
     }
 }

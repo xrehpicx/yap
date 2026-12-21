@@ -207,13 +207,21 @@ struct HomeLibrarySnapshot {
     private(set) var groups: [Day] = []
     private(set) var stamps: [String: String] = [:]
     private(set) var completedCount = 0
+    /// What the library was built from besides the sessions: its stamps say "Today", and the
+    /// meeting being recorded is left out of it.
+    struct Key: Equatable {
+        var day: Date?
+        var activeID: String?
+    }
+    private(set) var key = Key()
     private var ambientCounts: [Date: Int] = [:]
 
     var todayCount: Int { ambientCounts[Calendar.current.startOfDay(for: Date()), default: 0] }
 
     init(_ records: [MeetingSessionRecord] = [], excluding activeID: String? = nil) {
-        guard !records.isEmpty else { return }
         let calendar = Calendar.current, now = Date()
+        key = Key(day: calendar.startOfDay(for: now), activeID: activeID)
+        guard !records.isEmpty else { return }
         let dateFormat = DateFormatter()
         dateFormat.dateFormat = "EEE, MMM d"
         var indices: [Date: Int] = [:]

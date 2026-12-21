@@ -63,6 +63,7 @@ enum BlurredCoverBackdropCache {
         if let hit = cache.object(forKey: fullKey) {
             return hit
         }
+        let evictions = LocalImageGenerator.decodedImageEvictionCount
         let rendered: NSImage?
         switch style {
         case .uniform:
@@ -77,7 +78,9 @@ enum BlurredCoverBackdropCache {
         } else {
             byteCost = Int(rendered.size.width * rendered.size.height * 4)
         }
-        cache.setObject(rendered, forKey: fullKey, cost: max(1, byteCost))
+        if LocalImageGenerator.decodedImageEvictionCount == evictions {
+            cache.setObject(rendered, forKey: fullKey, cost: max(1, byteCost))
+        }
         return rendered
     }
 

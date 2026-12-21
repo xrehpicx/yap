@@ -49,8 +49,12 @@ struct MeetingSideNotesPane: View {
     }
 
     var body: some View {
+        ObservedLeaf(isLive ? store.live.notes : store.live.savedNotes) { _ in pane }
+    }
+
+    private var pane: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             if showsHeader {
                 HStack(spacing: 6) {
                     Image(systemName: "note.text")
@@ -175,7 +179,7 @@ struct HomeRecordComposerCard: View {
                 let tint: Color = store.isMeetingPaused ? .orange : .red
                 HStack(spacing: 8) {
                     Circle().fill(tint).frame(width: 7, height: 7)
-                    Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                    MeetingClockText(clock: store.live.meetingClock, prefix: store.isMeetingPaused ? "Paused " : "Recording ")
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -367,6 +371,11 @@ struct HomeCompactAmbientBar: View {
     }
 
     var body: some View {
+        ObservedLeaf(store.live.ambient) { _ in bar }
+    }
+
+    @ViewBuilder
+    private var bar: some View {
         if isVisible {
             let snap = store.ambientSnapshot
             let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -484,6 +493,13 @@ struct HomeNotetakerView: View {
         var unsure: AmbientSpeakerInfo? = nil
     }
 
+    /// What the transcript draws of the playhead.
+    private struct TranscriptPlayhead: Equatable {
+        var isActive = false
+        var turns: Set<String> = []
+        var primary: String?
+    }
+
     private struct TranscriptLayoutCache {
         var key: String = ""
         var moodReadout: String = ""
@@ -537,7 +553,8 @@ struct HomeNotetakerView: View {
     @State private var combineTrashOriginals = false
     @State private var isRunningCombine = false
     @State private var combineErrorMessage: String? = nil
-    @State private var hoveredMeetingId: String? = nil
+    /// Never published to this view: each row redraws itself when the pointer reaches it.
+    @State private var libraryHover = ListHover()
     /// Transcript turn highlighted after clicking a moment's `[14:22]`, a timeline scrub, or a search step.
     @State private var momentHighlightSegmentId: String? = nil
     /// Bumped on every highlight so only the latest one fades the highlight out.
@@ -910,7 +927,7 @@ struct HomeNotetakerView: View {
                         let tint: Color = store.isMeetingPaused ? .orange : .red
                         HStack(spacing: 8) {
                             Circle().fill(tint).frame(width: 7, height: 7)
-                            Text("\(store.isMeetingPaused ? "Paused" : "Recording") \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                            MeetingClockText(clock: store.live.meetingClock, prefix: store.isMeetingPaused ? "Paused " : "Recording ")
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             if !store.meetingActiveTitle.isEmpty {
                                 Text("· \(store.meetingActiveTitle)")
@@ -954,10 +971,12 @@ struct HomeNotetakerView: View {
                         .padding(.bottom, store.meetingModelsReady ? 10 : 8)
                 }
 
-                if showsAmbientStrip {
-                    ambientStatusBar
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
+                ObservedLeaf(store.live.ambient) { _ in
+                    if showsAmbientStrip {
+                        ambientStatusBar
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                    }
                 }
             } else {
                 // Option B: Record & Ambient live in the right rail; only transient collab banners sit above Meetings.
@@ -1562,8 +1581,22 @@ struct HomeNotetakerView: View {
         showTopDivider: Bool = false,
         previousSessionId: String? = nil
     ) -> some View {
-        let hovered = hoveredMeetingId == session.id
-        let previousHovered = previousSessionId != nil && hoveredMeetingId == previousSessionId
+        HoverRow(hover: libraryHover, id: session.id, previousID: previousSessionId) { hovered, previousHovered in
+            meetingLibraryRow(
+                session, match: match, query: query, showTopDivider: showTopDivider,
+                previousSessionId: previousSessionId, hovered: hovered, previousHovered: previousHovered)
+        }
+    }
+
+    private func meetingLibraryRow(
+        _ session: MeetingSessionRecord,
+        match: MeetingStore.SearchMatch?,
+        query: String,
+        showTopDivider: Bool,
+        previousSessionId: String?,
+        hovered: Bool,
+        previousHovered: Bool
+    ) -> some View {
         let isEligibleForCombine = session.status == .completed
         let isSelectedForCombine = isCombiningMeetings && selectedCombineIds.contains(session.id)
         let prevSelectedForCombine = isCombiningMeetings && (previousSessionId.map { selectedCombineIds.contains($0) } ?? false)
@@ -1730,7 +1763,7 @@ struct HomeNotetakerView: View {
                 .contentShape(shape)
             }
             .buttonStyle(.plain)
-            .onHover { hoveredMeetingId = $0 ? session.id : (hoveredMeetingId == session.id ? nil : hoveredMeetingId) }
+            .onHover { libraryHover.set(session.id, $0) }
         }
         .onDisappear {
             listCoverPrefetcher.rowDisappeared(id: session.id)
@@ -1859,16 +1892,16 @@ struct HomeNotetakerView: View {
                     if store.isMeetingPaused {
                         let pausedLabel: String = {
                             if store.collabRoom.isInLiveRoom, let who = store.collabRoom.pausedByName, !who.isEmpty {
-                                return "Paused by \(who) · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
+                                return "Paused by \(who) · "
                             }
-                            return "Paused · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
+                            return "Paused · "
                         }()
-                        Text(pausedLabel)
+                        MeetingClockText(clock: store.live.meetingClock, prefix: pausedLabel)
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(Color.orange)
                             .lineLimit(1)
                     } else {
-                        Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                        MeetingClockText(clock: store.live.meetingClock)
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.primary)
                     }
@@ -2056,18 +2089,20 @@ struct HomeNotetakerView: View {
 
             if sideBySideNotesActive || livePane == .notes {
                 VStack(spacing: 0) {
-                    notesEditor(
-                        text: Binding(
-                            get: { store.activeMeetingNotes },
-                            set: { next in
-                                store.activeMeetingNotes = next
-                                if let id = store.activeMeetingId {
-                                    store.onSaveMeetingNotes?(id, next)
+                    ObservedLeaf(store.live.notes) { _ in
+                        notesEditor(
+                            text: Binding(
+                                get: { store.activeMeetingNotes },
+                                set: { next in
+                                    store.activeMeetingNotes = next
+                                    if let id = store.activeMeetingId {
+                                        store.onSaveMeetingNotes?(id, next)
+                                    }
                                 }
-                            }
-                        ),
-                        placeholder: "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
-                    )
+                            ),
+                            placeholder: "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
+                        )
+                    }
                     Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
                     HStack(spacing: 7) {
                         Button {
@@ -2080,7 +2115,7 @@ struct HomeNotetakerView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "plus")
                                     .font(.system(size: 8, weight: .bold))
-                                Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                                MeetingClockText(clock: store.live.meetingClock)
                                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
                             }
                         }
@@ -2118,10 +2153,10 @@ struct HomeNotetakerView: View {
                     .frame(height: 38)
                 }
             } else {
-                ScrollViewReader { proxy in
+                ObservedLeaf(store.live.transcript) { transcript in ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
-                            if store.meetingLiveSegments.isEmpty {
+                            if transcript.segments.isEmpty {
                                 Text(
                                     store.isMeetingPaused
                                         ? "Recording paused — click Resume when you’re ready to continue."
@@ -2131,7 +2166,7 @@ struct HomeNotetakerView: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.top, 20)
                             }
-                            ForEach(store.meetingLiveSegments) { seg in
+                            ForEach(transcript.segments) { seg in
                                 let segColor = speakerColor(forLabel: seg.speakerLabel, fallbackIndex: 1, isYou: seg.speakerId == "YOU")
                                 VStack(alignment: .leading, spacing: 2.5) {
                                     HStack(spacing: 6) {
@@ -2158,12 +2193,12 @@ struct HomeNotetakerView: View {
                         .padding(14)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onChange(of: store.meetingLiveSegments.count) {
+                    .onChange(of: transcript.segments.count) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("live-bottom", anchor: .bottom)
                         }
                     }
-                }
+                } }
             }
         }
     }
@@ -2557,13 +2592,15 @@ struct HomeNotetakerView: View {
                 let effectivePaletteForDeck = resolvedCover.palette
                 // Native SwiftUI Multitrack Timeline with real audio RMS waveforms, interactive
                 // playhead scrubbing, and per-speaker Solo (S) & rename/profile controls.
-                MeetingMultitrackTimeline(
+                ValueLeaf(changes: store.live.savedNotes.$text, current: { store.selectedMeetingNotes }, select: {
+                    MeetingStore.reviewMoments(moments: store.selectedMeetingMoments, notes: $0)
+                }) { moments in MeetingMultitrackTimeline(
                     doc: doc,
                     audioPlayer: audioPlayer,
                     playhead: audioPlayer.clock,
                     store: store,
                     selectedSpeakerFilter: $selectedSpeakerFilter,
-                    moments: MeetingStore.reviewMoments(moments: store.selectedMeetingMoments, notes: store.selectedMeetingNotes),
+                    moments: moments,
                     onSelectMoment: { moment in
                         store.meetingMomentJump = MeetingMomentJump(
                             meetingId: doc.id, timestampSeconds: moment.timestampSeconds, segmentId: moment.segmentId)
@@ -2592,7 +2629,7 @@ struct HomeNotetakerView: View {
                     coverPalette: effectivePaletteForDeck,
                     accentOverride: effectivePaletteForDeck?.accentColor(for: scheme),
                     paletteBorderOverride: effectivePaletteForDeck?.hairlineColor(for: scheme)
-                )
+                ) }
                 .padding(.horizontal, 13)
                 .padding(.bottom, 8)
 
@@ -2794,14 +2831,18 @@ struct HomeNotetakerView: View {
                     let blockIdForSegment = layout.blockIdForSegment
                     let speakerMetaById = speakerMetadata(doc: doc, palette: resolvedDetailPalette)
 
-                    PlayheadClockObserver(clock: audioPlayer.clock) { currentTime in
-                        let playbackActive = audioPlayer.isAvailable && (audioPlayer.isPlaying || currentTime > 0)
-                        let activeSegmentIds: Set<String> = playbackActive
-                            ? layout.timelineIndex.activeSegmentIDs(at: currentTime)
-                            : []
-                        let primaryActiveSegmentId = playbackActive
-                            ? layout.timelineIndex.activeSegmentID(at: currentTime)
-                            : nil
+                    // Redrawn when another turn starts, not on every tick of the playhead.
+                    ValueLeaf(playhead: audioPlayer.clock, select: { currentTime -> TranscriptPlayhead in
+                        guard audioPlayer.isAvailable && (audioPlayer.isPlaying || currentTime > 0) else {
+                            return TranscriptPlayhead()
+                        }
+                        return TranscriptPlayhead(
+                            isActive: true, turns: layout.timelineIndex.activeSegmentIDs(at: currentTime),
+                            primary: layout.timelineIndex.activeSegmentID(at: currentTime))
+                    }) { playhead in
+                        let playbackActive = playhead.isActive
+                        let activeSegmentIds = playhead.turns
+                        let primaryActiveSegmentId = playhead.primary
 
                         ScrollViewReader { proxy in
                             ScrollView {
@@ -2813,7 +2854,7 @@ struct HomeNotetakerView: View {
                                             transcriptTurnRow(
                                                 doc: doc, seg: seg,
                                                 isPlayingTurn: playingTurn,
-                                                activeWordTime: playingTurn ? currentTime : nil,
+                                                followsPlayhead: playingTurn,
                                                 speakerMetaById: speakerMetaById)
                                                 .id(block.id)
                                         case .overlap(_, let group):
@@ -2822,7 +2863,7 @@ struct HomeNotetakerView: View {
                                                 segments: group,
                                                 activeSegmentIds: activeSegmentIds,
                                                 momentHighlightSegmentId: momentHighlightSegmentId,
-                                                activeWordTime: playbackActive ? currentTime : nil,
+                                                followsPlayhead: playbackActive,
                                                 speakerMetaById: speakerMetaById)
                                                 .id(block.id)
                                         case .pause(let ev):
@@ -2864,16 +2905,18 @@ struct HomeNotetakerView: View {
                 }
             } else {
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
-                notesEditor(
-                    text: Binding(
-                        get: { store.selectedMeetingNotes },
-                        set: { next in
-                            store.selectedMeetingNotes = next
-                            store.onSaveMeetingNotes?(doc.id, next)
-                        }
-                    ),
-                    placeholder: "Add notes, decisions, or action items for this meeting…"
-                )
+                ObservedLeaf(store.live.savedNotes) { _ in
+                    notesEditor(
+                        text: Binding(
+                            get: { store.selectedMeetingNotes },
+                            set: { next in
+                                store.selectedMeetingNotes = next
+                                store.onSaveMeetingNotes?(doc.id, next)
+                            }
+                        ),
+                        placeholder: "Add notes, decisions, or action items for this meeting…"
+                    )
+                }
             }
         }
         .background(alignment: .top) {
@@ -4527,6 +4570,12 @@ struct HomeNotetakerView: View {
         editingSpeakerId = nil
         editingTitle = false
         detailPane = .transcript
+        // The rows hold small covers only. The page draws the whole one: start on it now, while
+        // the transcript is being read.
+        if store.config.meetingAlbumArtEnabled {
+            let cover = LocalImageGenerator.meetingCoverURL(meetingDirectory: MeetingStore.sessionDirectory(id: id))
+            Task.detached(priority: .userInitiated) { _ = CoverAsset.load(cover) }
+        }
         store.selectMeeting(id: id)
     }
 
@@ -4722,7 +4771,7 @@ struct HomeNotetakerView: View {
         segments: [MeetingSegment],
         activeSegmentIds: Set<String>,
         momentHighlightSegmentId: String?,
-        activeWordTime: Double?,
+        followsPlayhead: Bool,
         speakerMetaById: [String: TranscriptSpeakerMeta]
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -4787,7 +4836,7 @@ struct HomeNotetakerView: View {
                             doc: doc,
                             seg: seg,
                             isPlayingTurn: playingTurn,
-                            activeWordTime: playingTurn ? activeWordTime : nil,
+                            followsPlayhead: playingTurn && followsPlayhead,
                             speakerMetaById: speakerMetaById,
                             insideOverlapGroup: true
                         )
@@ -4808,7 +4857,7 @@ struct HomeNotetakerView: View {
         doc: MeetingTranscriptDocument,
         seg: MeetingSegment,
         isPlayingTurn: Bool,
-        activeWordTime: Double?,
+        followsPlayhead: Bool,
         speakerMetaById: [String: TranscriptSpeakerMeta],
         insideOverlapGroup: Bool = false
     ) -> some View {
@@ -4829,6 +4878,10 @@ struct HomeNotetakerView: View {
                 ambientLayout: false
             )
         } else {
+            // Only the turn being spoken follows the playhead, and only from word to word.
+            ValueLeaf(playhead: audioPlayer.clock, select: {
+                followsPlayhead ? MeetingAudioPlayer.activeWordIndex(in: seg.words, at: $0) : nil
+            }) { _ in
             TranscriptTurnRowContainer(
             seg: seg,
             spkLabel: spkLabel,
@@ -4846,7 +4899,8 @@ struct HomeNotetakerView: View {
             directory: MeetingStore.sessionDirectory(id: doc.id),
             profiles: store.speakerProfiles,
             scheme: scheme,
-            turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
+            turnText: highlightedTurnText(
+                seg, isActive: isPlayingTurn, activeTime: followsPlayhead ? audioPlayer.currentTime : nil),
             doc: doc,
             onReview: { review in
                 store.onReviewSpeakerTurns?(doc.id, seg.speakerId, review)
@@ -4886,7 +4940,8 @@ struct HomeNotetakerView: View {
             onCopy: {
                 store.onCopyText?("\(spkLabel): \(seg.text)")
             }
-        )
+            )
+            }
         }
     }
 
@@ -5697,7 +5752,7 @@ private struct MeetingRowSleeve: View {
     @State private var attemptedKey: String?
 
     var body: some View {
-        let asset = (decoded?.url == url && decoded?.revision == revision) ? decoded?.asset : url.flatMap(CoverAsset.memory)
+        let asset = (decoded?.url == url && decoded?.revision == revision) ? decoded?.asset : url.flatMap(CoverThumbnailCache.memory)
         let targetKey = url.map { "\($0.path)|\(revision)|\(canGenerate)" }
         FramelessAlbumSleeve(
             image: asset?.image, palette: asset?.palette,
@@ -5715,7 +5770,7 @@ private struct MeetingRowSleeve: View {
                         .task(id: "\(targetKey)|\(active)") {
                             guard active else { return }
                             if decoded?.url == url, decoded?.revision == revision { return }
-                            let loaded = await PageLoading.run { CoverAsset.load(url) }
+                            let loaded = await CoverThumbnailCache.load(url)
                             guard !Task.isCancelled else { return }
                             decoded = loaded.map { (url, revision, $0) }
                             attemptedKey = targetKey

@@ -2412,10 +2412,11 @@ struct MeetingLiveTranscriptRail: View {
                 .fill(Surface.faintHairline(scheme))
                 .frame(height: 0.5)
 
+            ObservedLeaf(store.live.transcript) { transcript in
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        if store.meetingLiveSegments.isEmpty {
+                        if transcript.segments.isEmpty {
                             Text(
                                 store.isMeetingPaused
                                     ? "Recording paused — resume whenever you’re ready."
@@ -2425,7 +2426,7 @@ struct MeetingLiveTranscriptRail: View {
                             .foregroundStyle(.secondary)
                             .padding(.top, 12)
                         }
-                        ForEach(store.meetingLiveSegments) { seg in
+                        ForEach(transcript.segments) { seg in
                             let isYou = seg.speakerId == "YOU"
                             let color: Color = isYou ? Palette.accent : Color(red: 0.28, green: 0.58, blue: 0.96)
                             VStack(alignment: .leading, spacing: 2) {
@@ -2451,11 +2452,12 @@ struct MeetingLiveTranscriptRail: View {
                     .padding(12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onChange(of: store.meetingLiveSegments.count) {
+                .onChange(of: transcript.segments.count) {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("rail-bottom", anchor: .bottom)
                     }
                 }
+            }
             }
 
             Rectangle()
@@ -2511,15 +2513,16 @@ private struct LiveSegmentedMeterRow: View {
                             let level = CGFloat(min(1, max(0, levelProvider?() ?? 0)))
                             let t = ctx.date.timeIntervalSinceReferenceDate
                             let litCount = Int((level * CGFloat(barCount)).rounded())
-                            HStack(spacing: 0) {
-                                ForEach(0..<barCount, id: \.self) { i in
+                            // One canvas, not 34 views laid out again twelve times a second.
+                            Canvas { context, size in
+                                let step = (size.width - 2.2) / CGFloat(barCount - 1)
+                                let unlit = Color.primary.opacity(scheme == .dark ? 0.14 : 0.12)
+                                for i in 0..<barCount {
                                     let isLit = i < litCount
                                     let wave = isLit ? (0.45 + 0.55 * CGFloat(abs(sin(t * 9.0 + Double(i) * 0.65)))) : 0
                                     let h: CGFloat = isLit ? max(4, min(12, 4 + 8 * wave * max(0.4, level))) : 3
-                                    Capsule()
-                                        .fill(isLit ? tint.opacity(0.88) : Color.primary.opacity(scheme == .dark ? 0.14 : 0.12))
-                                        .frame(width: 2.2, height: h)
-                                    if i < barCount - 1 { Spacer(minLength: 0) }
+                                    let bar = CGRect(x: CGFloat(i) * step, y: (size.height - h) / 2, width: 2.2, height: h)
+                                    context.fill(Capsule().path(in: bar), with: .color(isLit ? tint.opacity(0.88) : unlit))
                                 }
                             }
                             .frame(height: 12)

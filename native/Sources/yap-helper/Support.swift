@@ -755,11 +755,22 @@ struct DaemonState: Codable, Equatable {
     var ambientPhase: String?
     var ambientRoute: String?
 
-    func write() {
+    /// What the window shows of it. The rest is for `state.json`: it changes with every second of
+    /// a meeting and every word said near Ambient, and the window has its own copies of it.
+    var shownInWindow: DaemonState {
+        var shown = self
+        shown.meetingElapsedSeconds = nil
+        shown.ambientPhase = nil
+        shown.ambientRoute = nil
+        return shown
+    }
+
+    /// Encodes and writes on the calling thread. The app goes through `DaemonStateWriter`.
+    func write(to url: URL) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return }
-        try? data.write(to: Paths.state, options: .atomic)
+        try? data.write(to: url, options: .atomic)
     }
 }
 

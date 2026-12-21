@@ -30,7 +30,8 @@ struct AmbientConversationView: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     let store: AppStore
     @ObservedObject var player: MeetingAudioPlayer
-    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
+    /// Not observed here: the audio bar and the turn being spoken follow it on their own.
+    let playhead: MeetingAudioPlayer.PlayheadClock
     let focus: AmbientConversationFocus
     let previewPlayback: AmbientTimelinePreview.Playback?
     let unlockedSession: UnlockedAmbientSession?
@@ -256,8 +257,9 @@ struct AmbientConversationView: View {
         let derived = self.derived
         let scope = self.scope(derived)
         let clock = derived.clock
-        let playhead: Double? = isThis && player.isAvailable && (player.isPlaying || player.currentTime > 0)
-            ? clock.transcriptTime(forAudio: player.currentTime) : nil
+        let head: (Double) -> Double? = { audio in
+            isThis && player.isAvailable && (player.isPlaying || audio > 0) ? clock.transcriptTime(forAudio: audio) : nil
+        }
 
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
@@ -273,7 +275,9 @@ struct AmbientConversationView: View {
                             chapterBar(derived: derived)
                         }
                         if !derived.key.isEmpty {
-                            audioBar(derived: derived, scope: scope, playhead: playhead)
+                            ObservedLeaf(playhead) { playhead in
+                                audioBar(derived: derived, scope: scope, playhead: head(playhead.currentTime))
+                            }
                         }
                         if !derived.key.isEmpty {
                             speakerAndSearchRow(derived: derived, scope: scope)
@@ -288,7 +292,11 @@ struct AmbientConversationView: View {
                     .fill(dayPalette?.hairlineColor(for: scheme) ?? Surface.faintHairline(scheme))
                     .frame(height: dayPalette != nil ? 0.75 : 0.5)
 
-                content(derived: derived, scope: scope, playhead: playhead)
+                ValueLeaf(playhead: playhead, select: { audio in
+                    player.isPlaying ? head(audio).flatMap { derived.index.activeSegmentID(at: $0) } : nil
+                }) { activeId in
+                    content(derived: derived, scope: scope, activeId: activeId)
+                }
             }
             .onChange(of: "\(focus.nonce)|\(derived.key)", initial: true) { _, _ in
                 applyFocus(proxy: proxy)
@@ -327,7 +335,13 @@ struct AmbientConversationView: View {
         .onChange(of: player.isLoading) { _, isLoading in
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
-        .onChange(of: self.playhead.currentTime) { _, _ in stopAtScopeEnd() }
+        .background {
+            ObservedLeaf(playhead) { playhead in
+                Color.clear
+                    .accessibilityHidden(true)
+                    .onChange(of: playhead.currentTime) { _, _ in stopAtScopeEnd() }
+            }
+        }
     }
 
     // MARK: Top bar
@@ -658,14 +672,11 @@ struct AmbientConversationView: View {
     // MARK: Transcript
 
     @ViewBuilder
-    private func content(derived: Derived, scope: Scope, playhead: Double?) -> some View {
+    private func content(derived: Derived, scope: Scope, activeId: String?) -> some View {
         if let doc {
             let key = searchKey(derived, scope)
             let rows = key.query.isEmpty ? derived.pages[key.chapter]?.rows : (searchResult?.key == key ? searchResult?.rows : nil)
             if let rows, !rows.isEmpty {
-                let activeId: String? = playhead.flatMap { t in
-                    player.isPlaying ? derived.index.activeSegmentID(at: t) : nil
-                }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(rows) { row in

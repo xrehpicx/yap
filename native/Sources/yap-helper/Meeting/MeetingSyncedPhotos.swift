@@ -106,13 +106,16 @@ struct MeetingSyncedPhotosBar: View {
                 .accessibilityElement(children: .combine)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 9) {
+                    // Lazy: a picture is read and decoded when its tile is first scrolled to.
+                    LazyHStack(alignment: .top, spacing: 9) {
                         ForEach(photos) { photo in
                             tile(photo)
                         }
                     }
                     .padding(.vertical, 1)
                 }
+                // A lazy stack takes all the height it is offered; this row is as tall as a tile.
+                .fixedSize(horizontal: false, vertical: true)
             }
             .sheet(item: $lightboxPhoto) { photo in
                 AmbientPhotoLightboxView(photo: photo, previewImage: previewImages[photo.id]) { lightboxPhoto = nil }

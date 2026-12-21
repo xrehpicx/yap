@@ -1054,8 +1054,16 @@ actor LocalImageGenerator {
     }
 
     nonisolated static func clearDecodedImageCache() {
+        decodedImageLock.withLock { decodedImageEvictions &+= 1 }
         decodedImageCache.removeAllObjects()
     }
+
+    /// Counts the times the cache was cleared, so a decode one of them overtook is not put back:
+    /// a cover the Ambient Vault withholds may be mid-decode when it locks.
+    private nonisolated static let decodedImageLock = NSLock()
+    private nonisolated(unsafe) static var decodedImageEvictions: UInt64 = 0
+
+    nonisolated static var decodedImageEvictionCount: UInt64 { decodedImageLock.withLock { decodedImageEvictions } }
 
     /// Render-time read. NSCache synchronizes lookups without locking around I/O or decoding.
     nonisolated static func memoryImage(at url: URL) -> NSImage? {
@@ -1072,6 +1080,7 @@ actor LocalImageGenerator {
         let stamp = BlurredCoverBackdropCache.cacheKey(forFileAt: url)
         if let hit = decodedImageCache.object(forKey: path), hit.stamp == stamp { return hit.image }
         decodedImageCache.removeObject(forKey: path)
+        let evictions = decodedImageEvictionCount
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
         else {
@@ -1079,7 +1088,10 @@ actor LocalImageGenerator {
             return nil
         }
         let image = NSImage(cgImage: cg, size: .zero)
-        decodedImageCache.setObject(DecodedCover(stamp: stamp, image: image), forKey: path, cost: cg.bytesPerRow * cg.height)
+        decodedImageLock.withLock {
+            guard decodedImageEvictions == evictions else { return }
+            decodedImageCache.setObject(DecodedCover(stamp: stamp, image: image), forKey: path, cost: cg.bytesPerRow * cg.height)
+        }
         return image
     }
 

@@ -84,10 +84,11 @@ struct AmbientSearchSettings: View {
                 }
             }
             let mismatch = !store.config.ambientSearchOwnerID.isEmpty && owner != store.config.ambientSearchOwnerID
-            let paused = !store.ambientSnapshot.isActivelyListening || store.ambientSnapshot.isDeferredByThermalOrBattery
-            Text(mismatch ? "Paused. Reconnect your Voice ID or turn off Only my voice."
-                 : paused ? "Paused until Ambient can process speech." : store.ambientSearchStatus)
-                .font(.callout).foregroundStyle(.secondary)
+            ValueLeaf(ambient: store.live.ambient, select: { !$0.isActivelyListening || $0.isDeferredByThermalOrBattery }) { paused in
+                Text(mismatch ? "Paused. Reconnect your Voice ID or turn off Only my voice."
+                     : paused ? "Paused until Ambient can process speech." : store.ambientSearchStatus)
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         }
     }
 }

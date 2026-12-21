@@ -67,8 +67,12 @@ final class EnhancementModelStateSink: @unchecked Sendable {
     func post(_ model: MeetingEnhancementModel, _ state: MeetingEnhancementModelState, onlyWhileDownloading: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let store = self?.store else { return }
-            if onlyWhileDownloading && !store.enhancementModelState(model).isDownloading { return }
-            store.enhancementModels[model] = state
+            let shown = store.enhancementModelState(model)
+            if onlyWhileDownloading && !shown.isDownloading { return }
+            // Progress arrives far more often than the whole percent it is shown as.
+            if case .downloading(let old) = shown, case .downloading(let new) = state,
+               Int(old * 100) == Int(new * 100) { return }
+            if shown != state { store.enhancementModels[model] = state }
         }
     }
 }
@@ -188,6 +192,9 @@ final class AppStore: ObservableObject {
     let settingsNavigation = SettingsNavigationModel()
     let coverBackdrops = CoverBackdropModel()
     let ambientNavigation = AmbientNavigationModel()
+    /// What changes while nobody touches the window: the meeting clock, the live transcript,
+    /// Ambient's status and so on, each observed only by the views that show it.
+    let live = LiveUIState()
 
     var selectedTab: Tab {
         get { tabSelection.selectedTab }
@@ -205,13 +212,6 @@ final class AppStore: ObservableObject {
                 settingsNavigation.selectedCategory = newValue
             }
         }
-    }
-    /// Live AppKit window visibility/occlusion tracking (defaults to `true` for off-screen preview tests).
-    @Published var isMainWindowVisibleOnScreen: Bool = true
-    @Published var isMainWindowKey: Bool = true
-    /// True only while the main Yap window is visible on screen, unoccluded, and key.
-    var isWindowAnimating: Bool {
-        isMainWindowVisibleOnScreen && isMainWindowKey
     }
     @Published var homeStatsStyle: HomeStatsStyle =
         UserDefaults.standard.string(forKey: HomeStatsStyle.storageKey).flatMap(HomeStatsStyle.init(rawValue:)) ?? .timeline
@@ -240,7 +240,6 @@ final class AppStore: ObservableObject {
     @Published var hotkeyDisplay: String = "fn"
     @Published var hotkeyIsModifierOnly: Bool = true
     @Published var hotkeyError: String? = nil
-    @Published var modelCacheStamp: Int = 0
     @Published var showOnboarding: Bool = false
     @Published var onboardingStep = 0
     @Published var updateStatus: UpdateStatus = .idle
@@ -289,11 +288,8 @@ final class AppStore: ObservableObject {
     @Published var finalizingMeetingIds: Set<String> = []
     @Published var meetingActiveTitle: String = ""
     @Published var meetingActiveCaptureMode: MeetingCaptureMode = .dualChannel
-    @Published var meetingElapsedSeconds: Double = 0
     @Published var meetingStatusMessage: String? = nil
     @Published var meetingSystemAudioWarning: Bool = false
-    @Published var meetingLiveSegments: [MeetingSegment] = []
-    @Published var activeMeetingNotes: String = ""
     /// Timestamped moments (bookmarks and notes) of the live meeting, oldest first.
     @Published var activeMeetingMoments: [MeetingMoment] = []
     /// Moments of the meeting open for review.
@@ -468,8 +464,8 @@ final class AppStore: ObservableObject {
                                preview: preview, manifest: manifest, vault: vault, directory: directory)
             }
             guard !Task.isCancelled, let self else { return }
-            self.homeCoverManifest = result?.manifest
-            self.homeCoverImage = result?.asset.image
+            if self.homeCoverManifest != result?.manifest { self.homeCoverManifest = result?.manifest }
+            if self.homeCoverImage !== result?.asset.image { self.homeCoverImage = result?.asset.image }
             self.homeCoverBackdrop = result.map {
                 WindowCoverBackdrop(imagePath: $0.url.path, palette: $0.asset.palette, height: 224,
                                     opacity: 0.56, revision: self.homeCoverRevision, maskOpaqueStop: 0.44,
@@ -537,7 +533,14 @@ final class AppStore: ObservableObject {
     /// Clears the cover on screen when the vault, as it is now, withholds any version of it.
     /// On the main thread and without waiting: the sealed check is one `lstat` per Ambient photo.
     private func withholdHomeCoverNow() {
-        guard homeCoverVault().withholdsAny(in: homeCoverManifest) else { return }
+        let vault = homeCoverVault()
+        if vault.ambientVaultLocked || !vault.sealingSessionIds.isEmpty {
+            // Not only off the screen: out of memory, with every other version and every past day
+            // History has drawn. What may still be shown is decoded again.
+            LocalImageGenerator.clearDecodedImageCache()
+            BlurredCoverBackdropCache.removeAll()
+        }
+        guard vault.withholdsAny(in: homeCoverManifest) else { return }
         homeCoverManifest = nil
         homeCoverImage = nil
         homeCoverBackdrop = nil
@@ -573,7 +576,6 @@ final class AppStore: ObservableObject {
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = [] {
         didSet { timelineRevision &+= 1 }
     }
-    @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
     @Published var ambientSearchStatus = ""
     var onReloadAmbientSearch: (() -> Void)?
     @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load() {
@@ -628,7 +630,10 @@ final class AppStore: ObservableObject {
         if locked {
             // The vault is on: everything but the unlocked moment's photos leaves this instant.
             let kept = ambientSyncedMedia.filter { unlocked != nil && $0.sessionId == unlocked }
-            if kept.count != ambientSyncedMedia.count { ambientSyncedMedia = kept }
+            if kept.count != ambientSyncedMedia.count {
+                AmbientPhotoImageCache.evict(ambientSyncedMedia.filter { unlocked == nil || $0.sessionId != unlocked })
+                ambientSyncedMedia = kept
+            }
         }
         Task.detached(priority: .utility) { [weak self] in
             let photos = AmbientTimelineStore.loadSyncedPhotos(
@@ -636,7 +641,12 @@ final class AppStore: ObservableObject {
             await MainActor.run { [weak self] in
                 // A reload asked for since (a lock, a Forget) is the one that counts.
                 guard let self, self.ambientMediaLoadGeneration == generation else { return }
-                if self.ambientSyncedMedia != photos { self.ambientSyncedMedia = photos }
+                guard self.ambientSyncedMedia != photos else { return }
+                // One that is gone (its moment was sealed or forgotten) is not kept decoded, unless
+                // a meeting still shows it.
+                let still = Set(photos.map(\.id)).union(self.meetingSyncedMedia.map(\.id))
+                AmbientPhotoImageCache.evict(self.ambientSyncedMedia.filter { !still.contains($0.id) })
+                self.ambientSyncedMedia = photos
             }
         }
     }
@@ -653,7 +663,10 @@ final class AppStore: ObservableObject {
         }
         ambientMediaLoadGeneration &+= 1
         let kept = ambientSyncedMedia.filter { $0.sessionId != id }
-        if kept.count != ambientSyncedMedia.count { ambientSyncedMedia = kept }
+        if kept.count != ambientSyncedMedia.count {
+            AmbientPhotoImageCache.evict(ambientSyncedMedia.filter { $0.sessionId == id })
+            ambientSyncedMedia = kept
+        }
         reloadAmbientSyncedMedia()
     }
 
@@ -687,7 +700,11 @@ final class AppStore: ObservableObject {
             let kept = meetingSyncedMedia.filter {
                 $0.attachedTo == PhoneSyncMediaAttachment.meeting.rawValue && $0.kind != .ambientPhoto
             }
-            if kept.count != meetingSyncedMedia.count { meetingSyncedMedia = kept }
+            if kept.count != meetingSyncedMedia.count {
+                let still = Set(kept.map(\.id))
+                AmbientPhotoImageCache.evict(meetingSyncedMedia.filter { !still.contains($0.id) })
+                meetingSyncedMedia = kept
+            }
         }
         Task.detached(priority: .utility) { [weak self] in
             let photos = MeetingSyncedPhotos.load(root: root, meetingsRoot: meetingsRoot, ambientVaultLocked: locked)
@@ -906,8 +923,6 @@ final class AppStore: ObservableObject {
             }
         }
     }
-    /// Live phase of the 5-second voice check inside `NearbyAmbientVoiceCheckSheet`.
-    @Published var nearbyAmbientQuickVoiceCheckState: NearbyAmbientQuickVoiceCheckState = .choose
     @Published var roomJoinPhase: RoomJoinPhase = .idle
     /// Banner ids the user chose "Record Solo" for (hidden until that Yapper stops).
     @Published var dismissedNearbyRoomIds: Set<String> = []
@@ -924,15 +939,15 @@ final class AppStore: ObservableObject {
     private(set) var documentRevision = 0
     @Published private(set) var loadingMeetingDetail = false
     @Published private(set) var selectedMeetingLiveSegments: [MeetingSegment] = []
-    @Published var selectedMeetingNotes: String = ""
+    /// Whether `selectedMeetingNotes` says anything. Kept by its setter.
+    @Published var selectedMeetingHasNotes = false
     /// Per-meeting manual override for the right-hand Notes pane while reviewing a saved meeting.
     /// `nil` means auto: visible only when the meeting has notes or moments, hidden when empty so
     /// the multitrack timeline and transcript use the full window width.
     @Published var meetingNotesPaneOverride: Bool? = nil
 
     var selectedMeetingHasNotesOrMoments: Bool {
-        !selectedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !selectedMeetingMoments.isEmpty
+        selectedMeetingHasNotes || !selectedMeetingMoments.isEmpty
     }
 
     /// The right-hand companion rail (Notes, plus Agent panels when present) while reviewing a
@@ -1387,14 +1402,16 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func reloadHistory() {
+    /// `onlyIfChanged` is for looking again when nothing is known to have changed (the window came
+    /// to the front): finding the same history then redraws nothing and re-reads no Vibes.
+    func reloadHistory(onlyIfChanged: Bool = false) {
         historyTask?.cancel()
         historyTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             let snapshot = await PageLoading.run { HistorySnapshot(History.entries(limit: 200)) }
             guard !Task.isCancelled, let self else { return }
-            self.applyHistory(snapshot)
-            self.historyRevision &+= 1
+            let changed = self.applyHistory(snapshot)
+            if changed || !onlyIfChanged { self.historyRevision &+= 1 }
         }
     }
 
@@ -1563,7 +1580,7 @@ final class AppStore: ObservableObject {
             let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
                 guard let self, self.libraryLoadGeneration == libraryGen else { return }
-                self.homeLibrary = library
+                if sessionsChanged || library.key != self.homeLibrary.key { self.homeLibrary = library }
                 if sessionsChanged {
                     self.meetingSessions = sessions
                     self.meetingsRevision &+= 1
@@ -1579,7 +1596,7 @@ final class AppStore: ObservableObject {
                 }
                 if refreshingSelection, self.selectionGeneration == selection, self.selectedMeetingId == currentSel {
                     if documentChanged { self.selectedMeetingDocument = doc }
-                    self.selectedMeetingLiveSegments = liveSegs
+                    if self.selectedMeetingLiveSegments != liveSegs { self.selectedMeetingLiveSegments = liveSegs }
                     if self.selectedMeetingMoments != moments {
                         self.selectedMeetingMoments = moments
                     }
@@ -1588,7 +1605,7 @@ final class AppStore: ObservableObject {
                     }
                     if currentSel != nil && self.selectedMeetingNotes.isEmpty && !notes.isEmpty {
                         self.selectedMeetingNotes = notes
-                    } else if currentSel == nil {
+                    } else if currentSel == nil, !self.selectedMeetingNotes.isEmpty {
                         self.selectedMeetingNotes = ""
                     }
                 }
@@ -1643,6 +1660,8 @@ final class AppStore: ObservableObject {
         setHistory([])
         BlurredCoverBackdropCache.removeAll()
         LocalImageGenerator.clearDecodedImageCache()
+        CoverThumbnailCache.cache.removeAll()
+        AmbientPhotoImageCache.removeAll()
     }
 
     func selectMeeting(id: String?) {
@@ -1863,16 +1882,21 @@ final class AppStore: ObservableObject {
         historyRevision &+= 1
     }
 
-    private func applyHistory(_ snapshot: HistorySnapshot) {
+    @discardableResult
+    private func applyHistory(_ snapshot: HistorySnapshot) -> Bool {
+        var changed = false
         if snapshot.entries != historyEntries {
             historyFilters = snapshot.filters
             historyEntries = snapshot.entries
             modelMeasuredStats = snapshot.measured
+            changed = true
         }
         if snapshot.days != historyDays {
             historyDays = snapshot.days
             stats = snapshot.stats
+            changed = true
         }
+        return changed
     }
 
     private var systemChecksTask: Task<Void, Never>?
@@ -2477,7 +2501,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show(tab: AppStore.Tab? = nil) {
         if let tab { store.selectedTab = tab }
         store.refreshSystemChecks()
-        store.reloadHistory()
+        store.reloadHistory(onlyIfChanged: true)
         store.reloadMeetings()
 
         if let window {
@@ -2579,7 +2603,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         syncWindowVisibilityState()
         store.refreshSystemChecks()
-        store.reloadHistory()
+        store.reloadHistory(onlyIfChanged: true)
+        // Read again even when the history is the same: the vault, or the file, may have changed.
+        store.refreshCachedHomeCover()
         store.reloadMeetings()
     }
 
@@ -2994,8 +3020,8 @@ struct MainWindowView: View {
                     IsolatedTabContainerHost(
                         store: store,
                         tabSelection: store.tabSelection,
+                        windowPresence: store.live.window,
                         chrome: chrome,
-                        isWindowOnScreen: store.isMainWindowVisibleOnScreen,
                         colorScheme: scheme
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3010,7 +3036,7 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.modelStatusDidChangeNotification)) { _ in
             store.refreshModelAvailability()
         }
-        .environment(\.yapWindowOnScreen, store.isMainWindowVisibleOnScreen)
+        .modifier(WindowOnScreenEnvironment(window: store.live.window))
         .ignoresSafeArea()
         .tint(Palette.accent)
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
@@ -3088,8 +3114,8 @@ private struct MainWindowTopChrome: View {
 private struct IsolatedTabContainerHost: View {
     let store: AppStore
     @ObservedObject var tabSelection: AppStore.TabSelectionModel
+    @ObservedObject var windowPresence: WindowPresenceModel
     let chrome: WindowChrome
-    let isWindowOnScreen: Bool
     let colorScheme: ColorScheme
 
     var body: some View {
@@ -3097,7 +3123,7 @@ private struct IsolatedTabContainerHost: View {
             selectedTab: tabSelection.selectedTab,
             store: store,
             chrome: chrome,
-            isWindowOnScreen: isWindowOnScreen,
+            isWindowOnScreen: windowPresence.isOnScreen,
             colorScheme: colorScheme
         )
     }
@@ -3363,16 +3389,18 @@ private struct TopBar: View {
 
             // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
             // with matched-geometry sliding thumb across all five destinations.
-            TabSwitcher(
-                selection: $tabSelection.selectedTab,
-                ambientEnabled: Binding(
-                    get: { store.config.ambientEnabled },
-                    set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
-                ),
-                ambientSnapshot: store.ambientSnapshot,
-                ambientDotColor: ambientDotColor,
-                ambientTooltip: ambientTooltip
-            )
+            ObservedLeaf(store.live.ambient) { ambient in
+                TabSwitcher(
+                    selection: $tabSelection.selectedTab,
+                    ambientEnabled: Binding(
+                        get: { store.config.ambientEnabled },
+                        set: { enabled in store.updateConfig { $0.ambientEnabled = enabled } }
+                    ),
+                    ambientSnapshot: ambient.snapshot,
+                    ambientDotColor: ambientDotColor,
+                    ambientTooltip: ambientTooltip
+                )
+            }
         }
         .frame(height: chrome.barHeight)
         .onChange(of: store.showsHomeHeaderChrome) { _, visible in
@@ -6326,20 +6354,22 @@ private struct SettingsView: View {
         Section {
             Toggle(isOn: binding(\.ambientEnabled)) {
                 Text("Always-On Ambient Recording")
-                Text(ambientSubtitleText)
+                ObservedLeaf(store.live.ambient) { Text(ambientSubtitleText($0.snapshot)) }
             }
 
             if store.config.ambientEnabled {
                 LabeledContent {
                     HStack(spacing: 6) {
-                        let isMuted: Bool = {
-                            if case .privacyMuted = store.ambientSnapshot.phase { return true }
-                            return false
-                        }()
-                        Button(isMuted ? "Resume Listening" : "Privacy Mute") {
-                            store.onSetAmbientPrivacyMute?(!isMuted, nil)
+                        ObservedLeaf(store.live.ambient) { ambient in
+                            let isMuted: Bool = {
+                                if case .privacyMuted = ambient.snapshot.phase { return true }
+                                return false
+                            }()
+                            Button(isMuted ? "Resume Listening" : "Privacy Mute") {
+                                store.onSetAmbientPrivacyMute?(!isMuted, nil)
+                            }
+                            .buttonStyle(MatteButtonStyle())
                         }
-                        .buttonStyle(MatteButtonStyle())
 
                         Menu("Snooze") {
                             Button("15 minutes") { store.onSetAmbientPrivacyMute?(true, 15 * 60) }
@@ -6361,7 +6391,7 @@ private struct SettingsView: View {
                     }
                 } label: {
                     Text("Ambient privacy controls")
-                    Text(store.ambientSnapshot.phase.label)
+                    ObservedLeaf(store.live.ambient) { Text($0.snapshot.phase.label) }
                 }
 
                 AmbientVaultSettingsRow(store: store)
@@ -6417,9 +6447,9 @@ private struct SettingsView: View {
         }
     }
 
-    private var ambientSubtitleText: String {
-        if store.config.ambientEnabled, !store.ambientSnapshot.routeReason.isEmpty {
-            return "\(store.ambientSnapshot.phase.label) · \(store.ambientSnapshot.routeReason)"
+    private func ambientSubtitleText(_ snapshot: AmbientRecordingController.Snapshot) -> String {
+        if store.config.ambientEnabled, !snapshot.routeReason.isEmpty {
+            return "\(snapshot.phase.label) · \(snapshot.routeReason)"
         }
         return "Continuously listens for speech locally (0 bytes written during silence) while keeping AirPods in high-quality audio."
     }
@@ -6658,12 +6688,11 @@ private struct SettingsView: View {
 
     private var modelSection: some View {
         Section {
-            let _ = store.modelCacheStamp
             let selectedOther = ModelID.otherModels.contains { $0.rawValue == store.config.model }
             ForEach(ModelID.speedPresets, id: \.self) { model in
                 ModelRow(
                     model: model,
-                    cacheStamp: store.modelCacheStamp,
+                    modelCache: store.live.modelCache,
                     showUnderlyingModelName: true,
                     selected: store.config.model == model.rawValue,
                     ready: store.state.modelReady,
@@ -6710,7 +6739,7 @@ private struct SettingsView: View {
                         ForEach(ModelID.otherModels, id: \.self) { model in
                             ModelRow(
                                 model: model,
-                                cacheStamp: store.modelCacheStamp,
+                                modelCache: store.live.modelCache,
                                 showUnderlyingModelName: false,
                                 selected: store.config.model == model.rawValue,
                                 ready: store.state.modelReady,
@@ -7664,7 +7693,7 @@ struct ModelMeasuredStats: Equatable {
 
 private struct ModelRow: View {
     let model: ModelID
-    let cacheStamp: Int
+    @ObservedObject var modelCache: ModelCacheModel
     let showUnderlyingModelName: Bool
     let selected: Bool
     let ready: Bool
@@ -7779,7 +7808,7 @@ private struct ModelRow: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .task(id: "\(cacheStamp)|\(ready)") {
+        .task(id: "\(modelCache.stamp)|\(ready)") {
             let model = model
             let value = await PageLoading.run { model.isCached }
             if !Task.isCancelled { cached = value }

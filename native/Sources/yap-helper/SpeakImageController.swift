@@ -222,7 +222,8 @@ final class SpeakImageController {
             Task { @MainActor [weak self] in
                 guard let self, self.isListening else { return }
                 let level = self.recorder.level
-                self.overlay.model.audioLevel = min(1.0, max(0.0, level * 2.2))
+                let shown = min(1.0, max(0.0, level * 2.2))
+                if self.overlay.model.level.value != shown { self.overlay.model.level.value = shown }
             }
         }
     }
@@ -230,7 +231,7 @@ final class SpeakImageController {
     private func stopLevelMeter() {
         levelTimer?.invalidate()
         levelTimer = nil
-        overlay.model.audioLevel = 0
+        if overlay.model.level.value != 0 { overlay.model.level.value = 0 }
     }
 
     private func cancelSessionInternal() {

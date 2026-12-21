@@ -5,11 +5,11 @@ struct LylaSettingsSection: View {
     @ObservedObject var store: AppStore
     @State private var showCommands = false
 
-    private var guidance: String {
+    private func guidance(_ snapshot: AmbientRecordingController.Snapshot) -> String {
         if !store.config.ambientEnabled { return "Turn on Ambient recording below to use voice commands." }
         if !store.state.accessibility { return "Allow Yap in System Settings → Privacy & Security → Accessibility." }
         if !store.state.modelReady { return "Waiting for the local dictation model." }
-        if !store.ambientSnapshot.isActivelyListening || !store.ambientSnapshot.activeMutedPeers.isEmpty {
+        if !snapshot.isActivelyListening || !snapshot.activeMutedPeers.isEmpty {
             return "Voice commands are paused until Ambient can listen again."
         }
         return "Focus an empty text field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”"
@@ -21,7 +21,9 @@ struct LylaSettingsSection: View {
                 store.updateConfig { $0.lylaEnabled = enabled }
             })) {
                 Text("Listen for voice commands")
-                Text(store.config.lylaEnabled ? guidance : "Say a custom phrase directly, or use “Hey Lyla” to dictate or read aloud. Requires Ambient recording and Accessibility.")
+                if store.config.lylaEnabled {
+                    ObservedLeaf(store.live.ambient) { Text(guidance($0.snapshot)) }
+                } else { Text("Say a custom phrase directly, or use “Hey Lyla” to dictate or read aloud. Requires Ambient recording and Accessibility.") }
             }
             LabeledContent {
                 Button("Manage Commands…") { showCommands = true }

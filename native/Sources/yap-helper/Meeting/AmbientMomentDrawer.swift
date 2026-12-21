@@ -21,7 +21,8 @@ struct AmbientMomentDrawer: View {
     let profiles: [SpeakerVoiceprintStore.Entry]
     let store: AppStore
     @ObservedObject var player: MeetingAudioPlayer
-    @ObservedObject var playhead: MeetingAudioPlayer.PlayheadClock
+    /// Not observed here: the position, the strip and the turn being spoken follow it on their own.
+    let playhead: MeetingAudioPlayer.PlayheadClock
     @Binding var playRequest: AmbientPlayRequest?
     let previewPlayback: AmbientTimelinePreview.Playback?
     /// Present when this moment was unlocked for a single access via Touch ID / Secure Enclave.
@@ -142,28 +143,33 @@ struct AmbientMomentDrawer: View {
         let playing = isThis && player.isPlaying
         let loading = isThis && player.isLoading
         let noAudio = isThis && triedLoading && !player.isLoading && !player.isAvailable && pendingAudioTime == nil
-        let playhead: Double? = isThis && player.isAvailable && (player.isPlaying || player.currentTime > 0)
-            ? clock.transcriptTime(forAudio: player.currentTime) : nil
+        let head: (Double) -> Double? = { audio in
+            isThis && player.isAvailable && (player.isPlaying || audio > 0) ? clock.transcriptTime(forAudio: audio) : nil
+        }
 
         return VStack(alignment: .leading, spacing: 6) {
             actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
                 .disabled(doc != nil && derived.key.isEmpty)
 
             if let doc, !derived.key.isEmpty {
-                AmbientSeekStrip(
+                ObservedLeaf(playhead) { playhead in AmbientSeekStrip(
                     summary: derived.strip,
                     contentKey: derived.stripKey,
                     segments: doc.segments,
                     runs: derived.runs,
                     clock: clock,
-                    playhead: playhead,
+                    playhead: head(playhead.currentTime),
                     scheme: scheme,
                     onScrub: { t in
                         if isThis, player.isAvailable, let audio = clock.audioTime(for: t) { player.seek(to: audio) }
                     },
                     onSeek: { t in play(fromTranscript: max(t, clock.base + clock.audioOffset)) }
-                )
-                transcript(doc: doc, derived: derived, playhead: playhead)
+                ) }
+                ValueLeaf(playhead: playhead, select: { audio in
+                    player.isPlaying ? head(audio).flatMap { derived.index.activeSegmentID(at: $0) } : nil
+                }) { activeId in
+                    transcript(doc: doc, derived: derived, activeId: activeId)
+                }
             } else {
                 ProgressView().controlSize(.small).padding(.vertical, 6)
             }
@@ -210,7 +216,7 @@ struct AmbientMomentDrawer: View {
                             .frame(width: 10)
                     }
                     Text(playing ? "Pause" : "Play")
-                    Text(positionLabel(clock: clock))
+                    ValueLeaf(playhead: playhead, select: { positionLabel(clock: clock, at: $0) }) { Text($0) }
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Color.secondary.opacity(0.8))
                 }
@@ -276,21 +282,18 @@ struct AmbientMomentDrawer: View {
         .lineLimit(1)
     }
 
-    private func positionLabel(clock: AmbientMomentClock) -> String {
+    private func positionLabel(clock: AmbientMomentClock, at audio: Double) -> String {
         let total = AmbientFormat.clock(clock.total)
         guard isThis, player.isAvailable else { return total }
-        return "\(AmbientFormat.clock(clock.display(clock.transcriptTime(forAudio: player.currentTime)))) / \(total)"
+        return "\(AmbientFormat.clock(clock.display(clock.transcriptTime(forAudio: audio)))) / \(total)"
     }
 
     // MARK: Transcript
 
     @ViewBuilder
-    private func transcript(doc: MeetingTranscriptDocument, derived: Derived, playhead: Double?) -> some View {
+    private func transcript(doc: MeetingTranscriptDocument, derived: Derived, activeId: String?) -> some View {
         let clock = derived.clock
         let visible = showAllTurns ? derived.lines : Self.prefix(derived.lines, turns: Self.turnLimit)
-        let activeId: String? = playhead.flatMap { t in
-            player.isPlaying ? derived.index.activeSegmentID(at: t) : nil
-        }
         LazyVStack(alignment: .leading, spacing: 4) {
             ForEach(visible) { line in
                 switch line {

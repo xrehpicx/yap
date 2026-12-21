@@ -1577,16 +1577,19 @@ final class MeetingHUD {
         systemAudioWarning: Bool = false,
         notes: String? = nil
     ) {
-        model.elapsed = elapsed
-        model.dualChannel = dualChannel
-        model.title = title
-        model.isPaused = isPaused
-        model.systemAudioWarning = systemAudioWarning
+        // Called every second: only what changed is published, so a tick redraws the clock once.
+        if model.elapsed != elapsed { model.elapsed = elapsed }
+        if model.dualChannel != dualChannel { model.dualChannel = dualChannel }
+        if model.title != title { model.title = title }
+        if model.isPaused != isPaused { model.isPaused = isPaused }
+        if model.systemAudioWarning != systemAudioWarning { model.systemAudioWarning = systemAudioWarning }
         if let notes, model.notes != notes {
             model.notes = notes
         }
-        model.visible = true
-        panel.ignoresMouseEvents = false
+        if !model.visible {
+            model.visible = true
+            panel.ignoresMouseEvents = false
+        }
         if !panel.isVisible {
             let visibleFrames = NSScreen.screens.map(\.visibleFrame)
             let size = currentPanelSize()
@@ -1666,6 +1669,8 @@ final class MeetingHUD {
     }
 
     func hide() {
+        // Called every second while the chip is minimized to the menu bar: already hidden is done.
+        guard model.visible || model.composer != nil || model.notesExpanded else { return }
         dragStartMouse = nil
         dragStartOrigin = nil
         didDrag = false

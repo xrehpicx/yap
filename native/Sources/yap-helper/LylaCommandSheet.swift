@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LylaCommandSheet: View {
     @ObservedObject var store: AppStore
+    @ObservedObject private var ambient: AmbientStatusModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var session: Session
@@ -118,6 +119,7 @@ struct LylaCommandSheet: View {
 
     init(store: AppStore, session: Session = Session()) {
         self.store = store
+        self.ambient = store.live.ambient
         _session = State(initialValue: session)
     }
 
@@ -135,7 +137,7 @@ struct LylaCommandSheet: View {
         if !store.config.ambientEnabled || !store.config.lylaEnabled {
             return "To use commands, enable Ambient recording and “Listen for voice commands” in Settings."
         }
-        if !store.ambientSnapshot.isActivelyListening { return "Voice commands are paused while Ambient is off or paused." }
+        if !ambient.snapshot.isActivelyListening { return "Voice commands are paused while Ambient is off or paused." }
         if !store.activeAmbientMutedPeers.isEmpty { return "A nearby privacy mute is active." }
         if !store.state.modelReady { return "Waiting for the local speech model." }
         if !store.state.accessibility { return "Allow Accessibility for Yap in System Settings." }
