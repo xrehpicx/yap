@@ -381,6 +381,7 @@ final class YapAppModel: ObservableObject {
 
     init(store: YapSharedStore = .shared) {
         self.store = store
+        store.keepDecodedValues()
         let sync = YapSyncManager(store: store)
         self.sync = sync
         self.remoteMac = YapRemoteMacSessionService(store: store, api: sync.remoteAPI)
@@ -2170,6 +2171,8 @@ final class YapAppModel: ObservableObject {
                 self?.bridgeTick()
             }
         }
+        // iOS may line it up with other work. Far inside `heartbeatFreshness`.
+        bridgeTimer?.tolerance = YapBridgeTiming.heartbeatInterval * 0.15
     }
 
     func stopVoiceBridge() {
@@ -3006,6 +3009,8 @@ final class YapAppModel: ObservableObject {
         level = speechService.takeAmbientLevel()
         #endif
         if meetingWaveform.ingest(level: level, at: ProcessInfo.processInfo.systemUptime) {
+            // Each bar is an update of the Live Activity, for as long as the meeting lasts.
+            meetingWaveform.setInterval(YapWaveformMeter.interval(for: .current))
             refreshLiveActivity()
         }
     }
@@ -3035,6 +3040,10 @@ final class YapAppModel: ObservableObject {
         let failure = await speechService.startAmbientCapture(
             preferredEngine: { [weak self] in
                 self?.settings.speechEngine ?? .appleOnDevice
+            },
+            soundUse: { [weak self] in
+                guard let settings = self?.settings else { return (false, false) }
+                return (settings.soundTaggingEnabled, settings.ambientAlerts.watchesSounds)
             },
             onTurn: { [weak self] text, saidAt, acoustics, meetingId in
                 self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics, meetingId: meetingId)
@@ -3119,7 +3128,7 @@ final class YapAppModel: ObservableObject {
             window: selectedCatchUpWindow,
             privacyLockEnabled: settings.privacyLockEnabled
         )
-        sync.requestAutoSync(after: 6)
+        sync.requestConversationSync()
     }
     #endif
 

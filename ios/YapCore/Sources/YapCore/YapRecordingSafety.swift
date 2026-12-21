@@ -80,11 +80,26 @@ public struct YapCaptureGate: Equatable, Sendable {
 /// box in the app keeps it under the lock the audio thread takes.
 public struct YapGatedSampleBuffer: Sendable {
     public private(set) var gate = YapCaptureGate()
-    public private(set) var samples: [Float] = []
+    private var blocks = YapSampleBlocks()
     /// Samples that arrived and were not kept, since `begin`.
     public private(set) var droppedSampleCount = 0
 
     public init() {}
+
+    /// How many samples have been recorded.
+    public var count: Int {
+        blocks.count
+    }
+
+    /// A copy of everything recorded so far. `count` is the cheap way to ask how much.
+    public var samples: [Float] {
+        blocks.copy(0..<blocks.count)
+    }
+
+    /// A copy of the samples in `range`, as far as there are any.
+    public func copy(_ range: Range<Int>) -> [Float] {
+        blocks.copy(range)
+    }
 
     public var admitsAudio: Bool {
         gate.admitsAudio
@@ -102,7 +117,7 @@ public struct YapGatedSampleBuffer: Sendable {
     /// in the same step that opens the capture, so not one buffer slips in between.
     @discardableResult
     public mutating func begin(paused: Bool) -> Int {
-        samples.removeAll(keepingCapacity: true)
+        blocks.removeAll()
         droppedSampleCount = 0
         return gate.begin(pausedFor: paused ? [.user] : [])
     }
@@ -117,11 +132,17 @@ public struct YapGatedSampleBuffer: Sendable {
     /// Returns whether it was kept.
     @discardableResult
     public mutating func append(_ new: [Float], generation: Int) -> Bool {
+        new.withUnsafeBufferPointer { append($0, generation: generation) }
+    }
+
+    /// The same, straight from the converter's buffer.
+    @discardableResult
+    public mutating func append(_ new: UnsafeBufferPointer<Float>, generation: Int) -> Bool {
         guard gate.isCurrent(generation), gate.admitsAudio else {
             droppedSampleCount += new.count
             return false
         }
-        samples.append(contentsOf: new)
+        blocks.append(new)
         return true
     }
 
@@ -129,9 +150,7 @@ public struct YapGatedSampleBuffer: Sendable {
     @discardableResult
     public mutating func end() -> [Float] {
         gate.end()
-        let captured = samples
-        samples.removeAll()
-        return captured
+        return blocks.takeAll()
     }
 }
 

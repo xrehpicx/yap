@@ -23,27 +23,68 @@ enum YapNeuralPipeline {
     /// models and wakes the language model in the background, so none of that is paid for
     /// when the dictation ends. Returns immediately.
     static func prewarmForDictation(settings: YapSettings) {
-        if settings.neuralFormattingEnabled {
+        let options = YapDictationOptions(settings: settings)
+        // Each model only if its stage will run: "Remove Filler Words" and "Clean Up
+        // Restarts" can be off on their own.
+        if options.runsDisfluencyCleaner || options.runsSentenceRepair {
+            scheduleFormatterRelease(after: YapModelRelease.formatterPrewarmTime)
             warmQueue.async {
-                if YapDisfluencyCleaner.shared.isAvailable, !YapDisfluencyCleaner.shared.isLoaded {
+                if options.runsDisfluencyCleaner, YapDisfluencyCleaner.shared.isAvailable, !YapDisfluencyCleaner.shared.isLoaded {
                     YapDisfluencyCleaner.shared.warmUp()
                 }
-                if YapSentenceRepairer.shared.isAvailable, !YapSentenceRepairer.shared.isLoaded {
+                if options.runsSentenceRepair, YapSentenceRepairer.shared.isAvailable, !YapSentenceRepairer.shared.isLoaded {
                     YapSentenceRepairer.shared.warmUp()
                 }
             }
         }
-        let options = YapDictationOptions(settings: settings)
         if options.runsRewrite {
             YapOnDeviceRewriter.prewarm(style: options.style)
         }
     }
 
+    // MARK: - Letting Go Of The Formatting Models
+
+    /// Only touched on `warmQueue`.
+    nonisolated(unsafe) private static var formatterRelease: DispatchWorkItem?
+
+    /// The formatting models go once no dictation has used them for a while
+    /// (`YapModelRelease.formatterIdleTime`). They used to stay from the first dictation
+    /// until Yap was ended, through hours of Ambient Listening that never needs them.
+    private static func scheduleFormatterRelease(after delay: TimeInterval) {
+        warmQueue.async {
+            formatterRelease?.cancel()
+            let release = DispatchWorkItem { unloadFormatters() }
+            formatterRelease = release
+            warmQueue.asyncAfter(deadline: .now() + delay, execute: release)
+        }
+    }
+
+    /// Lets go of the formatting models now: memory is short.
+    static func releaseFormatters() {
+        warmQueue.async {
+            formatterRelease?.cancel()
+            formatterRelease = nil
+            unloadFormatters()
+        }
+    }
+
+    private static func unloadFormatters() {
+        YapDisfluencyCleaner.shared.unload()
+        YapSentenceRepairer.shared.unload()
+    }
+
+    // MARK: - A Conversation
+
     /// Called when Ambient Listening or a meeting starts.
-    static func prewarmForConversation() {
+    ///
+    /// - Parameter tagsSounds: somebody will use what the sound tagger hears. Without
+    ///   that it is not loaded.
+    static func prewarmForConversation(tagsSounds: Bool) {
         warmQueue.async {
             YapLexicon.warmUp()
-            YapSoundEventDetector.shared.warmUp()
+            if tagsSounds {
+                YapSoundEventDetector.shared.warmUp()
+            }
         }
     }
 
@@ -64,6 +105,9 @@ enum YapNeuralPipeline {
         let result = await Task.detached(priority: .userInitiated) {
             await YapDictationPipeline.run(rawText, options: options, stages: stages)
         }.value
+        if options.runsDisfluencyCleaner || options.runsSentenceRepair {
+            scheduleFormatterRelease(after: YapModelRelease.formatterIdleTime)
+        }
         yapLog(.app, "pipeline.finished", [
             "source": source,
             "s1_ms": result.stage1Ms,

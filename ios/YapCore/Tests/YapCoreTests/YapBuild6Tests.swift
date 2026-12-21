@@ -536,7 +536,7 @@ final class YapBuild6Tests: XCTestCase {
     func testShortDictationIsTranscribedWhole() {
         let tenSeconds = [Float](repeating: 0.1, count: 16_000 * 10)
         XCTAssertNil(YapPartialTranscript.cutOffset(tail: tenSeconds))
-        XCTAssertNil(YapPartialTranscript.cutOffset(tail: [Float](repeating: 0.1, count: 16_000 * 18)))
+        XCTAssertNil(YapPartialTranscript.cutOffset(tail: [Float](repeating: 0.1, count: 16_000 * 14)))
         XCTAssertNil(YapPartialTranscript.cutOffset(tail: []))
     }
 

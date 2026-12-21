@@ -23,6 +23,8 @@ final class YapSentenceRepairer: @unchecked Sendable {
     static let shared = YapSentenceRepairer()
 
     private let lock = NSLock()
+    /// Held while text is being read, so the model is never let go of underneath it.
+    private let lease = YapModelLease()
     private var model: MLModel?
     private var vocab: [String: Int32] = [:]
     private var clsID: Int32 = 101
@@ -76,6 +78,29 @@ final class YapSentenceRepairer: @unchecked Sendable {
     /// Evaluates candidate consecutive sentence pairs within each paragraph and atomically drops
     /// uncued false-start sentences when `P(drop) >= dropProbThreshold`.
     func repair(_ text: String) -> String {
+        lease.use { repairLeased(text) }
+    }
+
+    /// Lets go of the model and its vocabulary. Does nothing while they are being used; the
+    /// next text loads them again. Returns whether there was anything to let go of.
+    @discardableResult
+    func unload() -> Bool {
+        var wasLoaded = false
+        lease.releaseIfIdle {
+            lock.lock()
+            defer { lock.unlock() }
+            wasLoaded = model != nil
+            model = nil
+            vocab = [:]
+            loaded = false
+        }
+        if wasLoaded {
+            yapLog(.app, "repair22m.unloaded")
+        }
+        return wasLoaded
+    }
+
+    private func repairLeased(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, ensureLoaded(), let model else { return text }
 

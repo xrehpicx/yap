@@ -105,7 +105,8 @@ public struct YapUtteranceSegmenter: Sendable {
 
     /// Samples waiting to fill the next frame.
     private var partialFrame: [Float] = []
-    /// The most recent quiet audio, kept while idle.
+    /// The most recent quiet audio, kept while idle. Trimmed now and then, not for every
+    /// frame: only its last `preRollLimit` samples count (`keptPreRoll`).
     private var preRoll: [Float] = []
     /// The utterance being collected; empty while idle.
     private var current: [Float] = []
@@ -131,7 +132,15 @@ public struct YapUtteranceSegmenter: Sendable {
 
     /// Samples currently held. Bounded by `maxUtterance` plus the pre-roll.
     public var bufferedSampleCount: Int {
-        partialFrame.count + preRoll.count + current.count
+        partialFrame.count + min(preRoll.count, preRollLimit) + current.count
+    }
+
+    private var preRollLimit: Int {
+        max(0, Int(config.sampleRate * config.preRoll))
+    }
+
+    private var keptPreRoll: ArraySlice<Float> {
+        preRoll.suffix(preRollLimit)
     }
 
     /// Seconds of audio seen since the start or the last `reset()`.
@@ -164,14 +173,29 @@ public struct YapUtteranceSegmenter: Sendable {
         var index = 0
 
         while index < samples.count {
+            // A whole frame is read where it is. This runs for every moment of silence of
+            // a day of Ambient Listening, fifty times a second, and used to copy each
+            // frame into an array of its own first.
+            if partialFrame.isEmpty, samples.count - index >= frameLength {
+                let frame = UnsafeBufferPointer(rebasing: samples[index..<(index + frameLength)])
+                index += frameLength
+                if let utterance = process(frame: frame) {
+                    finished.append(utterance)
+                }
+                continue
+            }
             let take = min(frameLength - partialFrame.count, samples.count - index)
             partialFrame.append(contentsOf: UnsafeBufferPointer(rebasing: samples[index..<(index + take)]))
             index += take
             guard partialFrame.count == frameLength else { break }
 
-            let frame = partialFrame
-            partialFrame.removeAll(keepingCapacity: true)
-            if let utterance = process(frame: frame) {
+            // Taken out while it is read, and put back empty with its storage.
+            var frame: [Float] = []
+            swap(&frame, &partialFrame)
+            let utterance = frame.withUnsafeBufferPointer { process(frame: $0) }
+            frame.removeAll(keepingCapacity: true)
+            swap(&frame, &partialFrame)
+            if let utterance {
                 finished.append(utterance)
             }
         }
@@ -193,7 +217,7 @@ public struct YapUtteranceSegmenter: Sendable {
 
     // MARK: - Frames
 
-    private mutating func process(frame: [Float]) -> YapUtterance? {
+    private mutating func process(frame: UnsafeBufferPointer<Float>) -> YapUtterance? {
         let level = Self.rms(frame)
         lastFrameLevel = level
         let speech = level > currentThreshold
@@ -204,9 +228,11 @@ public struct YapUtteranceSegmenter: Sendable {
         guard isInSpeech else {
             if speech {
                 isInSpeech = true
-                currentLeadIn = preRoll.count
-                currentStartSample = frameStart - preRoll.count
-                current = preRoll
+                let leadIn = keptPreRoll
+                currentLeadIn = leadIn.count
+                currentStartSample = frameStart - leadIn.count
+                current.removeAll(keepingCapacity: true)
+                current.append(contentsOf: leadIn)
                 current.append(contentsOf: frame)
                 preRoll.removeAll(keepingCapacity: true)
                 frameLevels = [level]
@@ -247,7 +273,9 @@ public struct YapUtteranceSegmenter: Sendable {
         let frameLength = config.frameLength
         let tailStart = currentLeadIn + frameCount * frameLength
         if tailStart < current.count {
-            rememberPreRoll(Array(current[tailStart...]))
+            current.withUnsafeBufferPointer {
+                rememberPreRoll(UnsafeBufferPointer(rebasing: $0[tailStart...]))
+            }
         }
         clearCurrent()
         return utterance
@@ -321,14 +349,15 @@ public struct YapUtteranceSegmenter: Sendable {
         isInSpeech = false
     }
 
-    private mutating func rememberPreRoll(_ samples: [Float]) {
-        let limit = Int(config.sampleRate * config.preRoll)
+    private mutating func rememberPreRoll(_ samples: UnsafeBufferPointer<Float>) {
+        let limit = preRollLimit
         guard limit > 0 else {
             preRoll.removeAll(keepingCapacity: true)
             return
         }
         preRoll.append(contentsOf: samples)
-        if preRoll.count > limit {
+        // Moving everything down for each frame cost more than measuring it did.
+        if preRoll.count > limit * 2 {
             preRoll.removeFirst(preRoll.count - limit)
         }
     }
@@ -349,7 +378,7 @@ public struct YapUtteranceSegmenter: Sendable {
     /// Keeps a loud room from raising the threshold past what close speech reaches.
     private static let maximumNoiseFloor: Float = 0.05
 
-    static func rms(_ frame: [Float]) -> Float {
+    static func rms(_ frame: UnsafeBufferPointer<Float>) -> Float {
         guard !frame.isEmpty else { return 0 }
         var sum: Float = 0
         for value in frame {

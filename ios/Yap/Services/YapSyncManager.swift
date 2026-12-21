@@ -57,6 +57,9 @@ final class YapSyncManager: ObservableObject {
     private let tokens: YapSyncTokenStoring
     private var browser: NWBrowser?
     private var pendingAutoSync: Task<Void, Never>?
+    /// When that is due. In the past once it has run, or was called off.
+    private var autoSyncDueAt = Date.distantPast
+    private var lastSyncStartedAt: Date?
     private var isSyncing = false
     private var syncAgainWhenDone = false
     private let diagnosticLog: YapDiagnosticLog
@@ -353,6 +356,7 @@ final class YapSyncManager: ObservableObject {
         var settingsChanged = false
         if mac.isPrimarySync {
             pendingAutoSync?.cancel()
+            autoSyncDueAt = .distantPast
             partialVibesFollowUp?.cancel()
             warmUp?.cancel()
             warmEndpoint = nil
@@ -384,6 +388,7 @@ final class YapSyncManager: ObservableObject {
         guard next.setPrimarySyncMac(id: macID) else { return }
         yapLog(.sync, "primary.changed", ["macs": next.macs.count])
         pendingAutoSync?.cancel()
+        autoSyncDueAt = .distantPast
         partialVibesFollowUp?.cancel()
         warmUp?.cancel()
         warmEndpoint = nil
@@ -524,11 +529,27 @@ final class YapSyncManager: ObservableObject {
     func requestAutoSync(after delay: TimeInterval = 1.5) {
         guard state.isPaired, isAutoSyncEnabled() else { return }
         pendingAutoSync?.cancel()
+        autoSyncDueAt = Date().addingTimeInterval(delay)
         pendingAutoSync = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             guard !Task.isCancelled else { return }
             await self?.syncNow(full: false)
         }
+    }
+
+    /// A turn of a conversation was written down (`YapConversationSync`). A sync that is due
+    /// sooner than this one would be takes the turn along, and is not put off for it.
+    func requestConversationSync() {
+        let now = Date()
+        let delay = YapConversationSync.delay(
+            inBackground: UIApplication.shared.applicationState == .background,
+            strain: .current,
+            sinceLastSync: lastSyncStartedAt.map { now.timeIntervalSince($0) }
+        )
+        if delay > YapConversationSync.settle, autoSyncDueAt > now, autoSyncDueAt <= now.addingTimeInterval(delay) {
+            return
+        }
+        requestAutoSync(after: delay)
     }
 
     /// - Parameter full: send every local record and ask the Mac for everything ("Sync Now").
@@ -543,6 +564,7 @@ final class YapSyncManager: ObservableObject {
             return
         }
         isSyncing = true
+        lastSyncStartedAt = Date()
         activity = .syncing
         defer {
             isSyncing = false

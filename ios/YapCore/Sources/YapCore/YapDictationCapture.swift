@@ -211,8 +211,10 @@ public enum YapEngineStartLadder {
 /// The live transcript is the committed text and the tail's text together. It covers the
 /// whole dictation, so it can stand in if the final transcription fails.
 public struct YapPartialTranscript: Equatable, Sendable {
-    /// The tail is cut once it is longer than this.
-    public static let maximumTail: TimeInterval = 18
+    /// The tail is cut once it is longer than this: just inside what the recognizer reads
+    /// in one go (`YapSpeechWindow`). At eighteen seconds the last few decodings before
+    /// every cut took two runs of the encoder each, for the same words.
+    public static let maximumTail: TimeInterval = 14.5
     /// A cut is looked for between these two points of the tail…
     public static let cutSearchStart: TimeInterval = 8
     public static let cutSearchEnd: TimeInterval = 14

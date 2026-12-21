@@ -40,6 +40,10 @@ actor YapMobileDiarizer {
     private var loadFailed = false
     /// Which way each meeting being recorded is measured.
     private var engines: [UUID: YapSpeakerEngine] = [:]
+    /// Meetings that are saved. An utterance of one that is transcribed only now is not
+    /// measured: that would load the speaker model again, for a meeting whose voices have
+    /// been gone over already, with nobody left to let go of it.
+    private var ended: Set<UUID> = []
 
     // MARK: - The Speaker Model On Disk
 
@@ -93,6 +97,7 @@ actor YapMobileDiarizer {
     @discardableResult
     func begin(meeting: UUID) -> YapSpeakerEngine {
         if let engine = engines[meeting] { return engine }
+        guard !ended.contains(meeting) else { return .acoustic }
         let engine: YapSpeakerEngine = loadedManager() != nil ? .neural : .acoustic
         engines[meeting] = engine
         yapLog(.audio, "diarizer.meeting", ["engine": engine.rawValue])
@@ -102,6 +107,7 @@ actor YapMobileDiarizer {
     /// The meeting is saved. With no meeting left, the speaker model is let go of.
     func end(meeting: UUID) {
         engines[meeting] = nil
+        ended.insert(meeting)
         guard engines.isEmpty, let manager else { return }
         manager.cleanup()
         self.manager = nil
@@ -116,6 +122,7 @@ actor YapMobileDiarizer {
     ///   - samples: the utterance, 16 kHz mono. Not kept.
     ///   - speechSeconds: how much of it was speech.
     private func measure(samples: [Float], speechSeconds: Double, meeting: UUID) -> YapVoiceprint? {
+        guard !ended.contains(meeting) else { return nil }
         switch begin(meeting: meeting) {
         case .acoustic:
             return YapVoiceFingerprint.voiceprint(samples: samples)

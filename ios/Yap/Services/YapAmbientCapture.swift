@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import Speech
@@ -6,6 +7,64 @@ import YapCore
 // The audio-thread half of Ambient Listening and meeting recording on a real microphone.
 // Nothing here is tied to the main actor: the tap calls in from the audio thread and the
 // speech recognizer answers on its own queue.
+
+/// Turns what the microphone delivers into 16 kHz mono.
+///
+/// One is made for each route, and used from the audio thread only. The buffer it converts
+/// into is kept: a new one for every callback was an allocation on the audio thread many
+/// times a second, for as long as Ambient Listening or the keyboard's microphone was on.
+final class YapCaptureResampler: @unchecked Sendable {
+    static let sampleRate = 16_000.0
+
+    private let converter: AVAudioConverter
+    private let target: AVAudioFormat
+    private let ratio: Double
+    private var kept: AVAudioPCMBuffer?
+
+    init?(inputFormat: AVAudioFormat) {
+        guard let target = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Self.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
+            return nil
+        }
+        self.converter = converter
+        self.target = target
+        ratio = Self.sampleRate / max(1, inputFormat.sampleRate)
+    }
+
+    /// - Parameter keepsOutput: the caller hands the result to somebody who holds on to it
+    ///   (Apple's recognizer), so it gets a buffer of its own. Any other is only good until
+    ///   the next call.
+    func convert(_ buffer: AVAudioPCMBuffer, keepsOutput: Bool = false) -> AVAudioPCMBuffer? {
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+        let output: AVAudioPCMBuffer
+        if !keepsOutput, let kept, kept.frameCapacity >= capacity {
+            output = kept
+            output.frameLength = 0
+        } else {
+            guard let fresh = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+            output = fresh
+            if !keepsOutput {
+                kept = fresh
+            }
+        }
+        var error: NSError?
+        var consumed = false
+        converter.convert(to: output, error: &error) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return buffer
+        }
+        return output
+    }
+}
 
 /// One utterance cut out of the microphone stream.
 struct YapCapturedUtterance: Sendable {
@@ -33,9 +92,7 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private let config: YapUtteranceSegmenterConfig
     private let lock = NSLock()
     private var core: YapAmbientCaptureCore
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private var inputSampleRate: Double = 48_000
+    private var resampler: YapCaptureResampler?
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
@@ -46,18 +103,9 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// Called before the tap is installed, so the converter matches the hardware format.
     @discardableResult
     func configure(inputFormat: AVAudioFormat) -> Bool {
-        guard let target = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: false
-        ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
-            return false
-        }
+        guard let resampler = YapCaptureResampler(inputFormat: inputFormat) else { return false }
         lock.lock()
-        self.converter = converter
-        self.targetFormat = target
-        self.inputSampleRate = max(1, inputFormat.sampleRate)
+        self.resampler = resampler
         lock.unlock()
         return true
     }
@@ -139,34 +187,16 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     func process(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         let wanted = core.admitsAudio
-        let converter = self.converter
-        let targetFormat = self.targetFormat
-        let ratio = 16_000.0 / inputSampleRate
+        let resampler = self.resampler
         lock.unlock()
 
-        guard wanted, let converter, let targetFormat else { return }
-
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-        var error: NSError?
-        var consumed = false
-        converter.convert(to: output, error: &error) { _, status in
-            if consumed {
-                status.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            status.pointee = .haveData
-            return buffer
-        }
-        guard let data = output.floatChannelData?[0], output.frameLength > 0 else { return }
+        guard wanted, let output = resampler?.convert(buffer),
+              let data = output.floatChannelData?[0], output.frameLength > 0 else { return }
         let samples = UnsafeBufferPointer(start: data, count: Int(output.frameLength))
 
-        var sum: Double = 0
-        for value in samples {
-            sum += Double(value) * Double(value)
-        }
-        let level = min(1.0, max(0.05, (sum / Double(samples.count)).squareRoot() * 6.0))
+        var rms: Float = 0
+        vDSP_rmsqv(data, 1, &rms, vDSP_Length(samples.count))
+        let level = min(1.0, max(0.05, Double(rms) * 6.0))
 
         lock.lock()
         // Capture may have stopped, or been paused, while this buffer was being

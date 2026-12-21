@@ -25,6 +25,8 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
     static let shared = YapDisfluencyCleaner()
 
     private let lock = NSLock()
+    /// Held while text is being read, so the model is never let go of underneath it.
+    private let lease = YapModelLease()
     private var model: MLModel?
     private var isJointModel = false
     private var vocab: [String: Int32] = [:]
@@ -98,6 +100,29 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
     /// Runs neural disfluency + boundary/paragraph/quote formatting on `text`.
     /// Falls back to `text` unchanged if no model is installed or inference fails.
     func clean(_ text: String) -> String {
+        lease.use { cleanLeased(text) }
+    }
+
+    /// Lets go of the model and its vocabulary. Does nothing while they are being used; the
+    /// next text loads them again. Returns whether there was anything to let go of.
+    @discardableResult
+    func unload() -> Bool {
+        var wasLoaded = false
+        lease.releaseIfIdle {
+            lock.lock()
+            defer { lock.unlock() }
+            wasLoaded = model != nil
+            model = nil
+            vocab = [:]
+            loaded = false
+        }
+        if wasLoaded {
+            yapLog(.app, "formatter65m.unloaded")
+        }
+        return wasLoaded
+    }
+
+    private func cleanLeased(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, ensureLoaded(), let model else { return text }
 

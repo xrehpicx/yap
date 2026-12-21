@@ -28,6 +28,7 @@
 		DA10A2000000000000000003 /* YapMeetingCoverRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */; };
 		D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */; };
 		DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */; };
+		DA10B2000000000000000001 /* YapModelResourcesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10B1000000000000000001 /* YapModelResourcesTests.swift */; };
 		DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */; };
 		BE9691A724AF88D18A2EBC23 /* KeyboardSandboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */; };
 		DBB100000000000000000011 /* KeyboardThemePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBB100000000000000000001 /* KeyboardThemePickerView.swift */; };
@@ -262,6 +263,7 @@
 		DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingCoverRenderer.swift"; path = "Yap/Services/YapMeetingCoverRenderer.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10MeetingTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10MeetingTests.swift"; sourceTree = "<group>"; };
+		DA10B1000000000000000001 /* YapModelResourcesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapModelResourcesTests.swift"; path = "YapCore/Tests/YapCoreTests/YapModelResourcesTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraLensAndSyncTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCameraLensAndSyncTests.swift"; sourceTree = "<group>"; };
 		15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardSandboxView.swift"; path = "Yap/Views/KeyboardSandboxView.swift"; sourceTree = "<group>"; };
 		DBB100000000000000000001 /* KeyboardThemePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardThemePickerView.swift"; path = "Yap/Views/KeyboardThemePickerView.swift"; sourceTree = "<group>"; };
@@ -647,6 +649,7 @@
 				D286BB8EBBFD12E22D1D492B /* YapBuild8IntegrationTests.swift */,
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */,
+				DA10B1000000000000000001 /* YapModelResourcesTests.swift */,
 				DB11A1000000000000000001 /* YapCameraLensAndSyncTests.swift */,
 				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
 				546EB2783F3CB250D4FACCEE /* YapBuild8SettingsTests.swift */,
@@ -1055,6 +1058,7 @@
 				AE002E1C94C3B3B3426D856A /* YapBuild8IntegrationTests.swift in Sources */,
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */,
+				DA10B2000000000000000001 /* YapModelResourcesTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapCameraLensAndSyncTests.swift in Sources */,
 				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
 				D6123EB8DFF9DC6041A7FC31 /* YapRemoteMacAndChangelogTests.swift in Sources */,

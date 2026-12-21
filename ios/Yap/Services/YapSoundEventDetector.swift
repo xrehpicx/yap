@@ -79,8 +79,9 @@ final class YapSoundEventDetector: @unchecked Sendable {
     }
 
     /// The sounds in one utterance of 16 kHz mono audio, strongest first. Each half-overlapped
-    /// 2.55 s window is classified; a window too quiet to hold anything is skipped.
-    func detect(samples16k: [Float]) -> [YapDetectedSound] {
+    /// 2.55 s window is classified; a window too quiet to hold anything is skipped. `hop` is
+    /// how far apart they are (`YapSoundEventRules.hop`).
+    func detect(samples16k: [Float], hop: Int = YapSoundEventRules.hopSamples) -> [YapDetectedSound] {
         guard !samples16k.isEmpty, ensureLoaded() else { return [] }
         lock.lock()
         let model = self.model
@@ -89,7 +90,7 @@ final class YapSoundEventDetector: @unchecked Sendable {
         guard let model, !labels.isEmpty else { return [] }
 
         var windows: [[YapDetectedSound]] = []
-        for offset in YapSoundEventRules.windowOffsets(sampleCount: samples16k.count) {
+        for offset in YapSoundEventRules.windowOffsets(sampleCount: samples16k.count, hop: hop) {
             let count = min(samples16k.count - offset, YapSoundEventRules.windowSamples)
             var rms: Float = 0
             var peak: Float = 0

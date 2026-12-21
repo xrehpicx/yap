@@ -85,7 +85,10 @@ public struct YapWaveformMeter: Equatable, Sendable {
     /// What the capture reports when it hears nothing at all.
     public static let levelFloor: Double = 0.05
 
-    public let interval: TimeInterval
+    /// And on an iPhone too hot to be given anything to do that can wait.
+    public static let criticalBarInterval: TimeInterval = 2.0
+
+    public private(set) var interval: TimeInterval
     /// Finished bars, 0...1, oldest first; at most `YapWaveformBars.barCount`.
     public private(set) var levels: [Double] = []
     private var peak: Double = 0
@@ -97,6 +100,20 @@ public struct YapWaveformMeter: Equatable, Sendable {
 
     public static func interval(lowPowerMode: Bool) -> TimeInterval {
         lowPowerMode ? lowPowerBarInterval : barInterval
+    }
+
+    public static func interval(for strain: YapDeviceStrain) -> TimeInterval {
+        switch strain {
+        case .normal: return barInterval
+        case .lowPower, .hot: return lowPowerBarInterval
+        case .critical: return criticalBarInterval
+        }
+    }
+
+    /// How long a bar covers from the next one on. A meeting lasts long enough for the
+    /// iPhone to get warm in it, or for Low Power Mode to come on.
+    public mutating func setInterval(_ seconds: TimeInterval) {
+        interval = max(0.05, seconds)
     }
 
     /// The strip as it goes into the Live Activity.

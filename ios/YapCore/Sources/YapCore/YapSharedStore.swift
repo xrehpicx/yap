@@ -125,6 +125,26 @@ public final class YapSharedStore: @unchecked Sendable {
         case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
         case meetingAnnotations = "yap.shared.meetingAnnotations.v1"
         case pendingMediaRemovals = "yap.shared.pendingMediaRemovals.v1"
+
+        /// Written so often, or so large, that a second copy in `UserDefaults` costs more
+        /// than the file does: the timeline with every sentence of a conversation, and the
+        /// keyboard's session several times a second while it is dictated into. These go
+        /// to the defaults only when the file could not be written, and are not indented.
+        var isWrittenOften: Bool {
+            switch self {
+            case .turns, .history, .keyboardSession: return true
+            default: return false
+            }
+        }
+
+        /// Lists the app reads again after every save, its own included, and nearly always
+        /// finds as they were.
+        var isKeptDecoded: Bool {
+            switch self {
+            case .turns, .history, .bookmarks, .learnedCorrections: return true
+            default: return false
+            }
+        }
     }
 
     public let appGroupID: String
@@ -134,11 +154,29 @@ public final class YapSharedStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let fileManager: FileManager
     private let encoder: JSONEncoder
+    /// Without the indentation, a fifth of the file, for what is written over and over.
+    private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
     /// The photo records as last read, and the state of their file then.
     private var visualMomentCache: (stamp: VisualMomentFileStamp, moments: [YapVisualMoment])?
+
+    /// The lists as last decoded, each with the state of its file then. Empty unless
+    /// `keepDecodedValues()` was called.
+    private var decodedValues: [Key: (stamp: FileStamp, value: Any)] = [:]
+    private var keepsDecodedValues = false
+    /// How many times a value was decoded from its file. For tests.
+    private(set) var decodeCount = 0
+
+    /// Which file it is and when it was written. Every save makes a new file and moves it
+    /// into place, so a save by any process changes this.
+    private struct FileStamp: Equatable {
+        var inode: UInt64
+        var seconds: Int
+        var nanoseconds: Int
+        var bytes: Int64
+    }
 
     private struct VisualMomentFileStamp: Equatable {
         var modified: Date
@@ -159,6 +197,11 @@ public final class YapSharedStore: @unchecked Sendable {
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder = enc
+
+        let compact = JSONEncoder()
+        compact.dateEncodingStrategy = .iso8601
+        compact.outputFormatting = [.sortedKeys]
+        self.compactEncoder = compact
 
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
@@ -190,6 +233,19 @@ public final class YapSharedStore: @unchecked Sendable {
         }
 
         try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
+    }
+
+    /// Keeps the turns, dictations, marks and learned corrections decoded for as long as
+    /// their files stay as they are.
+    ///
+    /// For the app, which holds the same lists on screen anyway: they share their storage,
+    /// so it costs next to nothing. One sentence of a conversation used to decode the whole
+    /// timeline three times and every dictation once. Not for the extensions, which read
+    /// once and have little memory to keep anything in.
+    public func keepDecodedValues() {
+        lock.lock()
+        keepsDecodedValues = true
+        lock.unlock()
     }
 
     // MARK: - Dictation History
@@ -931,7 +987,9 @@ public final class YapSharedStore: @unchecked Sendable {
 
     @discardableResult
     private func saveUnlocked<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool) -> Bool {
+        let encoder = key.isWrittenOften ? compactEncoder : self.encoder
         guard let data = try? encoder.encode(value) else { return false }
+        decodedValues[key] = nil
         try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
         var isWritten = true
         do {
@@ -940,7 +998,14 @@ public final class YapSharedStore: @unchecked Sendable {
             isWritten = false
         }
         if mirrorToDefaults {
-            defaults.set(data, forKey: key.rawValue)
+            if isWritten, key.isWrittenOften {
+                // The copy an earlier build, or a failed write, left there is out of date.
+                if defaults.object(forKey: key.rawValue) != nil {
+                    defaults.removeObject(forKey: key.rawValue)
+                }
+            } else {
+                defaults.set(data, forKey: key.rawValue)
+            }
         }
         return isWritten || mirrorToDefaults
     }
@@ -953,8 +1018,18 @@ public final class YapSharedStore: @unchecked Sendable {
 
     private func loadUnlocked<T: Decodable>(_ type: T.Type, for key: Key) -> T? {
         let url = fileURL(for: key)
+        // Looked at before the file is read: if another process saves in between, what is
+        // kept has the older stamp and is read again next time.
+        let stamp = keepsDecodedValues && key.isKeptDecoded ? fileStamp(of: url) : nil
+        if let stamp, let kept = decodedValues[key], kept.stamp == stamp, let value = kept.value as? T {
+            return value
+        }
         if let data = try? Data(contentsOf: url),
            let decoded = try? decoder.decode(type, from: data) {
+            decodeCount += 1
+            if let stamp {
+                decodedValues[key] = (stamp, decoded)
+            }
             return decoded
         }
         if let data = defaults.data(forKey: key.rawValue),
@@ -964,7 +1039,19 @@ public final class YapSharedStore: @unchecked Sendable {
         return nil
     }
 
+    private func fileStamp(of url: URL) -> FileStamp? {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        return FileStamp(
+            inode: UInt64(info.st_ino),
+            seconds: info.st_mtimespec.tv_sec,
+            nanoseconds: info.st_mtimespec.tv_nsec,
+            bytes: Int64(info.st_size)
+        )
+    }
+
     private func removeUnlocked(for key: Key) {
+        decodedValues[key] = nil
         try? fileManager.removeItem(at: fileURL(for: key))
         defaults.removeObject(forKey: key.rawValue)
     }

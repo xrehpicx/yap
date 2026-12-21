@@ -262,10 +262,27 @@ public enum YapSoundEventRules {
             .map { YapDetectedSound(tag: $0.key, confidence: $0.value) }
     }
 
+    /// How far apart the windows are when the iPhone is under `strain`. `nil`: not run.
+    ///
+    /// On a hot iPhone each second of audio is heard once instead of twice. On one about to
+    /// be shut down by its heat the tagger is not run, unless the user asked to be told of
+    /// a sound: an alarm or a baby crying is still listened for.
+    ///
+    /// Nor is it run at all with "Sound Tagging" off and no sound alert on: what it heard
+    /// was thrown away.
+    public static func hop(strain: YapDeviceStrain, tagsTurns: Bool, alertsWanted: Bool) -> Int? {
+        guard tagsTurns || alertsWanted else { return nil }
+        switch strain {
+        case .normal, .lowPower: return hopSamples
+        case .hot: return windowSamples
+        case .critical: return alertsWanted ? windowSamples : nil
+        }
+    }
+
     /// Where each window starts in `sampleCount` samples of 16 kHz audio. A tail shorter than
     /// 0.4 s is not worth a pass of its own.
-    public static func windowOffsets(sampleCount: Int) -> [Int] {
-        guard sampleCount > 0 else { return [] }
+    public static func windowOffsets(sampleCount: Int, hop: Int = hopSamples) -> [Int] {
+        guard sampleCount > 0, hop > 0 else { return [] }
         let minimumTail = Int(0.4 * Double(sampleRate))
         var offsets: [Int] = []
         var offset = 0
@@ -275,7 +292,7 @@ public enum YapSoundEventRules {
                 offsets.append(offset)
             }
             if end >= sampleCount { break }
-            offset += hopSamples
+            offset += hop
         }
         return offsets
     }
