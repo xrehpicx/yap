@@ -116,7 +116,8 @@ final class CollabPeerTrackWriter {
             try closeChunk(&slot)
         }
         if slot == nil {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let peer = try SessionFolder.create(at: sessionDirectory).makeSubfolder("peers").makeSubfolder(deviceId)
+            if channel == .system { try peer.makeSubfolder("sys") }
             let idx = nextChunkIndex
             nextChunkIndex += 1
             let file = try PCM16WAVFile(
@@ -638,12 +639,7 @@ enum CollabFinalPackage {
     static func stage(_ chunk: FinalPackageChunk, stagingDir: URL, offer: FinalPackageOffer) throws {
         guard let file = offer.files.first(where: { $0.name == chunk.name }) else { throw CollabError.malformedFrame }
         try CollabStorage.ensureDirectory(stagingDir)
-        let url = stagingDir.appendingPathComponent(chunk.name + ".part")
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        let handle = try FileHandle(forWritingTo: url)
+        let handle = try SessionFolder(stagingDir).openForUpdating(chunk.name + ".part", create: true)
         defer { try? handle.close() }
         let current = Int(try handle.seekToEnd())
         guard chunk.offset == current, current + chunk.data.count <= file.size else { return }

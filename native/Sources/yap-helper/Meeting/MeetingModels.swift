@@ -1194,10 +1194,8 @@ enum MeetingStore {
         root: URL = rootDirectory
     ) throws -> (id: String, directory: URL, title: String, createdAt: String) {
         let dir = sessionDirectory(id: id, root: root)
-        let fm = FileManager.default
-        try fm.createDirectory(at: dir.appendingPathComponent("mic", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: dir.appendingPathComponent("sys", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: dir.appendingPathComponent("final", isDirectory: true), withIntermediateDirectories: true)
+        let folder = try SessionFolder.create(at: dir)
+        for name in ["mic", "sys", "final"] { try folder.makeSubfolder(name) }
 
         let now = Date()
         let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -1225,21 +1223,25 @@ enum MeetingStore {
     }
 
     static func appendManifestEvent(_ event: MeetingManifestEvent, in sessionDir: URL) throws {
-        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        guard !AmbientVault.refusesPlaintext("manifest", in: sessionDir) else {
+            throw AmbientVaultError.plaintextRefused
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var data = try encoder.encode(event)
         data.append(0x0A)
-        try appendAtomicLine(data, to: url, sync: true)
+        try appendAtomicLine(data, to: "manifest.jsonl", in: sessionDir, sync: true)
     }
 
     static func appendLiveSegment(_ segment: MeetingSegment, in sessionDir: URL) throws {
-        let url = sessionDir.appendingPathComponent("live.jsonl")
+        guard !AmbientVault.refusesPlaintext("live transcript", in: sessionDir) else {
+            throw AmbientVaultError.plaintextRefused
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var data = try encoder.encode(segment)
         data.append(0x0A)
-        try appendAtomicLine(data, to: url, sync: false)
+        try appendAtomicLine(data, to: "live.jsonl", in: sessionDir, sync: false)
     }
 
     static func readManifest(in sessionDir: URL) -> [MeetingManifestEvent] {
@@ -1269,41 +1271,40 @@ enum MeetingStore {
 
     /// Acquires an exclusive non-blocking `flock` on `recording.lock` inside `sessionDir`.
     /// Held for the duration of active recording so CLI commands, crash recovery, and UI actions
-    /// never mutate, repair, or delete a live recording session.
-    static func acquireSessionLock(in sessionDir: URL) -> Int32 {
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { return -1 }
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            close(fd)
-            return -1
+    /// never mutate, repair, or delete a live recording session. Returns nil when it is held, or
+    /// when what has the name is not a lock file of Yap's (a link, say).
+    static func acquireSessionLock(in sessionDir: URL) -> SessionFolder.Lock? {
+        do {
+            return try SessionFolder(sessionDir).lock(lockFileName)
+        } catch {
+            Log.info("meeting: could not take the recording lock (code=\(AmbientVault.failureCode(error)))")
+            return nil
         }
-        return fd
     }
 
-    static func releaseSessionLock(fd: Int32, in sessionDir: URL) {
-        if fd >= 0 {
-            _ = flock(fd, LOCK_UN)
-            close(fd)
+    private static let lockFileName = "recording.lock"
+
+    /// Clears a `recording.lock` left by a crash. True only when none is left: one that is held,
+    /// cannot be opened or is not a lock file of Yap's stays, and the session must be left alone.
+    @discardableResult
+    static func clearStaleSessionLock(in sessionDir: URL) -> Bool {
+        do {
+            return try SessionFolder(sessionDir).clearLock(lockFileName)
+        } catch {
+            Log.info("meeting: could not clear the recording lock (code=\(AmbientVault.failureCode(error)))")
+            return false
         }
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        try? FileManager.default.removeItem(at: lockURL)
     }
 
-    /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.
+    /// Whether this or another process holds `recording.lock` in `sessionDir`, or that cannot be ruled
+    /// out: a lock file or folder that cannot be opened and checked counts as locked. False only when
+    /// there is no folder, no lock file, or one that nobody holds.
     static func isSessionLocked(_ sessionDir: URL) -> Bool {
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        let fd = open(lockURL.path, O_RDWR)
-        guard fd >= 0 else { return false }
-        let locked: Bool
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            locked = (errno == EWOULDBLOCK || errno == EAGAIN)
-        } else {
-            _ = flock(fd, LOCK_UN)
-            locked = false
+        do {
+            return try SessionFolder(sessionDir).isLocked(lockFileName)
+        } catch {
+            return error as? SessionFolder.Failure != .io(ENOENT)
         }
-        close(fd)
-        return locked
     }
 
     /// Reads the daemon's `state.json` to find the currently active meeting session ID, if any.
@@ -1317,22 +1318,25 @@ enum MeetingStore {
 
     /// Saves `transcript.json`, `summary.json`, `transcript.md`, and `transcript.rttm` atomically.
     /// Uses compact JSON (`sortedKeys` without pretty-printing) to keep Tier 3 storage small.
+    /// All four are readable, so a session the Ambient Vault has sealed is refused.
     static func saveTranscript(_ doc: MeetingTranscriptDocument, in sessionDir: URL) throws {
+        guard !AmbientVault.refusesPlaintext("transcript", in: sessionDir) else {
+            throw AmbientVaultError.plaintextRefused
+        }
+        let folder = try SessionFolder(sessionDir)
         var doc = doc
         doc.clearOverlapIfSingleSpeaker()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let jsonData = try encoder.encode(doc)
-        try jsonData.write(to: sessionDir.appendingPathComponent("transcript.json"), options: .atomic)
+        try folder.write(jsonData, to: "transcript.json")
         let summary = summaryRecord(for: doc, directoryPath: sessionDir.path)
         try saveSummary(summary, in: sessionDir)
         if sessionDir.deletingLastPathComponent().standardizedFileURL == rootDirectory.standardizedFileURL {
             MeetingSearchIndex.shared.upsert(summary)
         }
-        try Data(doc.renderMarkdown().utf8).write(
-            to: sessionDir.appendingPathComponent("transcript.md"), options: .atomic)
-        try Data(doc.renderRTTM().utf8).write(
-            to: sessionDir.appendingPathComponent("transcript.rttm"), options: .atomic)
+        try folder.write(Data(doc.renderMarkdown().utf8), to: "transcript.md")
+        try folder.write(Data(doc.renderRTTM().utf8), to: "transcript.rttm")
     }
 
     static func summaryRecord(for doc: MeetingTranscriptDocument, directoryPath: String) -> MeetingSessionRecord {
@@ -1471,11 +1475,18 @@ enum MeetingStore {
         return SearchMatch(badge: nil, snippet: nil)
     }
 
+    /// A sealed session takes only a record marked `isEncrypted`, and what is written of one is
+    /// always the redacted stub: the mark says nothing about what else the record still holds.
     static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
+        guard record.isEncrypted || !AmbientVault.refusesPlaintext("summary", in: sessionDir) else {
+            throw AmbientVaultError.plaintextRefused
+        }
+        let record = record.isEncrypted
+            ? AmbientVault.redactedSummaryRecord(from: record, directoryPath: sessionDir.path) : record
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(record)
-        try data.write(to: sessionDir.appendingPathComponent("summary.json"), options: .atomic)
+        try SessionFolder(sessionDir).write(data, to: "summary.json")
     }
 
     static func loadSummary(in sessionDir: URL) -> MeetingSessionRecord? {
@@ -1782,8 +1793,8 @@ enum MeetingStore {
         }
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
         let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
-        try fm.createDirectory(at: micDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: sysDir, withIntermediateDirectories: true)
+        let folder = try SessionFolder.create(at: sessionDir)
+        for name in ["mic", "sys"] { try folder.makeSubfolder(name) }
 
         let events = readManifest(in: sessionDir)
         var id = sessionDir.lastPathComponent
@@ -2426,10 +2437,9 @@ enum MeetingStore {
     }
 
     static func saveSpeakerEmbeddings(_ embeddings: [String: [Float]], in sessionDir: URL) {
-        guard !embeddings.isEmpty else { return }
-        let url = sessionDir.appendingPathComponent("embeddings.json")
+        guard !embeddings.isEmpty, !AmbientVault.refusesPlaintext("voiceprint file", in: sessionDir) else { return }
         if let data = try? JSONEncoder().encode(embeddings) {
-            try? data.write(to: url, options: .atomic)
+            try? SessionFolder(sessionDir).write(data, to: "embeddings.json")
         }
     }
 
@@ -2464,16 +2474,14 @@ enum MeetingStore {
 
     /// Atomically saves user-jotted scratchpad notes (`notes.md`) for a meeting session.
     static func saveNotes(_ notes: String, in sessionDir: URL) {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: sessionDir.path) {
-            try? fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
-        }
-        let url = sessionDir.appendingPathComponent("notes.md")
+        guard !AmbientVault.refusesPlaintext("note", in: sessionDir),
+              let folder = try? openedFolder(sessionDir)
+        else { return }
         let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            try? fm.removeItem(at: url)
+            try? folder.remove("notes.md")
         } else {
-            try? Data(notes.utf8).write(to: url, options: .atomic)
+            try? folder.write(Data(notes.utf8), to: "notes.md")
         }
         // Keep `summary.json` search index in sync with updated notes.
         if let doc = loadTranscript(in: sessionDir) {
@@ -2483,17 +2491,17 @@ enum MeetingStore {
 
     static func saveTitleOverride(_ title: String, in sessionDir: URL) {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        let url = sessionDir.appendingPathComponent("title.txt")
-        try? clean.write(to: url, atomically: true, encoding: .utf8)
+        guard !clean.isEmpty, !AmbientVault.refusesPlaintext("title", in: sessionDir) else { return }
+        try? SessionFolder(sessionDir).write(Data(clean.utf8), to: "title.txt")
     }
 
     /// Saves an LLM-generated title to the `title.generated` sidecar (never `title.txt`, which is
     /// reserved for user renames so precedence stays `user > generated > default`).
     static func saveGeneratedTitle(_ generated: MeetingGeneratedTitle, in sessionDir: URL) {
-        let url = sessionDir.appendingPathComponent(MeetingGeneratedTitle.fileName)
-        guard let data = try? JSONEncoder().encode(generated) else { return }
-        try? data.write(to: url, options: .atomic)
+        guard !AmbientVault.refusesPlaintext("title", in: sessionDir),
+              let data = try? JSONEncoder().encode(generated)
+        else { return }
+        try? SessionFolder(sessionDir).write(data, to: MeetingGeneratedTitle.fileName)
     }
 
     static func loadGeneratedTitle(in sessionDir: URL) -> MeetingGeneratedTitle? {
@@ -2581,27 +2589,14 @@ enum MeetingStore {
     /// One `write(2)` on an `O_APPEND` descriptor: the kernel positions every line atomically, so the
     /// recorder's writer queue and the collab session queue can append to the same manifest
     /// concurrently without a shared lock (and without either ever waiting on the other).
-    private static func appendAtomicLine(_ data: Data, to url: URL, sync: Bool) throws {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
-        }
-        defer { close(fd) }
-        let written = data.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return 0 }
-            return write(fd, base, raw.count)
-        }
-        guard written == data.count else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
-        }
-        if sync {
-            _ = fsync(fd)
-        }
+    private static func appendAtomicLine(_ data: Data, to name: String, in sessionDir: URL, sync: Bool) throws {
+        try openedFolder(sessionDir).append(data, to: name, sync: sync)
+    }
+
+    /// The session's folder, made first when it is not there.
+    static func openedFolder(_ sessionDir: URL) throws -> SessionFolder {
+        FileManager.default.fileExists(atPath: sessionDir.path)
+            ? try SessionFolder(sessionDir) : try SessionFolder.create(at: sessionDir)
     }
 }
 
@@ -2621,10 +2616,10 @@ final class PCM16WAVFile {
     init(creating url: URL, sampleRate: Int = 16_000) throws {
         self.url = url
         self.sampleRate = sampleRate
-        let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let handle = try FileHandle(forWritingTo: url)
+        // A file already there is emptied only once it is known to be this folder's own.
+        let handle = try MeetingStore.openedFolder(url.deletingLastPathComponent())
+            .openForUpdating(url.lastPathComponent, create: true)
+        try handle.truncate(atOffset: 0)
         try handle.write(contentsOf: Self.makeHeader(dataBytes: 0, sampleRate: sampleRate))
         self.handle = handle
     }

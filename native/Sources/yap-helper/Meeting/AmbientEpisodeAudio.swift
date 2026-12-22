@@ -471,7 +471,7 @@ enum AmbientEpisodeArchiver {
             // Vault-sealed episodes have no readable transcript; just clear the stale lock.
             guard let doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else {
                 if staleLock, AmbientVault.isSessionEncrypted(in: dir) {
-                    MeetingStore.releaseSessionLock(fd: -1, in: dir)
+                    MeetingStore.clearStaleSessionLock(in: dir)
                 }
                 continue
             }
@@ -479,13 +479,18 @@ enum AmbientEpisodeArchiver {
                 if let recovered = completeInterruptedEpisode(in: dir) { onRecovered?(recovered) }
                 continue
             }
+            // Held while the spool is replaced. Without the lock nothing is touched, and a crash in
+            // here leaves the lock file, so the next sweep still finds the episode.
+            guard let lock = MeetingStore.acquireSessionLock(in: dir) else { continue }
             let gain = MeetingBleedGate.normalizeQuietMicIfNeeded(
                 (try? PCM16WAVFile.readFloats(
                     from: wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true))
                         .sorted { $0.lastPathComponent < $1.lastPathComponent }[0],
                     maxFrames: 16_000 * 60)) ?? []
             ).gain
-            if archiveSpool(in: dir, gain: gain, waveform: nil) {
+            let archived = archiveSpool(in: dir, gain: gain, waveform: nil)
+            lock.release()
+            if archived {
                 swept += 1
                 Log.info("ambient: crash sweep rebuilt audio for \(dir.lastPathComponent)")
                 if let recovered = completeInterruptedEpisode(in: dir) { onRecovered?(recovered) }
@@ -501,8 +506,7 @@ enum AmbientEpisodeArchiver {
     /// no live writer holds the lock. Returns the saved transcript, or nil when unreadable.
     @discardableResult
     static func completeInterruptedEpisode(in dir: URL) -> MeetingTranscriptDocument? {
-        guard !TestDataGuard.refusesToTouch(dir) else { return nil }
-        MeetingStore.releaseSessionLock(fd: -1, in: dir)
+        guard !TestDataGuard.refusesToTouch(dir), MeetingStore.clearStaleSessionLock(in: dir) else { return nil }
         guard var doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else { return nil }
         let merges = AmbientSpeakerCleanup.consolidateRecovered(
             &doc, savedEmbeddings: MeetingStore.loadSpeakerEmbeddings(in: dir))

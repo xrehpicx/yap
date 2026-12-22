@@ -14,6 +14,31 @@ enum AmbientVaultError: LocalizedError, Equatable {
     case keyMismatch
     case decryptionFailed
     case keyStorageFailed(String)
+    /// The folder already holds files sealed under a key the caller did not bring.
+    case alreadySealed
+    /// Everything is sealed, but a readable copy could not be removed.
+    case plaintextNotRemoved
+    /// A readable transcript, note or summary was about to be written into a sealed folder.
+    case plaintextRefused
+    /// Some of the moments asked for could not be sealed and are as they were.
+    case sealingIncomplete(Int)
+
+    /// A fixed label, safe to log: never a title, any text, a path or a system message.
+    var code: String {
+        switch self {
+        case .secureEnclaveUnavailable: return "enclave-unavailable"
+        case .authenticationCanceled: return "auth-canceled"
+        case .authenticationFailed: return "auth-failed"
+        case .corruptedEnvelope: return "corrupted-envelope"
+        case .keyMismatch: return "key-mismatch"
+        case .decryptionFailed: return "decryption-failed"
+        case .keyStorageFailed: return "key-storage-failed"
+        case .alreadySealed: return "already-sealed"
+        case .plaintextNotRemoved: return "plaintext-not-removed"
+        case .plaintextRefused: return "plaintext-refused"
+        case .sealingIncomplete: return "sealing-incomplete"
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -31,6 +56,14 @@ enum AmbientVaultError: LocalizedError, Equatable {
             return "Could not decrypt this Ambient moment."
         case .keyStorageFailed(let msg):
             return "Could not save the Secure Enclave key reference: \(msg)"
+        case .alreadySealed:
+            return "This moment is already encrypted."
+        case .plaintextNotRemoved:
+            return "This moment was encrypted, but an unencrypted copy could not be removed."
+        case .plaintextRefused:
+            return "This moment is encrypted, so it was not saved unencrypted."
+        case .sealingIncomplete(let count):
+            return "\(count) Ambient moment\(count == 1 ? "" : "s") could not be encrypted and \(count == 1 ? "is" : "are") still unencrypted."
         }
     }
 }
@@ -394,25 +427,40 @@ final class UnlockedAmbientSession: @unchecked Sendable {
     /// directly back to `transcript.json.yapenc` without ever writing plaintext to disk.
     func saveUpdatedTranscript(_ updated: MeetingTranscriptDocument) throws {
         doc = updated
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let plain = try encoder.encode(updated)
-        let sealed = try AmbientVaultCrypto.sealPayload(plain, using: dek, sessionId: sessionId, fileName: "transcript.json")
-        try sealed.write(to: AmbientVault.encryptedURL(for: "transcript.json", in: directory), options: .atomic)
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent("transcript.json"))
+        try reseal(updated, as: "transcript.json", removing: ["transcript.json"] + AmbientVault.derivedFileNames)
         let redacted = AmbientVault.redactedSummaryRecord(for: updated, directoryPath: directory.path)
-        try? MeetingStore.saveSummary(redacted, in: directory)
+        try MeetingStore.saveSummary(redacted, in: directory)
     }
 
     /// Persists updated bookmarks/moments directly back to `moments.json.yapenc`.
     func saveUpdatedMoments(_ updated: [MeetingMoment]) throws {
         moments = updated
+        try reseal(updated, as: "moments.json", removing: ["moments.json"])
+    }
+
+    /// Runs `edit` on this moment's audio, which is put in the folder in the clear for the time
+    /// it takes and sealed again under this moment's own key. Whether or not that works, no
+    /// readable audio is left behind.
+    func editAudio(backend: AmbientVaultKeyBackend, _ edit: (URL) -> Void) throws {
+        guard let audio = decryptAudioData() else { return }
+        do {
+            try SessionFolder(directory).write(audio, to: "audio.m4a")
+            edit(directory)
+            _ = try AmbientVault.sealSession(in: directory, existingDEK: dek, backend: backend)
+        } catch {
+            AmbientVault.removeUnsealedArtifacts(in: directory)
+            throw error
+        }
+    }
+
+    private func reseal<T: Encodable>(_ value: T, as name: String, removing plaintext: [String]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let plain = try encoder.encode(updated)
-        let sealed = try AmbientVaultCrypto.sealPayload(plain, using: dek, sessionId: sessionId, fileName: "moments.json")
-        try sealed.write(to: AmbientVault.encryptedURL(for: "moments.json", in: directory), options: .atomic)
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent("moments.json"))
+        let sealed = try AmbientVaultCrypto.sealPayload(
+            encoder.encode(value), using: dek, sessionId: sessionId, fileName: name)
+        let folder = try SessionFolder(directory)
+        try folder.write(sealed, to: AmbientVault.encryptedName(for: name))
+        for stale in plaintext { try folder.remove(stale) }
     }
 }
 
@@ -428,11 +476,29 @@ enum AmbientVault {
         "audio.m4a",
         "audio.wav",
         "waveform.json",
+        "embeddings.json",
         "speaker-embeddings.json",
         "notes.md",
         "moments.json",
         "manifest.jsonl",
+        "live.jsonl",
+        "title.generated",
+        "agent_panels.json",
+        "agent_panel_state.json",
     ]
+
+    /// Readable renderings of `transcript.json`. Removed when a moment is sealed, not sealed
+    /// themselves: they are made again from the transcript if it is ever decrypted for good.
+    static let derivedFileNames = ["transcript.md", "transcript.rttm"]
+
+    /// Unencrypted title override, legacy channel files and playback audio left half made:
+    /// removed when a moment is sealed.
+    private static let strayFileNames = [
+        "title.txt", "mic.m4a", "mic.wav", "sys.m4a", "sys.wav", "audio.m4a.tmp", "audio.wav.tmp",
+    ]
+
+    /// Audio, and files not finished being written. Sealed files end in `.yapenc`.
+    private static let unsealedSuffixes = [".tmp", ".part", ".m4a", ".wav", ".pcm", ".caf"]
 
     static var isHardwareAvailable: Bool { SecureEnclave.isAvailable }
 
@@ -441,12 +507,35 @@ enum AmbientVault {
     }
 
     static func encryptedURL(for fileName: String, in dir: URL) -> URL {
-        dir.appendingPathComponent("\(fileName).\(encryptedExtension)")
+        dir.appendingPathComponent(encryptedName(for: fileName))
     }
 
-    /// Fast O(1) check for whether a session folder is locked by the Ambient Vault.
+    static func encryptedName(for fileName: String) -> String { "\(fileName).\(encryptedExtension)" }
+
+    /// Fast O(1) check for whether a session folder is locked by the Ambient Vault. Anything at
+    /// all under the envelope's name counts, a dangling link too: in doubt it is locked.
     static func isSessionEncrypted(in dir: URL) -> Bool {
-        FileManager.default.fileExists(atPath: envelopeURL(in: dir).path)
+        var info = stat()
+        return lstat(envelopeURL(in: dir).path, &info) == 0
+    }
+
+    /// Whether `dir` is sealed, so that nothing readable may be written in it. Says so in the
+    /// log, naming only the `kind` of file.
+    static func refusesPlaintext(_ kind: StaticString, in dir: URL) -> Bool {
+        guard isSessionEncrypted(in: dir) else { return false }
+        Log.info("vault: refused to write a readable \(kind) into a sealed session")
+        return true
+    }
+
+    /// A fixed label for why sealing failed, safe to log: a category or a number, never a title,
+    /// any text, a path or a system message.
+    static func failureCode(_ error: Error) -> String {
+        switch error {
+        case let error as AmbientVaultError: return error.code
+        case let error as SessionFolder.Failure: return error.code
+        case is CryptoKitError: return "crypto"
+        default: return "other-\((error as NSError).code)"
+        }
     }
 
     /// Builds a redacted `summary.json` record with zero leaked transcript text, title,
@@ -521,8 +610,13 @@ enum AmbientVault {
     ///
     /// - If `existingDEK` is provided (for an actively recording live Ambient episode), reuses that
     ///   DEK and ensures `vault.json` is written once.
-    /// - Removes every plaintext sensitive file once its `.yapenc` replacement is atomically written.
     /// - Replaces `summary.json` with a redacted stub (`isEncrypted = true`).
+    /// - Removes every plaintext file, but only once all of the above is on disk.
+    ///
+    /// When it throws before that last step, a folder that was not sealed is as it was: readable
+    /// files kept, nothing half sealed. One already sealed keeps its sealed files, and whatever
+    /// readable ones the caller had put beside them are for the caller to remove
+    /// (`removeUnsealedArtifacts`). It never writes anything readable itself.
     @discardableResult
     static func sealSession(
         in dir: URL,
@@ -530,61 +624,107 @@ enum AmbientVault {
         existingDEK: SymmetricKey? = nil,
         backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
     ) throws -> SymmetricKey {
-        let fm = FileManager.default
+        let folder = try SessionFolder(dir)
         let loadedDoc = doc ?? MeetingStore.loadTranscript(in: dir)
         let existingSummary = MeetingStore.loadSummary(in: dir)
         let sessionId = loadedDoc?.id ?? existingSummary?.id ?? dir.lastPathComponent
 
-        let dek: SymmetricKey
-        if let existingDEK {
-            dek = existingDEK
-            if !fm.fileExists(atPath: envelopeURL(in: dir).path) {
-                let (keyId, pub) = try backend.ensurePublicKey()
-                let envelope = try AmbientVaultCrypto.wrapDEK(dek, for: pub, keyId: keyId, sessionId: sessionId)
-                try writeEnvelope(envelope, in: dir)
-            }
-        } else {
+        let hadEnvelope = try folder.exists(envelopeFileName)
+        // A new key would replace the only wrapped copy of the one those files are sealed with.
+        if hadEnvelope, existingDEK == nil,
+           try folder.names().contains(where: { $0.hasSuffix(".\(encryptedExtension)") })
+        {
+            throw AmbientVaultError.alreadySealed
+        }
+        let isNewlySealed = !hadEnvelope || existingDEK == nil
+        let dek = existingDEK ?? SymmetricKey(size: .bits256)
+        var envelope: AmbientVaultEnvelope?
+        if isNewlySealed {
+            // A key saved by another Mac's Secure Enclave is still on file here, and sealing under
+            // it would work, but nothing could ever open it.
+            guard backend.isAvailable else { throw AmbientVaultError.secureEnclaveUnavailable }
             let (keyId, pub) = try backend.ensurePublicKey()
-            dek = SymmetricKey(size: .bits256)
-            let envelope = try AmbientVaultCrypto.wrapDEK(dek, for: pub, keyId: keyId, sessionId: sessionId)
-            try writeEnvelope(envelope, in: dir)
+            envelope = try AmbientVaultCrypto.wrapDEK(dek, for: pub, keyId: keyId, sessionId: sessionId)
         }
 
-        // Encrypt in-memory transcript directly when passed (avoids writing plaintext transcript.json at all).
-        if let doc {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let plain = try encoder.encode(doc)
-            let sealed = try AmbientVaultCrypto.sealPayload(plain, using: dek, sessionId: sessionId, fileName: "transcript.json")
-            try sealed.write(to: encryptedURL(for: "transcript.json", in: dir), options: .atomic)
-            try? fm.removeItem(at: dir.appendingPathComponent("transcript.json"))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var written: [String] = []
+        var plaintext = derivedFileNames + strayFileNames
+        do {
+            func seal(_ plain: Data, as name: String) throws {
+                let sealed = try AmbientVaultCrypto.sealPayload(plain, using: dek, sessionId: sessionId, fileName: name)
+                try folder.write(sealed, to: encryptedName(for: name))
+                written.append(encryptedName(for: name))
+            }
+            // Encrypt in-memory transcript directly when passed (avoids writing plaintext transcript.json at all).
+            if let doc { try seal(encoder.encode(doc), as: "transcript.json") }
+            // Encrypt any remaining plaintext sensitive files present in the directory.
+            for name in sensitiveFileNames where try folder.exists(name) {
+                plaintext.append(name)
+                // A link is not one of the moment's files: it goes, and what it points at is not read.
+                if try (name == "transcript.json" && doc != nil) || folder.isLink(name) { continue }
+                try seal(folder.read(name), as: name)
+            }
+            if let envelope { try folder.write(encoder.encode(envelope), to: envelopeFileName) }
+            // Redacted summary.json: the timeline slot shows time & duration with zero leaked content.
+            if let loadedDoc {
+                try MeetingStore.saveSummary(redactedSummaryRecord(for: loadedDoc, directoryPath: dir.path), in: dir)
+            } else if let existingSummary {
+                try MeetingStore.saveSummary(redactedSummaryRecord(from: existingSummary, directoryPath: dir.path), in: dir)
+            }
+        } catch {
+            if isNewlySealed {
+                for name in written + [envelopeFileName] { try? folder.remove(name) }
+            }
+            throw error
         }
 
-        // Encrypt any remaining plaintext sensitive files present in the directory.
-        for name in sensitiveFileNames {
-            if name == "transcript.json", doc != nil { continue }
-            let plainURL = dir.appendingPathComponent(name)
-            guard fm.fileExists(atPath: plainURL.path), let plain = try? Data(contentsOf: plainURL) else { continue }
-            let sealed = try AmbientVaultCrypto.sealPayload(plain, using: dek, sessionId: sessionId, fileName: name)
-            try sealed.write(to: encryptedURL(for: name, in: dir), options: .atomic)
-            try? fm.removeItem(at: plainURL)
+        var allRemoved = true
+        for name in plaintext {
+            do { try folder.remove(name) } catch { allRemoved = false }
         }
+        if isNewlySealed, dir.deletingLastPathComponent().standardizedFileURL == MeetingStore.rootDirectory.standardizedFileURL {
+            // Its words were searchable while it was readable.
+            MeetingSearchIndex.shared.remove(id: sessionId)
+        }
+        guard allRemoved else { throw AmbientVaultError.plaintextNotRemoved }
+        return dek
+    }
 
-        // Also remove any stray unencrypted title override or legacy channel files inside Ambient folders.
-        for stray in ["title.txt", "mic.m4a", "mic.wav", "sys.m4a", "sys.wav"] {
-            let url = dir.appendingPathComponent(stray)
-            if fm.fileExists(atPath: url.path) {
-                try? fm.removeItem(at: url)
+    /// Removes everything readable a recorder has put in a sealed folder, with the audio and
+    /// half-written files in it and in the folders below. For when sealing it failed: what is
+    /// sealed, the envelope and the redacted summary stay.
+    static func removeUnsealedArtifacts(in dir: URL) {
+        // One that cannot be removed does not keep the others.
+        func attempt(_ removal: () throws -> Void) {
+            do { try removal() } catch {
+                Log.info("vault: could not remove an unsealed file (code=\(failureCode(error)))")
             }
         }
-
-        // Write redacted summary.json so timeline slot shows time & duration with zero leaked content.
-        if let loadedDoc {
-            try? MeetingStore.saveSummary(redactedSummaryRecord(for: loadedDoc, directoryPath: dir.path), in: dir)
-        } else if let existingSummary {
-            try? MeetingStore.saveSummary(redactedSummaryRecord(from: existingSummary, directoryPath: dir.path), in: dir)
+        attempt {
+            let folder = try SessionFolder(dir)
+            for name in sensitiveFileNames + derivedFileNames + strayFileNames {
+                attempt { try folder.remove(name) }
+            }
+            try folder.removeFiles { name in
+                let name = name.lowercased()
+                return unsealedSuffixes.contains { name.hasSuffix($0) }
+            }
         }
-        return dek
+    }
+
+    /// Removes the unencrypted WAV chunks an episode's audio is recorded into.
+    static func removeSpool(in dir: URL) {
+        do {
+            let folder = try SessionFolder(dir)
+            for channel in ["mic", "sys"] {
+                guard let chunks = folder.subfolder(channel) else { continue }
+                for name in try chunks.names() where name.lowercased().hasSuffix(".wav") { try chunks.remove(name) }
+            }
+        } catch {
+            Log.info("vault: could not remove spooled audio (code=\(failureCode(error)))")
+        }
     }
 
     /// Unlocks ONE encrypted Ambient moment into memory for a single access.
@@ -646,6 +786,7 @@ enum AmbientVault {
         ) else { return 0 }
 
         var count = 0
+        var failed = 0
         for dir in children {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                   !MeetingStore.isSessionLocked(dir),
@@ -656,10 +797,15 @@ enum AmbientVault {
                   doc.status != .recording,
                   doc.status != .finalizing
             else { continue }
-            if (try? sealSession(in: dir, doc: doc, existingDEK: nil, backend: backend)) != nil {
+            do {
+                try sealSession(in: dir, doc: doc, existingDEK: nil, backend: backend)
                 count += 1
+            } catch {
+                failed += 1
+                Log.info("vault: could not seal an Ambient moment (code=\(failureCode(error)))")
             }
         }
+        guard failed == 0 else { throw AmbientVaultError.sealingIncomplete(failed) }
         return count
     }
 
@@ -670,27 +816,33 @@ enum AmbientVault {
         allowAuthReuseSeconds: TimeInterval = 0,
         backend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
     ) throws {
-        let fm = FileManager.default
         let envelope = try readEnvelope(in: dir)
         let dek = try backend.unwrapDEK(
             envelope: envelope, reason: reason, allowAuthReuseSeconds: allowAuthReuseSeconds)
 
-        var restoredDoc: MeetingTranscriptDocument?
-        for name in sensitiveFileNames {
-            let encURL = encryptedURL(for: name, in: dir)
-            guard fm.fileExists(atPath: encURL.path), let raw = try? Data(contentsOf: encURL) else { continue }
-            let plain = try AmbientVaultCrypto.openPayload(raw, using: dek, sessionId: envelope.sessionId, fileName: name)
-            try plain.write(to: dir.appendingPathComponent(name), options: .atomic)
-            if name == "transcript.json" {
-                restoredDoc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: plain)
-            }
-            try? fm.removeItem(at: encURL)
+        // Everything is opened before anything is written, and the sealed files go last: a file
+        // that cannot be opened leaves the moment sealed, with nothing readable beside it.
+        let folder = try SessionFolder(dir)
+        var opened: [(name: String, plain: Data)] = []
+        for name in sensitiveFileNames where try folder.exists(encryptedName(for: name)) {
+            let plain = try AmbientVaultCrypto.openPayload(
+                folder.read(encryptedName(for: name)), using: dek, sessionId: envelope.sessionId, fileName: name)
+            opened.append((name, plain))
         }
-        try? fm.removeItem(at: envelopeURL(in: dir))
+        do {
+            for file in opened { try folder.write(file.plain, to: file.name) }
+            try folder.remove(envelopeFileName)
+        } catch {
+            for file in opened { try? folder.remove(file.name) }
+            throw error
+        }
+        for file in opened { try? folder.remove(encryptedName(for: file.name)) }
 
-        if let restoredDoc {
-            let summary = MeetingStore.summaryRecord(for: restoredDoc, directoryPath: dir.path)
-            try? MeetingStore.saveSummary(summary, in: dir)
+        if let plain = opened.first(where: { $0.name == "transcript.json" })?.plain,
+           let restoredDoc = try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: plain)
+        {
+            // Also makes `summary.json`, `transcript.md` and `transcript.rttm` again.
+            try? MeetingStore.saveTranscript(restoredDoc, in: dir)
         }
     }
 
@@ -746,17 +898,8 @@ enum AmbientVault {
 
     // MARK: Envelope IO
 
-    private static func writeEnvelope(_ envelope: AmbientVaultEnvelope, in dir: URL) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(envelope)
-        let url = envelopeURL(in: dir)
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
     static func readEnvelope(in dir: URL) throws -> AmbientVaultEnvelope {
-        guard let data = try? Data(contentsOf: envelopeURL(in: dir)),
+        guard let data = try? SessionFolder(dir).read(envelopeFileName),
               let env = try? JSONDecoder().decode(AmbientVaultEnvelope.self, from: data),
               env.version == AmbientVaultEnvelope.currentVersion
         else {

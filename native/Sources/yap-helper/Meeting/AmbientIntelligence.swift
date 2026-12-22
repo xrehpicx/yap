@@ -29,6 +29,14 @@ struct AmbientAlertEvent: Equatable, Sendable {
     var timestampSeconds: Double? = nil
     /// Transcript-clock end time (seconds) inside the session, when known at detection time.
     var endSeconds: Double? = nil
+
+    /// The same alert with who spoke and what they said taken out. A room sound has neither.
+    var withoutSpeech: AmbientAlertEvent {
+        guard kind == .nameCall else { return self }
+        return AmbientAlertEvent(
+            kind: kind, symbol: symbol, title: "Someone called your name", detail: "", at: at,
+            confidence: confidence, sessionId: sessionId, timestampSeconds: timestampSeconds, endSeconds: endSeconds)
+    }
 }
 
 /// Watches live ambient mic audio for high-signal room alerts (door knocks, phone rings, alarms,

@@ -137,25 +137,18 @@ extension MeetingStore {
 
     /// Atomically writes `moments.json` with mode `0600`. An empty list removes the file.
     static func saveMoments(_ moments: [MeetingMoment], in sessionDir: URL) {
-        let fm = FileManager.default
-        let url = momentsURL(for: sessionDir)
+        guard !AmbientVault.refusesPlaintext("moments file", in: sessionDir) else { return }
+        let name = momentsURL(for: sessionDir).lastPathComponent
         guard !moments.isEmpty else {
-            try? fm.removeItem(at: url)
+            try? SessionFolder(sessionDir).remove(name)
             refreshSummary(in: sessionDir)
             return
-        }
-        if !fm.fileExists(atPath: sessionDir.path) {
-            try? fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let sorted = moments.sorted { $0.timestampSeconds < $1.timestampSeconds }
         guard let data = try? encoder.encode(sorted) else { return }
-        let temp = sessionDir.appendingPathComponent(".moments.json.\(UUID().uuidString.prefix(8)).tmp")
-        guard fm.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return }
-        if rename(temp.path, url.path) != 0 {
-            try? fm.removeItem(at: temp)
-        }
+        guard (try? openedFolder(sessionDir).write(data, to: name)) != nil else { return }
         refreshSummary(in: sessionDir)
     }
 

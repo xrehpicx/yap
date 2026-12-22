@@ -332,9 +332,9 @@ final class MeetingTests: XCTestCase {
 
         let created = try MeetingStore.createSession(
             title: "Active Standup", captureMode: .dualChannel, languageMode: .auto, root: root)
-        let lockFD = MeetingStore.acquireSessionLock(in: created.directory)
-        XCTAssertGreaterThanOrEqual(lockFD, 0)
-        defer { MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory) }
+        let lock = MeetingStore.acquireSessionLock(in: created.directory)
+        XCTAssertNotNil(lock)
+        defer { lock?.release() }
 
         // While locked (or passed as activeSessionId), session is labeled `.recording` — never `.interrupted`.
         let listed = MeetingStore.listSessions(root: root, activeSessionId: created.id)
@@ -350,7 +350,7 @@ final class MeetingTests: XCTestCase {
 
         // After releasing lock and writing sessionEnd without transcript (simulating shutdown mid-finalize),
         // session must be `.interrupted` (not stuck as `.finalizing` forever) and recoverable.
-        MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory)
+        lock?.release()
         try MeetingStore.appendManifestEvent(.sessionEnd(endedAt: "2026-01-01T00:10:00Z", durationSeconds: 600), in: created.directory)
         let afterShutdown = MeetingStore.listSessions(root: root)
         XCTAssertEqual(afterShutdown.first?.status, .interrupted)
