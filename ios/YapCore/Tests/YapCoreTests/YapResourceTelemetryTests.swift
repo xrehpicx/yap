@@ -1115,7 +1115,7 @@ final class YapResourceTelemetryTests: XCTestCase {
         // takes this iPhone's token.
         let commitStart = try XCTUnwrap(manager.range(of: "private func commit(_ next: YapSyncState) {"))
         let commitEnd = try XCTUnwrap(
-            manager.range(of: "private func savedAwayHost()", range: commitStart.upperBound..<manager.endIndex))
+            manager.range(of: "private func noteSavedAwayHost(", range: commitStart.upperBound..<manager.endIndex))
         let commit = String(manager[commitStart.lowerBound..<commitEnd.lowerBound])
         // It voids the tickets of the Macs that are gone, and calls off an upload to a Mac
         // that is gone or is no longer the primary.

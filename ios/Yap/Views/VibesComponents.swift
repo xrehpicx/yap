@@ -708,3 +708,229 @@ struct VibeStatTile: View {
         .accessibilityValue(value)
     }
 }
+
+// MARK: - Rhythm and Speed
+
+/// The heatmap's own scale: Yap's orange in four steps, faint to strong. Light and Dark each
+/// have their own, and the faintest can still be told from the card in both.
+enum VibeHeatScale {
+    private static let light: [UInt32] = [0xF59A6A, 0xE8713A, 0xC4501B, 0x8F3510]
+    private static let dark: [UInt32] = [0x86421F, 0xB25428, 0xDF6F38, 0xFFAE88]
+
+    /// - Parameter level: from `YapVibesHeatmapGrid.level`. 0 is a time with nothing in it.
+    static func color(level: Int) -> Color {
+        guard level > 0 else { return Color(uiColor: .quaternarySystemFill) }
+        let step = min(level, light.count) - 1
+        return Color(uiColor: UIColor { traits in
+            UIColor(hex: traits.userInterfaceStyle == .dark ? dark[step] : light[step])
+        })
+    }
+}
+
+extension VibeFormat {
+    /// "8.4 sec", "48 sec", "1 min 12 sec": how long from starting a dictation to sending it.
+    static func latency(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "–" }
+        if seconds < 9.95 { return String(format: "%.1f sec", seconds) }
+        let whole = Int(seconds.rounded())
+        guard whole >= 60 else { return "\(whole) sec" }
+        return whole % 60 == 0 ? "\(whole / 60) min" : "\(whole / 60) min \(whole % 60) sec"
+    }
+}
+
+/// The week as a grid: a row for each day, a column for each hour, darker where the user is
+/// sharper. A tap names the hour under it.
+struct VibeHeatmapView: View {
+    let heatmap: YapCircadianHeatmap
+    var rowHeight: CGFloat = 14
+    /// Whether an hour can be picked, and is named over the grid.
+    var isInteractive = false
+
+    @State private var selected: Cell?
+
+    private struct Cell: Equatable {
+        var row: Int
+        var hour: Int
+    }
+
+    private static let gap: CGFloat = 2
+    private static let labelWidth: CGFloat = 18
+    private static let hourMarks = [0, 6, 12, 18]
+
+    var body: some View {
+        let grid = YapVibesHeatmapGrid(heatmap)
+        VStack(alignment: .leading, spacing: 8) {
+            if isInteractive {
+                Text(caption(in: grid))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .accessibilityHidden(true)
+            }
+            HStack(alignment: .top, spacing: 4) {
+                VStack(spacing: Self.gap) {
+                    ForEach(grid.rows) { row in
+                        Text(row.shortName)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: Self.labelWidth, height: rowHeight, alignment: .leading)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    cells(grid)
+                    hourAxis
+                }
+            }
+            legend
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("When you are sharpest, by day and hour")
+        .accessibilityValue(spoken(grid))
+    }
+
+    /// Drawn in one pass: 168 cells are not 168 views.
+    private func cells(_ grid: YapVibesHeatmapGrid) -> some View {
+        let hours = YapCircadianHeatmap.hourCount
+        let height = CGFloat(grid.rows.count) * (rowHeight + Self.gap) - Self.gap
+        return GeometryReader { proxy in
+            let step = (proxy.size.width + Self.gap) / CGFloat(hours)
+            Canvas { context, _ in
+                for (index, row) in grid.rows.enumerated() {
+                    for hour in 0..<hours {
+                        let cell = CGRect(
+                            x: CGFloat(hour) * step, y: CGFloat(index) * (rowHeight + Self.gap),
+                            width: step - Self.gap, height: rowHeight
+                        )
+                        let shape = Path(roundedRect: cell, cornerRadius: 2.5, style: .continuous)
+                        let level = YapVibesHeatmapGrid.level(row.hours[hour])
+                        context.fill(shape, with: .color(VibeHeatScale.color(level: level)))
+                        if selected == Cell(row: index, hour: hour) {
+                            context.stroke(shape, with: .color(.primary), lineWidth: 1.5)
+                        }
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            // A tap and not a drag: a finger that starts here to scroll the page scrolls it.
+            .gesture(
+                SpatialTapGesture().onEnded { tap in
+                    selected = Cell(
+                        row: min(max(Int(tap.location.y / (rowHeight + Self.gap)), 0), grid.rows.count - 1),
+                        hour: min(max(Int(tap.location.x / step), 0), hours - 1)
+                    )
+                },
+                including: isInteractive ? .all : .none
+            )
+        }
+        .frame(height: height)
+    }
+
+    private var hourAxis: some View {
+        GeometryReader { proxy in
+            ForEach(Self.hourMarks, id: \.self) { hour in
+                Text(YapVibesHeatmapGrid.hourLabel(hour))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .offset(x: proxy.size.width * CGFloat(hour) / CGFloat(YapCircadianHeatmap.hourCount))
+            }
+        }
+        .frame(height: 14)
+    }
+
+    private var legend: some View {
+        HStack(spacing: 4) {
+            Text("Quieter")
+            ForEach(0..<YapVibesHeatmapGrid.levelCount, id: \.self) { level in
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(VibeHeatScale.color(level: level))
+                    .frame(width: 11, height: 11)
+            }
+            Text("Sharper")
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func caption(in grid: YapVibesHeatmapGrid) -> String {
+        guard let selected, grid.rows.indices.contains(selected.row) else { return "Tap an hour to see it" }
+        let row = grid.rows[selected.row]
+        let value = row.hours[selected.hour]
+        let time = "\(row.name), \(YapVibesHeatmapGrid.hourLabel(selected.hour))"
+        guard YapVibesHeatmapGrid.level(value) > 0 else { return "\(time) · Quiet" }
+        return "\(time) · \(value.formatted(.percent.precision(.fractionLength(0)))) of your best hour"
+    }
+
+    private func spoken(_ grid: YapVibesHeatmapGrid) -> String {
+        grid.rows.map { row in
+            guard let peak = row.peakHour else { return "\(row.name): quiet" }
+            return "\(row.name): sharpest at \(YapVibesHeatmapGrid.hourLabel(peak))"
+        }.joined(separator: ". ")
+    }
+}
+
+/// The rhythm in one line, with the heatmap under it once there is one.
+struct VibeRhythmSummary: View {
+    let result: YapCircadianHeatmapResult
+    var rowHeight: CGFloat = 12
+    var isInteractive = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch result {
+            case .locked:
+                Label(result.summary, systemImage: "lock.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            case .calibrating(let collected, let required):
+                Text(result.summary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 4) {
+                    ForEach(0..<max(required, 1), id: \.self) { day in
+                        Capsule()
+                            .fill(VibeHeatScale.color(level: day < collected ? 2 : 0))
+                            .frame(height: 6)
+                    }
+                }
+                .accessibilityHidden(true)
+            case .ready(let heatmap):
+                Text(heatmap.summary)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                VibeHeatmapView(heatmap: heatmap, rowHeight: rowHeight, isInteractive: isInteractive)
+            }
+        }
+        .accessibilityIdentifier("vibes_rhythm_summary")
+    }
+}
+
+/// Speaking, typing, and start to send, side by side. One that was not measured is a dash.
+struct VibeSpeedRow: View {
+    let speeds: YapVibesInsights.Speeds
+
+    var body: some View {
+        if speeds.isEmpty {
+            Text("Dictate and type with Yap Keyboard to see how fast your words come.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                VibeStatTile(value: pace(speeds.speaking), title: "Speaking, words/min")
+                VibeStatTile(value: pace(speeds.typing), title: "Typing, words/min")
+                VibeStatTile(
+                    value: speeds.startToSend.medianStartToSendSeconds.map(VibeFormat.latency) ?? "–",
+                    title: "Start to send"
+                )
+            }
+            .accessibilityIdentifier("vibes_speed_row")
+        }
+    }
+
+    private func pace(_ pace: YapVibesPace?) -> String {
+        pace.map { "\($0.wordsPerMinute)" } ?? "–"
+    }
+}

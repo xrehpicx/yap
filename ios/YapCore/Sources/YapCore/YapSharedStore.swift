@@ -139,6 +139,12 @@ public final class YapSharedStore: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
+    /// How long saving settings waits for the other process to be done with its own, which
+    /// takes a few milliseconds. Settings are saved on the main thread. After it nothing is saved.
+    var settingsLockWait: TimeInterval = 1
+    /// Privacy Lock went on and that could not be saved. It counts with the next save, even
+    /// when the lock is off again by then.
+    private var hasUncountedPrivacyLock = false
     /// The photo records as last read, and the state of their file then.
     private var visualMomentCache: (stamp: VisualMomentFileStamp, moments: [YapVisualMoment])?
 
@@ -336,22 +342,50 @@ public final class YapSharedStore: @unchecked Sendable {
     /// that is not good enough: here every copy there is has to be readable and has to say so,
     /// and one has to exist. One that has the same key twice does not count as saying anything.
     public func isPrivacyLockConfirmedOff() -> Bool {
+        if case .off = savedPrivacyLock() { return true }
+        return false
+    }
+
+    /// What the saved settings say of Privacy Lock.
+    enum SavedPrivacyLockState: Equatable {
+        /// There are none yet.
+        case neverSaved
+        /// Every copy says that it is off. The generation is the highest one saved.
+        case off(generation: UInt64)
+        /// It is on, or there is no telling.
+        case onOrUnknown
+    }
+
+    func savedPrivacyLock() -> SavedPrivacyLockState {
         lock.lock()
         defer { lock.unlock() }
+        let copies = savedSettingsCopiesUnlocked()
+        guard !copies.isEmpty else { return .neverSaved }
+        var generation: UInt64 = 0
+        for copy in copies {
+            guard let data = copy, YapStrictJSON.hasOneReading(data),
+                  (try? decoder.decode(YapSettings.self, from: data)) != nil,
+                  let saved = try? decoder.decode(SavedPrivacyLock.self, from: data),
+                  saved.privacyLockEnabled == false else { return .onOrUnknown }
+            generation = max(generation, saved.privacyLockGeneration ?? 0)
+        }
+        return .off(generation: generation)
+    }
+
+    /// The settings file and its copy in the defaults, as they are: `nil` for one that is
+    /// there and cannot be read.
+    private func savedSettingsCopiesUnlocked() -> Set<Data?> {
         // The two are the same bytes unless one of them could not be written: read once then.
-        var copies: Set<Data> = []
+        var copies: Set<Data?> = []
         switch settingsFile() {
         case .data(let data): copies.insert(data)
         case .missing: break
-        case .unreadable: return false
+        case .unreadable: copies.insert(nil)
         }
         if let mirrored = defaults.object(forKey: Key.settings.rawValue) {
-            guard let data = mirrored as? Data else { return false }
-            copies.insert(data)
+            copies.insert(mirrored as? Data)
         }
-        return !copies.isEmpty && copies.allSatisfy { data in
-            savedPrivacyLock(data) == false && decodeSettings(data) != nil
-        }
+        return copies
     }
 
     private enum SettingsFile {
@@ -386,11 +420,151 @@ public final class YapSharedStore: @unchecked Sendable {
     /// `YapSettings` takes a lock that is not in the file for one that is off. This does not.
     private struct SavedPrivacyLock: Decodable {
         let privacyLockEnabled: Bool
+        let privacyLockGeneration: UInt64?
     }
 
-    public func saveSettings(_ settings: YapSettings) {
-        save(settings, for: .settings)
+    /// Saves the settings. `privacyLockGeneration` is worked out here, from what is saved
+    /// already: it goes up when Privacy Lock is on, and never down, not even when an older
+    /// copy of the settings is saved or Yap and Yap Keyboard save at the same moment.
+    ///
+    /// Returns `false`, with everything left as it was, when the other process could not be
+    /// kept from saving at the same time: one of the two would undo what the other saved, and
+    /// that may be Privacy Lock going on. Whoever saves what the user chose tries again.
+    ///
+    /// It is `false` as well when Yap's folder is not one it can trust, a link say. Nothing is
+    /// saved then but Privacy Lock being on, in the defaults: it has to hold once the link is gone.
+    @discardableResult
+    public func saveSettings(_ settings: YapSettings) -> Bool {
+        let file: Int32
+        do {
+            // Before the lock in memory, so that nothing else here waits for the other process.
+            file = try lockSettingsFile()
+        } catch {
+            guard settings.privacyLockEnabled else { return false }
+            lock.withLock {
+                hasUncountedPrivacyLock = true
+                guard error as? YapDrawerStorageError == .unreadable else { return }
+                var next = settings
+                next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: settings, lockFile: nil)
+                // Not by `saveUnlocked`: the folder may be back by now, and nobody has its lock.
+                if let data = try? encoder.encode(next) { defaults.set(data, forKey: Key.settings.rawValue) }
+            }
+            return false
+        }
+        // Closing it is what lets go of the lock.
+        defer { close(file) }
+        let isSaved = lock.withLock {
+            var next = settings
+            next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: settings, lockFile: file)
+            // First, so that it is never behind what is saved.
+            writeHighestGeneration(next.privacyLockGeneration, to: file)
+            let isSaved = saveUnlocked(next, for: .settings, mirrorToDefaults: true)
+            // Not saved when the folder was replaced by a link since it was locked.
+            hasUncountedPrivacyLock = !isSaved && (hasUncountedPrivacyLock || settings.privacyLockEnabled)
+            return isSaved
+        }
         notifier?.post(.storeUpdated)
+        return isSaved
+    }
+
+    /// At least the highest generation there is: in `settings`, in either saved copy, and in
+    /// the lock file, which has it when both copies are damaged. `lockFile` is `nil` when that
+    /// one could not be opened.
+    ///
+    /// When one of them cannot be read, what it was cannot be told. The time in microseconds
+    /// is far above any number of saves, and one more than the highest is new in any case.
+    private func nextPrivacyLockGenerationUnlocked(for settings: YapSettings, lockFile: Int32?) -> UInt64 {
+        struct Saved: Decodable { let privacyLockGeneration: UInt64? }
+        var highest = settings.privacyLockGeneration
+        var isDamaged = false
+        for copy in savedSettingsCopiesUnlocked() {
+            if let copy, let saved = try? decoder.decode(Saved.self, from: copy) {
+                highest = max(highest, saved.privacyLockGeneration ?? 0)
+            } else {
+                isDamaged = true
+            }
+        }
+        if let lockFile, let written = highestGeneration(in: lockFile) {
+            highest = max(highest, written)
+        } else {
+            isDamaged = true
+        }
+        if isDamaged { highest = max(highest, UInt64(max(0, Date().timeIntervalSince1970 * 1_000_000))) }
+        guard isDamaged || settings.privacyLockEnabled || hasUncountedPrivacyLock, highest < .max else { return highest }
+        return highest + 1
+    }
+
+    /// The generation written in the lock file: 0 when there is none yet, `nil` when what is
+    /// there is no number.
+    private func highestGeneration(in file: Int32) -> UInt64? {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = pread(file, &bytes, bytes.count, 0)
+        guard count >= 0 else { return nil }
+        return count == 0 ? 0 : UInt64(String(decoding: bytes[..<count], as: UTF8.self))
+    }
+
+    /// Always 20 digits, as many as the highest one has: it is written over in one go.
+    private func writeHighestGeneration(_ generation: UInt64, to file: Int32) {
+        let digits = String(generation)
+        let bytes = Array((String(repeating: "0", count: 20 - digits.count) + digits).utf8)
+        if pwrite(file, bytes, bytes.count, 0) == bytes.count { ftruncate(file, off_t(bytes.count)) }
+    }
+
+    var settingsLockURL: URL { containerURL.appendingPathComponent("\(Key.settings.rawValue).lock") }
+
+    /// Keeps the other process from saving settings between this one reading and writing
+    /// them. The caller closes what it returns. Throws `unreadable` when Yap's folder is not one
+    /// it can trust, `busy` when the lock cannot be had within `settingsLockWait`, and
+    /// `notSaved` when there can be no lock file.
+    ///
+    /// Its file has the protection of the settings themselves, which are also saved while
+    /// the iPhone is locked.
+    private func lockSettingsFile() throws -> Int32 {
+        var opened: Int32?
+        // On a new install the folder may be on its way, made by the other process.
+        for attempt in 0..<20 where opened == nil {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.001) }
+            let folder: Int32
+            do {
+                guard let made = try openFolder(creating: true) else { continue }
+                folder = made
+            } catch YapDrawerStorageError.notSaved {
+                continue
+            }
+            defer { close(folder) }
+            opened = try openSettingsLock(in: folder)
+        }
+        guard let file = opened else { throw YapDrawerStorageError.notSaved }
+        let end = ProcessInfo.processInfo.systemUptime + settingsLockWait
+        while flock(file, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR, ProcessInfo.processInfo.systemUptime < end else {
+                close(file)
+                throw YapDrawerStorageError.busy
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        return file
+    }
+
+    /// The lock file in Yap's folder, opened, and made where there is none. `nil` when it is
+    /// worth trying again. A link in its place is not followed, and it is only written to when
+    /// it is a file that has no other name: what it says is written over.
+    private func openSettingsLock(in folder: Int32) throws -> Int32? {
+        let name = settingsLockURL.lastPathComponent
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var file = openat(folder, name, flags)
+        // Not O_CREAT alone: APFS can answer ENOENT when two processes make it at once.
+        if file < 0, errno == ENOENT { file = openat(folder, name, flags | O_CREAT | O_EXCL, 0o600) }
+        guard file >= 0 else {
+            if [ENOENT, EEXIST, EINTR].contains(errno) { return nil }
+            throw YapDrawerStorageError.notSaved
+        }
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            close(file)
+            throw YapDrawerStorageError.notSaved
+        }
+        return file
     }
 
     // MARK: - Learned Corrections
@@ -1183,6 +1357,7 @@ public final class YapSharedStore: @unchecked Sendable {
         guard let data = try? encoder.encode(value) else { return false }
         var isWritten = true
         var isMirrored = mirrorToDefaults
+        var isRefused = false
         do {
             try writeFile(data, named: fileURL(for: key).lastPathComponent)
         } catch {
@@ -1190,15 +1365,15 @@ public final class YapSharedStore: @unchecked Sendable {
             // Yap's folder is not one it can trust. Settings with Privacy Lock off are not left
             // in the defaults then: they would turn it off once the folder is gone. Settings
             // with it on are, for the same reason.
-            if error as? YapDrawerStorageError == .unreadable,
-               let settings = value as? YapSettings, !settings.privacyLockEnabled {
-                isMirrored = false
+            if error as? YapDrawerStorageError == .unreadable, let settings = value as? YapSettings {
+                isRefused = true
+                isMirrored = settings.privacyLockEnabled
             }
         }
         if isMirrored {
             defaults.set(data, forKey: key.rawValue)
         }
-        return isWritten || isMirrored
+        return isWritten || (isMirrored && !isRefused)
     }
 
     private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {

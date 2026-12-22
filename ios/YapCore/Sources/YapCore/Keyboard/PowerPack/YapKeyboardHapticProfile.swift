@@ -48,16 +48,46 @@ public enum YapKeyboardHapticEvent: String, CaseIterable, Codable, Sendable {
     case glideCommitted
 }
 
-/// How the keyboard feels. What is felt for a key and an event is always the same.
-public enum YapPowerPackHapticProfile: String, CaseIterable, Codable, Identifiable, Sendable {
+/// How the keyboard feels: the one haptic profile there is, for the feel presets in Settings
+/// and for the keys. What is felt for a key and an event is always the same.
+///
+/// Settings used to have a list of its own, named for UIKit's impact styles: Soft, Light and
+/// Rigid. Those are Whisper, Crisp and Mechanical here. The old names still read, in code and
+/// in what an earlier build saved.
+public enum YapKeyboardHapticProfile: String, CaseIterable, Codable, Identifiable, Sendable {
     case off
     case whisper
+    /// What the keyboard has always felt like.
     case crisp
     case mechanical
 
-    public static let defaultProfile: YapPowerPackHapticProfile = .crisp
+    public static let defaultProfile: YapKeyboardHapticProfile = .crisp
+
+    public static let soft: YapKeyboardHapticProfile = .whisper
+    public static let light: YapKeyboardHapticProfile = .crisp
+    public static let rigid: YapKeyboardHapticProfile = .mechanical
+
+    /// The profile a stored word stands for, from this build or an earlier one.
+    public init?(storageValue: String) {
+        switch storageValue {
+        case "soft": self = .soft
+        case "light": self = .light
+        case "rigid": self = .rigid
+        default: self.init(rawValue: storageValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let profile = Self(storageValue: try container.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Not a haptic profile")
+        }
+        self = profile
+    }
 
     public var id: String { rawValue }
+
+    public var displayName: String { title }
 
     public var title: String {
         switch self {
@@ -130,6 +160,9 @@ public enum YapPowerPackHapticProfile: String, CaseIterable, Codable, Identifiab
         }
     }
 }
+
+/// What the keys' side called the profile before there was one for both.
+public typealias YapPowerPackHapticProfile = YapKeyboardHapticProfile
 
 /// Finds the notches of the space bar's trackpad.
 public enum YapTrackpadDetents {

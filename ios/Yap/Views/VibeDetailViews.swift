@@ -197,3 +197,133 @@ struct VibeDayDetailView: View {
         }
     }
 }
+
+// MARK: - Rhythm
+
+/// "Your Rhythm": the week's heatmap at full size, how fast words come, and what the time
+/// from starting a dictation to sending it is made of. With Privacy Lock on there is none of
+/// it, also on a page that is already open.
+struct VibeRhythmDetailView: View {
+    @ObservedObject var vibes: YapVibesModel
+
+    var body: some View {
+        let insights = vibes.insights
+        Group {
+            if insights.isPrivacyLocked {
+                ContentUnavailableView(
+                    "Privacy Lock Is On",
+                    systemImage: "lock.fill",
+                    description: Text("Your rhythm and speeds are hidden while it is.")
+                )
+            } else {
+                ScrollView {
+                    content(insights)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
+                        .padding(.bottom, 28)
+                }
+            }
+        }
+        .background(YapTheme.background)
+        .navigationTitle("Your Rhythm")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("vibes_rhythm_detail")
+    }
+
+    private func content(_ insights: YapVibesInsights) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VibeTitledCard(title: "When Are You Sharpest?") {
+                VibeRhythmSummary(result: insights.rhythm, rowHeight: 24, isInteractive: true)
+                if let heatmap = insights.rhythm.heatmap {
+                    Text("From \(VibeFormat.count(heatmap.sampleCount, "moment")) on \(VibeFormat.count(heatmap.dayCount, "day")): your pace, how regular an hour is, and what you marked in it.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VibeTitledCard(title: "Speed") {
+                table(
+                    header: ["", "7 Days", "30 Days"],
+                    rows: [
+                        ["Speaking", pace(insights.last7Days.speaking), pace(insights.last30Days.speaking)],
+                        ["Typing", pace(insights.last7Days.typing), pace(insights.last30Days.typing)]
+                    ]
+                )
+                Text("Words a minute, the middle of every stretch that was timed.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            VibeTitledCard(title: "Start to Send") {
+                if insights.startToSend.last30Days.sampleCount == 0 {
+                    Text("Dictate a message with Yap Keyboard and send it. How long that took shows up here.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    sendTable(insights.startToSend)
+                    Text("From the moment you start a dictation to the moment it is sent. Nine in ten were at least as fast as “Slower Ones”.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("vibes_start_to_send")
+
+            Text("Only times and counts are kept for this, on this iPhone. Never what you said or typed.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func sendTable(_ summary: YapDictationSendLatencySummary) -> some View {
+        let columns = [summary.today, summary.last7Days, summary.last30Days]
+        func row(_ title: String, _ value: (YapDictationSendLatencyStats) -> Double?) -> [String] {
+            [title] + columns.map { value($0).map(VibeFormat.latency) ?? "–" }
+        }
+        return table(
+            header: ["", "Today", "7 Days", "30 Days"],
+            rows: [
+                row("Typical", \.medianStartToSendSeconds),
+                row("Slower Ones", \.p90StartToSendSeconds),
+                row("Speaking", \.averageDeliverySeconds),
+                row("Reading Over", \.averageReviewToSendSeconds),
+                ["Sent As Is"] + columns.map {
+                    $0.uneditedSendRate?.formatted(.percent.precision(.fractionLength(0))) ?? "–"
+                },
+                ["Sent"] + columns.map { "\($0.sampleCount)" }
+            ]
+        )
+    }
+
+    private func table(header: [String], rows: [[String]]) -> some View {
+        Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 10) {
+            GridRow {
+                ForEach(Array(header.enumerated()), id: \.offset) { index, title in
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: index == 0 ? .infinity : nil, alignment: .leading)
+                        .accessibilityHidden(true)
+                }
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.offset) { index, value in
+                        Text(value)
+                            .font(index == 0 ? .subheadline : .subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle(index == 0 ? .secondary : .primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .frame(maxWidth: index == 0 ? .infinity : nil, alignment: .leading)
+                            .accessibilityLabel(index == 0 ? value : "\(row[0]), \(header[index]): \(value)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func pace(_ pace: YapVibesPace?) -> String {
+        pace.map { "\($0.wordsPerMinute)" } ?? "–"
+    }
+}

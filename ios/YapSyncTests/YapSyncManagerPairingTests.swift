@@ -177,6 +177,93 @@ final class YapSyncManagerPairingTests: XCTestCase {
         assertPaired(manager, false)
     }
 
+    // MARK: - Settings that cannot be saved
+
+    /// Pairs a second Mac, gives both an "Away From This Wi-Fi" host, and has another process
+    /// hold the settings until what is returned is closed.
+    private func launchWithTwoMacsAndLockedSettings() throws -> (manager: YapSyncManager, secondID: UUID, lock: Int32) {
+        let secondID = UUID()
+        tokens.saveToken(token, for: secondID)
+        var second = YapPairedMac(id: secondID, macName: "MacBook")
+        second.manualHost = "book.example.ts.net"
+        second.manualPort = 50_000
+        var state = store.loadSyncState()
+        state.upsertPairedMac(second, makePrimary: false)
+        XCTAssertTrue(store.saveAwayHost(YapSyncEndpoint(host: "studio.example.ts.net", port: 48_391), in: &state))
+        store.saveSyncState(state)
+        let manager = launch().manager
+        let lock = open(store.settingsLockURL.path, O_RDWR)
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        store.settingsLockWait = 0.02
+        return (manager, secondID, lock)
+    }
+
+    private func settle(until condition: () -> Bool, line: UInt = #line) async {
+        for _ in 0..<3_000 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), line: line)
+    }
+
+    private func assertAway(_ host: String, _ port: Int, line: UInt = #line) {
+        let settings = store.loadSettings()
+        XCTAssertEqual(settings.macCompanionHost, host, line: line)
+        XCTAssertEqual(settings.macCompanionPort, port, line: line)
+    }
+
+    func testAnAwayHostThatCouldNotBeSavedIsSavedOnceItCanBe() async throws {
+        for unpairs in [true, false] {
+            let (manager, secondID, lock) = try launchWithTwoMacsAndLockedSettings()
+            var reloads = 0
+            manager.onDataMerged = { reloads += 1 }
+            if unpairs { manager.unpair(macID: macID) } else { manager.setPrimarySyncMac(secondID) }
+            let before = reloads
+            assertAway("studio.example.ts.net", 48_391)
+            // The new primary goes by its own host all along.
+            XCTAssertEqual(manager.primaryMac?.id, secondID)
+            XCTAssertEqual(manager.primaryMac?.manualHost, "book.example.ts.net")
+            XCTAssertEqual(manager.state.correctingAwayHost(in: store.loadSettings()).macCompanionHost, "book.example.ts.net")
+            // Something else is saved in the sync state meanwhile, and one try is refused.
+            manager.setComputeEnabled(false, for: secondID)
+            try await Task.sleep(for: .milliseconds(700))
+            XCTAssertEqual(store.loadSyncState().owesAwayHostToSettings, true)
+            close(lock)
+            await settle { store.loadSettings().macCompanionHost == "book.example.ts.net" }
+            await settle { store.loadSyncState().owesAwayHostToSettings == nil }
+            assertAway("book.example.ts.net", 50_000)
+            XCTAssertEqual(manager.primaryMac?.manualHost, "book.example.ts.net")
+            XCTAssertNil(manager.state.owesAwayHostToSettings)
+            XCTAssertGreaterThan(reloads, before, "Yap has to take the host over")
+            if !unpairs {
+                XCTAssertEqual(manager.state.pairedMac(id: macID)?.manualHost, "studio.example.ts.net")
+            }
+            try await tearDown()
+            try await setUp()
+        }
+    }
+
+    func testAnAwayHostThatCouldNotBeSavedIsSavedAfterYapWasClosed() async throws {
+        var (manager, secondID, lock): (YapSyncManager?, UUID, Int32) = try launchWithTwoMacsAndLockedSettings()
+        manager?.setPrimarySyncMac(secondID)
+        manager = nil
+        close(lock)
+        let relaunched = launch().manager
+        XCTAssertEqual(relaunched.primaryMac?.manualHost, "book.example.ts.net")
+        await settle { store.loadSettings().macCompanionHost == "book.example.ts.net" }
+        assertAway("book.example.ts.net", 50_000)
+    }
+
+    /// Typed in Mac Sync for the Mac that is the primary already, and then once more.
+    func testATypedAwayHostOutlivesSettingsThatCannotBeSaved() async throws {
+        let (manager, _, lock) = try launchWithTwoMacsAndLockedSettings()
+        manager.setAwayHost(YapSyncEndpoint(host: "typed.example.ts.net", port: 40_000), for: macID)
+        manager.setAwayHost(YapSyncEndpoint(host: "typed.example.ts.net", port: 41_000), for: macID)
+        XCTAssertEqual(manager.primaryMac?.manualHost, "typed.example.ts.net")
+        assertAway("studio.example.ts.net", 48_391)
+        close(lock)
+        await settle { store.loadSettings().macCompanionPort == 41_000 }
+        assertAway("typed.example.ts.net", 41_000)
+        XCTAssertEqual(manager.primaryMac?.manualPort, 41_000)
+    }
+
     /// The pin store the app uses, as itself. Under a name of its own.
     func testTheKeychainPinStoreRemembers() throws {
         let service = "com.yap-dictate.ios.sync-tests.\(UUID().uuidString)"

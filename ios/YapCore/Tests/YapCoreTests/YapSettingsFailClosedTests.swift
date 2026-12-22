@@ -177,7 +177,7 @@ final class YapSettingsFailClosedTests: XCTestCase {
             try files.createSymbolicLink(at: folder, withDestinationURL: target)
         }
         func saveEverything(locked: Bool) {
-            store.saveSettings(YapSettings(privacyLockEnabled: locked))
+            XCTAssertFalse(store.saveSettings(YapSettings(privacyLockEnabled: locked)))
             store.saveHistory([])
             var preferences = store.loadKeyboardPreferences()
             preferences.autoListenOnKeyboardOpen.toggle()
@@ -188,9 +188,13 @@ final class YapSettingsFailClosedTests: XCTestCase {
             store.clearPendingKeyboardCommand()
         }
 
-        // With settings of its own in it, and with none.
+        // With settings of its own in it, and with none, nor a lock file.
         for hasSettings in [true, false] {
-            if !hasSettings { try files.removeItem(at: elsewhere.appendingPathComponent(file.lastPathComponent)) }
+            if !hasSettings {
+                for name in [file.lastPathComponent, store.settingsLockURL.lastPathComponent] {
+                    try files.removeItem(at: elsewhere.appendingPathComponent(name))
+                }
+            }
             let before = try contents()
             XCTAssertEqual(before[file.lastPathComponent], hasSettings ? good : nil)
             for locked in [false, true] {
@@ -239,7 +243,65 @@ final class YapSettingsFailClosedTests: XCTestCase {
         defaults.removeObject(forKey: Self.key)
         XCTAssertTrue(store.loadSettings().autoCopyDictations, "read from its file")
         XCTAssertTrue(store.isPrivacyLockConfirmedOff())
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: deep.path), [file.lastPathComponent])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: deep.path)),
+                       [file.lastPathComponent, store.settingsLockURL.lastPathComponent])
+    }
+
+    /// The lock file is written to, so what is in its place has to be a file of Yap's own.
+    func testSettingsAreNotSavedWithSomethingElseInPlaceOfTheirLockFile() throws {
+        let files = FileManager.default
+        let good = try saved(locked: false)
+        let lock = store.settingsLockURL
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        let gone = folder.appendingPathExtension("gone")
+        try Data("sentinel".utf8).write(to: elsewhere)
+        defer { try? files.removeItem(at: elsewhere) }
+        let places: [(String, () throws -> Void)] = [
+            ("a link", { try files.createSymbolicLink(at: lock, withDestinationURL: elsewhere) }),
+            ("a link to nowhere", { try files.createSymbolicLink(at: lock, withDestinationURL: gone) }),
+            ("another name of a file", { try files.linkItem(at: elsewhere, to: lock) }),
+            ("a folder", { try files.createDirectory(at: lock, withIntermediateDirectories: false) }),
+            ("a pipe", { XCTAssertEqual(mkfifo(lock.path, 0o600), 0) }),
+        ]
+        for (what, put) in places {
+            try files.removeItem(at: lock)
+            try put()
+            for locked in [false, true] {
+                XCTAssertFalse(store.saveSettings(YapSettings(privacyLockEnabled: locked)), what)
+                XCTAssertEqual(try Data(contentsOf: file), good, what)
+                XCTAssertEqual(defaults.data(forKey: Self.key), good, what)
+            }
+            XCTAssertEqual(try Data(contentsOf: elsewhere), Data("sentinel".utf8), what)
+            XCTAssertFalse(files.fileExists(atPath: gone.path), what)
+        }
+        // The lock that could not be saved counts once there is a lock file again.
+        try files.removeItem(at: lock)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertEqual(store.savedPrivacyLock(), .off(generation: 1))
+    }
+
+    /// A lock that went on behind a link is told from the one before it, once the link is gone.
+    func testTheLockGenerationGoesOnAfterALinkInPlaceOfTheFolder() throws {
+        let files = FileManager.default
+        _ = try saved(locked: true)
+        _ = try saved(locked: false)
+        XCTAssertEqual(store.savedPrivacyLock(), .off(generation: 1))
+        let elsewhere = folder.appendingPathExtension("elsewhere")
+        try files.moveItem(at: folder, to: elsewhere)
+        defer { try? files.removeItem(at: elsewhere) }
+        try files.createSymbolicLink(at: folder, withDestinationURL: elsewhere)
+        XCTAssertFalse(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertEqual(store.savedPrivacyLock(), .onOrUnknown)
+        let behind = store.loadSettings().privacyLockGeneration
+        XCTAssertGreaterThan(behind, 1)
+        try files.removeItem(at: folder)
+        try files.moveItem(at: elsewhere, to: folder)
+        XCTAssertFalse(store.isPrivacyLockConfirmedOff(), "the copy in the defaults has it on")
+        // By another process, which knows nothing of what this one could not save.
+        let other = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        XCTAssertTrue(other.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertGreaterThanOrEqual(other.loadSettings().privacyLockGeneration, behind)
+        XCTAssertTrue(other.isPrivacyLockConfirmedOff())
     }
 
     // MARK: Covers And Photos

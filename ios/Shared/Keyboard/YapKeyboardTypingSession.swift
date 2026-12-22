@@ -26,7 +26,8 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         appearance: YapKeyboardAppearanceMode = .default,
         traits: YapTextFieldTraits = YapTextFieldTraits(),
         showsGlobe: Bool = false,
-        showsMic: Bool = false
+        showsMic: Bool = false,
+        hasTraits: Bool = false
     ) {
         self.keyboardType = keyboardType
         self.returnKeyType = returnKeyType
@@ -34,7 +35,12 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         self.traits = traits
         self.showsGlobe = showsGlobe
         self.showsMic = showsMic
+        self.hasTraits = hasTraits
     }
+
+    /// Whether the drawers have a place here. Not on a keypad, where only digits are asked
+    /// for, and not in a field for a password, a one-time code or a card.
+    public var allowsDrawers: Bool { YapKeyboardDrawer.isOffered(in: traits) }
 
     /// Reads a field's traits. Works for a `UITextDocumentProxy` and for any text view.
     ///
@@ -99,6 +105,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             guard isDeckActive != oldValue else { return }
             syncSpellChecker()
             syncGlideMemory()
+            drawers.close()
             // The bar is only worked out while the letter keys are up.
             requestedGeneration = nil
             refreshQuickType()
@@ -131,6 +138,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public let feedback: YapKeyboardFeedbackController
     public let bridge: any YapTextInputBridge
     public let coordinator: YapTypingSessionCoordinator
+    /// Emoji, kaomoji, the clipboard and stickers, over the keys.
+    public let drawers: YapKeyboardDrawerModel
+    /// The pictures of the sticker drawer. Here and not in its view, so that they can be let
+    /// go of from outside it.
+    let stickerThumbnails = YapStickerThumbnails()
+    private var stickerPurges: Set<AnyCancellable> = []
+    /// "Continue from Mac" in the bar.
+    public let macDraft: YapContinueFromMacModel
     private let checker: YapUITextCheckerAdapter
     private let language: String
 
@@ -173,9 +188,15 @@ public final class YapKeyboardTypingSession: ObservableObject {
     )
     /// Privacy Lock: nothing typed is noted, not even for as long as the keyboard is up, and
     /// what was noted before it went on is forgotten.
+    ///
+    /// It also closes a clipboard or sticker drawer, and takes the text from the Mac off the
+    /// bar.
     public var isPrivacyLocked: Bool {
         get { recentWriting.isPrivacyLocked }
         set {
+            // These two have their own idea of whether it is on, and take it again at no cost.
+            drawers.setPrivacyLocked(newValue)
+            macDraft.setPrivacyLocked(newValue)
             guard recentWriting.isPrivacyLocked != newValue else { return }
             recentWriting.isPrivacyLocked = newValue
             if newValue {
@@ -207,13 +228,20 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// - Parameter deferInitialSessionSync: `true` in the keyboard extension, which builds
     ///   the session in `viewDidLoad`, before the app in front has finished connecting.
     ///   Nothing is asked of the text field then; the first `begin(field:)` starts on it.
+    /// - Parameters:
+    ///   - drawers: what the drawers show. Left out, they keep nothing and read nothing.
+    ///   - macDraft: what the Mac has to continue. Left out, there is never anything.
     public init(
         bridge: any YapTextInputBridge,
         settings: YapKeyboardRuntimeSettings = .default,
         field: YapKeyboardFieldContext = YapKeyboardFieldContext(),
         language: String = "en_US",
-        deferInitialSessionSync: Bool = false
+        deferInitialSessionSync: Bool = false,
+        drawers: YapKeyboardDrawerModel? = nil,
+        macDraft: YapContinueFromMacModel? = nil
     ) {
+        self.drawers = drawers ?? YapKeyboardDrawerModel(store: nil)
+        self.macDraft = macDraft ?? YapContinueFromMacModel(store: nil)
         let checker = YapUITextCheckerAdapter()
         // Voice-only never spell checks: the system's checker is not even made for it.
         checker.isEnabled = settings.defaultToABC
@@ -237,6 +265,13 @@ public final class YapKeyboardTypingSession: ObservableObject {
         coordinator.quickTypeMode = .deferred
         coordinator.personalModel = recentWriting
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
+        // However it closes, and at once when Privacy Lock goes on.
+        self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
+            .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
+        self.drawers.$isPrivacyLocked.filter { $0 }
+            .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
     }
 
     /// The clock every call here uses: seconds since boot, the same one `UITouch.timestamp`
@@ -525,6 +560,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The keyboard appeared, or the focused field changed. Starts a clean session.
     public func begin(field: YapKeyboardFieldContext) {
         update(field: field, forceNewDocument: true)
+        macDraft.refresh()
         feedback.prepare()
     }
 
@@ -557,14 +593,18 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let result = coordinator.handleDisappear()
         recentWriting.resetAllLearnedData()
         checker.forget()
+        drawers.close()
+        macDraft.end()
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
     }
 
     /// Memory is short: forget what was typed, and let the spell checker, the glide
-    /// decoder and its word list go. The list is parsed again by the next glide.
+    /// decoder and its word list go, and the stickers' pictures. The list is parsed again by
+    /// the next glide.
     public func handleMemoryWarning() {
         end()
+        stickerThumbnails.purge()
         checker.releaseChecker()
     }
 
@@ -611,6 +651,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func forgetLearning() {
         end()
         update(field: field, forceNewDocument: true)
+        macDraft.refresh()
         // The keyboard is still up: `end` let the word list go, and it is wanted again.
         syncGlideMemory()
     }
@@ -683,6 +724,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
         lastDocumentID = documentID
         let fieldChanged = newField != field
         if fieldChanged { field = newField }
+        if !newField.allowsDrawers { drawers.close() }
+        // A field that did not say what it is may be a password's: nothing is offered there.
+        macDraft.setField(newField.hasTraits ? newField.traits : nil)
 
         let traits = Self.effectiveTraits(newField.traits, settings: settings)
         if traits.isSecureTextEntry {
@@ -716,6 +760,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         refreshQuickType()
         if isLocalEdit, result.events.contains(where: Self.changesText) {
+            macDraft.passOver()
             onLocalEdit?()
         }
         onResult?(result, now)

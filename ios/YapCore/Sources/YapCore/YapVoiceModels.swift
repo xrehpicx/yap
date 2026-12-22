@@ -567,6 +567,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var formatting: YapFormattingConfig
     public var defaultCatchUpWindow: YapCatchUpWindow
     public var privacyLockEnabled: Bool
+    /// Goes up each time settings are saved with Privacy Lock on, and never down. Work that
+    /// waited asks for it: the lock may have gone on and off again meanwhile. Only
+    /// `YapSharedStore.saveSettings` counts, whatever a copy that is saved says here.
+    public internal(set) var privacyLockGeneration: UInt64 = 0
     public var ambientListeningEnabled: Bool
     /// Manual Tailscale / LAN host for Mac Sync. Empty when only Bonjour is used.
     public var macCompanionHost: String
@@ -723,6 +727,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         formatting = try c.decodeIfPresent(YapFormattingConfig.self, forKey: .formatting) ?? d.formatting
         defaultCatchUpWindow = try c.decodeIfPresent(YapCatchUpWindow.self, forKey: .defaultCatchUpWindow) ?? d.defaultCatchUpWindow
         privacyLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .privacyLockEnabled) ?? d.privacyLockEnabled
+        // Settings from before it was counted have none.
+        privacyLockGeneration = (try? c.decodeIfPresent(UInt64.self, forKey: .privacyLockGeneration)) ?? 0
         ambientListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientListeningEnabled) ?? d.ambientListeningEnabled
         let host = try c.decodeIfPresent(String.self, forKey: .macCompanionHost) ?? d.macCompanionHost
         // The first iOS build shipped a placeholder host; treat it as "not set".
@@ -818,6 +824,65 @@ public struct YapSettings: Codable, Equatable, Sendable {
             updatedAt: seedDate
         )
     ]
+}
+
+// MARK: - Settings That Are Not Saved Yet
+
+public extension YapSettings {
+    /// These settings with what someone else saved meanwhile. `YapSharedStore.saveSettings` can
+    /// refuse, and what the user chose is then only here until it is saved.
+    ///
+    /// Every setting that is not as it was in `base`, the last ones known to be saved, was
+    /// changed here and stays. The rest are taken from `stored`. Words and snippets are merged
+    /// as a sync merges them.
+    func keepingChanges(since base: YapSettings, over stored: YapSettings) -> YapSettings {
+        guard let mine = fields, let before = base.fields, var merged = stored.fields else { return self }
+        var changed = Set(mine.keys).union(before.keys).filter { mine[$0] != before[$0] }
+        // It has a set in it, which is written in a different order each time.
+        if ambientAlerts == base.ambientAlerts { changed.remove(CodingKeys.ambientAlerts.stringValue) }
+        // One without the other would be an address, or an engine, that nobody chose.
+        for pair: Set<String> in [
+            [CodingKeys.macCompanionHost.stringValue, CodingKeys.macCompanionPort.stringValue],
+            [CodingKeys.modelTier.stringValue, CodingKeys.speechEngine.stringValue]
+        ] where !changed.isDisjoint(with: pair) {
+            changed.formUnion(pair)
+        }
+        for key in changed { merged[key] = mine[key] }
+        guard let data = try? JSONSerialization.data(withJSONObject: merged),
+              var next = try? JSONDecoder().decode(YapSettings.self, from: data) else { return self }
+        next.privacyLockGeneration = max(privacyLockGeneration, stored.privacyLockGeneration)
+        next.vocabulary = YapSyncMerger.mergeVocabulary(
+            vocabulary, stored.vocabulary.map(YapSyncVocabularyEntry.init)
+        )
+        next.snippets = YapSyncMerger.mergeSnippets(snippets, stored.snippets.map(YapSyncSnippet.init))
+        return next
+    }
+
+    /// Every setting under its name, as it is saved. Without the words and snippets, of which
+    /// there can be many.
+    private var fields: [String: NSObject]? {
+        var settings = self
+        settings.vocabulary = []
+        settings.snippets = []
+        guard let data = try? JSONEncoder().encode(settings) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: NSObject]
+    }
+}
+
+/// Tries again to save what could not be saved, less and less often.
+public enum YapSaveRetry {
+    /// Returns once `isDone` says so, or the task is cancelled.
+    @MainActor
+    public static func run(
+        firstWait: TimeInterval = 0.5, longestWait: TimeInterval = 30, until isDone: @MainActor () -> Bool
+    ) async {
+        var wait = firstWait
+        while true {
+            try? await Task.sleep(for: .seconds(wait))
+            if Task.isCancelled || isDone() { return }
+            wait = min(wait * 2, longestWait)
+        }
+    }
 }
 
 // MARK: - Keyboard IPC Bridge Models
