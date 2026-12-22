@@ -266,6 +266,54 @@ final class VaultFailClosedTests: XCTestCase {
         assertNothingReadable()
     }
 
+    func testARecordMarkedEncryptedIsRedactedBeforeItIsWritten() throws {
+        let (dir, doc) = try savedSession()
+        _ = try AmbientVault.sealSession(in: dir, doc: doc, backend: SoftwareVaultBackend())
+        var record = MeetingStore.summaryRecord(for: doc, directoryPath: dir.path)
+        record.isEncrypted = true
+        record.soundLabels = [Self.secret]
+        record.searchIndexText = Self.secret
+        record.asrEngine = Self.secret
+        XCTAssertTrue(record.title.contains(Self.secret) && record.previewText.contains(Self.secret))
+        try MeetingStore.saveSummary(record, in: dir)
+        assertNothingReadable()
+        XCTAssertEqual(
+            MeetingStore.loadSummary(in: dir), AmbientVault.redactedSummaryRecord(from: record, directoryPath: dir.path))
+        XCTAssertFalse(try String(contentsOf: dir.appendingPathComponent("summary.json"), encoding: .utf8).contains("Pooja"))
+    }
+
+    func testCleanupTakesAudioAndHalfWrittenFilesButNothingSealed() throws {
+        let (dir, doc) = try savedSession()
+        try Data("sound".utf8).write(to: dir.appendingPathComponent("audio.m4a"))
+        _ = try AmbientVault.sealSession(in: dir, doc: doc, backend: SoftwareVaultBackend())
+        func contents() throws -> [String: Data] {
+            Dictionary(uniqueKeysWithValues: files().map { ($0, fm.contents(atPath: $0) ?? Data()) })
+        }
+        let sealed = try contents()
+        for name in ["vault.json", "summary.json", "transcript.json.yapenc", "audio.m4a.yapenc"] {
+            XCTAssertTrue(sealed.keys.contains { $0.hasSuffix("/" + name) }, name)
+        }
+        try fm.createDirectory(at: dir.appendingPathComponent("peers/one"), withIntermediateDirectories: true)
+        for name in [
+            "audio.m4a.tmp", "audio.wav.tmp", "audio.m4a", "AUDIO.WAV", "take.pcm", "take.caf", "audio.m4a.part",
+            ".transcript.json.0a1b2c3d.tmp", "mic/chunk_0000.wav", "sys/chunk_0000.wav", "final/mix.caf",
+            "peers/one/000001.wav", "transcript.md",
+        ] {
+            try Data(Self.secret.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        AmbientVault.removeUnsealedArtifacts(in: dir)
+        XCTAssertEqual(try contents(), sealed)
+    }
+
+    func testSealingTakesPlaybackAudioLeftHalfMade() throws {
+        let (dir, doc) = try savedSession()
+        for name in ["audio.m4a.tmp", "audio.wav.tmp"] {
+            try Data(Self.secret.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        _ = try AmbientVault.sealSession(in: dir, doc: doc, backend: SoftwareVaultBackend())
+        assertNothingReadable()
+    }
+
     // MARK: Links
 
     func testALinkInTheFolderIsNeitherFollowedNorWrittenThrough() throws {

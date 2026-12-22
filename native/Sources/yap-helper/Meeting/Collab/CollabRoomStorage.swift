@@ -116,7 +116,8 @@ final class CollabPeerTrackWriter {
             try closeChunk(&slot)
         }
         if slot == nil {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let peer = try SessionFolder.create(at: sessionDirectory).makeSubfolder("peers").makeSubfolder(deviceId)
+            if channel == .system { try peer.makeSubfolder("sys") }
             let idx = nextChunkIndex
             nextChunkIndex += 1
             let file = try PCM16WAVFile(

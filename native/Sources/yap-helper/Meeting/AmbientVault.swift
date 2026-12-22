@@ -491,8 +491,14 @@ enum AmbientVault {
     /// themselves: they are made again from the transcript if it is ever decrypted for good.
     static let derivedFileNames = ["transcript.md", "transcript.rttm"]
 
-    /// Unencrypted title override and legacy channel files: removed when a moment is sealed.
-    private static let strayFileNames = ["title.txt", "mic.m4a", "mic.wav", "sys.m4a", "sys.wav"]
+    /// Unencrypted title override, legacy channel files and playback audio left half made:
+    /// removed when a moment is sealed.
+    private static let strayFileNames = [
+        "title.txt", "mic.m4a", "mic.wav", "sys.m4a", "sys.wav", "audio.m4a.tmp", "audio.wav.tmp",
+    ]
+
+    /// Audio, and files not finished being written. Sealed files end in `.yapenc`.
+    private static let unsealedSuffixes = [".tmp", ".part", ".m4a", ".wav", ".pcm", ".caf"]
 
     static var isHardwareAvailable: Bool { SecureEnclave.isAvailable }
 
@@ -686,20 +692,26 @@ enum AmbientVault {
         return dek
     }
 
-    /// Removes everything readable a recorder has put in a sealed folder, spooled audio and
-    /// half-written files included. For when sealing it failed: what is sealed, the envelope and
-    /// the redacted summary stay.
+    /// Removes everything readable a recorder has put in a sealed folder, with the audio and
+    /// half-written files in it and in the folders below. For when sealing it failed: what is
+    /// sealed, the envelope and the redacted summary stay.
     static func removeUnsealedArtifacts(in dir: URL) {
-        if let folder = try? SessionFolder(dir) {
-            let leftovers = ((try? folder.names()) ?? []).filter { $0.hasPrefix(".") && $0.contains(".tmp") }
-            // One that cannot be removed does not keep the others.
-            for name in sensitiveFileNames + derivedFileNames + strayFileNames + leftovers {
-                do { try folder.remove(name) } catch {
-                    Log.info("vault: could not remove an unsealed file (code=\(failureCode(error)))")
-                }
+        // One that cannot be removed does not keep the others.
+        func attempt(_ removal: () throws -> Void) {
+            do { try removal() } catch {
+                Log.info("vault: could not remove an unsealed file (code=\(failureCode(error)))")
             }
         }
-        removeSpool(in: dir)
+        attempt {
+            let folder = try SessionFolder(dir)
+            for name in sensitiveFileNames + derivedFileNames + strayFileNames {
+                attempt { try folder.remove(name) }
+            }
+            try folder.removeFiles { name in
+                let name = name.lowercased()
+                return unsealedSuffixes.contains { name.hasSuffix($0) }
+            }
+        }
     }
 
     /// Removes the unencrypted WAV chunks an episode's audio is recorded into.

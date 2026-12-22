@@ -13,6 +13,12 @@ final class SessionFolder {
         case unsafeName
         /// Something other than a plain file stands where one was expected.
         case notAFile
+        /// The file has another name somewhere else, or belongs to someone else.
+        case shared
+        /// The lock file is not the empty, private file Yap makes.
+        case notALock
+        /// Something else took the folder's name while it was being removed.
+        case replaced
         case io(Int32)
 
         /// A fixed label, safe to log: never a path, a file name or anything a file holds.
@@ -21,6 +27,9 @@ final class SessionFolder {
             case .unsafePath: return "unsafe-path"
             case .unsafeName: return "unsafe-name"
             case .notAFile: return "not-a-file"
+            case .shared: return "shared-file"
+            case .notALock: return "not-a-lock"
+            case .replaced: return "replaced"
             case .io(let number): return "io-\(number)"
             }
         }
@@ -42,6 +51,41 @@ final class SessionFolder {
 
     deinit { close(fd) }
 
+    // MARK: Making
+
+    /// Opens `directory`, made first when it is not there. Either way only this user can enter it,
+    /// whatever the process umask says.
+    static func create(at directory: URL) throws -> SessionFolder {
+        let path = directory.path
+        guard isSafePath(path) else { throw Failure.unsafePath }
+        if mkdir(path, 0o700) != 0, errno != EEXIST {
+            guard errno == ENOENT else { throw Failure.io(errno) }
+            try FileManager.default.createDirectory(
+                at: directory.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            guard mkdir(path, 0o700) == 0 || errno == EEXIST else { throw Failure.io(errno) }
+        }
+        let folder = try SessionFolder(directory)
+        try folder.makePrivate()
+        return folder
+    }
+
+    /// The folder called `name` in this one, made if needed, and private in the same way.
+    @discardableResult
+    func makeSubfolder(_ name: String) throws -> SessionFolder {
+        guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        guard mkdirat(fd, name, 0o700) == 0 || errno == EEXIST else { throw Failure.io(errno) }
+        let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard child >= 0 else { throw Failure.io(errno) }
+        let folder = SessionFolder(descriptor: child)
+        try folder.makePrivate()
+        return folder
+    }
+
+    private func makePrivate() throws {
+        guard fchmod(fd, 0o700) == 0 else { throw Failure.io(errno) }
+    }
+
     // MARK: Names
 
     /// Compared as UTF-8 bytes: a `Character` comparison misses a `/` with a combining mark on it,
@@ -49,13 +93,29 @@ final class SessionFolder {
     static func isSafeName(_ name: String) -> Bool {
         let bytes = Array(name.utf8)
         return !bytes.isEmpty && !bytes.contains(0x2F) && !bytes.contains(0)
-            && bytes != [0x2E] && bytes != [0x2E, 0x2E]
+            && !readsAsDots(name)
+    }
+
+    /// Whether `name` is `.` or `..`, or only looks different from them (or from nothing) by
+    /// combining marks and characters that do not show.
+    private static func readsAsDots(_ name: String) -> Bool {
+        let visible = name.unicodeScalars.filter { scalar in
+            if scalar.properties.isDefaultIgnorableCodePoint { return false }
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark, .format, .control: return false
+            default: return true
+            }
+        }
+        return visible.count <= 2 && visible.allSatisfy { $0 == "." }
     }
 
     static func isSafePath(_ path: String) -> Bool {
         let bytes = Array(path.utf8)
         return !bytes.isEmpty && !bytes.contains(0)
-            && !bytes.split(separator: 0x2F).contains { Array($0) == [0x2E, 0x2E] }
+            && !bytes.split(separator: 0x2F).contains {
+                // A plain `.` stays where it is.
+                Array($0) != [0x2E] && readsAsDots(String(decoding: $0, as: UTF8.self))
+            }
     }
 
     // MARK: Looking
@@ -94,9 +154,24 @@ final class SessionFolder {
 
     /// The folder called `name` in this one, or nil when there is no real folder of that name.
     func subfolder(_ name: String) -> SessionFolder? {
-        guard Self.isSafeName(name) else { return nil }
+        Self.isSafeName(name) ? listedSubfolder(name) : nil
+    }
+
+    /// `subfolder` for a name that came from `names()`: an entry of this folder whatever it looks like.
+    private func listedSubfolder(_ name: String) -> SessionFolder? {
         let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         return child >= 0 ? SessionFolder(descriptor: child) : nil
+    }
+
+    /// Checks that an open file is a plain one of this user's with no other name, so changing it
+    /// changes nothing outside the folder. `O_NOFOLLOW` does not notice a hard link.
+    @discardableResult
+    private static func checkOwn(_ file: Int32) throws -> stat {
+        var info = stat()
+        guard fstat(file, &info) == 0 else { throw Failure.io(errno) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Failure.notAFile }
+        guard info.st_uid == geteuid(), info.st_nlink == 1 else { throw Failure.shared }
+        return info
     }
 
     // MARK: Reading and writing
@@ -149,11 +224,55 @@ final class SessionFolder {
         let file = openat(fd, name, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw Failure.io(errno) }
         defer { close(file) }
-        var info = stat()
-        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw Failure.notAFile }
+        try Self.checkOwn(file)
         let written = data.withUnsafeBytes { Darwin.write(file, $0.baseAddress, $0.count) }
         guard written == data.count else { throw Failure.io(written < 0 ? errno : EIO) }
         if sync { _ = fsync(file) }
+    }
+
+    // MARK: Locking
+
+    private static func checkLock(_ file: Int32) throws {
+        let info = try checkOwn(file)
+        guard info.st_size == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.notALock }
+    }
+
+    /// Takes the lock file `name`, made if needed, and returns the descriptor that holds it, or
+    /// nil when someone else does. Only an empty file of this user's under this one name will do.
+    func lock(_ name: String) throws -> Int32? {
+        guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        let file = openat(fd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw Failure.io(errno) }
+        do {
+            // One of ours that others may read is made private rather than refused.
+            if try Self.checkOwn(file).st_size == 0 { _ = fchmod(file, 0o600) }
+            try Self.checkLock(file)
+            guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+                close(file)
+                return nil
+            }
+            // Its last holder may have removed it before letting go: then it locks nothing.
+            try Self.checkLock(file)
+            return file
+        } catch {
+            close(file)
+            throw error
+        }
+    }
+
+    /// Whether someone holds the lock file `name`. A link or anything but a plain file is not a
+    /// lock, as `lock` never takes one. A plain file that is held counts even if `lock` would
+    /// refuse it: the answer decides whether a recording may be deleted.
+    func isLocked(_ name: String) -> Bool {
+        guard Self.isSafeName(name) else { return false }
+        let file = openat(fd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return false }
+        defer { close(file) }
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { return false }
+        if flock(file, LOCK_EX | LOCK_NB) != 0 { return errno == EWOULDBLOCK }
+        _ = flock(file, LOCK_UN)
+        return false
     }
 
     // MARK: Removing
@@ -161,24 +280,52 @@ final class SessionFolder {
     /// Removes the name. A link goes; what it points at is not touched. Nothing there is fine.
     func remove(_ name: String) throws {
         guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        try removeListed(name)
+    }
+
+    private func removeListed(_ name: String) throws {
         guard unlinkat(fd, name, 0) == 0 || errno == ENOENT else { throw Failure.io(errno) }
     }
 
-    /// Empties the folder, going into real folders only.
-    private func removeContents() throws {
+    /// Removes the files `matches` accepts, here and in every real folder below. One that cannot be
+    /// removed does not keep the others; the first failure is thrown at the end.
+    func removeFiles(where matches: (String) -> Bool) throws { try sweep(matches, folders: false) }
+
+    private func sweep(_ matches: (String) -> Bool, folders: Bool) throws {
+        var failure: Error?
         for name in try names() {
-            if let child = subfolder(name) {
-                try child.removeContents()
-                guard unlinkat(fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT else { throw Failure.io(errno) }
-            } else {
-                try remove(name)
-            }
+            do {
+                if let child = listedSubfolder(name) {
+                    try child.sweep(matches, folders: folders)
+                    if folders { try removeEmptied(child, named: name) }
+                } else if matches(name) {
+                    try removeListed(name)
+                }
+            } catch { failure = failure ?? error }
         }
+        if let failure { throw failure }
+    }
+
+    /// Removes the emptied folder `child` by its name in this one, and only if the name is still
+    /// that folder's: another one put in its place stays. Nothing there is fine.
+    func removeEmptied(_ child: SessionFolder, named name: String) throws {
+        var emptied = stat(), named = stat()
+        guard fstat(child.fd, &emptied) == 0 else { throw Failure.io(errno) }
+        guard fstatat(fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw Failure.io(errno)
+        }
+        guard named.st_dev == emptied.st_dev, named.st_ino == emptied.st_ino else { throw Failure.replaced }
+        guard unlinkat(fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT else { throw Failure.io(errno) }
     }
 
     /// Permanently removes `directory` and everything in it.
     static func removeTree(at directory: URL) throws {
-        try SessionFolder(directory).removeContents()
-        guard rmdir(directory.path) == 0 || errno == ENOENT else { throw Failure.io(errno) }
+        let name = directory.lastPathComponent
+        guard isSafeName(name) else { throw Failure.unsafeName }
+        let folder = try SessionFolder(directory)
+        // Emptied first, so nothing readable stays even if the folder itself cannot go.
+        try folder.sweep({ _ in true }, folders: true)
+        try SessionFolder(directory.deletingLastPathComponent()).removeEmptied(folder, named: name)
     }
 }

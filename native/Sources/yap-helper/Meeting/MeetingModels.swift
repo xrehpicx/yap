@@ -1185,10 +1185,8 @@ enum MeetingStore {
         root: URL = rootDirectory
     ) throws -> (id: String, directory: URL, title: String, createdAt: String) {
         let dir = sessionDirectory(id: id, root: root)
-        let fm = FileManager.default
-        try fm.createDirectory(at: dir.appendingPathComponent("mic", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: dir.appendingPathComponent("sys", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: dir.appendingPathComponent("final", isDirectory: true), withIntermediateDirectories: true)
+        let folder = try SessionFolder.create(at: dir)
+        for name in ["mic", "sys", "final"] { try folder.makeSubfolder(name) }
 
         let now = Date()
         let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -1264,41 +1262,31 @@ enum MeetingStore {
 
     /// Acquires an exclusive non-blocking `flock` on `recording.lock` inside `sessionDir`.
     /// Held for the duration of active recording so CLI commands, crash recovery, and UI actions
-    /// never mutate, repair, or delete a live recording session.
+    /// never mutate, repair, or delete a live recording session. Returns -1 when it is held, or
+    /// when what has the name is not a lock file of Yap's (a link, say).
     static func acquireSessionLock(in sessionDir: URL) -> Int32 {
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { return -1 }
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            close(fd)
+        do {
+            return try SessionFolder(sessionDir).lock(lockFileName) ?? -1
+        } catch {
+            Log.info("meeting: could not take the recording lock (code=\(AmbientVault.failureCode(error)))")
             return -1
         }
-        return fd
     }
 
+    private static let lockFileName = "recording.lock"
+
     static func releaseSessionLock(fd: Int32, in sessionDir: URL) {
+        // Removed while still held, so it is never the next holder's file that goes.
+        try? SessionFolder(sessionDir).remove(lockFileName)
         if fd >= 0 {
             _ = flock(fd, LOCK_UN)
             close(fd)
         }
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        try? FileManager.default.removeItem(at: lockURL)
     }
 
     /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.
     static func isSessionLocked(_ sessionDir: URL) -> Bool {
-        let lockURL = sessionDir.appendingPathComponent("recording.lock")
-        let fd = open(lockURL.path, O_RDWR)
-        guard fd >= 0 else { return false }
-        let locked: Bool
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            locked = (errno == EWOULDBLOCK || errno == EAGAIN)
-        } else {
-            _ = flock(fd, LOCK_UN)
-            locked = false
-        }
-        close(fd)
-        return locked
+        (try? SessionFolder(sessionDir))?.isLocked(lockFileName) ?? false
     }
 
     /// Reads the daemon's `state.json` to find the currently active meeting session ID, if any.
@@ -1469,11 +1457,14 @@ enum MeetingStore {
         return SearchMatch(badge: nil, snippet: nil)
     }
 
-    /// A sealed session takes only the redacted record (`isEncrypted`).
+    /// A sealed session takes only a record marked `isEncrypted`, and what is written of one is
+    /// always the redacted stub: the mark says nothing about what else the record still holds.
     static func saveSummary(_ record: MeetingSessionRecord, in sessionDir: URL) throws {
         guard record.isEncrypted || !AmbientVault.refusesPlaintext("summary", in: sessionDir) else {
             throw AmbientVaultError.plaintextRefused
         }
+        let record = record.isEncrypted
+            ? AmbientVault.redactedSummaryRecord(from: record, directoryPath: sessionDir.path) : record
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(record)
@@ -1766,8 +1757,8 @@ enum MeetingStore {
         }
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
         let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
-        try fm.createDirectory(at: micDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: sysDir, withIntermediateDirectories: true)
+        let folder = try SessionFolder.create(at: sessionDir)
+        for name in ["mic", "sys"] { try folder.makeSubfolder(name) }
 
         let events = readManifest(in: sessionDir)
         var id = sessionDir.lastPathComponent
@@ -2555,10 +2546,8 @@ enum MeetingStore {
 
     /// The session's folder, made first when it is not there.
     static func openedFolder(_ sessionDir: URL) throws -> SessionFolder {
-        if !FileManager.default.fileExists(atPath: sessionDir.path) {
-            try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
-        }
-        return try SessionFolder(sessionDir)
+        FileManager.default.fileExists(atPath: sessionDir.path)
+            ? try SessionFolder(sessionDir) : try SessionFolder.create(at: sessionDir)
     }
 }
 
@@ -2579,7 +2568,9 @@ final class PCM16WAVFile {
         self.url = url
         self.sampleRate = sampleRate
         let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
         fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let handle = try FileHandle(forWritingTo: url)
         try handle.write(contentsOf: Self.makeHeader(dataBytes: 0, sampleRate: sampleRate))
