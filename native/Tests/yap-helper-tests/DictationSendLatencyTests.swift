@@ -203,6 +203,7 @@ final class DictationSendLatencyTests: XCTestCase {
         var time = 100.0
         var front: pid_t? = 7
         var isPrivate = false
+        var isConfirmedUnlocked = true
         var isSecureInputOn = false
         /// The apps in which a password field has the keyboard.
         var secureFields: Set<pid_t> = []
@@ -214,6 +215,7 @@ final class DictationSendLatencyTests: XCTestCase {
     private func timer(_ world: World) -> DictationSendTimer {
         DictationSendTimer(
             now: { world.time }, frontmostPID: { world.front }, isPrivate: { world.isPrivate },
+            isConfirmedUnlocked: { world.isConfirmedUnlocked },
             isSecureInputOn: { world.isSecureInputOn },
             isSecureField: {
                 world.fieldChecks.append($0)
@@ -317,6 +319,12 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertTrue(isSaved({ _, _ in }, at: 0, landing: .unconfirmed))
         // A password field in some other app is no matter.
         XCTAssertTrue(isSaved({ world, on in world.secureFields = on ? [8] : [] }, at: 1))
+    }
+
+    func testNothingIsTimedUnlessTheSettingsFileSaysItMayBe() {
+        let unknown = { (world: World, on: Bool) in world.isConfirmedUnlocked = !on }
+        XCTAssertFalse(isSaved(unknown, at: 0), "At the start")
+        XCTAssertFalse(isSaved(unknown, at: 1), "When the text lands")
     }
 
     func testAFieldThatIsNotKnownInTimeIsNotTimed() {
@@ -437,6 +445,94 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertEqual(summary.last30Days.sampleCount, 3)
         XCTAssertEqual(summary.sampleCount, 4)
         XCTAssertEqual(summary.averageStartToSendSeconds, 5)
+    }
+
+    // MARK: The Settings File
+
+    /// Whether a send is recorded with this as Yap's settings file, `nil` for none.
+    private func isRecorded(config: Data?, line: UInt = #line) throws -> Bool {
+        let place = container.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        let url = place.appendingPathComponent("config.json")
+        try config?.write(to: url)
+        return try isRecorded(configAt: url, line: line)
+    }
+
+    private func isRecorded(configAt url: URL, line: UInt = #line) throws -> Bool {
+        let store = DictationSendLatencyStore(
+            directoryURL: url.deletingLastPathComponent().appendingPathComponent("send-times", isDirectory: true))
+        let recent = try sample(recordedAt: Date())
+        let summary = try DictationSendLatencyStore.record(recent, config: url, in: store)
+        XCTAssertEqual(store.load().map(\.id), summary == nil ? [] : [recent.id], line: line)
+        XCTAssertEqual(
+            FileManager.default.fileExists(atPath: store.directoryURL.path), summary != nil,
+            "Nothing is written, not even a folder", line: line)
+        XCTAssertEqual(Config.reasonNotToTimeSends(from: url) == nil, summary != nil, line: line)
+        return summary != nil
+    }
+
+    /// The file as Yap writes it, with `change` made to its JSON.
+    private func config(_ change: (inout [String: Any]) -> Void = { _ in }) throws -> Data {
+        let url = container.appendingPathComponent("\(UUID().uuidString).json")
+        Config().save(to: url)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        change(&object)
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private let vault = "ambientEncryptWithSecureEnclave"
+
+    func testASendIsRecordedWhenTheSettingsFileSaysNothingIsLocked() throws {
+        XCTAssertTrue(try isRecorded(config: config()))
+    }
+
+    func testNoSendIsRecordedWhenTheSettingsFileSaysNotTo() throws {
+        XCTAssertFalse(try isRecorded(config: config { $0[self.vault] = true }))
+        XCTAssertFalse(try isRecorded(config: config { $0["history"] = false }))
+    }
+
+    func testNoSendIsRecordedWhenTheSettingsFileIsDamaged() throws {
+        let good = try config()
+        let damaged: [(String, Data)] = [
+            ("empty", Data()),
+            ("cut short", good.dropLast(20)),
+            ("not an object", Data("[]".utf8)),
+            ("nothing in it", Data("{}".utf8)),
+            ("does not mention the vault", try config { $0[self.vault] = nil }),
+            ("the vault is null", try config { $0[self.vault] = NSNull() }),
+            ("the vault is text", try config { $0[self.vault] = "true" }),
+            ("the vault is a number", try config { $0[self.vault] = 1 }),
+            ("does not mention history", try config { $0["history"] = nil }),
+            ("history is text", try config { $0["history"] = "false" }),
+        ]
+        for (name, data) in damaged {
+            XCTAssertFalse(try isRecorded(config: data), name)
+        }
+    }
+
+    func testNoSendIsRecordedWhenThereIsNoSettingsFile() throws {
+        XCTAssertFalse(try isRecorded(config: nil))
+    }
+
+    func testNoSendIsRecordedWhenTheSettingsFileCannotBeRead() throws {
+        let place = container.appendingPathComponent("unreadable", isDirectory: true)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        let url = place.appendingPathComponent("config.json")
+        try config().write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertFalse(try isRecorded(configAt: url))
+    }
+
+    /// `yap off` and the like write one switch over a file they cannot read. What is there then
+    /// is in order, and has forgotten that Ambient was locked.
+    func testNoSendIsRecordedAfterOneSwitchReplacedADamagedFile() throws {
+        let place = container.appendingPathComponent("replaced", isDirectory: true)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        let url = place.appendingPathComponent("config.json")
+        try config { $0[self.vault] = true }.dropLast(20).write(to: url)
+        Config.persist("paused", false, to: url)
+        XCTAssertFalse(Config.load(from: url).ambientEncryptWithSecureEnclave)
+        XCTAssertFalse(try isRecorded(configAt: url))
     }
 
     // MARK: The Store

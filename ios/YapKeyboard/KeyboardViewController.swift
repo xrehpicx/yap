@@ -552,14 +552,16 @@ final class KeyboardExtensionViewModel: ObservableObject {
             let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?())
             begin(request)
             stopTimingSend()
-            checkFieldForSend()
-            sendTracker.dictationStarted(at: startedAt)
             store.postKeyboardCommand(YapKeyboardCommand(
                 action: .startDictation,
                 payload: "keyboard",
                 requestId: request.id,
                 trigger: trigger
             ))
+            // Yap has been asked to listen: nothing waits for these.
+            checkPrivacyLockForSend()
+            checkFieldForSend()
+            sendTracker.dictationStarted(at: startedAt)
             armWatchdog(after: YapBridgeTiming.wakeAckTimeout) { model in
                 // Yap stopped answering even though its heartbeat looked fresh.
                 model.log("start.timeout", ["request": request.id])
@@ -843,10 +845,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func deliver(_ text: String, offersUndo: Bool = false, copies: Bool = true) {
         let inserted = insertText?(text + " ") ?? false
         if inserted {
+            let deliveredAt = YapDictationSendClock.now()
             sendDocumentID = currentDocumentID?()
+            checkPrivacyLockForSend()
             checkFieldForSend()
             sendTracker.dictationDelivered(
-                at: YapDictationSendClock.now(),
+                at: deliveredAt,
                 wordCount: text.split(whereSeparator: \.isWhitespace).count,
                 insertedCharCount: text.count
             )
@@ -996,6 +1000,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
         sendTracker.isInSensitiveField = isSensitiveField?() ?? true
     }
 
+    /// Before a dictation is timed and when its text lands; `saveSend` asks once more.
+    /// `settings` cannot tell: it has the lock off when the saved settings are damaged or gone.
+    private func checkPrivacyLockForSend() {
+        sendTracker.isPrivacyLocked = !store.isPrivacyLockConfirmedOff()
+    }
+
     /// The keyboard put `text` in the field for the user. Called before it does.
     func willInsertForSend(_ text: String, returnKeyType: @autoclosure () -> YapReturnKeyType) {
         guard sendTracker.isAwaitingSend else { return }
@@ -1063,10 +1073,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // Off the main thread, and kept running until it is written: iOS ends a keyboard it
         // suspends while it holds a lock in the App Group.
         ProcessInfo.processInfo.performExpiringActivity(withReason: "Saving dictation timing") { expired in
-            // Privacy Lock may have come on in Yap without this keyboard having heard yet.
-            guard !expired, !store.loadSettings().privacyLockEnabled else { return }
+            guard !expired else { return }
             do {
-                let all = try YapDictationSendLatencyStore(store: store).append(sample)
+                // Privacy Lock may have come on in Yap without this keyboard having heard yet.
+                guard let all = try YapDictationSendLatencyStore.record(sample, in: store) else { return }
                 (diagnostics ?? .shared).log(.keyboard, "send_timing", [
                     "ms": Int(sample.startToSendSeconds * 1000),
                     "average_ms": all.averageStartToSendSeconds.map { Int($0 * 1000) },

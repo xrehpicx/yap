@@ -735,6 +735,26 @@ struct Config: Codable, Equatable {
             return Config()
         }
     }
+
+    /// Why no dictation may be timed from its start to its send. `nil` when it may.
+    ///
+    /// `load` answers with the defaults for a file, or a switch, that is missing or damaged, and
+    /// those have Ambient unlocked. That is not good enough here: the file has to say, in so
+    /// many words, that Ambient is unlocked and that history is on.
+    static func reasonNotToTimeSends(from url: URL = Paths.config) -> String? {
+        struct Switches: Decodable {
+            let history: Bool
+            let ambientEncryptWithSecureEnclave: Bool
+        }
+        guard let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(Switches.self, from: data)
+        else {
+            return "Yap's settings file is missing, damaged or incomplete, so it does not say whether "
+                + "Ambient is locked (changing any setting in the Yap app writes it again)"
+        }
+        if !saved.history { return "dictation history is off" }
+        return saved.ambientEncryptWithSecureEnclave ? "Ambient is locked with Touch ID" : nil
+    }
 }
 
 /// Snapshot of the daemon that the `yap` CLI reads for `status` and `doctor`.

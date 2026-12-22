@@ -43,11 +43,22 @@ struct DictationSendLatencyStore: Sendable {
     static func saveInBackground(_ sample: DictationSendSample) {
         queue.async {
             do {
-                try DictationSendLatencyStore().append(sample)
+                try record(sample)
             } catch {
                 Log.info("send time: could not be saved (\(error))")
             }
         }
+    }
+
+    /// Saves a dictation that was just sent. `nil`, with nothing written, unless the settings
+    /// file says that it may be: the app's own copy of a damaged one has everything unlocked.
+    @discardableResult
+    static func record(
+        _ sample: DictationSendSample, config: URL = Paths.config,
+        in store: DictationSendLatencyStore = DictationSendLatencyStore()
+    ) throws -> DictationSendLatencySummary? {
+        guard Config.reasonNotToTimeSends(from: config) == nil else { return nil }
+        return try store.append(sample)
     }
 
     var fileURL: URL { directoryURL.appendingPathComponent(Self.fileName, isDirectory: false) }

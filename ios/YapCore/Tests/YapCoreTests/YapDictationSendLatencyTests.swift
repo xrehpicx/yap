@@ -344,6 +344,119 @@ final class YapDictationSendLatencyTests: XCTestCase {
         XCTAssertEqual(summary.averageStartToSendSeconds, 5)
     }
 
+    // MARK: Privacy Lock
+
+    /// Whether a send is recorded with these as the saved settings, `nil` for none.
+    private func isRecorded(file: Data?, mirrored: Any?, line: UInt = #line) throws -> Bool {
+        let id = UUID().uuidString
+        let folder = container.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        try file?.write(to: folder.appendingPathComponent("\(Self.settingsKey).json"))
+        if let mirrored { defaults.set(mirrored, forKey: Self.settingsKey) }
+        let shared = YapSharedStore(
+            customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+
+        var recent = try sample(recordedAt: Date())
+        if let summary = try YapDictationSendLatencyStore.record(recent, in: shared) {
+            XCTAssertEqual(summary.sampleCount, 1, line: line)
+            XCTAssertEqual(YapDictationSendLatencyStore(store: shared).load().map(\.id), [recent.id], line: line)
+            // And no more once the lock is on.
+            shared.saveSettings(YapSettings(privacyLockEnabled: true))
+            recent = try sample(recordedAt: Date())
+            XCTAssertNil(try YapDictationSendLatencyStore.record(recent, in: shared), line: line)
+            XCTAssertEqual(YapDictationSendLatencyStore(store: shared).load().count, 1, line: line)
+            return true
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent("Metrics").path),
+            "Nothing is written, not even a folder", line: line)
+        return false
+    }
+
+    private static let settingsKey = "yap.shared.settings.v1"
+
+    /// Saved settings, with `change` made to their JSON.
+    private func settings(locked: Bool, _ change: (inout [String: Any]) -> Void = { _ in }) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(YapSettings(privacyLockEnabled: locked))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        change(&object)
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    func testASendIsRecordedWhenTheSavedSettingsSayTheLockIsOff() throws {
+        let off = try settings(locked: false)
+        XCTAssertTrue(try isRecorded(file: off, mirrored: off))
+        XCTAssertTrue(try isRecorded(file: off, mirrored: nil))
+        XCTAssertTrue(try isRecorded(file: nil, mirrored: off))
+    }
+
+    func testNoSendIsRecordedWhileTheLockIsOn() throws {
+        let on = try settings(locked: true)
+        let off = try settings(locked: false)
+        XCTAssertFalse(try isRecorded(file: on, mirrored: on))
+        XCTAssertFalse(try isRecorded(file: on, mirrored: nil))
+        XCTAssertFalse(try isRecorded(file: nil, mirrored: on))
+        // One of the two could not be written when the lock was switched.
+        XCTAssertFalse(try isRecorded(file: off, mirrored: on))
+        XCTAssertFalse(try isRecorded(file: on, mirrored: off))
+    }
+
+    func testNoSendIsRecordedWhenTheSavedSettingsAreDamaged() throws {
+        let off = try settings(locked: false)
+        let damaged: [(String, Data)] = [
+            ("empty", Data()),
+            ("cut short", off.dropLast(20)),
+            ("not an object", Data("[]".utf8)),
+            ("nothing in it", Data("{}".utf8)),
+            ("the lock is on, another field is damaged", try settings(locked: true) { $0["macCompanionPort"] = "x" }),
+            ("the lock is off, another field is damaged", try settings(locked: false) { $0["macCompanionPort"] = "x" }),
+            ("does not mention the lock", try settings(locked: false) { $0["privacyLockEnabled"] = nil }),
+            ("the lock is null", try settings(locked: false) { $0["privacyLockEnabled"] = NSNull() }),
+            ("the lock is a number", try settings(locked: false) { $0["privacyLockEnabled"] = 0 }),
+            ("the lock is text", try settings(locked: false) { $0["privacyLockEnabled"] = "false" }),
+        ]
+        for (name, data) in damaged {
+            XCTAssertFalse(try isRecorded(file: data, mirrored: nil), "File: \(name)")
+            XCTAssertFalse(try isRecorded(file: data, mirrored: off), "File, good defaults: \(name)")
+            XCTAssertFalse(try isRecorded(file: nil, mirrored: data), "Defaults: \(name)")
+        }
+        XCTAssertFalse(try isRecorded(file: nil, mirrored: "text"))
+    }
+
+    func testNoSendIsRecordedWhenThereAreNoSavedSettings() throws {
+        XCTAssertFalse(try isRecorded(file: nil, mirrored: nil))
+    }
+
+    func testNoSendIsRecordedWhenTheSettingsFileCannotBeRead() throws {
+        let off = try settings(locked: false)
+        for makeUnreadable in [
+            { (url: URL) in try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) },
+            { (url: URL) in
+                try FileManager.default.createSymbolicLink(at: url, withDestinationURL: url.appendingPathExtension("gone"))
+            },
+            { (url: URL) in
+                try off.write(to: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            },
+        ] {
+            let id = UUID().uuidString
+            let folder = container.appendingPathComponent(id, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+            defer { defaults.removePersistentDomain(forName: id) }
+            defaults.set(off, forKey: Self.settingsKey)
+            try makeUnreadable(folder.appendingPathComponent("\(Self.settingsKey).json"))
+            let shared = YapSharedStore(
+                customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+            XCTAssertFalse(shared.isPrivacyLockConfirmedOff())
+            XCTAssertNil(try YapDictationSendLatencyStore.record(try sample(recordedAt: Date()), in: shared))
+        }
+    }
+
     // MARK: The Store
 
     func testSamplesComeBackAsTheyWere() throws {

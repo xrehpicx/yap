@@ -1059,12 +1059,7 @@ case "send-time":
     let summary = try! JSONEncoder().encode(store.summary())
     var output = try! JSONSerialization.jsonObject(with: summary) as! [String: Any]
     // Privacy Mute is not in the config: only the running app knows of it.
-    let config = Config.load()
-    if !config.history {
-        output["offBecause"] = "dictation history is off"
-    } else if config.ambientEncryptWithSecureEnclave {
-        output["offBecause"] = "Ambient is locked with Touch ID"
-    }
+    output["offBecause"] = Config.reasonNotToTimeSends()
     printJSON(output)
 
 case "login-item":

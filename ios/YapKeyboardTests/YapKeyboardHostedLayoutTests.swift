@@ -1827,6 +1827,76 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertTrue(isPrivate(), "Says it is a password")
     }
 
+    /// Dictates and presses Send on the keyboard's own view model, with `change` made before one
+    /// of its steps, and returns how many sends are on record then.
+    private func recordedSends(at step: Int = 0, _ change: (_ settings: URL) throws -> Void) throws -> Int {
+        let id = UUID().uuidString
+        let folder = storeFolder.appendingPathComponent(id, isDirectory: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { UserDefaults.standard.removePersistentDomain(forName: id) }
+        let store = YapSharedStore(
+            customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.writeBridgeHeartbeat(warmUntil: Date().addingTimeInterval(600))
+        // The file alone says it, so that a test has one copy to change.
+        defaults.removeObject(forKey: "yap.shared.settings.v1")
+        let settings = folder.appendingPathComponent("yap.shared.settings.v1.json")
+        let good = try Data(contentsOf: settings)
+
+        let viewModel = KeyboardExtensionViewModel(store: store, diagnostics: YapDiagnosticLog(directory: folder))
+        let anchor = YapDocumentAnchor(documentID: UUID(), contextBeforeInput: "")
+        viewModel.hasFullAccess = true
+        viewModel.isSensitiveField = { false }
+        viewModel.currentAnchor = { anchor }
+        viewModel.currentDocumentID = { anchor.documentID }
+        viewModel.insertText = { _ in true }
+        viewModel.keyboardWillAppear()
+        viewModel.keyboardDidAppear()
+        defer { viewModel.keyboardDidDisappear() }
+
+        let steps: [() throws -> Void] = [
+            { viewModel.voiceTapped() },
+            {
+                let request = try XCTUnwrap(store.loadPendingKeyboardRequest(), "It did not start")
+                store.saveKeyboardSession(YapKeyboardSessionState(
+                    status: .completed, finalText: "on my way", finalTextId: UUID(), requestId: request.id
+                ))
+                viewModel.refreshSession()
+                XCTAssertEqual(viewModel.lastResult, "on my way", "It did not land")
+            },
+            { viewModel.willInsertForSend("\n", returnKeyType: .send) },
+        ]
+        for (index, run) in steps.enumerated() {
+            if index == step { try change(settings) }
+            try run()
+            // As they were for the steps that follow. The last is still being saved.
+            if index == step, index < 2 { try good.write(to: settings) }
+        }
+        let sends = YapDictationSendLatencyStore(store: store)
+        wait { !sends.load().isEmpty }
+        return sends.load().count
+    }
+
+    /// Privacy Lock has to be known to be off when a dictation starts, when it lands and when
+    /// it is sent. Settings that cannot be read used to count as unlocked ones.
+    func testASendIsRecordedOnlyWhilePrivacyLockIsKnownToBeOff() throws {
+        XCTAssertEqual(try recordedSends { _ in }, 1, "Off")
+        let changes: [(String, (URL) throws -> Void)] = [
+            ("on", { url in
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                try encoder.encode(YapSettings(privacyLockEnabled: true)).write(to: url)
+            }),
+            ("damaged", { try Data(#"{"privacyLockEnabled":true,"macCompanionPort":"x"}"#.utf8).write(to: $0) }),
+            ("gone", { try FileManager.default.removeItem(at: $0) }),
+        ]
+        for (name, change) in changes {
+            for step in 0..<3 {
+                XCTAssertEqual(try recordedSends(at: step, change), 0, "\(name), step \(step)")
+            }
+        }
+    }
+
     /// A field whose app leaves out some of the optional traits, or all of them.
     private final class SilentProxy: NSObject, UITextDocumentProxy {
         static let telling = ["isSecureTextEntry", "keyboardType", "textContentType"]

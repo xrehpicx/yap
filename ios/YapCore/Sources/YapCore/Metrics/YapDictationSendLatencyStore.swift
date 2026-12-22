@@ -59,6 +59,15 @@ public struct YapDictationSendLatencyStore: Sendable {
 
     // MARK: Writing
 
+    /// Saves a dictation that was just sent, and returns the figures with it in. `nil`, with
+    /// nothing written, unless it is certain that Privacy Lock is off.
+    public static func record(
+        _ sample: YapDictationSendSample, in store: YapSharedStore
+    ) throws -> YapDictationSendLatencySummary? {
+        guard store.isPrivacyLockConfirmedOff() else { return nil }
+        return try Self(store: store).append(sample)
+    }
+
     /// Adds a sample and returns the figures with it in. A sample from before the last
     /// `reset()` is left out: it was still on its way here when everything was cleared.
     @discardableResult

@@ -401,6 +401,7 @@ final class DictationSendTimer {
     private let now: () -> Double
     private let frontmostPID: () -> pid_t?
     private let isPrivate: () -> Bool
+    private let isConfirmedUnlocked: () -> Bool
     private let isSecureInputOn: () -> Bool
     private let isSecureField: (pid_t) -> Bool
     private let checkAtStart: (_ check: @escaping () -> Bool, _ done: @escaping (Bool) -> Void) -> Void
@@ -416,6 +417,8 @@ final class DictationSendTimer {
 
     /// - Parameters:
     ///   - isPrivate: nothing may be recorded at the moment.
+    ///   - isConfirmedUnlocked: the settings file says so itself. Reads the disk, so it is asked
+    ///     at the start and when the text lands, not for every key; `save` asks it once more.
     ///   - isSecureInputOn: some app has asked that nobody sees the keys. As in a password field.
     ///   - isSecureField: whether a password field has the keyboard in that app.
     ///   - checkAtStart: runs that for the start of a dictation, which must not wait for it.
@@ -425,6 +428,7 @@ final class DictationSendTimer {
         wallClock: @escaping @Sendable () -> Date = { Date() },
         frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
         isPrivate: @escaping () -> Bool,
+        isConfirmedUnlocked: @escaping () -> Bool = { Config.reasonNotToTimeSends() == nil },
         isSecureInputOn: @escaping () -> Bool = { IsSecureEventInputEnabled() },
         isSecureField: @escaping (pid_t) -> Bool = DictationSendSecureField.isFocused,
         checkAtStart: @escaping (@escaping () -> Bool, @escaping (Bool) -> Void) -> Void = { check, done in
@@ -440,6 +444,7 @@ final class DictationSendTimer {
         self.now = now
         self.frontmostPID = frontmostPID
         self.isPrivate = isPrivate
+        self.isConfirmedUnlocked = isConfirmedUnlocked
         self.isSecureInputOn = isSecureInputOn
         self.isSecureField = isSecureField
         self.checkAtStart = checkAtStart
@@ -459,9 +464,11 @@ final class DictationSendTimer {
         guard !tracker.isPrivacyLocked, let pid = frontmostPID() else { return }
         tracker.dictationStarted(at: time)
         let start = startCount
-        checkAtStart({ [isSecureField] in isSecureField(pid) }) { [weak self] isSecure in
+        checkAtStart({ [isSecureField, isConfirmedUnlocked] in
+            isSecureField(pid) || !isConfirmedUnlocked()
+        }) { [weak self] isBlocked in
             guard let self, self.startCount == start else { return }
-            if isSecure { self.cancel() } else { self.isStartFieldClear = true }
+            if isBlocked { self.cancel() } else { self.isStartFieldClear = true }
         }
     }
 
@@ -473,7 +480,7 @@ final class DictationSendTimer {
         // Undo, Clear and the like do away with the text, or may.
         guard landing != .notInserted, let pid, action == nil || sends,
               // Not known yet is as good as private.
-              isStartFieldClear, !tracker.isPrivacyLocked, !isSecureField(pid)
+              isStartFieldClear, !tracker.isPrivacyLocked, !isSecureField(pid), isConfirmedUnlocked()
         else {
             cancel()
             return
