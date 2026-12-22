@@ -17,7 +17,7 @@ final class SessionFolder {
         case shared
         /// The lock file is not the empty, private file Yap makes.
         case notALock
-        /// Something else took the folder's name while it was being removed.
+        /// Something else took the name of the folder or lock file in the meantime.
         case replaced
         case io(Int32)
 
@@ -303,11 +303,23 @@ final class SessionFolder {
         return info
     }
 
-    /// Takes the lock file `name`, made if needed, or returns nil when someone else holds it. Only
-    /// an empty file of this user's under this one name will do.
-    func lock(_ name: String) throws -> Lock? { try lock(name, create: true) }
+    /// Checks that `name` is still the file behind `info`. Asked while that file is locked: whoever
+    /// follows the protocol removes a lock file only while holding it, so the answer then stands
+    /// until the lock is let go. A file moved aside keeps its one link, which `checkOwn` cannot tell.
+    private func checkStillNamed(_ name: String, _ info: stat) throws {
+        var named = stat()
+        guard fstatat(fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else { throw Failure.io(errno) }
+        guard Self.isSame(named, info) else { throw Failure.replaced }
+    }
 
-    private func lock(_ name: String, create: Bool) throws -> Lock? {
+    /// Takes the lock file `name`, made if needed, or returns nil when someone else holds it. Only
+    /// an empty file of this user's under this one name will do. `opened` is for tests: it runs
+    /// between opening the file and locking it.
+    func lock(_ name: String, opened: () -> Void = {}) throws -> Lock? {
+        try lock(name, create: true, opened: opened)
+    }
+
+    private func lock(_ name: String, create: Bool, opened: () -> Void) throws -> Lock? {
         guard Self.isSafeName(name) else { throw Failure.unsafeName }
         let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (create ? O_CREAT : 0)
         let file = openat(fd, name, flags, 0o600)
@@ -316,12 +328,15 @@ final class SessionFolder {
             // One of ours that others may read is made private rather than refused.
             if try Self.checkOwn(file).st_size == 0 { _ = fchmod(file, 0o600) }
             try Self.checkLock(file)
+            opened()
             guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
                 close(file)
                 return nil
             }
-            // Its last holder may have removed it before letting go: then it locks nothing.
-            return Lock(folder: self, name: name, identity: try Self.checkLock(file), file: file)
+            // It may have been removed or replaced before it was locked: then it locks nothing.
+            let info = try Self.checkLock(file)
+            try checkStillNamed(name, info)
+            return Lock(folder: self, name: name, identity: info, file: file)
         } catch {
             close(file)
             throw error
@@ -331,25 +346,27 @@ final class SessionFolder {
     /// Removes the lock file a crash left, after taking it as `lock` would. True only when there is
     /// none, or it was taken and removed. False when someone holds it or it could not be removed;
     /// throws for anything `lock` refuses, which stays as it is.
-    func clearLock(_ name: String) throws -> Bool {
+    func clearLock(_ name: String, opened: () -> Void = {}) throws -> Bool {
         guard try exists(name) else { return true }
-        return try lock(name, create: false)?.release() ?? false
+        return try lock(name, create: false, opened: opened)?.release() ?? false
     }
 
     /// Whether the lock file `name` is held, or might be. The answer decides whether a recording may
     /// be deleted or sealed, so false is only for a name with nothing there, or an empty file of this
-    /// user's that could be locked just now. A link, a file `lock` would refuse and one that cannot
-    /// be opened all count as held. Nothing is changed.
-    func isLocked(_ name: String) -> Bool {
+    /// user's that could be locked just now and still had the name then. A link, a file `lock` would
+    /// refuse, one that cannot be opened and one replaced on the way all count as held. Nothing is
+    /// changed. `opened` is for tests, as in `lock`.
+    func isLocked(_ name: String, opened: () -> Void = {}) -> Bool {
         guard Self.isSafeName(name) else { return true }
         let file = openat(fd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { return errno != ENOENT }
         defer { close(file) }
+        opened()
         guard flock(file, LOCK_EX | LOCK_NB) == 0 else { return true }
         defer { _ = flock(file, LOCK_UN) }
-        // Checked while it is held: a file removed before then no longer speaks for the name.
-        guard let info = try? Self.checkOwn(file) else { return true }
-        return info.st_size != 0
+        // Checked while it is held: a file removed or replaced before then does not speak for the name.
+        guard let info = try? Self.checkOwn(file), info.st_size == 0 else { return true }
+        return (try? checkStillNamed(name, info)) == nil
     }
 
     // MARK: Removing
