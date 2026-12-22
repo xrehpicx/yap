@@ -305,6 +305,137 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertNil(timeline.uptime(at: 0))
     }
 
+    func testTimelineKeepsNoTimeThatIsNotANumber() {
+        let bad: [TimeInterval] = [.nan, .infinity, -.infinity]
+        for value in bad {
+            // Nothing to go by: as if it had not been noted.
+            for (position, said, latest) in [(0, value, value), (0, 100, value), (0, nil, value), (value, 100, 100)]
+                as [(TimeInterval, TimeInterval?, TimeInterval)] {
+                var timeline = YapCaptureTimeline()
+                timeline.note(at: position, saidAt: said, noLaterThan: latest)
+                XCTAssertEqual(timeline, YapCaptureTimeline(), "\(position) \(String(describing: said)) \(latest)")
+                XCTAssertNil(timeline.uptime(at: 0))
+
+                // Nor does it change what is known, or what comes next.
+                timeline.note(at: 0, saidAt: 100, noLaterThan: 100)
+                let known = timeline
+                timeline.note(at: position.isFinite ? 1 : position, saidAt: said, noLaterThan: latest)
+                XCTAssertEqual(timeline, known)
+                timeline.note(at: 2, saidAt: 102, noLaterThan: 102)
+                XCTAssertEqual(timeline.uptime(at: 1), 101)
+                XCTAssertEqual(timeline.uptime(at: 2), 102)
+            }
+
+            // Only the time stamp is no good: then it is the latest it can have been.
+            var timeline = YapCaptureTimeline()
+            timeline.note(at: 0, saidAt: value, noLaterThan: 100)
+            XCTAssertEqual(timeline.uptime(at: 1), 101)
+            XCTAssertNil(timeline.uptime(at: value))
+        }
+
+        // Finite numbers whose sum is not.
+        let huge = TimeInterval.greatestFiniteMagnitude
+        var timeline = YapCaptureTimeline()
+        timeline.note(at: 0, saidAt: huge, noLaterThan: huge)
+        XCTAssertNil(timeline.uptime(at: huge))
+        timeline.note(at: huge, saidAt: huge, noLaterThan: huge)
+        XCTAssertEqual(timeline.uptime(at: 0), huge)
+        XCTAssertEqual(timeline.uptime(at: huge), huge)
+        timeline.reset()
+        timeline.note(at: -huge, saidAt: nil, noLaterThan: 100)
+        timeline.note(at: huge, saidAt: nil, noLaterThan: 100)
+        XCTAssertEqual(timeline.uptime(at: -huge), 100)
+        XCTAssertEqual(timeline.uptime(at: huge), 100)
+    }
+
+    func testAClockSetBackLeavesTheTimesBeforeItAlone() {
+        // With time stamps, and without.
+        for isTimed in [true, false] {
+            func note(_ timeline: inout YapCaptureTimeline, at position: TimeInterval, _ time: TimeInterval) {
+                timeline.note(at: position, saidAt: isTimed ? time : nil, noLaterThan: time)
+            }
+            var timeline = YapCaptureTimeline()
+            note(&timeline, at: 0, 100)
+            note(&timeline, at: 1, 90)
+            for _ in 0..<2 {
+                XCTAssertEqual(timeline.uptime(at: 0), 100)
+                XCTAssertEqual(timeline.uptime(at: 0.5), 100.5)
+                XCTAssertEqual(timeline.uptime(at: 1), 90)
+                XCTAssertEqual(timeline.uptime(at: 2), 91)
+                // The audio runs on from there.
+                note(&timeline, at: 2, 91)
+            }
+
+            // Set back to a time that is still later than where the audio began.
+            timeline.reset()
+            for second in 0...10 {
+                note(&timeline, at: Double(second), 100 + Double(second))
+            }
+            note(&timeline, at: 11, 105)
+            XCTAssertEqual(timeline.uptime(at: 0), 100)
+            XCTAssertEqual(timeline.uptime(at: 10), 110)
+            XCTAssertEqual(timeline.uptime(at: 11), 105)
+
+            // Set back over and over: the last ones are kept, each as it was.
+            timeline.reset()
+            for second in 0..<100 {
+                note(&timeline, at: Double(second), 1000 - 10 * Double(second))
+            }
+            for second in (100 - YapCaptureTimeline.limit)..<100 {
+                XCTAssertEqual(timeline.uptime(at: Double(second)), 1000 - 10 * Double(second))
+            }
+            // What came before those is worked out from the first that is left.
+            let first = Double(100 - YapCaptureTimeline.limit)
+            XCTAssertEqual(timeline.uptime(at: first - 1), 1000 - 10 * first - 1)
+        }
+
+        // By less than the audio lasts: with time stamps that shows as well.
+        var timeline = YapCaptureTimeline()
+        timeline.note(at: 0, saidAt: 100, noLaterThan: 100)
+        timeline.note(at: 1, saidAt: 100.5, noLaterThan: 100.5)
+        XCTAssertEqual(timeline.uptime(at: 0), 100)
+        XCTAssertEqual(timeline.uptime(at: 1), 100.5)
+    }
+
+    func testAudioWithoutTimeStampsThatWaitedIsNotAClockSetBack() {
+        // Three seconds, all handed over at 3 and taken in half a second at a time, each half
+        // in tenths. Where a half begins, the latest it can have been said is before that of
+        // the tenth ahead of it.
+        for isLastTimed in [false, true] {
+            var timeline = YapCaptureTimeline()
+            for tenth in 0..<30 {
+                timeline.note(
+                    at: Double(tenth) / 10,
+                    saidAt: isLastTimed && tenth == 29 ? 2.9 : nil,
+                    noLaterThan: 2.5 + Double(tenth % 5) / 10
+                )
+            }
+            // The first of it was said before what came after it.
+            XCTAssertEqual(timeline.uptime(at: 0) ?? -1, 0, accuracy: 0.001)
+            XCTAssertEqual(timeline.uptime(at: 2.9) ?? -1, 2.9, accuracy: 0.001)
+        }
+    }
+
+    func testTimelineTakesPlacesInOrder() {
+        var timeline = YapCaptureTimeline()
+        timeline.note(at: 0, saidAt: 100, noLaterThan: 100)
+        timeline.note(at: 5, saidAt: 105, noLaterThan: 105)
+        // A place that has been passed says nothing any more, whatever its time.
+        let known = timeline
+        for time in [50.0, 103, 500] {
+            timeline.note(at: 3, saidAt: time, noLaterThan: time)
+            XCTAssertEqual(timeline, known)
+        }
+        // The same place again: the later note counts from there on, and only from there on.
+        for time in [95.0, 300, 80] {
+            timeline.note(at: 5, saidAt: time, noLaterThan: time)
+            XCTAssertEqual(timeline.uptime(at: 0), 100)
+            XCTAssertEqual(timeline.uptime(at: 4), 104)
+            XCTAssertEqual(timeline.uptime(at: 5), time)
+            XCTAssertEqual(timeline.uptime(at: 6), time + 1)
+        }
+    }
+
     func testTheCaptureDatesUtterancesByTheirAudio() throws {
         let box = try source("Yap/Services/YapAmbientCapture.swift")
         let drain = try XCTUnwrap(box.components(separatedBy: "    private func drain() {").last?
