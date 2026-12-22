@@ -688,22 +688,32 @@ final class MeetingMicCapture: @unchecked Sendable {
     private let tapLock = NSLock()
     private var lastTapUptime: TimeInterval = 0
     private let tapBufferSize: AVAudioFrameCount
+    private let retryDelaysSeconds: [Double]
+    /// Stands in for the audio engine in tests: opens the given input, or the default for nil, and
+    /// returns the one it opened.
+    private let openForTesting: ((AudioDeviceID?) throws -> AudioDeviceID)?
 
-    private static let retryDelaysSeconds: [Double] = [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    static let defaultRetryDelaysSeconds: [Double] = [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
     private static let watchdogStallSeconds: TimeInterval = 4.5
 
     /// Called after off-main device-change or watchdog recovery with the approximate gap duration in seconds.
     var onRecovered: ((Double) -> Void)?
+    /// Called on the capture's own queue each time a microphone is opened. Must not block.
+    var onDeviceOpened: ((AudioDeviceID) -> Void)?
     /// Called if mic recovery exhausts all retries and cannot reopen the audio input device.
     var onRecoveryFailed: ((String) -> Void)?
 
     init(
         ringBuffer: SPSCFloatRingBuffer,
         preferredInputDeviceID: AudioDeviceID? = nil,
-        tapBufferSize: AVAudioFrameCount = 1024
+        tapBufferSize: AVAudioFrameCount = 1024,
+        retryDelaysSeconds: [Double] = MeetingMicCapture.defaultRetryDelaysSeconds,
+        openForTesting: ((AudioDeviceID?) throws -> AudioDeviceID)? = nil
     ) {
         self.ringBuffer = ringBuffer
         self.preferredInputDeviceID = preferredInputDeviceID
+        self.retryDelaysSeconds = retryDelaysSeconds
+        self.openForTesting = openForTesting
         self.tapBufferSize = tapBufferSize
         self.scratchMono = .allocate(capacity: scratchCapacity)
         self.scratchMono.initialize(repeating: 0, count: scratchCapacity)
@@ -721,9 +731,18 @@ final class MeetingMicCapture: @unchecked Sendable {
             guard let self, self.preferredInputDeviceID != deviceID else { return }
             self.preferredInputDeviceID = deviceID
             guard self.isStarted else { return }
-            self.scheduleRecoveryLocked(reason: "input-device-rebind")
+            if self.recoveryPending {
+                // The tries under way were for the old choice: start over for this one, now.
+                self.recoveryGeneration &+= 1
+                self.recoveryAttempt = 0
+                self.attemptRecoveryLocked(generation: self.recoveryGeneration)
+            } else {
+                self.scheduleRecoveryLocked(reason: "input-device-rebind")
+            }
         }
     }
+
+    func waitUntilIdleForTesting() { lifecycleQueue.sync {} }
 
     /// Nudges off-main engine rebuild (e.g. after macOS system wake).
     func triggerRecovery(reason: String = "manual") {
@@ -812,14 +831,14 @@ final class MeetingMicCapture: @unchecked Sendable {
     }
 
     private func attemptRecoveryLocked(generation: UInt64) {
-        guard isStarted, generation == recoveryGeneration else {
-            recoveryPending = false
-            return
-        }
+        // Overtaken by `stop` or a newer recovery, which keeps `recoveryPending` itself.
+        guard isStarted, generation == recoveryGeneration else { return }
         teardownEngineLocked()
         do {
             try openAndStartEngineLocked()
-            let gap = MeetingClock.seconds(from: recoveryStartHostTime, to: mach_absolute_time())
+            // From the last sound, not from the start of the repair: a microphone that opened and
+            // stayed silent also left a hole, and the system track has gone on without it.
+            let gap = max(MeetingClock.seconds(from: recoveryStartHostTime, to: mach_absolute_time()), lastTapAge())
             recoveryPending = false
             recoveryAttempt = 0
             touchTapTimestamp()
@@ -828,8 +847,8 @@ final class MeetingMicCapture: @unchecked Sendable {
         } catch {
             let attemptIdx = recoveryAttempt
             recoveryAttempt += 1
-            if attemptIdx < Self.retryDelaysSeconds.count {
-                let delay = Self.retryDelaysSeconds[attemptIdx]
+            if attemptIdx < retryDelaysSeconds.count {
+                let delay = retryDelaysSeconds[attemptIdx]
                 Log.info(String(
                     format: "meeting-mic: recovery attempt %d failed (%@); retrying in %.2f s",
                     attemptIdx + 1, error.localizedDescription, delay))
@@ -858,6 +877,10 @@ final class MeetingMicCapture: @unchecked Sendable {
     }
 
     private func openAndStartEngineLocked() throws {
+        if let openForTesting {
+            onDeviceOpened?(try openForTesting(preferredInputDeviceID))
+            return
+        }
         let eng = AVAudioEngine()
         let input = eng.inputNode
         var boundDevID = AudioDeviceID(kAudioObjectUnknown)
@@ -950,6 +973,7 @@ final class MeetingMicCapture: @unchecked Sendable {
         eng.prepare()
         try eng.start()
         engine = eng
+        onDeviceOpened?(boundDevID)
 
         // Observe on posting thread and dispatch immediately to off-main lifecycleQueue so Bluetooth
         // A2DP/HFP switches never stall the main thread or hotkey -> paste latency.
@@ -1002,6 +1026,9 @@ final class MeetingRecorder: @unchecked Sendable {
         var lastAnchorSessionSec: Double = -10
         var lastHostTime: UInt64 = 0
         var level: Float = 0
+        /// Microphone only: how loudly people talk here, for the meter. Starts from how the user talks
+        /// and follows whoever is in the room, so it is never saved.
+        var heard = VoiceLevelAnalyzer(voice: PersonalVoiceFloorStore.shared.load())
 
         init(
             channel: MeetingChannel,
@@ -1040,8 +1067,11 @@ final class MeetingRecorder: @unchecked Sendable {
             var rms: Float = 0
             samples16k.withUnsafeBufferPointer { buf in
                 vDSP_rmsqv(buf.baseAddress!, 1, &rms, vDSP_Length(samples16k.count))
+                if channel == .mic {
+                    heard.process(buf.baseAddress!, count: buf.count, sampleRate: MeetingRecorder.targetSampleRate)
+                }
             }
-            level = min(1.0, rms * 8.0)
+            level = channel == .mic ? heard.meterLevel(rms: rms) : min(1.0, rms * 8.0)
 
             // Anchor pairs the FIRST sample index of this batch with its hardware IOProc hostTime.
             let batchStartSample = totalSamplesWritten
@@ -1194,6 +1224,9 @@ final class MeetingRecorder: @unchecked Sendable {
     private let micRing = SPSCFloatRingBuffer()
     private let sysRing = SPSCFloatRingBuffer()
     private var micCapture: MeetingMicCapture?
+    /// Set before `start` / `resume`.
+    var isAutoMicSwitchEnabled = false
+    private var autoMic: MeetingAutoMic?
     private var tapCaptureStorage: AnyObject? // CoreAudioProcessTapCapture on macOS 14.2+
     private var micWriter: ChannelWriter?
     private var sysWriter: ChannelWriter?
@@ -1300,7 +1333,9 @@ final class MeetingRecorder: @unchecked Sendable {
             pausedAtHostTime = nil
             _isPaused = false
         }
+        let mover = autoMic
         lock.unlock()
+        mover?.setPaused(paused)
     }
 
     /// Flushes and seals open WAV chunks before macOS sleeps and pauses solo capture cleanly
@@ -1445,9 +1480,7 @@ final class MeetingRecorder: @unchecked Sendable {
 
         // Start microphone capture. If this fails, remove the empty session folder immediately.
         let micCap = MeetingMicCapture(ringBuffer: micRing)
-        micCap.onRecovered = { [weak self] gapSec in
-            self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
-        }
+        let mover = connect(micCap)
         do {
             try micCap.start()
         } catch {
@@ -1520,6 +1553,7 @@ final class MeetingRecorder: @unchecked Sendable {
         accumulatedPausedHostSeconds = 0
         recordingLock = sessionLock
         micCapture = micCap
+        autoMic = mover
         tapCaptureStorage = activeTap
         micWriter = micW
         sysWriter = tapStarted ? sysW : nil
@@ -1597,9 +1631,7 @@ final class MeetingRecorder: @unchecked Sendable {
         )
 
         let micCap = MeetingMicCapture(ringBuffer: micRing)
-        micCap.onRecovered = { [weak self] gapSec in
-            self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
-        }
+        let mover = connect(micCap)
         do {
             try micCap.start()
         } catch {
@@ -1674,6 +1706,7 @@ final class MeetingRecorder: @unchecked Sendable {
         accumulatedPausedHostSeconds = 0
         recordingLock = sessionLock
         micCapture = micCap
+        autoMic = mover
         tapCaptureStorage = activeTap
         micWriter = micW
         sysWriter = tapStarted ? sysW : nil
@@ -1754,6 +1787,7 @@ final class MeetingRecorder: @unchecked Sendable {
         let tapObj = tapCaptureStorage
         let sessionLock = recordingLock
         micCapture = nil
+        autoMic = nil
         tapCaptureStorage = nil
         recordingLock = nil
         _micLevel = 0
@@ -1823,6 +1857,27 @@ final class MeetingRecorder: @unchecked Sendable {
                 try? self.sysWriter?.appendSilenceGap(frames: frames, sessionSeconds: elapsed, sessionDir: dir)
             }
         }
+    }
+
+    /// What every meeting's microphone reports back. Returns what may move it, or nil when that is
+    /// switched off; the caller keeps it alive.
+    func connect(_ capture: MeetingMicCapture) -> MeetingAutoMic? {
+        let mover = isAutoMicSwitchEnabled ? makeAutoMic(for: capture) : nil
+        mover?.follow(capture)
+        capture.onRecovered = { [weak self] gapSec in
+            self?.padChannelGap(channel: .mic, gapSeconds: gapSec)
+        }
+        return mover
+    }
+
+    private func makeAutoMic(for capture: MeetingMicCapture) -> MeetingAutoMic {
+        MeetingAutoMic(
+            selectMic: { [weak capture] id in capture?.setPreferredInputDevice(id) },
+            onSwitched: { [weak self] mic in
+                guard let self, let dir = self.activeSessionDirectory else { return }
+                try? MeetingStore.appendManifestEvent(
+                    .micSwitched(MicSwitchMark(atSessionSeconds: self.elapsedSeconds, microphone: mic.label)), in: dir)
+            })
     }
 
     private func startDrainTimer() {
@@ -1902,8 +1957,10 @@ final class MeetingRecorder: @unchecked Sendable {
                     handleDiskFailure("Could not write microphone audio: \(error.localizedDescription)", sessionDir: sessionDir)
                     return
                 }
-                lock.lock(); _micLevel = micW.level; lock.unlock()
+                lock.lock(); _micLevel = micW.level; let mover = autoMic; lock.unlock()
                 if !s16.isEmpty {
+                    // In a shared room every Mac's microphone is lined up by its own delay: stay put.
+                    mover?.ingest(s16, mayMove: onCapturedPCM == nil)
                     onLiveAudio?(.mic, s16, anchorSec)
                     if let tap = onCapturedPCM {
                         tap(.mic, s16, startIndex, Self.monotonicNanos(firstHostTime: firstHT))

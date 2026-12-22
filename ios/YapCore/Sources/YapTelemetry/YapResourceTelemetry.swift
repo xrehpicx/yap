@@ -910,7 +910,7 @@ public struct YapResourceTelemetryClient: Sendable {
 
     #if canImport(Network)
     public init(timeout: TimeInterval = 8) {
-        self.init(transport: YapNetworkTransport(), timeout: timeout)
+        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
     }
     #endif
 

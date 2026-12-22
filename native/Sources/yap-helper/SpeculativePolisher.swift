@@ -254,7 +254,25 @@ actor SpeculativePolisher {
             llmDraftHint: work.draftHint)
     }
 
+    /// Polishes one clause of a formatted take; nil when the engine gave no answer.
+    typealias ClauseFinalizer = @Sendable (PolishWork, _ hints: [LearnedHint], ClausePolisher.Request) async -> String?
+
+    static let liveClauseFinalizer: ClauseFinalizer = { work, hints, request in
+        let context = work.context
+        let polished = await DictationRewriter.polishIfAnswered(
+            request.text, style: DictationStyle.forApp(bundleIdentifier: context.bundleIdentifier),
+            hints: hints.map { (heard: $0.heard, intended: $0.intended) }, priority: request.priority,
+            logsRejectedWords: false)
+        guard let polished, polished != request.text, context.inlineCode else { return polished }
+        return Formatter.formatInlineCode(polished, screenCodeTokens: work.screen?.codeTokens ?? [])
+    }
+
     private let finalizer: Finalizer
+    /// nil polishes the take as one piece, which is also how an unformatted take is always done:
+    /// without the formatter there are no clauses to go by.
+    private let clauseFinalizer: ClauseFinalizer?
+    private let clauses = ClausePolisher()
+    private var formatted: [PolishRequestKey: Task<Dictation.Output, Never>] = [:]
     private let syncMemo = SyncPolishMemo()
     private var activeTakeID: UInt64 = 0
     private var seqByTake: [UInt64: Int] = [:]
@@ -264,8 +282,14 @@ actor SpeculativePolisher {
     private var lastWarmAt: TimeInterval = 0
     private var lastWarmWords: Int = 0
 
-    init(finalizer: @escaping Finalizer = SpeculativePolisher.liveFinalizer) {
+    init() {
+        finalizer = Self.liveFinalizer
+        clauseFinalizer = Self.liveClauseFinalizer
+    }
+
+    init(finalizer: @escaping Finalizer, clauseFinalizer: ClauseFinalizer? = nil) {
         self.finalizer = finalizer
+        self.clauseFinalizer = clauseFinalizer
     }
 
     /// Synchronous, lock-only memo lookup for the 0 ms key-up critical path.
@@ -274,8 +298,9 @@ actor SpeculativePolisher {
     }
 
     /// Resets per-take state when a new take begins.
-    func beginTake(_ takeID: UInt64) {
+    func beginTake(_ takeID: UInt64) async {
         for task in inFlight.values { task.cancel() }
+        formatted.removeAll(keepingCapacity: true)
         activeTakeID = takeID
         syncMemo.reset(takeID: takeID)
         inFlight.removeAll(keepingCapacity: true)
@@ -284,6 +309,7 @@ actor SpeculativePolisher {
         lastDraftByTake.removeAll(keepingCapacity: true)
         lastWarmAt = 0
         lastWarmWords = 0
+        await clauses.beginTake(takeID)
     }
 
     /// Fires a non-blocking speculative polish for `key`. If already memoized or in-flight,
@@ -306,14 +332,22 @@ actor SpeculativePolisher {
             key: key, context: context, screen: screen, priority: "speculative")
         Task.detached(priority: .userInitiated) {
             let entry = await task.value
-            guard !Task.isCancelled else { return }
+            guard !task.isCancelled else { return }
             onComplete(key, entry)
         }
     }
 
-    /// Cancels any in-flight speculative polish when the user resumes speaking, freeing the GPU
-    /// immediately so a stale mid-word fragment never collides with the true end-of-utterance call.
-    func cancelInFlightSpeculative() {
+    /// The speaker went on after a pause. The take as it stood is no longer wanted, but the
+    /// clauses in it are still what was said, so those that were finished go on being polished.
+    func speechResumed() async {
+        for task in inFlight.values { task.cancel() }
+        inFlight.removeAll(keepingCapacity: true)
+        await clauses.releaseUnfinished()
+    }
+
+    /// Cancels every polish in flight, finished clauses included.
+    func cancelInFlightSpeculative() async {
+        await clauses.cancelAll()
         guard !inFlight.isEmpty else { return }
         for task in inFlight.values {
             task.cancel()
@@ -393,12 +427,10 @@ actor SpeculativePolisher {
             polishTask = ensureTask(key: key, context: context, screen: screen, priority: "final")
         }
 
-        let finalizer = self.finalizer
+        let formatting = formattedOutput(key: key, context: context, screen: screen)
         let deterministicTask = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
             let t0 = CFAbsoluteTimeGetCurrent()
-            let output = await finalizer(PolishWork(
-                raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
-                localPolish: false, priority: nil, group: nil, seq: nil, draftHint: nil))
+            let output = await formatting.value
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
             return SyncPolishMemo.Entry(output: output, elapsedMs: elapsedMs)
         }
@@ -413,7 +445,86 @@ actor SpeculativePolisher {
             return .ready(cached)
         }
         polishTask.cancel()
-        return .deadlineFallback(fallback: fallback)
+        // What had settled before key-up is still good. Only the unfinished end goes unpolished.
+        guard polishesByClause(context) else { return .deadlineFallback(fallback: fallback) }
+        let parts = Self.separatingCommand(fallback.output.text, rules: context.voiceCommands)
+        let settled = await clauses.settled(parts.body, takeID: key.takeID, scope: Self.scope(of: key))
+        await clauses.cancelAll()
+        return .deadlineFallback(fallback: SyncPolishMemo.Entry(
+            output: Self.output(fallback.output, polishedBody: settled, parts: parts), elapsedMs: fallback.elapsedMs))
+    }
+
+    // MARK: - Clause by clause
+
+    private func polishesByClause(_ context: TakePolishContext) -> Bool {
+        clauseFinalizer != nil && context.localPolish && context.format
+    }
+
+    /// The whole take through the deterministic formatter, run once per key however many ask.
+    private func formattedOutput(
+        key: PolishRequestKey, context: TakePolishContext, screen: ScreenVocabulary?
+    ) -> Task<Dictation.Output, Never> {
+        if let existing = formatted[key] { return existing }
+        // Only the newest hypotheses are ever asked for again.
+        if formatted.count > 8 { formatted.removeAll(keepingCapacity: true) }
+        let finalizer = self.finalizer
+        let task = Task<Dictation.Output, Never>(priority: .userInitiated) {
+            await finalizer(PolishWork(
+                raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
+                localPolish: false, priority: nil, group: nil, seq: nil, draftHint: nil))
+        }
+        formatted[key] = task
+        return task
+    }
+
+    private func polishedByClause(
+        key: PolishRequestKey, context: TakePolishContext, screen: ScreenVocabulary?, priority: String,
+        clauseFinalizer: @escaping ClauseFinalizer
+    ) async -> Dictation.Output {
+        let base = await formattedOutput(key: key, context: context, screen: screen).value
+        guard !Task.isCancelled else { return base }
+        let parts = Self.separatingCommand(base.text, rules: context.voiceCommands)
+        let work = PolishWork(
+            raw: key.raw, context: context, screen: screen, acoustic: key.acoustic, localPolish: true,
+            priority: priority, group: nil, seq: nil, draftHint: nil)
+        let hints = base.trace.learned.hints
+        let body = await clauses.polish(
+            parts.body, takeID: key.takeID, scope: Self.scope(of: key), priority: priority
+        ) { request in
+            await clauseFinalizer(work, hints, request)
+        }
+        return Self.output(base, polishedBody: body, parts: parts)
+    }
+
+    private static func output(
+        _ base: Dictation.Output, polishedBody: String, parts: (body: String, command: String)
+    ) -> Dictation.Output {
+        var output = base
+        output.trace.rawBeforePolish = parts.body
+        output.trace.polishChanged = polishedBody != parts.body
+        output.text = polishedBody + parts.command
+        return output
+    }
+
+    /// Keeps a trailing voice command ("send message") out of the model's hands.
+    static func separatingCommand(_ text: String, rules: [VoiceCommandRule]) -> (body: String, command: String) {
+        guard !rules.isEmpty, let matched = VoiceCommandMatcher.match(in: text, rules: rules) else { return (text, "") }
+        let phrase = matched.rule.phrase
+        if text == phrase { return ("", text) }
+        guard text.hasSuffix(" " + phrase) else { return (text, "") }
+        return (String(text.dropLast(phrase.count + 1)), " " + phrase)
+    }
+
+    /// What besides its words decides how a clause is polished.
+    static func scope(of key: PolishRequestKey) -> Int {
+        var hasher = Hasher()
+        hasher.combine(key.bundleIdentifier)
+        hasher.combine(key.inlineCode)
+        hasher.combine(key.enableITN)
+        hasher.combine(key.screenVersion)
+        hasher.combine(key.learnedVersion)
+        hasher.combine(key.voiceCommandsFingerprint)
+        return hasher.finalize()
     }
 
     /// Awaits `task` for at most `milliseconds`, returning `nil` on timeout without cancelling it.
@@ -453,13 +564,20 @@ actor SpeculativePolisher {
         let draftHint = lastDraftByTake[key.takeID]
         let memo = syncMemo
         let finalizer = self.finalizer
+        let clauseFinalizer = polishesByClause(context) ? self.clauseFinalizer : nil
 
         let task = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
             let t0 = CFAbsoluteTimeGetCurrent()
-            let output = await finalizer(PolishWork(
-                raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
-                localPolish: context.localPolish, priority: priority, group: group,
-                seq: nextSeq, draftHint: draftHint))
+            let output: Dictation.Output
+            if let clauseFinalizer {
+                output = await self.polishedByClause(
+                    key: key, context: context, screen: screen, priority: priority, clauseFinalizer: clauseFinalizer)
+            } else {
+                output = await finalizer(PolishWork(
+                    raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
+                    localPolish: context.localPolish, priority: priority, group: group,
+                    seq: nextSeq, draftHint: draftHint))
+            }
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
             let entry = SyncPolishMemo.Entry(output: output, elapsedMs: elapsedMs)
             if !Task.isCancelled {

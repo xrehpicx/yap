@@ -76,30 +76,43 @@ final class AmbientEpisodeSpool {
         /// Zeroes episode-relative `spans` (in seconds) across already-written WAV chunks in this
         /// channel with 15 ms cosine fade edges. Closes the open chunk so subsequent appends cleanly
         /// roll onto the next `chunk_%04d.wav` without disturbing `totalFrames`.
-        func scrubSpans(_ spans: [(start: Double, end: Double)]) {
-            guard !spans.isEmpty else { return }
+        /// False when some of it could not be erased.
+        @discardableResult
+        func scrubSpans(_ spans: [(start: Double, end: Double)]) -> Bool {
+            guard !spans.isEmpty else { return true }
             close()
             framesInChunk = AmbientEpisodeSpool.chunkFrames
-            Self.scrubWAVDirectory(directory, spans: spans, sampleRate: Double(AmbientEpisodeSpool.sampleRate))
+            return Self.scrubWAVDirectory(directory, spans: spans, sampleRate: Double(AmbientEpisodeSpool.sampleRate))
         }
 
+        /// Zeroes `spans` in the chunks of one channel. False when some of that audio may still be there.
+        /// A chunk that cannot be read or replaced does not keep the others from being erased. One of
+        /// unknown length does, for those after it: where they belong is not known either.
         static func scrubWAVDirectory(
             _ directory: URL,
             spans: [(start: Double, end: Double)],
             sampleRate: Double = Double(AmbientEpisodeSpool.sampleRate)
-        ) {
-            guard !spans.isEmpty else { return }
-            let chunks = AmbientEpisodeArchiver.wavFiles(in: directory)
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            guard !chunks.isEmpty else { return }
-            let fm = FileManager.default
+        ) -> Bool {
+            guard !spans.isEmpty, !AmbientEpisodeArchiver.isAbsent(directory) else { return true }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+                Log.info("ambient: could not look for audio to erase in \(directory.lastPathComponent)")
+                return false
+            }
+            var isErased = true
             var frameCursor: Int64 = 0
-            for url in chunks {
-                PCM16WAVFile.repairHeaderIfNeeded(at: url, sampleRate: Int(sampleRate))
-                guard var samples = try? PCM16WAVFile.readFloats(from: url), !samples.isEmpty else { continue }
+            // Yap hides what it has not finished writing, and `MeetingAudioTrack` leaves it out as well.
+            for name in names.sorted()
+            where !name.hasPrefix(".") && (name as NSString).pathExtension.lowercased() == "wav" {
+                let url = directory.appendingPathComponent(name)
+                PCM16WAVFile.repairHeaderIfNeeded(at: url)
+                // The length is known even when the sound cannot be read, so what follows keeps its place.
+                guard let frames = plainFrames(at: url) else {
+                    Log.info("ambient: \(name) is not a plain recording, so audio from there on was not erased")
+                    return false
+                }
                 let chunkStartSec = Double(frameCursor) / sampleRate
-                let chunkEndSec = Double(frameCursor + Int64(samples.count)) / sampleRate
-                frameCursor += Int64(samples.count)
+                let chunkEndSec = Double(frameCursor + Int64(frames)) / sampleRate
+                frameCursor += Int64(frames)
 
                 let localSpans: [(start: Double, end: Double)] = spans.compactMap { s in
                     let lo = max(chunkStartSec, s.start) - chunkStartSec
@@ -107,18 +120,45 @@ final class AmbientEpisodeSpool {
                     return hi > lo ? (lo, hi) : nil
                 }
                 guard !localSpans.isEmpty else { continue }
-                AmbientSliceScrubber.zeroAudioSpans(&samples, spans: localSpans, sampleRate: sampleRate)
-                let tmp = directory.appendingPathComponent(".\(url.lastPathComponent).scrub.tmp.wav")
-                try? fm.removeItem(at: tmp)
-                if let rewritten = try? PCM16WAVFile(creating: tmp, sampleRate: Int(sampleRate)) {
-                    try? rewritten.append(floats: samples)
-                    rewritten.close(sync: true)
-                    try? fm.removeItem(at: url)
-                    try? fm.moveItem(at: tmp, to: url)
-                } else {
-                    try? fm.removeItem(at: tmp)
-                }
+                if !scrubWAVFile(url, spans: localSpans, sampleRate: sampleRate) { isErased = false }
             }
+            return isErased
+        }
+
+        /// Zeroes `spans` (from the start of the file) in one WAV file, which is replaced in one step or
+        /// left as it was. False when that did not work.
+        static func scrubWAVFile(_ url: URL, spans: [(start: Double, end: Double)], sampleRate: Double) -> Bool {
+            let name = url.lastPathComponent
+            let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(name).scrub.tmp.wav")
+            do {
+                guard let frames = plainFrames(at: url) else { throw MeetingAudioTrack.Failure.unreadable(name) }
+                var samples = try PCM16WAVFile.readFloats(from: url)
+                // Never a part of it for the whole: the rest would be lost.
+                guard samples.count == frames else { throw MeetingAudioTrack.Failure.unreadable(name) }
+                guard !samples.isEmpty else { return true }
+                AmbientSliceScrubber.zeroAudioSpans(&samples, spans: spans, sampleRate: sampleRate)
+                try? FileManager.default.removeItem(at: tmp)
+                let rewritten = try PCM16WAVFile(creating: tmp, sampleRate: Int(sampleRate))
+                defer { rewritten.close(sync: false) }
+                try rewritten.append(floats: samples)
+                rewritten.close(sync: true)
+                guard rename(tmp.path, url.path) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                return true
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                Log.info("ambient: could not erase audio in \(name): \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        /// How many samples a WAV file holds, without opening it. Nil unless it is a plain file with one
+        /// name: replacing a link, or one of two names, would leave the sound where it is.
+        private static func plainFrames(at url: URL) -> Int? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return nil }
+            return max(0, Int(info.st_size) - PCM16WAVFile.headerSize) / PCM16WAVFile.bytesPerSample
         }
     }
 
@@ -183,10 +223,12 @@ final class AmbientEpisodeSpool {
 
     /// Retroactively zeroes episode-relative `spans` (in seconds) across spooled mic/sys WAV chunks
     /// and zeroes the matching bins of the in-memory 20 Hz RMS waveform envelope.
-    func scrubSpans(_ spans: [(start: Double, end: Double)]) {
-        guard !spans.isEmpty else { return }
-        mic.scrubSpans(spans)
-        sys?.scrubSpans(spans)
+    /// False when some of the audio could not be erased.
+    @discardableResult
+    func scrubSpans(_ spans: [(start: Double, end: Double)]) -> Bool {
+        guard !spans.isEmpty else { return true }
+        let isMicErased = mic.scrubSpans(spans)
+        let isSysErased = sys?.scrubSpans(spans) ?? true
         let sr = Double(Self.sampleRate)
         let hop = Double(Self.envelopeHop)
         for span in spans {
@@ -196,6 +238,7 @@ final class AmbientEpisodeSpool {
                 for i in b0..<b1 { envelope[i] = 0 }
             }
         }
+        return isMicErased && isSysErased
     }
 
     // MARK: Envelope
@@ -281,11 +324,14 @@ enum AmbientEpisodeArchiver {
         let fm = FileManager.default
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
         let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
-        for dir in [micDir, sysDir] {
-            for url in wavFiles(in: dir) { PCM16WAVFile.repairHeaderIfNeeded(at: url) }
+        // A channel that cannot be read is not one without audio: nothing is archived without it, so the
+        // spool stays. Opening them repairs what a crash left.
+        guard let hasMic = try? MeetingAudioTrack(wavFilesIn: micDir).map({ _ in true }) ?? false,
+              let hasSys = try? MeetingAudioTrack(wavFilesIn: sysDir).map({ _ in true }) ?? false
+        else {
+            Log.info("ambient: a recording could not be read, so it was not archived")
+            return false
         }
-        let hasMic = !wavFiles(in: micDir).isEmpty
-        let hasSys = !wavFiles(in: sysDir).isEmpty
         guard hasMic || hasSys else { return false }
 
         let playback = sessionDir.appendingPathComponent("audio.m4a")
@@ -323,9 +369,18 @@ enum AmbientEpisodeArchiver {
             .filter { $0.pathExtension.lowercased() == "wav" }
     }
 
+    /// True only when there is certainly nothing at `url`, not when it cannot be looked at.
+    static func isAbsent(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENOENT
+    }
+
     /// Retroactively zeroes `spans` (episode-relative seconds) in an archived session's audio
     /// (`mic/`/`sys/` spool WAVs if present, plus `audio.m4a`, `audio.wav`, `mic.m4a`, `sys.m4a`),
     /// then refreshes `waveform.json`.
+    ///
+    /// True only when every one of those that is there was erased. Whatever can be erased is, also when
+    /// something else cannot, and each failure is logged. False as well when there was no audio.
     @discardableResult
     static func scrubArchivedAudio(
         in sessionDir: URL,
@@ -333,68 +388,56 @@ enum AmbientEpisodeArchiver {
         sampleRate: Double = Double(AmbientEpisodeSpool.sampleRate)
     ) -> Bool {
         guard !spans.isEmpty else { return false }
-        let fm = FileManager.default
+        typealias Writer = AmbientEpisodeSpool.ChannelWriter
         var scrubbedAny = false
+        var failed = false
+        func note(_ isErased: Bool) {
+            if isErased { scrubbedAny = true } else { failed = true }
+        }
 
         let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
         let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
-        if !wavFiles(in: micDir).isEmpty {
-            AmbientEpisodeSpool.ChannelWriter.scrubWAVDirectory(micDir, spans: spans, sampleRate: sampleRate)
-            scrubbedAny = true
+        for dir in [micDir, sysDir] {
+            let isErased = Writer.scrubWAVDirectory(dir, spans: spans, sampleRate: sampleRate)
+            if !isErased || !wavFiles(in: dir).isEmpty { note(isErased) }
         }
-        if !wavFiles(in: sysDir).isEmpty {
-            AmbientEpisodeSpool.ChannelWriter.scrubWAVDirectory(sysDir, spans: spans, sampleRate: sampleRate)
-            scrubbedAny = true
+
+        func scrubCompressed(_ url: URL) -> Bool {
+            do {
+                var decoded = try MeetingStorageTier.decodeAudioFileTo16kMono(at: url)
+                guard !decoded.isEmpty else { throw MeetingAudioTrack.Failure.unreadable(url.lastPathComponent) }
+                AmbientSliceScrubber.zeroAudioSpans(&decoded, spans: spans, sampleRate: sampleRate)
+                if MeetingStorageTier.writeCompactAAC(samples16k: decoded, to: url) { return true }
+                Log.info("ambient: could not write \(url.lastPathComponent) after erasing audio in it")
+            } catch {
+                Log.info("ambient: could not erase audio in \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+            return false
         }
 
         let playbackURL = sessionDir.appendingPathComponent("audio.m4a")
-        if fm.fileExists(atPath: playbackURL.path) {
-            if !wavFiles(in: micDir).isEmpty {
-                if MeetingStorageTier.writeCompactAAC(
-                    streamingFromWAVChunksIn: micDir,
-                    mixingWith: wavFiles(in: sysDir).isEmpty ? nil : sysDir,
-                    to: playbackURL
-                ) {
-                    scrubbedAny = true
-                }
-            } else if var decoded = try? MeetingStorageTier.decodeAudioFileTo16kMono(at: playbackURL), !decoded.isEmpty {
-                AmbientSliceScrubber.zeroAudioSpans(&decoded, spans: spans, sampleRate: sampleRate)
-                if MeetingStorageTier.writeCompactAAC(samples16k: decoded, to: playbackURL) {
-                    scrubbedAny = true
-                }
-            }
+        if !isAbsent(playbackURL) {
+            // Made anew from the chunks only when all of them were erased: it would get back what is left.
+            let isRebuilt = !failed && !wavFiles(in: micDir).isEmpty && MeetingStorageTier.writeCompactAAC(
+                streamingFromWAVChunksIn: micDir,
+                mixingWith: wavFiles(in: sysDir).isEmpty ? nil : sysDir,
+                to: playbackURL)
+            note(isRebuilt || scrubCompressed(playbackURL))
         }
 
         for extraName in ["audio.wav", MeetingStorageTier.micArchiveName, MeetingStorageTier.sysArchiveName] {
             let url = sessionDir.appendingPathComponent(extraName)
-            guard fm.fileExists(atPath: url.path) else { continue }
-            if url.pathExtension.lowercased() == "wav" {
-                if var samples = try? PCM16WAVFile.readFloats(from: url), !samples.isEmpty {
-                    AmbientSliceScrubber.zeroAudioSpans(&samples, spans: spans, sampleRate: sampleRate)
-                    let tmp = sessionDir.appendingPathComponent(".\(extraName).scrub.tmp.wav")
-                    try? fm.removeItem(at: tmp)
-                    if let out = try? PCM16WAVFile(creating: tmp, sampleRate: Int(sampleRate)) {
-                        try? out.append(floats: samples)
-                        out.close(sync: true)
-                        try? fm.removeItem(at: url)
-                        try? fm.moveItem(at: tmp, to: url)
-                        scrubbedAny = true
-                    }
-                }
-            } else if var decoded = try? MeetingStorageTier.decodeAudioFileTo16kMono(at: url), !decoded.isEmpty {
-                AmbientSliceScrubber.zeroAudioSpans(&decoded, spans: spans, sampleRate: sampleRate)
-                if MeetingStorageTier.writeCompactAAC(samples16k: decoded, to: url) {
-                    scrubbedAny = true
-                }
-            }
+            guard !isAbsent(url) else { continue }
+            note(url.pathExtension.lowercased() == "wav"
+                ? Writer.scrubWAVFile(url, spans: spans, sampleRate: sampleRate) : scrubCompressed(url))
         }
 
-        if scrubbedAny, fm.fileExists(atPath: playbackURL.path),
+        if scrubbedAny, FileManager.default.fileExists(atPath: playbackURL.path),
            let wf = WaveformCache.compute(fromPlaybackURL: playbackURL)
         {
             WaveformCache.save(wf, in: sessionDir)
         }
-        return scrubbedAny
+        return scrubbedAny && !failed
     }
 
     /// Crash sweep: any unlocked ambient session with leftover `mic/*.wav` spool (the app quit or

@@ -120,12 +120,24 @@ enum MeetingEmotionTagger {
         for segment: MeetingSegment,
         mic: [Float],
         sys: [Float],
+        audioStartOffset: Double = 0
+    ) -> [Float]? {
+        audioWindow(
+            for: segment, mic: MeetingAudioTrack(samples: mic), sys: MeetingAudioTrack(samples: sys),
+            audioStartOffset: audioStartOffset)
+    }
+
+    /// The same from tracks that may be on disk. Reads that window and nothing else.
+    static func audioWindow(
+        for segment: MeetingSegment,
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
         sampleRate: Double = 16_000,
         minSeconds: Double = 0.8,
         maxSeconds: Double = 25,
         audioStartOffset: Double = 0
     ) -> [Float]? {
-        let source: [Float]
+        let source: MeetingAudioTrack
         switch segment.channel {
         case .system: source = sys.isEmpty ? mic : sys
         case .mic: source = mic.isEmpty ? sys : mic
@@ -143,7 +155,7 @@ enum MeetingEmotionTagger {
         let s0 = max(0, Int((start * sampleRate).rounded()))
         let s1 = min(source.count, Int((end * sampleRate).rounded()))
         guard s1 > s0 else { return nil }
-        return Array(source[s0..<s1])
+        return try? source.read(s0..<s1)
     }
 }
 
@@ -218,6 +230,18 @@ actor MeetingEmotionAnalyzer {
         segments: [MeetingSegment],
         mic: [Float],
         sys: [Float],
+        audioStartOffset: Double = 0,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async -> [MeetingSegment] {
+        await annotate(
+            segments: segments, mic: MeetingAudioTrack(samples: mic), sys: MeetingAudioTrack(samples: sys),
+            audioStartOffset: audioStartOffset, progress: progress)
+    }
+
+    func annotate(
+        segments: [MeetingSegment],
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
         audioStartOffset: Double = 0,
         progress: (@Sendable (String) -> Void)? = nil
     ) async -> [MeetingSegment] {

@@ -88,6 +88,26 @@ final class Recorder {
     /// (which set the relative threshold) stay comparable.
     private var vadSumSq: Float = 0
     private var vadCount = 0
+    /// What the click gate has made of the open window so far.
+    private var vadHeardClick = false
+    private var vadHeardSound = false
+    private var clickGate = KeystrokeTransientGate()
+    /// A loud window that could still be a key click. Counted as speech, at the time it was heard,
+    /// once the gate says it was not (within 35 ms).
+    private var undecidedLoud: (
+        endSample: Int, endSeconds: Double, uptime: TimeInterval, rms: Float, click: Bool, sound: Bool)?
+    /// Samples given to the click gate in this take.
+    private var clickGateSamples = 0
+    /// How loudly this person talks: what was remembered when the take began, and what the take has made
+    /// of it so far. What is remembered is `voiceStore`'s alone and no copy is kept, because it can
+    /// take levels back. Only a take that was finished, with no lock on at any point in it, adds to it.
+    private var voice = PersonalVoiceFloorTracker()
+    private var voiceGeneration = 0
+    /// Whether this take may teach Yap anything: no lock was on when it began, and none came on since.
+    private var isLearningVoice = false
+    private let voiceStore: PersonalVoiceFloorStore?
+    private let voicePolicy: VoiceLearningPolicy
+    private var takeStartUptime: TimeInterval = 0
     /// Optional real-time chunk callback invoked on the audio tap thread `(monoSamples, sampleRate)`.
     private var chunkHandler: (([Float], Double) -> Void)?
 
@@ -109,8 +129,18 @@ final class Recorder {
     }
 
     /// `attachToAudioSystem: false` gives tests a recorder that takes audio from `ingestMono`
-    /// alone: it restores no device buffer size and watches no input device.
-    init(attachToAudioSystem: Bool = true) {
+    /// alone: it restores no device buffer size and watches no input device, and remembers voice levels
+    /// only in the `voiceStore` it is given. `learnsVoice: false` is for recording somebody else.
+    init(
+        attachToAudioSystem: Bool = true, learnsVoice: Bool = true, voiceStore: PersonalVoiceFloorStore? = nil,
+        voicePolicy: VoiceLearningPolicy = .shared
+    ) {
+        self.voiceStore = learnsVoice ? voiceStore ?? (attachToAudioSystem ? .shared : nil) : nil
+        self.voicePolicy = voicePolicy
+        reloadVoice()
+        if self.voiceStore != nil {
+            voicePolicy.whenLocked(self) { [weak self] in self?.reloadVoice() }
+        }
         guard attachToAudioSystem else { return }
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
@@ -258,7 +288,8 @@ final class Recorder {
         try startAVAudioEngine()
     }
 
-    /// Stops capturing and immediately discards the audio buffer without resampling.
+    /// Stops capturing and immediately discards the audio buffer without resampling, and with it what
+    /// the take said about the voice.
     func discard() {
         stopCapture()
         lock.lock()
@@ -267,13 +298,19 @@ final class Recorder {
         currentLevel = 0
         waveformBuffer.reset()
         lock.unlock()
+        reloadVoice()
     }
 
     /// Stops capturing and returns raw sample-rate segments so resampling can run off the main thread.
     func stopRaw() -> [(samples: [Float], sampleRate: Double)] {
         guard isRecording else { return [] }
         stopCapture()
+        return finishTake()
+    }
 
+    /// Hands over the audio of a take whose capture has stopped, and settles what it said about the
+    /// voice. Internal, not private, so tests can finish a take without a microphone.
+    func finishTake() -> [(samples: [Float], sampleRate: Double)] {
         lock.lock()
         var all = segments
         if !samples.isEmpty {
@@ -284,7 +321,15 @@ final class Recorder {
         samples.removeAll(keepingCapacity: false)
         currentLevel = 0
         waveformBuffer.reset()
+        let learned = voice
+        let generation = voiceGeneration
+        let heardSince = takeStartUptime
+        let hasLearned = isLearningVoice
         lock.unlock()
+        if hasLearned {
+            voiceStore?.settle(learned, generation: generation, heardSince: heardSince, policy: voicePolicy)
+        }
+        reloadVoice()
         return all
     }
 
@@ -307,12 +352,30 @@ final class Recorder {
 
     // MARK: - Capture Lifecycle
 
-    private func resetTakeState() {
+    /// Goes back to what is remembered, and learns nothing more until the next take begins. For the end
+    /// of a take, and at once when a lock comes on.
+    private func reloadVoice() {
+        let base = voiceStore?.baseline() ?? .init()
         lock.lock()
+        isLearningVoice = false
+        voice = base.levels
+        voiceGeneration = base.generation
+        lock.unlock()
+    }
+
+    /// Internal, not private, so tests can begin a take without a microphone.
+    func resetTakeState() {
+        let now = ProcessInfo.processInfo.systemUptime
+        // Whatever is left of a take that was never finished must not be settled with this one.
+        reloadVoice()
+        let mayLearn = voiceStore != nil && voicePolicy.mayPersist(heardSince: now)
+        lock.lock()
+        isLearningVoice = mayLearn
         segments.removeAll(keepingCapacity: false)
         samples.removeAll(keepingCapacity: true)
         currentLevel = 0
         waveformBuffer.reset()
+        takeStartUptime = now
         heardSpeech = false
         lastSpeechUptime = 0
         noiseFloorRMS = .infinity
@@ -323,6 +386,11 @@ final class Recorder {
         lastBufferUptime = 0
         vadSumSq = 0
         vadCount = 0
+        vadHeardClick = false
+        vadHeardSound = false
+        undecidedLoud = nil
+        clickGateSamples = 0
+        clickGate.reset()
         recordingEndHostTime = nil
         lock.unlock()
     }
@@ -510,28 +578,57 @@ final class Recorder {
         ingestMono(mono, sampleRate: buffer.format.sampleRate)
     }
 
+    private func noteSpeechLocked(endSeconds: Double, uptime: TimeInterval, rms: Float) {
+        // A click never gets here, so it cannot raise the bar for the words after it.
+        peakRMS = max(peakRMS, rms)
+        if isLearningVoice, observedFrames > 5 { voice.observe(speechRMS: rms, seconds: 0.02) }
+        heardSpeech = true
+        lastSpeechUptime = max(lastSpeechUptime, uptime)
+        loudEndSeconds = max(loudEndSeconds, endSeconds)
+    }
+
     /// Internal, not private, so tests can feed a take without a microphone.
     func ingestMono(_ mono: [Float], sampleRate reportedRate: Double) {
         guard !mono.isEmpty else { return }
-        // Every sum below, and whoever is handed the chunk, divides or multiplies by it.
-        let rate = AudioNumber.sampleRate(reportedRate) ?? AudioNumber.fallbackSampleRate
+        // The audio is kept whatever the device says about itself, but whoever is handed the chunk
+        // divides or multiplies by its rate, and the level timing here needs a real one.
+        let handedRate = AudioNumber.sampleRate(reportedRate) ?? AudioNumber.fallbackSampleRate
+        let rate = SafeSampleIndex.isUsable(sampleRate: handedRate) ? handedRate : AudioNumber.fallbackSampleRate
         var rms: Float = 0
         mono.withUnsafeBufferPointer { ptr in
             vDSP_rmsqv(ptr.baseAddress!, 1, &rms, vDSP_Length(mono.count))
         }
+        // One bad sample would otherwise stay in the noise floor for the rest of the take.
+        if !rms.isFinite { rms = 0 }
 
         lock.lock()
         samples.append(contentsOf: mono)
         ingestedSeconds += Double(mono.count) / max(1, rate)
         lastBufferUptime = ProcessInfo.processInfo.systemUptime
-        // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
-        currentLevel = min(1, rms * 8)
+        // This person's ordinary speech reads near the middle of the meter, however quiet it is.
+        currentLevel = voice.meterLevel(rms: rms, noiseRMS: noiseFloorRMS)
         let activeNoiseFloor = noiseFloorRMS
         mono.withUnsafeBufferPointer { ptr in
             waveformBuffer.ingest(samples: ptr, sampleRate: rate, noiseFloor: activeNoiseFloor)
         }
         vadSumSq += rms * rms * Float(mono.count)
         vadCount += mono.count
+        clickGateSamples += mono.count
+        mono.withUnsafeBufferPointer { ptr in
+            clickGate.push(ptr.baseAddress!, count: ptr.count, sampleRate: rate) { heard in
+                if heard.kind == .click { vadHeardClick = true }
+                if heard.kind == .sound { vadHeardSound = true }
+                guard var loud = undecidedLoud else { return }
+                if heard.kind == .click { loud.click = true }
+                if heard.kind == .sound { loud.sound = true }
+                // Settled only once the gate has ruled on every sample of that window.
+                let settled = heard.start + heard.count >= loud.endSample
+                undecidedLoud = settled ? nil : loud
+                if settled, loud.sound || !loud.click {
+                    noteSpeechLocked(endSeconds: loud.endSeconds, uptime: loud.uptime, rms: loud.rms)
+                }
+            }
+        }
         // Check even the open partial window against the noise-floor acceptance threshold so
         // soft post-pause speech or trailing consonants advance `loudEndSeconds` immediately.
         let acceptFloor = Self.acceptanceThreshold(noiseFloor: noiseFloorRMS)
@@ -540,20 +637,34 @@ final class Recorder {
         }
         if vadCount >= AudioNumber.frames(rate * 0.02) {
             let windowRMS = (vadSumSq / Float(vadCount)).squareRoot()
+            let hadSound = vadHeardSound
+            let isClick = vadHeardClick && !hadSound
+            // Most of what made this window loud arrived too late in it for a verdict.
+            let isUndecided = clickGate.undecidedSumSquares > vadSumSq * 0.5
             vadSumSq = 0
             vadCount = 0
+            vadHeardClick = false
+            vadHeardSound = false
             observedFrames += 1
             if observedFrames <= 5 {
                 noiseFloorRMS = min(noiseFloorRMS, windowRMS)
             } else if windowRMS < noiseFloorRMS * 2.0 {
                 noiseFloorRMS = noiseFloorRMS * 0.9 + windowRMS * 0.1
             }
-            if windowRMS > peakRMS { peakRMS = windowRMS }
-            let threshold = Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS)
+            // One loud word must not hide the quiet ones after it. Never under the standard minimum,
+            // or room noise could hold a hands-free take open.
+            let threshold = max(0.004, voice.onsetThreshold(
+                standard: Self.speechThreshold(noiseFloor: noiseFloorRMS, peakRMS: peakRMS),
+                noiseRMS: noiseFloorRMS))
             if windowRMS >= threshold {
-                heardSpeech = true
-                lastSpeechUptime = ProcessInfo.processInfo.systemUptime
-                loudEndSeconds = ingestedSeconds
+                if isUndecided {
+                    undecidedLoud = (
+                        clickGateSamples, ingestedSeconds, ProcessInfo.processInfo.systemUptime, windowRMS,
+                        isClick || undecidedLoud?.click == true, hadSound || undecidedLoud?.sound == true)
+                } else if !isClick {
+                    noteSpeechLocked(
+                        endSeconds: ingestedSeconds, uptime: ProcessInfo.processInfo.systemUptime, rms: windowRMS)
+                }
             } else if windowRMS >= Self.acceptanceThreshold(noiseFloor: noiseFloorRMS) {
                 loudEndSeconds = ingestedSeconds
             }
@@ -561,7 +672,7 @@ final class Recorder {
         let handler = chunkHandler
         lock.unlock()
 
-        handler?(mono, rate)
+        handler?(mono, handedRate)
     }
 }
 
@@ -636,10 +747,9 @@ struct AudioWaveformBuffer {
     }
 
     mutating func ingest(samples: UnsafeBufferPointer<Float>, sampleRate: Double, noiseFloor: Float) {
-        guard let base = samples.baseAddress, !samples.isEmpty,
-              let sampleRate = AudioNumber.sampleRate(sampleRate)
+        guard let base = samples.baseAddress, !samples.isEmpty, SafeSampleIndex.isUsable(sampleRate: sampleRate)
         else { return }
-        let targetSamples = AudioNumber.frames((sampleRate * Self.windowSeconds).rounded())
+        let targetSamples = max(1, Int((sampleRate * Self.windowSeconds).rounded()))
         var offset = 0
         while offset < samples.count {
             let remaining = targetSamples - accumCount

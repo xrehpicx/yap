@@ -19,7 +19,7 @@ final class RecorderBadRateTests: XCTestCase {
     func testAudioStillArrivesWithABadRate() {
         let chunk = [Float](repeating: 0.1, count: 480)
         for rate in bad {
-            let recorder = Recorder()
+            let recorder = Recorder(attachToAudioSystem: false)
             var handed: [Double] = []
             recorder.setChunkHandler { _, rate in handed.append(rate) }
             recorder.ingestMono(chunk, sampleRate: rate)

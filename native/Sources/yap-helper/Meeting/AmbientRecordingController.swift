@@ -223,7 +223,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var lastHALCallbackCount: UInt64 = 0
     private var halStallTicks: Int = 0
 
-    private let gateMic = TwoStageSpeechGate()
+    /// Starts from how the user talks and follows whoever is in the room, so its levels are never saved.
+    private let gateMic = TwoStageSpeechGate(voice: PersonalVoiceFloorStore.shared.load())
     private let gateSys = TwoStageSpeechGate()
     private var sileroManager: VadManager?
     private var sileroLoading = false
@@ -231,7 +232,9 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private var config = Config()
     private var isEnabled = false
-    private var privacyMuted = false
+    private var privacyMuted = false {
+        didSet { VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted) }
+    }
     /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
     private var liftedPrivacyMute: LiftedPrivacyMute?
     private struct LiftedPrivacyMute {
@@ -569,6 +572,24 @@ final class AmbientRecordingController: @unchecked Sendable {
         return currentSnapshot
     }
 
+    /// Mutes asked for that `workQueue` has not got to yet. Guarded by `snapshotLock`.
+    private var pendingPrivacyMutes = 0
+
+    /// Privacy Mute is on, or was just asked for. `snapshot` only says so once the microphone
+    /// has been closed, which is too late for anything that must stop at the click.
+    var isPrivacyMutedOrAboutToBe: Bool {
+        snapshotLock.withLock { pendingPrivacyMutes > 0 || currentSnapshot.isPrivacyMuted }
+    }
+
+    /// Runs `mute` on `workQueue`, counted as pending from now until its snapshot is out.
+    private func enqueuePrivacyMute(_ mute: @escaping () -> Void) {
+        snapshotLock.withLock { pendingPrivacyMutes += 1 }
+        workQueue.async { [self] in
+            mute()
+            snapshotLock.withLock { pendingPrivacyMutes -= 1 }
+        }
+    }
+
     /// Read on `workQueue`, so a switch or a mute asked for before this has taken effect, and a
     /// microphone it opens has opened or failed to. Opening one takes a moment: not for the main thread.
     func listeningNow() -> Listening {
@@ -681,6 +702,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let wasEnabled = isEnabled
             config = newConfig
+            VoiceLearningPolicy.shared.setPrivacyMuted(privacyMuted)
             isEnabled = newConfig.ambientEnabled && !newConfig.paused
             if !newConfig.ambientAgentContext || !isEnabled {
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
@@ -1170,7 +1192,11 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// 1-click Privacy Mute (with optional snooze duration in seconds, nil = indefinite).
     /// Immediately stops all audio units so macOS's orange mic dot disappears.
     func setPrivacyMuted(_ muted: Bool, durationSeconds: TimeInterval? = nil) {
-        workQueue.async { [self] in setPrivacyMutedLocked(muted, durationSeconds: durationSeconds) }
+        guard muted else {
+            workQueue.async { [self] in setPrivacyMutedLocked(false, durationSeconds: durationSeconds) }
+            return
+        }
+        enqueuePrivacyMute { [self] in setPrivacyMutedLocked(true, durationSeconds: durationSeconds) }
     }
 
     /// Unmutes for something that may not work out, and remembers the mute for
@@ -1188,7 +1214,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// if Ambient was muted or unmuted since: looked at and put back in one turn of `workQueue`,
     /// so whatever was chosen on this Mac meanwhile stays.
     func restoreLiftedPrivacyMute() {
-        workQueue.async { [self] in
+        enqueuePrivacyMute { [self] in
             guard let lifted = liftedPrivacyMute else { return }
             setPrivacyMutedLocked(true, durationSeconds: lifted.until.map { max(1, $0.timeIntervalSinceNow) })
         }
@@ -1667,8 +1693,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     let persisted = persistMergedIO(upd.plan, io: io)
                     guard persisted.sealFailure == nil else { continue }
                     if !upd.spans.isEmpty {
-                        io.spool?.scrubSpans(upd.spans)
-                        if let spool = io.spool {
+                        if let spool = io.spool, spool.scrubSpans(upd.spans) {
                             if let wf = spool.waveformCache() { WaveformCache.save(wf, in: upd.plan.dir) }
                             _ = MeetingStorageTier.writeCompactAAC(
                                 streamingFromWAVChunksIn: spool.micDirectory,
@@ -1677,6 +1702,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                                 gain: io.gain
                             )
                         } else {
+                            // Also when a chunk still has the sound: `audio.m4a` is not made from it then,
+                            // but erased by itself.
                             AmbientEpisodeArchiver.scrubArchivedAudio(in: upd.plan.dir, spans: upd.spans)
                         }
                     }
@@ -1903,6 +1930,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     }
 
     private func startMicCaptureLocked(deviceID: AudioDeviceID?) {
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         // Prefer lightweight direct AUHAL capture (4096-frame IO buffer + zero-alloc SIMD raw pre-gate
         // -> ~11.7 hw wakeups/s and zero worker wakeups in a quiet room!).
         let hal = AmbientHALCapture(preferredInputDeviceID: deviceID, desiredBufferFrames: 4096)
@@ -1937,6 +1965,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// then always split (`breakEpisode`) so Mute / Sleep / a manual meeting close it cleanly.
     private func teardownCaptureLocked(flushOpenSlice: Bool) {
         onAssistantReset?()
+        // What the room sounded like goes with the capture.
+        gateMic.voice = PersonalVoiceFloorStore.shared.load()
         drainTimer?.cancel()
         drainTimer = nil
         housekeepingTimer?.cancel()
@@ -2101,8 +2131,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 sysChunk = nil
             }
 
-            levelMeter.note(micChunk)
             let dMic = gateMic.analyzeDSP(micChunk)
+            levelMeter.note(micChunk, voice: gateMic.voice, noiseRMS: gateMic.noiseRMS)
             let dSys = sysChunk.map { gateSys.analyzeDSP($0) }
             processChunkLocked(
                 micChunk: micChunk, sysChunk: sysChunk,
@@ -3636,7 +3666,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
         if plan.extractOpenLoops, !vaulted {
-            let updatedLoops = AmbientOpenLoopStore.ingest(document: doc, youAliases: selfAliases, in: storage.loopsURL)
+            let updatedLoops = AmbientOpenLoopStore.ingestCommitments(
+                from: doc, youAliases: selfAliases, in: storage.loopsURL)
             let loopsCb = onOpenLoopsUpdated
             let docCb = onOpenLoopsDocumentIngested
             DispatchQueue.main.async {
@@ -4199,8 +4230,15 @@ final class AmbientLevelMeter: @unchecked Sendable {
         return rms.isFinite ? min(1, max(0, rms * 8)) : 0
     }
 
-    func note(_ chunk: [Float], at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let next = Self.level(of: chunk)
+    /// With `voice`, this person's ordinary speech reads near the middle however quiet it is.
+    func note(
+        _ chunk: [Float], voice: PersonalVoiceFloorTracker? = nil, noiseRMS: Float = 0,
+        at now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        var next = Self.level(of: chunk)
+        if let voice, next < 1 {
+            next = voice.meterLevel(rms: next / PersonalVoiceFloorTracker.meterScale, noiseRMS: noiseRMS)
+        }
         lock.lock()
         // Rises at once, falls gently, so a meter does not flicker between syllables.
         level = max(next, level * 0.7)

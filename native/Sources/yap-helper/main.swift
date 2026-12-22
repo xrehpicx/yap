@@ -566,6 +566,7 @@ case "meeting-preview":
                     if let sens = req.sensitivity, let parsed = SpeakerMatchSensitivity(rawValue: sens) {
                         cfg.sensitivity = parsed
                     }
+                    cfg.suppressMusic = Config.load().meetingMusicSuppression
                     // Load Nemotron3 `.fast` (.cpuOnly) + WeSpeaker (.cpuOnly) lazily on first init.
                     var nemotronModels: Nemotron3Models? = nil
                     nemotronModels = try? await Nemotron3Models.loadFromHuggingFace(
@@ -1047,6 +1048,20 @@ case "hook", "hooks":
 
 case "loops", "loop":
     LoopsCLI.run(Array(arguments.dropFirst()))
+
+case "send-time":
+    // send-time [--reset]: how long dictations take from start to send, as JSON.
+    let store = DictationSendLatencyStore()
+    if arguments.dropFirst().first == "--reset" {
+        do { try store.reset() } catch { fail("could not clear the send times: \(error)") }
+    } else if arguments.count > 1 {
+        fail("usage: send-time [--reset]")
+    }
+    let summary = try! JSONEncoder().encode(store.summary())
+    var output = try! JSONSerialization.jsonObject(with: summary) as! [String: Any]
+    // Privacy Mute is not in the config: only the running app knows of it.
+    output["offBecause"] = Config.reasonNotToTimeSends()
+    printJSON(output)
 
 case "login-item":
     let action = arguments.dropFirst().first ?? "status"

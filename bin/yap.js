@@ -126,6 +126,7 @@ Usage: yap <command>
                            (status | install [--agent <id>] [--force] | uninstall [--agent <id>])
   download [model]         Download a model ahead of time
   history [n]              Show the last n dictations (default 10)
+  send-time                Show how long you take from starting a dictation to sending it (--json, --reset)
   logs [-f]                Show the log
   run                      Run in the foreground (permissions then belong to your terminal)
 `
@@ -1003,6 +1004,30 @@ function history(args) {
   }
 }
 
+function sendTime(args) {
+  const unknown = args.find((arg) => !['--json', '--reset'].includes(arg))
+  if (unknown) die('usage: yap send-time [--json] [--reset]')
+  const reset = args.includes('--reset')
+  const summary = helperJSON(['send-time', ...(reset ? ['--reset'] : [])], { quiet: true })
+  if (args.includes('--json')) return console.log(JSON.stringify(summary, null, 2))
+  if (reset) return console.log('Send times cleared.')
+  if (summary.offBecause) console.log(`Not timing new dictations: ${summary.offBecause}.`)
+  if (!summary.allTime.sampleCount) return console.log('No sent dictations timed yet.')
+  const seconds = (value) => `${value.toFixed(1)} s`
+  for (const [label, key] of [['Today', 'today'], ['Last 7 days', 'last7Days'], ['Last 30 days', 'last30Days'], ['All (90 days)', 'allTime']]) {
+    const stats = summary[key]
+    if (!stats.sampleCount) {
+      console.log(`${label.padEnd(14)} nothing sent`)
+      continue
+    }
+    console.log(
+      `${label.padEnd(14)} average ${seconds(stats.averageStartToSendSeconds)} · median ${seconds(stats.medianStartToSendSeconds)} · p90 ${seconds(stats.p90StartToSendSeconds)}` +
+        ` · speaking and delivery ${seconds(stats.averageDeliverySeconds)} · review ${seconds(stats.averageReviewToSendSeconds)}` +
+        ` · ${Math.round(stats.uneditedSendRate * 100)}% unedited · ${stats.sampleCount} sent`,
+    )
+  }
+}
+
 function logs(args) {
   if (!existsSync(logPath)) return console.log('No log yet.')
   spawn('tail', ['-n', '50', ...(args.includes('-f') ? ['-f'] : []), logPath], { stdio: 'inherit' })
@@ -1216,6 +1241,9 @@ switch (command) {
     break
   case 'history':
     history(args)
+    break
+  case 'send-time':
+    sendTime(args)
     break
   case 'logs':
     logs(args)

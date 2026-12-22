@@ -282,6 +282,8 @@ enum VibeAnalytics {
         /// Full unadjusted meeting-audio profiles keyed by `SpeakerVibe.id` for every named circle speaker.
         var speakerProfiles: [String: SpeakerProfile] = [:]
         var trends = Trends()
+        /// How long your dictations take from start to send. Filled in by whoever loads the report.
+        var sendLatency = DictationSendLatencySummary()
 
         var isPersonProfile: Bool { subjectName != nil }
 

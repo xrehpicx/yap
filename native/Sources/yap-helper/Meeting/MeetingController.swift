@@ -809,6 +809,7 @@ final class MeetingController: @unchecked Sendable {
         guard !isRecording else {
             throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
         }
+        recorder.isAutoMicSwitchEnabled = Config.load().meetingAutoMicSwitch
         let started = try recorder.start(
             title: title,
             captureMode: captureMode,
@@ -870,6 +871,7 @@ final class MeetingController: @unchecked Sendable {
             throw NSError(domain: "Yap", code: 15, userInfo: [NSLocalizedDescriptionKey: "Wait for this meeting to finish finalizing before resuming."])
         }
 
+        recorder.isAutoMicSwitchEnabled = Config.load().meetingAutoMicSwitch
         let resumed = try recorder.resume(
             sessionDirectory: sessionDirectory,
             captureModeOverride: captureModeOverride,

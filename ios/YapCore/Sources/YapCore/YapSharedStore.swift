@@ -108,6 +108,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardRequest = "yap.shared.keyboardRequest.v1"
         case syncState = "yap.shared.syncState.v1"
         case bookmarks = "yap.shared.bookmarks.v1"
+        case timelineGaps = "yap.shared.timelineGaps.v1"
         case keyboardSetup = "yap.shared.keyboardSetup.v1"
         case learnedCorrections = "yap.shared.learnedCorrections.v1"
         case vibes = "yap.shared.vibes.v1"
@@ -321,6 +322,41 @@ public final class YapSharedStore: @unchecked Sendable {
         var settings = YapSettings()
         settings.privacyLockEnabled = !isNewInstall
         return settings
+    }
+
+    /// Whether the saved settings say, in so many words, that Privacy Lock is off.
+    ///
+    /// `loadSettings()` answers with the defaults when nothing can be read, and those have the
+    /// lock off. For what must not be written down while it is on, that is not good enough:
+    /// here every copy there is has to be readable and has to say so, and one has to exist. One
+    /// that has the same key twice does not count as saying anything.
+    public func isPrivacyLockConfirmedOff() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // The two are the same bytes unless one of them could not be written: read once then.
+        var copies: Set<Data> = []
+        let url = fileURL(for: .settings)
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard let data = try? Data(contentsOf: url) else { return false }
+            copies.insert(data)
+        } else if errno != ENOENT {
+            return false
+        }
+        if let mirrored = defaults.object(forKey: Key.settings.rawValue) {
+            guard let data = mirrored as? Data else { return false }
+            copies.insert(data)
+        }
+        return !copies.isEmpty && copies.allSatisfy { data in
+            YapStrictJSON.hasOneReading(data)
+                && (try? decoder.decode(YapSettings.self, from: data)) != nil
+                && (try? decoder.decode(SavedPrivacyLock.self, from: data))?.privacyLockEnabled == false
+        }
+    }
+
+    /// `YapSettings` takes a lock that is not in the file for one that is off. This does not.
+    private struct SavedPrivacyLock: Decodable {
+        let privacyLockEnabled: Bool
     }
 
     public func saveSettings(_ settings: YapSettings) {
@@ -835,6 +871,49 @@ public final class YapSharedStore: @unchecked Sendable {
     public func clearBookmarks() {
         lock.lock()
         removeUnlocked(for: .bookmarks)
+        lock.unlock()
+    }
+
+    // MARK: - Timeline Gaps
+
+    public static let timelineGapLimit = 200
+
+    /// When nothing was recorded, and why. Oldest first, like turns, and without the ones
+    /// too short to show: what is stored can end with some that may still grow.
+    public func loadTimelineGaps() -> [YapTimelineGapSpan] {
+        YapTimelineGapSpan.coalesced(load([YapTimelineGapSpan].self, for: .timelineGaps) ?? [])
+    }
+
+    /// Adds a gap that is over. One too short to show is kept until the next one, which may
+    /// carry on from it (`YapTimelineGapSpan.kept`). Returns the gaps to show now.
+    @discardableResult
+    public func appendTimelineGap(_ gap: YapTimelineGapSpan) -> [YapTimelineGapSpan] {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
+        let gaps = Array(YapTimelineGapSpan.kept(stored, adding: gap).suffix(Self.timelineGapLimit))
+        if gaps != stored {
+            saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
+        }
+        return YapTimelineGapSpan.coalesced(gaps)
+    }
+
+    /// Removes the gaps of a meeting that was deleted. Returns the ones that are left.
+    @discardableResult
+    public func deleteTimelineGaps(sessionId: UUID) -> [YapTimelineGapSpan] {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
+        let gaps = stored.filter { $0.sessionId != sessionId }
+        if gaps != stored {
+            saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
+        }
+        return YapTimelineGapSpan.coalesced(gaps)
+    }
+
+    public func clearTimelineGaps() {
+        lock.lock()
+        removeUnlocked(for: .timelineGaps)
         lock.unlock()
     }
 

@@ -280,6 +280,27 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
     }
 }
 
+/// A line of the timeline: something from the day, or a stretch in which nothing was
+/// recorded that says why. Only the rail has the second kind. A day's counts, its scrubber
+/// and the search are about what was kept.
+public enum YapAmbientTimelineRow: Identifiable, Equatable, Sendable {
+    case item(YapAmbientTimelineItem)
+    case gap(YapTimelineGapSpan)
+
+    /// An item's own id, so that scrolling to an item finds its row.
+    public var id: String {
+        switch self {
+        case .item(let item): return item.id
+        case .gap(let gap): return "gap-" + gap.id.uuidString
+        }
+    }
+
+    public var isGap: Bool {
+        if case .gap = self { return true }
+        return false
+    }
+}
+
 // MARK: - Building It
 
 public enum YapAmbientTimeline {
@@ -459,6 +480,88 @@ public enum YapAmbientTimeline {
                 if case .visual = item { return true }
                 return false
             }
+        }
+    }
+
+    /// The gaps of each day, by the day they began on, like everything else here.
+    ///
+    /// None at all under Privacy Lock: when somebody was on a call is theirs to know. This is
+    /// the only way gaps get to the Ambient tab, so nothing there has to ask again.
+    public static func gapsByDay(
+        _ gaps: [YapTimelineGapSpan],
+        isPrivacyLocked: Bool,
+        calendar: Calendar = .current
+    ) -> [String: [YapTimelineGapSpan]] {
+        guard !isPrivacyLocked else { return [:] }
+        return Dictionary(grouping: gaps) { YapVibesDates.dayKey(for: $0.startDate, calendar: calendar) }
+    }
+
+    /// The rail of one day: its items as the filter shows them, newest first, and with
+    /// nothing filtered away its gaps between them, where they began.
+    ///
+    /// A quiet row says nothing was saved. Where gaps already say why, and leave less than
+    /// `quietGap` of it unexplained, it would only say the same silence twice, and is left out.
+    ///
+    /// Not for a page being drawn: `YapAmbientTimelineSnapshot` has the rows ready. The gaps are
+    /// put in order once, and from there both lists are walked once from the top.
+    public static func rows(
+        _ items: [YapAmbientTimelineItem],
+        gaps: [YapTimelineGapSpan],
+        filter: YapAmbientFilter = .all
+    ) -> [YapAmbientTimelineRow] {
+        let shown = filtered(items, by: filter)
+        guard filter == .all, !gaps.isEmpty else { return shown.map(YapAmbientTimelineRow.item) }
+
+        var rows: [YapAmbientTimelineRow] = []
+        rows.reserveCapacity(shown.count + gaps.count)
+        let newestFirst = gaps.sorted { $0.startDate > $1.startDate }
+        var gapIndex = 0
+        var explained = ExplainedTime(newestFirst: newestFirst)
+        for item in shown {
+            while gapIndex < newestFirst.count, newestFirst[gapIndex].startDate >= item.start {
+                rows.append(.gap(newestFirst[gapIndex]))
+                gapIndex += 1
+            }
+            if case .quiet(let quiet) = item {
+                let seconds = explained.seconds(in: quiet)
+                if seconds > 0, quiet.durationSeconds - seconds < quietGap { continue }
+            }
+            rows.append(.item(item))
+        }
+        rows.append(contentsOf: newestFirst[gapIndex...].map(YapAmbientTimelineRow.gap))
+        return rows
+    }
+
+    /// How much of each quiet stretch gaps account for. The stretches have to be asked about
+    /// newest first, as a day has them: no gap is then gone past twice.
+    private struct ExplainedTime {
+        /// Newest first. Gaps that overlap are one stretch here, so no second counts twice.
+        private var stretches: [(start: Date, end: Date)] = []
+        private var index = 0
+
+        init(newestFirst gaps: [YapTimelineGapSpan]) {
+            for gap in gaps {
+                // It began before all of these, and may reach over several of them.
+                var end = gap.endDate
+                while let last = stretches.last, last.start <= end {
+                    end = max(end, last.end)
+                    stretches.removeLast()
+                }
+                stretches.append((gap.startDate, end))
+            }
+        }
+
+        mutating func seconds(in quiet: YapAmbientQuietGap) -> TimeInterval {
+            while index < stretches.count, stretches[index].start >= quiet.end { index += 1 }
+            var sum: TimeInterval = 0
+            while index < stretches.count, stretches[index].end > quiet.start {
+                let (start, end) = stretches[index]
+                sum += min(end, quiet.end).timeIntervalSince(max(start, quiet.start))
+                // One that began before this stretch may account for the one before it as well.
+                guard start >= quiet.start else { break }
+                index += 1
+            }
+            return sum
         }
     }
 

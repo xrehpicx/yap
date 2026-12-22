@@ -261,6 +261,8 @@ final class HotkeyMonitor {
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
     var onReturnPassedThrough: (() -> Void)?
+    /// Every key that goes on to the app in front, Yap's own included. Called inside the event tap.
+    var onKeyPassedThrough: ((DictationSendKeyPress) -> Void)?
     /// Called when `meetingSpec` is pressed to start or stop a meeting recording.
     var onMeetingToggle: (() -> Void)?
     /// Called when `readClipboardSpec` is pressed to read the clipboard or stop narration.
@@ -535,10 +537,13 @@ final class HotkeyMonitor {
     /// Returns true when the event should be swallowed. Internal so tests can drive it.
     func handle(type: CGEventType, event: CGEvent) -> Bool {
         let swallowed = handleHotkey(type: type, event: event)
-        if !swallowed, type == .keyDown,
-           event.getIntegerValueField(.eventSourceUserData) != Self.syntheticEventTag {
+        if !swallowed, type == .keyDown {
             let code = event.getIntegerValueField(.keyboardEventKeycode)
-            if code == 36 || code == 76 { onReturnPassedThrough?() }
+            let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag
+            if !isSynthetic, code == 36 || code == 76 { onReturnPassedThrough?() }
+            onKeyPassedThrough?(DictationSendKeyPress(
+                keyCode: Int(code), flags: event.flags,
+                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, isSynthetic: isSynthetic))
         }
         return swallowed
     }

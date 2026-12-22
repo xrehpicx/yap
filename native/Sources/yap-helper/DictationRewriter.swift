@@ -32,6 +32,12 @@ enum DictationStyle: String, Sendable, Equatable {
 
     private static let technicalApps: Set<String> = [
         "com.t3tools.t3code",
+        "com.openai.codex",
+        "com.vscodium",
+        "com.sublimetext.4",
+        "com.panic.Nova",
+        "co.zeit.hyper",
+        "dev.warp.Warp-Preview",
         "com.todesktop.230313mzl4w4u92", // Cursor
         "com.microsoft.VSCode",
         "com.microsoft.VSCodeInsiders",
@@ -54,7 +60,10 @@ enum DictationStyle: String, Sendable, Equatable {
 
     static func forApp(bundleIdentifier: String?) -> DictationStyle {
         guard let id = bundleIdentifier, !id.isEmpty else { return .standard }
-        if technicalApps.contains(id) { return .technical }
+        // T3 Code's preview builds and every JetBrains IDE have identifiers of their own.
+        if technicalApps.contains(id) || id.hasPrefix("com.t3tools.") || id.hasPrefix("com.jetbrains.") {
+            return .technical
+        }
         if emailApps.contains(id) { return .email }
         if chatApps.contains(id) { return .chat }
         return .standard
@@ -196,6 +205,26 @@ enum DictationRewriter {
         draftHint: String? = nil,
         logsRejectedWords: Bool = true
     ) async -> String {
+        await polishIfAnswered(
+            text, style: style, formattingRaw: formattingRaw, hints: hints, timeoutSeconds: timeoutSeconds,
+            priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint,
+            logsRejectedWords: logsRejectedWords) ?? text
+    }
+
+    /// `polish`, except that nil says the engine never answered (not warm yet, timed out, or
+    /// cancelled). A caller that keeps results must not keep that as the finished text.
+    static func polishIfAnswered(
+        _ text: String,
+        style: DictationStyle = .standard,
+        formattingRaw: Bool = false,
+        hints: [(heard: String, intended: String)] = [],
+        timeoutSeconds: Double = 3.0,
+        priority: String? = nil,
+        requestGroup: String? = nil,
+        requestSeq: Int? = nil,
+        draftHint: String? = nil,
+        logsRejectedWords: Bool = true
+    ) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, shouldPolish(trimmed, formattingRaw: formattingRaw) else { return text }
         let inputWords = extractWords(trimmed)
@@ -204,7 +233,7 @@ enum DictationRewriter {
         // If not already warm, kick off background warm-up and return baseline formatted text immediately.
         guard await SpeechRewriter.shared.isRunning else {
             await SpeechRewriter.shared.warmUpInBackground()
-            return text
+            return nil
         }
 
         let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
@@ -228,10 +257,12 @@ enum DictationRewriter {
             messages: messages, maxTokens: maxTokens, temperature: 0.0, timeoutSeconds: timeoutSeconds,
             priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint)
         else {
-            return text
+            return nil
         }
 
-        let outcome = guarded(response: rawResponse, for: text, formattingRaw: formattingRaw, hints: usableHints)
+        let outcome = guarded(
+            response: rawResponse, for: text, formattingRaw: formattingRaw, hints: usableHints,
+            literal: style == .technical)
         if case .reject(let reason) = outcome.verdict {
             Log.info("dictation rewriter: rejected edit (\(logsRejectedWords ? reason : rejectionCode(reason))); keeping baseline text")
         }
@@ -242,11 +273,14 @@ enum DictationRewriter {
     /// `validate`, and otherwise `text` exactly as it was given.
     static func guarded(
         response: String, for text: String, formattingRaw: Bool = false,
-        hints: [(heard: String, intended: String)] = []
+        hints: [(heard: String, intended: String)] = [], literal: Bool = false
     ) -> (text: String, verdict: Verdict) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleaned = Formatter.keepingOpenEnd(stripDelimiters(response, original: trimmed), of: trimmed)
-        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: hints)
+        var verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: hints)
+        if literal, verdict == .accept, let broken = LiteralCodeGuard.violation(input: trimmed, output: cleaned) {
+            verdict = .reject(broken)
+        }
         return (verdict == .accept ? cleaned : text, verdict)
     }
 

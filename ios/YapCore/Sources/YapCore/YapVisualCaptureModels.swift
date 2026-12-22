@@ -2001,7 +2001,7 @@ public struct YapVisualMediaClient: Sendable {
 
     #if canImport(Network)
     public init(timeout: TimeInterval = 20) {
-        self.init(transport: YapNetworkTransport(), timeout: timeout)
+        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
     }
     #endif
 
