@@ -55,6 +55,7 @@ struct YapThinClientStreamHandle {
 final class YapMacComputeClient: @unchecked Sendable {
     private let api: YapMacComputeAPI
     private let offloader: YapComputeOffloader
+    private let titles: YapMeetingTitleOffloader
 
     /// Where each Mac answered last, or that it did not (`nil` endpoint), and when.
     private struct Known {
@@ -77,6 +78,7 @@ final class YapMacComputeClient: @unchecked Sendable {
         let api = YapMacComputeAPI(transport: transport)
         self.api = api
         self.offloader = YapComputeOffloader(api: api)
+        self.titles = YapMeetingTitleOffloader(api: api)
     }
 
     // MARK: - Checking a Mac
@@ -211,6 +213,44 @@ final class YapMacComputeClient: @unchecked Sendable {
         // an address, a name, or anything that was said.
         yapLog(.sync, "compute.offload", report.logFields)
         return report
+    }
+
+    // MARK: - Naming a Meeting
+
+    /// Asks the Macs of a route, in order, for a title for a meeting. Returns what the first
+    /// one to answer said, or `nil`: this iPhone then names it itself.
+    ///
+    /// - Parameters:
+    ///   - transcript: `YapMeetingTitle.excerpt` of the meeting.
+    ///   - maySend: asked right before the transcript goes out: never with Privacy Lock on.
+    func meetingTitle(
+        transcript: String,
+        route: YapComputeRoute,
+        maySend: @escaping @Sendable () async -> Bool
+    ) async -> String? {
+        guard route.usesMac else { return nil }
+        let routes = knownRoutes()
+        let report = await titles.run(
+            route: route,
+            transcript: transcript,
+            knownEndpoints: routes.endpoints,
+            unreachable: routes.unreachable,
+            maySend: maySend
+        )
+        for (macID, endpoint) in report.reachedEndpoints {
+            remember(macID, endpoint: endpoint)
+        }
+        for attempt in report.attempts where attempt.failure == .unreachable {
+            // One that was only remembered as out of reach is not remembered for longer.
+            if !routes.unreachable.contains(attempt.macID) { remember(attempt.macID, endpoint: nil) }
+        }
+        // Never the title, or anything it was made from.
+        yapLog(.sync, "compute.meeting_title", [
+            "transport": report.transport?.rawValue,
+            "result": report.logResult,
+            "ms": report.ms
+        ])
+        return report.title
     }
 
     // MARK: - Audio

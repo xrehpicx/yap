@@ -12,6 +12,9 @@ import Foundation
 // time is cut to what is left of it, and when it has passed the request in flight is
 // cancelled and this iPhone takes over, however many Macs had not been asked yet.
 //
+// A meeting's title is asked for the same way, with an excerpt of its transcript in place of
+// audio (`YapMeetingTitleOffloader`). That one is never sent while Privacy Lock is on.
+//
 // What is sent is the dictation's audio, and it goes only to a Mac the user paired, over
 // their own network. Privacy Lock has no part in it: that hides transcripts and summaries
 // on screen. The one thing that keeps audio on this iPhone is This iPhone Only, with which
@@ -147,6 +150,13 @@ public enum YapComputeTiming {
     /// not connect, take the audio and answer in the time.
     public static let minimumAttempt: TimeInterval = 0.8
 
+    /// Everything spent on paired Macs for one meeting's title. Nobody is waiting for it, and
+    /// a Mac may have to load its language model first; but it is made as the meeting is
+    /// saved, and of the half minute iOS gives Yap for that, some is left for this iPhone.
+    public static let meetingTitleDeadline: TimeInterval = 18.0
+    /// How long finding a Mac may take for a title.
+    public static let meetingTitleReachTimeout: TimeInterval = 2.5
+
     /// How long the paired Macs get between them for one dictation.
     public static func deadline(inBackground: Bool) -> TimeInterval {
         inBackground ? backgroundDeadline : foregroundDeadline
@@ -198,6 +208,15 @@ public struct YapMacComputeAPI: Sendable {
         YapHTTPRequest(
             method: "POST",
             path: "/v1/compute/polish",
+            headers: ["Authorization": "Bearer \(token)"],
+            body: try JSONEncoder().encode(body)
+        )
+    }
+
+    public static func meetingTitleRequest(token: String, body: YapComputeMeetingTitleRequest) throws -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "POST",
+            path: "/v1/compute/meeting-title",
             headers: ["Authorization": "Bearer \(token)"],
             body: try JSONEncoder().encode(body)
         )
@@ -314,6 +333,20 @@ public struct YapMacComputeAPI: Sendable {
             return .failure(.badResponse)
         }
         return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputePolishResponse.self)
+    }
+
+    /// `POST /v1/compute/meeting-title`: a transcript in, the Mac's language model's title out.
+    public func meetingTitle(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        request: YapComputeMeetingTitleRequest,
+        timeout: TimeInterval,
+        connectTimeout: TimeInterval = YapComputeTiming.connectTimeout
+    ) async -> Result<YapComputeMeetingTitleResponse, YapComputeFailure> {
+        guard let http = try? Self.meetingTitleRequest(token: token, body: request) else {
+            return .failure(.badResponse)
+        }
+        return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeMeetingTitleResponse.self)
     }
 
     /// Asks every address at once whether the Mac is there (`GET /v1/ping`) and returns the

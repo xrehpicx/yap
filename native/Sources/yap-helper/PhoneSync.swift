@@ -35,10 +35,18 @@ enum PhoneSyncProtocol {
     static let maxComputeAudioSeconds: TimeInterval = 10 * 60
     /// The most text `POST /v1/compute/polish` takes, in UTF-8 bytes.
     static let maxComputeTextBytes = 100 * 1024
+    /// The most transcript `POST /v1/compute/meeting-title` takes, in UTF-8 bytes. An iPhone sends
+    /// an excerpt of about 3,200 characters.
+    static let maxMeetingTitleTextBytes = 32 * 1024
+    /// The most that request may send in all.
+    static let maxMeetingTitleBodyBytes = 128 * 1024
     /// How long a compute request waits for this Mac to stop dictating before it hears `busy`.
     static let computeBusyWait: TimeInterval = 0.5
     /// How long a compute request waits for the local LLM to warm up.
     static let computePolishWait: TimeInterval = 4
+    /// The same for a meeting's title. Nobody is watching for it, and a wait too short for a cold
+    /// start would end with the LLM let go of before it ever answered.
+    static let computeTitleWait: TimeInterval = 12
     /// How many requests with a body over `maxBodyBytes` the server holds at once, from the
     /// first byte of the body to the end of the answer. With one, everything iPhones have
     /// sent this Mac is never more than a single `maxComputeBodyBytes` and a few small bodies.
@@ -2177,6 +2185,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             return await computePolish(request)
+        case PhoneSyncComputeRoute.meetingTitle:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await computeMeetingTitle(request)
         case PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {
@@ -2524,6 +2538,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case PhoneSyncMedia.path: larger = PhoneSyncMedia.maxBodyBytes
         case PhoneSyncComputeRoute.streamChunk:
             return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
+        case PhoneSyncComputeRoute.meetingTitle: return PhoneSyncProtocol.maxMeetingTitleBodyBytes
         // Resource samples are small. Nobody gets more than half a megabyte for them.
         case PhoneSyncTelemetry.path:
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
@@ -2561,7 +2576,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         switch path {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
-             PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
+             PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection:
             return true
         default:
@@ -2875,6 +2890,53 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case .failed(let error):
             Log.info("phone sync: compute polish failed (\(type(of: error)))")
             return .computeError(500, "Polish failed on this Mac", code: "failed")
+        }
+    }
+
+    /// Names a meeting an iPhone recorded, from its transcript, with this Mac's own title
+    /// generator. Nothing of it is kept, and the log hears how long it was, never what it said or
+    /// what it was called.
+    private func computeMeetingTitle(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
+        let started = Date()
+        guard await MainActor.run(body: { host.readConfig().phoneSyncComputeEnabled }) else {
+            return Self.computeDisabled
+        }
+        guard request.body.count <= PhoneSyncProtocol.maxMeetingTitleBodyBytes else {
+            return .computeError(413, "Request body is larger than 128 KB", code: "too_large")
+        }
+        guard let body = try? JSONDecoder().decode(PhoneSyncMeetingTitleRequest.self, from: request.body) else {
+            return .computeError(400, "Invalid JSON body", code: "invalid_request")
+        }
+        guard body.transcript.utf8.count <= PhoneSyncProtocol.maxMeetingTitleTextBytes else {
+            return .computeError(400, "Transcript is longer than 32 KB", code: "text_too_long")
+        }
+        guard body.transcript.contains(where: { !$0.isWhitespace }) else {
+            return .computeError(400, "Transcript is empty", code: "empty_text")
+        }
+        guard let id = await admitCompute(.meetingTitle) else {
+            Log.info("phone sync: compute meeting title declined (busy)")
+            return Self.computeBusy
+        }
+
+        let compute = host.compute
+        let job = PhoneSyncMeetingTitleJob(transcript: body.transcript)
+        switch await runCompute(id, { _ in try await compute.meetingTitle(job) }) {
+        case .finished(let output):
+            let ms = PhoneSyncComputePipeline.milliseconds(since: started)
+            // Whatever made it, only a title that passes this Mac's own checks goes out.
+            let title = output.title.flatMap(MeetingTitleGenerator.sanitizeTitle)
+            Log.info(PhoneSyncComputePipeline.meetingTitleLogLine(
+                words: PhoneSyncText.wordCount(body.transcript), ms: ms, titled: title != nil))
+            return .json(200, PhoneSyncMeetingTitleResponse(
+                title: title, macName: macName, llmModel: output.llmModel, ms: ms))
+        case .interrupted:
+            Log.info("phone sync: compute meeting title \(Self.interruption())")
+            return Self.computeBusy
+        case .failed(PhoneSyncComputeFailure.unavailable):
+            return .computeError(503, "No language model is ready on this Mac", code: "unavailable")
+        case .failed(let error):
+            Log.info("phone sync: compute meeting title failed (\(type(of: error)))")
+            return .computeError(500, "Titling failed on this Mac", code: "failed")
         }
     }
 

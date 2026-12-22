@@ -519,7 +519,8 @@ struct YapVisualMomentDetailView: View {
     private func footer(for moment: YapVisualMoment) -> String {
         var parts = [moment.capturedAt.formatted(date: .abbreviated, time: .shortened)]
         if let meetingId = moment.meetingId {
-            let title = (model.meetings.first { $0.id == meetingId } ?? model.activeMeeting.flatMap { $0.id == meetingId ? $0 : nil })?.title
+            let meetings = model.meetings.hidingGeneratedTitles(model.settings.privacyLockEnabled)
+            let title = (meetings.first { $0.id == meetingId } ?? model.activeMeeting.flatMap { $0.id == meetingId ? $0 : nil })?.title
             parts.append(title.map { $0.isEmpty ? "Meeting" : $0 } ?? "Meeting")
         }
         if let video = moment.video {

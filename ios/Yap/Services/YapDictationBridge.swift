@@ -375,6 +375,14 @@ final class YapAppModel: ObservableObject {
     /// like, and which speaker that makes it. In memory only, and thrown away the moment
     /// the meeting is saved or deleted.
     private var speakerSessions: [UUID: YapMeetingSpeakerSession] = [:]
+    /// The meetings a title is being worked out for.
+    @Published private(set) var namingMeetingIDs: Set<UUID> = []
+    /// Meetings Yap has tried to name by itself since it was opened. Once each.
+    private var nameAttempts: Set<UUID> = []
+    /// The work on those titles, to be called off when somebody types one.
+    private var namingTasks: [UUID: Task<Bool, Never>] = [:]
+    /// The requests to a paired Mac for a title, to be called off when Privacy Lock comes on.
+    private var macTitleRequests: [UUID: Task<String?, Never>] = [:]
     #if targetEnvironment(simulator)
     private var simulatedMeetingTicks = 0
     #endif
@@ -2482,11 +2490,10 @@ final class YapAppModel: ObservableObject {
             return false
         }
         yapLog(.app, "meeting.toggle", ["on": true])
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
         let now = Date()
         let meeting = YapMeetingSession(
-            title: "Meeting · \(formatter.string(from: now))",
+            // Until it is over and named after what was said (`nameMeeting`).
+            title: YapMeetingTitle.placeholder(for: now),
             startedAt: now,
             isActive: true,
             participants: ["You", "Maya", "Alex"]
@@ -2645,6 +2652,7 @@ final class YapAppModel: ObservableObject {
             "drained": drained
         ])
         finalizeSession(named: "Meeting", startedAt: meeting.startedAt)
+        nameMeeting(meeting.id)
         // A dictation's own activity, if one is up, is not interrupted for this, and
         // neither is a newer meeting's.
         if announces, presentsResult, islandDictation == nil {
@@ -2900,11 +2908,13 @@ final class YapAppModel: ObservableObject {
         #endif
     }
 
-    /// Gives the meeting being recorded another title, here and on its Live Activity.
+    /// Gives the meeting being recorded the title somebody typed, here and on its Live
+    /// Activity. The one it already has counts too: from then on it is theirs.
     func renameActiveMeeting(_ title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var meeting = activeMeeting, meeting.title != trimmed else { return }
-        meeting.title = trimmed
+        guard !trimmed.isEmpty, var meeting = activeMeeting else { return }
+        meeting.rename(to: trimmed)
+        stopNamingMeeting(meeting.id)
         activeMeeting = meeting
         if let index = meetings.firstIndex(where: { $0.id == meeting.id }) {
             meetings[index] = meeting
@@ -2980,6 +2990,144 @@ final class YapAppModel: ObservableObject {
         }
         meetingAnnotations = store.renameMeeting(id: id, to: title)
         meetings = store.loadMeetings()
+        if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
+           !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            stopNamingMeeting(uuid)
+        }
+    }
+
+    // MARK: - Naming a Meeting
+
+    /// Somebody typed a title: the one being worked out is not wanted any more. Should it be
+    /// ready all the same, the rename has made it one for an older version of the meeting.
+    private func stopNamingMeeting(_ id: UUID) {
+        namingTasks[id]?.cancel()
+        macTitleRequests[id]?.cancel()
+    }
+
+    /// Whether a meeting still has the title Yap gave it when it started, and enough was said
+    /// in it for a better one. Never one that is being recorded.
+    func canNameMeeting(id: String) -> Bool {
+        YapMeetingLibrary.sessionID(fromLocalID: id).flatMap { turnsToName($0, isAsked: true) } != nil
+    }
+
+    func isNamingMeeting(id: String) -> Bool {
+        YapMeetingLibrary.sessionID(fromLocalID: id).map(namingMeetingIDs.contains) ?? false
+    }
+
+    /// "Generate Title" on a meeting's page. Returns whether the meeting has one now.
+    func generateMeetingTitle(id: String) async -> Bool {
+        guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id) else { return false }
+        return await nameMeeting(uuid, isAsked: true)?.value ?? false
+    }
+
+    /// A meeting's page was opened: if it was never named, it is now. Not while Privacy Lock
+    /// is on, when there is no Mac to ask and nothing of the meeting on the page.
+    func nameMeetingIfNeeded(id: String) {
+        guard !settings.privacyLockEnabled, let uuid = YapMeetingLibrary.sessionID(fromLocalID: id) else { return }
+        nameMeeting(uuid)
+    }
+
+    /// How far back, and how many at once, the Meetings tab names meetings that were not.
+    private static let recentMeetingAge: TimeInterval = 14 * 24 * 60 * 60
+    private static let recentMeetingCount = 10
+
+    /// The Meetings tab was opened: names the recent meetings that were recorded before Yap
+    /// named them, or while it could not, one after another.
+    func nameRecentMeetings() async {
+        guard !settings.privacyLockEnabled, activeMeeting == nil else { return }
+        let since = Date().addingTimeInterval(-Self.recentMeetingAge)
+        let waiting = meetings
+            .filter { $0.startedAt > since && !nameAttempts.contains($0.id) && turnsToName($0.id) != nil }
+            .prefix(Self.recentMeetingCount)
+            .map(\.id)
+        for id in waiting {
+            guard !settings.privacyLockEnabled, activeMeeting == nil, !isDictating, !Task.isCancelled else { return }
+            _ = await nameMeeting(id)?.value
+        }
+    }
+
+    /// What was said in a meeting that is waiting for a title, or `nil` when it is not.
+    private func turnsToName(_ id: UUID, isAsked: Bool = false) -> [YapTranscriptTurn]? {
+        guard activeMeeting?.id != id, finishingMeeting?.id != id, let meeting = meetings.first(where: { $0.id == id }),
+              YapMeetingTitle.awaitsTitle(meeting, isAsked: isAsked) else { return nil }
+        let said = turns.filter { $0.sessionId == id }.sorted { $0.timestamp < $1.timestamp }
+        return YapMeetingTitle.hasEnoughToName(said) ? said : nil
+    }
+
+    /// Works out a title for a meeting and gives it to it, if it still has none by then. The
+    /// work is done under a background task: a meeting is often stopped by locking the iPhone.
+    ///
+    /// - Parameter isAsked: somebody asked for it. Otherwise it is tried once.
+    @discardableResult
+    private func nameMeeting(_ id: UUID, isAsked: Bool = false) -> Task<Bool, Never>? {
+        guard !namingMeetingIDs.contains(id), isAsked || !nameAttempts.contains(id),
+              let said = turnsToName(id, isAsked: isAsked),
+              let version = meetings.first(where: { $0.id == id })?.titleVersion else { return nil }
+        nameAttempts.insert(id)
+        namingMeetingIDs.insert(id)
+        let background = YapBackgroundHold(name: "Yap meeting title")
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.namingMeetingIDs.remove(id)
+                self?.namingTasks[id] = nil
+                background.end()
+            }
+            guard let self else { return false }
+            let found = await self.title(for: said, meeting: id)
+            // Renamed or deleted meanwhile: it stays as it is now. One that was renamed has a
+            // title, so nobody is told that none was found.
+            var all = self.meetings
+            if let now = all.first(where: { $0.id == id }), now.titleVersion != version { return true }
+            guard let (title, source) = found, self.activeMeeting?.id != id,
+                  YapMeetingTitle.apply(title, to: id, in: &all, replacing: version, isAsked: isAsked) else { return false }
+            self.meetings = all
+            self.store.saveMeetings(all)
+            YapWidgetReloader.shared.note(.sessionChanged)
+            // Where it came from and how long it is. Never the title: it says what was said.
+            yapLog(.app, "meeting.auto_title", ["source": source.rawValue, "chars": title.count])
+            return true
+        }
+        namingTasks[id] = task
+        return task
+    }
+
+    /// A paired Mac's title, then Apple Intelligence's, then one made of the meeting's own
+    /// words. With Privacy Lock on no Mac is asked: nothing that was said leaves this iPhone.
+    private func title(for said: [YapTranscriptTurn], meeting id: UUID) async -> (String, YapMeetingTitleSource)? {
+        // A long meeting is a lot of words, and not the main thread's to go through.
+        let excerpt = await Task.detached(priority: .utility) { YapMeetingTitle.excerpt(said) }.value
+        guard !Task.isCancelled else { return nil }
+        if let answer = await macTitle(for: excerpt, meeting: id), let title = await Self.accepted(answer, for: said) {
+            return (title, .mac)
+        }
+        guard !Task.isCancelled else { return nil }
+        if settings.smartRewriteEnabled,
+           let answer = await YapOnDeviceRewriter.title(for: YapMeetingTitle.modelRequest(excerpt: excerpt)),
+           let title = await Self.accepted(answer, for: said) {
+            return (title, .onDevice)
+        }
+        guard !Task.isCancelled else { return nil }
+        let own = await Task.detached(priority: .utility) { YapMeetingTitle.extractive(from: said) }.value
+        return own.map { ($0, .extractive) }
+    }
+
+    private static func accepted(_ answer: String, for said: [YapTranscriptTurn]) async -> String? {
+        await Task.detached(priority: .utility) { YapMeetingTitle.accepted(answer, for: said) }.value
+    }
+
+    private func macTitle(for excerpt: String, meeting id: UUID) async -> String? {
+        let route = sync.computeRoute
+        guard !settings.privacyLockEnabled, route.usesMac else { return nil }
+        let compute = sync.compute
+        let request = Task {
+            await compute.meetingTitle(transcript: excerpt, route: route) { [weak self] in
+                await self?.settings.privacyLockEnabled == false
+            }
+        }
+        macTitleRequests[id] = request
+        defer { macTitleRequests[id] = nil }
+        return await request.value
     }
 
     /// Saves a meeting's notes. The meeting being recorded keeps them as it goes.
@@ -4339,6 +4487,10 @@ final class YapAppModel: ObservableObject {
         }
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
+        // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
+        if settings.privacyLockEnabled {
+            macTitleRequests.values.forEach { $0.cancel() }
+        }
         // A meeting being played stops here, whichever page it is on, and none plays until
         // the lock is off.
         YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)

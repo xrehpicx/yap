@@ -3401,7 +3401,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let posts = [
             PhoneSyncRemoteRoute.action, PhoneSyncComputeRoute.streamCancel, PhoneSyncComputeRoute.streamChunk,
             PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
-            "/v1/sync", "/v1/logs", "/v1/paste", PhoneSyncMedia.path,
+            PhoneSyncComputeRoute.meetingTitle, "/v1/sync", "/v1/logs", "/v1/paste", PhoneSyncMedia.path,
         ]
         for path in posts {
             XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(path), path)

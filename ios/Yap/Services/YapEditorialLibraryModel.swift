@@ -64,13 +64,13 @@ final class YapEditorialLibraryModel: ObservableObject {
             .store(in: &subscriptions)
 
         Publishers.CombineLatest4(app.$turns, app.$bookmarks, YapVisualCaptureService.shared.$moments, app.$meetings)
-            .combineLatest(recording)
-            .sink { [weak self] sources, recording in
+            .combineLatest(recording, privacyLock)
+            .sink { [weak self] sources, recording, isLocked in
                 let next = YapAmbientTimeline.days(
                     turns: sources.0,
                     bookmarks: sources.1,
                     visualMoments: sources.2,
-                    sessions: sources.3,
+                    sessions: sources.3.hidingGeneratedTitles(isLocked),
                     recordingMeeting: recording
                 )
                 self?.updateAmbient { $0.update(days: next) }

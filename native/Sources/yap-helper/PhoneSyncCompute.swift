@@ -12,6 +12,8 @@ enum PhoneSyncComputeRoute {
     static let capabilities = "/v1/compute/capabilities"
     static let transcribe = "/v1/compute/transcribe"
     static let polish = "/v1/compute/polish"
+    /// A title for a meeting an iPhone recorded, from its transcript.
+    static let meetingTitle = "/v1/compute/meeting-title"
     /// One piece of audio from an iPhone that is using this Mac as its recognizer while it records.
     static let streamChunk = "/v1/compute/stream/chunk"
     static let streamFinish = "/v1/compute/stream/finish"
@@ -20,7 +22,7 @@ enum PhoneSyncComputeRoute {
     /// The endpoints that take the recognizer or the LLM: answered at a waiting caller's
     /// priority, given longer to answer, and stopped when their caller goes away.
     static func isWork(_ path: String) -> Bool {
-        path == transcribe || path == polish || path == streamChunk || path == streamFinish
+        path == transcribe || path == polish || path == meetingTitle || path == streamChunk || path == streamFinish
     }
 }
 
@@ -225,6 +227,30 @@ struct PhoneSyncPolishResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// `POST /v1/compute/meeting-title` body.
+struct PhoneSyncMeetingTitleRequest: Decodable, Equatable, Sendable {
+    /// One `Speaker: text` line per turn.
+    var transcript: String
+}
+
+/// `POST /v1/compute/meeting-title` reply.
+struct PhoneSyncMeetingTitleResponse: Codable, Equatable, Sendable {
+    /// Nil when the local LLM had no title worth using. The iPhone then makes its own.
+    var title: String?
+    var macName: String
+    var llmModel: String?
+    var ms: Int
+
+    /// Writes `title` and `llmModel` as `null` rather than leaving them out.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(title, forKey: .title)
+        try c.encode(macName, forKey: .macName)
+        try c.encode(llmModel, forKey: .llmModel)
+        try c.encode(ms, forKey: .ms)
+    }
+}
+
 /// What a compute endpoint says when it turns a request down. `code` is for the iPhone to act
 /// on (`busy` and `unavailable` mean try another Mac or work on the device), `error` to show.
 struct PhoneSyncComputeError: Codable, Equatable, Sendable {
@@ -293,6 +319,15 @@ struct PhoneSyncPolishOutput: Equatable, Sendable {
     var llmModel: String?
 }
 
+struct PhoneSyncMeetingTitleJob: Equatable, Sendable {
+    var transcript: String
+}
+
+struct PhoneSyncMeetingTitleOutput: Equatable, Sendable {
+    var title: String?
+    var llmModel: String?
+}
+
 /// Why this Mac could not do the work. Either way the iPhone falls back cleanly.
 enum PhoneSyncComputeFailure: Error, Equatable {
     /// A dictation on this Mac has the recognizer.
@@ -317,6 +352,10 @@ struct PhoneSyncComputeHost {
     var polish: (PhoneSyncPolishJob) async throws -> PhoneSyncPolishOutput = { job in
         PhoneSyncPolishOutput(text: job.text)
     }
+    /// Names an iPhone's meeting. Throws `PhoneSyncComputeFailure.unavailable` without a local LLM.
+    var meetingTitle: (PhoneSyncMeetingTitleJob) async throws -> PhoneSyncMeetingTitleOutput = { _ in
+        throw PhoneSyncComputeFailure.unavailable
+    }
     /// An iPhone has begun a dictation this Mac will polish when it ends: starts the local LLM
     /// if it is cold. Best effort. Nobody waits for it, and it gives way to a dictation here.
     var prewarmPolish: () async -> Void = {}
@@ -334,6 +373,7 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
     enum Kind: Hashable, Sendable {
         case transcribe
         case polish
+        case meetingTitle
         /// A Quick Catch-Up asked for from an iPhone: the recognizer for audio not yet
         /// transcribed, then the LLM.
         case recap
@@ -736,6 +776,11 @@ enum PhoneSyncComputePipeline {
         "phone sync: compute polish \(words) words in \(ms)ms (\(polished ? "polished" : "unchanged"))"
     }
 
+    /// The same for a meeting's title: whether there was one, never what it says.
+    static func meetingTitleLogLine(words: Int, ms: Int, titled: Bool) -> String {
+        "phone sync: compute meeting title \(words) words in \(ms)ms (\(titled ? "titled" : "no title"))"
+    }
+
     static func status(model: ModelID?, asrReady: Bool, localPolish: Bool) async -> PhoneSyncComputeStatus {
         let configured = SpeechRewriter.currentBackend
         let active = await SpeechRewriter.shared.activeBackend
@@ -859,6 +904,25 @@ enum PhoneSyncComputePipeline {
             await polish(piece, style: job.style)
         }
         return PhoneSyncPolishOutput(text: result.text, polished: result.changed, llmModel: await llmLabel())
+    }
+
+    /// `POST /v1/compute/meeting-title`: the title this Mac would give a meeting of its own, with
+    /// the same prompt and the same checks. Never downloads a model for it, and waits in the
+    /// LLM's queue behind everything this Mac asks for itself.
+    static func meetingTitle(
+        _ job: PhoneSyncMeetingTitleJob, keepServerWarm: Bool
+    ) async throws -> PhoneSyncMeetingTitleOutput {
+        guard MeetingTitleGenerator.isAvailable, SpeechRewriter.isModelCachedOnDisk else {
+            throw PhoneSyncComputeFailure.unavailable
+        }
+        guard let excerpt = MeetingTitleGenerator.buildContextExcerpt(transcript: job.transcript) else {
+            return PhoneSyncMeetingTitleOutput()
+        }
+        let title = await MeetingTitleGenerator.generate(
+            excerpt: excerpt, keepServerWarm: keepServerWarm, timeoutSeconds: 6,
+            maxWaitSeconds: PhoneSyncProtocol.computeTitleWait, allowDownload: false, priority: llmPriority)
+        try Task.checkCancellation()
+        return PhoneSyncMeetingTitleOutput(title: title, llmModel: await llmLabel())
     }
 
     /// Polishes text of any length: line by line, and a long line a few sentences at a time,
