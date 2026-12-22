@@ -28,6 +28,7 @@ struct PrivacySettingsView: View {
             exportSection
             clearSection
         }
+        .yapSettingsPage()
         .navigationTitle("Privacy & Data")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -42,7 +43,7 @@ struct PrivacySettingsView: View {
                 get: { model.settings.privacyLockEnabled },
                 set: { model.setPrivacyLockEnabled($0) }
             ))
-            .accessibilityIdentifier("settings_privacy_lock")
+            .yapSettingRow("settings_privacy_lock")
         } header: {
             Text("Privacy Lock")
         } footer: {
@@ -62,14 +63,14 @@ struct PrivacySettingsView: View {
     private var diagnosticsSection: some View {
         Section {
             Toggle("Sync Diagnostic Logs to Mac", isOn: model.settingBinding(\.syncDiagnosticLogsToMac))
-                .accessibilityIdentifier("privacy_sync_diagnostics")
+                .yapSettingRow("privacy_sync_diagnostics")
 
             ShareLink(item: YapDiagnosticLog.shared.fileURL) {
                 Label("Share Diagnostic Log", systemImage: "square.and.arrow.up")
             }
             // Nothing has been logged yet on a first launch.
             .disabled(!FileManager.default.fileExists(atPath: YapDiagnosticLog.shared.fileURL.path))
-            .accessibilityIdentifier("privacy_share_diagnostics")
+            .yapSettingRow("privacy_share_diagnostics")
         } header: {
             Text("Diagnostics")
         } footer: {
@@ -88,7 +89,7 @@ struct PrivacySettingsView: View {
                 Label("Export History & Transcripts", systemImage: "doc.text")
             }
             .disabled(isLocked || (model.history.isEmpty && model.turns.isEmpty))
-            .accessibilityIdentifier("privacy_export")
+            .yapSettingRow("privacy_export")
         } header: {
             Text("Your Data")
         } footer: {
@@ -106,7 +107,7 @@ struct PrivacySettingsView: View {
                 isConfirmingClearHistory = true
             }
             .disabled(model.history.isEmpty)
-            .accessibilityIdentifier("privacy_clear_history")
+            .yapSettingRow("privacy_clear_history")
             .confirmationDialog(
                 "Clear Dictation History?",
                 isPresented: $isConfirmingClearHistory,
@@ -125,7 +126,7 @@ struct PrivacySettingsView: View {
                 isConfirmingClearTimeline = true
             }
             .disabled(!hasTimeline)
-            .accessibilityIdentifier("privacy_clear_timeline")
+            .yapSettingRow("privacy_clear_timeline")
             .confirmationDialog(
                 "Clear Timeline?",
                 isPresented: $isConfirmingClearTimeline,

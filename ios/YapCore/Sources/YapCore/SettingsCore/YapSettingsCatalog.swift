@@ -4,11 +4,28 @@ import Foundation
 public enum YapSettingsCatalog {
     public typealias State = YapSettingsState
 
+    /// Every setting there is a place to save, shown or not.
     public static let registry = YapSettingsRegistry<State>(
         settings: lookAndFeel + sound + keyboard + keyboardFineTune + dictation
             + ambientAndMeetings + vibes + mac + privacyAndStorage,
-        destinations: destinations
+        destinations: pages + destinations,
+        sections: targets.compactMapValues(\.section)
     )
+
+    /// What Settings shows: search, the "N changed" labels and the rows are read from this one.
+    public static let shown = YapSettingsRegistry<State>(
+        settings: registry.settings.filter { !notReadByTheKeyboard.contains($0.id) },
+        destinations: registry.destinations,
+        sections: targets.compactMapValues(\.section)
+    )
+
+    /// Saved, but the keyboard does not read them yet, so a control for one would do nothing.
+    /// Take an ID out of here when the keyboard starts to read it, and give it a row and a target.
+    public static let notReadByTheKeyboard: Set<String> = [
+        "keyboard.feel", "keyboard.feel.haptic", "keyboard.feel.soundLevel", "keyboard.feel.keyPop",
+        "keyboard.autocorrect", "keyboard.autocorrect.aggressiveness",
+        "keyboard.glideSensitivity", "keyboard.trailWidth"
+    ]
 
     // MARK: - Look & Feel, Sound
 
@@ -46,7 +63,10 @@ public enum YapSettingsCatalog {
     private static let keyboard: [AnyYapSetting<State>] = [
         YapSetting(
             id: "keyboard.mode", title: "Keyboard Mode",
-            keywords: ["voice only", "native", "abc", "letters", "qwerty", "beta"],
+            keywords: [
+                "voice only", "native", "abc", "letters", "qwerty", "beta",
+                "top bar", "dictation", "microphone", "push to talk", "hands-free"
+            ],
             page: .keyboard, keyPath: \State.keyboard.defaultDeckMode
         ).erased(),
         YapSetting<State, String?>(
@@ -82,7 +102,38 @@ public enum YapSettingsCatalog {
             summary: { $0.keyboard.autoCorrection ? "\($0.autocorrectPreset.displayName) Autocorrect" : nil }
         ).erased(),
         toggle("keyboard.autoListen", "Auto-Listen on Keyboard Open", ["microphone", "voice bridge", "start"],
-               .keyboard, .primary, \.keyboard.autoListenOnKeyboardOpen)
+               .keyboard, .primary, \.keyboard.autoListenOnKeyboardOpen),
+        toggle("keyboard.blendDock", "Blend with Bottom Dock", ["background", "fade", "edge", "globe"],
+               .keyboard, .primary, \.keyboard.blendWithBottomDock),
+        YapSetting(
+            id: "keyboard.trailColor", title: "Swipe Trail Color",
+            keywords: ["glide", "slide to type", "colour", "ribbon"] + YapGlideTrailColor.presets.map(\.title),
+            page: .keyboard, keyPath: \State.keyboard.glideTrailColor
+        ).erased(),
+        YapSetting(
+            id: "keyboard.themeAppearance", title: "Theme Appearance", keywords: ["light", "dark", "auto"],
+            page: .keyboard, keyPath: \State.keyboard.themeAppearance
+        ).erased(),
+        toggle("keyboard.predictiveBar", "Predictive Text Bar", ["suggestions", "quicktype"],
+               .keyboard, .primary, \.keyboard.predictiveTextBar),
+        toggle("keyboard.glideTyping", "Slide to Type", ["glide", "swipe", "gesture"],
+               .keyboard, .primary, \.keyboard.glideTyping),
+        toggle("keyboard.clicks", "Keyboard Clicks", ["sound", "key click", "noise"],
+               .keyboard, .primary, \.keyboard.keyboardClicks),
+        toggle("keyboard.haptics", "Haptic Feedback", ["vibration", "buzz", "haptics", "taptic"],
+               .keyboard, .primary, \.keyboard.hapticFeedbackEnabled),
+        toggle("keyboard.haptics.keys", "Key Press Haptics", ["vibration", "buzz"],
+               .keyboard, .primary, \.keyboard.hapticKeyPress),
+        toggle("keyboard.haptics.modifiers", "Modifier & Delete Haptics", ["vibration", "buzz"],
+               .keyboard, .primary, \.keyboard.hapticModifiers),
+        toggle("keyboard.haptics.trackpad", "Trackpad Haptics", ["vibration", "buzz"],
+               .keyboard, .primary, \.keyboard.hapticTrackpad),
+        toggle("keyboard.callouts", "Key Press Popup Callouts", ["magnified", "preview"],
+               .keyboard, .primary, \.keyboard.keyPressCallouts),
+        toggle("keyboard.trackpad", "Spacebar Cursor Trackpad", ["caret", "move cursor"],
+               .keyboard, .primary, \.keyboard.spacebarTrackpad),
+        toggle("keyboard.gestures", "Spacebar Slide & Swipe Delete", ["gboard", "gesture"],
+               .keyboard, .primary, \.keyboard.gboardGestures)
     ]
 
     private static let keyboardFineTune: [AnyYapSetting<State>] = [
@@ -92,7 +143,7 @@ public enum YapSettingsCatalog {
         autocorrect("keyboard.autocorrect.aggressiveness", "Autocorrect Strength",
                     ["aggressive", "threshold", "typo"], \.aggressiveness),
         autocorrect("keyboard.autoCapitalization", "Auto-Capitalization",
-                    ["autocaps", "capitals", "uppercase", "shift"], \.autoCapitalization),
+                    ["autocaps", "capitals", "uppercase", "shift"], tier: .primary, \.autoCapitalization),
         autocorrect("keyboard.periodShortcut", "“.” Shortcut",
                     ["double space", "period", "full stop"], \.doubleSpacePeriod),
         autocorrect("keyboard.glideSensitivity", "Glide Sensitivity",
@@ -103,30 +154,14 @@ public enum YapSettingsCatalog {
             keywords: ["glide", "swipe", "slide to type", "ribbon"],
             page: .keyboard, tier: .fineTune, keyPath: \State.glideTrailWidth
         ).erased(),
-        YapSetting(
-            id: "keyboard.trailColor", title: "Swipe Trail Color",
-            keywords: ["glide", "slide to type", "colour", "ribbon"] + YapGlideTrailColor.presets.map(\.title),
-            page: .keyboard, tier: .fineTune, keyPath: \State.keyboard.glideTrailColor
-        ).erased(),
-        fineTune("keyboard.glideTyping", "Slide to Type", ["glide", "swipe", "gesture"], \.glideTyping),
         fineTune("keyboard.checkSpelling", "Check Spelling", ["spellcheck", "misspelled"], \.checkSpelling),
-        fineTune("keyboard.predictiveBar", "Predictive Text Bar", ["suggestions", "quicktype"], \.predictiveTextBar),
         fineTune("keyboard.capsLock", "Enable Caps Lock", ["shift", "capitals", "uppercase"], \.enableCapsLock),
         fineTune("keyboard.smartPunctuation", "Smart Punctuation", ["curly quotes", "dash"], \.smartPunctuation),
         fineTune("keyboard.adaptiveHitboxes", "Adaptive Hitboxes", ["touch area", "targets"], \.adaptiveHitboxes),
-        fineTune("keyboard.clicks", "Keyboard Clicks", ["sound", "key click", "noise"], \.keyboardClicks),
-        fineTune("keyboard.haptics", "Haptic Feedback", ["vibration", "buzz", "haptics"], \.hapticFeedbackEnabled),
-        fineTune("keyboard.haptics.keys", "Key Press Haptics", ["vibration", "buzz"], \.hapticKeyPress),
-        fineTune("keyboard.haptics.modifiers", "Modifier & Delete Haptics", ["vibration", "buzz"], \.hapticModifiers),
-        fineTune("keyboard.haptics.trackpad", "Trackpad Haptics", ["vibration", "buzz"], \.hapticTrackpad),
-        fineTune("keyboard.callouts", "Key Press Popup Callouts", ["magnified", "preview"], \.keyPressCallouts),
-        fineTune("keyboard.trackpad", "Spacebar Cursor Trackpad", ["caret", "move cursor"], \.spacebarTrackpad),
-        fineTune("keyboard.gestures", "Spacebar Slide & Swipe Delete", ["gboard", "gesture"], \.gboardGestures),
         fineTune("keyboard.alternates", "Long-Press Accents & Alternates", ["diacritics", "hold"], \.longPressAlternates),
         fineTune("keyboard.slideChords", "One-Shot 123 & Shift Chords", ["numbers", "symbols"], \.slideChords),
         fineTune("keyboard.toolbarExtras", "Show Catch-Up & Snippets Bar", ["toolbar"], \.showToolbarExtras),
-        fineTune("keyboard.autoReturn", "Auto-Return 123 to ABC", ["numbers", "letters"], \.autoReturnToLetters),
-        fineTune("keyboard.themeAppearance", "Theme Appearance", ["light", "dark", "auto"], \.themeAppearance)
+        fineTune("keyboard.autoReturn", "Auto-Return 123 to ABC", ["numbers", "letters"], \.autoReturnToLetters)
     ]
 
     // MARK: - Dictation
@@ -145,7 +180,7 @@ public enum YapSettingsCatalog {
         YapSetting(
             id: "dictation.keepWarm", title: "Stay Ready For",
             keywords: ["keep warm", "microphone", "voice bridge", "minutes", "timeout"],
-            page: .dictation, tier: .fineTune, keyPath: \State.settings.bridgeKeepWarmMinutes
+            page: .dictation, keyPath: \State.settings.bridgeKeepWarmMinutes
         ).erased(),
         toggle("dictation.fillers", "Remove Filler Words", ["um", "uh", "cleanup"],
                .dictation, .fineTune, \.settings.formatting.removeFillerWords),
@@ -181,10 +216,10 @@ public enum YapSettingsCatalog {
         YapSetting(
             id: "ambient.alertSounds", title: "Alert Sounds",
             keywords: ["doorbell", "alarm", "baby", "categories"],
-            page: .ambientAndMeetings, tier: .fineTune, keyPath: \State.settings.ambientAlerts.soundCategories
+            page: .ambientAndMeetings, keyPath: \State.settings.ambientAlerts.soundCategories
         ).erased(),
         toggle("ambient.autoStart", "Auto-Start on App Open", ["launch", "always on", "listening"],
-               .ambientAndMeetings, .fineTune, \.settings.autoStartAmbientOnLaunch),
+               .ambientAndMeetings, .primary, \.settings.autoStartAmbientOnLaunch),
         toggle("ambient.autoResume", YapAmbientResumePolicy.settingTitle, ["interruption", "phone call", "listening"],
                .ambientAndMeetings, .fineTune, \.settings.autoResumeAmbientAfterInterruption),
         toggle("ambient.mirrorMac", "Mac Remote Live Activity Mirroring", ["dynamic island", "lock screen"],
@@ -202,17 +237,17 @@ public enum YapSettingsCatalog {
         toggle("vibes.photoCovers", "Real-Photo Day Covers", ["album art", "pictures"],
                .vibes, .primary, \.settings.useRealPhotoDayCovers) { $0.settings.useRealPhotoDayCovers ? "Photo Covers" : nil },
         toggle("vibes.ocr", "Automatic Text Recognition (OCR)", ["whiteboard", "slides", "read text"],
-               .vibes, .fineTune, \.settings.visualCaptureAutoOCR),
+               .vibes, .primary, \.settings.visualCaptureAutoOCR),
         toggle("vibes.syncPhotos", "Sync Visual Captures to Paired Mac", ["photos", "upload"],
-               .vibes, .fineTune, \.settings.syncVisualMediaToMac),
+               .vibes, .primary, \.settings.syncVisualMediaToMac),
         toggle("vibes.saveToPhotos", "Save Snaps to Photos", ["camera roll", "library"],
-               .vibes, .fineTune, \.settings.saveSnapsToPhotos)
+               .vibes, .primary, \.settings.saveSnapsToPhotos)
     ]
 
     // MARK: - Mac, Privacy & Storage
 
     private static let mac: [AnyYapSetting<State>] = [
-        toggle("mac.autoSync", "Sync Automatically", ["computer", "background"],
+        toggle("mac.autoSync", "Sync Automatically", ["mac", "computer", "background"],
                .mac, .primary, \.settings.autoSyncEnabled) { $0.settings.autoSyncEnabled ? "Auto-Sync" : "Manual Sync" }
     ]
 
@@ -222,31 +257,56 @@ public enum YapSettingsCatalog {
             $0.settings.privacyLockEnabled ? "Lock On" : "Lock Off"
         },
         toggle("privacy.diagnostics", "Sync Diagnostic Logs to Mac", ["debug", "telemetry"],
-               .privacyAndStorage, .fineTune, \.settings.syncDiagnosticLogsToMac)
+               .privacyAndStorage, .primary, \.settings.syncDiagnosticLogsToMac)
     ]
 
     // MARK: - Destinations
 
+    private static let pages: [YapSettingsDestination] = [
+        .init(id: "page.keyboard", title: "Keyboard", page: .keyboard, isPage: true),
+        .init(id: "page.dictation", title: "Dictation & Correction", page: .dictation, isPage: true),
+        .init(id: "page.ambient", title: "Ambient & Meetings", keywords: ["listening"],
+              page: .ambientAndMeetings, isPage: true),
+        .init(id: "page.vibes", title: "Vibes & Visual Capture", keywords: ["camera", "photos"], page: .vibes, isPage: true),
+        .init(id: "page.privacy", title: "Privacy & Data", keywords: ["security"], page: .privacyAndStorage, isPage: true)
+    ]
+
     private static let destinations: [YapSettingsDestination] = [
+        .init(id: "look.set", title: "Hardware Set",
+              keywords: ["match deck", "companion", "curated", "switcher", "sound pack", "keyboard theme"],
+              page: .lookAndFeel),
+        .init(id: "keyboard.presets", title: "Keyboard Presets",
+              keywords: ["preset", "custom"] + YapKeyboardPreset.allCases.map(\.displayName), page: .keyboard),
+        .init(id: "keyboard.voiceBridge", title: "Voice Bridge",
+              keywords: ["microphone", "dictation", "top bar", "background"], page: .keyboard),
+        .init(id: "keyboard.resetSettings", title: "Reset Keyboard Settings", keywords: ["defaults", "restore"],
+              page: .keyboard, isDestructive: true),
         .init(id: "keyboard.sandbox", title: "Try Keyboard Sandbox", keywords: ["test", "practice"], page: .keyboard),
         .init(id: "keyboard.resetDictionary", title: "Reset Keyboard Dictionary",
               keywords: ["forget", "learned words", "clear"], page: .keyboard, isDestructive: true),
         .init(id: "dictation.vocabulary", title: "Vocabulary", keywords: ["words", "names", "dictionary"], page: .dictation),
         .init(id: "dictation.learned", title: "Learned Corrections", keywords: ["fixes"], page: .dictation),
         .init(id: "dictation.snippets", title: "Snippets", keywords: ["text expansion", "phrases"], page: .dictation),
-        .init(id: "mac.pairing", title: "Paired Computers", keywords: ["pair", "pin", "tailscale", "bonjour"], page: .mac),
+        .init(id: "mac.pairing", title: "Paired Computers & Sync", keywords: ["mac", "pair", "pin", "tailscale", "bonjour"], page: .mac),
         .init(id: "mac.unpair", title: "Unpair This Mac", keywords: ["remove", "forget", "disconnect"],
               page: .mac, isDestructive: true),
-        .init(id: "mac.compute", title: "Compute & Streaming", keywords: ["offload", "remote", "fallback"], page: .mac),
+        .init(id: "mac.compute", title: "Compute & Streaming", keywords: ["mac", "offload", "remote", "fallback"], page: .mac),
+        .init(id: "mac.compute.streaming", title: "Thin-Client Streaming Offload", keywords: ["compute", "live"], page: .mac),
+        .init(id: "mac.compute.eagerLoad", title: "Skip Eager iPhone Model Load", keywords: ["compute", "memory"], page: .mac),
         .init(id: "storage.models", title: "On-Device Models & Storage",
               keywords: ["download", "parakeet", "tier", "disk space"], page: .privacyAndStorage),
+        .init(id: "privacy.shareLog", title: "Share Diagnostic Log", keywords: ["debug", "support"], page: .privacyAndStorage),
+        .init(id: "privacy.export", title: "Export History & Transcripts", keywords: ["backup", "markdown", "share"],
+              page: .privacyAndStorage),
         .init(id: "privacy.clearHistory", title: "Clear Dictation History", keywords: ["delete", "erase"],
               page: .privacyAndStorage, isDestructive: true),
         .init(id: "privacy.clearTimeline", title: "Clear Ambient Timeline & Photos",
               keywords: ["delete", "erase", "audio", "recordings", "meetings"],
               page: .privacyAndStorage, isDestructive: true),
         .init(id: "shortcuts.guide", title: "Shortcuts, Controls & Widgets",
-              keywords: ["action button", "control center", "siri", "lock screen"], page: .shortcutsAndWidgets)
+              keywords: ["action button", "control center", "siri", "lock screen"], page: .shortcutsAndWidgets),
+        .init(id: "about.whatsNew", title: "What’s New", keywords: ["whats new", "changelog", "release notes", "version"], page: .about),
+        .init(id: "about.setupGuide", title: "Run Setup Guide", keywords: ["onboarding", "walkthrough", "permissions"], page: .about)
     ]
 
     // MARK: - Making Them
@@ -289,11 +349,11 @@ public enum YapSettingsCatalog {
 
     /// A value the autocorrect preset decides: unchanged at what the chosen preset says.
     private static func autocorrect<Value: Equatable>(
-        _ id: String, _ title: String, _ keywords: [String],
+        _ id: String, _ title: String, _ keywords: [String], tier: YapSettingTier = .fineTune,
         _ keyPath: WritableKeyPath<YapAutocorrectTuning, Value>
     ) -> AnyYapSetting<State> {
         YapSetting<State, Value>(
-            id: id, title: title, keywords: keywords, page: .keyboard, tier: .fineTune,
+            id: id, title: title, keywords: keywords, page: .keyboard, tier: tier,
             get: { $0.autocorrectTuning[keyPath: keyPath] },
             set: { $0.autocorrectTuning[keyPath: keyPath] = $1 },
             baseline: { current, _ in current.chosenAutocorrectTuning[keyPath: keyPath] }

@@ -5,6 +5,9 @@ import YapCore
 /// small drawing of its housing in its own colours, the same in Light and in Dark: what a
 /// card shows is what the decks will look like. The chosen one is outlined and ticked, and
 /// the camera, the Ambient tab, a live meeting and a saved conversation follow at once.
+///
+/// A deck is a set: its sound pack and keyboard theme come with it, unless one of them was
+/// chosen separately. `YapHardwareSetRow` under the cards says which.
 struct YapDeckStylePicker: View {
     @EnvironmentObject private var model: YapAppModel
 
@@ -25,7 +28,7 @@ struct YapDeckStylePicker: View {
             guard !isSelected else { return }
             YapHaptics.light()
             withAnimation(.snappy(duration: 0.2)) {
-                model.setHardwareDeckStyle(style)
+                model.changeSettings { $0.selectDeck(style) }
             }
         } label: {
             VStack(spacing: 7) {
@@ -63,6 +66,45 @@ struct YapDeckStylePicker: View {
         .accessibilityValue(style.tagline)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityIdentifier("settings_deck_style_\(style.rawValue)")
+    }
+}
+
+/// What goes with the deck just now, and the way back when a piece was chosen separately.
+struct YapHardwareSetRow: View {
+    @EnvironmentObject private var model: YapAppModel
+
+    var body: some View {
+        let state = model.settingsState
+        let set = state.hardwareSet
+        // Only what the app and the keyboard really follow.
+        let detached = state.overrides.detachedPieces.filter { $0 != .feel }
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Hardware Set")
+                    .foregroundStyle(YapTheme.textPrimary)
+                Text("\(set.soundPack.displayName) sounds · \(set.keyboardTheme.displayName) keys")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if detached.isEmpty {
+                Text("Matched")
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Match Deck") {
+                    YapHaptics.light()
+                    model.changeSettings {
+                        $0.selectSoundPack(nil)
+                        $0.selectKeyboardTheme(nil)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(YapTheme.accent)
+                .accessibilityHint("Goes back to the deck’s own \(detached.map(\.displayName).joined(separator: " and "))")
+                .accessibilityIdentifier("settings_match_deck")
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 

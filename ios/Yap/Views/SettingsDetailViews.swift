@@ -45,7 +45,7 @@ struct AmbientAlertsView: View {
                     get: { alerts.mentionAlertsEnabled },
                     set: { isOn in update { $0.mentionAlertsEnabled = isOn } }
                 ))
-                .accessibilityIdentifier("alerts_mention_toggle")
+                .yapSettingRow("alerts_mention_toggle")
 
                 if alerts.mentionAlertsEnabled {
                     // One line, so Return finishes instead of adding a line break.
@@ -70,7 +70,7 @@ struct AmbientAlertsView: View {
                     get: { alerts.soundAlertsEnabled },
                     set: { isOn in update { $0.soundAlertsEnabled = isOn } }
                 ))
-                .accessibilityIdentifier("alerts_sound_toggle")
+                .yapSettingRow("alerts_sound_toggle")
 
                 if alerts.soundAlertsEnabled {
                     ForEach(YapSoundAlertCategory.allCases) { category in
@@ -89,6 +89,7 @@ struct AmbientAlertsView: View {
             }
         }
         .scrollDismissesKeyboard(.immediately)
+        .yapSettingsPage()
         .navigationTitle("Ambient Alerts")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

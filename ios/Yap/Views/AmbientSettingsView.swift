@@ -12,11 +12,11 @@ struct AmbientSettingsView: View {
         Form {
             captureSection
             meetingAudioSection
-            interruptionSection
-            continuitySection
             alertsSection
+            fineTuneSection
             privacySection
         }
+        .yapSettingsPage()
         .navigationTitle("Ambient & Meetings")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -33,10 +33,10 @@ struct AmbientSettingsView: View {
                     Text(window.displayTitle).tag(window)
                 }
             }
-            .accessibilityIdentifier("ambient_settings_catchup_window")
+            .yapSettingRow("ambient_settings_catchup_window")
 
             Toggle("Auto-Start on App Open", isOn: model.settingBinding(\.autoStartAmbientOnLaunch))
-                .accessibilityIdentifier("ambient_settings_auto_start")
+                .yapSettingRow("ambient_settings_auto_start")
         } header: {
             Text("Capture & Catch-Up")
         } footer: {
@@ -51,7 +51,7 @@ struct AmbientSettingsView: View {
     private var meetingAudioSection: some View {
         Section {
             Toggle("Keep Meeting Audio", isOn: model.settingBinding(\.keepMeetingAudio))
-                .accessibilityIdentifier("ambient_settings_keep_meeting_audio")
+                .yapSettingRow("ambient_settings_keep_meeting_audio")
         } header: {
             Text("Meeting Playback")
         } footer: {
@@ -60,38 +60,27 @@ struct AmbientSettingsView: View {
         }
     }
 
-    // MARK: - Calls & Interruptions
+    // MARK: - Fine-Tune
 
-    /// A section of its own, so the line under the switch is about this switch alone. It is
-    /// about calls and other interruptions by iOS. Dictating is not one: Ambient Listening
-    /// always carries on after a dictation, whichever way this is set.
-    private var interruptionSection: some View {
-        Section {
+    /// Calls are about other interruptions by iOS too. Dictating is not one: Ambient Listening
+    /// always carries on after a dictation, whichever way that switch is set.
+    private var fineTuneSection: some View {
+        YapFineTuneSection(page: .ambientAndMeetings) {
             Toggle(
                 YapAmbientResumePolicy.settingTitle,
                 isOn: model.settingBinding(\.autoResumeAmbientAfterInterruption)
             )
-            .accessibilityIdentifier("ambient_settings_auto_resume")
-        } header: {
-            Text("Calls & Interruptions")
-        } footer: {
-            Text(YapAmbientResumePolicy.settingExplanation)
-                .accessibilityIdentifier("ambient_settings_auto_resume_footer")
-        }
-    }
-
-    // MARK: - Paired Mac Continuity
-
-    private var continuitySection: some View {
-        Section {
+            .yapSettingRow("ambient_settings_auto_resume")
             Toggle("Mac Remote Live Activity Mirroring", isOn: model.settingBinding(\.mirrorMacLiveActivity))
-                .accessibilityIdentifier("ambient_settings_mac_mirror")
-        } header: {
-            Text("Paired Mac Continuity")
+                .yapSettingRow("ambient_settings_mac_mirror")
         } footer: {
-            Text(sync.isPaired
-                ? "Shows a Live Activity on your Lock Screen and in the Dynamic Island while a paired Mac is listening or recording a meeting."
-                : "With a paired Mac, a Live Activity on your Lock Screen and in the Dynamic Island shows when that Mac is listening or recording a meeting.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text(YapAmbientResumePolicy.settingExplanation)
+                    .accessibilityIdentifier("ambient_settings_auto_resume_footer")
+                Text(sync.isPaired
+                    ? "Mirroring shows a Live Activity on your Lock Screen and in the Dynamic Island while a paired Mac is listening or recording a meeting."
+                    : "With a paired Mac, mirroring shows a Live Activity on your Lock Screen and in the Dynamic Island while that Mac is listening or recording a meeting.")
+            }
         }
     }
 

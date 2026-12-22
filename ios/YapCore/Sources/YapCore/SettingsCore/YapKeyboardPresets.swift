@@ -189,3 +189,65 @@ public enum YapAutocorrectPreset: String, Codable, CaseIterable, Identifiable, S
         choices.first { $0.tuning == tuning } ?? .custom
     }
 }
+
+// MARK: - Whole Presets
+
+/// How the keyboard behaves, in one tap: what it corrects, and how it answers a press.
+///
+/// A preset decides the six switches in `governed` and nothing else: the mode, the theme, the swipe
+/// trail and the gestures stay as they are.
+public enum YapKeyboardPreset: String, CaseIterable, Identifiable, Sendable {
+    /// The keyboard as it is when it is first added.
+    case standard
+    case tactile
+    case quiet
+    case asTyped
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "Standard"
+        case .tactile: return "Tactile"
+        case .quiet: return "Quiet"
+        case .asTyped: return "As Typed"
+        }
+    }
+
+    public static let customName = "Custom"
+
+    public var summary: String {
+        switch self {
+        case .standard: return "Corrects as you type, with clicks and haptics."
+        case .tactile: return "Corrects as you type. Haptics only, no clicks."
+        case .quiet: return "Corrects as you type. No clicks, no haptics."
+        case .asTyped: return "Changes nothing you type. Good for code and usernames."
+        }
+    }
+
+    /// The switches a preset decides.
+    public static let governed: [WritableKeyPath<YapKeyboardPreferences, Bool>] = [
+        \.autoCorrection, \.autoCapitalization, \.smartPunctuation, \.periodShortcut,
+        \.keyboardClicks, \.hapticFeedbackEnabled
+    ]
+
+    private var off: Set<WritableKeyPath<YapKeyboardPreferences, Bool>> {
+        switch self {
+        case .standard: return []
+        case .tactile: return [\.keyboardClicks]
+        case .quiet: return [\.keyboardClicks, \.hapticFeedbackEnabled]
+        case .asTyped: return [\.autoCorrection, \.autoCapitalization, \.smartPunctuation, \.periodShortcut]
+        }
+    }
+
+    public func apply(to preferences: inout YapKeyboardPreferences) {
+        for path in Self.governed { preferences[keyPath: path] = !off.contains(path) }
+    }
+
+    /// The preset these preferences are, or `nil` when they are the user's own.
+    public static func active(in preferences: YapKeyboardPreferences) -> YapKeyboardPreset? {
+        allCases.first { preset in
+            governed.allSatisfy { preferences[keyPath: $0] == !preset.off.contains($0) }
+        }
+    }
+}
