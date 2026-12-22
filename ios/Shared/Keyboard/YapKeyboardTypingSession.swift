@@ -178,8 +178,20 @@ public final class YapKeyboardTypingSession: ObservableObject {
         set {
             guard recentWriting.isPrivacyLocked != newValue else { return }
             recentWriting.isPrivacyLocked = newValue
-            // The bar may be showing a word it was just told to forget. One that was never
-            // asked for has nothing to show, and the text field is not to be asked yet.
+            if newValue {
+                // The bar may be showing words that were just forgotten, a swipe's
+                // alternates among them. It is emptied now, not when the next one is ready.
+                coordinator.forgetSuggestions()
+                newestGeneration.invalidate()
+                displayedGeneration = nil
+                if quickType != coordinator.quickType { quickType = coordinator.quickType }
+                if wordState != .unknown {
+                    wordState = .unknown
+                    onHitboxContextChange?()
+                }
+            }
+            // A bar that was never asked for needs no other in its place, and the text
+            // field is not to be asked yet.
             guard requestedGeneration != nil else { return }
             requestedGeneration = nil
             refreshQuickType()

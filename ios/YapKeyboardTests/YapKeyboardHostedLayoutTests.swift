@@ -600,6 +600,53 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         session.end()
     }
 
+    /// The alternates of the word just swiped are pinned to the bar. They go with everything
+    /// else when Privacy Lock goes on, and a tap where one was changes nothing.
+    func testPrivacyLockTakesASwipedWordsAlternatesOffAnOpenKeyboard() throws {
+        for predictiveBar in [true, false] {
+            var settings = YapKeyboardRuntimeSettings.default
+            settings.defaultToABC = true
+            settings.autoCorrection = false
+            settings.predictiveBar = predictiveBar
+            let bridge = YapInMemoryTextBridge(text: "")
+            let session = YapKeyboardTypingSession(bridge: bridge, settings: settings)
+            session.begin(field: YapKeyboardFieldContext())
+            let snapshot = YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 402)).snapshot
+            let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: snapshot))
+            // The same keys in the same order: one swipe is as good a match for either.
+            for letter in "xylotest xylottest xylotest xylottest xylotest xylottest and " {
+                let now = YapKeyboardTypingSession.now()
+                if letter == " " {
+                    session.space(now: now)
+                } else {
+                    session.character(String(letter), isShiftChord: false, now: now)
+                }
+            }
+            session.glide(
+                points: geometry.idealPath(for: "xylotest"), snapshot: snapshot, now: YapKeyboardTypingSession.now())
+            func learnedOnBar() -> [Int] {
+                session.quickType.slots.indices.filter {
+                    session.quickType.slots[$0]?.text.lowercased().hasPrefix("xylot") == true
+                }
+            }
+            XCTAssertEqual(learnedOnBar().count, 2, "both learned words are offered: \(session.quickType)")
+            let text = bridge.text
+            XCTAssertTrue(text.lowercased().contains("and xylot"))
+
+            session.isPrivacyLocked = true
+            XCTAssertEqual(learnedOnBar(), [], "gone at once")
+            XCTAssertNil(session.coordinator.pinnedQuickType)
+            for slot in 0..<3 { session.suggestionTapped(slot: slot) }
+            XCTAssertEqual(bridge.text, text)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            XCTAssertFalse(session.quickType.slots.contains { $0?.kind == .glide }, "nor when the next bar is ready")
+            session.isPrivacyLocked = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            XCTAssertFalse(session.quickType.slots.contains { $0?.kind == .glide }, "nor after the lock")
+            session.end()
+        }
+    }
+
     // MARK: - Voice-Only
 
     func testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll() throws {
