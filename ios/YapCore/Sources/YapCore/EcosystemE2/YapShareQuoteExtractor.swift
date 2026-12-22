@@ -51,21 +51,31 @@ enum YapSpokenText {
 
     /// The rest of a link, without the mark that ends the sentence it is in.
     private static let linkTail = #"(?:\S*[^\s.,!?;:)\]])?"#
-    /// What a part of a host name is made of. Scripts written without spaces are left out: a
-    /// whole sentence would be taken for the start of the name.
+    /// A port, then a path, a query or a fragment.
+    private static let hostTail = #"(?::\d{1,5}(?!\d))?(?:/\#(linkTail)|[?#]\S*[^\s.,!?;:)\]])?"#
+    /// Scripts that put spaces between their words, where a host name ends with the word.
     private static let hostLetters = #"\p{Latin}\p{Cyrillic}\p{Greek}"#
+    /// What a part of a host name can be made of in any script: "例え.jp", "उदाहरण.भारत".
+    private static let anyHostCharacters = #"\p{L}\p{M}\p{N}\x{200C}\x{200D}_-"#
     /// "0:12", "00:12.500", "1:02:03,250".
     private static let time = #"(?<!\d)\d{1,3}:\d{2}(?::\d{2}){0,2}(?:[.,]\d{1,3})?(?!\d)"#
 
+    /// Each host is tried from its first part only, and not again from every dot in it: a long
+    /// run of dots would otherwise take seconds.
+    ///
     /// In this order: a link may hold a time, and a speaker's name may follow one. Any host and
     /// any time goes, "Node.js" and "at 3:30" with them: better that than a link read out loud.
     private static let removals: [(pattern: String, replacement: String)] = [
         (#"(?i)(?<![a-z0-9])(?:[a-z][a-z0-9+.-]{1,20}://|www\.)\#(linkTail)"#, " "),
         // Percent-encoded, as a link inside another one is. "50% of it" is not.
-        (#"(?i)(?<![!-~&&[^(\[]])[!-~&&[^(\[]]*%[0-9a-f]{2}\#(linkTail)"#, " "),
+        (#"(?i)(?<![!-~&&[^(\[]])(?:(?<![\#(anyHostCharacters)])(?:[\#(anyHostCharacters)]++\.)++[\#(anyHostCharacters)]*+)?+[!-~&&[^(\[]]*%[0-9a-f]{2}\#(linkTail)"#, " "),
         (#"(?<![^\s(\[])[^\s(\[]+@\S+\.\w+"#, " "),
-        // A host under any top-level domain, or an address in numbers. "2.5" is neither.
-        (#"(?i)(?<![\#(hostLetters)\p{N}_-])(?:(?:[\#(hostLetters)\p{N}_-]++\.)+(?:xn--[a-z0-9-]{2,59}|[\#(hostLetters)]{2,24})(?![\#(hostLetters)\p{N}])|\d{1,3}(?:\.\d{1,3}){3}(?!\d))(?::\d{2,5}(?!\d))?(?:/\#(linkTail)|[?#]\S*[^\s.,!?;:)\]])?"#, " "),
+        // A host under any top-level domain, or an address in numbers. "2.5" is neither. One
+        // that goes on in another script is left whole for the next pattern.
+        (#"(?i)(?<![\#(hostLetters)\p{M}\p{N}_-])(?<![\#(anyHostCharacters)]\.)(?:(?:[\#(hostLetters)\p{N}_-]++\.)+(?:xn--[a-z0-9-]{2,59}|[\#(hostLetters)]{2,24})(?![\#(hostLetters)\p{M}\p{N}]|\.[\#(anyHostCharacters)])|\d{1,3}(?:\.\d{1,3}){3}(?!\d))\#(hostTail)"#, " "),
+        // Then a host in any script. After the one above, so that "資料はexample.meに" loses the
+        // host and not the sentence, which has no spaces to tell the two apart by.
+        (#"(?<![\#(anyHostCharacters)])(?<![\#(anyHostCharacters)]\.)(?:[\#(anyHostCharacters)]++\.)+\p{L}[\#(anyHostCharacters)]+\#(hostTail)"#, " "),
         // Subtitle times, then anything in square or angle brackets: "[00:12]", "[Speaker 2]".
         (#"\#(time)\s*-->\s*\#(time)"#, " "),
         (#"\[[^\]]*\]|<[^>]*>"#, " "),

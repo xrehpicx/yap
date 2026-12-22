@@ -335,6 +335,60 @@ final class YapEcosystemE2Tests: XCTestCase {
         XCTAssertNotNil(store.mediaURL(forRelativePath: "a.mp4"))
     }
 
+    /// A folder that is a link would have files outside the inbox deleted and written.
+    func testNothingIsDoneThroughAFolderThatIsALink() throws {
+        let files = FileManager.default
+        let item = try YapShareInboxItem(mediaKind: .video, localRelativeMediaPath: "a.mp4")
+        for name in ["media", "items", ""] {
+            try? files.removeItem(at: directory)
+            try store.save(item)
+            let folder = name.isEmpty ? directory! : directory.appendingPathComponent(name)
+            let decoy = files.temporaryDirectory.appendingPathComponent("e2-decoy-\(UUID().uuidString)", isDirectory: true)
+            defer { try? files.removeItem(at: decoy) }
+            // What was there, moved outside, with a link left in its place.
+            try files.moveItem(at: folder, to: decoy)
+            try files.createSymbolicLink(at: folder, withDestinationURL: decoy)
+            let media = name.isEmpty ? decoy.appendingPathComponent("media") : decoy
+            try Data("keep".utf8).write(to: media.appendingPathComponent("a.mp4"))
+            let before = try files.subpathsOfDirectory(atPath: decoy.path).sorted()
+
+            if name != "items" {
+                XCTAssertNil(store.mediaURL(forRelativePath: "a.mp4"), name)
+                XCTAssertNil(store.mediaURL(forRelativePath: "new.mp4"), name)
+                store.purgeFiles(["a.mp4"])
+            }
+            if name != "media" {
+                XCTAssertEqual(store.items(), [], name)
+                XCTAssertNil(store.item(id: item.id), name)
+            }
+            XCTAssertThrowsError(try store.prepareDirectories(), name)
+            XCTAssertThrowsError(try store.save(link("https://example.com/a")), name)
+            XCTAssertThrowsError(try store.update(id: item.id) { $0.optionalNote = "x" }, name)
+            XCTAssertThrowsError(try store.delete(id: item.id), name)
+            XCTAssertEqual(try files.subpathsOfDirectory(atPath: decoy.path).sorted(), before, name)
+            XCTAssertEqual(try Data(contentsOf: media.appendingPathComponent("a.mp4")), Data("keep".utf8), name)
+        }
+    }
+
+    func testAnItemOrAFileThatIsALinkIsLeftAlone() throws {
+        let files = FileManager.default
+        let item = try link("https://example.com/a")
+        try store.save(item)
+        let decoy = files.temporaryDirectory.appendingPathComponent("e2-decoy-\(UUID().uuidString).json")
+        defer { try? files.removeItem(at: decoy) }
+        let entry = directory.appendingPathComponent("items/\(item.id.uuidString).json")
+        try files.moveItem(at: entry, to: decoy)
+        try files.createSymbolicLink(at: entry, withDestinationURL: decoy)
+        try files.createSymbolicLink(at: store.mediaDirectory.appendingPathComponent("a.mp4"), withDestinationURL: decoy)
+        let before = try Data(contentsOf: decoy)
+
+        XCTAssertEqual(store.items(), [])
+        XCTAssertNil(try store.update(id: item.id) { $0.optionalNote = "x" })
+        XCTAssertThrowsError(try store.save(item))
+        store.purgeFiles(["a.mp4"])
+        XCTAssertEqual(try Data(contentsOf: decoy), before)
+    }
+
     func testAFileThatCannotBeReadCostsOneItem() throws {
         try store.save(link("https://example.com/a"))
         let broken = directory.appendingPathComponent("items/\(UUID().uuidString).json")
@@ -743,7 +797,9 @@ final class YapEcosystemE2Tests: XCTestCase {
             "example.io", "example.ai/x", "g.co", "my-site.app", "a.b.example.dev/x?y=1#z", "example.com:8080/x", "example.com?id=7",
             "example.technology", "example.xn--p1ai", "münchen.de/plan", "пример.рф", "192.168.1.1/admin", "yap://open/secret",
             "https%3A%2F%2Fexample.com%2Fsecret", "https%253A%252F%252Fexample.com", "example%2Ecom%2Fsecret", "example.com/%zz%41",
-            "maya@example.com",
+            "maya@example.com", "例え.jp/plan", "example.com:8/private", "例え.jp", "例え.jp:8/plan", "例え.テスト", "例え.co.jp/plan",
+            "shop.例え.jp?id=7", "a.example.例え/x", "例え.jp/%E3%81%82", "उदाहरण.भारत/x", "مثال.إختبار", "mu\u{308}nchen.de/plan",
+            "192.168.1.1:8/admin",
         ] {
             for text in ["We decided to ship \(link) on Friday.", "We decided to ship (\(link)) on Friday."] {
                 XCTAssertEqual(spoken([text]), "Just now, we decided to ship on Friday.", text)
@@ -751,11 +807,28 @@ final class YapEcosystemE2Tests: XCTestCase {
             XCTAssertEqual(spoken(["We decided to ship on Friday \(link)."]), "Just now, we decided to ship on Friday.", link)
         }
         XCTAssertEqual(spoken(["会議の資料はexample.meにありますので見てください"])?.contains("example"), false)
+        XCTAssertEqual(spoken(["会議の資料は例え.jp/planにあります"])?.contains("例え"), nil)
+        XCTAssertEqual(spoken(["新しいバージョン2.5は速いです"])?.contains("2.5は速い"), true)
         XCTAssertEqual(spoken(["Version 2.5 is 50% faster than before."]), "Just now, Version 2.5 is 50% faster than before.")
         XCTAssertEqual(
             YapShareQuoteExtractor.quote(from: "The best one is at example.me/x because it never closes."),
             "The best one is at because it never closes."
         )
+    }
+
+    /// These take a few hundredths of a second, and minutes when a pattern tries every way to
+    /// split them. The time is this thread's own, so a busy Mac does not count.
+    func testALongRunOfDotsOrLettersIsCleanedQuickly() {
+        func seconds() -> Double {
+            var time = timespec()
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+            return Double(time.tv_sec) + Double(time.tv_nsec) / 1e9
+        }
+        for part in ["a.", "例.", "例.1", "a.例.", "a.%", "a..", "x", "会"] {
+            let start = seconds()
+            _ = YapSpokenText.cleaned(String(repeating: part, count: 4_000))
+            XCTAssertLessThan(seconds() - start, 2, part)
+        }
     }
 
     func testNoTimestampIsReadOutLoud() {

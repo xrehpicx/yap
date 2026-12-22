@@ -21,6 +21,9 @@ public struct YapShareSaveResult: Equatable, Sendable {
 /// Every change is made under a lock file that both processes take, from reading an item to
 /// writing it: otherwise one could delete an item between the two, and the other bring it back.
 ///
+/// The inbox, its folders and the files in them are never symbolic links. Where one is, nothing
+/// is read, written or deleted through it.
+///
 /// Whether Ambient Listening is on is never asked here.
 public final class YapShareInboxStore: @unchecked Sendable {
     /// Nothing shared into Yap goes to Photos.
@@ -69,13 +72,28 @@ public final class YapShareInboxStore: @unchecked Sendable {
     }
 
     /// Makes the folders, protected, so that a file made in one is from its first byte.
+    /// Throws when something else is in the place of one, a link to a folder included.
     public func prepareDirectories() throws {
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: YapShareFileStorage.standard.protection.fileProtectionType,
         ]
         for folder in [directory, itemsDirectory, mediaDirectory] {
+            guard Self.isFree(folder, orA: S_IFDIR) else { throw POSIXError(.ENOTDIR) }
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes)
         }
+    }
+
+    /// Whether there is nothing at `url`, or something of `kind`. Asks about a link itself, and
+    /// not what it leads to. What cannot be told is a no.
+    private static func isFree(_ url: URL, orA kind: mode_t) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return errno == ENOENT }
+        return info.st_mode & S_IFMT == kind
+    }
+
+    /// Whether `folder` is in the inbox itself, and not somewhere a link leads.
+    private func isInside(_ folder: URL) -> Bool {
+        Self.isFree(directory, orA: S_IFDIR) && Self.isFree(folder, orA: S_IFDIR)
     }
 
     // MARK: - Reading
@@ -143,19 +161,18 @@ public final class YapShareInboxStore: @unchecked Sendable {
 
     // MARK: - Files
 
-    /// Where a file of an item is. `nil` for a path that leads out of the media folder, by its
-    /// name or through a symbolic link.
+    /// Where a file of an item is, or can be written. `nil` for a path that leads out of the
+    /// media folder by its name, and when the file, the folder or the inbox is a symbolic link.
     public func mediaURL(forRelativePath path: String) -> URL? {
-        guard let safe = YapShareRelativePath.validated(path) else { return nil }
+        guard let safe = YapShareRelativePath.validated(path), isInside(mediaDirectory) else { return nil }
         let url = mediaDirectory.appendingPathComponent(safe, isDirectory: false)
-        // Asks about the link itself, and not what it leads to.
-        let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
-        return type == .typeSymbolicLink ? nil : url
+        return Self.isFree(url, orA: S_IFREG) ? url : nil
     }
 
     /// Deletes the files at `paths`. One that is not there, or not Yap's, is passed over.
     public func purgeFiles(_ paths: [String]) {
-        for url in paths.compactMap(mediaURL(forRelativePath:)) {
+        for path in paths {
+            guard let url = mediaURL(forRelativePath: path) else { continue }
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -198,6 +215,7 @@ public final class YapShareInboxStore: @unchecked Sendable {
     }
 
     private func readAll() -> [YapShareInboxItem] {
+        guard isInside(itemsDirectory) else { return [] }
         let files = (try? FileManager.default.contentsOfDirectory(at: itemsDirectory, includingPropertiesForKeys: nil)) ?? []
         return files.compactMap(read).sorted {
             $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id.uuidString < $1.id.uuidString
@@ -205,7 +223,8 @@ public final class YapShareInboxStore: @unchecked Sendable {
     }
 
     private func read(_ url: URL) -> YapShareInboxItem? {
-        guard url.pathExtension == "json", let data = try? Data(contentsOf: url),
+        guard url.pathExtension == "json", isInside(itemsDirectory), Self.isFree(url, orA: S_IFREG),
+              let data = try? Data(contentsOf: url),
               let item = try? JSONDecoder().decode(YapShareInboxItem.self, from: data),
               // Under another name it could be neither changed nor deleted.
               item.id.uuidString == url.deletingPathExtension().lastPathComponent else { return nil }
@@ -214,8 +233,10 @@ public final class YapShareInboxStore: @unchecked Sendable {
 
     private func write(_ item: YapShareInboxItem) throws {
         try prepareDirectories()
+        let url = url(for: item.id)
+        guard Self.isFree(url, orA: S_IFREG) else { throw POSIXError(.EEXIST) }
         try JSONEncoder().encode(item).write(
-            to: url(for: item.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
     }
 }
