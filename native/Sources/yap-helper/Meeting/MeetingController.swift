@@ -1015,8 +1015,7 @@ final class MeetingController: @unchecked Sendable {
         isCollabMuted = false
         recorder.sourceZeroGate.setMuted(false)
         collabManager?.setMuted(false)
-        let gate = recorder.sourceZeroGate
-        stemMute.begin(silence: { gate.setMuted($0) }, onChange: { [weak self] in self?.applyMute($0) })
+        stemMute.begin(gate: recorder.sourceZeroGate, onChange: { [weak self] in self?.applyMute($0) })
         recorder.sourceZeroGate.setRoomPaused(false)
         recorder.sourceZeroGate.setArmed(false)
         guard let manager = collabManager, let dir = recorder.activeSessionDirectory else {

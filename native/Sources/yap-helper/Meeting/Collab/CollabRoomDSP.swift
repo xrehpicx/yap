@@ -12,6 +12,8 @@ final class CollabSourceZeroGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var muted = false
+    /// The recording whose AirPods stem may mute. See `claimMute`.
+    private var muteOwner = 0
     private var dictating = false
     private var roomPaused = false
     private var holdUntilUptime: TimeInterval = 0
@@ -33,9 +35,51 @@ final class CollabSourceZeroGate: @unchecked Sendable {
 
     func setMuted(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
+        changeMuted(on, now: now)
+        lock.unlock()
+    }
+
+    /// A recording begins, unmuted. The gate outlives a recording: what the stem of this one says
+    /// comes with the owner returned here, and whatever is still on its way from an earlier one
+    /// is refused from now on.
+    func claimMute(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return changeMuteOwner(now: now)
+    }
+
+    /// The recording of `owner` is over, and nothing of it stays muted. Nothing happens when
+    /// another has begun since.
+    func releaseMute(owner: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner else { return }
+        _ = changeMuteOwner(now: now)
+    }
+
+    /// Mutes or unmutes for the recording of `owner`. Whether it is still that recording's gate
+    /// is asked under the lock that the change is made under, so nothing can come in between.
+    /// Returns false, having changed nothing, when it is not.
+    @discardableResult
+    func setMuted(_ on: Bool, owner: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner == muteOwner else { return false }
+        changeMuted(on, now: now)
+        return true
+    }
+
+    /// Under the lock.
+    private func changeMuteOwner(now: TimeInterval) -> Int {
+        changeMuted(false, now: now)
+        muteOwner += 1
+        return muteOwner
+    }
+
+    /// Under the lock.
+    private func changeMuted(_ on: Bool, now: TimeInterval) {
         if muted && !on { muteHoldUntilUptime = max(muteHoldUntilUptime, now + Self.releaseHoldSeconds) }
         muted = on
-        lock.unlock()
     }
 
     func setDictating(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {

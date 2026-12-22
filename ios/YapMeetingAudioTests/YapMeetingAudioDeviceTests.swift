@@ -12,7 +12,18 @@ import XCTest
 final class YapMeetingAudioDeviceTests: XCTestCase {
     private let recorder = YapMeetingAudioRecorder.shared
 
+    /// The proximity sensor, which a Simulator does not have.
+    private final class FakeSensor {
+        var isEnabled = false
+        var isNear = false
+    }
+    private let sensor = FakeSensor()
+
     override func setUp() async throws {
+        let sensor = sensor
+        YapMeetingPlayback.sensor = YapProximitySensor(
+            setEnabled: { sensor.isEnabled = $0 }, isNear: { sensor.isNear && sensor.isEnabled }
+        )
         // Never on the files of a Yap that is installed.
         let home = try XCTUnwrap(ProcessInfo.processInfo.environment["YAP_MEETING_AUDIO_TESTS_HOME"])
         let directory = try XCTUnwrap(YapMeetingAudioRecorder.store?.directory.path)
@@ -23,6 +34,7 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        YapMeetingPlayback.sensor = .device
         recorder.removeAll()
         recorder.waitForFiles()
     }
@@ -146,7 +158,7 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         gate.setLocked(true)
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         XCTAssertFalse(player.acceptsRemoteCommands)
-        XCTAssertFalse(UIDevice.current.isProximityMonitoringEnabled)
+        XCTAssertFalse(sensor.isEnabled)
     }
 
     func testAMeetingIsPickedUpWhereItWasLeft() async throws {
@@ -198,7 +210,234 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertTrue(player.isPlaying)
         post(.oldDeviceUnavailable)
         XCTAssertFalse(player.isPlaying)
-        XCTAssertFalse(UIDevice.current.isProximityMonitoringEnabled)
+        XCTAssertFalse(sensor.isEnabled)
+    }
+
+    private func post(_ name: Notification.Name) {
+        NotificationCenter.default.post(name: name, object: nil)
+    }
+
+    private func playing() throws -> YapMeetingPlayback {
+        let kept = try keepAudio(seconds: 6)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: try makeStore())
+        player.load(meeting: kept.meeting, startedAt: kept.startedAt, span: 6)
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        return player
+    }
+
+    func testTheSensorIsOffInTheBackgroundAndOnAgainAfterwards() throws {
+        let player = try playing()
+        XCTAssertTrue(sensor.isEnabled)
+
+        post(UIApplication.didEnterBackgroundNotification)
+        XCTAssertTrue(player.isPlaying, "it is still to be heard")
+        XCTAssertFalse(sensor.isEnabled)
+        // Nor does anything there switch it on.
+        post(AVAudioSession.routeChangeNotification)
+        XCTAssertFalse(sensor.isEnabled)
+        player.pause()
+        player.play()
+        XCTAssertTrue(player.isPlaying, "Play on the Lock Screen")
+        XCTAssertFalse(sensor.isEnabled)
+
+        post(UIApplication.didBecomeActiveNotification)
+        XCTAssertTrue(sensor.isEnabled)
+
+        post(UIApplication.didEnterBackgroundNotification)
+        player.pause()
+        post(UIApplication.didBecomeActiveNotification)
+        XCTAssertFalse(sensor.isEnabled, "nothing is playing any more")
+    }
+
+    func testAMeetingAtTheEarDoesNotGoOnOutLoudWhenTheIPhoneIsLocked() throws {
+        let player = try playing()
+        sensor.isNear = true
+        post(UIDevice.proximityStateDidChangeNotification)
+        XCTAssertTrue(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playAndRecord)
+
+        post(UIApplication.didEnterBackgroundNotification)
+        XCTAssertFalse(sensor.isEnabled)
+        XCTAssertTrue(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playAndRecord)
+
+        sensor.isNear = false
+        post(UIApplication.didBecomeActiveNotification)
+        XCTAssertTrue(sensor.isEnabled)
+        XCTAssertFalse(player.isAtEar)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        player.stop()
+        XCTAssertFalse(sensor.isEnabled)
+    }
+
+    func testAPlayerThatIsLetGoOfLeavesTheSensorOff() throws {
+        var player: YapMeetingPlayback? = try playing()
+        let stillThere = { [weak player] in player != nil }
+        XCTAssertTrue(sensor.isEnabled)
+        player = nil
+        XCTAssertFalse(stillThere())
+        XCTAssertFalse(sensor.isEnabled, "at once")
+
+        // Unless another has it by now.
+        var first: YapMeetingPlayback? = try playing()
+        let second = try playing()
+        XCTAssertNotNil(first)
+        first = nil
+        XCTAssertTrue(sensor.isEnabled)
+        second.stop()
+        XCTAssertFalse(sensor.isEnabled)
+    }
+
+    // MARK: Stem
+
+    /// iOS's input mute, which refuses as often as it is told to.
+    private final class FakeInput {
+        var isMuted = false
+        var refusals = 0
+        private(set) var tries = 0
+
+        var mute: YapInputMute {
+            YapInputMute(isMuted: { self.isMuted }, setMuted: { muted in
+                self.tries += 1
+                if self.refusals > 0 {
+                    self.refusals -= 1
+                    throw NSError(domain: NSOSStatusErrorDomain, code: -50)
+                }
+                self.isMuted = muted
+                self.notify()
+            })
+        }
+
+        func notify() {
+            NotificationCenter.default.post(name: AVAudioApplication.inputMuteStateChangeNotification, object: nil)
+        }
+
+        func squeeze() {
+            isMuted.toggle()
+            notify()
+        }
+    }
+
+    /// A stem as `YapAppModel` has it: what it asks for comes back with `setPaused`.
+    private func makeStem(
+        _ input: FakeInput, retryDelays: [TimeInterval]
+    ) -> (stem: YapMeetingStem, asked: () -> [Bool]) {
+        let stem = YapMeetingStem(input: input.mute, retryDelays: retryDelays)
+        var asked: [Bool] = []
+        stem.onPauseChange = { [weak stem] paused in
+            asked.append(paused)
+            stem?.setPaused(paused)
+        }
+        return (stem, { asked })
+    }
+
+    private func waitUntil(_ isTrue: () -> Bool, line: UInt = #line) async throws {
+        for _ in 0..<1000 where !isTrue() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(isTrue(), line: line)
+    }
+
+    func testAMuteThatIOSRefusesIsTriedAgainUntilItIsDone() async throws {
+        let input = FakeInput()
+        let (stem, asked) = makeStem(input, retryDelays: [0.01, 0.01, 0.01])
+        stem.begin()
+        input.refusals = 2
+        stem.setPaused(true)
+        XCTAssertFalse(input.isMuted)
+        XCTAssertEqual(stem.appliedMuted, false)
+        XCTAssertTrue(stem.desiredMuted)
+        try await waitUntil { input.isMuted }
+        XCTAssertEqual(stem.appliedMuted, true)
+        XCTAssertEqual(input.tries, 3)
+
+        // A dictation in the paused meeting is heard, if a moment late.
+        input.refusals = 1
+        stem.setDictating(true)
+        XCTAssertTrue(input.isMuted)
+        try await waitUntil { !input.isMuted }
+        XCTAssertEqual(stem.appliedMuted, false)
+        stem.setDictating(false)
+        XCTAssertTrue(input.isMuted)
+        XCTAssertEqual(asked(), [], "Pause was never touched")
+    }
+
+    func testTriesAreBoundedAndTakenUpAgainWhenTheAudioSessionChanges() async throws {
+        let input = FakeInput()
+        let (stem, asked) = makeStem(input, retryDelays: [0.01, 0.01])
+        stem.begin()
+        input.refusals = .max
+        stem.setPaused(true)
+        try await waitUntil { input.tries == 3 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(input.tries, 3, "one, and two more")
+        XCTAssertEqual(stem.appliedMuted, false)
+
+        input.refusals = 0
+        post(AVAudioSession.routeChangeNotification)
+        XCTAssertTrue(input.isMuted)
+        XCTAssertEqual(stem.appliedMuted, true)
+        XCTAssertEqual(input.tries, 4)
+        post(AVAudioSession.routeChangeNotification)
+        XCTAssertEqual(input.tries, 4, "nothing is left to do")
+        XCTAssertEqual(asked(), [])
+    }
+
+    func testAMuteLeftByARefusalIsNotTakenForASqueeze() {
+        let input = FakeInput()
+        let (stem, asked) = makeStem(input, retryDelays: [])
+        stem.begin()
+        stem.setPaused(true)
+        XCTAssertTrue(input.isMuted)
+        input.refusals = 2
+        stem.setPaused(false)
+        XCTAssertTrue(input.isMuted)
+        // A late notice of the mute before, and then a dictation that ends still muted.
+        input.notify()
+        XCTAssertEqual(asked(), [], "the user has pressed Resume")
+        input.refusals = 2
+        stem.setDictating(true)
+        stem.setDictating(false)
+        XCTAssertEqual(asked(), [])
+        post(AVAudioSession.interruptionNotification)
+        XCTAssertFalse(input.isMuted)
+        // A real one still pauses it, and one during a dictation is not undone.
+        input.squeeze()
+        XCTAssertEqual(asked(), [true])
+        input.squeeze()
+        XCTAssertEqual(asked(), [true, false])
+        stem.setDictating(true)
+        input.squeeze()
+        post(AVAudioSession.routeChangeNotification)
+        XCTAssertTrue(input.isMuted)
+        stem.setDictating(false)
+        XCTAssertEqual(asked(), [true, false, true])
+    }
+
+    func testAMeetingThatEndsMutedIsUnmutedEvenIfIOSRefusesAtFirst() async throws {
+        let input = FakeInput()
+        let (stem, asked) = makeStem(input, retryDelays: [0.01])
+        stem.begin()
+        stem.setPaused(true)
+        input.refusals = 2
+        stem.end()
+        try await waitUntil { input.refusals == 0 }
+        XCTAssertTrue(input.isMuted)
+        // The next dictation is heard.
+        stem.setDictating(true)
+        XCTAssertFalse(input.isMuted)
+        XCTAssertEqual(stem.appliedMuted, false)
+
+        // And from here on the app's input is nobody's business of the stem's.
+        let tries = input.tries
+        stem.setDictating(false)
+        input.squeeze()
+        stem.setDictating(true)
+        post(AVAudioSession.routeChangeNotification)
+        XCTAssertEqual(input.tries, tries)
+        XCTAssertTrue(input.isMuted)
+        XCTAssertEqual(asked(), [])
     }
 
     func testTheEarpieceSessionIsOneIOSTakes() throws {

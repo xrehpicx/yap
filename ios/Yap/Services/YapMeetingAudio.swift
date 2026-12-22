@@ -266,6 +266,17 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 
 // MARK: - Player
 
+/// The iPhone's proximity sensor. A test brings its own: a Simulator has none.
+struct YapProximitySensor {
+    var setEnabled: @MainActor (Bool) -> Void
+    var isNear: @MainActor () -> Bool
+
+    static let device = YapProximitySensor(
+        setEnabled: { UIDevice.current.isProximityMonitoringEnabled = $0 },
+        isNear: { UIDevice.current.proximityState }
+    )
+}
+
 /// Plays a saved meeting, and keeps the place in it that the scrub platter shows.
 ///
 /// The place is counted in seconds since the meeting began, on the wall clock: that is how
@@ -336,16 +347,28 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             } else {
                 Self.proximityOwner = nil
             }
-            UIDevice.current.isProximityMonitoringEnabled = watchesProximity
+            Self.sensor.setEnabled(watchesProximity)
         }
     }
     private static weak var proximityOwner: YapMeetingPlayback?
+    static var sensor = YapProximitySensor.device
+    /// Yap is in the background, where the sensor is always off.
+    private var isInBackground = false
     /// The sound goes to the earpiece.
     private(set) var isAtEar = false
     private var observers: [NSObjectProtocol] = []
+    /// For as long as the player is there: Play may be pressed on the Lock Screen.
+    private var appObservers: [NSObjectProtocol] = []
 
     deinit {
-        observers.forEach(NotificationCenter.default.removeObserver)
+        (observers + appObservers).forEach(NotificationCenter.default.removeObserver)
+        guard watchesProximity else { return }
+        // Let go of while the sensor was on for it.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { Self.switchOffAbandonedSensor() }
+        } else {
+            Task { @MainActor in YapMeetingPlayback.switchOffAbandonedSensor() }
+        }
     }
 
     /// - Parameters:
@@ -359,6 +382,17 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         super.init()
         gate.register(self) { [weak self] in
             self?.unload()
+        }
+        appObservers = [
+            (UIApplication.didEnterBackgroundNotification, true),
+            (UIApplication.didBecomeActiveNotification, false)
+        ].map { name, isInBackground in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isInBackground = isInBackground
+                    self?.settleOutput()
+                }
+            }
         }
     }
 
@@ -663,14 +697,6 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
                 MainActor.assumeIsolated {
                     self?.settleOutput()
                 }
-            },
-            // The sensor says nothing while Yap is in the background.
-            center.addObserver(
-                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.settleOutput()
-                }
             }
         ]
         settleOutput()
@@ -696,7 +722,15 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     /// Switches the proximity sensor on or off, and the sound to the earpiece or the speaker,
     /// as things are now.
+    ///
+    /// In the background the sensor is off, and the sound stays where it is: a meeting held to
+    /// the ear as the iPhone is locked does not go on out loud. It is settled again once Yap is
+    /// back.
     private func settleOutput() {
+        guard !isInBackground else {
+            watchesProximity = false
+            return
+        }
         watchesProximity = YapPlaybackEar.watchesProximity(
             isPlaying: isPlaying,
             hasAudio: player != nil,
@@ -704,7 +738,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             isMicrophoneInUse: isMicrophoneInUse(),
             outputs: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
         )
-        let atEar = watchesProximity && UIDevice.current.proximityState
+        let atEar = watchesProximity && Self.sensor.isNear()
         guard atEar != isAtEar else { return }
         isAtEar = atEar
         // Never while Yap is recording: the session is the recorder's.
@@ -723,10 +757,14 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// A player was let go of while it played. What it had switched on goes off, unless
     /// another has it by now.
     private static func cleanUpAfterOneThatIsGone() {
-        if proximityOwner == nil {
-            UIDevice.current.isProximityMonitoringEnabled = false
-        }
+        switchOffAbandonedSensor()
         YapMeetingNowPlaying.shared.clearIfAbandoned()
+    }
+
+    private static func switchOffAbandonedSensor() {
+        if proximityOwner == nil {
+            sensor.setEnabled(false)
+        }
     }
 
     // MARK: Audio Session
@@ -896,56 +934,90 @@ final class YapMeetingNowPlaying {
 
 // MARK: - Stem
 
+/// iOS's input mute, which is the whole app's. A test brings its own.
+struct YapInputMute {
+    var isMuted: @MainActor () -> Bool
+    var setMuted: @MainActor (Bool) throws -> Void
+
+    static let application = YapInputMute(
+        isMuted: {
+            guard #available(iOS 17.0, *) else { return false }
+            return AVAudioApplication.shared.isInputMuted
+        },
+        setMuted: { muted in
+            guard #available(iOS 17.0, *) else { return }
+            try AVAudioApplication.shared.setInputMuted(muted)
+        }
+    )
+}
+
 /// Makes a squeeze of an AirPods stem the Pause button of the meeting being recorded, and
 /// Pause in Yap the same as that squeeze: AirPods, the deck and the Lock Screen all agree.
 /// `YapStemMute` says what follows from what.
+///
+/// iOS may refuse to mute or unmute, as while the audio session changes hands. That is tried
+/// again a few times, and then whenever the audio session or the meeting changes, until it is
+/// done: also after the meeting, or the next dictation would hear nothing.
 @MainActor
 final class YapMeetingStem {
     /// The stem was squeezed: the meeting is to be paused, or to go on.
     var onPauseChange: (Bool) -> Void = { _ in }
 
     private var state = YapStemMute()
-    private var observer: NSObjectProtocol?
+    private let input: YapInputMute
+    private let retryDelays: [TimeInterval]
+    private var observers: [NSObjectProtocol] = []
+    /// What the input mute is known to be as far as Yap set it, or found it as it wanted it.
+    /// `nil` before the first meeting. A squeeze that is not the meeting's to answer, during a
+    /// dictation, does not change it: Yap does not undo that one.
+    private(set) var appliedMuted: Bool?
+    var desiredMuted: Bool { state.wantsInputMuted }
+    /// iOS has refused, and the input mute is not what it is to be.
+    private var isOutOfStep: Bool { appliedMuted != nil && appliedMuted != desiredMuted }
+    private var isApplying = false
+    private var retry: Task<Void, Never>?
+
+    /// - Parameter retryDelays: how long to wait before each further try, in seconds.
+    init(input: YapInputMute = .application, retryDelays: [TimeInterval] = [0.1, 0.3, 1, 3]) {
+        self.input = input
+        self.retryDelays = retryDelays
+    }
+
+    deinit {
+        retry?.cancel()
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
 
     /// A meeting is being recorded, and is not paused.
     func begin() {
         state.isRecording = true
         state.isPaused = false
-        if #available(iOS 17.0, *), observer == nil {
-            observer = NotificationCenter.default.addObserver(
-                forName: AVAudioApplication.inputMuteStateChangeNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.inputMuteChanged()
-                }
-            }
-        }
+        startObserving()
         sync()
     }
 
     /// The meeting has stopped. Whatever else listens is heard again.
     func end() {
         guard state.isRecording else { return }
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        observer = nil
+        state.isRecording = false
         state.isPaused = false
         sync()
-        state.isRecording = false
     }
 
     /// The meeting's Pause was switched, here or by the stem.
     func setPaused(_ paused: Bool) {
         state.isPaused = paused
+        guard state.isRecording else { return }
         sync()
     }
 
     /// A dictation has the microphone, or has given it back.
     func setDictating(_ dictating: Bool) {
+        // A mute that iOS has refused to lift is not a squeeze.
+        let wasOutOfStep = isOutOfStep
         state.isDictating = dictating
-        if !dictating, #available(iOS 17.0, *),
-           state.pause(afterDictationWithInputMuted: AVAudioApplication.shared.isInputMuted) {
+        guard state.isRecording || wasOutOfStep else { return }
+        if !dictating, !wasOutOfStep, state.pause(afterDictationWithInputMuted: input.isMuted()) {
             // Which comes back here with `setPaused`.
             onPauseChange(true)
             return
@@ -953,25 +1025,84 @@ final class YapMeetingStem {
         sync()
     }
 
+    private func startObserving() {
+        guard observers.isEmpty else { return }
+        func on(_ name: Notification.Name, _ action: @escaping @MainActor (YapMeetingStem) -> Void) {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self { action(self) }
+                }
+            })
+        }
+        if #available(iOS 17.0, *) {
+            on(AVAudioApplication.inputMuteStateChangeNotification) { $0.inputMuteChanged() }
+        }
+        for name in [
+            AVAudioSession.routeChangeNotification,
+            AVAudioSession.interruptionNotification,
+            AVAudioSession.mediaServicesWereResetNotification,
+            UIApplication.didBecomeActiveNotification
+        ] {
+            on(name) { $0.audioSessionChanged() }
+        }
+    }
+
     private func inputMuteChanged() {
-        guard #available(iOS 17.0, *) else { return }
+        // Yap's own change: `apply` knows how that went.
+        guard !isApplying else { return }
+        guard !isOutOfStep else {
+            // Either this has put it right, or it is a late notice of what was there before
+            // iOS refused. The meeting's Pause is as the user left it in both cases.
+            sync()
+            return
+        }
         // As it is now, and not as the notice says: one that was on its way while Pause was
         // pressed again is out of date.
-        if let paused = state.pause(forInputMuted: AVAudioApplication.shared.isInputMuted) {
+        if let paused = state.pause(forInputMuted: input.isMuted()) {
             onPauseChange(paused)
         }
     }
 
+    /// What iOS refused before, it may do now.
+    private func audioSessionChanged() {
+        guard isOutOfStep, !isApplying else { return }
+        sync()
+    }
+
+    /// Makes the input mute what it is to be, with all the tries there are.
     private func sync() {
-        guard state.isRecording, #available(iOS 17.0, *) else { return }
-        let application = AVAudioApplication.shared
-        let wanted = state.wantsInputMuted
-        guard application.isInputMuted != wanted else { return }
-        do {
-            try application.setInputMuted(wanted)
-        } catch {
-            // Pause works without it: the capture itself is held.
-            yapLog(.audio, "stem.mute_refused", ["muted": wanted, "code": YapDiagnosticLog.code(for: error)])
+        retry?.cancel()
+        retry = nil
+        apply(triesLeft: retryDelays[...])
+    }
+
+    private func apply(triesLeft delays: ArraySlice<TimeInterval>) {
+        let wanted = desiredMuted
+        if input.isMuted() != wanted {
+            isApplying = true
+            defer { isApplying = false }
+            do {
+                try input.setMuted(wanted)
+            } catch {
+                // Pause works without it: the capture itself is held.
+                yapLog(.audio, "stem.mute_refused", ["muted": wanted, "code": YapDiagnosticLog.code(for: error)])
+                appliedMuted = !wanted
+                guard let delay = delays.first else { return }
+                retry = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.apply(triesLeft: delays.dropFirst())
+                }
+                return
+            }
+        }
+        appliedMuted = wanted
+        if !state.isRecording {
+            // Nothing is muted any more, and no meeting is there to be paused.
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
         }
     }
 }

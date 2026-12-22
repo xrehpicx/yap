@@ -36,22 +36,32 @@ final class MeetingStemMute: @unchecked Sendable {
     /// not for this one.
     private var generation = 0
     private var isActive = false
+    /// The gate of the recording that is on, and what it knows that recording by.
+    private var claim: (gate: CollabSourceZeroGate, owner: Int)?
+    private let willSilence: @Sendable (Bool) -> Void
 
-    init(system: System = .audioApplication) {
+    /// - Parameter willSilence: runs on macOS's thread just before the mic is silenced or heard
+    ///   again. A test holds a squeeze up there.
+    init(system: System = .audioApplication, willSilence: @escaping @Sendable (Bool) -> Void = { _ in }) {
         self.system = system
+        self.willSilence = willSilence
     }
 
     /// A recording has begun, unmuted.
     /// - Parameters:
-    ///   - silence: silences the mic, or lets it be heard. Called at once, on any thread.
+    ///   - gate: silences the mic, or lets it be heard, at once and on any thread. It is the
+    ///     same one for every recording, so a squeeze that was held up may reach it when the next
+    ///     recording is on: the gate itself refuses that.
     ///   - onChange: the same news for the UI, on the main thread.
-    func begin(silence: @escaping @Sendable (Bool) -> Void, onChange: @escaping (Bool) -> Void) {
-        let current = advance(active: true)
+    func begin(gate: CollabSourceZeroGate, onChange: @escaping (Bool) -> Void) {
+        let owner = gate.claimMute()
+        let current = advance(active: true, claim: (gate, owner))
         queue.async { [self] in
             do {
                 try system.setHandler { [weak self] muted in
                     guard let self, self.isCurrent(current) else { return true }
-                    silence(muted)
+                    self.willSilence(muted)
+                    guard gate.setMuted(muted, owner: owner) else { return true }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.isCurrent(current) else { return }
                         onChange(muted)
@@ -80,9 +90,13 @@ final class MeetingStemMute: @unchecked Sendable {
     func end() {
         lock.lock()
         let active = isActive
+        let claim = claim
         lock.unlock()
         guard active else { return }
-        advance(active: false)
+        advance(active: false, claim: nil)
+        if let claim {
+            claim.gate.releaseMute(owner: claim.owner)
+        }
         queue.async { [self] in
             try? system.setMuted(false)
             try? system.setHandler(nil)
@@ -95,11 +109,12 @@ final class MeetingStemMute: @unchecked Sendable {
     }
 
     @discardableResult
-    private func advance(active: Bool) -> Int {
+    private func advance(active: Bool, claim: (gate: CollabSourceZeroGate, owner: Int)?) -> Int {
         lock.lock()
         defer { lock.unlock() }
         generation += 1
         isActive = active
+        self.claim = claim
         return generation
     }
 
