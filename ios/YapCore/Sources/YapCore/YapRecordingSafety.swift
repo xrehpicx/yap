@@ -16,6 +16,8 @@ public enum YapRecordingPauseReason: String, Codable, CaseIterable, Hashable, Se
     case dictation
     /// iOS took the microphone away (a call, another app recording).
     case interruption
+    /// The Mac's lid was closed. Never an iPhone's own reason: only a Mac's timeline has it.
+    case lidClosed
 }
 
 // MARK: - The Gate
@@ -173,6 +175,21 @@ public struct YapAmbientCaptureCore: Sendable {
 
     public var admitsAudio: Bool {
         gate.admitsAudio
+    }
+
+    /// Seconds of audio taken in since `begin`.
+    public var streamTime: TimeInterval {
+        segmenter.streamTime
+    }
+
+    /// Where in that audio the next sample goes.
+    public var nextSampleTime: TimeInterval {
+        segmenter.nextSampleTime
+    }
+
+    /// Where in that audio the utterance being said right now began; `nil` in a silence.
+    public var currentUtteranceStart: TimeInterval? {
+        gate.isOpen ? segmenter.currentUtteranceStart : nil
     }
 
     /// Starts segmenting, already paused for `reasons`: a meeting paused before the

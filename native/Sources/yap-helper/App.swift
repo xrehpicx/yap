@@ -282,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()
@@ -4105,7 +4106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func playSound(_ cue: SoundCue) {
-        guard config.sounds else { return }
+        // Not through the speakers into a call that has the microphone (`CallAudioGuard`).
+        guard config.sounds, CallAudioGuard.allowsSoundNow() else { return }
         SoundPlayer.shared.play(cue, in: SoundPack.named(config.soundPack))
     }
 

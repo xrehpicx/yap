@@ -645,8 +645,20 @@ public enum YapMeetingLibrary {
         return formatter.string(from: date)
     }
 
-    /// The turn a mark points at: the last one that had started when it was made.
+    /// The turn a mark points at: the last one that had started by then.
+    ///
+    /// A mark made while somebody was talking sits at the start of their turn, worked out
+    /// before the turn was written down. The two can differ by a buffer of audio, and both
+    /// are stored in whole seconds, so it is given the turn that starts nearest to it.
     public static func turn(for bookmark: YapMomentBookmark, in turns: [YapTranscriptTurn]) -> YapTranscriptTurn? {
-        turns.last { $0.timestamp <= bookmark.timestamp } ?? turns.first
+        if bookmark.isSnapped {
+            func distance(_ turn: YapTranscriptTurn) -> TimeInterval {
+                abs(turn.timestamp.timeIntervalSince(bookmark.timestamp))
+            }
+            if let nearest = turns.min(by: { distance($0) < distance($1) }), distance(nearest) <= 1 {
+                return nearest
+            }
+        }
+        return turns.last { $0.timestamp <= bookmark.timestamp } ?? turns.first
     }
 }

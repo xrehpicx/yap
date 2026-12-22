@@ -1,6 +1,7 @@
 import Combine
 import UIKit
 import SwiftUI
+import UniformTypeIdentifiers
 import YapCore
 
 /// State for the keyboard extension. Talks to the host app only through the App Group
@@ -864,7 +865,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         showsResultActions = inserted
         offersUndoFirst = inserted && offersUndo
         if copies, settings.autoCopyDictations, hasFullAccess {
-            UIPasteboard.general.string = text
+            // Nobody pressed Copy: it stays on this iPhone, and never replaces what was
+            // just copied on a Mac nearby (Universal Clipboard). Copy still goes there.
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
             flash(inserted ? "Inserted · Copied" : "Copied", duration: offersUndo ? 6 : 1.4)
         } else if inserted {
             flash("Inserted", duration: offersUndo ? 6 : 1.4)

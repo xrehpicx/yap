@@ -876,24 +876,35 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
 /// A moment the user marked during Ambient Listening or a meeting.
 public struct YapMomentBookmark: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
+    /// The moment that is marked: when the thought began, or the tap when there was none.
     public var timestamp: Date
     public var source: YapTurnSource
     public var sessionId: UUID?
-    /// Seconds into the session when the mark was made.
+    /// The same moment, in seconds into the session.
     public var offsetSeconds: Double
+    /// Seconds into the session when Mark was pressed (`YapMarkSnapper`). `nil` for a mark
+    /// that was put at a place, and for one made before Yap kept this.
+    public var rawTapOffsetSeconds: Double?
 
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
         source: YapTurnSource = .ambient,
         sessionId: UUID? = nil,
-        offsetSeconds: Double = 0
+        offsetSeconds: Double = 0,
+        rawTapOffsetSeconds: Double? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
         self.source = source
         self.sessionId = sessionId
         self.offsetSeconds = offsetSeconds
+        self.rawTapOffsetSeconds = rawTapOffsetSeconds
+    }
+
+    /// It was moved back from the tap to the start of what was being said.
+    public var isSnapped: Bool {
+        rawTapOffsetSeconds.map { $0 > offsetSeconds } ?? false
     }
 
     /// "0:42", "12:05", "1:02:09".

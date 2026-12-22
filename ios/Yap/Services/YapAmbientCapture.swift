@@ -26,6 +26,9 @@ final class YapMicrophoneFeed: @unchecked Sendable {
         /// When the first sample was said, by the clock of `ProcessInfo.systemUptime`;
         /// `nil` when the microphone gave no time.
         var startUptime: TimeInterval?
+        /// The latest the first sample can have been said: all of it was by the time it
+        /// arrived.
+        var latestStartUptime: TimeInterval
         /// When the microphone handed it over, by the clock of `YapAudioTapQueue.now()`.
         var arrivedAt: TimeInterval
     }
@@ -208,13 +211,15 @@ final class YapMicrophoneFeed: @unchecked Sendable {
             // later than it takes to say it before it arrived. Read any later, what came
             // before a touch would pass for what came after it.
             let startUptime = packet.uptime.map { min($0, packet.arrivedAt - Double(packet.count) / rate) }
+            let latestStartUptime = packet.arrivedAt - Double(packet.count) / rate
             let longest = max(1, Int(inputSampleRate * Self.stretchDuration))
             var offset = 0
             while offset < samples.count {
                 let count = min(samples.count - offset, longest)
                 let stretch = UnsafeBufferPointer(rebasing: samples[offset..<(offset + count)])
                 let uptime = startUptime.map { $0 + Double(offset) / inputSampleRate }
-                resample(stretch, uptime: uptime, arrivedAt: packet.arrivedAt, body)
+                let latest = latestStartUptime + Double(offset) / inputSampleRate
+                resample(stretch, uptime: uptime, latestStartUptime: latest, arrivedAt: packet.arrivedAt, body)
                 offset += count
             }
         }
@@ -227,6 +232,7 @@ final class YapMicrophoneFeed: @unchecked Sendable {
     private func resample(
         _ samples: UnsafeBufferPointer<Float>,
         uptime: TimeInterval?,
+        latestStartUptime: TimeInterval,
         arrivedAt: TimeInterval,
         _ body: (Audio) -> Void
     ) {
@@ -272,6 +278,7 @@ final class YapMicrophoneFeed: @unchecked Sendable {
             samples: UnsafeBufferPointer(rebasing: resampled[0..<count]),
             rms: (sum / Double(samples.count)).squareRoot(),
             startUptime: startUptime,
+            latestStartUptime: latestStartUptime,
             arrivedAt: arrivedAt
         ))
         // Nothing of it stays behind here either.
@@ -311,15 +318,53 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// meeting waits here for its last words.
     let drains = YapDrainTracker<UUID?>()
 
-    private let config: YapUtteranceSegmenterConfig
     /// Never taken on the audio thread, which only ever writes to `feed`.
     private let lock = NSLock()
     private let feed = YapMicrophoneFeed(label: "com.yap-dictate.ios.ambient-feed")
     private var core: YapAmbientCaptureCore
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
+    /// When the last few utterances were said. Under `lock`, like the core.
+    private var trail = YapUtteranceTrail()
+    /// When the audio in the core was said. Under `lock` as well.
+    private var timeline = YapCaptureTimeline()
+
+    /// The box that is capturing. Mark asks it what was just being said.
+    private final class Live: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var stored: YapAmbientCaptureBox?
+
+        var box: YapAmbientCaptureBox? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return stored
+            }
+            set {
+                lock.lock()
+                stored = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    private static let live = Live()
+
+    /// When the last few utterances of the running capture were said, the one being said
+    /// right now included. Times only; empty while nothing is captured.
+    static func recentUtterances(at now: Date) -> [YapRecentUtterance] {
+        live.box?.recentUtterances(at: now) ?? []
+    }
+
+    private func recentUtterances(at now: Date) -> [YapRecentUtterance] {
+        lock.lock()
+        defer { lock.unlock() }
+        // What was said up to the press may still be waiting in the feed.
+        drain()
+        guard core.gate.isOpen else { return [] }
+        return trail.recent(at: now, in: core, currentStartedAt: core.currentUtteranceStart.flatMap(date(at:)))
+    }
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
-        self.config = config
         self.core = YapAmbientCaptureCore(config: config)
         feed.start { [weak self] in
             guard let self else { return }
@@ -354,8 +399,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         let previous = self.continuation
         self.continuation = continuation
         core.begin(pausedFor: reasons)
+        trail.reset()
+        timeline.reset()
         updateFeed()
         lock.unlock()
+        Self.live.box = self
         previous?.finish()
         return stream
     }
@@ -368,8 +416,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         updateFeed()
         let continuation = self.continuation
         self.continuation = nil
-        lock.unlock()
         deliver(last, to: continuation)
+        lock.unlock()
         continuation?.finish()
     }
 
@@ -379,9 +427,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         lock.lock()
         drain()
         let last = core.flush()
-        let continuation = self.continuation
-        lock.unlock()
         deliver(last, to: continuation)
+        lock.unlock()
     }
 
     /// Pauses the capture for `reason`, or lifts that pause: the Pause button of a
@@ -395,9 +442,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         drain()
         let last = core.setPaused(paused, reason: reason)
         updateFeed()
-        let continuation = self.continuation
-        lock.unlock()
         deliver(last, to: continuation)
+        lock.unlock()
     }
 
     /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut
@@ -407,9 +453,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         // What came in before this is still the conversation it was said in.
         drain()
         let last = core.setMeeting(id)
-        let continuation = self.continuation
-        lock.unlock()
         deliver(last, to: continuation)
+        lock.unlock()
     }
 
     /// The loudest the microphone has been since this was last asked, on the same 0...1
@@ -441,6 +486,9 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
 
     /// Takes in what the microphone has delivered. Under the lock.
     private func drain() {
+        // Handed over once everything is in: what comes after an utterance can tell more
+        // about when it was said.
+        var finished: [YapAmbientCaptureCore.Captured] = []
         feed.drain { audio in
             guard core.admitsAudio, !audio.samples.isEmpty else { return }
             var sum: Double = 0
@@ -448,26 +496,32 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
                 sum += Double(value) * Double(value)
             }
             let level = min(1.0, max(0.05, (sum / Double(audio.samples.count)).squareRoot() * 6.0))
-            let finished = core.append(audio.samples, level: level)
+            timeline.note(
+                at: core.nextSampleTime, saidAt: audio.startUptime, noLaterThan: audio.latestStartUptime
+            )
+            finished += core.append(audio.samples, level: level)
             // What the capture took in for a meeting is that meeting's audio, when its audio
             // is being kept (`YapMeetingAudioRecorder`). Only copied here, never written.
             if let meeting = core.meetingId {
                 YapMeetingAudioRecorder.shared.append(audio.samples, meeting: meeting)
             }
-            for captured in finished {
-                deliver(captured, to: continuation)
-            }
+        }
+        for captured in finished {
+            deliver(captured, to: continuation)
         }
     }
 
-    /// Hands one utterance to whoever transcribes them, and counts it as on its way.
+    /// Hands one utterance to whoever transcribes them, and counts it as on its way. Under the
+    /// lock, which it must not take itself: `drain` already has it.
     private func deliver(
         _ captured: YapAmbientCaptureCore.Captured?,
         to continuation: AsyncStream<YapCapturedUtterance>.Continuation?
     ) {
         guard let captured, let continuation else { return }
         drains.begin(captured.meetingId)
-        switch continuation.yield(Self.stamp(captured, config: config)) {
+        let stamped = stamp(captured)
+        trail.note(stamped.utterance, meetingId: stamped.meetingId, startedAt: stamped.startedAt)
+        switch continuation.yield(stamped) {
         case .enqueued:
             break
         case .dropped(let lost):
@@ -480,20 +534,20 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         }
     }
 
-    /// Works out when the utterance began from the moment it was handed over.
-    private static func stamp(
-        _ captured: YapAmbientCaptureCore.Captured,
-        config: YapUtteranceSegmenterConfig
-    ) -> YapCapturedUtterance {
-        let utterance = captured.utterance
-        // An utterance that ended on a pause is handed over once the pause has run its
-        // length; the short pad of quiet kept at its end is already part of its duration.
-        let waited = utterance.reason == .silence ? max(0, config.silenceToFlush - config.trailingPad) : 0
-        return YapCapturedUtterance(
-            utterance: utterance,
-            startedAt: Date().addingTimeInterval(-(utterance.duration + waited)),
+    /// Works out when the utterance began from where it lies in the audio. Not from the
+    /// moment it is handed over: its audio may have waited, and the quiet after it as well.
+    private func stamp(_ captured: YapAmbientCaptureCore.Captured) -> YapCapturedUtterance {
+        YapCapturedUtterance(
+            utterance: captured.utterance,
+            startedAt: date(at: captured.utterance.startOffset)
+                ?? Date().addingTimeInterval(-captured.utterance.duration),
             meetingId: captured.meetingId
         )
+    }
+
+    /// When this place in the capture's audio was said, on the wall. Under the lock.
+    private func date(at position: TimeInterval) -> Date? {
+        timeline.uptime(at: position).map { Date().addingTimeInterval($0 - YapAudioTapQueue.now()) }
     }
 }
 
