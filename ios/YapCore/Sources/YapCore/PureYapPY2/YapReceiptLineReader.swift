@@ -27,25 +27,20 @@ public enum YapReceiptLineReader {
         var totals: [Int] = [], subtotals: [Int] = [], tips: [Int] = []
         var taxes = 0, discounts = 0, hasTax = false, isReadable = true, mayHaveName = true
         // Below "Wi-Fi password:" comes the password, also when there is an amount behind it.
-        var isBelowHeader = false
+        var trail = YapPY2HeaderTrail()
         for raw in lines {
             guard raw.utf8.prefix(maxLineBytes + 1).count <= maxLineBytes else {
-                // Too long to say what it is, and so what is below it.
-                isBelowHeader = true
+                trail.passUnreadable()
                 continue
             }
             let line = YapPY2SecretScrubber.visible(raw)
-            // Blank lines and rules are not what a header is about.
             guard line.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
             let priced = split(line, exponent: exponent)
+            let passed = trail.pass(texts(of: raw, label: priced?.label), isPriced: priced != nil)
+            if passed.isHeader { mayHaveName = false }
             // Judged as it was read: what `visible` takes out may be what broke a secret word up.
-            let isSecret = isBelowHeader
+            let isSecret = passed.isSecret
                 || (YapPY2SecretScrubber.hidesSomething(raw) && YapPY2SecretScrubber.hasSecret(raw, isSpoken: false))
-            // An amount by itself is not it either.
-            if priced?.label.contains(where: { $0.isLetter || $0.isNumber }) ?? true {
-                isBelowHeader = isHeader(raw, label: priced?.label)
-                if isBelowHeader { mayHaveName = false }
-            }
             guard let (label, amount) = priced else {
                 // The first line of words that is not an amount is the name of the place.
                 if mayHaveName, receipt.merchant == nil, receipt.items.isEmpty, line.contains(where: \.isLetter), kind(of: line) == .item {
@@ -97,13 +92,22 @@ public enum YapReceiptLineReader {
 
     // MARK: Lines
 
+    /// What `YapPY2HeaderTrail` is to look at.
+    ///
     /// - Parameter label: the line without its amount, when it has one.
-    private static func isHeader(_ raw: String, label: String?) -> Bool {
-        guard let label else { return YapPY2SecretScrubber.isHeader(raw, isPriced: false) }
-        if YapPY2SecretScrubber.isHeader(label, isPriced: true) { return true }
+    private static func texts(of raw: String, label: String?) -> [String] {
+        guard let label else { return [raw] }
+        // An amount by itself.
+        guard label.contains(where: { $0.isLetter || $0.isNumber }) else { return [] }
         // The label has lost its tabs, and the colon of "PIN : $0.00".
-        guard let digit = raw.lastIndex(where: \.isNumber), let gap = raw[..<digit].lastIndex(where: \.isWhitespace) else { return false }
-        return YapPY2SecretScrubber.isHeader(String(raw[..<gap]), isPriced: true)
+        guard let digit = raw.lastIndex(where: \.isNumber), let gap = raw[..<digit].lastIndex(where: \.isWhitespace) else { return [label] }
+        return [label, String(raw[..<gap])]
+    }
+
+    /// The same for the name of an item, which should have no amount in it but may.
+    static func texts(ofItem name: String, exponent: Int) -> [String] {
+        guard YapPY2SecretScrubber.fits(name) else { return [name] }
+        return texts(of: name, label: split(YapPY2SecretScrubber.visible(name), exponent: exponent)?.label)
     }
 
     private static let skippedWords: Set<String> = [

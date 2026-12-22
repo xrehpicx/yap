@@ -143,8 +143,12 @@ enum YapPY2SecretScrubber {
     /// Not secret words by themselves, but with a colon behind them a value follows.
     private static let headerNames: Set<String> = ["code", "codes", "key", "keys", "pass", "wifi", "wlan"]
     private static let headerTails: Set<String> = ["code", "codes", "number", "no"]
+    /// "PIN for" and "guests:" are about the PIN.
+    private static let headerLinks: Set<String> = ["for", "to", "of", "is", "at", "in", "on"]
     /// Of a longer line, only the end says what comes below it.
     private static let maxHeaderCharacters = 200
+    /// How much on either side of a line break is looked at for a word or label broken by it.
+    private static let maxSeamCharacters = 80
 
     /// Whether what stands below `text` is a secret, whatever it looks like: "Wi-Fi password:",
     /// "PIN", "Door code:". A text too long to be judged counts as one.
@@ -155,10 +159,46 @@ enum YapPY2SecretScrubber {
         guard fits(text) else { return true }
         let bare = folded(text)
         if isPriced, !bare.contains(where: headerMarks.contains), !hasSecret(text, isSpoken: false) { return false }
-        return readings(of: text, bare: bare).texts.contains(where: endsInLabel)
+        return readings(of: text, bare: bare).texts.contains { endsInLabel($0, isWrapped: false) }
     }
 
-    private static func endsInLabel(_ reading: String) -> Bool {
+    /// Whether `first` and the line below it are one header that did not fit on a line:
+    /// "Wi-Fi pass" and "word:", "API" and "key". The line break between them is read as a
+    /// space and as nothing at all.
+    static func isWrappedHeader(_ first: String, _ second: String, isPriced: Bool) -> Bool {
+        // Of a longer one, `endsInLabel` would not get to see the first line.
+        guard second.count <= maxHeaderCharacters else { return false }
+        let text = first.suffix(maxSeamCharacters) + "\n" + second
+        let bare = folded(text)
+        if isPriced, !bare.contains(where: headerMarks.contains), !hasSecret(text, isSpoken: false) { return false }
+        return readings(of: text, bare: bare).texts.contains { endsInLabel($0, isWrapped: true) }
+    }
+
+    /// Whether a secret begins on the line above: "Pa" and "ssword: sunflower". Not when that
+    /// line has one of its own, which says nothing about this one.
+    static func hasWrappedSecret(_ first: String, _ second: String) -> Bool {
+        // The label is above and the value here. "7UP" is no value for the "Enamel pin" below.
+        let above = first.suffix(maxSeamCharacters).split(separator: " ").filter { $0.first?.isNumber == false }.joined(separator: " ")
+        guard !above.isEmpty else { return false }
+        // "BAR&GRILL" and "2 Burger" look like a password when nothing is between them.
+        let gap = second.first?.isNumber == true ? " " : "\n"
+        return hasSecret(above + gap + second.prefix(maxSeamCharacters), isSpoken: false) && !hasSecret(above, isSpoken: false)
+    }
+
+    /// Whether there is a colon or the like behind the last word.
+    static func endsInMark(_ text: String) -> Bool {
+        folded(text).reversed().prefix { !$0.isLetter && !$0.isNumber }.contains(where: headerMarks.contains)
+    }
+
+    /// Whether a value stands behind the label on the same line: "Password: demo".
+    static func hasLabelAndValue(_ text: String) -> Bool {
+        guard let mark = folded(text).split(whereSeparator: headerMarks.contains).dropFirst().last else { return false }
+        return mark.contains { $0.isLetter || $0.isNumber } && hasSecret(text, isSpoken: false)
+    }
+
+    /// - Parameter isWrapped: the reading is two lines. A secret word somewhere in the first is
+    ///   not enough then: "Chef's Secret" and "Items:" have nothing to do with each other.
+    private static func endsInLabel(_ reading: String, isWrapped: Bool) -> Bool {
         // "P.I.N.:" and "T0ken:" as "pin:" and "token:".
         let words = reading.suffix(maxHeaderCharacters).split(separator: " ").map { word -> String in
             let name = squeezed(word.trimmingCharacters(in: .punctuationCharacters))
@@ -167,11 +207,16 @@ enum YapPY2SecretScrubber {
         let line = words.joined(separator: " ")
         let names = line.lowercased().split { !$0.isLetter }.map(String.init)
         let end = line.reversed().prefix { !$0.isLetter && !$0.isNumber }
-        if end.contains(where: headerMarks.contains), names.contains(where: { headerNames.contains($0) || isSecretWord($0) }) { return true }
+        if end.contains(where: headerMarks.contains), names.indices.contains(where: { index in
+            guard headerNames.contains(names[index]) || isSecretWord(names[index]) else { return false }
+            return !isWrapped || index == names.count - 1 || headerLinks.contains(names[index + 1])
+        }) { return true }
         // "PIN code" is no more than "PIN".
         let short = words.filter { !headerTails.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }.joined(separator: " ")
-        // `YapSensitiveText` leaves out the line below a label. Any harmless word shows whether it does.
-        return Set([line, short]).contains { !YapSensitiveText.safeLines([$0, "tea"]).contains("tea") }
+        // `YapSensitiveText` leaves out the line below a label. Any harmless one shows whether it
+        // does. Below "Wi-Fi: Guest" only a single word is, and the second line was that already.
+        let below = isWrapped ? "green tea" : "tea"
+        return Set([line, short]).contains { !YapSensitiveText.safeLines([$0, below]).contains(below) }
     }
 
     /// A tab, a line break, or a space that is not the one on the keyboard.
@@ -448,5 +493,49 @@ enum YapPY2SecretScrubber {
 
     private static func isWordCharacter(_ character: Character) -> Bool {
         character.isLetter || character.isNumber || character == "-" || character == "_"
+    }
+}
+
+/// Goes down the lines of a receipt, or its items, and says which of them are the secret that a
+/// header above them announced. Each line is looked at together with one other at most.
+struct YapPY2HeaderTrail {
+    private var isBelowHeader = false
+    /// The last line with text on it, without its amount.
+    private var above: (text: String, isPriced: Bool)?
+
+    /// A line that is too long to say what it is, and so what is below it.
+    mutating func passUnreadable() {
+        isBelowHeader = true
+        above = nil
+    }
+
+    /// - Parameters:
+    ///   - texts: the line without its amount, in each of the ways it can be read.
+    ///   - isPriced: it had an amount.
+    /// - Returns: whether the line must not be shown, and whether it is a header itself.
+    mutating func pass(_ texts: [String], isPriced: Bool) -> (isSecret: Bool, isHeader: Bool) {
+        let seen = texts.map(YapPY2SecretScrubber.visible)
+        // Blank lines, rules and lone amounts are not what a header is about.
+        guard let text = seen.first(where: { $0.contains { $0.isLetter || $0.isNumber } }) else { return (isBelowHeader, false) }
+        guard texts.allSatisfy(YapPY2SecretScrubber.fits) else {
+            passUnreadable()
+            return (true, true)
+        }
+        var isSecret = isBelowHeader
+        // "Wi-Fi code" and "for guests:" is still the header.
+        var isHeader = isBelowHeader && seen.contains(where: YapPY2SecretScrubber.endsInMark)
+            || texts.contains { YapPY2SecretScrubber.isHeader($0, isPriced: isPriced) }
+        if let above {
+            isSecret = isSecret || YapPY2SecretScrubber.hasWrappedSecret(above.text, text)
+            // What "Password: demo" is about is on that line, and not below the next.
+            if !isHeader, isBelowHeader || !YapPY2SecretScrubber.hasLabelAndValue(above.text) {
+                isHeader = Set(seen).contains {
+                    YapPY2SecretScrubber.isWrappedHeader(above.text, $0, isPriced: isPriced || above.isPriced)
+                }
+            }
+        }
+        isBelowHeader = isHeader
+        above = (text, isPriced)
+        return (isSecret, isHeader)
     }
 }
