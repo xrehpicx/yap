@@ -193,6 +193,9 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// The colors of a trail that has more than one, and what each place along it takes
     /// its own from. `nil` for a trail of one color: `glideTrailFill`.
     public var glideTrailGradient: GlideTrailGradient?
+    /// The trail's shape and width, and the color as it was picked. What it is filled with is
+    /// `glideTrailFill` or `glideTrailGradient`: the same color, seen on these keys.
+    public var glideTrailStyle = YapGlideTrailStyle.default
 
     public struct GlideTrailGradient: Equatable {
         public var palette: YapGlideTrailPalette
@@ -284,6 +287,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// Gives the trail the color the user picked, moved toward black or white only as far
     /// as it takes to be seen on this theme's letter caps. The theme's own is left as it is.
     private mutating func colorTrail(_ color: YapGlideTrailColor) {
+        glideTrailStyle.color = color
         guard color != .themeAccent else { return }
         let contrast = accessibility.increaseContrast
         let trail = YapGlideTrailPalette(

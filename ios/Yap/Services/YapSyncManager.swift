@@ -57,6 +57,8 @@ final class YapSyncManager: ObservableObject {
     private let tokens: YapSyncTokenStoring
     private var browser: NWBrowser?
     private var pendingAutoSync: Task<Void, Never>?
+    /// Settings the primary's away host could not be saved to: see `retryAwayHost`.
+    private var awayHostRetry: Task<Void, Never>?
     private var isSyncing = false
     private var syncAgainWhenDone = false
     /// How far each paired Mac's clock is from this iPhone's, from the syncs since launch.
@@ -170,6 +172,8 @@ final class YapSyncManager: ObservableObject {
         // A Mac that is no longer paired is owed nothing.
         telemetryStore.retainWatermarks(forMacIDs: Set(loaded.macs.map(\.id)))
         self.telemetrySync.lastSyncedAt = loaded.primaryMac.flatMap { telemetryStore.lastSyncedAt(forMacID: $0.id) }
+        // Yap was closed before Settings could be saved.
+        retryAwayHost()
     }
 
     var isPaired: Bool {
@@ -292,12 +296,12 @@ final class YapSyncManager: ObservableObject {
         if becomesPrimary {
             // A typed address is the primary's "Away From This Wi-Fi" host, which Settings holds.
             if endpoint.kind == .host {
-                settingsChanged = saveAwayHostInSettings(endpoint)
+                settingsChanged = store.saveAwayHost(endpoint, in: &next)
             }
-            if autoFillExtraHost(
+            if store.autoFillAwayHost(
                 from: response.tailscaleHost,
                 port: response.port ?? next.knownPort,
-                state: &next
+                in: &next
             ) {
                 settingsChanged = true
             }
@@ -329,17 +333,6 @@ final class YapSyncManager: ObservableObject {
         return macID
     }
 
-    /// Fills in the "Away From This Wi-Fi" host from the Tailscale address the Mac reported,
-    /// unless the person typed their own. Returns `true` when Settings changed.
-    private func autoFillExtraHost(from reported: String?, port: Int, state: inout YapSyncState) -> Bool {
-        var settings = store.loadSettings()
-        guard YapTailscaleAutoFill.apply(reported: reported, port: port, settings: &settings, state: &state) else {
-            return false
-        }
-        store.saveSettings(settings)
-        return true
-    }
-
     /// Forgets one paired Mac. When it was the Primary Sync Mac the next one takes over,
     /// and syncs in full; with none left, Yap is unpaired.
     func unpair(macID: UUID) {
@@ -361,7 +354,7 @@ final class YapSyncManager: ObservableObject {
             // The Vibes and their covers came from that Mac, and the user is done with it.
             forgetMacVibes(keepingPrivateCovers: false)
             if let successor = next.primaryMac {
-                settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
+                settingsChanged = store.saveAwayHost(successor.awayEndpoint, in: &next)
             }
         }
         commit(next)
@@ -382,7 +375,7 @@ final class YapSyncManager: ObservableObject {
     func setPrimarySyncMac(_ macID: UUID) {
         var next = store.loadSyncState()
         // The outgoing primary keeps the away host Settings holds for it.
-        next.setPrimaryAwayHost(savedAwayHost())
+        noteSavedAwayHost(in: &next)
         guard next.setPrimarySyncMac(id: macID) else { return }
         yapLog(.sync, "primary.changed", ["macs": next.macs.count])
         pendingAutoSync?.cancel()
@@ -391,7 +384,7 @@ final class YapSyncManager: ObservableObject {
         warmEndpoint = nil
         // The outgoing primary stays paired and can be made the primary again.
         forgetMacVibes(keepingPrivateCovers: true)
-        saveAwayHostInSettings(next.primaryMac?.awayEndpoint)
+        store.saveAwayHost(next.primaryMac?.awayEndpoint, in: &next)
         commit(next)
         activity = .idle
         onDataMerged?()
@@ -858,6 +851,7 @@ final class YapSyncManager: ObservableObject {
         )
 
         var changed = false
+        var isAllSaved = true
         if merged.history != local.history {
             store.saveHistory(merged.history)
             changed = true
@@ -870,18 +864,19 @@ final class YapSyncManager: ObservableObject {
             var settings = store.loadSettings()
             settings.vocabulary = merged.vocabulary
             settings.snippets = merged.snippets
-            store.saveSettings(settings)
+            isAllSaved = store.saveSettings(settings)
             changed = true
         }
         if merged.learned != local.learned {
             store.saveLearnedCorrections(merged.learned)
             changed = true
         }
-        if autoFillExtraHost(from: response.tailscaleHost, port: next.knownPort, state: &next) {
+        if store.autoFillAwayHost(from: response.tailscaleHost, port: next.knownPort, in: &next) {
             changed = true
         }
 
-        if response.serverTime > 0 {
+        // Otherwise the next sync asks for the same again.
+        if response.serverTime > 0, isAllSaved {
             next.lastServerTime = response.serverTime
         }
         next.lastPushedAt = builtAt.timeIntervalSince1970
@@ -1100,7 +1095,7 @@ final class YapSyncManager: ObservableObject {
             next.removePairedMac(id: primary.id)
             forgetMacVibes(keepingPrivateCovers: true)
             if let successor = next.primaryMac {
-                settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
+                settingsChanged = store.saveAwayHost(successor.awayEndpoint, in: &next)
             }
         } else {
             next.isPaired = false
@@ -1120,7 +1115,7 @@ final class YapSyncManager: ObservableObject {
     /// "Away From This Wi-Fi" host included, and publishes it.
     private func commit(_ next: YapSyncState) {
         var next = next
-        next.setPrimaryAwayHost(savedAwayHost())
+        noteSavedAwayHost(in: &next)
         next.reconcilePairedMacs()
         store.saveSyncState(next)
         let previousPrimary = state.primaryMac?.id
@@ -1141,27 +1136,39 @@ final class YapSyncManager: ObservableObject {
         if next.primaryMac?.id != previousPrimary {
             refreshTelemetrySyncStatus()
         }
+        retryAwayHost()
     }
 
-    /// The primary's "Away From This Wi-Fi" host as Settings holds it.
-    private func savedAwayHost() -> YapSyncEndpoint? {
+    /// Writes the primary's "Away From This Wi-Fi" host, as Settings holds it, into its record.
+    /// Settings that could not be saved hold an older one, or another Mac's: not that then.
+    private func noteSavedAwayHost(in next: inout YapSyncState) {
+        guard next.owesAwayHostToSettings != true else { return }
         let settings = store.loadSettings()
         let host = settings.macCompanionHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else { return nil }
-        return YapSyncEndpoint(host: host, port: settings.macCompanionPort)
+        next.setPrimaryAwayHost(host.isEmpty ? nil : YapSyncEndpoint(host: host, port: settings.macCompanionPort))
     }
 
-    /// Writes the primary's "Away From This Wi-Fi" host to Settings; `nil` clears it.
-    /// Returns whether Settings changed, in which case the app has to reload them.
-    @discardableResult
-    private func saveAwayHostInSettings(_ endpoint: YapSyncEndpoint?) -> Bool {
-        var settings = store.loadSettings()
-        let host = endpoint?.name ?? ""
-        let port = endpoint?.port ?? YapPeerSyncConstants.defaultPort
-        guard settings.macCompanionHost != host || settings.macCompanionPort != port else { return false }
-        settings.macCompanionHost = host
-        settings.macCompanionPort = port
-        store.saveSettings(settings)
+    /// Settings could not be saved with the primary's "Away From This Wi-Fi" host. Tries again
+    /// until they are; the host is in the sync state meanwhile.
+    private func retryAwayHost() {
+        guard awayHostRetry == nil, state.owesAwayHostToSettings == true else { return }
+        yapLog(.sync, "away_host.save_retry")
+        awayHostRetry = Task { @MainActor [weak self] in
+            await YapSaveRetry.run { self?.saveOwedAwayHost() ?? true }
+        }
+    }
+
+    /// Returns whether Settings are owed nothing any more.
+    private func saveOwedAwayHost() -> Bool {
+        var next = store.loadSyncState()
+        let isOwed = next.owesAwayHostToSettings == true
+        let settingsChanged = store.saveOwedAwayHost(in: &next)
+        guard next.owesAwayHostToSettings != true else { return false }
+        awayHostRetry = nil
+        if isOwed { commit(next) }
+        if settingsChanged {
+            onDataMerged?()
+        }
         return true
     }
 
@@ -1230,7 +1237,7 @@ extension YapSyncManager {
         guard let mac = next.pairedMac(id: macID) else { return }
         var settingsChanged = false
         if mac.isPrimarySync {
-            settingsChanged = saveAwayHostInSettings(endpoint)
+            settingsChanged = store.saveAwayHost(endpoint, in: &next)
         } else {
             next.updatePairedMac(id: macID) { mac in
                 mac.manualHost = endpoint?.name

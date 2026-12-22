@@ -540,7 +540,7 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         assertOrder("YapVisualCaptureService.shared.setPrivacyLock(enabled) {", "store.saveSettings(next)", in: toggle)
         assertOrder("store.saveSettings(next)", "applyPrivacyLockEffects(effects)", in: toggle)
         let adopt = block(in: model, from: "private func adoptStoredSettings() {")
-        assertOrder("let loaded = store.loadSettings()", "applyPrivacyLockEffects(", in: adopt)
+        assertOrder("let stored = store.loadSettings()", "applyPrivacyLockEffects(", in: adopt)
 
         XCTAssertTrue(YapPrivacyLock.effects(wasEnabled: false, isEnabled: true).refreshesWidgets)
         XCTAssertTrue(YapPrivacyLock.effects(wasEnabled: true, isEnabled: false).refreshesWidgets)

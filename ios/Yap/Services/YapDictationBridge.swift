@@ -344,6 +344,11 @@ final class YapAppModel: ObservableObject {
     private var liveActivityCatchUp: (key: LiveCatchUpKey, value: YapLiveActivityCatchUp)?
     private var quickPasteTask: Task<Void, Never>?
     private var islandEndTask: Task<Void, Never>?
+    /// Settings that could not be saved yet: see `retrySettingsSave`.
+    private var settingsSaveRetry: Task<Void, Never>?
+    /// The settings as they were last read or saved: what is different in `settings` was
+    /// changed here since.
+    private var storedSettings: YapSettings
     private var islandCaptureStarted = false
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
@@ -424,6 +429,7 @@ final class YapAppModel: ObservableObject {
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
         self.settings = loadedSettings
+        self.storedSettings = loadedSettings
         self.history = store.loadHistory()
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
@@ -491,8 +497,11 @@ final class YapAppModel: ObservableObject {
             self?.settings.autoSyncEnabled ?? true
         }
         sync.extraHost = { [weak self] in
-            guard let self, !self.settings.macCompanionHost.isEmpty else { return "" }
-            return "\(self.settings.macCompanionHost):\(self.settings.macCompanionPort)"
+            guard let self else { return "" }
+            // The new primary's, even while Settings could not be saved with it.
+            let settings = self.sync.state.correctingAwayHost(in: self.settings)
+            guard !settings.macCompanionHost.isEmpty else { return "" }
+            return "\(settings.macCompanionHost):\(settings.macCompanionPort)"
         }
         sync.onDataMerged = { [weak self] in
             self?.reloadFromStore()
@@ -836,8 +845,15 @@ final class YapAppModel: ObservableObject {
     }
 
     /// Takes over settings another process saved: Yap Keyboard changes the Catch-Up window.
+    ///
+    /// While what was chosen here is not saved yet, every setting changed here stays as it
+    /// is, and only the others are taken over. Saving it would otherwise undo them.
     private func adoptStoredSettings() {
-        let loaded = store.loadSettings()
+        let stored = store.loadSettings()
+        let loaded = settingsSaveRetry == nil
+            ? stored
+            : settings.keepingChanges(since: storedSettings, over: stored)
+        storedSettings = stored
         guard loaded != settings else { return }
         let wasLocked = settings.privacyLockEnabled
         settings = loaded
@@ -3530,7 +3546,7 @@ final class YapAppModel: ObservableObject {
         let wasNeeded = previous.needsNotifications
         guard previous != alerts else { return }
         settings.ambientAlerts = alerts
-        store.saveSettings(settings)
+        retrySettingsSave(unless: store.saveSettings(settings))
         // Logged when a switch or a category changes, not for every letter typed. Counts
         // only: the watch words themselves are never written down.
         var withoutWords = previous
@@ -4542,10 +4558,12 @@ final class YapAppModel: ObservableObject {
         guard effects.changed else { return }
         var next = settings
         next.privacyLockEnabled = enabled
+        var isSaved = false
         YapVisualCaptureService.shared.setPrivacyLock(enabled) {
-            store.saveSettings(next)
+            isSaved = store.saveSettings(next)
         }
         settings.privacyLockEnabled = enabled
+        retrySettingsSave(unless: isSaved)
         applyPrivacyLockEffects(effects)
         yapLog(.app, "privacy_lock", ["on": enabled])
     }
@@ -4586,10 +4604,34 @@ final class YapAppModel: ObservableObject {
     // MARK: - Settings, Vocabulary & Snippets
 
     func saveSettings() {
-        store.saveSettings(settings)
+        retrySettingsSave(unless: store.saveSettings(settings))
         refreshSpeechVocabulary()
         refreshCatchUp()
         syncRemoteMacMirrorSwitch()
+    }
+
+    /// The store saves nothing while Yap Keyboard is in the middle of saving. What the user
+    /// chose here, Privacy Lock above all, is saved a moment later then, and is not replaced
+    /// by the stored settings before that (`adoptStoredSettings`).
+    private func retrySettingsSave(unless isSaved: Bool) {
+        settingsSaveRetry?.cancel()
+        settingsSaveRetry = nil
+        guard !isSaved else {
+            storedSettings = settings
+            return
+        }
+        yapLog(.app, "settings.save_retry")
+        settingsSaveRetry = Task { @MainActor [weak self] in
+            await YapSaveRetry.run {
+                guard let self else { return true }
+                // First what was saved meanwhile, or this would undo it.
+                self.adoptStoredSettings()
+                guard self.store.saveSettings(self.settings) else { return false }
+                self.storedSettings = self.settings
+                self.settingsSaveRetry = nil
+                return true
+            }
+        }
     }
 
     // MARK: - Yap Keyboard Preferences
@@ -4617,11 +4659,15 @@ final class YapAppModel: ObservableObject {
     private func adoptKeyboardPreferences(_ next: YapKeyboardPreferences) {
         guard next != keyboardPreferences else { return }
         keyboardPreferences = next
-        if settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+        let changesAutoListen = settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen
+        if changesAutoListen {
             settings.autoListenOnKeyboardAppear = next.autoListenOnKeyboardOpen
         }
         // Writes the auto-listen setting through to the stored settings as well.
         store.saveKeyboardPreferences(next)
+        if changesAutoListen, store.loadSettings().autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+            retrySettingsSave(unless: false)
+        }
     }
 
     /// Switches model tier, and with it the speech engine dictation uses.

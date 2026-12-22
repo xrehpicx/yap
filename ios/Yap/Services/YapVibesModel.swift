@@ -8,7 +8,12 @@ import YapCore
 @MainActor
 final class YapVibesModel: ObservableObject {
     @Published private(set) var snapshot = YapVibesSnapshot(generatedAt: "")
+    /// When in the week the user is at their sharpest, and how fast their words come.
+    @Published private(set) var insights = YapVibesInsights.empty
 
+    private static let insightsQueue = DispatchQueue(label: "app.yap.vibes.insights", qos: .utility)
+    /// Goes up with every read, so an older one that finishes late is dropped.
+    private var insightsRequest = 0
     private weak var app: YapAppModel?
     private var subscriptions = Set<AnyCancellable>()
 
@@ -33,12 +38,45 @@ final class YapVibesModel: ObservableObject {
                 )
             }
             .store(in: &subscriptions)
+        // As above: with Privacy Lock on, the numbers are gone in the same pass.
+        Publishers.CombineLatest3(
+            app.$history, app.$bookmarks, app.$settings.map(\.privacyLockEnabled).removeDuplicates()
+        )
+        .sink { [weak self] history, bookmarks, isLocked in
+            self?.rebuildInsights(dictations: history, bookmarks: bookmarks, isPrivacyLocked: isLocked)
+        }
+        .store(in: &subscriptions)
+    }
+
+    private func rebuildInsights(
+        dictations: [YapDictationItem], bookmarks: [YapMomentBookmark], isPrivacyLocked: Bool
+    ) {
+        insightsRequest += 1
+        guard !isPrivacyLocked else {
+            if insights != .locked { insights = .locked }
+            return
+        }
+        let request = insightsRequest
+        let store = app?.store ?? .shared
+        // What the keyboard timed is in files, which are not for the main thread.
+        Self.insightsQueue.async { [weak self] in
+            let next = YapVibesInsights.load(from: store, dictations: dictations, bookmarks: bookmarks)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.insightsRequest == request, self.insights != next else { return }
+                    self.insights = next
+                }
+            }
+        }
     }
 
     /// Builds again from what the app has now. For a new day: "Today" moves on at midnight
     /// without any of the sources changing.
     func refresh() {
         guard let app else { return }
+        rebuildInsights(
+            dictations: app.history, bookmarks: app.bookmarks, isPrivacyLocked: app.settings.privacyLockEnabled
+        )
         rebuild(
             mac: app.sync.macVibes,
             turns: app.turns,

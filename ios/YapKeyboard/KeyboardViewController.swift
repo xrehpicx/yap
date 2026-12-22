@@ -25,6 +25,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         didSet {
             settingsGeneration &+= 1
             sendTracker.isPrivacyLocked = settings.privacyLockEnabled
+            if settings.privacyLockEnabled { cadence.isBlocked = true }
             onPrivacyLockChanged?(settings.privacyLockEnabled)
         }
     }
@@ -61,6 +62,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
     /// Privacy Lock as it is now: the typing session notes nothing while it is on.
     var onPrivacyLockChanged: ((Bool) -> Void)?
+    /// Yap changed its store: there may be something new from the Mac.
+    var onStoreUpdated: (() -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -125,6 +128,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var sendFieldWasAllSelected = false
     private var lastDeleteAt = -Double.infinity
     private var sendRecheck: Task<Void, Never>?
+    /// Times how fast the letter keys are typed on. See `YapTypingCadenceTracker`.
+    private var cadence = YapTypingCadenceTracker()
     /// An app may take this long to show that Delete emptied the field.
     private static let deleteSettleSeconds: Double = 1
 
@@ -237,6 +242,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         warmthTimer = nil
         endPresence()
         stopTimingSend()
+        saveCadence(cadence.finish())
+        cadence.isBlocked = true
         // The next field starts clean: nothing to undo there, and no result to act on.
         undoCheck?.cancel()
         undo.removeAll()
@@ -1096,6 +1103,35 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Typing Pace
+
+    /// The field the letter keys type into. Nothing is timed under Privacy Lock, in a field
+    /// that may hold something private or did not say what it is, or where it cannot be kept.
+    func cadenceField(_ field: YapKeyboardFieldContext) {
+        let isBlocked = settings.privacyLockEnabled || !hasFullAccess || !field.hasTraits
+            || !field.traits.policy.allowsLearning
+        if cadence.isBlocked != isBlocked { cadence.isBlocked = isBlocked }
+    }
+
+    /// How many characters went in, never which.
+    func timeTyping(_ count: Int) {
+        saveCadence(cadence.typed(count, at: ProcessInfo.processInfo.systemUptime))
+    }
+
+    func timeDeletion() {
+        cadence.deleted()
+    }
+
+    private func saveCadence(_ sample: YapCadenceSample?) {
+        guard let sample, hasFullAccess else { return }
+        let store = self.store
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "Saving typing pace") { expired in
+            guard !expired else { return }
+            // Asks the saved settings first: Privacy Lock may have come on in Yap meanwhile.
+            YapCircadianSampleStore.recordTyping(sample, in: store)
+        }
+    }
+
     // MARK: - Quick Catch-Up Window
 
     /// Remembers the window chosen in the drawer for Yap and the Live Activity too.
@@ -1110,7 +1146,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             return
         }
         fresh.defaultCatchUpWindow = window
-        store.saveSettings(fresh)
+        guard store.saveSettings(fresh) else { return flash("Couldn't save. Try again") }
         settings = fresh
     }
 
@@ -1148,6 +1184,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         observe(.keyboardDelivery) { $0.handleDirectDelivery() }
         observe(.storeUpdated) { model in
             model.reloadSettings()
+            if model.isVisible { model.onStoreUpdated?() }
             // Only when Catch-Up has been opened, and off the main thread.
             model.reloadTurns()
         }
@@ -1444,7 +1481,11 @@ final class KeyboardViewController: UIInputViewController {
             settings: YapKeyboardRuntimeSettings(preferences: viewModel.keyboardPreferences),
             // A plain field until the real one can be asked, in `viewWillAppear`.
             field: YapKeyboardFieldContext(showsGlobe: true),
-            deferInitialSessionSync: true
+            deferInitialSessionSync: true,
+            // On this keyboard's own store. Neither reads anything yet: the drawers wait to be
+            // opened, and the Mac's chip for the field to be known.
+            drawers: YapKeyboardDrawerModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.drawers")),
+            macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac"))
         )
         // From here on every change to them reaches the session as it is made.
         viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
@@ -1453,6 +1494,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
         viewModel.onPrivacyLockChanged = { [weak typing] isLocked in typing?.isPrivacyLocked = isLocked }
+        viewModel.onStoreUpdated = { [weak typing] in typing?.macDraft.refresh() }
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
         // The microphone of a letter deck that has one of its own: Yap's is on the bar.
         typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
@@ -1552,7 +1594,9 @@ final class KeyboardViewController: UIInputViewController {
         // The first moment the text field can be asked about: the bridge goes live, and
         // the typing session starts on the field as it really is.
         documentBridge?.attach()
+        typing?.drawers.hasStorage = fullAccess
         typing?.begin(field: currentField())
+        if let typing { viewModel.cadenceField(typing.field) }
         loadLexicons()
     }
 
@@ -1602,7 +1646,9 @@ final class KeyboardViewController: UIInputViewController {
         // A change made in Yap while its notification could not be delivered (the keyboard
         // was suspended) is picked up here. At most once a second: this runs for every key.
         viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
-        typing?.hostDidChange(field: currentField())
+        let field = currentField()
+        typing?.hostDidChange(field: field)
+        viewModel.cadenceField(field)
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
@@ -1618,6 +1664,23 @@ final class KeyboardViewController: UIInputViewController {
         typing?.handleMemoryWarning()
         surface?.deck.purgeCaches()
         viewModel.releaseMemory()
+    }
+
+    /// Runs work on the App Group's files one after another, off the main thread, and has iOS
+    /// let each finish: it ends a keyboard it suspends while that holds a lock there.
+    private static func keptRunning(on label: String) -> YapKeyboardDrawerModel.Worker {
+        let queue = DispatchQueue(label: label, qos: .userInitiated)
+        return { job in
+            queue.async {
+                let done = DispatchSemaphore(value: 0)
+                ProcessInfo.processInfo.performExpiringActivity(withReason: "Keyboard drawer") { expired in
+                    // Called a second time when time runs out, with the job still going.
+                    if !expired { job() }
+                    done.signal()
+                }
+                done.wait()
+            }
+        }
     }
 
     // MARK: - Field And Lexicons
@@ -1750,6 +1813,7 @@ final class KeyboardViewController: UIInputViewController {
     /// A key on the letter deck typed `text`, by way of the typing engine.
     fileprivate func typeFromKeys(_ text: String) {
         viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
+        viewModel.timeTyping(text.count)
         textDocumentProxy.insertText(text)
         // Skip spawning a per-keystroke undo validation Task on the letter deck where
         // the dictation Undo button is hidden; undo validation still runs on voice/dictation inserts.
@@ -1759,6 +1823,7 @@ final class KeyboardViewController: UIInputViewController {
     /// The typing engine deleted one character: Delete, or part of a correction.
     fileprivate func deleteFromKeys() {
         viewModel.deletedForSend()
+        viewModel.timeDeletion()
         textDocumentProxy.deleteBackward()
         viewModel.ownEditHappened()
     }

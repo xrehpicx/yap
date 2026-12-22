@@ -565,12 +565,12 @@ public final class YapKeyDeckSurfaceView: UIView {
                 session.backspaceSweepEnded(now: now)
 
             case .glideBegan(_, let points):
-                overlay?.beginTrail(points: points, reduceMotion: palette.accessibility.reduceMotion)
+                overlay?.beginTrail(points: points, reduceMotion: palette.accessibility.reduceMotion, at: now)
                 // After short memory let the word list go, it is read again while the
                 // finger is still travelling, not when it lifts.
                 session.glideBegan()
             case .glideMoved(_, let point):
-                overlay?.extendTrail(to: point)
+                overlay?.extendTrail(to: point, at: now)
             case .glideEnded(_, let points, let fallback):
                 overlay?.endTrail()
                 // The layout the finger drew on: a glide never changes the layer.

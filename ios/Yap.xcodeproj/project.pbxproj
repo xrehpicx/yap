@@ -57,6 +57,8 @@
 		2B75A2EEA2C2C26E174CE927 /* YapCalloutOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E2292DE93F5D3EE5702639F /* YapCalloutOverlayView.swift */; };
 		BEE4C9B586075ABE68FB0F9A /* YapUITextCheckerAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6D5A761FB49AA5D02C7F8B4 /* YapUITextCheckerAdapter.swift */; };
 		FF3B0AE3D8AF36CE1B629599 /* YapKeyboardTypingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 349F71CD6CA4DB52F5AE0691 /* YapKeyboardTypingSession.swift */; };
+		B13A30A200000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */; };
+		B13A30A300000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */; };
 		22A3B8ECB50F0862CFE72A1B /* YapKeyboardSurfaceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBC918662FB23B749A447C1D /* YapKeyboardSurfaceController.swift */; };
 		6B9DA3CF20EB30643916E5DD /* YapKeyboardFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E4C010F20A664925574C3BF /* YapKeyboardFeedback.swift */; };
 		A9C2AF7E083B5BDC73241ED6 /* YapKeyboardSurfacePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84248327975AA5C7EB46ACD /* YapKeyboardSurfacePalette.swift */; };
@@ -315,6 +317,7 @@
 		5E2292DE93F5D3EE5702639F /* YapCalloutOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCalloutOverlayView.swift"; path = "Shared/Keyboard/YapCalloutOverlayView.swift"; sourceTree = "<group>"; };
 		F6D5A761FB49AA5D02C7F8B4 /* YapUITextCheckerAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapUITextCheckerAdapter.swift"; path = "Shared/Keyboard/YapUITextCheckerAdapter.swift"; sourceTree = "<group>"; };
 		349F71CD6CA4DB52F5AE0691 /* YapKeyboardTypingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardTypingSession.swift"; path = "Shared/Keyboard/YapKeyboardTypingSession.swift"; sourceTree = "<group>"; };
+		B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardDrawerViews.swift"; path = "Shared/Keyboard/YapKeyboardDrawerViews.swift"; sourceTree = "<group>"; };
 		EBC918662FB23B749A447C1D /* YapKeyboardSurfaceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardSurfaceController.swift"; path = "Shared/Keyboard/YapKeyboardSurfaceController.swift"; sourceTree = "<group>"; };
 		1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "YapKeyboard/KeyboardViewController.swift"; sourceTree = "<group>"; };
 		8D1E892A61528300E79DB46C /* YapCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCoreTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCoreTests.swift"; sourceTree = "<group>"; };
@@ -634,6 +637,7 @@
 				F6D5A761FB49AA5D02C7F8B4 /* YapUITextCheckerAdapter.swift */,
 				349F71CD6CA4DB52F5AE0691 /* YapKeyboardTypingSession.swift */,
 				EBC918662FB23B749A447C1D /* YapKeyboardSurfaceController.swift */,
+				B13A30A100000000000000A1 /* YapKeyboardDrawerViews.swift */,
 			);
 			name = Keyboard;
 			sourceTree = "<group>";
@@ -1087,6 +1091,7 @@
 				BEE4C9B586075ABE68FB0F9A /* YapUITextCheckerAdapter.swift in Sources */,
 				FF3B0AE3D8AF36CE1B629599 /* YapKeyboardTypingSession.swift in Sources */,
 				22A3B8ECB50F0862CFE72A1B /* YapKeyboardSurfaceController.swift in Sources */,
+				B13A30A200000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */,
 				E5735812D88C0F436FD458E1 /* YapRemoteMacSessionService.swift in Sources */,
 				D3B4A39C4F9950B9FA566B6A /* YapChangelogView.swift in Sources */,
 			);
@@ -1107,6 +1112,7 @@
 				110BFD4193C2BE12641DE604 /* YapUITextCheckerAdapter.swift in Sources */,
 				F49949C2ABB47677B77F5CE7 /* YapKeyboardTypingSession.swift in Sources */,
 				C840B83E7CA3853B184E2843 /* YapKeyboardSurfaceController.swift in Sources */,
+				B13A30A300000000000000A1 /* YapKeyboardDrawerViews.swift in Sources */,
 				54D6705E7D5ACEA76FA023A9 /* KeyboardViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

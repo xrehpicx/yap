@@ -100,6 +100,11 @@ public struct YapHandledMacDrafts: Codable, Equatable, Sendable {
         ids.append(id)
         if ids.count > Self.maximumCount { ids.removeFirst(ids.count - Self.maximumCount) }
     }
+
+    /// Takes in what another keyboard process handled, its ids as the older ones.
+    mutating func merge(_ other: YapHandledMacDrafts) {
+        ids = Array((other.ids.filter { !ids.contains($0) } + ids).suffix(Self.maximumCount))
+    }
 }
 
 public struct YapContinueFromMacChipEngine: Sendable {
@@ -220,6 +225,15 @@ public struct YapContinueFromMacChipEngine: Sendable {
     public mutating func dismiss(_ chip: YapContinueFromMacChip) {
         handled.insert(chip.id)
         if waiting?.draft.id == chip.id { waiting = nil }
+    }
+
+    /// Lets go of the draft that is waiting. It may be received again.
+    mutating func dropWaiting() { waiting = nil }
+
+    /// What was saved of the drafts handled before, once it has been read.
+    mutating func adopt(handled saved: YapHandledMacDrafts) {
+        handled.merge(saved)
+        if let waiting, handled.contains(waiting.draft.id) { self.waiting = nil }
     }
 
     private mutating func update(in context: YapContinueFromMacContext, now: Date) {
