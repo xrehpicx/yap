@@ -17,6 +17,10 @@ extension YapRedactedDescription {
 
 /// One JSON file, written whole or not at all and encrypted until the first unlock after
 /// the device starts.
+///
+/// No symbolic link is ever followed, to the file, its lock, or any folder on the way to it.
+/// A link in one of those places is refused, wherever it points and whether or not anything
+/// is there.
 struct YapCompoundFile: Sendable {
     /// What a read found. A file that is there and cannot be read (the iPhone has not been
     /// unlocked since it started) is not an empty one, and must not be written over.
@@ -28,7 +32,8 @@ struct YapCompoundFile: Sendable {
         case data(Data)
     }
 
-    static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    /// `completeUntilFirstUserAuthentication`, as the kernel numbers it.
+    static let protectionClass: Int32 = 3
     /// How long to wait for another process before giving up. Short on purpose: iOS ends an
     /// app that is suspended holding a lock in a shared container.
     static let lockTimeout: TimeInterval = 0.5
@@ -37,60 +42,85 @@ struct YapCompoundFile: Sendable {
     /// No more than this is ever written, or read into memory.
     let maxBytes: Int
 
+    private var name: String { url.lastPathComponent }
+    /// Where a write is prepared. Always the same name, so that one cut short leaves no more
+    /// than this behind, and `remove` takes it along.
+    private var temporaryName: String { name + ".tmp" }
+
     init(directory: URL, name: String, maxBytes: Int) {
         url = directory.appendingPathComponent(name, isDirectory: false)
         self.maxBytes = maxBytes
     }
 
     func read() -> Contents {
-        do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        let opened = withDirectory(creating: false) { directory -> Contents in
+            let file = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard file >= 0 else { return errno == ENOENT ? .missing : .unreadable }
+            defer { close(file) }
+            guard Self.isRegularFile(file) else { return .unreadable }
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+            guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else { return .unreadable }
             return data.count > maxBytes ? .oversized : .data(data)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return .missing
-        } catch {
-            return .unreadable
+        }
+        switch opened {
+        case .success(let contents): return contents
+        case .failure(let error): return error.code == .ENOENT ? .missing : .unreadable
         }
     }
 
+    /// Call it holding the lock: two writes at once would prepare the same file.
     @discardableResult
     func write(_ data: Data) -> Bool {
         guard data.count <= maxBytes else { return false }
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        let written = withDirectory(creating: true) { directory -> Bool in
+            var existing = stat()
+            if fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard existing.st_mode & S_IFMT == S_IFREG else { return false }
+            } else if errno != ENOENT {
+                return false
+            }
+            // What a write that was cut short left, or a link put there. Never written into.
+            guard Self.unlink(temporaryName, in: directory) else { return false }
+            let file = openat(
+                directory, temporaryName, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600
             )
-            try data.write(to: url, options: Self.writeOptions)
+            guard file >= 0 else { return false }
+            defer { close(file) }
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+            // Protected before there is anything in it.
+            guard Self.protect(file), (try? handle.write(contentsOf: data)) != nil, fsync(file) == 0,
+                  renameat(directory, temporaryName, directory, name) == 0 else {
+                Self.unlink(temporaryName, in: directory)
+                return false
+            }
             return true
-        } catch {
-            return false
         }
+        return (try? written.get()) ?? false
     }
 
-    /// Whether the file is gone, including when it was never there.
+    /// Whether the file is gone, including when it was never there. A link in its place is
+    /// deleted itself, and what it points to is left alone.
     @discardableResult
     func remove() -> Bool {
-        do {
-            try FileManager.default.removeItem(at: url)
-            return true
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
-            return true
-        } catch {
-            return false
+        let removed = withDirectory(creating: false) { directory -> Bool in
+            let isPreparedGone = Self.unlink(temporaryName, in: directory)
+            return Self.unlink(name, in: directory) && isPreparedGone
+        }
+        switch removed {
+        case .success(let isGone): return isGone
+        case .failure(let error): return error.code == .ENOENT
         }
     }
 
     /// Runs `body` while no other process, and no other store in this one, is in here for the
     /// same file. `nil` when the lock could not be had in time; `body` has then not run.
     func withLock<T>(_ body: () -> T) -> T? {
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
-        )
-        let descriptor = open(url.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { return nil }
+        let opened = withDirectory(creating: true) { directory in
+            openat(directory, name + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        }
+        guard case .success(let descriptor) = opened, descriptor >= 0 else { return nil }
         defer { close(descriptor) }
+        guard Self.isRegularFile(descriptor) else { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + Self.lockTimeout
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR,
@@ -99,6 +129,64 @@ struct YapCompoundFile: Sendable {
         }
         defer { flock(descriptor, LOCK_UN) }
         return body()
+    }
+
+    // MARK: - Without Following Links
+
+    /// Opens the folder and hands it to `body`, which names files inside it. The folder is
+    /// then the one that was checked, whatever its path leads to by that time.
+    private func withDirectory<T>(creating: Bool, _ body: (Int32) -> T) -> Result<T, POSIXError> {
+        var path = url.deletingLastPathComponent().path
+        // The system's own links, and the only ones there may be: temporary folders, and
+        // some containers, are named by way of them.
+        for alias in ["/var", "/tmp"] where path == alias || path.hasPrefix(alias + "/") {
+            path = "/private" + path
+        }
+        let directory = Self.openDirectory(path, creating: creating)
+        guard directory >= 0 else { return .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)) }
+        defer { close(directory) }
+        return .success(body(directory))
+    }
+
+    /// -1 with `errno` when it cannot be had. `O_NOFOLLOW_ANY` has the kernel refuse a link
+    /// in any part of the path, in one step. Opening the folders above one after another
+    /// would not do: an app may not open those that hold its container.
+    private static func openDirectory(_ path: String, creating: Bool) -> Int32 {
+        let found = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard found < 0, errno == ENOENT, creating else { return found }
+        let name = (path as NSString).lastPathComponent
+        let parentPath = (path as NSString).deletingLastPathComponent
+        guard !parentPath.isEmpty, parentPath != path else {
+            errno = ENOENT
+            return -1
+        }
+        let parent = openDirectory(parentPath, creating: true)
+        guard parent >= 0 else { return -1 }
+        var directory: Int32 = -1
+        if mkdirat(parent, name, 0o700) == 0 || errno == EEXIST {
+            directory = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        let code = errno
+        close(parent)
+        errno = code
+        return directory
+    }
+
+    private static func isRegularFile(_ descriptor: Int32) -> Bool {
+        var info = stat()
+        return fstat(descriptor, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+    }
+
+    /// Whether nothing has that name any more. Deletes a link and not what it points to, and
+    /// never a folder.
+    @discardableResult
+    private static func unlink(_ name: String, in directory: Int32) -> Bool {
+        unlinkat(directory, name, 0) == 0 || errno == ENOENT
+    }
+
+    /// `true` as well on a disk that has no protection classes, as a Mac's may not.
+    private static func protect(_ descriptor: Int32) -> Bool {
+        fcntl(descriptor, F_SETPROTECTIONCLASS, protectionClass) == 0 || errno == ENOTSUP || errno == ENOTTY
     }
 }
 

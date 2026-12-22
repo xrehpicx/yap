@@ -58,11 +58,30 @@ public struct YapChatStyleProfile: Codable, Equatable, Sendable {
     public private(set) var periodEndings: Int
 
     public init() {
-        relaxedStarts = 0
-        capitalStarts = 0
-        openEndings = 0
-        periodEndings = 0
+        self.init(relaxedStarts: 0, capitalStarts: 0, openEndings: 0, periodEndings: 0)
     }
+
+    /// Counts are brought into the range `observe` keeps them in, so that no saved profile,
+    /// however damaged, can overflow the sums made of them.
+    init(relaxedStarts: Int, capitalStarts: Int, openEndings: Int, periodEndings: Int) {
+        func bounded(_ count: Int) -> Int { min(max(0, count), Self.cap) }
+        self.relaxedStarts = bounded(relaxedStarts)
+        self.capitalStarts = bounded(capitalStarts)
+        self.openEndings = bounded(openEndings)
+        self.periodEndings = bounded(periodEndings)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            relaxedStarts: try c.decode(Int.self, forKey: .relaxedStarts),
+            capitalStarts: try c.decode(Int.self, forKey: .capitalStarts),
+            openEndings: try c.decode(Int.self, forKey: .openEndings),
+            periodEndings: try c.decode(Int.self, forKey: .periodEndings)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey { case relaxedStarts, capitalStarts, openEndings, periodEndings }
 
     /// Counts one message the person typed and sent. Not a dictated one: Yap's own
     /// formatting is not their hand.
@@ -282,8 +301,19 @@ public enum YapInYourOwnHandFormatter {
 
     private static func isAbbreviation(endingAt index: String.Index, in text: String) -> Bool {
         guard text[index] == "." else { return false }
-        let word = text[..<index].reversed().prefix { !$0.isWhitespace }
-        let plain = String(word.reversed()).lowercased()
+        // Back by scalars and only so far. A step back by characters can cost the whole text:
+        // in a row of flags, which two letters make a pair depends on where the row begins.
+        let scalars = text.unicodeScalars
+        var start = index
+        var length = 0
+        while start > scalars.startIndex {
+            let before = scalars.index(before: start)
+            if scalars[before].properties.isWhitespace { break }
+            length += 1
+            guard length <= maxAbbreviationScalars else { return false }
+            start = before
+        }
+        let plain = String(scalars[start..<index]).lowercased()
         return abbreviations.contains(plain) || (plain.contains(".") && !isLinkOrNumber(plain))
     }
 
@@ -368,6 +398,8 @@ public enum YapInYourOwnHandFormatter {
         "uncle", "aunt", "doctor", "president", "queen", "king", "prince", "princess", "red", "white", "black",
         "blue", "green", "golden", "central", "royal", "air", "bank", "general", "windows", "face",
     ]
+    /// Longer than any in the list, with room for a few initials ("J.R.R.").
+    private static let maxAbbreviationScalars = 16
     private static let abbreviations: Set<String> = [
         "etc", "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "inc", "ltd", "co", "approx",
         "a.m", "p.m", "e.g", "i.e", "u.s", "u.k",

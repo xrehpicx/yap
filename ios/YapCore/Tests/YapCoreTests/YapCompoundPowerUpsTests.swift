@@ -523,6 +523,65 @@ final class YapCompoundPowerUpsTests: XCTestCase {
         }
     }
 
+    func testRowsOfFlagsAreFormattedInLinearTime() {
+        let chat = YapOwnHandFieldStyle(register: .chat, prefersRelaxedCaps: true, prefersNoTrailingPeriod: true)
+        let shapes: [(String, (Int) -> String)] = [
+            ("one row", { String(repeating: "🇮🇳", count: $0) + ". " }),
+            ("one row, then many periods", { String(repeating: "🇮🇳", count: $0) + String(repeating: ". ", count: $0) }),
+            ("a period in every gap", { String(repeating: "🇮🇳.", count: $0) + " " }),
+            ("marks on one letter", { "e" + String(repeating: "\u{301}", count: $0) + ". " }),
+        ]
+        for (name, shape) in shapes {
+            func quickest(_ count: Int) -> TimeInterval {
+                let text = shape(count)
+                return (0..<5).map { _ in
+                    let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    _ = YapInYourOwnHandFormatter.format(text, contextBefore: text, style: chat)
+                    return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start)
+                }.min()!
+            }
+            _ = quickest(10)
+            XCTAssertLessThan(quickest(4_800) / quickest(600), 24, name)
+        }
+    }
+
+    func testAbbreviationsStillCarryASentenceOn() {
+        for text in ["Sure, e.g. Tomorrow works", "Ask Dr. Will tomorrow", "Yes, at 5 p.m. Tomorrow"] {
+            let output = YapInYourOwnHandFormatter.format(
+                text, contextBefore: nil, style: YapOwnHandFieldStyle(register: .chat, prefersRelaxedCaps: true)
+            )
+            XCTAssertEqual(output.dropFirst(), text.dropFirst())
+        }
+    }
+
+    func testADamagedProfileNeverCrashes() throws {
+        let chat = YapOwnHandFieldStyle(register: .chat)
+        func profile(_ relaxed: Int, _ capital: Int, _ open: Int, _ period: Int) throws -> YapChatStyleProfile {
+            try JSONDecoder().decode(YapChatStyleProfile.self, from: Data("""
+            {"relaxedStarts":\(relaxed),"capitalStarts":\(capital),"openEndings":\(open),"periodEndings":\(period)}
+            """.utf8))
+        }
+        func format(_ profile: YapChatStyleProfile) -> String {
+            YapInYourOwnHandFormatter.format("Sounds good.", contextBefore: nil, style: chat, profile: profile)
+        }
+        XCTAssertEqual(format(try profile(.max, 1, 0, 0)), "sounds good.")
+        XCTAssertEqual(format(try profile(1, .max, .max, 1)), "Sounds good")
+        for (yes, no) in [(Int.max, Int.max), (.min, .min), (.min, -1), (.min, .max), (.max, .min)] {
+            var damaged = try profile(yes, no, no, yes)
+            _ = format(damaged)
+            damaged.observe(typedMessage: "yeah omw", style: chat, isPrivacyLocked: false)
+            for count in [damaged.relaxedStarts, damaged.capitalStarts, damaged.openEndings, damaged.periodEndings] {
+                XCTAssertTrue((0...YapChatStyleProfile.cap).contains(count), "\(count)")
+            }
+        }
+        // One that is not damaged is read as it was saved.
+        let sound = try profile(41, 3, 0, 60)
+        XCTAssertEqual(try JSONDecoder().decode(YapChatStyleProfile.self, from: JSONEncoder().encode(sound)), sound)
+        XCTAssertEqual(
+            [sound.relaxedStarts, sound.capitalStarts, sound.openEndings, sound.periodEndings], [41, 3, 0, 60]
+        )
+    }
+
     // MARK: - 3. The Phone Is the Mac's Mic
 
     private func intent(_ text: String = "a better sentence", over selection: String = "old text") -> YapPhoneMacMicIntent {
@@ -1039,8 +1098,169 @@ final class YapCompoundPowerUpsTests: XCTestCase {
             XCTAssertEqual(found, .completeUntilFirstUserAuthentication, name)
         }
         // That is also a Mac's default class, so what the write asks for is checked as well.
-        XCTAssertEqual(
-            YapCompoundFile.writeOptions, [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        )
+        XCTAssertEqual(YapCompoundFile.protectionClass, 3)
+    }
+
+    // MARK: Links
+
+    private func link(_ url: URL, to target: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
+    }
+
+    private func isLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    private func names(in folder: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    }
+
+    /// Everything the three stores do, in `folder`, none of which may work there.
+    private func assertNothingWorks(in folder: URL, file: StaticString = #filePath, line: UInt = #line) {
+        let quotes = YapQuoteTheRoomBuffer(directory: folder)
+        XCTAssertFalse(quotes.hasChip(now: now, isPrivacyLocked: false), file: file, line: line)
+        XCTAssertNil(quotes.consumeChip(now: now, isPrivacyLocked: false), file: file, line: line)
+        XCTAssertFalse(quotes.mark(text: "Planted", speaker: nil, isPrivacyLocked: false, now: now), file: file, line: line)
+        XCTAssertNil(quotes.consumeChip(now: now, isPrivacyLocked: true), file: file, line: line)
+        XCTAssertFalse(quotes.clear(), file: file, line: line)
+
+        let posture = YapSharedPostureStore(directory: folder)
+        XCTAssertEqual(posture.currentPosture(now: now), .held, file: file, line: line)
+        XCTAssertFalse(posture.publish(.flat, now: after(1)), file: file, line: line)
+        XCTAssertFalse(posture.clear(now: after(1)), file: file, line: line)
+
+        let store = YapCrossDeviceCorrectionStore(directory: folder)
+        XCTAssertEqual(store.apply(to: "push to broad", guard: open), "push to broad", file: file, line: line)
+        XCTAssertNil(store.recordPick(heard: "broad", meant: "prod", guard: open, now: now), file: file, line: line)
+        XCTAssertNil(store.makeDelta(since: nil, isPrivacyLocked: false), file: file, line: line)
+        XCTAssertFalse(store.forgetAll(now: now), file: file, line: line)
+    }
+
+    /// A folder with something in each store.
+    private func filled(_ name: String) throws -> (folder: URL, contents: [String: Data]) {
+        let folder = directory(name)
+        XCTAssertTrue(YapQuoteTheRoomBuffer(directory: folder)
+            .mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+        XCTAssertTrue(YapSharedPostureStore(directory: folder).publish(.walking, now: now))
+        let store = YapCrossDeviceCorrectionStore(directory: folder)
+        for second in 0..<2 { store.recordPick(heard: "broad", meant: "prod", guard: open, now: after(Double(second))) }
+        return (folder, try contents(of: folder))
+    }
+
+    private func contents(of folder: URL) throws -> [String: Data] {
+        try Dictionary(uniqueKeysWithValues: names(in: folder).map {
+            ($0, try Data(contentsOf: folder.appendingPathComponent($0)))
+        })
+    }
+
+    func testALinkedFolderIsRefused() throws {
+        let (real, before) = try filled("real")
+        XCTAssertEqual(before.count, 6)
+        let link = directory("link")
+        try self.link(link, to: real)
+        assertNothingWorks(in: link)
+        XCTAssertEqual(try contents(of: real), before)
+
+        // Further up, with the folder itself a real one, or not there yet.
+        let inner = try filled("outer/inner")
+        try self.link(directory("alias"), to: directory("outer"))
+        assertNothingWorks(in: directory("alias/inner"))
+        assertNothingWorks(in: directory("alias/new"))
+        XCTAssertEqual(try contents(of: inner.folder), inner.contents)
+        XCTAssertEqual(names(in: directory("outer")), ["inner"])
+    }
+
+    func testALinkedFolderThatLeadsNowhereIsRefused() throws {
+        let nowhere = directory("nowhere")
+        try link(directory("link"), to: nowhere)
+        assertNothingWorks(in: directory("link"))
+        assertNothingWorks(in: directory("link/inner"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+        XCTAssertTrue(isLink(directory("link")))
+    }
+
+    func testALinkedFileIsNotFollowed() throws {
+        let (real, before) = try filled("real")
+        for isDangling in [false, true] {
+            let folder = directory("group-\(isDangling)")
+            func plant(_ name: String) throws -> URL {
+                let url = folder.appendingPathComponent(name)
+                try link(url, to: isDangling ? directory("nowhere") : real.appendingPathComponent(name))
+                return url
+            }
+
+            // The quote: a link is deleted, and never what it leads to.
+            let quotes = YapQuoteTheRoomBuffer(directory: folder)
+            let uses: [(String, () -> Bool, Bool)] = [
+                ("hasChip", { quotes.hasChip(now: self.now, isPrivacyLocked: false) }, false),
+                ("consumeChip", { quotes.consumeChip(now: self.now, isPrivacyLocked: false) != nil }, false),
+                ("mark", { quotes.mark(text: "New", speaker: nil, isPrivacyLocked: false, now: self.now) }, false),
+                ("clear", { quotes.clear() }, true),
+            ]
+            for (name, use, expected) in uses {
+                let url = try plant(YapQuoteTheRoomBuffer.fileName)
+                XCTAssertEqual(use(), expected, name)
+                if name == "hasChip" { try FileManager.default.removeItem(at: url) }
+                XCTAssertFalse(isLink(url), name)
+                XCTAssertEqual(try contents(of: real), before, name)
+            }
+
+            let postureURL = try plant(YapSharedPostureStore.fileName)
+            let posture = YapSharedPostureStore(directory: folder)
+            XCTAssertEqual(posture.currentPosture(now: now), .held)
+            XCTAssertFalse(posture.publish(.flat, now: after(1)))
+            XCTAssertFalse(posture.clear(now: after(1)))
+            XCTAssertTrue(isLink(postureURL))
+
+            let storeURL = try plant(YapCrossDeviceCorrectionStore.fileName)
+            let store = YapCrossDeviceCorrectionStore(directory: folder)
+            XCTAssertEqual(store.apply(to: "push to broad", guard: open), "push to broad")
+            XCTAssertNil(store.recordPick(heard: "broad", meant: "prod", guard: open, now: now))
+            XCTAssertNil(store.makeDelta(since: nil, isPrivacyLocked: false))
+            XCTAssertFalse(store.forgetAll(now: now))
+            XCTAssertTrue(isLink(storeURL))
+
+            XCTAssertEqual(try contents(of: real), before)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory("nowhere").path))
+        }
+    }
+
+    func testALinkedLockIsRefused() throws {
+        for isDangling in [false, true] {
+            let folder = directory("group-\(isDangling)")
+            let target = directory("target-\(isDangling)")
+            if !isDangling {
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try Data("theirs".utf8).write(to: target)
+            }
+            for name in [
+                YapQuoteTheRoomBuffer.fileName, YapSharedPostureStore.fileName, YapCrossDeviceCorrectionStore.fileName,
+            ] {
+                try link(folder.appendingPathComponent(name + ".lock"), to: target)
+            }
+            assertNothingWorks(in: folder)
+            XCTAssertEqual(try? Data(contentsOf: target), isDangling ? nil : Data("theirs".utf8))
+            XCTAssertFalse(names(in: folder).contains { !$0.hasSuffix(".lock") })
+        }
+    }
+
+    func testALinkWhereAWriteIsPreparedIsNotWrittenThrough() throws {
+        let folder = directory("group")
+        let buffer = YapQuoteTheRoomBuffer(directory: folder)
+        let prepared = folder.appendingPathComponent(YapQuoteTheRoomBuffer.fileName + ".tmp")
+        let target = directory("target")
+        for isDangling in [true, false] {
+            if !isDangling { try Data("theirs".utf8).write(to: target) }
+            try link(prepared, to: target)
+            XCTAssertTrue(buffer.mark(text: "We ship Friday.", speaker: nil, isPrivacyLocked: false, now: now))
+            XCTAssertFalse(isLink(prepared))
+            XCTAssertFalse(isLink(quoteFile()))
+            XCTAssertEqual(try? Data(contentsOf: target), isDangling ? nil : Data("theirs".utf8))
+        }
+        // What a write cut short left behind goes with the quote.
+        try Data("We ship".utf8).write(to: prepared)
+        XCTAssertTrue(buffer.clear())
+        XCTAssertEqual(names(in: folder), [YapQuoteTheRoomBuffer.fileName + ".lock"])
     }
 }
