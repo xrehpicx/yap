@@ -792,6 +792,15 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         }
     }
 
+    /// The camera is done with the audio session. Switched off in turn with the engine's own
+    /// starts, and left alone when one of them has it by then. Not waited for.
+    func releaseIdleSession() {
+        lane.enqueue {
+            guard !self.engine.isRunning else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     /// iOS took the microphone: takes down whatever is there of the engine, and whatever
     /// a start that is under way or waiting on the queue brings up. Not waited for.
     func takeDownAfterLoss() {
@@ -1461,6 +1470,12 @@ final class YapSpeechService: NSObject, ObservableObject {
         engineStarts.engineStopped()
         isEngineHot = false
         engineHost.stop()
+    }
+
+    /// The camera had the audio session for a clip's sound and is done with it. It is switched
+    /// off on the audio queue, unless the engine is running there by the time its turn comes.
+    func releaseIdleAudioSession() {
+        engineHost.releaseIdleSession()
     }
 
     private func releaseEngineIfIdle() {

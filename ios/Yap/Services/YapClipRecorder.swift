@@ -32,6 +32,8 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     /// Whether Yap has the microphone right now. Asked on the main thread. Until the
     /// camera screen says otherwise the answer is yes, and no clip takes the microphone.
     var isMicrophoneInUse: () -> Bool = { true }
+    /// Switches the audio session off, away from the main thread. Called on the main thread.
+    var deactivateAudioSession: () -> Void = {}
 
     private let output = AVCaptureMovieFileOutput()
     // Only touched on the session queue.
@@ -152,6 +154,9 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
 
     /// Switches the audio session off again, when the camera was the one that switched
     /// it on and nothing has started listening since.
+    ///
+    /// Whether to is settled on the main thread, and it is not done there: it can take
+    /// seconds, and the viewfinder has just been closed.
     private func releaseAudioSession() {
         guard activatedAudioSession else { return }
         activatedAudioSession = false
@@ -159,7 +164,7 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             guard YapClipAudio.releasesAudioSession(
                 activatedByClip: true, isMicrophoneInUse: self.isMicrophoneInUse()
             ) else { return }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.deactivateAudioSession()
         }
     }
 

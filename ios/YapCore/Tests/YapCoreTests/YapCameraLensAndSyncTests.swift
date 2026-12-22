@@ -577,8 +577,17 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // Switched off again only if nothing has started listening since.
         let release = block(in: clips, from: "private func releaseAudioSession() {")
         let asked = try XCTUnwrap(release.range(of: "YapClipAudio.releasesAudioSession("))
-        let off = try XCTUnwrap(release.range(of: "setActive(false"))
+        let off = try XCTUnwrap(release.range(of: "self.deactivateAudioSession()"))
         XCTAssertLessThan(asked.lowerBound, off.lowerBound)
+        // Not on the main thread, which it can hold up for seconds: in turn with the engine's
+        // starts, and not under an engine that has started meanwhile.
+        XCTAssertFalse(clips.contains("setActive(false"))
+        XCTAssertTrue(camera.contains("camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseIdleAudioSession() }"))
+        let idle = block(in: code(try source("Yap/Services/YapSpeechService.swift")), from: "func releaseIdleSession() {")
+        XCTAssertTrue(idle.contains("lane.enqueue {"))
+        let running = try XCTUnwrap(idle.range(of: "guard !self.engine.isRunning else { return }"))
+        let switchedOff = try XCTUnwrap(idle.range(of: "setActive(false"))
+        XCTAssertLessThan(running.lowerBound, switchedOff.lowerBound)
 
         // Asked once more as a clip begins: something may have started listening since the
         // camera was set to Video.
