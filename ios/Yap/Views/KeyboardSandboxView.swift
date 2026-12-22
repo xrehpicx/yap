@@ -208,7 +208,11 @@ final class KeyboardSandboxModel: ObservableObject {
         session = YapKeyboardTypingSession(
             bridge: document,
             settings: YapKeyboardRuntimeSettings(preferences: preferences),
-            field: YapKeyboardFieldContext(showsGlobe: false)
+            field: YapKeyboardFieldContext(showsGlobe: false),
+            // The drawers keep what they keep where the extension's do, so a sticker added
+            // here is in the keyboard everywhere.
+            drawers: YapKeyboardDrawerModel(store: .shared),
+            macDraft: YapContinueFromMacModel(store: .shared)
         )
         document.willChange = { [weak self] in self?.pushUndoSnapshot() }
         document.didChange = { [weak self] in self?.refresh() }
@@ -221,6 +225,17 @@ final class KeyboardSandboxModel: ObservableObject {
             self?.objectWillChange.send()
         }
         isQwerty = session.isDeckActive
+    }
+
+    /// The page is on screen: the keyboard starts on its field, as it does when it comes up.
+    func appear() {
+        session.begin(field: fieldContext)
+    }
+
+    /// The page is gone, and with it whatever a drawer or the bar was showing.
+    func disappear() {
+        session.drawers.close()
+        session.macDraft.end()
     }
 
     /// Takes Settings → Keyboard as it is now: every switch reaches the keys under the
@@ -261,7 +276,8 @@ final class KeyboardSandboxModel: ObservableObject {
                 autocapitalizationKind: field.autocapitalizationKind,
                 enablesReturnKeyAutomatically: field.enablesReturnKeyAutomatically
             ),
-            showsGlobe: false
+            showsGlobe: false,
+            hasTraits: true
         )
     }
 
@@ -534,6 +550,7 @@ struct KeyboardSandboxView: View {
             sandbox.session.onMicHoldCancelled = { voiceHoldEnded() }
             // Whatever was changed in Settings → Keyboard on the way here.
             sandbox.apply(model.keyboardPreferences)
+            sandbox.appear()
             model.refreshKeyboardSetup()
             chooseInitialMode()
         }
@@ -542,6 +559,10 @@ struct KeyboardSandboxView: View {
         }
         .onChange(of: model.settings.privacyLockEnabled, initial: true) { _, isLocked in
             sandbox.session.isPrivacyLocked = isLocked
+        }
+        .onChange(of: model.history.first?.id) { _, _ in
+            // Something may have come from the Mac.
+            sandbox.session.macDraft.refresh()
         }
         .onChange(of: sandbox.mode) { _, mode in
             // One keyboard at a time: the real one goes down for the preview, and a
@@ -559,6 +580,7 @@ struct KeyboardSandboxView: View {
             }
         }
         .onDisappear {
+            sandbox.disappear()
             sandbox.isLiveFocused = false
             // Leaving with the microphone open would leave a dictation with nowhere to go.
             if model.sandboxPhase.isListening {

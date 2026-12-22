@@ -13,7 +13,8 @@ import YapCore
 ///
 /// All of them fill the view. The deck only claims touches under the accessory bar and is
 /// hidden on the voice-only keyboard; on Native Keyboard it is up the whole time, while
-/// dictating included. The overlay is on top of both, so a callout over the top row
+/// dictating included, but for the time an emoji, kaomoji, clipboard or sticker drawer is
+/// open: that is drawn by the chrome, where the keys were. The overlay is on top of both, so a callout over the top row
 /// overlaps the bar instead of being clipped by it.
 @MainActor
 public final class YapKeyboardSurfaceController: UIViewController {
@@ -73,8 +74,10 @@ public final class YapKeyboardSurfaceController: UIViewController {
             layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
 
-        deck.isHidden = !session.isDeckActive
+        deck.isHidden = !session.isDeckActive || session.drawers.open != nil
         deckActivity = session.$isDeckActive
+            .combineLatest(session.drawers.$open)
+            .map { isActive, drawer in isActive && drawer == nil }
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] isActive in

@@ -608,7 +608,7 @@ final class YapCircadianHeatmapTests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/VibesHeatmap")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 3)
+        XCTAssertEqual(files.count, 5)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
             let imports = source.split(separator: "\n").filter { $0.hasPrefix("import ") || $0.hasPrefix("@") }

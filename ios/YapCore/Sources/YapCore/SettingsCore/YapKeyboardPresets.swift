@@ -12,30 +12,12 @@ func yapTuningValue(_ value: Double, in range: ClosedRange<Double>, fallback: Do
 
 // MARK: - Feel
 
-/// How hard a key taps back. Named for the UIKit impact styles they stand for.
-public enum YapKeyboardHapticProfile: String, Codable, CaseIterable, Identifiable, Sendable {
-    case soft
-    /// What the keyboard has always used.
-    case light
-    case rigid
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .soft: return "Soft"
-        case .light: return "Light"
-        case .rigid: return "Rigid"
-        }
-    }
-}
-
 /// The values a feel preset stands for.
 public struct YapKeyboardFeelTuning: Codable, Equatable, Sendable {
     public static let soundLevelTrimRange = -12.0...6.0
     public static let keyPopScaleRange = 0.8...1.3
 
-    public static let balanced = YapKeyboardFeelTuning(hapticProfile: .light, soundLevelTrim: 0, keyPopScale: 1)
+    public static let balanced = YapKeyboardFeelTuning(hapticProfile: .crisp, soundLevelTrim: 0, keyPopScale: 1)
 
     public var hapticProfile: YapKeyboardHapticProfile
     /// Decibels on top of a key sound's own level. 0 leaves it alone.
@@ -88,9 +70,9 @@ public enum YapKeyboardFeelPreset: String, Codable, CaseIterable, Identifiable, 
     /// The values it stands for. `nil` for Custom, which stands for none.
     public var tuning: YapKeyboardFeelTuning? {
         switch self {
-        case .soft: return YapKeyboardFeelTuning(hapticProfile: .soft, soundLevelTrim: -4, keyPopScale: 0.9)
+        case .soft: return YapKeyboardFeelTuning(hapticProfile: .whisper, soundLevelTrim: -4, keyPopScale: 0.9)
         case .balanced: return .balanced
-        case .crisp: return YapKeyboardFeelTuning(hapticProfile: .rigid, soundLevelTrim: 2, keyPopScale: 1.1)
+        case .crisp: return YapKeyboardFeelTuning(hapticProfile: .mechanical, soundLevelTrim: 2, keyPopScale: 1.1)
         case .custom: return nil
         }
     }

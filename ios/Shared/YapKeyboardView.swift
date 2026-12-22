@@ -342,7 +342,7 @@ private struct YapKeyStyle: ButtonStyle {
     }
 }
 
-private struct YapKeycapShape: View {
+struct YapKeycapShape: View {
     let palette: YapKeyboardPalette
     var isFunction: Bool = false
     var isPressed: Bool = false
@@ -370,7 +370,7 @@ private struct YapKeycapShape: View {
 /// A key that fires once on touch-down and then repeats while held, like the system Delete
 /// key. Held long enough it speeds up into `acceleratedAction`, the way holding Delete on
 /// the system keyboard goes from letters to whole words.
-private struct YapRepeatingKey<Label: View>: View {
+struct YapRepeatingKey<Label: View>: View {
     /// Single repeats before the key speeds up: about a second and a half of holding.
     private static var repeatsBeforeAccelerating: Int { 12 }
 
@@ -530,6 +530,9 @@ private struct YapLiveDot: View {
 ///                                on screen throughout, and the rest of the bar becomes the
 ///                                recording strip meanwhile.
 ///
+/// On both, the small key at the start of the bar opens a drawer in the keys' place: emoji,
+/// kaomoji, the clipboard or stickers (`YapKeyboardDrawerPanel`).
+///
 /// The two share a `YapKeyboardTypingSession`: this view shows its QuickType slots.
 public struct YapKeyboardView: View {
     private enum Drawer: Equatable {
@@ -567,12 +570,16 @@ public struct YapKeyboardView: View {
 
     /// The typing the letter keys do, and the QuickType bar that goes with it.
     @ObservedObject private var typing: YapKeyboardTypingSession
+    /// Emoji, kaomoji, the clipboard and stickers: the drawers that take the keys' place.
+    @ObservedObject private var drawers: YapKeyboardDrawerModel
+    @ObservedObject private var macDraft: YapContinueFromMacModel
 
     @Environment(\.colorScheme) private var colorScheme
     /// Increase Contrast, in Settings → Accessibility → Display & Text Size.
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var drawer: Drawer? = nil
     @State private var selectedWindow: YapCatchUpWindow
@@ -623,6 +630,8 @@ public struct YapKeyboardView: View {
             visualMomentSource: visualMoments ?? { YapSharedStore.shared.loadVisualMoments() }
         )
         self.typing = typing
+        self.drawers = typing.drawers
+        self.macDraft = typing.macDraft
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
     }
@@ -713,6 +722,12 @@ public struct YapKeyboardView: View {
         isQwerty ? nil : drawer
     }
 
+    /// Whether the keyboard has to be taller than without a drawer. The ones that take the
+    /// keys' place fit where those were, but for the voice-only keyboard in landscape.
+    private var needsDrawerRoom: Bool {
+        openDrawer != nil || (isCompact && !isQwerty && drawers.open != nil)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             accessoryBar
@@ -724,7 +739,19 @@ public struct YapKeyboardView: View {
                     .transition(.opacity)
             }
 
-            if isQwerty {
+            if drawers.open != nil {
+                YapKeyboardDrawerPanel(
+                    model: drawers, palette: palette, feedback: typing.feedback, isCompact: isCompact,
+                    coversLetters: isQwerty,
+                    onInsert: { actions.onInsertText($0) },
+                    onDelete: actions.onDeleteBackward,
+                    onDeleteWord: actions.onDeleteWord
+                )
+                .padding(.leading, isQwerty ? typing.barInsets.left : 0)
+                .padding(.trailing, isQwerty ? typing.barInsets.right : 0)
+                .transition(.opacity)
+                if !isQwerty { utilityStrip }
+            } else if isQwerty {
                 // The UIKit key deck is laid over this space and takes its touches. It is
                 // there the whole time, while dictating included.
                 Color.clear
@@ -742,10 +769,18 @@ public struct YapKeyboardView: View {
         .background(paintsBackdrop ? palette.backdrop : Color.clear)
         .environment(\.colorScheme, resolvedScheme)
         .onChange(of: typing.isDeckActive) { _, _ in
-            actions.onLayoutChange?(isQwerty, openDrawer != nil)
+            actions.onLayoutChange?(isQwerty, needsDrawerRoom)
         }
         .onChange(of: drawer) { _, _ in
-            actions.onLayoutChange?(isQwerty, openDrawer != nil)
+            actions.onLayoutChange?(isQwerty, needsDrawerRoom)
+        }
+        .onChange(of: drawers.open) { _, open in
+            // One drawer at a time.
+            if open != nil, drawer != nil { drawer = nil }
+            actions.onLayoutChange?(isQwerty, needsDrawerRoom)
+        }
+        .onChange(of: isCompact) { _, _ in
+            if drawers.open != nil { actions.onLayoutChange?(isQwerty, needsDrawerRoom) }
         }
         .onChange(of: typing.settings.showToolbarExtras) { _, shows in
             // Switched off in Yap with a drawer open: it has no button left to close it.
@@ -762,6 +797,8 @@ public struct YapKeyboardView: View {
             if newPhase.isListening, drawer != nil {
                 drawer = nil
             }
+            // Over the letters the bar says all there is to say, and the drawer may stay.
+            if newPhase.isListening, !isQwerty { drawers.close() }
         }
         .onChange(of: defaultCatchUpWindow) { _, window in
             // Switched in Yap while the keyboard was open.
@@ -835,8 +872,11 @@ public struct YapKeyboardView: View {
     private var accessoryBar: some View {
         if isQwerty {
             HStack(spacing: 0) {
+                drawerKey
                 Group {
-                    if let state = quickTypeState {
+                    if let macChip {
+                        continueFromMacBar(macChip)
+                    } else if let state = quickTypeState {
                         quickTypeBar(state)
                     } else {
                         yapControlsBar
@@ -849,8 +889,102 @@ public struct YapKeyboardView: View {
             .padding(.trailing, typing.barInsets.right)
             .frame(height: barHeight)
         } else {
-            yapControlsBar
+            HStack(spacing: 0) {
+                drawerKey
+                yapControlsBar
+            }
         }
+    }
+
+    // MARK: The Drawers' Key
+
+    /// One small key at the start of the bar for all four drawers, so that the suggestions
+    /// keep their room and the microphone its end. It makes way while a dictation is taken.
+    @ViewBuilder
+    private var drawerKey: some View {
+        if typing.field.allowsDrawers, !phase.isCapturing {
+            let isOpen = drawers.open != nil
+            Button {
+                typing.feedback.tap()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { drawers.toggle() }
+            } label: {
+                Image(systemName: isOpen ? (isQwerty ? "keyboard" : "chevron.down") : "face.smiling")
+                    .font(.system(size: 18))
+                    .foregroundStyle(isOpen ? palette.label : palette.secondaryLabel)
+                    .frame(width: Self.drawerKeyWidth, height: barHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 4)
+            .accessibilityLabel(isOpen ? "Close Drawer" : "Emoji, Clipboard and Stickers")
+            .accessibilityAddTraits(isOpen ? .isSelected : [])
+            .accessibilityIdentifier("yap_keyboard_drawer_toggle")
+        }
+    }
+
+    private static let drawerKeyWidth: CGFloat = 36
+
+    // MARK: Continue From Mac
+
+    /// What was just dictated on the Mac, while the bar has nothing of its own to say. Never
+    /// under Privacy Lock, whatever the model still thinks.
+    private var macChip: YapContinueFromMacChip? {
+        guard !privacyLockEnabled, barMode == .standard, note?.isEmpty != false,
+              !(isQwerty && (typing.quickType.isPinned || !statusText.isEmpty)) else { return nil }
+        return macDraft.chip
+    }
+
+    /// One capsule: a tap types it, and the small cross beside it says no.
+    private func continueFromMacBar(_ chip: YapContinueFromMacChip) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                guard let text = macDraft.insert(chip) else { return }
+                typing.feedback.barTap()
+                // As a dictation goes in: ready for the next word.
+                actions.onInsertText(text + " ")
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(Self.macChipTitle(chip))
+                        .font(.system(size: 15))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(palette.activeCandidateLabel)
+                .padding(.horizontal, 12)
+                .frame(height: candidateCapsuleHeight)
+                .background(Capsule().fill(palette.activeCandidateFill))
+                .frame(height: barHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Continue from Mac")
+            .accessibilityValue(chip.snippet ?? "\(chip.characterCount) characters")
+            .accessibilityHint("Types what you dictated on your Mac")
+            .accessibilityIdentifier("yap_keyboard_mac_chip")
+            Button {
+                typing.feedback.tap()
+                macDraft.dismiss(chip)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.secondaryLabel)
+                    .frame(width: 32, height: barHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+            .accessibilityIdentifier("yap_keyboard_mac_chip_dismiss")
+        }
+        .padding(.leading, 6)
+        .frame(maxWidth: .infinity)
+        .transition(.opacity)
+    }
+
+    /// The first words, or how much there is where those may not be shown.
+    private static func macChipTitle(_ chip: YapContinueFromMacChip) -> String {
+        chip.snippet ?? "From Mac · \(chip.characterCount) characters"
     }
 
     // MARK: The Microphone on the Bar
@@ -1088,6 +1222,9 @@ public struct YapKeyboardView: View {
                 drawerToggles(compact: true)
                     .layoutPriority(1)
                     .padding(.trailing, 6)
+
+            case .standard where macChip != nil:
+                if let macChip { continueFromMacBar(macChip) }
 
             case .standard:
                 standardStatus
@@ -1419,6 +1556,7 @@ public struct YapKeyboardView: View {
 
     private func toggleDrawer(_ target: Drawer) {
         let opens = drawer != target
+        if opens { drawers.close() }
         drawer = opens ? target : nil
         if opens, target == .catchUp {
             // The transcript is read now, the first time it is wanted, and not before.

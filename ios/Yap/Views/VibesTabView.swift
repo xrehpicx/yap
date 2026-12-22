@@ -8,6 +8,7 @@ enum VibeRoute: Hashable {
     case allDays
     case allMeetings
     case pairMac
+    case rhythm
 }
 
 /// The Vibes tab: the persona the Mac wrote, the last week or month at a glance, recent days
@@ -128,6 +129,8 @@ private struct VibesScreen: View {
             VibeAllMeetingsView(vibes: vibes)
         case .pairMac:
             MacSyncView()
+        case .rhythm:
+            VibeRhythmDetailView(vibes: vibes)
         }
     }
 
@@ -145,6 +148,9 @@ private struct VibesScreen: View {
                 .padding(.horizontal, 20)
                 .id(VibeAnchor.trends)
 
+            rhythmSection
+                .padding(.horizontal, 20)
+
             if !snapshot.days.isEmpty {
                 daysSection
             }
@@ -156,6 +162,29 @@ private struct VibesScreen: View {
         }
         .padding(.top, 8)
         .padding(.bottom, 28)
+    }
+
+    /// The week as a heatmap, and how fast words come. Under Privacy Lock one line says that
+    /// they are hidden, and there is no page to open.
+    private var rhythmSection: some View {
+        let insights = vibes.insights
+        return VStack(alignment: .leading, spacing: 14) {
+            VibeSectionHeader(title: "Your Rhythm") {
+                if !insights.isPrivacyLocked {
+                    seeAll(.rhythm, identifier: "vibes_rhythm_see_all")
+                }
+            }
+            VibeCard {
+                VStack(alignment: .leading, spacing: 18) {
+                    VibeRhythmSummary(result: insights.rhythm)
+                    if !insights.isPrivacyLocked {
+                        Divider()
+                        VibeSpeedRow(speeds: window == .week ? insights.last7Days : insights.last30Days)
+                    }
+                }
+            }
+            .accessibilityIdentifier("vibes_rhythm_card")
+        }
     }
 
     private var daysSection: some View {
@@ -227,7 +256,7 @@ private struct VibesScreen: View {
                 }
             }
             if model.settings.privacyLockEnabled {
-                Label("Privacy Lock is on. Summaries and Ambient moments are hidden.", systemImage: "lock.fill")
+                Label("Privacy Lock is on. Summaries, Ambient moments and your rhythm are hidden.", systemImage: "lock.fill")
             }
         }
         .font(.footnote)

@@ -1,0 +1,217 @@
+import XCTest
+@testable import YapCore
+
+/// The drawers over the keys: which there are, what they read and when, and that Privacy
+/// Lock takes the private ones away at once.
+@MainActor
+final class YapKeyboardPowerPackDrawerTests: XCTestCase {
+    private var folder: URL!
+    private var suite: String!
+    private var store: YapSharedStore!
+
+    /// Holds work back until the test lets it go, as a busy disk would.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: [@Sendable () -> Void] = []
+        var count: Int { lock.withLock { waiting.count } }
+        func add(_ job: @escaping @Sendable () -> Void) { lock.withLock { waiting.append(job) } }
+        func open() {
+            let jobs = lock.withLock { defer { waiting = [] }; return waiting }
+            jobs.forEach { $0() }
+        }
+    }
+
+    /// Whether the pasteboard was read.
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
+    }
+
+    override func setUp() async throws {
+        suite = "yap-k3-drawers-\(UUID().uuidString)"
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        store = YapSharedStore(
+            customContainerURL: folder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
+            enableDarwinNotifications: false
+        )
+        setLock(false)
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func setLock(_ isOn: Bool) {
+        var settings = YapSettings()
+        settings.privacyLockEnabled = isOn
+        store.saveSettings(settings)
+    }
+
+    private func settle(until condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<400 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    /// One turn of the main queue: whatever was handed back is taken.
+    private func turn() async { await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } } }
+
+    func testOpeningReadsAndClosingLetsGo() async throws {
+        let history = YapClipboardHistoryStore(store: store)
+        try history.capture("see you at noon")
+        let model = YapKeyboardDrawerModel(store: store)
+        XCTAssertNil(model.open)
+        XCTAssertTrue(model.clipboard.isEmpty, "nothing is read before a drawer opens")
+        model.show(.clipboard)
+        await settle { model.clipboard.count == 1 }
+        let item = try XCTUnwrap(model.clipboard.first)
+        XCTAssertEqual(model.textToInsert(item), "see you at noon")
+        model.setPinned(true, item)
+        await settle { model.clipboard.first?.isPinned == true }
+        model.show(.kaomoji)
+        XCTAssertTrue(model.clipboard.isEmpty, "held only while it is on screen")
+        XCTAssertNil(model.textToInsert(item))
+        model.close()
+        XCTAssertNil(model.open)
+        model.toggle()
+        XCTAssertEqual(model.open, .kaomoji, "the one used last")
+        model.show(.clipboard)
+        await settle { model.clipboard.count == 1 }
+        model.delete(try XCTUnwrap(model.clipboard.first))
+        await settle { model.clipboard.isEmpty }
+        XCTAssertTrue(history.items().isEmpty)
+    }
+
+    func testPrivacyLockClosesAndClearsAPrivateDrawerAtOnce() async throws {
+        try YapClipboardHistoryStore(store: store).capture("dinner at eight")
+        try YapCustomStickerStore(store: store).addText("on my way!")
+        let model = YapKeyboardDrawerModel(store: store)
+        for drawer in [YapKeyboardDrawer.clipboard, .stickers] {
+            model.show(drawer)
+            await settle { !model.clipboard.isEmpty || !model.stickers.isEmpty }
+            model.setPrivacyLocked(true)
+            XCTAssertNil(model.open, "\(drawer)")
+            XCTAssertTrue(model.clipboard.isEmpty && model.stickers.isEmpty, "\(drawer)")
+            XCTAssertEqual(model.available, [.emoji, .kaomoji])
+            model.show(drawer)
+            XCTAssertNil(model.open, "cannot be opened under the lock")
+            model.toggle()
+            XCTAssertEqual(model.open, .emoji, "never back to a private one")
+            model.close()
+            model.setPrivacyLocked(false)
+            XCTAssertNil(model.open)
+        }
+    }
+
+    func testAReadThatIsLateIsDroppedOnceTheLockIsOn() async throws {
+        try YapClipboardHistoryStore(store: store).capture("dinner at eight")
+        let gate = Gate()
+        let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
+        model.show(.clipboard)
+        XCTAssertEqual(gate.count, 1)
+        // Read while it was still allowed, handed over after.
+        gate.open()
+        model.setPrivacyLocked(true)
+        await turn()
+        XCTAssertTrue(model.clipboard.isEmpty)
+        XCTAssertNil(model.open)
+    }
+
+    func testALockTheKeyboardHasNotHeardOfStillCounts() async throws {
+        try YapClipboardHistoryStore(store: store).capture("dinner at eight")
+        let model = YapKeyboardDrawerModel(store: store)
+        model.show(.clipboard)
+        await settle { !model.clipboard.isEmpty }
+        let item = try XCTUnwrap(model.clipboard.first)
+        setLock(true)
+        XCTAssertNil(model.textToInsert(item), "asked of the saved settings at the tap")
+        XCTAssertNil(model.open)
+        XCTAssertTrue(model.isPrivacyLocked)
+        let wasRead = Flag()
+        model.saveCopied(types: ["public.utf8-plain-text"]) { wasRead.set(); return "a new secret plan" }
+        await turn()
+        XCTAssertFalse(wasRead.isSet)
+        setLock(false)
+        XCTAssertEqual(YapClipboardHistoryStore(store: store).items().map(\.text), ["dinner at eight"])
+    }
+
+    func testNothingIsRecordedUnderTheLock() async throws {
+        let model = YapKeyboardDrawerModel(store: store)
+        setLock(true)
+        model.setPrivacyLocked(true)
+        model.show(.emoji)
+        model.picked("😀")
+        model.addSticker(types: []) { .text("hello") }
+        model.saveCopied(types: []) { "hello" }
+        try await Task.sleep(for: .milliseconds(80))
+        setLock(false)
+        XCTAssertTrue(YapEmojiRecentsStore(store: store).load().entries.isEmpty)
+        XCTAssertTrue(YapCustomStickerStore(store: store).stickers().isEmpty)
+        XCTAssertTrue(YapClipboardHistoryStore(store: store).items().isEmpty)
+    }
+
+    func testRecentEmojiGoWithTheLockAndTheEmojiStay() async throws {
+        try YapEmojiRecentsStore(store: store).record("👍")
+        let model = YapKeyboardDrawerModel(store: store)
+        model.show(.emoji)
+        await settle { !model.recents.entries.isEmpty }
+        model.select(YapEmojiCategory.recents)
+        XCTAssertEqual(model.shownEmoji.map(\.character), ["👍"])
+        model.setPrivacyLocked(true)
+        XCTAssertEqual(model.open, .emoji, "nobody's own words are in it")
+        XCTAssertEqual(model.emojiCategory, .smileys)
+        XCTAssertFalse(model.emojiCategories.contains(.recents))
+        XCTAssertFalse(model.shownEmoji.isEmpty)
+        model.setPrivacyLocked(false)
+        await settle { !model.recents.entries.isEmpty }
+    }
+
+    func testASkinToneIsKeptForTheNextOnes() async throws {
+        let model = YapKeyboardDrawerModel(store: store)
+        model.show(.emoji)
+        let wave = try XCTUnwrap(YapEmojiCatalog.shared.emoji(for: "👋"))
+        model.picked(wave.applying(.dark), tone: .dark)
+        XCTAssertEqual(model.text(for: wave), "👋🏿")
+        await settle { YapEmojiRecentsStore(store: self.store).load().recent == ["👋🏿"] }
+        XCTAssertEqual(YapEmojiRecentsStore(store: store).load().preferredSkinTone, .dark)
+    }
+
+    func testCopiedTextIsCheckedBeforeItIsReadAndBeforeItIsKept() async throws {
+        let model = YapKeyboardDrawerModel(store: store)
+        model.show(.clipboard)
+        await turn()
+        let wasRead = Flag()
+        model.saveCopied(types: ["public.utf8-plain-text", "org.nspasteboard.ConcealedType"]) { wasRead.set(); return "x" }
+        XCTAssertFalse(wasRead.isSet, "marked as a password: never read")
+        XCTAssertEqual(model.note, YapKeyboardDrawerModel.explain(YapClipboardSkipReason.concealed))
+        model.saveCopied(types: []) { "482910" }
+        await settle { model.note == YapKeyboardDrawerModel.explain(YapClipboardSkipReason.oneTimeCode) }
+        model.saveCopied(types: []) { "see you at noon" }
+        await settle { model.clipboard.map(\.text) == ["see you at noon"] }
+        XCTAssertEqual(model.note, "Saved")
+        model.show(.stickers)
+        XCTAssertNil(model.note)
+        model.addSticker(types: []) { .text("482910") }
+        await settle { model.note == YapKeyboardDrawerModel.explain(YapClipboardSkipReason.oneTimeCode) }
+        model.addSticker(types: []) { .text("on my way!") }
+        await settle { model.stickers.first?.text == "on my way!" }
+        XCTAssertEqual(model.textToInsert(try XCTUnwrap(model.stickers.first)), "on my way!")
+    }
+
+    func testWithoutStorageThereAreOnlyTheCatalogs() async {
+        for model in [YapKeyboardDrawerModel(store: nil), YapKeyboardDrawerModel(store: store)] {
+            model.hasStorage = false
+            model.show(.clipboard)
+            let wasRead = Flag()
+            model.saveCopied(types: []) { wasRead.set(); return "hello" }
+            model.show(.emoji)
+            model.picked("😀")
+            await turn()
+            XCTAssertFalse(wasRead.isSet)
+            XCTAssertFalse(model.shownEmoji.isEmpty)
+        }
+        XCTAssertTrue(YapEmojiRecentsStore(store: store).load().entries.isEmpty)
+    }
+}

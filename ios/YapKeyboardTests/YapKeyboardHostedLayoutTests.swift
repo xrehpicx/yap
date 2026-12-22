@@ -1641,6 +1641,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertNotNil(plain.glideTrailGradient)
         plain.glideTrailFill = resolve(.themeAccent, .blank).glideTrailFill
         plain.glideTrailGradient = nil
+        XCTAssertEqual(plain.glideTrailStyle, YapGlideTrailStyle(color: .ocean))
+        plain.glideTrailStyle.color = .themeAccent
         XCTAssertEqual(plain, resolve(.themeAccent, .blank))
 
         let points = (0..<12).map { CGPoint(x: 40 + 20 * Double($0), y: 60 + 6 * Double($0 % 3)) }
@@ -1847,13 +1849,113 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         for degrees in stride(from: 0.0, to: 360, by: 30) {
             let (dx, dy) = (cos(degrees * .pi / 180), sin(degrees * .pi / 180))
             let points = (0...8).map { CGPoint(x: 100 + dx * Double($0) * 8, y: 100 + dy * Double($0) * 8) }
-            let ages = (0...8).map { Double(8 - $0) * 0.015 }
-            let path = try XCTUnwrap(YapGlideTrailLayer.ribbon(through: points, ages: ages))
+            let geometry = YapGlideTrailGeometry()
+            for (index, point) in points.enumerated() { geometry.append(point, at: Double(index) * 0.015) }
+            geometry.update(style: .default, now: 0.12)
+            let path = try XCTUnwrap(YapGlideTrailLayer.path(of: geometry))
             for back in stride(from: 0.0, through: 24, by: 1) {
                 let point = CGPoint(x: points[8].x - dx * back, y: points[8].y - dy * back)
                 XCTAssertTrue(path.contains(point, using: .winding), "\(degrees)°, \(back) pt behind the finger")
             }
         }
+    }
+
+    /// The trail is `YapGlideTrailGeometry`'s curve, in the color picked for it on every
+    /// theme, and it asks for every frame a 120 Hz screen has.
+    func testTheTrailIsTheSharedGeometryInThePickedColor() throws {
+        XCTAssertEqual(YapGlideTrailLayer.frameRate.preferred, 120)
+        XCTAssertEqual(YapGlideTrailLayer.frameRate.maximum, 120)
+        let hex = YapGlideTrailColor.custom(hex: 0x33DD66)
+        let points = (0..<10).map { CGPoint(x: 40 + 22 * Double($0), y: 90 + 24 * sin(Double($0) * 0.8)) }
+        for theme in YapKeyboardThemeID.allCases {
+            for reduceMotion in [false, true] {
+                let palette = YapKeyboardSurfacePalette.resolve(
+                    appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+                    accessibility: YapKeyboardAccessibility(), isGlassEra: true, theme: theme, glideTrailColor: hex
+                )
+                let overlay = YapCalloutOverlayView(palette: palette)
+                overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 255)
+                let start = CACurrentMediaTime()
+                overlay.beginTrail(points: Array(points.prefix(4)), reduceMotion: reduceMotion, at: start)
+                for (index, point) in points.dropFirst(4).enumerated() {
+                    overlay.extendTrail(to: point, at: start + Double(index + 1) / 240)
+                }
+                overlay.flushTrail()
+                let trail = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
+                XCTAssertEqual(trail.reducesMotion, reduceMotion)
+                XCTAssertEqual(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), palette.glideTrailFill, theme.rawValue)
+                // Between the points the touch screen gave there are more, on a curve.
+                XCTAssertGreaterThan(trail.geometry.nodes.count, points.count * 2, theme.rawValue)
+                XCTAssertEqual(try XCTUnwrap(trail.geometry.nodes.last).center, points[9])
+                XCTAssertTrue(try XCTUnwrap(trail.path).contains(points[9], using: .winding))
+                XCTAssertEqual(trail.shadowPath != nil, palette.glideTrailGlows, theme.rawValue)
+                overlay.endTrail()
+                XCTAssertEqual(trail.path == nil, reduceMotion, "with Reduce Motion it is gone at once")
+                overlay.cancelTrail()
+                XCTAssertTrue(trail.geometry.isEmpty)
+            }
+        }
+    }
+
+    // MARK: - Drawers
+
+    /// A drawer takes the keys' place without the keyboard changing size, and the keys come
+    /// back with it closed. Privacy Lock closes a private one on the keyboard that is up.
+    func testADrawerTakesTheKeysPlaceAndPrivacyLockClosesIt() throws {
+        save(.abc)
+        let host = makeHost()
+        host.layOut(width: 402)
+        let surface = try XCTUnwrap(host.surface)
+        let session = surface.session
+        let height = host.askedHeight
+        XCTAssertFalse(surface.deck.isHidden)
+        for drawer in YapKeyboardDrawer.allCases {
+            session.drawers.hasStorage = true
+            session.drawers.show(drawer)
+            XCTAssertEqual(session.drawers.open, drawer)
+            XCTAssertTrue(surface.deck.isHidden, drawer.rawValue)
+            host.layOut(width: 402)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(host.askedHeight, height, drawer.rawValue)
+            try assertFillsHost(host, width: 402, height: height)
+            session.isPrivacyLocked = true
+            XCTAssertEqual(session.drawers.open, drawer.isPrivate ? nil : drawer)
+            XCTAssertEqual(surface.deck.isHidden, !drawer.isPrivate)
+            session.isPrivacyLocked = false
+            session.drawers.close()
+            XCTAssertFalse(surface.deck.isHidden)
+        }
+        assertShowsEveryKey(surface.deck, width: 402)
+        // Never in a password field or on a keypad.
+        session.drawers.show(.emoji)
+        session.hostDidChange(field: YapKeyboardFieldContext(traits: YapTextFieldTraits(isSecureTextEntry: true)))
+        XCTAssertNil(session.drawers.open)
+        XCTAssertFalse(YapKeyboardFieldContext(traits: YapTextFieldTraits(keyboardKind: .numberPad)).allowsDrawers)
+        // The keyboard goes, and what it held goes with it.
+        session.hostDidChange(field: YapKeyboardFieldContext())
+        session.drawers.show(.clipboard)
+        session.end()
+        XCTAssertNil(session.drawers.open)
+    }
+
+    /// Pictures become stickers at a size the store takes, and are only shown small.
+    func testAPictureIsMadeSmallEnoughToBeASticker() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let large = UIGraphicsImageRenderer(size: CGSize(width: 1_600, height: 900), format: format).pngData { context in
+            for x in stride(from: 0, to: 1_600, by: 40) {
+                UIColor(hue: CGFloat(x) / 1_600, saturation: 1, brightness: 1, alpha: 1).setFill()
+                context.fill(CGRect(x: x, y: 0, width: 40, height: 900))
+            }
+        }
+        let url = storeFolder.appendingPathComponent("large.png")
+        try FileManager.default.createDirectory(at: storeFolder, withIntermediateDirectories: true)
+        try large.write(to: url)
+        guard case .image(let data) = YapStickerImages.sticker(at: url) else { return XCTFail("not made a sticker") }
+        let info = try YapCustomStickerStore.validate(image: data)
+        XCTAssertEqual(info.pixelWidth, 512)
+        let thumbnail = try XCTUnwrap(YapStickerImages.thumbnail(of: data, maximumPixels: 160)?.cgImage)
+        XCTAssertEqual(max(thumbnail.width, thumbnail.height), 160)
     }
 
     /// "Blend with Bottom Dock", switched while the keyboard is up: the tray's last row of

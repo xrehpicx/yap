@@ -45,6 +45,11 @@ struct YapDrawerSharedFiles {
         return ((try? value(State.self, in: Self.syncStateName)) ?? nil)?.macName
     }
 
+    /// The pairing as Yap last saved it. `nil` when there is none, or it cannot be read.
+    func syncState() -> YapSyncState? {
+        (try? value(YapSyncState.self, in: Self.syncStateName)) ?? nil
+    }
+
     private func value<Value: Decodable>(_ type: Value.Type, in name: String) throws -> Value? {
         guard let folder = try YapDrawerFolder.descriptor(of: store.containerURL) else { return nil }
         defer { close(folder) }

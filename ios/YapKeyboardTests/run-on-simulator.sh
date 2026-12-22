@@ -46,6 +46,7 @@ sources=(
   Shared/Keyboard/YapUITextCheckerAdapter.swift
   Shared/Keyboard/YapKeyboardTypingSession.swift
   Shared/Keyboard/YapKeyboardSurfaceController.swift
+  Shared/Keyboard/YapKeyboardDrawerViews.swift
   YapKeyboard/KeyboardViewController.swift
 )
 

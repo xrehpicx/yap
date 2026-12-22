@@ -118,6 +118,8 @@ struct AmbientTabView: View {
                     VibeAllMeetingsView(vibes: model.vibes)
                 case .pairMac:
                     MacSyncView()
+                case .rhythm:
+                    VibeRhythmDetailView(vibes: model.vibes)
                 }
             }
         }
