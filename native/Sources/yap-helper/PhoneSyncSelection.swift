@@ -135,8 +135,9 @@ enum PhoneSyncSelection {
     static let secretMargin = 2_000
     /// UTF-16 units asked of the other app, whatever the size of the selection.
     static let maxFetch = maxCharacters + secretMargin
-    /// The end of a clipped read is never sent: a card number cut in two there does not look like
-    /// one. It only comes into play when blank space or emoji use up most of the read.
+    /// Characters at the end of a clipped read that are never sent, not counting blanks and dashes:
+    /// a secret cut in two there does not look like one. It only comes into play when blank space
+    /// or emoji use up most of the read.
     static let clippedTail = 200
 
     enum Outcome: Equatable {
@@ -214,14 +215,30 @@ enum PhoneSyncSelection {
         // Where an image is selected the text has an object replacement character.
         let text = PhoneSyncText.pasteable(selection.text.replacingOccurrences(of: "\u{FFFC}", with: ""))
         guard !text.isEmpty else { return .declined(.empty) }
-        guard !PhoneSyncSecrets.isSensitive(text, within: maxCharacters + secretMargin) else {
-            return .declined(.sensitiveText)
-        }
-        let sendable = selection.clipped ? text.dropLast(clippedTail) : text[...]
+        guard !PhoneSyncSecrets.isSensitive(text, within: maxCharacters + secretMargin),
+            !(selection.clipped && PhoneSyncSecrets.endsInsideCardNumber(text))
+        else { return .declined(.sensitiveText) }
+        let sendable = selection.clipped ? withoutTail(text) : text[...]
         let capped = PhoneSyncText.truncated(String(sendable.prefix(maxCharacters)), utf8Bytes: maxBytes)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !capped.isEmpty else { return .declined(.empty) }
+        // What is left after a cut is looked at again, as it is all the iPhone would get.
+        if capped != text, PhoneSyncSecrets.isSensitive(capped) || PhoneSyncSecrets.endsInsideCardNumber(capped) {
+            return .declined(.sensitiveText)
+        }
         return .text(capped, truncated: selection.clipped || capped != text)
+    }
+
+    /// Without the last `clippedTail` characters that are more than padding. Padding is not counted,
+    /// or enough of it would use up the tail and leave the first half of a number to be sent.
+    private static func withoutTail(_ text: String) -> Substring {
+        var end = text.endIndex
+        var held = 0
+        while held < clippedTail, end > text.startIndex {
+            end = text.index(before: end)
+            if !text[end].unicodeScalars.allSatisfy(PhoneSyncSecrets.isPadding) { held += 1 }
+        }
+        return text[..<end]
     }
 }
 
@@ -235,6 +252,34 @@ enum PhoneSyncSecrets {
     static func isSensitive(_ raw: String, within limit: Int = .max) -> Bool {
         let text = String(plain(raw).prefix(limit))
         return isOneTimeCode(text) || patterns.contains { matches($0, text) } || hasCardNumber(text)
+    }
+
+    /// Whether text that was cut off ends in what could be the start of a card number: 7 to 18
+    /// digits, so that 1 to 6 more would complete one, grouped the way `hasCardNumber` reads them.
+    static func endsInsideCardNumber(_ raw: String) -> Bool {
+        // A cut through a digit that takes two UTF-16 units leaves a replacement character.
+        let run = plain(raw).unicodeScalars.reversed().prefix {
+            ("0"..."9").contains($0) || $0 == " " || $0 == "-" || $0 == "\u{FFFD}"
+        }
+        let groups = String(String.UnicodeScalarView(run.reversed())).split { !("0"..."9").contains($0) }
+        // Back from the cut. Only the group it runs through may be shorter than three digits.
+        var digits = 0
+        for (index, group) in groups.reversed().enumerated() {
+            if index > 0, group.count < 3 { break }
+            digits += group.count
+            if digits > 18 { break }
+            if digits >= 7, group.first != "0", group.first != "1" { return true }
+        }
+        return false
+    }
+
+    /// What can be between the digits of a number without ending it.
+    static func isPadding(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isWhitespace { return true }
+        switch scalar.properties.generalCategory {
+        case .format, .dashPunctuation: return true
+        default: return false
+        }
     }
 
     /// ASCII digits and hyphens in place of their look-alikes, one space for any run of whitespace

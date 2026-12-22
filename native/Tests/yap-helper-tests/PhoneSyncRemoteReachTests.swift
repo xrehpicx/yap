@@ -327,10 +327,85 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
         element.select(0, 5_000_000)
         element.string = { (document as NSString).substring(with: NSRange(location: $0.location, length: $0.length)) }
         mac.element = element
-        let reply = try await reach(engine, token: token)
-        XCTAssertTrue(reply.truncated)
-        XCTAssertTrue(try XCTUnwrap(reply.text).hasPrefix("Ship it on Thursday."))
-        XCTAssertFalse(try XCTUnwrap(reply.text).contains("4111"))
+        try await assertDeclined(engine, token: token, .sensitiveText)
+    }
+
+    /// A read that ends inside a card number, with enough blank space before the last digits to use
+    /// up the tail that is held back. Astra R4: the first 12 digits were sent.
+    func testReachRefusesACardCutByTheFetchHoweverItIsSpaced() async throws {
+        let (engine, mac) = makeRig()
+        let token = pair(engine)
+        let limit = PhoneSyncSelection.maxFetch
+        let blank = String(repeating: " ", count: 400)
+        // What is before the edge, and what is after it.
+        let cuts = [
+            ("4111 1111 1111" + blank, "1111"), ("4111 1111 1111" + blank + "1", "111"),
+            ("4111 1111 1111" + blank + "11", "11"), ("4111 1111 1111" + blank + "111", "1"),
+            ("4111-1111-1111" + String(repeating: "-", count: 400) + "11", "11"),
+            ("4111\n1111\n1111" + String(repeating: "\n", count: 400) + "1", "111"),
+            ("4111 1111 1111" + String(repeating: "\u{200B}", count: 400) + "11", "11"),
+            ("411111111111" + blank + "111", "1"), ("4111 1111" + blank + "11", "11 1111"),
+            ("3782 822463" + blank + "10", "005"), ("call 415 555 0123 4111 1111 1111" + blank + "1", "111"),
+            // The edge runs through a digit that takes two units.
+            ("4111 1111 1111" + blank + "1\u{1D7CF}", "\u{1D7CF}\u{1D7CF}"),
+        ]
+        for (before, after) in cuts {
+            // One more unit before it puts the edge inside that digit.
+            let shift = before.hasSuffix("\u{1D7CF}") ? 1 : 0
+            let lead = "Ship it on Thursday. "
+            let filler = String(repeating: "word ", count: 600)
+                .prefix(limit + shift - lead.utf16.count - before.utf16.count - 1) + " "
+            let document = (lead + filler + before + after + " and more" + blank) as NSString
+            let what = "\(before.suffix(3).debugDescription) | \(after)"
+
+            // By range, by marker, and whole: each is cut at the same place.
+            let ranged = FakeElement()
+            ranged.select(0, 5_000_000)
+            ranged.string = { document.substring(with: NSRange(location: $0.location, length: $0.length)) }
+            let marked = FakeElement()
+            marked.attributes["AXSelectedTextMarkerRange"] = "marker" as CFString
+            marked.markerLength = document.length
+            marked.markerText = document as String
+            let whole = FakeElement()
+            whole.attributes[kAXNumberOfCharactersAttribute] = document.length as CFNumber
+            whole.attributes[kAXSelectedTextAttribute] = document
+            for element in [ranged, marked, whole] {
+                let read = try XCTUnwrap(ScreenContext.selectedPrefix(element.reader(), maxLength: limit), what)
+                XCTAssertTrue(read.clipped, what)
+                XCTAssertEqual(read.text.utf16.count, limit, what)
+                XCTAssertEqual(PhoneSyncSelection.outcome(for: read), .declined(.sensitiveText), what)
+                mac.element = element
+                try await assertDeclined(engine, token: token, .sensitiveText, what)
+            }
+            // With little before it, the digits are in the part that would be sent.
+            let edge = ScreenContext.SelectionPrefix(text: "Card: " + before, clipped: true)
+            XCTAssertEqual(PhoneSyncSelection.outcome(for: edge), .declined(.sensitiveText), before)
+        }
+    }
+
+    /// The tail held back from a clipped read is measured in what can be seen, not in padding.
+    func testReachHoldsBackTheVisibleEndOfAClippedRead() {
+        let blank = String(repeating: " \u{200B}\n", count: 300)
+        let prose = String(repeating: "word ", count: 60)
+        func sent(_ text: String) -> String? {
+            guard case .text(let sent, truncated: true) = PhoneSyncSelection.outcome(for: .init(text: text, clipped: true))
+            else { return nil }
+            return sent
+        }
+        // The other half of the code, or of the number, was never read.
+        for end in ["Your verification code is 123" + blank + "4", "SSN 078-05" + blank + "1", "4111 1" + blank + "1"] {
+            let text = sent(prose + end)
+            XCTAssertEqual(text?.hasPrefix("word word"), true, end)
+            XCTAssertEqual(text?.contains(where: \.isNumber), false, end)
+        }
+        // What the hold leaves behind is looked at again: on its own this is a code.
+        XCTAssertEqual(
+            PhoneSyncSelection.outcome(for: .init(text: "482913 " + String(repeating: "x", count: 199), clipped: true)),
+            .declined(.sensitiveText))
+        // Numbers at the edge that no card starts with.
+        for end in ["in 2026", "10 20 30 40 50 60 70 80", "1800000000", "4111 1111 1111 and"] {
+            XCTAssertNotNil(sent(prose + prose + end), end)
+        }
     }
 
     func testReachReadsTheWholeSelectionOnlyWithoutRanges() async throws {
