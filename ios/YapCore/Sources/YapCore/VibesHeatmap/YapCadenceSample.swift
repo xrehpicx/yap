@@ -100,6 +100,30 @@ public struct YapCadenceSample: Codable, Identifiable, Equatable, Hashable, Send
         return lhs.id.uuidString < rhs.id.uuidString
     }
 
+    /// One of each `id`, oldest first, the same whatever order they came in.
+    static func onePerID(_ samples: [YapCadenceSample]) -> [YapCadenceSample] {
+        var kept: [UUID: YapCadenceSample] = [:]
+        for sample in samples {
+            if let held = kept[sample.id], !sample.isPreferred(over: held) { continue }
+            kept[sample.id] = sample
+        }
+        return kept.values.sorted(by: isOrderedBefore)
+    }
+
+    /// Which of two samples with one `id` is kept: the later one, and at the same time the
+    /// one whose other fields compare higher. Only two equal samples are neither.
+    private func isPreferred(over other: YapCadenceSample) -> Bool {
+        if timestamp != other.timestamp { return timestamp > other.timestamp }
+        if source != other.source { return source.rawValue > other.source.rawValue }
+        if deviceOrigin != other.deviceOrigin { return deviceOrigin.rawValue > other.deviceOrigin.rawValue }
+        return other.comparableNumbers.lexicographicallyPrecedes(comparableNumbers)
+    }
+
+    /// None of the three can be negative, so what was not measured comes below them all.
+    private var comparableNumbers: [Double] {
+        [vocalEnergy ?? -1, wordsPerMinute ?? -1, captureWeight]
+    }
+
     private static func sanitized(_ value: Double?, to range: ClosedRange<Double>) -> Double? {
         guard let value, value.isFinite else { return nil }
         return min(max(value, range.lowerBound), range.upperBound)

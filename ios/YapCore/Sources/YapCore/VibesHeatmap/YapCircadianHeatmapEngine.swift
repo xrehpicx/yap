@@ -151,6 +151,9 @@ public struct YapCircadianHeatmapEngine: Sendable {
     private static let minPeakScore = 0.5
     private static let binMinutes = 30
     private static let edgeMinutes = 15.0
+    /// Below this a half hour gives its neighbors nothing a `Double` can hold, and the
+    /// square of a far smaller one is zero, which cannot be divided by.
+    private static let minSmoothingSigma = 1e-4
 
     public let configuration: YapCircadianHeatmapConfiguration
     /// Decides what local time and which day a sample was at, daylight saving included.
@@ -176,7 +179,7 @@ public struct YapCircadianHeatmapEngine: Sendable {
         guard !isPrivacyLocked else { return .locked }
 
         let readings = readings(from: samples, now: now)
-        var dayWeights: [Int: Double] = [:]
+        var dayWeights: [Date: Double] = [:]
         for reading in readings { dayWeights[reading.day] = reading.dayWeight }
         guard dayWeights.count >= configuration.minDistinctDays, readings.count >= configuration.minSamples else {
             return .calibrating(
@@ -205,8 +208,9 @@ public struct YapCircadianHeatmapEngine: Sendable {
 
     /// A sample placed in local time, its pace compared with the person's usual one.
     private struct Reading {
-        /// `yyyymmdd`, only to tell days apart and put them in order.
-        let day: Int
+        /// When the local day began. Tells days apart in any calendar, where a year, month
+        /// and day may not: a Chinese leap month has the number of the month before it.
+        let day: Date
         let dayWeight: Double
         /// 0 is Sunday.
         let weekday: Int
@@ -219,31 +223,24 @@ public struct YapCircadianHeatmapEngine: Sendable {
 
     private func readings(from samples: [YapCadenceSample], now: Date) -> [Reading] {
         guard let oldest = calendar.date(byAdding: .day, value: -configuration.windowDays, to: now) else { return [] }
-        var seen = Set<UUID>()
-        let current = samples
-            .filter {
-                $0.timestamp >= oldest && $0.timestamp <= now && $0.carriesSignal && seen.insert($0.id).inserted
-            }
-            // Sums of fractions depend, very slightly, on their order.
-            .sorted(by: YapCadenceSample.isOrderedBefore)
+        // In order, because sums of fractions depend, very slightly, on theirs.
+        let current = YapCadenceSample.onePerID(samples.filter {
+            $0.timestamp >= oldest && $0.timestamp <= now && $0.carriesSignal
+        })
         let usualTyping = Self.median(current.filter(\.source.isTyped).compactMap(\.wordsPerMinute))
         let usualSpeaking = Self.median(current.filter { !$0.source.isTyped }.compactMap(\.wordsPerMinute))
         let today = calendar.startOfDay(for: now)
-        var weights: [Int: Double] = [:]
+        var weights: [Date: Double] = [:]
 
         return current.compactMap { sample in
-            let parts = calendar.dateComponents(
-                [.year, .month, .day, .weekday, .hour, .minute], from: sample.timestamp
-            )
-            guard let year = parts.year, let month = parts.month, let dayOfMonth = parts.day,
-                  let weekday = parts.weekday, (1...YapCircadianHeatmap.weekdayCount).contains(weekday),
+            let parts = calendar.dateComponents([.weekday, .hour, .minute], from: sample.timestamp)
+            guard let weekday = parts.weekday, (1...YapCircadianHeatmap.weekdayCount).contains(weekday),
                   let hour = parts.hour, (0..<YapCircadianHeatmap.hourCount).contains(hour),
                   let minute = parts.minute
             else { return nil }
-            let day = year * 10_000 + month * 100 + dayOfMonth
+            let day = calendar.startOfDay(for: sample.timestamp)
             let weight = weights[day] ?? {
-                let start = calendar.startOfDay(for: sample.timestamp)
-                let age = calendar.dateComponents([.day], from: start, to: today).day ?? 0
+                let age = calendar.dateComponents([.day], from: day, to: today).day ?? 0
                 return pow(0.5, Double(max(age, 0)) / configuration.halfLifeDays)
             }()
             weights[day] = weight
@@ -275,6 +272,11 @@ public struct YapCircadianHeatmapEngine: Sendable {
         var value: Double? { weight > 0 ? total / weight : nil }
     }
 
+    private struct DayCellKey: Hashable {
+        let day: Date
+        let cell: Int
+    }
+
     /// What one day had in one cell.
     private struct DayCell {
         let cell: Int
@@ -300,10 +302,10 @@ public struct YapCircadianHeatmapEngine: Sendable {
         daysPossible: (Int) -> Double
     ) -> [Double] {
         var dayCells: [DayCell] = []
-        var positions: [[Int]: Int] = [:]
+        var positions: [DayCellKey: Int] = [:]
         for reading in readings {
             let index = cell(reading)
-            let key = [reading.day, index]
+            let key = DayCellKey(day: reading.day, cell: index)
             let position = positions[key] ?? dayCells.count
             if position == dayCells.count {
                 positions[key] = position
@@ -340,9 +342,9 @@ public struct YapCircadianHeatmapEngine: Sendable {
         }
     }
 
-    private func weekdayHours(of readings: [Reading], dayWeights: [Int: Double]) -> [[Double]] {
+    private func weekdayHours(of readings: [Reading], dayWeights: [Date: Double]) -> [[Double]] {
         let hours = YapCircadianHeatmap.hourCount
-        var weekdayDays = Array(repeating: [Int: Double](), count: YapCircadianHeatmap.weekdayCount)
+        var weekdayDays = Array(repeating: [Date: Double](), count: YapCircadianHeatmap.weekdayCount)
         for reading in readings { weekdayDays[reading.weekday][reading.day] = reading.dayWeight }
         // The one Sunday there is must not look like every Sunday: a weekday is taken to
         // have had at least its seventh of the days.
@@ -360,7 +362,7 @@ public struct YapCircadianHeatmapEngine: Sendable {
     /// A Gaussian blur around the clock: 23:30 and 00:00 are neighbors like any other two.
     private func smoothed(_ values: [Double]) -> [Double] {
         let sigma = configuration.smoothingSigma
-        guard sigma > 0 else { return values }
+        guard sigma >= Self.minSmoothingSigma else { return values }
         let radius = min(Int((sigma * 3).rounded(.up)), (values.count - 1) / 2)
         let kernel = (-radius...radius).map { offset in
             (offset: offset, weight: exp(-Double(offset * offset) / (2 * sigma * sigma)))
@@ -443,7 +445,7 @@ public struct YapCircadianHeatmapEngine: Sendable {
     }
 
     /// In the order of the days, so it comes out the same every time.
-    private static func sum(_ dayWeights: [Int: Double]) -> Double {
+    private static func sum(_ dayWeights: [Date: Double]) -> Double {
         dayWeights.sorted { $0.key < $1.key }.reduce(0) { $0 + $1.value }
     }
 

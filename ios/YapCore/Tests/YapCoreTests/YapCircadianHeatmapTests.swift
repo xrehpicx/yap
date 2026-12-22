@@ -194,6 +194,20 @@ final class YapCircadianHeatmapTests: XCTestCase {
         }
     }
 
+    func testSmoothingTooSmallToMeasureIsNoSmoothing() throws {
+        let samples = ordinaryUse(days: 0..<20) + habit(days: 0..<20, minutes: [575, 605, 635, 1_425])
+        let expected = try heatmap(samples, engine(.init(smoothingSigma: 0)))
+        XCTAssertEqual(expected.curve.max(), 1)
+        // The square of the first three is zero. 1e-4 is the least that is smoothed at all.
+        for sigma in [1e-308, .leastNonzeroMagnitude, 1e-200, 1e-160, 1e-5, 1e-4] {
+            let result = try heatmap(samples, engine(.init(smoothingSigma: sigma)))
+            XCTAssertTrue(result.curve.allSatisfy(\.isFinite), "\(sigma)")
+            XCTAssertTrue(result.weekdayHours.joined().allSatisfy(\.isFinite), "\(sigma)")
+            XCTAssertTrue(result.peakWindows.allSatisfy(\.intensity.isFinite), "\(sigma)")
+            XCTAssertEqual(result, expected, "\(sigma)")
+        }
+    }
+
     func testTwoPeaksAtMostTheSharperFirst() throws {
         let samples = habit(days: 0..<20, minutes: [425, 440], energy: 0.7)
             + habit(days: 0..<20, minutes: [785, 800], energy: 1)
@@ -288,6 +302,53 @@ final class YapCircadianHeatmapTests: XCTestCase {
         XCTAssertEqual(heatmap.curve.indices.filter { heatmap.curve[$0] > 0 }, [2])
     }
 
+    func testALeapMonthHasDaysOfItsOwn() throws {
+        var chinese = Calendar(identifier: .chinese)
+        chinese.timeZone = TimeZone(identifier: "UTC")!
+        // The sixth month of 2025 began on June 25, and a second, leap sixth month on July 25.
+        let days = [(6, 25), (6, 26), (6, 27), (7, 25), (7, 26), (7, 27)]
+        let numbers = days.map { month, day -> [Int?] in
+            let parts = chinese.dateComponents([.year, .month, .day], from: date(2025, month, day, 9, 0))
+            return [parts.year, parts.month, parts.day]
+        }
+        XCTAssertEqual(Array(numbers.prefix(3)), Array(numbers.suffix(3)))
+
+        let samples = days.enumerated().flatMap { index, day in
+            (0..<5).map {
+                YapCadenceSample(
+                    timestamp: date(2025, day.0, day.1, 9 + index, $0 * 10), source: .dictation,
+                    deviceOrigin: .iphone, vocalEnergy: 0.5 + Double(index) / 20, wordsPerMinute: 150
+                )
+            }
+        }
+        func result(_ calendar: Calendar) throws -> YapCircadianHeatmap {
+            let engine = YapCircadianHeatmapEngine(configuration: .init(windowDays: 60), calendar: calendar)
+            let result = engine.analyze(samples: samples, now: date(2025, 7, 28, 0, 0), isPrivacyLocked: false)
+            return try XCTUnwrap(result.heatmap, "\(calendar.identifier): \(result)")
+        }
+        let expected = try result(calendar())
+        XCTAssertEqual(expected.dayCount, 6)
+        // What a calendar calls a day changes nothing about when it was.
+        for identifier in [Calendar.Identifier.chinese, .hebrew, .japanese, .buddhist, .islamicUmmAlQura] {
+            var other = Calendar(identifier: identifier)
+            other.timeZone = TimeZone(identifier: "UTC")!
+            XCTAssertEqual(try result(other), expected, "\(identifier)")
+        }
+    }
+
+    func testAMidnightThatHappensTwiceIsStillOneDay() throws {
+        let zone = "America/Havana"
+        // The clocks went back from 1:00 to 0:00 on Sunday 2025-11-02.
+        let first = date(2025, 11, 1, 23, 50, zone: zone).addingTimeInterval(1_200)
+        let samples = [first, first.addingTimeInterval(3_600), first.addingTimeInterval(7_200)].map {
+            YapCadenceSample(timestamp: $0, source: .dictation, deviceOrigin: .iphone, vocalEnergy: 0.9)
+        }
+        XCTAssertEqual(samples.map { calendar(zone).component(.hour, from: $0.timestamp) }, [0, 0, 1])
+        let result = engine(.init(minDistinctDays: 1, minSamples: 3), zone: zone)
+            .analyze(samples: samples, now: date(2025, 11, 2, 12, 0, zone: zone), isPrivacyLocked: false)
+        XCTAssertEqual(result.heatmap?.dayCount, 1)
+    }
+
     func testTheTimeZoneGivenIsTheOneUsed() throws {
         let samples = habit(days: 0..<13, minutes: [605, 620])
         let kolkata = YapCircadianHeatmapEngine(
@@ -332,6 +393,15 @@ final class YapCircadianHeatmapTests: XCTestCase {
         let expected = try heatmap(samples)
         XCTAssertEqual(try heatmap(samples.reversed()), expected)
         XCTAssertEqual(try heatmap(samples.shuffled() + samples), expected)
+
+        // Nor when some of them share an `id` and say different things.
+        let conflicting = samples + samples.map {
+            YapCadenceSample(
+                id: $0.id, timestamp: $0.timestamp, source: $0.source, deviceOrigin: $0.deviceOrigin,
+                vocalEnergy: 0.6, wordsPerMinute: 130, captureWeight: 0.5
+            )
+        }
+        XCTAssertEqual(try heatmap(conflicting.reversed()), try heatmap(conflicting))
     }
 
     func testWindowsAreWrittenPlainly() {
@@ -395,12 +465,55 @@ final class YapCircadianHeatmapTests: XCTestCase {
         XCTAssertEqual(result.peakWindows.count, 2)
     }
 
-    func testTheCopyAlreadyHereWins() {
-        let store = YapCircadianSampleStore(directory: makeDirectory())
+    func testTheLaterOfTwoWithOneIDIsKept() {
         let id = UUID()
-        XCTAssertTrue(store.append(sample(daysAgo: 1, id: id, energy: 0.2), now: now))
-        XCTAssertFalse(store.append(sample(daysAgo: 0, id: id, energy: 0.8), now: now))
-        XCTAssertEqual(store.loadSamples(now: now).map(\.vocalEnergy), [0.2])
+        let earlier = sample(daysAgo: 1, id: id, energy: 0.8)
+        let later = sample(daysAgo: 0, id: id, energy: 0.2)
+        for pair in [[earlier, later], [later, earlier]] {
+            let store = YapCircadianSampleStore(directory: makeDirectory())
+            XCTAssertTrue(store.append(pair[0], now: now))
+            XCTAssertFalse(store.append(pair[1], now: now))
+            XCTAssertEqual(store.loadSamples(now: now), [later])
+        }
+    }
+
+    func testConflictingSamplesMergeTheSameInAnyOrder() {
+        let id = UUID()
+        func make(
+            daysAgo: Double = 1, source: YapCadenceSource = .dictation, device: YapCadenceDeviceOrigin = .iphone,
+            energy: Double? = 0.5, pace: Double? = 120, capture: Double = 1
+        ) -> YapCadenceSample {
+            YapCadenceSample(
+                id: id, timestamp: now.addingTimeInterval(-daysAgo * 86_400), source: source,
+                deviceOrigin: device, vocalEnergy: energy, wordsPerMinute: pace, captureWeight: capture
+            )
+        }
+        // Each differs from the first in one field, so every field has to settle a tie.
+        let versions = [
+            make(), make(daysAgo: 2), make(source: .meeting), make(device: .mac), make(energy: nil),
+            make(energy: 0), make(energy: 0.9), make(pace: nil), make(pace: 10), make(pace: 200),
+            make(capture: 0), make(capture: 3),
+        ]
+        XCTAssertEqual(Set(versions).count, versions.count)
+        let others = [sample(daysAgo: 1.5), sample(daysAgo: 0.5)]
+
+        func merged(_ batches: [[YapCadenceSample]]) -> [YapCadenceSample] {
+            // Room for two, so that which one is kept also decides what the limit drops.
+            let store = YapCircadianSampleStore(directory: makeDirectory(), maxSamples: 2)
+            for batch in batches { store.merge(remoteSamples: batch, now: now) }
+            return store.loadSamples(now: now)
+        }
+        for first in versions {
+            for second in versions where second != first {
+                let batch = [first] + others + [second]
+                let expected = merged([batch])
+                XCTAssertEqual(expected.count, 2)
+                XCTAssertEqual(merged([batch.reversed()]), expected)
+                XCTAssertEqual(merged([[first], others, [second]]), expected)
+                XCTAssertEqual(merged([[second], others, [first]]), expected)
+            }
+        }
+        XCTAssertEqual(merged([versions]), merged([versions.reversed()]))
     }
 
     func testOldSamplesGo() {

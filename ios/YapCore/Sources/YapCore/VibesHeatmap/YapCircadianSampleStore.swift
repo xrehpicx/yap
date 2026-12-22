@@ -47,15 +47,16 @@ public final class YapCircadianSampleStore: @unchecked Sendable {
 
     // MARK: Changing
 
-    /// Adds one of this device's samples. Returns whether it was new and is now kept.
+    /// Adds one of this device's samples. Returns whether its `id` was new and is now kept.
     @discardableResult
     public func append(_ sample: YapCadenceSample, now: Date = Date()) -> Bool {
         add([sample], now: now) == 1
     }
 
-    /// Adds the samples another device sent. One already here, by `id`, stays as it is, so
-    /// the same batch can arrive any number of times. Returns how many were new and are now
-    /// kept.
+    /// Adds the samples another device sent. The same batch can arrive any number of times.
+    /// Where two samples share an `id` but differ, the later one is kept, whichever came
+    /// first and whether or not one was already here, so devices that swap samples end up
+    /// with the same ones. Returns how many had a new `id` and are now kept.
     @discardableResult
     public func merge(remoteSamples: [YapCadenceSample], now: Date = Date()) -> Int {
         add(remoteSamples, now: now)
@@ -92,21 +93,19 @@ public final class YapCircadianSampleStore: @unchecked Sendable {
         let added = kept.reduce(into: 0) { count, sample in
             if !known.contains(sample.id) { count += 1 }
         }
-        guard added > 0, write(kept) else { return 0 }
+        // One that takes the place of another is a change too, though it adds none.
+        guard kept != existing, write(kept) else { return 0 }
         return added
     }
 
-    /// One of each `id`, the first there is, within the age and count limits, oldest first.
-    /// When there are too many it is the oldest that go.
+    /// One of each `id`, within the age and count limits, oldest first. When there are too
+    /// many it is the oldest that go.
     private func retained(_ samples: [YapCadenceSample], now: Date) -> [YapCadenceSample] {
         let oldest = now.addingTimeInterval(-Double(retentionDays) * 86_400)
         let newest = now.addingTimeInterval(Self.clockTolerance)
-        var seen = Set<UUID>()
-        let kept = samples
-            // A time that is not a number is neither, and goes here too.
-            .filter { $0.timestamp >= oldest && $0.timestamp <= newest && seen.insert($0.id).inserted }
-            .sorted(by: YapCadenceSample.isOrderedBefore)
-        return Array(kept.suffix(maxSamples))
+        // A time that is not a number is neither, and goes here too.
+        let current = samples.filter { $0.timestamp >= oldest && $0.timestamp <= newest }
+        return Array(YapCadenceSample.onePerID(current).suffix(maxSamples))
     }
 
     // MARK: The File
