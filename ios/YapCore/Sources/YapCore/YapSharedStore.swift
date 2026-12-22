@@ -108,6 +108,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardRequest = "yap.shared.keyboardRequest.v1"
         case syncState = "yap.shared.syncState.v1"
         case bookmarks = "yap.shared.bookmarks.v1"
+        case timelineGaps = "yap.shared.timelineGaps.v1"
         case keyboardSetup = "yap.shared.keyboardSetup.v1"
         case learnedCorrections = "yap.shared.learnedCorrections.v1"
         case vibes = "yap.shared.vibes.v1"
@@ -870,6 +871,49 @@ public final class YapSharedStore: @unchecked Sendable {
     public func clearBookmarks() {
         lock.lock()
         removeUnlocked(for: .bookmarks)
+        lock.unlock()
+    }
+
+    // MARK: - Timeline Gaps
+
+    public static let timelineGapLimit = 200
+
+    /// When nothing was recorded, and why. Oldest first, like turns, and without the ones
+    /// too short to show: what is stored can end with some that may still grow.
+    public func loadTimelineGaps() -> [YapTimelineGapSpan] {
+        YapTimelineGapSpan.coalesced(load([YapTimelineGapSpan].self, for: .timelineGaps) ?? [])
+    }
+
+    /// Adds a gap that is over. One too short to show is kept until the next one, which may
+    /// carry on from it (`YapTimelineGapSpan.kept`). Returns the gaps to show now.
+    @discardableResult
+    public func appendTimelineGap(_ gap: YapTimelineGapSpan) -> [YapTimelineGapSpan] {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
+        let gaps = Array(YapTimelineGapSpan.kept(stored, adding: gap).suffix(Self.timelineGapLimit))
+        if gaps != stored {
+            saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
+        }
+        return YapTimelineGapSpan.coalesced(gaps)
+    }
+
+    /// Removes the gaps of a meeting that was deleted. Returns the ones that are left.
+    @discardableResult
+    public func deleteTimelineGaps(sessionId: UUID) -> [YapTimelineGapSpan] {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = loadUnlocked([YapTimelineGapSpan].self, for: .timelineGaps) ?? []
+        let gaps = stored.filter { $0.sessionId != sessionId }
+        if gaps != stored {
+            saveUnlocked(gaps, for: .timelineGaps, mirrorToDefaults: false)
+        }
+        return YapTimelineGapSpan.coalesced(gaps)
+    }
+
+    public func clearTimelineGaps() {
+        lock.lock()
+        removeUnlocked(for: .timelineGaps)
         lock.unlock()
     }
 

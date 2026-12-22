@@ -67,42 +67,11 @@ enum MeetingBleedGate {
         maxGain: Float = 25.0,
         maxPeak: Float = 0.75
     ) -> (samples: [Float], gain: Float) {
-        let frameSamples = max(1, sampleRate / 50) // 20 ms
-        let numFrames = samples.count / frameSamples
-        guard numFrames >= 25 else { return (samples, 1.0) }
-
-        var absMax: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            vDSP_maxmgv(buf.baseAddress!, 1, &absMax, vDSP_Length(samples.count))
-        }
-        guard absMax >= 0.002 else { return (samples, 1.0) }
-
-        var frameRMS: [Float] = []
-        frameRMS.reserveCapacity(numFrames)
-        samples.withUnsafeBufferPointer { buf in
-            let base = buf.baseAddress!
-            for f in 0..<numFrames {
-                var r: Float = 0
-                vDSP_rmsqv(base + f * frameSamples, 1, &r, vDSP_Length(frameSamples))
-                if r > 1e-6 { frameRMS.append(r) }
-            }
-        }
-        guard frameRMS.count >= 20 else { return (samples, 1.0) }
-        frameRMS.sort()
-
-        let p15 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.15))]
-        let p95 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.95))]
-
-        // Already healthy speech level (>= -28 dB), or near-zero noise, or flat steady noise without speech peaks.
-        guard p95 >= 0.0008, p95 < 0.04, p95 / max(1e-6, p15) >= 2.2 else {
-            return (samples, 1.0)
-        }
-
-        let desiredGain = targetP95RMS / p95
-        let peakLimitedGain = maxPeak / absMax
-        let gain = min(desiredGain, peakLimitedGain, maxGain)
-        guard gain >= 1.5 else { return (samples, 1.0) }
-
+        // Only a track on disk can fail to be read.
+        let gain = (try? quietMicGain(
+            MeetingAudioTrack(samples: samples), sampleRate: sampleRate, targetP95RMS: targetP95RMS,
+            maxGain: maxGain, maxPeak: maxPeak)) ?? 1
+        guard gain != 1 else { return (samples, 1.0) }
         var out = [Float](repeating: 0, count: samples.count)
         var g = gain
         samples.withUnsafeBufferPointer { src in
@@ -111,6 +80,49 @@ enum MeetingBleedGate {
             }
         }
         return (out, gain)
+    }
+
+    /// The gain `normalizeQuietMicIfNeeded` would apply, 1 for none. Keeps one level for each 20 ms.
+    static func quietMicGain(
+        _ track: MeetingAudioTrack,
+        sampleRate: Int = 16_000,
+        targetP95RMS: Float = 0.06,
+        maxGain: Float = 25.0,
+        maxPeak: Float = 0.75
+    ) throws -> Float {
+        let frameSamples = max(1, sampleRate / 50) // 20 ms
+        let numFrames = track.count / frameSamples
+        guard numFrames >= 25 else { return 1 }
+
+        var absMax: Float = 0
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity(numFrames)
+        try track.forEachChunk(frames: frameSamples * 200) { chunk, _ in
+            let base = chunk.baseAddress!
+            var peak: Float = 0
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(chunk.count))
+            absMax = max(absMax, peak)
+            for f in 0..<(chunk.count / frameSamples) {
+                var r: Float = 0
+                vDSP_rmsqv(base + f * frameSamples, 1, &r, vDSP_Length(frameSamples))
+                if r > 1e-6 { frameRMS.append(r) }
+            }
+        }
+        guard absMax >= 0.002, frameRMS.count >= 20 else { return 1 }
+        frameRMS.sort()
+
+        let p15 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.15))]
+        let p95 = frameRMS[min(frameRMS.count - 1, Int(Double(frameRMS.count - 1) * 0.95))]
+
+        // Already healthy speech level (>= -28 dB), or near-zero noise, or flat steady noise without speech peaks.
+        guard p95 >= 0.0008, p95 < 0.04, p95 / max(1e-6, p15) >= 2.2 else {
+            return 1
+        }
+
+        let desiredGain = targetP95RMS / p95
+        let peakLimitedGain = maxPeak / absMax
+        let gain = min(desiredGain, peakLimitedGain, maxGain)
+        return gain >= 1.5 ? gain : 1
     }
 
     /// Re-indexes `system` onto `mic`'s nominal sample timeline using their respective per-epoch

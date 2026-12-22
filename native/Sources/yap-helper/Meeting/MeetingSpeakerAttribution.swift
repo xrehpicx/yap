@@ -10,16 +10,41 @@ struct SpeakerProbabilityMatrix: Sendable {
     /// Flattened `[frame * numSpeakers + speaker]` probabilities in `[0, 1]`.
     let probabilities: [Float]
 
+    /// No diarizer gives an answer more often than this. Below it, dividing a time by the frame length
+    /// can give a number too large to be a position.
+    static let minFrameSeconds = 1e-3
+    /// Two days at 10 ms, and 256 MB for all speakers together.
+    static let maxFrameCount = 17_280_000
+    static let maxCellCount = 64_000_000
+
     var numSpeakers: Int { speakerIDs.count }
-    var numFrames: Int { numSpeakers > 0 ? probabilities.count / numSpeakers : 0 }
+    /// Whole frames only, and none when the frame length cannot place them in time.
+    var numFrames: Int {
+        guard numSpeakers > 0, frameDurationSeconds.isFinite, frameDurationSeconds >= Self.minFrameSeconds
+        else { return 0 }
+        return probabilities.count / numSpeakers
+    }
+
+    /// The frames `[startSeconds, endSeconds]` touches, whatever those are. Call only with frames.
+    private func frames(from startSeconds: Double, to endSeconds: Double) -> ClosedRange<Int> {
+        let last = numFrames - 1
+        let lo = SafeSampleIndex.clamp(floor(startSeconds / frameDurationSeconds), limit: last)
+        return lo...max(lo, SafeSampleIndex.clamp(ceil(endSeconds / frameDurationSeconds), limit: last))
+    }
 
     /// Converts hard speaker segments (e.g. from `OfflineDiarizerManager`) into a smooth probability
     /// matrix with soft linear edge ramps so Viterbi attribution still sees boundary uncertainty.
+    /// Frames are `frameDurationSeconds` long, or longer when that is under `minFrameSeconds` or would
+    /// give more than `maxFrameCount` of them.
     static func fromSegments(
         _ segments: [(speakerId: String, start: Double, end: Double)],
         frameDurationSeconds: Double = 0.01,
         edgeRampSeconds: Double = 0.04
     ) -> SpeakerProbabilityMatrix {
+        // A time that is not a number, or is past any recording, would size the matrix.
+        let maxSeconds = 7.0 * 86_400
+        let segments = segments.filter { $0.start.isFinite && $0.end.isFinite && $0.end > 0 && $0.start < maxSeconds }
+            .map { (speakerId: $0.speakerId, start: max(0, $0.start), end: min($0.end, maxSeconds)) }
         var ids: [String] = []
         var idToIdx: [String: Int] = [:]
         var maxEnd = 0.0
@@ -30,18 +55,21 @@ struct SpeakerProbabilityMatrix: Sendable {
             }
             maxEnd = max(maxEnd, seg.end)
         }
-        guard !ids.isEmpty, maxEnd > 0 else {
+        guard !ids.isEmpty, maxEnd > 0, frameDurationSeconds.isFinite, frameDurationSeconds > 0 else {
             return SpeakerProbabilityMatrix(speakerIDs: [], frameDurationSeconds: frameDurationSeconds, probabilities: [])
         }
-        let numFrames = Int(ceil(maxEnd / frameDurationSeconds)) + 2
         let S = ids.count
+        let frameLimit = max(1, min(maxFrameCount, maxCellCount / S))
+        let frameDurationSeconds = max(frameDurationSeconds, minFrameSeconds, maxEnd / Double(frameLimit))
+        // Every position below is checked before it becomes an `Int`.
+        let numFrames = SafeSampleIndex.clamp(ceil(maxEnd / frameDurationSeconds), limit: frameLimit) + 2
         var probs = [Float](repeating: 0, count: numFrames * S)
-        let rampFrames = max(0, Int((edgeRampSeconds / frameDurationSeconds).rounded()))
+        let rampFrames = SafeSampleIndex.clamp((edgeRampSeconds / frameDurationSeconds).rounded(), limit: numFrames)
 
         for seg in segments where seg.end > seg.start {
             guard let sIdx = idToIdx[seg.speakerId] else { continue }
-            let lo = max(0, Int(floor(seg.start / frameDurationSeconds)))
-            let hi = min(numFrames - 1, Int(ceil(seg.end / frameDurationSeconds)))
+            let lo = SafeSampleIndex.clamp(floor(seg.start / frameDurationSeconds), limit: numFrames - 1)
+            let hi = SafeSampleIndex.clamp(ceil(seg.end / frameDurationSeconds), limit: numFrames - 1)
             guard hi >= lo else { continue }
             for f in lo...hi {
                 probs[f * S + sIdx] = max(probs[f * S + sIdx], 0.95)
@@ -66,11 +94,10 @@ struct SpeakerProbabilityMatrix: Sendable {
     func meanProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
         let S = numSpeakers
         guard S > 0, numFrames > 0 else { return [] }
-        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
-        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        let range = frames(from: startSeconds, to: endSeconds)
         var sums = [Float](repeating: 0, count: S)
-        let count = Float(hi - lo + 1)
-        for f in lo...hi {
+        let count = Float(range.count)
+        for f in range {
             let base = f * S
             for s in 0..<S {
                 sums[s] += probabilities[base + s]
@@ -84,10 +111,9 @@ struct SpeakerProbabilityMatrix: Sendable {
     func peakProbabilities(start startSeconds: Double, end endSeconds: Double) -> [Float] {
         let S = numSpeakers
         guard S > 0, numFrames > 0 else { return [] }
-        let lo = max(0, min(numFrames - 1, Int(floor(startSeconds / frameDurationSeconds))))
-        let hi = max(lo, min(numFrames - 1, Int(ceil(endSeconds / frameDurationSeconds))))
+        let range = frames(from: startSeconds, to: endSeconds)
         var peaks = [Float](repeating: 0, count: S)
-        for f in lo...hi {
+        for f in range {
             let base = f * S
             for s in 0..<S {
                 let p = probabilities[base + s]
@@ -177,7 +203,7 @@ enum MeetingSpeakerAttribution {
 
         let N = words.count
         var emissions = [[Double]](repeating: [Double](repeating: 0, count: S), count: N)
-        var overlapFlags = [Bool](repeating: false, count: N)
+        var activeSpeakers = [[Int]](repeating: [], count: N)
         var backchannelFlags = [Bool](repeating: false, count: N)
 
         for i in 0..<N {
@@ -188,8 +214,7 @@ enum MeetingSpeakerAttribution {
             let peakP = matrix.peakProbabilities(start: wStart, end: wEnd)
 
             // Detect simultaneous active speakers for overlap reporting.
-            let activeCount = meanP.filter { $0 >= config.overlapThreshold }.count
-            overlapFlags[i] = activeCount >= 2
+            activeSpeakers[i] = meanP.indices.filter { meanP[$0] >= config.overlapThreshold }
 
             let isBC = isBackchannel(w, config: config)
             backchannelFlags[i] = isBC
@@ -280,7 +305,10 @@ enum MeetingSpeakerAttribution {
         var result = words
         for i in 0..<N {
             result[i].speakerId = matrix.speakerIDs[assigned[i]]
-            result[i].isOverlap = overlapFlags[i]
+            result[i].clearOverlap()
+            if activeSpeakers[i].count >= 2 {
+                result[i].markOverlap(with: activeSpeakers[i].map { matrix.speakerIDs[$0] })
+            }
         }
         return result
     }
@@ -336,8 +364,8 @@ enum MeetingSpeakerAttribution {
                 let wj = fused[j]
                 if wj.start >= wi.end { break }
                 if wi.speakerId != wj.speakerId {
-                    fused[i].isOverlap = true
-                    fused[j].isOverlap = true
+                    fused[i].markOverlap(with: [fused[j].speakerId])
+                    fused[j].markOverlap(with: [fused[i].speakerId])
                 }
             }
         }
@@ -465,7 +493,7 @@ enum MeetingSpeakerAttribution {
         for t in ordered.indices {
             for (i, w) in ordered[t].words.enumerated() where keep[t][i] {
                 var copy = w
-                copy.isOverlap = false
+                copy.clearOverlap()
                 fused.append(copy)
             }
         }
@@ -478,8 +506,8 @@ enum MeetingSpeakerAttribution {
             var j = i + 1
             while j < fused.count, fused[j].start < fused[i].end {
                 if fused[i].speakerId != fused[j].speakerId {
-                    fused[i].isOverlap = true
-                    fused[j].isOverlap = true
+                    fused[i].markOverlap(with: [fused[j].speakerId])
+                    fused[j].markOverlap(with: [fused[i].speakerId])
                 }
                 j += 1
             }

@@ -77,6 +77,9 @@ struct MeetingWord: Codable, Equatable, Sendable {
     var channel: MeetingChannel
     var isOverlap: Bool
     var language: String?
+    /// Who else was talking over this word, when known. Only set on overlapped words; absent in
+    /// older transcripts. Read it through `attribution`.
+    var overlapWith: [String]?
 
     init(
         text: String,
@@ -86,7 +89,8 @@ struct MeetingWord: Codable, Equatable, Sendable {
         speakerId: String = "SPEAKER_00",
         channel: MeetingChannel = .mixed,
         isOverlap: Bool = false,
-        language: String? = nil
+        language: String? = nil,
+        overlapWith: [String]? = nil
     ) {
         self.text = text
         self.start = start
@@ -96,6 +100,7 @@ struct MeetingWord: Codable, Equatable, Sendable {
         self.channel = channel
         self.isOverlap = isOverlap
         self.language = language
+        self.overlapWith = overlapWith
     }
 }
 
@@ -560,6 +565,8 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
     /// When nobody was at the Mac, and which turns were far away (`AmbientSelfPolicy`). nil on
     /// meetings and on Ambient episodes recorded before it was kept.
     var ambientPresence: AmbientPresenceLog?
+    /// Moments when Yap moved to a better microphone on its own. nil when it never did.
+    var micSwitches: [MicSwitchMark]?
 
     static let currentAmbientClockVersion = 2
     static let currentMoodScanVersion = 1
@@ -604,7 +611,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         case id, title, createdAt, endedAt, status, captureMode, languageMode
         case speakers, segments, soundEvents, pauseEvents, metrics, speakerRenames, collab
         case isPinned, isAmbient, ambientClockVersion, audioStartOffsetSeconds, titleSource
-        case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence
+        case speakerSuggestions, speakerMatchDecisions, moodScanVersion, ambientPresence, micSwitches
     }
 
     init(from decoder: Decoder) throws {
@@ -636,6 +643,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         speakerMatchDecisions = decisions?.isEmpty == false ? decisions : nil
         moodScanVersion = try? c.decodeIfPresent(Int.self, forKey: .moodScanVersion)
         ambientPresence = (try? c.decodeIfPresent(AmbientPresenceLog.self, forKey: .ambientPresence)) ?? nil
+        micSwitches = (try? c.decodeIfPresent([MicSwitchMark].self, forKey: .micSwitches)) ?? nil
     }
 
     /// The unsure guess currently shown for `speakerId`: present only while the speaker still
@@ -699,7 +707,7 @@ struct MeetingTranscriptDocument: Codable, Equatable, Sendable {
         guard hasAtMostOneSpeaker else { return }
         for i in segments.indices {
             segments[i].isOverlap = false
-            for w in segments[i].words.indices { segments[i].words[w].isOverlap = false }
+            for w in segments[i].words.indices { segments[i].words[w].clearOverlap() }
         }
         metrics.overlapWordRatio = 0
     }
@@ -1089,6 +1097,7 @@ enum MeetingManifestEvent: Codable, Equatable, Sendable {
     case pauseEvent(MeetingPauseEvent)
     case systemSleep(wallTime: String, sessionSeconds: Double)
     case systemWake(wallTime: String, sessionSeconds: Double, sleepDurationSeconds: Double)
+    case micSwitched(MicSwitchMark)
 }
 
 // MARK: - Formatting & Memory Helpers
@@ -1670,6 +1679,19 @@ enum MeetingStore {
         sysSamples: [Float]? = nil,
         forceRegenerate: Bool = false
     ) -> URL? {
+        ensurePlaybackAudio(
+            in: sessionDir, mic: micSamples.map(MeetingAudioTrack.init(samples:)),
+            sys: sysSamples.map(MeetingAudioTrack.init(samples:)), forceRegenerate: forceRegenerate)
+    }
+
+    /// The same for tracks that may be on disk, mixed and encoded a chunk at a time.
+    @discardableResult
+    static func ensurePlaybackAudio(
+        in sessionDir: URL,
+        mic: MeetingAudioTrack?,
+        sys: MeetingAudioTrack?,
+        forceRegenerate: Bool = false
+    ) -> URL? {
         let fm = FileManager.default
         let m4aURL = sessionDir.appendingPathComponent("audio.m4a")
         let wavURL = sessionDir.appendingPathComponent("audio.wav")
@@ -1697,17 +1719,21 @@ enum MeetingStore {
             return MeetingMultiMicFusion.writePlaybackAudio(in: sessionDir) ?? existingPlaybackURL
         }
 
-        let rawMic = micSamples ?? MeetingStorageTier.loadChannelSamples(channel: .mic, in: sessionDir)
-        let (mic, _) = MeetingBleedGate.normalizeQuietMicIfNeeded(rawMic)
-        let sys = sysSamples ?? MeetingStorageTier.loadChannelSamples(channel: .system, in: sessionDir)
-
-        let mixed = mixForPlayback(mic: mic, sys: sys)
-        guard !mixed.isEmpty else { return existingPlaybackURL }
+        guard let rawMic = try? mic ?? MeetingStorageTier.openChannel(.mic, in: sessionDir),
+              let sys = try? sys ?? MeetingStorageTier.openChannel(.system, in: sessionDir),
+              let micGain = try? MeetingBleedGate.quietMicGain(rawMic)
+        else {
+            // The recording cannot be read. When a fresh file was asked for, the old one must not pass
+            // for it: the archiver would go on to delete the recording.
+            return forceRegenerate ? nil : existingPlaybackURL
+        }
+        guard !rawMic.isEmpty || !sys.isEmpty else { return existingPlaybackURL }
+        let mic = rawMic.scaled(by: micGain)
 
         // Prefer compact AAC .m4a (universal macOS playback, ~6x smaller than PCM WAV).
         let tmpM4A = sessionDir.appendingPathComponent("audio.m4a.tmp")
         try? fm.removeItem(at: tmpM4A)
-        if writeAACPlaybackFile(samples16k: mixed, to: tmpM4A) {
+        if writeAACPlaybackFile(mic: mic, sys: sys, to: tmpM4A) {
             try? fm.removeItem(at: m4aURL)
             try? fm.removeItem(at: wavURL)
             if (try? fm.moveItem(at: tmpM4A, to: m4aURL)) != nil {
@@ -1719,8 +1745,9 @@ enum MeetingStore {
         // Fallback to PCM16 WAV if AAC encoding fails for any reason.
         let tmpWAV = sessionDir.appendingPathComponent("audio.wav.tmp")
         try? fm.removeItem(at: tmpWAV)
-        if let wav = try? PCM16WAVFile(creating: tmpWAV, sampleRate: 16_000) {
-            try? wav.append(floats: mixed)
+        if let wav = try? PCM16WAVFile(creating: tmpWAV, sampleRate: 16_000),
+           (try? forEachPlaybackChunk(mic: mic, sys: sys) { try wav.append(floats: $0) }) != nil
+        {
             wav.close(sync: true)
             try? fm.removeItem(at: wavURL)
             try? fm.removeItem(at: m4aURL)
@@ -1862,7 +1889,24 @@ enum MeetingStore {
         return out
     }
 
-    private static func writeAACPlaybackFile(samples16k: [Float], to url: URL) -> Bool {
+    /// `mixForPlayback` over two whole tracks, a chunk at a time.
+    private static func forEachPlaybackChunk(
+        mic: MeetingAudioTrack, sys: MeetingAudioTrack, _ body: ([Float]) throws -> Void
+    ) throws {
+        let total = max(mic.count, sys.count)
+        for start in stride(from: 0, to: total, by: MeetingAudioTrack.chunkFrames) {
+            let range = start..<min(total, start + MeetingAudioTrack.chunkFrames)
+            // A channel that has ended is silent from there on, which is not the same as having none.
+            func part(_ track: MeetingAudioTrack) throws -> [Float] {
+                guard !track.isEmpty else { return [] }
+                let samples = try track.read(range)
+                return samples + [Float](repeating: 0, count: range.count - samples.count)
+            }
+            try body(mixForPlayback(mic: part(mic), sys: part(sys)))
+        }
+    }
+
+    private static func writeAACPlaybackFile(mic: MeetingAudioTrack, sys: MeetingAudioTrack, to url: URL) -> Bool {
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 16_000,
@@ -1882,21 +1926,14 @@ enum MeetingStore {
                 commonFormat: .pcmFormatFloat32,
                 interleaved: false
             )
-            let chunkFrames = 65_536
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(MeetingAudioTrack.chunkFrames)),
                   let dst = buffer.floatChannelData?[0]
             else { return false }
-
-            var offset = 0
-            while offset < samples16k.count {
-                let n = min(chunkFrames, samples16k.count - offset)
-                buffer.frameLength = AVAudioFrameCount(n)
-                samples16k.withUnsafeBufferPointer { src in
-                    guard let base = src.baseAddress else { return }
-                    dst.update(from: base.advanced(by: offset), count: n)
-                }
+            try forEachPlaybackChunk(mic: mic, sys: sys) { mixed in
+                buffer.frameLength = AVAudioFrameCount(mixed.count)
+                mixed.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: $0.count) }
                 try outFile.write(from: buffer)
-                offset += n
             }
             return true
         } catch {
@@ -1918,6 +1955,7 @@ enum MeetingStore {
         guard !clean.isEmpty else { return loadTranscript(in: dir) }
         try appendManifestEvent(.speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
+        let mine = doc.isAmbient ? SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root)) : nil
 
         // Capture embedding BEFORE any speaker merge removes `speakerId` from `doc.speakers`.
         let emb =
@@ -1940,6 +1978,8 @@ enum MeetingStore {
             doc.speakerRenames[targetId] = clean
             doc.speakerRenames.removeValue(forKey: speakerId)
             doc.clearMatchState(for: targetId)
+            // The surviving speaker carries the user's decision.
+            try appendManifestEvent(.speakerRenamed(speakerId: targetId, displayName: clean), in: dir)
 
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
                 doc.segments[i].speakerId = targetId
@@ -1951,16 +1991,16 @@ enum MeetingStore {
             for i in doc.segments.indices where doc.segments[i].speakerId == targetId {
                 doc.segments[i].speakerLabel = clean
             }
+            for i in doc.segments.indices {
+                doc.segments[i].relabelOverlap { $0 == speakerId ? targetId : $0 }
+            }
         } else {
             doc.speakerRenames[speakerId] = clean
             for i in doc.speakers.indices where doc.speakers[i].id == speakerId {
                 doc.speakers[i].displayName = clean
                 if markAsSelf {
                     doc.speakers[i].isYou = true
-                } else if doc.isAmbient,
-                          let me = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root)),
-                          me.name.caseInsensitiveCompare(clean) != .orderedSame
-                {
+                } else if let mine, mine.name.caseInsensitiveCompare(clean) != .orderedSame {
                     doc.speakers[i].isYou = false // Ambient took somebody else for you.
                 }
             }
@@ -2127,6 +2167,23 @@ enum MeetingStore {
         return repaired
     }
 
+    /// The names the user gave, by speaker. Each speaker's own latest decision counts: a rename
+    /// sets the name, "unknown" (or a placeholder) takes it away.
+    static func manualSpeakerNames(in dir: URL) -> [String: String] {
+        var names: [String: String] = [:]
+        for event in readManifest(in: dir) {
+            switch event {
+            case .speakerRenamed(let id, let name):
+                names[id] = MeetingSpeaker.isUnnamedLabel(name) ? nil : name
+            case .speakerMarkedUnknown(let id):
+                names[id] = nil
+            default:
+                break
+            }
+        }
+        return names
+    }
+
     /// Backfills `voiceprints.json` from speakers already manually labeled in saved meetings
     /// (recovering samples previously skipped due to the 512-d bug).
     @discardableResult
@@ -2142,16 +2199,13 @@ enum MeetingStore {
             else { continue }
             let savedEmbs = loadSpeakerEmbeddings(in: dir)
             let mixed = doc.mixedVoiceIDs
-            // Ambient names you by itself, and a wrong match must not become a Voice ID sample.
-            let typedNames: Set<String> = doc.isAmbient
-                ? Set(readManifest(in: dir).compactMap {
-                    if case .speakerRenamed(_, let name) = $0 { return name.lowercased() }
-                    return nil
-                }) : []
+            // Ambient names speakers by itself, and a wrong match must not become a Voice ID
+            // sample: only what the user said about this very speaker counts.
+            let manual = doc.isAmbient ? manualSpeakerNames(in: dir) : [:]
             for spk in doc.speakers where !mixed.contains(spk.id) {
                 if doc.activeSuggestion(for: spk.id) != nil { continue }
                 let label = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
-                if doc.isAmbient, spk.isYou, !typedNames.contains(label.lowercased()) { continue }
+                if doc.isAmbient, manual[spk.id]?.caseInsensitiveCompare(label) != .orderedSame { continue }
                 guard !label.isEmpty, label.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(label) else { continue }
                 guard let raw = spk.embedding ?? savedEmbs[spk.id], !raw.isEmpty else { continue }
                 let unit = SpeakerVoiceprintStore.normalize(raw)
@@ -2249,7 +2303,8 @@ enum MeetingStore {
             let beforeSuggestions = doc.speakerSuggestions ?? [:]
             var renames = doc.speakerRenames
             var suggestions = beforeSuggestions
-            let originals = Dictionary(doc.speakers.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
+            var before = doc
+            let originals = Dictionary(uniqueKeysWithValues: guessable.keys.map { ($0, doc.placeholderLabel(for: $0)) })
 
             let confidentIds = MeetingTranscriptDocument.applyMatches(
                 matches,
@@ -2263,6 +2318,16 @@ enum MeetingStore {
 
             doc.speakerRenames = renames
             doc.speakerSuggestions = suggestions.isEmpty ? nil : suggestions
+            // A guess that was taken back leaves no trace of the name: `Speaker N` returns.
+            var placeholders: [String: String] = [:]
+            for sid in guessable.keys.sorted() where beforeRenames[sid] != nil && renames[sid] == nil {
+                let placeholder = before.placeholderLabel(for: sid)
+                placeholders[sid] = placeholder
+                before.speakerRenames[sid] = nil
+                for i in before.speakers.indices where before.speakers[i].id == sid {
+                    before.speakers[i].displayName = placeholder
+                }
+            }
             for i in doc.speakers.indices {
                 let sid = doc.speakers[i].id
                 if let newName = renames[sid] {
@@ -2270,16 +2335,16 @@ enum MeetingStore {
                     if confidentIds.contains(sid), selfNames.contains(newName.lowercased()) {
                         doc.speakers[i].isYou = true
                     }
-                } else if beforeRenames[sid] != nil {
-                    doc.speakers[i].displayName = doc.resolvedLabel(for: sid)
+                } else if let placeholder = placeholders[sid] {
+                    doc.speakers[i].displayName = placeholder
                 }
             }
             for i in doc.segments.indices {
                 let sid = doc.segments[i].speakerId
                 if let newName = renames[sid] {
                     doc.segments[i].speakerLabel = newName
-                } else if beforeRenames[sid] != nil {
-                    doc.segments[i].speakerLabel = doc.resolvedLabel(for: sid)
+                } else if let placeholder = placeholders[sid], !doc.segments[i].isPeerMuted {
+                    doc.segments[i].speakerLabel = placeholder
                 }
             }
 
@@ -2369,7 +2434,9 @@ enum MeetingStore {
                 }
             }
             if changed {
-                for spkId in matchedSpeakerIds {
+                // Renaming a profile doesn't confirm the speakers Ambient matched to it.
+                let manual = doc.isAmbient ? manualSpeakerNames(in: dir) : nil
+                for spkId in matchedSpeakerIds where manual == nil || manual?[spkId] != nil {
                     try? appendManifestEvent(.speakerRenamed(speakerId: spkId, displayName: newClean), in: dir)
                 }
                 try? saveTranscript(doc, in: dir)
@@ -2693,30 +2760,89 @@ final class PCM16WAVFile {
         return header
     }
 
-    /// Repairs a WAV file whose header still says 0 data bytes (e.g. after `SIGKILL`) and
-    /// truncates any dangling odd byte so frames remain 16-bit aligned.
-    @discardableResult
-    static func repairHeaderIfNeeded(at url: URL, sampleRate: Int = 16_000) -> Bool {
-        guard let handle = try? FileHandle(forUpdating: url) else { return false }
-        defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd(), size >= UInt64(headerSize) else { return false }
-        let rawPayload = size - UInt64(headerSize)
-        let alignedPayload = rawPayload - (rawPayload % UInt64(bytesPerSample))
-        let alignedSize = UInt64(headerSize) + alignedPayload
-        if alignedSize != size {
-            try? handle.truncate(atOffset: alignedSize)
+    /// A recording on disk, as it was found.
+    struct Recording: Sendable {
+        let frames: Int
+        let device: dev_t
+        let inode: ino_t
+        let wasRepaired: Bool
+    }
+
+    /// Opens `name` in an open folder. Throws unless it is a plain file of this user's with no second
+    /// name: a link or a shared file may be something else entirely, which must not be read as
+    /// sound, and above all not repaired. The caller closes it.
+    static func openPlain(_ name: String, in folder: Int32, flags: Int32 = O_RDONLY) throws -> (file: Int32, info: stat) {
+        var file: Int32
+        // Non-blocking: a pipe in its place would be waited for.
+        repeat { file = openat(folder, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) } while file < 0 && errno == EINTR
+        guard file >= 0 else { throw MeetingAudioTrack.Failure.unreadable(name) }
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_uid == geteuid()
+        else {
+            Darwin.close(file)
+            throw MeetingAudioTrack.Failure.unreadable(name)
         }
-        _ = try? handle.seek(toOffset: 40)
-        let existingBytesData = (try? handle.read(upToCount: 4)) ?? Data()
-        let existingDataBytes: UInt32 = existingBytesData.count == 4
-            ? existingBytesData.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-            : 0
-        let actualDataBytes = UInt32(min(UInt64(UInt32.max - 36), alignedPayload))
-        guard existingDataBytes != actualDataBytes else { return false }
-        _ = try? handle.seek(toOffset: 0)
-        try? handle.write(contentsOf: makeHeader(dataBytes: actualDataBytes, sampleRate: sampleRate))
-        try? handle.synchronize()
-        return true
+        return (file, info)
+    }
+
+    /// Looks at one recording, and repairs the header of one that was never closed (Yap was killed):
+    /// it gives fewer bytes than there are, and half a sample may follow the last whole one.
+    ///
+    /// Throws for what cannot be read, was not written by this class, or has lost its end. An empty
+    /// file is one Yap was killed over before it wrote anything.
+    static func examine(_ name: String, in folder: Int32) throws -> Recording {
+        let (file, info) = try openPlain(name, in: folder)
+        defer { Darwin.close(file) }
+        func recording(_ frames: Int, wasRepaired: Bool = false) -> Recording {
+            Recording(frames: frames, device: info.st_dev, inode: info.st_ino, wasRepaired: wasRepaired)
+        }
+        guard info.st_size > 0 else { return recording(0) }
+        let there = Int(info.st_size) - headerSize
+        guard let given = dataBytesInHeader(of: file), given <= there else {
+            throw MeetingAudioTrack.Failure.unreadable(name)
+        }
+        let frames = there / bytesPerSample
+        let whole = frames * bytesPerSample
+        let size = UInt32(min(Int(UInt32.max - 36), whole))
+        guard given != Int(size) || whole != there else { return recording(frames) }
+        // The sound can be read either way, so a header that cannot be written is no failure.
+        guard let (out, now) = try? openPlain(name, in: folder, flags: O_RDWR) else { return recording(frames) }
+        defer { Darwin.close(out) }
+        guard now.st_dev == info.st_dev, now.st_ino == info.st_ino else {
+            throw MeetingAudioTrack.Failure.unreadable(name)
+        }
+        // It is still being written, and will get its header when it is closed.
+        guard now.st_size == info.st_size else { return recording(frames) }
+        if whole != there { ftruncate(out, off_t(headerSize + whole)) }
+        guard given != Int(size) else { return recording(frames) }
+        // Only the two sizes: the rest of the header was right.
+        let isWritten = [(UInt32(36) + size, 4), (size, 40)].allSatisfy { value, offset in
+            var value = value.littleEndian
+            return pwrite(out, &value, 4, off_t(offset)) == 4
+        }
+        fsync(out)
+        return recording(frames, wasRepaired: isWritten)
+    }
+
+    /// How many bytes of samples the header says there are. Nil when it is not one `makeHeader` makes.
+    private static func dataBytesInHeader(of file: Int32) -> Int? {
+        var header = [UInt8](repeating: 0, count: headerSize)
+        guard pread(file, &header, headerSize, 0) == headerSize else { return nil }
+        var expected = [UInt8](makeHeader(dataBytes: 0, sampleRate: 0))
+        // The two sizes, and the rates, are what they are.
+        for i in [4..<8, 24..<32, 40..<44].joined() { expected[i] = header[i] }
+        guard header == expected else { return nil }
+        return header[40..<44].reversed().reduce(0) { $0 << 8 | Int($1) }
+    }
+
+    /// Repairs the header of a recording that was never closed (see `examine`). Whether it had to.
+    /// Leaves alone anything that is not a recording of Yap's.
+    @discardableResult
+    static func repairHeaderIfNeeded(at url: URL) -> Bool {
+        let folder = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return false }
+        defer { Darwin.close(folder) }
+        return (try? examine(url.lastPathComponent, in: folder))?.wasRepaired ?? false
     }
 
     /// Reads Float32 samples in `[-1, 1]` from a 16-bit mono WAV file.
@@ -2743,60 +2869,11 @@ final class PCM16WAVFile {
         return out
     }
 
-    /// Reads all sorted 16 kHz mono PCM16 WAV chunks in `directory` directly into a single
-    /// preallocated `[Float]` buffer — avoiding temporary concatenated WAV files and `AudioConverter`
-    /// double-buffering (fixes peak memory and SIGTERM temp-file leaks on 90-minute meetings).
+    /// Reads all sorted 16 kHz mono PCM16 WAV chunks in `directory` into one `[Float]`. Empty when there
+    /// are none; throws when there is one that cannot be read. A long recording is better opened as
+    /// a `MeetingAudioTrack`.
     static func loadChunksDirectly(in directory: URL) throws -> [Float] {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
-        else { return [] }
-        let chunks = entries
-            .filter { $0.pathExtension.lowercased() == "wav" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard !chunks.isEmpty else { return [] }
-
-        var chunkCounts: [(URL, Int)] = []
-        chunkCounts.reserveCapacity(chunks.count)
-        var totalFrames = 0
-        for chunk in chunks {
-            repairHeaderIfNeeded(at: chunk)
-            let attrs = try fm.attributesOfItem(atPath: chunk.path)
-            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
-            guard size > headerSize else { continue }
-            let frames = (size - headerSize) / bytesPerSample
-            guard frames > 0 else { continue }
-            chunkCounts.append((chunk, frames))
-            totalFrames += frames
-        }
-        guard totalFrames > 0 else { return [] }
-
-        var out = [Float](repeating: 0, count: totalFrames)
-        var scale: Float = 1.0 / 32768.0
-        var writeOffset = 0
-        for (chunk, expectedFrames) in chunkCounts {
-            let handle = try FileHandle(forReadingFrom: chunk)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: UInt64(headerSize))
-            guard let data = try handle.read(upToCount: expectedFrames * bytesPerSample), !data.isEmpty else {
-                continue
-            }
-            let count = min(expectedFrames, data.count / bytesPerSample)
-            guard count > 0, writeOffset + count <= totalFrames else { continue }
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
-                out.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    let dstSlice = dstBase.advanced(by: writeOffset)
-                    vDSP_vflt16(base, 1, dstSlice, 1, vDSP_Length(count))
-                    vDSP_vsmul(dstSlice, 1, &scale, dstSlice, 1, vDSP_Length(count))
-                }
-            }
-            writeOffset += count
-        }
-        if writeOffset < totalFrames {
-            out.removeLast(totalFrames - writeOffset)
-        }
-        return out
+        try MeetingAudioTrack(wavFilesIn: directory)?.readAll() ?? []
     }
 }
 
@@ -3184,7 +3261,7 @@ enum SpeakerVoiceprintStore {
         guard let dim = samples.first?.embedding.count, dim > 0 else { return [] }
         var sum = [Float](repeating: 0, count: dim)
         var count = 0
-        for s in samples where s.embedding.count == dim {
+        for s in samples where s.embedding.count == dim && s.embedding.allSatisfy(\.isFinite) {
             for i in 0..<dim { sum[i] += s.embedding[i] }
             count += 1
         }
@@ -3255,21 +3332,30 @@ enum SpeakerVoiceprintStore {
         raw.count == weSpeakerDimension * 2 ? Array(raw.prefix(weSpeakerDimension)) : raw
     }
 
+    /// Empty when there is no usable direction. One NaN or infinite value spoils the whole vector:
+    /// dropping it would turn `[1, NaN]` into a perfect match for `[1, 0]`.
     static func normalize(_ v: [Float]) -> [Float] {
         let clean = sanitizeWeSpeaker(v)
-        guard !clean.isEmpty else { return [] }
+        guard !clean.isEmpty, clean.allSatisfy(\.isFinite) else { return [] }
         var sumSq: Float = 0
-        for x in clean where x.isFinite { sumSq += x * x }
+        for x in clean { sumSq += x * x }
         let norm = sqrt(sumSq)
-        guard norm > 1e-6 else { return [] }
-        return clean.map { $0.isFinite ? $0 / norm : 0 }
+        guard norm > 1e-6, norm.isFinite else { return [] }
+        return clean.map { $0 / norm }
+    }
+
+    /// `normalize`, or nil when there is no usable voice.
+    static func unit(_ v: [Float]?) -> [Float]? {
+        guard let v else { return nil }
+        let unit = normalize(v)
+        return unit.isEmpty ? nil : unit
     }
 
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {
         guard a.count == b.count, !a.isEmpty else { return -1 }
         var dot: Float = 0
         for i in 0..<a.count { dot += a[i] * b[i] }
-        return dot
+        return dot.isFinite ? dot : -1
     }
 
     // MARK: Sample hygiene
@@ -3282,7 +3368,8 @@ enum SpeakerVoiceprintStore {
     static let outlierPruneCosine: Float = 0.45
 
     /// Why `unit` should not join `profile`, or nil when it is fine. Only profiles that already
-    /// have `>= 2` samples are guarded (a 1-sample centroid is too thin to judge against).
+    /// have `>= 2` samples are guarded (a 1-sample centroid is too thin to judge against). The
+    /// reason is logged, so it names nobody.
     static func outlierRejectionReason(_ unit: [Float], profile: Entry, among entries: [Entry]) -> String? {
         guard profile.samples.count >= 2, profile.centroid.count == unit.count else { return nil }
         let own = cosine(unit, profile.centroid)
@@ -3295,7 +3382,7 @@ enum SpeakerVoiceprintStore {
         {
             let s = cosine(unit, other.centroid)
             if s > own {
-                return String(format: "closer to %@ (%.2f > %.2f)", other.name, s, own)
+                return String(format: "closer to another profile (%.2f > %.2f)", s, own)
             }
         }
         return nil
@@ -3450,7 +3537,7 @@ enum SpeakerVoiceprintStore {
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
             guard acceptsEmbedding(unit, into: entries[idx]) else {
-                Log.info("voiceprints: skipped a \(unit.count)-d sample for \(clean) (profile uses \(embeddingDimension(of: entries[idx]) ?? 0)-d)")
+                Log.info("voiceprints: skipped a \(unit.count)-d sample (profile uses \(embeddingDimension(of: entries[idx]) ?? 0)-d)")
                 return entries
             }
             var samples = entries[idx].samples
@@ -3463,7 +3550,7 @@ enum SpeakerVoiceprintStore {
                 reference.centroid = recomputeCentroid(from: reference.samples)
             }
             if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
-                Log.info("voiceprints: rejected an outlier sample for \(clean) (\(reason))")
+                Log.info("voiceprints: rejected an outlier sample (\(reason))")
                 return entries
             }
             if let dupIdx {
@@ -3535,7 +3622,7 @@ enum SpeakerVoiceprintStore {
             reference.samples = samples
             reference.centroid = recomputeCentroid(from: samples)
             if let reason = outlierRejectionReason(unit, profile: reference, among: entries) {
-                Log.info("voiceprints: rejected an outlier turn sample for \(clean) (\(reason))")
+                Log.info("voiceprints: rejected an outlier turn sample (\(reason))")
                 continue
             }
             var sample = VoiceSample(
@@ -3908,6 +3995,13 @@ enum SpeakerVoiceprintStore {
         var claimedDuplicates: [String: String] = [:]
 
         var isEmpty: Bool { confident.isEmpty && unsure.isEmpty }
+
+        /// What a log line may say about these matches: how many, never who.
+        var logSummary: String? {
+            guard !isEmpty else { return nil }
+            let likely = unsure.values.filter { $0.confidencePercent >= 72 }.count
+            return "confirmed=\(confident.count) likely=\(likely) possible=\(unsure.count - likely)"
+        }
     }
 
     /// Lead over the runner-up a match needs before it counts as confident.

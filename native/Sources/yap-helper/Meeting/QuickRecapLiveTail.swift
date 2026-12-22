@@ -14,8 +14,6 @@ struct LiveAudioTailChunk: Sendable {
     var systemSamples: [Float]?
     /// The slice still being captured: its end moves with every peek.
     var isOpenSlice: Bool
-    /// Somebody was at the Mac while this was captured.
-    var isAttended = true
 
     var episodeRelativeStartSeconds: Double { Double(startSample) / QuickRecapLiveTail.sampleRate }
     var durationSeconds: Double { Double(micSamples.count) / QuickRecapLiveTail.sampleRate }
@@ -60,7 +58,7 @@ enum QuickRecapLiveTail {
     static let minimumPieceSeconds: Double = 2
     static let silenceRMS: Float = 0.003
     static let liveLabel = "Live"
-    static let youLabel = "You"
+    static let roomLabel = "Room"
     static let otherLabel = "Other"
 
     /// How far back to ask Ambient for audio: the window plus two pieces. The piece cut short
@@ -97,7 +95,6 @@ enum QuickRecapLiveTail {
         var system: [Float]?
         /// The last piece of the open slice: it is longer on the next peek.
         var isLiveEdge: Bool
-        var isAttended = true
 
         var startSeconds: Double { Double(startSample) / QuickRecapLiveTail.sampleRate }
         var durationSeconds: Double { Double(mic.count) / QuickRecapLiveTail.sampleRate }
@@ -129,8 +126,7 @@ enum QuickRecapLiveTail {
                 startSample: chunk.startSample + Int64(range.lowerBound),
                 mic: Array(chunk.micSamples[range]),
                 system: chunk.systemSamples.flatMap { $0.count == count ? Array($0[range]) : nil },
-                isLiveEdge: chunk.isOpenSlice && i == bounds.count - 2,
-                isAttended: chunk.isAttended)
+                isLiveEdge: chunk.isOpenSlice && i == bounds.count - 2)
         }
     }
 
@@ -394,12 +390,11 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
                 turns.append(contentsOf: other)
                 continue
             }
-            // With far-end speech on the system channel, the microphone is the listener, if
-            // anybody is there to listen.
+            // The microphone hears whoever is in the room. Nothing has compared voices yet, so
+            // nobody is called you, even while the far end is talking.
             let mine = QuickRecapLiveTail.turns(
                 from: result, piece: piece,
-                speakerLabel: other.isEmpty || !piece.isAttended
-                    ? QuickRecapLiveTail.liveLabel : QuickRecapLiveTail.youLabel)
+                speakerLabel: other.isEmpty ? QuickRecapLiveTail.liveLabel : QuickRecapLiveTail.roomLabel)
             // Speakers bleeding into the microphone would repeat the far end word for word.
             turns.append(contentsOf: QuickRecapCollector.deduplicateAmbient(mine, against: other))
             turns.append(contentsOf: other)

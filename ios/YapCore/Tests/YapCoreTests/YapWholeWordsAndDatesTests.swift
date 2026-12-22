@@ -724,7 +724,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
         XCTAssertTrue(deliver[..<stored.lowerBound].contains("formattedText: formatted,"))
         // Every way out: the keyboard, the clipboard, the island, the Mac and the sandbox.
         let out = deliver[resolved.upperBound...]
-        for way in ["finalText: delivered,", "UIPasteboard.general.string = delivered", "deliverIslandDictation(outgoing,",
+        for way in ["finalText: delivered,", "copyAutomatically(delivered)", "deliverIslandDictation(outgoing,",
                     "deliverToMac(outgoing)", "quickDictate = .copied(delivered)", "context.onSandboxResult?(delivered)"] {
             XCTAssertTrue(out.contains(way), way)
         }
@@ -733,7 +733,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
 
         let unpolished = try slice(model, from: "private func keepUnpolishedDictation(", to: "private var isIslandDeliveryPending")
         XCTAssertTrue(unpolished.contains("formattedText: text,"))
-        XCTAssertTrue(unpolished.contains("UIPasteboard.general.string = delivered"))
+        XCTAssertTrue(unpolished.contains("copyAutomatically(delivered)"))
     }
 
     func testNothingOfItIsWrittenOrLoggedAndYapCoreStaysOnFoundation() throws {

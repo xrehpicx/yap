@@ -18,6 +18,7 @@
 		D9B1A2000000000000000003 /* MeetingDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000003 /* MeetingDetailView.swift */; };
 		D9B1A2000000000000000004 /* LiveMeetingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000004 /* LiveMeetingView.swift */; };
 		D9B1A2000000000000000005 /* AmbientTimelineRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000005 /* AmbientTimelineRows.swift */; };
+		C5A7E2000000000000000001 /* YapTimelineGapHairlineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */; };
 		D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */; };
 		D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */; };
 		DA10A2000000000000000001 /* YapMobileDiarizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000001 /* YapMobileDiarizer.swift */; };
@@ -269,6 +270,7 @@
 		D9B1A1000000000000000003 /* MeetingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MeetingDetailView.swift"; path = "Yap/Views/MeetingDetailView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000004 /* LiveMeetingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiveMeetingView.swift"; path = "Yap/Views/LiveMeetingView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000005 /* AmbientTimelineRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientTimelineRows.swift"; path = "Yap/Views/AmbientTimelineRows.swift"; sourceTree = "<group>"; };
+		C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTimelineGapHairlineView.swift"; path = "Yap/Views/YapTimelineGapHairlineView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickCatchUpSheetView.swift"; path = "Yap/Views/QuickCatchUpSheetView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEditorialLibraryModel.swift"; path = "Yap/Services/YapEditorialLibraryModel.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000001 /* YapMobileDiarizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMobileDiarizer.swift"; path = "Yap/Services/YapMobileDiarizer.swift"; sourceTree = "<group>"; };
@@ -513,6 +515,7 @@
 				D9B1A1000000000000000003 /* MeetingDetailView.swift */,
 				D9B1A1000000000000000004 /* LiveMeetingView.swift */,
 				D9B1A1000000000000000005 /* AmbientTimelineRows.swift */,
+				C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */,
 				D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */,
 				D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */,
 				DA10A1000000000000000001 /* YapMobileDiarizer.swift */,
@@ -978,6 +981,7 @@
 				D9B1A2000000000000000003 /* MeetingDetailView.swift in Sources */,
 				D9B1A2000000000000000004 /* LiveMeetingView.swift in Sources */,
 				D9B1A2000000000000000005 /* AmbientTimelineRows.swift in Sources */,
+				C5A7E2000000000000000001 /* YapTimelineGapHairlineView.swift in Sources */,
 				D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */,
 				D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */,
 				DA10A2000000000000000001 /* YapMobileDiarizer.swift in Sources */,

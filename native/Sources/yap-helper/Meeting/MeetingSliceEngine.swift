@@ -26,8 +26,21 @@ final class TwoStageSpeechGate: @unchecked Sendable {
     private var noiseFloor: Float = 0.0025
     private var stage1CooldownSeconds: Double = 0
     private var vadStreamState: VadStreamState = VadStreamState.initial()
+    /// How loudly people talk at this microphone, learned as they do and only for as long as it is open:
+    /// they need not be the user. Nil for audio that is not a microphone.
+    var voice: PersonalVoiceFloorTracker?
+    private var clicks = KeystrokeTransientGate()
+    private var clickPosition = 0
+    /// Room noise in the voice band.
+    var noiseRMS: Float { noiseFloor }
+
+    init(voice: PersonalVoiceFloorTracker? = nil) {
+        self.voice = voice
+    }
 
     func reset() {
+        clicks.reset()
+        clickPosition = 0
         noiseFloor = 0.0025
         stage1CooldownSeconds = 0
         vadStreamState = VadStreamState.initial()
@@ -38,7 +51,40 @@ final class TwoStageSpeechGate: @unchecked Sendable {
         let s1 = evaluateStage1(chunk)
         guard s1.awake else { return Decision(stage1Awake: false, isSpeech: false, score: 0) }
         let (speech, score) = evaluateDSPStage2(chunk, bp: s1.bp, subBpRMS: s1.subBpRMS)
+        if speech { learnVoice(s1.subBpRMS) }
         return Decision(stage1Awake: true, isSpeech: speech, score: score)
+    }
+
+    private func learnVoice(_ subBpRMS: [Float]) {
+        guard var learned = voice else { return }
+        let floor = activeThreshold
+        for rms in subBpRMS where rms >= floor {
+            learned.observe(speechRMS: rms, seconds: Float(Self.subFrameSamples) / Float(Self.sampleRate))
+        }
+        voice = learned
+    }
+
+    private var activeThreshold: Float {
+        let standard = max(noiseFloor * 2.2, 0.005)
+        return voice?.onsetThreshold(standard: standard, noiseRMS: noiseFloor) ?? standard
+    }
+
+    /// Marks the 20 ms steps of `chunk` that are nothing but a key click.
+    private func markClicks(in chunk: [Float], steps: inout [Float]) {
+        let base = clickPosition
+        clickPosition += chunk.count
+        let quiet = noiseFloor
+        chunk.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            clicks.push(ptr, count: buf.count, sampleRate: Self.sampleRate) { r in
+                guard r.kind == .click else { return }
+                let lo = max(0, r.start - base), hi = min(chunk.count, r.start + r.count - base)
+                guard hi > lo else { return }
+                for i in (lo / Self.subFrameSamples)...((hi - 1) / Self.subFrameSamples) where i < steps.count {
+                    steps[i] = min(steps[i], quiet)
+                }
+            }
+        }
     }
 
     /// Full two-stage evaluation: Stage 1 vDSP pre-gate wakes Silero (`VadManager` `.cpuOnly`) only
@@ -73,7 +119,6 @@ final class TwoStageSpeechGate: @unchecked Sendable {
         let bp = filter?.process(chunk) ?? chunk
         let nSub = chunk.count / Self.subFrameSamples
         var subBpRMS = [Float](repeating: 0, count: nSub)
-        var maxSubBp: Float = 0
 
         bp.withUnsafeBufferPointer { bpBuf in
             guard let base = bpBuf.baseAddress else { return }
@@ -81,9 +126,10 @@ final class TwoStageSpeechGate: @unchecked Sendable {
                 var rms: Float = 0
                 vDSP_rmsqv(base.advanced(by: i * Self.subFrameSamples), 1, &rms, vDSP_Length(Self.subFrameSamples))
                 subBpRMS[i] = rms
-                if rms > maxSubBp { maxSubBp = rms }
             }
         }
+        markClicks(in: chunk, steps: &subBpRMS)
+        let maxSubBp = subBpRMS.max() ?? 0
 
         var chunkFullRMS: Float = 0
         var chunkBpRMS: Float = 0
@@ -105,7 +151,8 @@ final class TwoStageSpeechGate: @unchecked Sendable {
         }
         noiseFloor = max(0.0012, min(0.012, noiseFloor))
 
-        let threshold = max(noiseFloor * 2.4, 0.0055)
+        let standard = max(noiseFloor * 2.4, 0.0055)
+        let threshold = voice?.onsetThreshold(standard: standard, noiseRMS: noiseFloor) ?? standard
         let hit = maxSubBp >= threshold && voiceRatio >= 0.42
         let dur = Double(chunk.count) / Self.sampleRate
         if hit {
@@ -118,7 +165,7 @@ final class TwoStageSpeechGate: @unchecked Sendable {
 
     private func evaluateDSPStage2(_ chunk: [Float], bp: [Float], subBpRMS: [Float]) -> (Bool, Float) {
         guard !subBpRMS.isEmpty else { return (false, 0) }
-        let activeThr = max(noiseFloor * 2.2, 0.005)
+        let activeThr = activeThreshold
         let activeCount = subBpRMS.filter { $0 >= activeThr }.count
         let activeFrac = Float(activeCount) / Float(subBpRMS.count)
         guard activeFrac >= 0.25 else { return (false, 0.1) }
@@ -776,7 +823,7 @@ final class CrossSliceSpeakerStitcher {
             gid = String(format: "SPEAKER_%02d", nextSpeakerIndex)
             nextSpeakerIndex += 1
         }
-        let unit = embedding.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+        let unit = SpeakerVoiceprintStore.unit(embedding)
         canonical[gid] = CanonicalSpeaker(
             globalId: gid,
             centroid: unit,
@@ -784,8 +831,8 @@ final class CrossSliceSpeakerStitcher {
             seenSlices: [sliceIndex],
             isYou: isYou
         )
-        if let aux, !aux.isEmpty {
-            canonical[gid]?.auxCentroid = SpeakerVoiceprintStore.normalize(aux)
+        if let aux = SpeakerVoiceprintStore.unit(aux) {
+            canonical[gid]?.auxCentroid = aux
             canonical[gid]?.auxSeconds = max(0.5, seconds)
         }
         return gid
@@ -818,8 +865,7 @@ final class CrossSliceSpeakerStitcher {
     private func updateCentroid(globalId: String, embedding: [Float]?, seconds: Double, sliceIndex: Int) {
         guard var cs = canonical[globalId] else { return }
         cs.seenSlices.insert(sliceIndex)
-        if let embedding, !embedding.isEmpty {
-            let u = SpeakerVoiceprintStore.normalize(embedding)
+        if let u = SpeakerVoiceprintStore.unit(embedding) {
             let w = max(0.5, seconds)
             if let existing = cs.centroid, existing.count == u.count {
                 var merged = [Float](repeating: 0, count: u.count)
@@ -840,8 +886,9 @@ final class CrossSliceSpeakerStitcher {
 
     /// Ingests one finalized slice `doc` starting at `sliceStartSeconds` on the master episode clock.
     /// Returns the `localSpeakerId -> globalSpeakerId` mapping applied to this slice.
-    /// `guardedIds` (you, in a slice heard while nobody was at the Mac) take in a new voice only
-    /// at `AmbientSelfPolicy.unattendedStitchCosine`, and never a fragment without a voiceprint.
+    /// `guardedIds` (you, in a slice heard while nobody was at the Mac) take in a voice, on any
+    /// tier, only at `AmbientSelfPolicy.unattendedStitchCosine` and when `mayJoinGuarded` agrees.
+    /// A voice that can't be compared never joins them.
     @discardableResult
     func ingestSlice(
         sliceIndex: Int,
@@ -850,11 +897,12 @@ final class CrossSliceSpeakerStitcher {
         overlapPrefixSeconds: Double,
         doc: MeetingTranscriptDocument,
         auxEmbeddings: [String: [Float]] = [:],
-        guardedIds: Set<String> = []
+        guardedIds: Set<String> = [],
+        mayJoinGuarded: ((_ localId: String, _ globalId: String) -> Bool)? = nil
     ) -> [String: String] {
         var localSpks: [String: (emb: [Float]?, sec: Double, isYou: Bool)] = [:]
         for spk in doc.speakers where !spk.id.hasPrefix(AmbientSliceScrubber.mutedSpeakerIdPrefix) {
-            let emb = spk.embedding.flatMap { $0.isEmpty ? nil : SpeakerVoiceprintStore.normalize($0) }
+            let emb = SpeakerVoiceprintStore.unit(spk.embedding)
             let isYou = spk.isYou || spk.id == "YOU"
             localSpks[spk.id] = (emb, max(0.5, spk.totalSpeakingSeconds), isYou)
         }
@@ -864,6 +912,14 @@ final class CrossSliceSpeakerStitcher {
 
         var localToGlobal: [String: String] = [:]
         var usedGlobals: Set<String> = []
+
+        func mayJoin(_ sid: String, _ gid: String) -> Bool {
+            guard guardedIds.contains(gid) else { return true }
+            guard let voice = localSpks[sid]?.emb, let theirs = canonical[gid]?.centroid,
+                  SpeakerVoiceprintStore.cosine(voice, theirs) >= AmbientSelfPolicy.unattendedStitchCosine
+            else { return false }
+            return mayJoinGuarded?(sid, gid) ?? true
+        }
 
         // 0. Dedicated dual-channel "YOU" lock.
         for (sid, info) in localSpks where info.isYou {
@@ -937,7 +993,7 @@ final class CrossSliceSpeakerStitcher {
                         guard coSec >= 1.5 else { continue }
                         let csid = currSids[r]
                         let pgid = prevGids[c]
-                        guard !usedGlobals.contains(pgid) else { continue }
+                        guard !usedGlobals.contains(pgid), mayJoin(csid, pgid) else { continue }
                         let cEmb = localSpks[csid]?.emb
                         let pEmb = canonical[pgid]?.centroid
                         let ws: Float? = (cEmb != nil && pEmb != nil) ? SpeakerVoiceprintStore.cosine(cEmb!, pEmb!) : nil
@@ -1007,9 +1063,7 @@ final class CrossSliceSpeakerStitcher {
                     margin: runnerUp.map { score - $0 },
                     embedMergeThreshold: embedMergeThreshold)
                 let gid = availGlobal[c]
-                guard score >= (guardedIds.contains(gid)
-                    ? max(required, AmbientSelfPolicy.unattendedStitchCosine) : required)
-                else { continue }
+                guard score >= required, mayJoin(sid, gid) else { continue }
                 localToGlobal[sid] = gid
                 usedGlobals.insert(gid)
                 updateCentroid(
@@ -1155,21 +1209,25 @@ final class CrossSliceSpeakerStitcher {
             mappedPrevForNext.append((gid, absStart, absEnd))
 
             if !seg.words.isEmpty {
+                var relabelled = seg
+                for i in relabelled.words.indices { relabelled.words[i].speakerId = gid }
+                relabelled.relabelOverlap { localToGlobal[$0] ?? $0 }
                 var keptWords: [MeetingWord] = []
-                for w in seg.words {
+                for w in relabelled.words {
                     let ws = sliceStartSeconds + w.start
                     let we = sliceStartSeconds + w.end
                     if 0.5 * (ws + we) >= tCut {
                         keptWords.append(MeetingWord(
                             text: w.text, start: ws, end: we, confidence: w.confidence,
-                            speakerId: gid, channel: w.channel, isOverlap: w.isOverlap, language: w.language
+                            speakerId: gid, channel: w.channel, isOverlap: w.isOverlap, language: w.language,
+                            overlapWith: w.overlapWith
                         ))
                     }
                 }
                 guard !keptWords.isEmpty else { continue }
                 committedWords.append(contentsOf: keptWords)
                 // Copy-and-mutate so emotion / emotionScore (SenseVoice mood) survive stitching.
-                var s = seg
+                var s = relabelled
                 s.speakerId = gid
                 s.speakerLabel = gid == "YOU" ? "You" : gid
                 s.start = keptWords[0].start
@@ -1323,6 +1381,9 @@ final class CrossSliceSpeakerStitcher {
         for idx in committedWords.indices where committedWords[idx].speakerId == drop {
             committedWords[idx].speakerId = keep
         }
+        for idx in committedWords.indices {
+            committedWords[idx].relabelOverlap { $0 == drop ? keep : $0 }
+        }
         for idx in committedSegments.indices where committedSegments[idx].speakerId == drop {
             committedSegments[idx].speakerId = keep
             if committedSegments[idx].speakerLabel == drop {
@@ -1331,6 +1392,9 @@ final class CrossSliceSpeakerStitcher {
             for wIdx in committedSegments[idx].words.indices {
                 committedSegments[idx].words[wIdx].speakerId = keep
             }
+        }
+        for idx in committedSegments.indices {
+            committedSegments[idx].relabelOverlap { $0 == drop ? keep : $0 }
         }
         for idx in prevSliceSegments.indices where prevSliceSegments[idx].speakerId == drop {
             prevSliceSegments[idx].speakerId = keep
@@ -1612,14 +1676,20 @@ enum MeetingLongSessionFinalizer {
         return windows
     }
 
-    /// Runs bounded-slice finalization over `micSamples` / `sysSamples` when duration exceeds 12 min.
+    /// Turns the audio of one slice into a transcript, with times counted from the start of the slice.
+    /// Yap's models do it unless a test passes something else.
+    typealias SliceTranscriber = @Sendable (SliceWindow, _ mic: [Float], _ sys: [Float]) async throws
+        -> MeetingTranscriptDocument
+
+    /// Runs bounded-slice finalization when duration exceeds 12 min. Of the recording itself, memory
+    /// holds one slice at a time, however long the session was.
     static func processBounded(
         id: String,
         title: String,
         createdAt: String,
         endedAt: String?,
-        micSamples: [Float],
-        sysSamples: [Float],
+        mic: MeetingAudioTrack,
+        sys: MeetingAudioTrack,
         micSourceURL: URL,
         sysSourceURL: URL,
         micAnchors: [MeetingTimeAnchor],
@@ -1627,23 +1697,27 @@ enum MeetingLongSessionFinalizer {
         excludedSpans: [(start: Double, end: Double)],
         captureMode: MeetingCaptureMode,
         options: MeetingFinalizer.Options,
+        transcriber: SliceTranscriber? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> MeetingTranscriptDocument {
         let totalStart = Date()
         let sr = 16_000.0
-        let totalSamples = max(micSamples.count, sysSamples.count)
+        let totalSamples = max(mic.count, sys.count)
         let totalDuration = Double(totalSamples) / sr
         let windows = planWindows(totalDurationSeconds: totalDuration)
 
         let micMapper = MeetingTimelineMapper(anchors: micAnchors)
         let sysMapper = MeetingTimelineMapper(anchors: sysAnchors)
+        // Judged once over the whole recording: a slice edge would cost each side its context.
+        let music = MeetingFinalizer.musicOnlyRanges(mic: mic, sys: sys, options: options, progress: progress)
         let isDual: Bool
-        if captureMode == .dualChannel && !micSamples.isEmpty && !sysSamples.isEmpty {
+        if captureMode == .dualChannel && !mic.isEmpty && !sys.isEmpty {
             progress?("Checking system audio for remote speakers…")
-            isDual = await MeetingASRRunner.systemTrackHasRemoteSpeech(
-                sysSamples: sysSamples,
+            isDual = try await MeetingASRRunner.systemTrackHasRemoteSpeech(
+                sys: sys,
                 engine: options.asrEngine,
-                computeUnits: options.computeUnits
+                computeUnits: options.computeUnits,
+                musicOnly: music.sys
             )
             if !isDual {
                 Log.info("meeting: bounded finalizer found no remote speech on system track; switching to single-mic speaker diarization")
@@ -1672,16 +1746,20 @@ enum MeetingLongSessionFinalizer {
             }
 
             let sliceDoc: MeetingTranscriptDocument
-            var mSlice = s0 < micSamples.count ? Array(micSamples[s0..<min(s1, micSamples.count)]) : []
-            var sysSlice = s0 < sysSamples.count ? Array(sysSamples[s0..<min(s1, sysSamples.count)]) : []
-            if options.denoiseBeforeTranscribe,
-               let cleaned = await MeetingFinalizer.denoiseForTranscription(
-                mic: mSlice, sys: sysSlice, dualChannel: isDual, progress: progress)
-            {
-                mSlice = cleaned.mic
-                sysSlice = cleaned.sys
+            var mSlice = try mic.read(s0..<s1)
+            var sysSlice = try sys.read(s0..<s1)
+            func local(_ ranges: [Range<Int>]) -> [Range<Int>] {
+                ranges.compactMap { r in
+                    let lo = max(r.lowerBound, s0), hi = min(r.upperBound, s1)
+                    return hi > lo ? (lo - s0)..<(hi - s0) : nil
+                }
             }
-            if isDual {
+            (mSlice, sysSlice) = await MeetingFinalizer.prepareForTranscription(
+                mic: mSlice, sys: sysSlice, dualChannel: isDual, options: options,
+                music: (local(music.mic), local(music.sys)), progress: progress)
+            if let transcriber {
+                sliceDoc = try await transcriber(win, mSlice, sysSlice)
+            } else if isDual {
                 // Shift anchors into slice-local coordinates for accurate drift alignment.
                 let sliceMicAnchors = sliceAnchors(from: micMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
                 let sliceSysAnchors = sliceAnchors(from: sysMapper, startSample: Int64(s0), endSample: Int64(s1), startSec: win.startSeconds)
@@ -1693,8 +1771,8 @@ enum MeetingLongSessionFinalizer {
                     excludedSpans: sliceExcluded, options: options,
                     fallbackToSingleMicWhenRemoteSilent: false)
             } else {
-                let srcURL = !micSamples.isEmpty ? micSourceURL : sysSourceURL
-                let slice = !micSamples.isEmpty ? mSlice : sysSlice
+                let srcURL = !mic.isEmpty ? micSourceURL : sysSourceURL
+                let slice = !mic.isEmpty ? mSlice : sysSlice
                 sliceDoc = try await MeetingFinalizer.processSingleChannelSamples(
                     id: "\(id)-s\(win.index)", title: title,
                     samples: slice, audioSourceURL: srcURL,
@@ -1706,7 +1784,7 @@ enum MeetingLongSessionFinalizer {
                 auxEmbeddings = await MeetingSpeakerEmbedder.shared.campPlusEmbeddings(
                     segments: sliceDoc.segments,
                     speakerIds: sliceDoc.speakers.map(\.id),
-                    mic: isDual || !micSamples.isEmpty ? mSlice : [],
+                    mic: isDual || !mic.isEmpty ? mSlice : [],
                     sys: sysSlice)
             }
             stitcher.ingestSlice(
@@ -2036,6 +2114,8 @@ enum AmbientFinalizeWorker {
             do {
                 let micURL = URL(fileURLWithPath: req.micPath)
                 let spans = req.excludedSpanTuples
+                options.suppressMusic = Config.load().meetingMusicSuppression
+                options.quietKeystrokes = true
                 var doc: MeetingTranscriptDocument
                 var sysURL: URL? = nil
                 if req.isDualChannel, let sysPath = req.sysPath,
@@ -2043,19 +2123,29 @@ enum AmbientFinalizeWorker {
                 {
                     let url = URL(fileURLWithPath: sysPath)
                     sysURL = url
-                    doc = try await MeetingFinalizer.processDualChannel(
+                    let (mic, sys) = await MeetingFinalizer.prepareForTranscription(
+                        mic: try AudioConverter().resampleAudioFile(path: micURL.path),
+                        sys: try AudioConverter().resampleAudioFile(path: url.path),
+                        dualChannel: true, options: options)
+                    doc = try await MeetingFinalizer.processDualChannelSamples(
                         id: "ambient-slice-\(req.sliceIndex)",
                         title: "Ambient Slice",
-                        micURL: micURL,
-                        sysURL: url,
+                        micSamples: mic,
+                        sysSamples: sys,
+                        micSourceURL: micURL,
+                        sysSourceURL: url,
                         excludedSpans: spans,
                         options: options
                     )
                 } else {
-                    doc = try await MeetingFinalizer.processSingleChannel(
+                    let (mic, _) = await MeetingFinalizer.prepareForTranscription(
+                        mic: try AudioConverter().resampleAudioFile(path: micURL.path), sys: [],
+                        dualChannel: false, options: options)
+                    doc = try await MeetingFinalizer.processSingleChannelSamples(
                         id: "ambient-slice-\(req.sliceIndex)",
                         title: "Ambient Slice",
-                        audioURL: micURL,
+                        samples: mic,
+                        audioSourceURL: micURL,
                         excludedSpans: spans,
                         options: options
                     )

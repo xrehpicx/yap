@@ -566,6 +566,7 @@ case "meeting-preview":
                     if let sens = req.sensitivity, let parsed = SpeakerMatchSensitivity(rawValue: sens) {
                         cfg.sensitivity = parsed
                     }
+                    cfg.suppressMusic = Config.load().meetingMusicSuppression
                     // Load Nemotron3 `.fast` (.cpuOnly) + WeSpeaker (.cpuOnly) lazily on first init.
                     var nemotronModels: Nemotron3Models? = nil
                     nemotronModels = try? await Nemotron3Models.loadFromHuggingFace(

@@ -1207,7 +1207,7 @@ final class QuickRecapTests: XCTestCase {
         XCTAssertFalse(cancelled.turns.contains(where: \.isLiveTail))
     }
 
-    func testDualChannelLiveTailLabelsYouAndOtherAndDropsSpeakerBleed() async throws {
+    func testDualChannelLiveTailNeverCallsTheRoomYouAndDropsSpeakerBleed() async throws {
         let now = Date(timeIntervalSince1970: 1_780_000_000)
         let created = now.addingTimeInterval(-40)
         let tail = LiveAmbientAudioTail(
@@ -1216,8 +1216,8 @@ final class QuickRecapTests: XCTestCase {
 
         let service = QuickRecapLiveTailTranscriber(asr: { Self.fakeASR($0) })
         let turns = await service.turns(for: tail, windowStart: now.addingTimeInterval(-300), now: now)
-        XCTAssertEqual(Set(turns.map(\.speakerLabel)), ["You", "Other"])
-        XCTAssertTrue(turns.filter { $0.speakerLabel == "You" }.allSatisfy { $0.text.hasPrefix("near") })
+        XCTAssertEqual(Set(turns.map(\.speakerLabel)), ["Room", "Other"], "a channel is not a person")
+        XCTAssertTrue(turns.filter { $0.speakerLabel == "Room" }.allSatisfy { $0.text.hasPrefix("near") })
         XCTAssertTrue(turns.filter { $0.speakerLabel == "Other" }.allSatisfy { $0.text.hasPrefix("far") })
         XCTAssertEqual(Set(turns.map(\.id)).count, turns.count)
 

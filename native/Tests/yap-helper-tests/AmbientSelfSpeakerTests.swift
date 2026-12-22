@@ -195,16 +195,17 @@ final class AmbientSelfSpeakerTests: XCTestCase {
     }
 
     func testMicChannelAloneNeverNamesYou() {
-        for (attended, hasVoice) in [(false, false), (false, true), (true, true)] {
-            var doc = twoChannelDoc()
-            AmbientSelfPolicy.resolveMicChannel(in: &doc, attended: attended, hasSelfVoiceprint: hasVoice)
-            XCTAssertFalse(doc.speakers.contains { $0.isYou || $0.id == "YOU" })
-            XCTAssertFalse(doc.segments.contains { $0.speakerId == "YOU" || $0.speakerLabel == "You" })
-        }
-        // With no Voice ID to compare, the one voice in the room with you at the Mac stays you.
         var doc = twoChannelDoc()
-        AmbientSelfPolicy.resolveMicChannel(in: &doc, attended: true, hasSelfVoiceprint: false)
-        XCTAssertEqual(doc.speakers.filter(\.isYou).map(\.id), ["YOU"])
+        AmbientSelfPolicy.resolveMicChannel(in: &doc)
+        XCTAssertFalse(doc.speakers.contains { $0.isYou || $0.id == "YOU" })
+        XCTAssertFalse(doc.segments.contains { $0.speakerId == "YOU" || $0.speakerLabel == "You" })
+    }
+
+    func testWithoutAVoiceIDTheOneVoiceInTheRoomIsNotMeEither() throws {
+        // A visitor talks beside an active Mac that is playing a video. Nobody has a Voice ID.
+        let doc = try commit(controller { .active }, [twoChannelDoc()])
+        assertNobodyIsMe(doc, "nothing says whose voice this is")
+        XCTAssertTrue(doc.speakers.allSatisfy { MeetingSpeaker.isUnnamedLabel(doc.resolvedLabel(for: $0.id)) })
     }
 
     func testRoomVoicesAreToldApartOnTheMicChannel() {
@@ -413,5 +414,286 @@ final class AmbientSelfSpeakerTests: XCTestCase {
         let fixed = try MeetingStore.renameSpeaker(
             id: created.id, speakerId: "SPEAKER_00", displayName: "Bishal", enrollVoiceprint: false, root: tmpRoot)
         XCTAssertEqual(fixed?.speakers.map(\.isYou), [false])
+    }
+
+    // MARK: 8. Nothing slips into me later
+
+    private func close(_ c: AmbientRecordingController) throws -> MeetingTranscriptDocument {
+        c.closeEpisodeForTesting()
+        XCTAssertTrue(c.waitUntilQuiescentForTesting(timeout: 30))
+        return try saved()
+    }
+
+    private func rename(_ c: AmbientRecordingController, _ id: String, _ name: String, me: Bool = false) throws {
+        let done = expectation(description: name)
+        c.applySpeakerEdit(
+            sessionId: try saved().id, speakerId: id, name: name, markAsSelf: me, enrollVoiceprint: false
+        ) { _ in done.fulfill() }
+        wait(for: [done], timeout: 10)
+    }
+
+    private func names(_ doc: MeetingTranscriptDocument) -> [String] {
+        doc.speakers.map { doc.resolvedLabel(for: $0.id) }.sorted()
+    }
+
+    func testKeepingTheNameUnattendedTakesTheUnattendedEvidence() {
+        func keeps(_ cosine: Float, _ e: AmbientSelfEvidence) -> Bool {
+            AmbientSelfPolicy.retains(voice(cosine), profile: raj(), evidence: e)
+        }
+        XCTAssertTrue(keeps(0.66, evidence(seconds: 19)), "somebody is there: it doesn't flicker")
+        XCTAssertFalse(keeps(0.66, evidence(.unattended, seconds: 19)))
+        XCTAssertFalse(keeps(0.76, evidence(.unattended, seconds: 19)))
+        XCTAssertFalse(keeps(0.95, evidence(.unattended, seconds: 19, near: 5)), "far away")
+        XCTAssertTrue(keeps(0.95, evidence(.unattended, seconds: 19)))
+        // No voice left to compare, for example after the user took some of its turns out.
+        XCTAssertFalse(AmbientSelfPolicy.retains(nil, profile: raj(), evidence: evidence(.unattended)))
+        XCTAssertTrue(AmbientSelfPolicy.retains(nil, profile: raj(), evidence: evidence()))
+    }
+
+    func testUnattendedSpeechDoesNotInheritMe() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        var presence = AmbientUserPresence.active
+        let c = controller { defer { presence = self.away }; return presence }
+        // 5 s of me, then 14 s of a voice much like that speaker but only 0.58 like my profile.
+        var doc = try commit(c, [spoken(voice(0.80), seconds: 5), spoken(voice(0.58))])
+        for step in ["open", "closed"] {
+            XCTAssertEqual(doc.speakers.map(\.isYou), [true, false], step)
+            XCTAssertEqual(doc.speakers.first?.totalSpeakingSeconds ?? 0, 5, accuracy: 0.01, step)
+            XCTAssertNil(doc.speakerSuggestions, step)
+            if step == "open" { doc = try close(c) }
+        }
+    }
+
+    func testMyOwnVoiceStillJoinsMeWhileUnattended() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        var presence = AmbientUserPresence.active
+        let c = controller { defer { presence = self.away }; return presence }
+        let doc = try commit(c, [spoken(voice(0.95)), spoken(voice(0.93))])
+        XCTAssertEqual(doc.speakers.map(\.isYou), [true])
+    }
+
+    func testRollingOverlapNeedsTheSameEvidence() {
+        func stitch(guarded: Set<String>, second: [Float]?) -> [String: String] {
+            let st = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+            func doc(_ v: [Float]?, _ start: Double) -> MeetingTranscriptDocument {
+                var d = spoken(v ?? [], seconds: 12)
+                if v == nil { d.speakers[0].embedding = nil }
+                d.segments[0].start = start
+                d.segments[0].end = start + 12
+                return d
+            }
+            st.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 20, overlapPrefixSeconds: 0,
+                           doc: doc(voice(1), 8))
+            return st.ingestSlice(sliceIndex: 1, sliceStartSeconds: 10, sliceEndSeconds: 30, overlapPrefixSeconds: 10,
+                                  doc: doc(second, 0), guardedIds: guarded)
+        }
+        XCTAssertEqual(stitch(guarded: [], second: voice(0.50)), ["SPEAKER_00": "SPEAKER_00"], "the ordinary rule")
+        XCTAssertEqual(stitch(guarded: ["SPEAKER_00"], second: voice(0.50)), ["SPEAKER_00": "SPEAKER_01"])
+        XCTAssertEqual(stitch(guarded: ["SPEAKER_00"], second: nil), ["SPEAKER_00": "SPEAKER_01"], "no voice, no proof")
+        XCTAssertEqual(stitch(guarded: ["SPEAKER_00"], second: voice(0.80)), ["SPEAKER_00": "SPEAKER_00"])
+    }
+
+    /// Me at the Mac, then a voice 0.70 like me with nobody there: two speakers while the episode is open.
+    private func meThenATelevision() throws -> AmbientRecordingController {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        var presence = AmbientUserPresence.active
+        let c = controller { defer { presence = self.away }; return presence }
+        XCTAssertEqual(try commit(c, [spoken(voice(1)), spoken(voice(0.70))]).speakers.map(\.isYou), [true, false])
+        return c
+    }
+
+    func testTheClosingPassWouldFoldThoseTwoByItself() {
+        let st = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+        for (i, v) in [voice(1), voice(0.70)].enumerated() {
+            st.ingestSlice(sliceIndex: i, sliceStartSeconds: Double(i) * 20, sliceEndSeconds: Double(i + 1) * 20,
+                           overlapPrefixSeconds: 0, doc: spoken(v), guardedIds: ["SPEAKER_00"])
+        }
+        XCTAssertEqual(st.lightConsolidate(), 0)
+        XCTAssertEqual(st.retroactiveConsolidate { _, _ in false }, 0)
+        XCTAssertEqual(st.retroactiveConsolidate(), 1, "so the next tests are about the policy")
+    }
+
+    func testClosingTheEpisodeDoesNotFoldATelevisionIntoMe() throws {
+        for manual in [false, true] {
+            let c = try meThenATelevision()
+            if manual { try rename(c, "SPEAKER_00", "Raj", me: true) }
+            let doc = try close(c)
+            XCTAssertEqual(doc.speakers.map(\.isYou), [true, false], "manual: \(manual)")
+            XCTAssertEqual(doc.speakers.map(\.totalSpeakingSeconds), [14, 14])
+            try FileManager.default.removeItem(at: MeetingStore.sessionDirectory(id: doc.id, root: tmpRoot))
+        }
+    }
+
+    func testClosingTheEpisodeKeepsTwoNamesTheUserGave() throws {
+        let c = try meThenATelevision()
+        try rename(c, "SPEAKER_00", "Asha")
+        try rename(c, "SPEAKER_01", "Bishal")
+        let doc = try close(c)
+        XCTAssertEqual(names(doc), ["Asha", "Bishal"])
+        XCTAssertEqual(doc.speakers.map(\.isYou), [false, false])
+    }
+
+    func testAnUnnamedVoiceNeverBridgesTwoNames() throws {
+        // An unnamed voice between Asha and Bishal takes in Asha, name and all. It is Asha from
+        // then on, so the very next merge must not take in Bishal too.
+        let c = controller { .active }
+        let off = (1 - Float(0.85 * 0.85)).squareRoot()
+        let asha = vec([0.85, off]), middle = vec([1]), bishal = vec([0.85, -off])
+        func slice(_ voices: [(id: String, voice: [Float], seconds: Double)]) -> MeetingTranscriptDocument {
+            var out: MeetingTranscriptDocument?
+            var at = 0.0
+            for v in voices {
+                var next = spoken(v.voice, seconds: v.seconds, id: v.id)
+                next.segments[0].start = at
+                next.segments[0].end = at + v.seconds
+                at += v.seconds
+                out?.speakers += next.speakers
+                out?.segments += next.segments
+                if out == nil { out = next }
+            }
+            return out!
+        }
+        let docs = [
+            slice([("A", asha, 1), ("C", bishal, 1)]),
+            slice([("A", asha, 1), ("M", middle, 14), ("C", bishal, 1)]),
+        ]
+        _ = try commit(c, [docs[0]])
+        try rename(c, "SPEAKER_00", "Asha")
+        try rename(c, "SPEAKER_01", "Bishal")
+        c.sliceTranscriberOverride = { _, slice in docs[slice.index] }
+        c.ingestSealedSliceForTesting(self.slice(1))
+        XCTAssertTrue(c.waitUntilQuiescentForTesting(timeout: 30))
+        XCTAssertEqual(try saved().speakers.count, 2, "the unnamed voice did join one of them")
+        XCTAssertEqual(names(try saved()), ["Asha", "Bishal"])
+        XCTAssertEqual(names(try close(c)), ["Asha", "Bishal"])
+    }
+
+    func testAFragmentHeardWhileAwayIsNotFoldedIntoMe() {
+        func recovered(_ log: AmbientPresenceLog) -> Int {
+            var doc = spoken(voice(1), seconds: 10)
+            doc.isAmbient = true
+            doc.ambientPresence = log
+            doc.speakers[0].isYou = true
+            doc.speakers.append(MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 2"))
+            doc.segments.append(MeetingSegment(
+                speakerId: "SPEAKER_01", speakerLabel: "Speaker 2", start: 15, end: 16, text: "yes", channel: .mic))
+            AmbientSpeakerCleanup.consolidateRecovered(&doc)
+            return doc.speakers.count
+        }
+        XCTAssertEqual(recovered(.init()), 1, "the ordinary rule")
+        XCTAssertEqual(recovered(.init(unattended: [[14.8, 30]])), 2)
+    }
+
+    // MARK: 9. Rejected guesses leave nothing behind
+
+    private func store(_ doc: MeetingTranscriptDocument) throws -> URL {
+        let created = try MeetingStore.createSession(
+            title: "Ambient", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)
+        var doc = doc
+        doc.id = created.id
+        doc.isAmbient = true
+        try MeetingStore.saveTranscript(doc, in: created.directory)
+        return created.directory
+    }
+
+    func testARejectedGuessGivesBackThePlaceholderAndTeachesNothing() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        for original in ["Speaker 3", nil] {
+            // As Ambient saves a guess: the assumed name everywhere it is shown.
+            var doc = spoken(voice(0.48))
+            doc.speakers[0].displayName = "Raj"
+            doc.segments[0].speakerLabel = "Raj"
+            doc.speakerRenames = ["SPEAKER_00": "Raj"]
+            doc.speakerSuggestions = [
+                "SPEAKER_00": .init(assumedName: "Raj", confidencePercent: 70, originalLabel: original)]
+            let dir = try store(doc)
+            MeetingStore.retroactivelyMatchSavedSessions(root: tmpRoot)
+            let after = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+            let label = original ?? "Speaker 1"
+            XCTAssertEqual(after.speakers.map(\.displayName), [label])
+            XCTAssertEqual(after.segments.map(\.speakerLabel), [label])
+            XCTAssertTrue(after.speakerRenames.isEmpty)
+            XCTAssertNil(after.speakerSuggestions)
+        }
+        XCTAssertEqual(MeetingStore.backfillVoiceprintsFromLabeledSessions(root: tmpRoot), 0)
+        XCTAssertEqual(SpeakerVoiceprintStore.load(root: tmpRoot).first?.samples.count, 4)
+    }
+
+    func testOnlyWhatTheUserSaidAboutThisSpeakerIsLearned() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        var doc = spoken(voice(0.7))
+        doc.speakers[0].isYou = true
+        doc.speakers.append(MeetingSpeaker(id: "SPEAKER_01", displayName: "Speaker 2", embedding: voice(0.1, spare: 3)))
+        doc.speakerRenames = ["SPEAKER_00": "Raj"]
+        let dir = try store(doc)
+        // Another speaker was called Raj for a moment, then marked unknown.
+        try MeetingStore.appendManifestEvent(.speakerRenamed(speakerId: "SPEAKER_01", displayName: "Raj"), in: dir)
+        XCTAssertEqual(MeetingStore.backfillVoiceprintsFromLabeledSessions(root: tmpRoot), 0)
+        try MeetingStore.appendManifestEvent(.speakerMarkedUnknown(speakerId: "SPEAKER_01"), in: dir)
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
+        XCTAssertEqual(MeetingStore.backfillVoiceprintsFromLabeledSessions(root: tmpRoot), 0)
+        // Renaming the whole profile is no statement about this speaker either.
+        MeetingStore.propagateSpeakerProfileRename(from: "Raj", to: "Raj G", root: tmpRoot)
+        XCTAssertEqual(MeetingStore.loadTranscript(in: dir)?.resolvedLabel(for: "SPEAKER_00"), "Raj G")
+        XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
+    }
+
+    // MARK: 10. Logs, broken vectors, timings
+
+    func testLogsNeverNameAnybody() throws {
+        let match = SpeakerVoiceprintStore.DetailedMatch(
+            confident: ["S0": "Raj"],
+            unsure: ["S1": .init(assumedName: "Priya", confidencePercent: 80, runnerUpName: "Bishal", runnerUpPercent: 60),
+                     "S2": .init(assumedName: "Asha", confidencePercent: 65)])
+        XCTAssertEqual(match.logSummary, "confirmed=1 likely=1 possible=1")
+        XCTAssertNil(SpeakerVoiceprintStore.DetailedMatch().logSummary)
+
+        let priya = Entry(name: "Priya", samples: [.init(label: "p", embedding: voice(0.60, spare: 2))])
+        let raj = raj()
+        for sample in [voice(0.62, spare: 2), voice(0.2)] {
+            let reason = try XCTUnwrap(SpeakerVoiceprintStore.outlierRejectionReason(sample, profile: raj, among: [raj, priya]))
+            XCTAssertFalse(reason.contains("Raj") || reason.contains("Priya"), reason)
+        }
+    }
+
+    func testAVectorWithANonFiniteValueIsNoVoiceAtAll() {
+        for bad: Float in [.nan, .infinity, -.infinity] {
+            XCTAssertEqual(SpeakerVoiceprintStore.normalize([1, bad]), [])
+            XCTAssertNil(SpeakerVoiceprintStore.unit([1, bad]))
+            XCTAssertEqual(SpeakerVoiceprintStore.cosine([1, bad], [1, 0]), -1)
+            var broken = voice(1)
+            broken[5] = bad
+            XCTAssertTrue(match(broken, [raj()], evidence()).isEmpty)
+            XCTAssertFalse(AmbientSelfPolicy.retains(broken, profile: raj(), evidence: evidence()))
+            XCTAssertTrue(SpeakerVoiceprintStore.matchDetailed(embeddings: ["S": broken], against: [raj()]).isEmpty)
+
+            // It never becomes, or wipes out, a speaker's voice in an episode.
+            let st = CrossSliceSpeakerStitcher(stableSpeakerLabels: true)
+            st.ingestSlice(sliceIndex: 0, sliceStartSeconds: 0, sliceEndSeconds: 20, overlapPrefixSeconds: 0, doc: spoken(voice(1)))
+            st.ingestSlice(sliceIndex: 1, sliceStartSeconds: 60, sliceEndSeconds: 80, overlapPrefixSeconds: 0, doc: spoken(broken),
+                           auxEmbeddings: ["SPEAKER_00": [1, bad]])
+            XCTAssertEqual(st.canonical["SPEAKER_00"]?.centroid, voice(1))
+            XCTAssertEqual(st.canonical.count, 2)
+            XCTAssertNil(st.canonical["SPEAKER_01"]?.centroid)
+            XCTAssertNil(st.canonical["SPEAKER_01"]?.auxCentroid)
+        }
+        XCTAssertEqual(SpeakerVoiceprintStore.normalize([.greatestFiniteMagnitude, .greatestFiniteMagnitude]), [])
+        // Padding after the 256 real values is still cut off first.
+        XCTAssertEqual(SpeakerVoiceprintStore.normalize([1] + [Float](repeating: 0, count: 255) + [Float](repeating: .nan, count: 256)).count, 256)
+    }
+
+    func testTheRoomsOwnDiarizationIsTimed() async {
+        let words = [MeetingWord(text: "hello", start: 0.2, end: 0.6, confidence: 1, speakerId: "YOU", channel: .mic)]
+        let matrix = SpeakerProbabilityMatrix.fromSegments([("SPEAKER_00", 0, 2)])
+        let told = await MeetingFinalizer.identifyRoomVoices(
+            words: words, mic: [Float](repeating: 0.1, count: 32_000), regions: [.init(startSeconds: 0, endSeconds: 1)],
+            micMapper: MeetingTimelineMapper(anchors: []), options: .init()
+        ) { audio, options in
+            XCTAssertEqual(audio.filter { $0 != 0 }.count, 16_000, "only what the bleed gate kept")
+            return MeetingDiarizationOutput(
+                engine: options.diarizerEngine, segments: [], matrix: matrix, speakerEmbeddings: [:], processingSeconds: 2.5)
+        }
+        XCTAssertEqual(told.seconds, 2.5)
+        XCTAssertEqual(told.words.map(\.speakerId), ["MIC_00"])
     }
 }

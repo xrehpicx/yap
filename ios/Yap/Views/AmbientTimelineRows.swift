@@ -534,6 +534,28 @@ struct AmbientRailRow: View {
     }
 }
 
+// MARK: - Gap Row
+
+/// Why nothing was recorded for a while, set into the rail where it began.
+struct AmbientRailGapRow: View {
+    let gap: YapTimelineGapSpan
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(YapEditorialFormat.railTime(gap.startDate))
+                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
+            YapTimelineGapHairlineView(gap: gap)
+                .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("ambient_gap_row")
+    }
+}
+
 private extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self

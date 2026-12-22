@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Read off the main thread by `POST /v1/media`, at the moment a photo is written.
         didSet {
             ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+            VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
             tellAgentContextOfAmbientVault()
         }
     }
@@ -282,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()
@@ -535,6 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupHooksAndPanels()
         setupUpdater()
         tellAgentContextOfAmbientVault()
+        VoiceLearningPolicy.shared.setVaultOn(config.ambientEncryptWithSecureEnclave)
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
         store?.reloadSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
@@ -4105,7 +4108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func playSound(_ cue: SoundCue) {
-        guard config.sounds else { return }
+        // Not through the speakers into a call that has the microphone (`CallAudioGuard`).
+        guard config.sounds, CallAudioGuard.allowsSoundNow() else { return }
         SoundPlayer.shared.play(cue, in: SoundPack.named(config.soundPack))
     }
 
@@ -5240,7 +5244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.ambientController.applyGeneratedTitle(
                 sessionId: doc.id, title: title, source: source, wordCount: words
             ) { updated in
-                if let updated { Log.info("ambient: \(source.rawValue) title \(doc.id) -> \"\(updated.title)\"") }
+                if let updated { Log.info("ambient: \(source.rawValue) title set for \(updated.id)") }
                 finish(updated)
             }
         }
@@ -5861,7 +5865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if added > 0 {
                 let secondPass = MeetingStore.retroactivelyMatchSavedSessions(
                     sensitivity: sensitivity, excludingSessionId: sessionId)
-                Log.info("voiceprints: harvested \(added) turn clip(s) for \(speakerName); retroactively updated \(secondPass.updatedSessions) session(s)")
+                Log.info("voiceprints: harvested \(added) turn clip(s); retroactively updated \(secondPass.updatedSessions) session(s)")
                 await MainActor.run { [weak self] in
                     self?.store?.meetingsRevision &+= 1
                     self?.store?.reloadMeetings()
@@ -6082,7 +6086,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
             if let updated = try? MeetingStore.renameTitle(id: doc.id, title: title) {
-                Log.info("meeting: auto-titled \(doc.id) -> \"\(updated.title)\"")
+                Log.info("meeting: auto-titled \(updated.id)")
                 self.store?.reloadMeetings()
                 if self.store?.selectedMeetingId == updated.id {
                     self.store?.selectMeeting(id: updated.id)
@@ -6290,7 +6294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard config.ambientExtractOpenLoops else { return }
         let openLoops = (store?.openLoops ?? AmbientOpenLoopStore.load()).filter { !$0.completed }
         guard !openLoops.isEmpty else { return }
-        OpenLoopCompletionDetector.shared.enqueue(document: doc, openLoops: openLoops) { [weak self] updated, newlySuggested in
+        OpenLoopCompletionDetector.shared.enqueue(document: doc.excludingOverlappedSpans(), openLoops: openLoops) { [weak self] updated, newlySuggested in
             guard let self else { return }
             self.store?.openLoops = updated
             self.knownOpenLoopIds = Set(updated.map(\.id))
@@ -6384,7 +6388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                         .filter { !$0.isEmpty }
                 )
-                let updated = AmbientOpenLoopStore.ingest(document: docCopy, youAliases: selfAliases)
+                let updated = AmbientOpenLoopStore.ingestCommitments(from: docCopy, youAliases: selfAliases)
                 DispatchQueue.main.async {
                     self?.openLoopsDidUpdate(updated)
                     self?.checkOpenLoopCompletions(in: docCopy)
@@ -6734,7 +6738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.nearbyAmbientQuickVoiceCheckState = .failed(problem)
             return
         }
-        let rec = Recorder()
+        let rec = Recorder(learnsVoice: false)
         rec.keepsPrepared = false
         do {
             try rec.start()
@@ -6855,7 +6859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func startVoiceSampleRecorder(for target: VoiceSampleTarget, duration: TimeInterval = 10) -> Bool {
-        let rec = Recorder()
+        let rec = Recorder(learnsVoice: false)
         rec.keepsPrepared = false
         do {
             try rec.start()

@@ -73,7 +73,7 @@ final class YapMacComputeClient: @unchecked Sendable {
     /// connection has to come up first.
     private static let warmUpTimeout: TimeInterval = 2.5
 
-    init(transport: YapSyncTransport = YapNetworkTransport()) {
+    init(transport: YapSyncTransport = YapPhoneSyncE2EETransport.standard) {
         let api = YapMacComputeAPI(transport: transport)
         self.api = api
         self.offloader = YapComputeOffloader(api: api)

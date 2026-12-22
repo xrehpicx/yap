@@ -145,7 +145,7 @@ final class PhoneSyncRemoteReachTests: XCTestCase {
     }
 
     private func pair(_ engine: PhoneSyncEngine) -> String {
-        engine.devices.pair(deviceId: "IPHONE-1", deviceName: "Raj’s iPhone", now: t0)
+        try! engine.devices.pair(deviceId: "IPHONE-1", deviceName: "Raj’s iPhone", now: t0)
     }
 
     private func ask(

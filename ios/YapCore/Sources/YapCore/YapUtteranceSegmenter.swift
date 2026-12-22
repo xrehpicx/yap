@@ -139,6 +139,22 @@ public struct YapUtteranceSegmenter: Sendable {
         Double(processedSamples) / config.sampleRate
     }
 
+    /// Where in the stream the next sample goes. Ahead of `streamTime` by what does not fill
+    /// a frame yet.
+    public var nextSampleTime: TimeInterval {
+        Double(processedSamples + partialFrame.count) / config.sampleRate
+    }
+
+    /// Seconds into the stream at which the utterance being said began. `nil` while idle,
+    /// and until there is enough speech in it to be one: a finger landing on the iPhone is
+    /// loud for a moment too.
+    public var currentUtteranceStart: TimeInterval? {
+        guard isInSpeech else { return nil }
+        let speechFrames = frameIsSpeech.reduce(0) { $0 + ($1 ? 1 : 0) }
+        guard continuesPrevious || Double(speechFrames) * config.frameDuration >= config.minSpeech else { return nil }
+        return Double(max(0, currentStartSample)) / config.sampleRate
+    }
+
     /// The level a frame has to exceed right now.
     public var currentThreshold: Float {
         max(config.speechThreshold, noiseFloor * config.noiseFloorMultiplier)

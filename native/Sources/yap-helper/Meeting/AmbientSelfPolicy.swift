@@ -62,6 +62,8 @@ struct AmbientSelfEvidence: Equatable, Sendable {
     var localSeconds: Double
     var nearFieldSeconds: Double
     var systemSeconds: Double = 0
+    /// How much of `localSeconds` was heard while nobody was at the Mac.
+    var unattendedSeconds: Double = 0
 
     static func bySpeaker(
         in segments: [MeetingSegment], log: AmbientPresenceLog?
@@ -95,7 +97,8 @@ struct AmbientSelfEvidence: Equatable, Sendable {
                 presence = .attended
             }
             return AmbientSelfEvidence(
-                presence: presence, localSeconds: t.local, nearFieldSeconds: t.near, systemSeconds: t.system)
+                presence: presence, localSeconds: t.local, nearFieldSeconds: t.near, systemSeconds: t.system,
+                unattendedSeconds: t.unattended)
         }
     }
 }
@@ -122,9 +125,9 @@ enum AmbientSelfPolicy {
     /// Nobody else is enrolled, so there is no runner-up to prove the match against.
     static let confirmCosineWithoutRival: Float = 0.72
     static let unattendedConfirmCosine: Float = 0.80
-    /// A voice already confirmed keeps the name down to here, so it doesn't flicker.
+    /// A voice confirmed with somebody at the Mac keeps the name down to here, so it doesn't flicker.
     static let retainCosine: Float = 0.60
-    /// While nobody is at the Mac, a voice joins your speaker only when it is this close to it.
+    /// Speech heard while nobody was at the Mac joins your speaker only when it is this close to it.
     static let unattendedStitchCosine: Float = 0.72
 
     /// How far individual samples may lift the score above the profile's centroid.
@@ -161,7 +164,7 @@ enum AmbientSelfPolicy {
         guard evidence.localSeconds >= minGuessSeconds, evidence.systemSeconds <= evidence.localSeconds
         else { return .none }
         if evidence.presence == .unattended {
-            return score >= unattendedConfirmCosine && evidence.nearFieldSeconds >= settledSeconds ? .confident : .none
+            return isUnmistakable(score: score, evidence: evidence) ? .confident : .none
         }
         var bar = max(sensitivity.confidentCosine, hasRival ? confirmCosine : confirmCosineWithoutRival)
         if evidence.localSeconds < settledSeconds { bar += shortSpeechPenalty }
@@ -170,13 +173,40 @@ enum AmbientSelfPolicy {
         return score >= max(sensitivity.unsureFloorCosine, guessCosine) ? .unsure : .none
     }
 
+    /// What it takes to be you while nobody is at the Mac: to get the name, to keep it, and to
+    /// join a speaker that already has it.
+    static func isUnmistakable(score: Float, evidence: AmbientSelfEvidence) -> Bool {
+        score >= unattendedConfirmCosine && evidence.nearFieldSeconds >= settledSeconds
+            && evidence.systemSeconds <= evidence.localSeconds
+    }
+
     /// Whether a voice Ambient itself called "you" earlier in the episode may keep the name.
     static func retains(
-        _ embedding: [Float], profile: SpeakerVoiceprintStore.Entry, evidence: AmbientSelfEvidence?
+        _ embedding: [Float]?, profile: SpeakerVoiceprintStore.Entry?, evidence: AmbientSelfEvidence?
     ) -> Bool {
+        guard let embedding, let profile, profile.hasVoiceprint else {
+            return evidence?.presence == .attended // Nothing left to compare.
+        }
         let unit = SpeakerVoiceprintStore.normalize(embedding)
         guard !unit.isEmpty, let evidence, evidence.systemSeconds <= evidence.localSeconds else { return false }
-        return anchoredScore(unit, profile) >= retainCosine
+        let score = anchoredScore(unit, profile)
+        return evidence.presence == .unattended
+            ? isUnmistakable(score: score, evidence: evidence) : score >= retainCosine
+    }
+
+    /// Whether another voice in the episode may be folded into the speaker called you. Speech
+    /// heard with somebody at the Mac follows the ordinary stitching rules; anything heard while
+    /// nobody was there must be you by its own evidence, not by joining a speaker that already is.
+    static func mayJoinYou(
+        voice: [Float]?, yours: [Float]?, profile: SpeakerVoiceprintStore.Entry?, evidence: AmbientSelfEvidence?
+    ) -> Bool {
+        guard let evidence else { return false }
+        guard evidence.unattendedSeconds > 0 else { return true }
+        guard let unit = SpeakerVoiceprintStore.unit(voice), let mine = SpeakerVoiceprintStore.unit(yours) else { return false }
+        let toYou = SpeakerVoiceprintStore.cosine(unit, mine)
+        guard toYou >= unattendedStitchCosine else { return false }
+        let score = profile.flatMap { $0.hasVoiceprint ? anchoredScore(unit, $0) : nil } ?? toYou
+        return isUnmistakable(score: score, evidence: evidence)
     }
 
     // MARK: Far-field speech
@@ -207,36 +237,23 @@ enum AmbientSelfPolicy {
     // MARK: The microphone is not a person
 
     /// While the Mac plays audio a slice has two channels, and in a call the microphone channel
-    /// is you. In Ambient it is whoever is in the room, so a channel alone never names you.
-    ///
-    /// Without a Voice ID there is no voice to compare. Then the only voice in the room, during
-    /// playback, with somebody at the Mac, is still taken to be you.
-    static func resolveMicChannel(
-        in doc: inout MeetingTranscriptDocument, attended: Bool, hasSelfVoiceprint: Bool
-    ) {
-        let roomIds = Set(doc.segments.lazy.filter { $0.channel == .mic && !$0.isPeerMuted }.map(\.speakerId))
-        let playback = doc.segments.contains { $0.channel == .system && !$0.isPeerMuted }
-        if !hasSelfVoiceprint, attended, playback, roomIds.count == 1, let only = roomIds.first {
-            relabel(only, as: "YOU", label: "You", isYou: true, in: &doc)
-            return
-        }
+    /// is you. In Ambient it is whoever is in the room, so a channel never names you: only Voice
+    /// ID or the user does.
+    static func resolveMicChannel(in doc: inout MeetingTranscriptDocument) {
         for id in doc.speakers.filter({ $0.isYou || $0.id == "YOU" }).map(\.id) {
-            relabel(id, as: id == "YOU" ? localMicSpeakerId : id, label: "Speaker", isYou: false, in: &doc)
+            unname(id, as: id == "YOU" ? localMicSpeakerId : id, in: &doc)
         }
-        if doc.segments.contains(where: { $0.speakerId == "YOU" }) {
-            relabel("YOU", as: localMicSpeakerId, label: "Speaker", isYou: false, in: &doc)
-        }
+        if doc.segments.contains(where: { $0.speakerId == "YOU" }) { unname("YOU", as: localMicSpeakerId, in: &doc) }
     }
 
     static let localMicSpeakerId = "MIC_00"
 
-    private static func relabel(
-        _ id: String, as newId: String, label: String, isYou: Bool, in doc: inout MeetingTranscriptDocument
-    ) {
+    private static func unname(_ id: String, as newId: String, in doc: inout MeetingTranscriptDocument) {
+        let label = "Speaker"
         for i in doc.speakers.indices where doc.speakers[i].id == id {
             doc.speakers[i].id = newId
             doc.speakers[i].displayName = label
-            doc.speakers[i].isYou = isYou
+            doc.speakers[i].isYou = false
         }
         for i in doc.segments.indices where doc.segments[i].speakerId == id && !doc.segments[i].isPeerMuted {
             doc.segments[i].speakerId = newId
@@ -250,6 +267,13 @@ enum AmbientSelfPolicy {
 final class AmbientAutoSelfLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Set<String> = []
+    private var guessStorage: Set<String> = []
+
+    /// Speakers currently shown with your name and a `?`.
+    var guesses: Set<String> {
+        get { lock.lock(); defer { lock.unlock() }; return guessStorage }
+        set { lock.lock(); guessStorage = newValue; lock.unlock() }
+    }
 
     var ids: Set<String> {
         lock.lock(); defer { lock.unlock() }

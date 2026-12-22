@@ -576,6 +576,8 @@ final class MeetingSpeakerConfidenceTests: XCTestCase {
             isAmbient: true
         )
         try MeetingStore.saveTranscript(docA, in: sA.directory)
+        // Naming a speaker always records it here; without that, Pooja could be Ambient's own match.
+        try MeetingStore.appendManifestEvent(.speakerRenamed(speakerId: "S0", displayName: "Pooja"), in: sA.directory)
 
         // Session B: unnamed Speaker 1 with a 512-d Metal-padded embedding matching Pooja.
         let sB = try MeetingStore.createSession(title: "Ambient — Unnamed", captureMode: .singleMic, languageMode: .auto, root: tmpRoot)

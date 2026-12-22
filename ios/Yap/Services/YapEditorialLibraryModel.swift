@@ -11,8 +11,8 @@ import YapCore
 final class YapEditorialLibraryModel: ObservableObject {
     /// Meetings and moments, newest first, each with the cover it shows.
     @Published private(set) var entries: [YapMeetingLibraryEntry] = []
-    /// The days of the Ambient timeline, newest first.
-    @Published private(set) var ambientDays: [YapAmbientDay] = []
+    /// The Ambient timeline, its rows ready to draw. It has no gaps under Privacy Lock.
+    @Published private(set) var ambient = YapAmbientTimelineSnapshot()
 
     private var subscriptions = Set<AnyCancellable>()
     private let covers = YapMeetingArtworkGenerator.shared
@@ -29,10 +29,6 @@ final class YapEditorialLibraryModel: ObservableObject {
 
     func entry(_ id: String) -> YapMeetingLibraryEntry? {
         entries.first { $0.id == id }
-    }
-
-    func ambientDay(_ key: String) -> YapAmbientDay? {
-        ambientDays.first { $0.key == key }
     }
 
     /// Follows the app model from now on. The values come from the publishers, not from
@@ -77,11 +73,35 @@ final class YapEditorialLibraryModel: ObservableObject {
                     sessions: sources.3,
                     recordingMeeting: recording
                 )
-                if next != self?.ambientDays {
-                    self?.ambientDays = next
-                }
+                self?.updateAmbient { $0.update(days: next) }
             }
             .store(in: &subscriptions)
+
+        app.$timelineGaps.combineLatest(privacyLock)
+            .map { YapAmbientTimeline.gapsByDay($0, isPrivacyLocked: $1) }
+            .removeDuplicates()
+            .sink { [weak self] next in self?.updateAmbient { $0.update(gaps: next) } }
+            .store(in: &subscriptions)
+    }
+
+    /// Published only when a day is different, so nothing is drawn again for the same timeline.
+    private func updateAmbient(_ change: (inout YapAmbientTimelineSnapshot) -> Set<String>) {
+        var next = ambient
+        if !change(&next).isEmpty {
+            ambient = next
+        }
+    }
+
+    /// Picks the day the Ambient tab shows. `nil` is today.
+    func selectAmbientDay(_ key: String?) {
+        guard key != ambient.selectedDay else { return }
+        ambient.select(key)
+    }
+
+    /// Searches the timeline once for each change of the words, not once for each redraw.
+    func searchAmbient(for query: String) {
+        guard query != ambient.query else { return }
+        ambient.search(for: query)
     }
 
     // MARK: - Covers
