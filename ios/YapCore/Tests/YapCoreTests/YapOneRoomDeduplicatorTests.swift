@@ -320,6 +320,106 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         XCTAssertEqual(YapOneRoomDeduplicator.linking([phone, mac]).map(\.duplicateOfTurnID), [nil, nil])
     }
 
+    /// The same decisions about other things: every word is there, only not where it was.
+    private let swapped = [
+        ("Approve the budget and reject the invoice", "Approve the invoice and reject the budget"),
+        ("Ship on Friday, not on Monday", "Ship on Monday, not on Friday"),
+        ("We should approve the marketing budget and reject the travel budget",
+         "We should approve the travel budget and reject the marketing budget"),
+        ("The budget was approved and the invoice was rejected", "The invoice was approved and the budget was rejected"),
+        ("Maya will approve it but Raj will not", "Raj will approve it but Maya will not"),
+        ("We should approve this one and reject that one", "We should approve that one and reject this one"),
+        ("Invite Maya to the review but never Raj", "Invite Raj to the review but never Maya"),
+        ("Turn the lights on and the heating off", "Turn the heating on and the lights off"),
+        ("Undo the header change and do the footer change", "Undo the footer change and do the header change")
+    ]
+
+    func testDecisionsWithTheirObjectsSwappedAreNotCollapsed() {
+        assertBothStay(swapped)
+        // One device also missed a word, and the same things are mentioned elsewhere.
+        assertBothStay([
+            ("Approve budget and reject the invoice",
+             "Yesterday the budget and the invoice came up with Raj. Approve the invoice and reject the budget"),
+            ("Approve the budget and the invoice",
+             "Approve the invoice and reject the budget. Then we talk about the invoice and the budget on Monday."),
+            ("Arm the garage and the front door", "Arm the front door and disarm the garage")
+        ])
+        // In the middle of a longer turn.
+        assertBothStay(swapped.map { one, other in
+            ("Okay so this is what we said yesterday. \(one). Then Priya writes it all down.",
+             "Okay so this is what we said yesterday. \(other). Then Priya writes it all down.")
+        })
+    }
+
+    func testDecisionsAboutDifferentThingsAreNotCollapsed() {
+        assertBothStay([
+            ("We should approve the budget today", "We should approve the invoice today"),
+            ("The budget was approved this morning", "The invoice was approved this morning"),
+            ("We should approve the budget today", "We should discuss the budget today"),
+            ("Do not ship the keyboard on Friday", "Do not ship the keyboard on Monday"),
+            ("Do not ship the keyboard on Sunday", "Do not ship the keyboard on Monday"),
+            ("We should pay them 1500 dollars today", "We should pay them 1600 dollars today")
+        ])
+    }
+
+    func testAnEarlierLinkBetweenSwappedDecisionsIsTakenOff() {
+        for (one, other) in swapped {
+            let mac = turn(other, at: 0, mac: true)
+            let phone = turn(one, at: 0, copyOf: mac.id)
+            XCTAssertEqual(YapOneRoomDeduplicator.linking([phone, mac]).map(\.duplicateOfTurnID), [nil, nil], one)
+        }
+    }
+
+    /// One device misheard, missed or wrote differently a word a decision is about.
+    func testAMisheardObjectStillCollapses() {
+        let pairs = [
+            ("we should approve the budged and reject the invoice", "We should approve the budget and reject the invoice."),
+            ("approve budget and reject the invoice today", "Approve the budget and reject the invoice today."),
+            ("we should approve the new budget and not the invoice", "We should approve the budget and not the invoice."),
+            ("ship it on fry day not on monday", "Ship it on Friday, not on Monday."),
+            ("don't pay prea for the second invoice", "Don't pay Priya for the second invoice."),
+            ("we should not order two keyboards today", "We should not order 2 keyboards today."),
+            ("i am not going to approve the budget today", "I'm not going to approve the budget today."),
+            ("it is not okay to delete the old invoice", "It's not ok to delete the old invoice.")
+        ]
+        for (phone, mac) in pairs {
+            XCTAssertEqual(shown([turn(phone, at: 0), turn(mac, at: 0.5, mac: true)]).count, 1, phone)
+        }
+        // Part of a longer turn, misheard at either end of it.
+        let whole = turn(
+            "Raj asked about it again. We should approve the budget and reject the invoice. Then Maya will book the room.",
+            at: 0, mac: true
+        )
+        for part in ["he should approve the budget and reject the invoice", "we should approve the budget and reject the in voice"] {
+            let linked = YapOneRoomDeduplicator.linking([whole, turn(part, at: 2)])
+            XCTAssertEqual(linked.last?.duplicateOfTurnID, whole.id, part)
+        }
+    }
+
+    func testShortWordsAndTheirOppositesAreNotCollapsed() {
+        assertBothStay([("The pilot is fit for duty today", "The pilot is unfit for duty today")])
+        let opposites = [
+            ("fit", "unfit"), ("arm", "disarm"), ("apt", "inapt"), ("own", "disown"), ("use", "unuse"), ("use", "disuse"),
+            ("bar", "unbar"), ("tie", "untie"), ("cut", "uncut"), ("wed", "unwed"), ("set", "unset"), ("zip", "unzip"),
+            ("cap", "uncap"), ("box", "unbox"), ("do", "undo"), ("did", "undid"), ("ban", "unban"), ("pin", "unpin"),
+            ("legal", "illegal"), ("relevant", "irrelevant"), ("refundable", "non-refundable")
+        ]
+        assertBothStay(opposites.map {
+            ("The team said \($0.0) the keyboard order for Maya today", "The team said \($0.1) the keyboard order for Maya today")
+        })
+    }
+
+    /// "union" is not the opposite of "ion", nor "unit" of "it".
+    func testWordsThatOnlyLookLikeOppositesStillCollapse() {
+        for (one, other) in [("ion", "union"), ("it", "unit"), ("ear", "disappear"), ("to", "into"), ("put", "input"), ("der", "under"), ("til", "until"),
+                             ("voice", "invoice"), ("side", "inside"), ("port", "import"), ("play", "display")] {
+            let mac = "The team said \(one) the keyboard order for Maya today."
+            XCTAssertEqual(shown([
+                turn("the team said \(other) the keyboard order for maya today", at: 0), turn(mac, at: 0, mac: true)
+            ]), [mac], other)
+        }
+    }
+
     func testTheSameSentenceMuchLaterIsNotACopy() {
         let text = "Please send me the quarterly report."
         // Six words take 2.4 seconds to say, and 3.5 more are tolerated.
@@ -511,12 +611,78 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
             XCTAssertEqual(untouched, opposed)
         }
 
+        // The same decisions, each about something else, and told apart by nothing but that.
+        let decisions: [(String, (Int) -> String)] = [
+            ("numbers", { "We should not approve the proposal number \($0) before lunch." }),
+            ("swapped", {
+                "Approve the \(["budget", "invoice"][$0 % 2]) and reject the \(["invoice", "budget"][$0 % 2]) with everybody before lunch."
+            })
+        ]
+        for (name, sentence) in decisions {
+            let opposed = (0..<500).map { turn(sentence($0), at: 0, mac: $0 % 2 == 0) }
+            let (untouched, seconds) = timedLinking(opposed)
+            XCTAssertLessThan(seconds, 10, "\(name): processor time, about 0.07 when optimised")
+            XCTAssertEqual(untouched, opposed, name)
+        }
+
         // And turns that only share their small words are left alone.
         let apart = (0..<250).flatMap { index in
             [turn("I think that we should have the alpha\(index) for you", at: 0),
              turn("I think that we should have the omega\(index) for you", at: 0, mac: true)]
         }
         XCTAssertEqual(YapOneRoomDeduplicator.linking(apart), apart)
+    }
+
+    /// The most memory this process has ever held.
+    private func peakMemory() -> Int64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        XCTAssertEqual(result, KERN_SUCCESS)
+        return info.ledger_phys_footprint_peak
+    }
+
+    /// Two turns with nothing to trim at either end, and with as many negations.
+    private func longTurns(ofWords count: Int) -> (phone: String, mac: String) {
+        let words = (0..<(count - 2)).map { "word\($0 % 700)" }
+        return ((["alpha", "not"] + words).joined(separator: " "), (["not"] + words.reversed() + ["omega"]).joined(separator: " "))
+    }
+
+    /// Lining up every word of one with every word of the other would take 800 MB.
+    func testTwoVeryLongTurnsTakeNoTimeOrMemory() {
+        let (one, other) = longTurns(ofWords: 10_000)
+        for text in [other, one] {
+            let mac = turn(text, at: 0, mac: true)
+            let turns = [turn(one, at: 0), mac]
+            let before = peakMemory()
+            let (linked, seconds) = timedLinking(turns)
+            XCTAssertLessThan(peakMemory() - before, 20_000_000, "bytes")
+            XCTAssertLessThan(seconds, 0.01, "processor time")
+            XCTAssertEqual(linked, turns, "shown twice")
+            // Nor is a link made earlier trusted.
+            XCTAssertEqual(YapOneRoomDeduplicator.linking([turn(one, at: 0, copyOf: mac.id), mac]).map(\.duplicateOfTurnID), [nil, nil])
+        }
+    }
+
+    /// Short enough to be read, and too long to be lined up word for word.
+    func testLongTurnsThatCannotBeToldApartAreShownTwice() {
+        let (one, other) = longTurns(ofWords: 1_500)
+        let turns = [turn(one, at: 0), turn(other, at: 0, mac: true)]
+        let before = peakMemory()
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns)
+        XCTAssertLessThan(peakMemory() - before, 20_000_000, "bytes")
+
+        // Long is no reason to miss a plain copy, or one with a misheard word in it.
+        let mac = turn(one + ".", at: 0, mac: true)
+        var misheard = one
+        misheard.replaceSubrange(misheard.range(of: "word650")!, with: "work")
+        for copy in [one, misheard] {
+            XCTAssertEqual(YapOneRoomDeduplicator.linking([turn(copy, at: 0), mac]).first?.duplicateOfTurnID, mac.id)
+        }
     }
 
     /// The search finds exactly what looking at every turn would, long turns included.
