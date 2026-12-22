@@ -130,6 +130,8 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let queue = DispatchQueue(label: "yap.bench-vocabulary", qos: .utility)
     private var saved = Saved()
+    /// Whether `saved` has what the file held. Not so after a start while locked.
+    private var loaded = false
     /// Changes in `saved` that are not in the file yet.
     private var pending: [(id: Int, change: Change)] = []
     private var lastID = 0
@@ -139,7 +141,8 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     private var forgetTries = 0
 
     /// `url: nil` keeps everything in memory, as does a path that must not be opened. `isLocked`
-    /// is asked from any thread, before anything is looked at and again before it is kept.
+    /// is asked from any thread, before anything is looked at, the file included, and again before
+    /// it is kept. After a locked start the file is read on the first use that finds it unlocked.
     init(
         url: URL? = BenchVocabularyEngine.fileURL, isLocked: @escaping @Sendable () -> Bool = { false },
         now: @escaping @Sendable () -> Date = { Date() }, lockPatience: TimeInterval = 10
@@ -148,16 +151,14 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         self.lockPatience = lockPatience
         self.isLocked = isLocked
         self.now = now
-        if let file, let folder = NoFollowFile.openFolder(file.folder) {
-            defer { close(folder) }
-            // No lock: the file is only ever replaced whole.
-            if case .saved(let found) = Self.load(file.name, in: folder) { saved = found }
-        }
         expire()
     }
 
-    /// Words that have earned their place.
-    var keptTerms: [String] { lock.withLock { saved.terms.filter(Self.isKept).map(\.text) } }
+    /// Words that have earned their place. None while locked.
+    var keptTerms: [String] {
+        expire()
+        return lock.withLock { isLocked() ? [] : saved.terms.filter(Self.isKept).map(\.text) }
+    }
 
     private static func isKept(_ term: Term) -> Bool { term.confirmed || term.uses >= usesToKeep }
 
@@ -197,7 +198,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         let said = Set(Self.tokens(in: text))
         let date = now()
         lock.withLock {
-            guard !isLocked() else { return }
+            guard isUnlockedAndLoaded() else { return }
             var seen: Set<String> = []
             let used = (saved.terms.map(\.text) + onBench).filter { said.contains($0) && seen.insert($0.lowercased()).inserted }
             if !used.isEmpty { record(.used(used, date)) }
@@ -213,7 +214,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         let wrongKey = wrong.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let date = now()
         lock.withLock {
-            guard !isLocked() else { return }
+            guard isUnlockedAndLoaded() else { return }
             let bench = Set((saved.terms.map(\.text) + onBench).map { $0.lowercased() })
             guard !wrongKey.isEmpty, bench.contains(wrongKey) || bench.contains(right.lowercased()) else { return }
             onBench.removeAll { [wrongKey, right.lowercased()].contains($0.lowercased()) }
@@ -246,13 +247,34 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         guard !isLocked() else { return }
         let cutoff = now().addingTimeInterval(-Self.lifetime)
         let changed: Bool = lock.withLock {
-            guard !isLocked(),
+            guard isUnlockedAndLoaded(),
                   saved.terms.contains(where: { $0.lastUsed < cutoff }) || saved.rejected.values.contains(where: { $0 < cutoff })
             else { return false }
             record(.expired(cutoff))
             return true
         }
         if changed { flushSoon() }
+    }
+
+    /// False while locked, and then the file is not touched. Otherwise `saved` has what the file
+    /// held, if it could be read. Call with `lock` held.
+    private func isUnlockedAndLoaded() -> Bool {
+        guard !isLocked() else { return false }
+        guard !loaded, let file, let folder = NoFollowFile.openFolder(file.folder) else { return true }
+        defer { close(folder) }
+        // No file lock: the file is only ever replaced whole.
+        let found = Self.load(file.name, in: folder)
+        // Privacy came on during the read, so what was read is dropped.
+        guard !isLocked() else { return false }
+        switch found {
+        case .failed: return true
+        case .unusable: break
+        case .saved(var current):
+            for item in pending { Self.apply(item.change, to: &current) }
+            saved = current
+        }
+        loaded = true
+        return true
     }
 
     /// Call with `lock` held.
@@ -365,6 +387,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         lock.withLock {
             pending.removeAll { $0.id <= lastID }
             saved = current
+            loaded = true
             // What came in while the file was being written, a reset included.
             for item in pending { Self.apply(item.change, to: &saved) }
         }

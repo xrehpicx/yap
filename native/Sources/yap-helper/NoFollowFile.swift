@@ -16,7 +16,7 @@ enum NoFollowFile {
     private static let slash = UInt8(ascii: "/")
 
     /// The path to open, or nil for one that must not be: relative, with a NUL that would cut it
-    /// short, or with a `..` anywhere. Nothing is resolved first, since that would hide the `..`.
+    /// short, or with a `..` anywhere, plain or under accents. Nothing is resolved first, since that would hide the `..`.
     ///
     /// Judged by its bytes, as the kernel will. To Swift a slash and a combining mark after it
     /// are one character that is not a slash, and `..` next to one would go unseen.
@@ -70,8 +70,24 @@ enum NoFollowFile {
         Character(UnicodeScalar(byte)).hexDigitValue.map(UInt8.init)
     }
 
+    /// A `..` between slashes, or one that only looks like something else: dots with accents or
+    /// invisible characters on them. The kernel takes those for a name, but nobody names a folder
+    /// so, and code that compares by character, or drops the marks, would see the dots.
     private static func hasParentPart(_ bytes: some Collection<UInt8>) -> Bool {
-        bytes.split(separator: slash).contains { $0.elementsEqual("..".utf8) }
+        bytes.split(separator: slash).contains { part in
+            if part.elementsEqual("..".utf8) { return true }
+            guard part.contains(where: { $0 >= 0x80 }) else { return false }
+            let bare = String(decoding: part, as: UTF8.self).unicodeScalars.filter { !isMark($0) }
+            return bare.elementsEqual("..".unicodeScalars) || bare.elementsEqual(".".unicodeScalars)
+        }
+    }
+
+    /// Drawn on or joined to the character before it, or not drawn at all.
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark, .format: true
+        default: scalar.properties.isGraphemeExtend || scalar.properties.isEmojiModifier || scalar.properties.isDefaultIgnorableCodePoint
+        }
     }
 
     /// The canonical folder and the name in it. Nil for a path that must not be opened.

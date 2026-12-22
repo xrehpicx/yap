@@ -177,6 +177,78 @@ final class BenchVocabularyEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    /// When the file was last read, which reading it changes and looking at it does not.
+    private func lastRead(_ url: URL) -> Int {
+        var info = stat()
+        XCTAssertEqual(lstat(url.path, &info), 0)
+        return info.st_atimespec.tv_sec
+    }
+    private func setLastRead(_ url: URL, to seconds: Int) {
+        // Changed after it was read, or APFS would not note the next read.
+        var times = [timeval(tv_sec: seconds, tv_usec: 0), timeval(tv_sec: seconds + 86_400, tv_usec: 0)]
+        XCTAssertEqual(utimes(url.path, &times), 0)
+    }
+
+    func testALockedEngineNeitherReadsItsFileNorShowsWhatIsInIt() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        try json("Supabase").write(to: url)
+        let longAgo = 978_307_200
+        setLastRead(url, to: longAgo)
+
+        XCTAssertTrue(BenchVocabularyEngine(url: url, isLocked: { true }).keptTerms.isEmpty)
+        XCTAssertEqual(lastRead(url), longAgo, "not even opened")
+
+        world.locked = true
+        let engine = engine(url)
+        XCTAssertEqual(engine.prime(BenchContext(selection: "Kubernetes")), [])
+        engine.noteDelivered("Supabase")
+        engine.noteCorrection(wrong: "Supabase", right: "SupaBase")
+        engine.waitUntilIdle()
+        XCTAssertEqual(engine.keptTerms, [])
+        XCTAssertEqual(lastRead(url), longAgo)
+
+        world.locked = false
+        XCTAssertEqual(engine.prime(BenchContext()), ["Supabase"], "read once it may be")
+        XCTAssertNotEqual(lastRead(url), longAgo)
+        world.locked = true
+        XCTAssertEqual(engine.keptTerms, [], "known, but not shown")
+        world.locked = false
+        XCTAssertEqual(engine.keptTerms, ["Supabase"])
+    }
+
+    func testPrivacyComingOnWhileTheFileIsReadKeepsNothingOfIt() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        try json("Supabase").write(to: url)
+        for looks in 0..<5 {
+            world.looksBeforeLocking = looks
+            let engine = engine(url)
+            world.looksBeforeLocking = 0
+            XCTAssertEqual(engine.keptTerms, [], "\(looks)")
+            world.looksBeforeLocking = nil
+            XCTAssertEqual(engine.keptTerms, ["Supabase"], "\(looks)")
+        }
+    }
+
+    func testWhatIsLearnedOrForgottenAfterALockedStartJoinsTheFile() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        try json("Supabase").write(to: url)
+        world.locked = true
+        let (learner, forgetter) = (engine(url), engine(url))
+        world.locked = false
+        // Its first look at the file is while something is being learned.
+        learner.noteCorrection(wrong: "Supabase", right: "SupaBase")
+        XCTAssertEqual(learner.keptTerms, ["SupaBase"])
+        learner.waitUntilIdle()
+        XCTAssertEqual(engine(url).keptTerms, ["SupaBase"])
+
+        world.locked = true
+        forgetter.reset()
+        forgetter.waitUntilIdle()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        world.locked = false
+        XCTAssertEqual(forgetter.keptTerms, [])
+    }
+
     // MARK: - The file
 
     private func json(_ word: String) -> Data {
@@ -320,7 +392,7 @@ final class BenchVocabularyEngineTests: XCTestCase {
         for (path, expected) in [
             ("/var", "/private/var"), ("/var/x", "/private/var/x"), ("/tmp/x", "/private/tmp/x"), ("/varfoo/x", "/varfoo/x"),
             ("/tmpfoo", "/tmpfoo"), ("/a/var/x", "/a/var/x"), ("/private/var/x", "/private/var/x"), ("/a/...", "/a/..."),
-            ("/a/..b/c..", "/a/..b/c.."), ("/a/..\u{301}/b", "/a/..\u{301}/b"),
+            ("/a/..b/c..", "/a/..b/c.."),
         ] {
             XCTAssertEqual(NoFollowFile.canonicalPath(path).map { Array($0.utf8) }, Array(expected.utf8), path)
         }
@@ -351,10 +423,30 @@ final class BenchVocabularyEngineTests: XCTestCase {
             (URL(string: "file:///tmp/%2500foo"), "/private/tmp/%00foo"), (URL(fileURLWithPath: "/a/%00foo"), "/a/%00foo"),
             (URL(string: "file:///a/x%252F..%252Fy"), "/a/x%2F..%2Fy"), (URL(string: "file:///a/my%20caf%C3%A9.swift"), "/a/my café.swift"),
             (URL(string: "file:///a/b%3Fc%23d"), "/a/b?c#d"), (URL(string: "file:///a/..b/c.."), "/a/..b/c.."),
-            (URL(string: "x.swift", relativeTo: base), "/a/b/x.swift"), (URL(fileURLWithPath: "/a/..\u{301}/b"), "/a/..\u{301}/b"),
+            (URL(string: "x.swift", relativeTo: base), "/a/b/x.swift"),
         ] {
             XCTAssertEqual(NoFollowFile.canonicalPath(try XCTUnwrap(url)).map { Array($0.utf8) }, Array(expected.utf8), expected)
         }
+    }
+
+    func testDotsDressedUpWithMarksAreStillDots() throws {
+        XCTAssertNil(NoFollowFile.canonicalPath(URL(string: "file:///tmp/%CC%81../x")!))
+        // One of each kind that Swift draws together with the character before it, a slash included,
+        // and a zero-width space, which is as invisible.
+        for mark in ["\u{301}", "\u{903}", "\u{20DD}", "\u{FE0F}", "\u{200D}", "\u{200C}", "\u{200B}", "\u{1F3FD}"] {
+            for part in ["\(mark)..", ".\(mark).", "..\(mark)", "\(mark).\(mark).\(mark)", "\(mark).", ".\(mark)"] {
+                for path in ["/tmp/\(part)/x", "/tmp/\(part)", "/\(part)/x"] {
+                    let escaped = path.utf8.map { $0 < 0x80 ? String(UnicodeScalar($0)) : String(format: "%%%02X", $0) }.joined()
+                    XCTAssertNil(NoFollowFile.canonicalPath(path), escaped)
+                    XCTAssertNil(NoFollowFile.canonicalPath(try XCTUnwrap(URL(string: "file://" + escaped))), escaped)
+                }
+                XCTAssertNil(NoFollowFile.openFolder(folder.path + "/" + part, create: true))
+            }
+            for path in ["/a/\(mark)x", "/a/x\(mark)..", "/a/...\(mark)", "/a/.x\(mark)/b"] {
+                XCTAssertEqual(NoFollowFile.canonicalPath(path).map { Array($0.utf8) }, Array(path.utf8), path.debugDescription)
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
     }
 
     func testABranchIsNotReadForADocumentURLThatHidesItsPath() throws {
