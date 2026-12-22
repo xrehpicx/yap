@@ -61,12 +61,13 @@ public enum YapPrivacyScrubber {
         guard source.length <= maximumUTF16Length else {
             return [Finding(kind: .uncheckedText, range: NSRange(location: 0, length: source.length))]
         }
+        let visible = VisibleText(text)
         var claimed: [NSRange] = []
         var found: [Finding] = []
         // In the order of `Kind`. A stretch that is two things at once goes to the first, and
         // what it leaves over still goes to the second.
         for kind in Kind.allCases where kinds.contains(kind) {
-            for range in YapTextSpans.merged(ranges(of: kind, in: source)) {
+            for range in YapTextSpans.merged(ranges(of: kind, in: source) + (visible?.ranges { ranges(of: kind, in: $0) } ?? [])) {
                 var left = remainder(of: range, without: claimed)
                 // What is left of `api_key=…` without the key is not a password.
                 if kind == .password, left != [range] { left.removeAll { !looksGenerated(source.substring(with: $0)) } }
@@ -88,6 +89,44 @@ public enum YapPrivacyScrubber {
         let result = NSMutableString(string: text)
         for finding in found.reversed() { result.replaceCharacters(in: finding.range, with: finding.kind.placeholder) }
         return result as String
+    }
+
+    /// A text without the characters in it that nobody sees. `sk-ab` with a control character in
+    /// the middle is still that key. Nil when there are none.
+    private struct VisibleText {
+        private let text: NSString
+        /// Where each UTF-16 unit of `text` was before.
+        private let places: [Int]
+
+        init?(_ original: String) {
+            guard original.unicodeScalars.contains(where: Self.isInvisible) else { return nil }
+            var units: [unichar] = []
+            var places: [Int] = []
+            var place = 0
+            for scalar in original.unicodeScalars {
+                for unit in scalar.utf16 {
+                    if !Self.isInvisible(scalar) { units.append(unit); places.append(place) }
+                    place += 1
+                }
+            }
+            text = String(decoding: units, as: UTF16.self) as NSString
+            self.places = places
+        }
+
+        /// Tabs and line breaks are seen. Every other control character is not.
+        private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+            if scalar == "\t" || scalar == "\n" || scalar == "\r" { return false }
+            let category = scalar.properties.generalCategory
+            return category == .control || category == .format || scalar.properties.isDefaultIgnorableCodePoint
+        }
+
+        /// What `find` finds in it, as ranges of the original.
+        func ranges(_ find: (NSString) -> [NSRange]) -> [NSRange] {
+            find(text).filter { $0.length > 0 }.map { range in
+                let start = places[range.location]
+                return NSRange(location: start, length: places[NSMaxRange(range) - 1] + 1 - start)
+            }
+        }
     }
 
     private static func remainder(of range: NSRange, without claimed: [NSRange]) -> [NSRange] {
@@ -144,32 +183,51 @@ public enum YapPrivacyScrubber {
         return blocks
     }
 
+    /// Control characters, and others that draw nothing themselves. They may have been put
+    /// between the letters of a label, or between a label and what it labels.
+    private static let unseen = #"\p{Cc}\p{Cf}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{3164}\x{FE00}-\x{FE0F}\x{FFA0}"#
+    /// These two take what they can and give nothing back, so the time taken stays in step with
+    /// the text.
+    private static let filler = "[" + unseen + "]*+"
+    private static let blank = #"[\s"# + unseen + "]"
+
+    /// Some of what is unseen counts as a letter.
+    private static let wordStart = "(?:(?<=[" + unseen + #"])|(?<![\p{L}\p{N}]))"#
+
+    /// Any of `words`, also with something unseen between two letters.
+    private static func label(_ words: String) -> String {
+        "(?:" + words.split(separator: "|").map { $0.map(String.init).joined(separator: filler) }.joined(separator: "|") + ")"
+    }
+
     private static let credentials = [
         // However short it is. Only what the word is followed by in ordinary writing is let go.
-        YapTrustPattern(#"(?<![\p{L}\p{N}])bearer[\s\p{Cf}]++(?!(?:of|bonds?|shares?|certificates?|instruments?|cheques?|checks?|tokens?|auth|authentication|authorization|scheme|is|was|has|had|and|or|who|that|which|may|must|can|will|in|on|to|for|with)(?![\p{L}\p{N}_\-]))[A-Za-z0-9._~+/=\-]+"#, ignoringCase: true),
+        YapTrustPattern(wordStart + label("bearer") + blank + #"++(?!(?:of|bonds?|shares?|certificates?|instruments?|cheques?|checks?|tokens?|auth|authentication|authorization|scheme|is|was|has|had|and|or|who|that|which|may|must|can|will|in|on|to|for|with)(?![\p{L}\p{N}_\-]))[A-Za-z0-9._~+/=\-]+"#, ignoringCase: true),
         YapTrustPattern(#"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}(?:\.[A-Za-z0-9_\-]*)?"#),
         YapTrustPattern(#"(?<![A-Za-z0-9_\-])(?:sk-|sk_|pk_|rk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abeoprs]-|hf_|npm_|AIza|ya29\.|whsec_)[A-Za-z0-9_\-]{12,}"#),
         YapTrustPattern(#"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"#),
         YapTrustPattern(#"(?<![A-Za-z0-9\-])[A-Fa-f0-9]{32,}(?![A-Za-z0-9\-])"#)
     ]
-    /// Between a label and what it labels: any amount of space or empty lines. Everything here
-    /// takes what it can and gives nothing back, so the time taken stays in step with the text.
-    private static let separator = #"["'”’]?[\s\p{Cf}]*+(?>:=|=>|[=:：＝])[\s\p{Cf}]*+"#
+    /// Between a label and what it labels: any amount of space or empty lines.
+    private static let separator = filler + #"["'”’]?"# + blank + "*+(?>:=|=>|[=:：＝])" + blank + "*+"
+    /// `the key is`, with anything between the words.
+    private static let says = blank + "++" + label("is") + #"[\s:"# + unseen + "]++"
     /// What `scrub` itself has put there is not a secret any more.
-    private static let labelled = #"["'“‘]?+[\s\p{Cf}]*+(?!\[(?:key|password|code|private)\])"#
+    private static let labelled = #"["'“‘]?+"# + blank + #"*+(?!\[(?:key|password|code|private)\])"#
     /// Group 1 is the secret. With a label like `api_key=` whatever follows is one.
     private static let namedCredentials = [
         YapTrustPattern(
-            #"(?:api|access|secret|private|auth|client|refresh|signing|encryption|consumer|webhook|bearer)[ _\-]?(?:key|token|secret)[_\-]?\d{0,3}"#
+            label("api|access|secret|private|auth|client|refresh|signing|encryption|consumer|webhook|bearer")
+                + filler + #"[ _\-]?"# + filler + label("key|token|secret") + filler + #"[_\-]?\d{0,3}"#
                 + separator + labelled + #"([^\s"',;]+)"#, ignoringCase: true),
         YapTrustPattern(
-            #"(?<![\p{L}\p{N}])(?:proxy-)?authorization"# + separator
-                + #"["'“‘]?(?:(?:bearer|basic|digest|token|negotiate|apikey)[\s\p{Cf}]++)?+"# + labelled + #"([^\s"',;]+)"#,
+            wordStart + "(?:proxy-)?" + label("authorization") + separator + #"["'“‘]?(?:"#
+                + label("bearer|basic|digest|token|negotiate|apikey") + blank + "++)?+" + labelled + #"([^\s"',;]+)"#,
             ignoringCase: true),
-        YapTrustPattern(#"(?:token|secret)"# + separator + labelled + #"([^\s"',;]{4,})"#, ignoringCase: true),
-        YapTrustPattern(#"(?<=[A-Za-z0-9]_)key"# + separator + labelled + #"([^\s"',;]{8,})"#, ignoringCase: true),
+        YapTrustPattern(label("token|secret") + separator + labelled + #"([^\s"',;]{4,})"#, ignoringCase: true),
         YapTrustPattern(
-            #"(?:key|token|secret)(?:"# + separator + #"|[\s\p{Cf}]++is[\s\p{Cf}:]++)"# + labelled
+            #"(?<=[A-Za-z0-9]_)"# + filler + label("key") + separator + labelled + #"([^\s"',;]{8,})"#, ignoringCase: true),
+        YapTrustPattern(
+            label("key|token|secret") + "(?:" + separator + "|" + says + ")" + labelled
                 + #"((?=[^\s]{0,200}\d)[^\s"',;]{8,})"#, ignoringCase: true)
     ]
 
@@ -221,8 +279,10 @@ public enum YapPrivacyScrubber {
     }
 
     private static func isSpacer(_ scalar: Unicode.Scalar) -> Bool {
-        if scalar.properties.isWhitespace || scalar.properties.generalCategory == .format { return true }
-        return scalar.properties.generalCategory == .dashPunctuation || scalar == "−"
+        switch scalar.properties.generalCategory {
+        case .format, .control, .dashPunctuation: return true
+        default: return scalar.properties.isWhitespace || scalar.properties.isDefaultIgnorableCodePoint || scalar == "−"
+        }
     }
 
     private static func passesCardCheck(_ digits: [Int]) -> Bool {
@@ -235,15 +295,22 @@ public enum YapPrivacyScrubber {
         return sum % 10 == 0
     }
 
-    private static let spacer = #"[\s\p{Cf}\p{Pd}]*+"#
+    private static let spacer = #"[\s\p{Pd}"# + unseen + "]*+"
     /// What makes the digits next to it a code. Not a zip code, an area code or an error code.
-    private static let codeCue =
-        #"\b(?:(?:verification|security|confirmation|login|log[\s\-]?in|sign[\s\-]?in|access|auth(?:entication|orization)?|one[\s\-]?time|two[\s\-]?factor|2fa|mfa|sms|bank)[\s\p{Cf}]{1,40}(?:code|pin|password|passcode|number)|otp|passcode|pin(?:[\s]{1,10}(?:code|number))?|2fa|(?<!zip[ \-])(?<!area[ \-])(?<!error[ \-])(?<!status[ \-])(?<!exit[ \-])(?<!postal[ \-])(?<!country[ \-])(?<!dress[ \-])code)\b"#
+    private static let codeCue: String = {
+        let first = label("verification|security|confirmation|login|access|auth|authentication|authorization|2fa|mfa|sms|bank")
+        let other = #"log[\s\-]?in|sign[\s\-]?in|one[\s\-]?time|two[\s\-]?factor"#
+        let notOther = #"(?<!zip[ \-])(?<!area[ \-])(?<!error[ \-])(?<!status[ \-])(?<!exit[ \-])(?<!postal[ \-])(?<!country[ \-])(?<!dress[ \-])"#
+        return #"\b(?:(?:"# + first + "|" + other + ")" + blank + "++" + label("code|pin|password|passcode|number") + "|"
+            + label("otp|passcode|2fa") + "|" + label("pin") + "(?:" + blank + "++" + label("code|number") + ")?|"
+            + notOther + label("code") + #")\b"#
+    }()
     private static let codeAfterCue = YapTrustPattern(
         "(?i:" + codeCue + ")" + #"[^\d]{0,60}?(\d(?:"# + spacer + #"\d){3,7}(?!\d)|(?<![A-Z0-9])(?=[A-Z]{0,7}\d)(?=\d{0,7}[A-Z])[A-Z0-9]{5,8}(?![A-Za-z0-9]))"#,
         ignoringCase: false) // A code with letters in it is in capitals.
     private static let codeBeforeCue = YapTrustPattern(
-        #"(?<!\d)(\d(?:"# + spacer + #"\d){3,7})[\s\p{Cf}]{1,40}(?:is|as)[\s\p{Cf}]{1,40}(?:(?:your|the|my)[\s\p{Cf}]{1,40})?(?:[\p{L}\-]{1,20}[\s\p{Cf}]{1,40}){0,3}(?:code|otp|pin|passcode)\b"#,
+        #"(?<!\d)(\d(?:"# + spacer + #"\d){3,7})"# + blank + "++" + label("is|as") + blank + "++(?:" + label("your|the|my") + blank
+            + #"++)?(?:[\p{L}\-]{1,20}"# + blank + "++){0,3}" + label("code|otp|pin|passcode") + #"\b"#,
         ignoringCase: true)
     private static let governmentNumber = YapTrustPattern(#"(?<![\d\-])\d{3}([ \-])\d{2}\1\d{4}(?![\d\-])"#)
     private static let phone = YapTrustPattern(
@@ -257,15 +324,15 @@ public enum YapPrivacyScrubber {
     private static let placeholders = YapTrustPattern(#"\[(?:key|card|code|number|password|private)\]"#)
     /// Group 1 is the password. `DB_PASSWORD=` and `password_2:` are labels as well.
     private static let namedPasswords: [YapTrustPattern] = {
-        let label = #"(?:password|passwd|pwd|passphrase|(?<=[_\-])pass)(?:[_\-][A-Za-z0-9]{1,20}|\d{1,4})?"#
+        let name = "(?:" + label("password|passwd|pwd|passphrase") + #"|(?<=[_\-])"# + filler + label("pass") + ")(?:" + filler
+            + #"(?:[_\-][A-Za-z0-9]{1,20}|\d{1,4}))?"#
         return [
-            YapTrustPattern(#"passphrase"# + separator + labelled + #"([^\r\n"']+)"#, ignoringCase: true),
-            YapTrustPattern(label + separator + #""(?!\[(?:key|password)\]")([^"\r\n]{1,200})""#, ignoringCase: true),
-            YapTrustPattern(label + separator + labelled + #"([^\s"']+)"#, ignoringCase: true),
+            YapTrustPattern(label("passphrase") + separator + labelled + #"([^\r\n"']+)"#, ignoringCase: true),
+            YapTrustPattern(name + separator + #""(?!\[(?:key|password)\]")([^"\r\n]{1,200})""#, ignoringCase: true),
+            YapTrustPattern(name + separator + labelled + #"([^\s"']+)"#, ignoringCase: true),
             // `the password is wrong` says nothing about it.
             YapTrustPattern(
-                label + #"["']?[\s\p{Cf}]++is[\s\p{Cf}:]++["'“‘]?((?=[^\s]{0,100}[\d!@#$%^&*])[^\s"']{4,})"#,
-                ignoringCase: true)
+                name + #"["']?"# + says + #"["'“‘]?((?=[^\s]{0,100}[\d!@#$%^&*])[^\s"']{4,})"#, ignoringCase: true)
         ]
     }()
 
@@ -296,7 +363,8 @@ public enum YapPrivacyScrubber {
             case "A"..."Z": return .upper
             case "0"..."9": return .digit
             case "-", "_", ".", "/", ":", ",", "'", "’", "(", ")", "–", "—": return .connector
-            default: return scalar.isASCII ? .symbol : .other
+            // `Pass` and `word` with a control character between them are two plain words.
+            default: return scalar.properties.generalCategory == .control ? .connector : scalar.isASCII ? .symbol : .other
             }
         }
         let present = Set(classes).subtracting([.connector, .other])

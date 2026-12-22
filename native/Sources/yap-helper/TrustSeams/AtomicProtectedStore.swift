@@ -2,7 +2,8 @@ import Foundation
 
 /// Why a store would not read or write. None of these carries a path or any contents.
 public enum ProtectedStoreError: Error, Equatable, Sendable {
-    /// Not a plain file name, a folder path with `..` in it, or a limit that is not one.
+    /// Not a plain file name, a folder path with `..` or a zero byte in it, or a limit that is
+    /// not one.
     case invalidConfiguration
     /// A symbolic link stands where one of the files belongs, or anywhere on the way to the
     /// folder, live or dangling.
@@ -64,12 +65,13 @@ public final class AtomicProtectedStore<Value: Codable>: @unchecked Sendable {
     private let lockName: String
     private let temporaryName: String
 
-    /// Throws `invalidConfiguration` unless `directory` is a full path without `..`, `fileName`
-    /// is a plain name, `maximumBytes` is above zero and `lockTimeout` is not below it.
+    /// Throws `invalidConfiguration` unless `directory` is a full path without `..` or a zero byte,
+    /// `fileName` is a plain name, `maximumBytes` is above zero and `lockTimeout` is not below it.
     public init(directory: URL, fileName: String, maximumBytes: Int, lockTimeout: TimeInterval = 2) throws {
         guard let folders = Self.folders(to: directory),
-              !fileName.isEmpty, !fileName.hasPrefix("."), fileName.utf8.count <= 200,
-              !fileName.contains("/"), !fileName.unicodeScalars.contains("\0"),
+              // By bytes, for the reason given at `folders(to:)`.
+              let first = fileName.utf8.first, first != UInt8(ascii: "."), fileName.utf8.count <= 200,
+              !fileName.utf8.contains(Self.slash), !fileName.utf8.contains(0),
               maximumBytes > 0, lockTimeout.isFinite, lockTimeout >= 0
         else { throw ProtectedStoreError.invalidConfiguration }
         self.folders = folders
@@ -170,21 +172,70 @@ public final class AtomicProtectedStore<Value: Codable>: @unchecked Sendable {
     ///
     /// Nothing here looks at the disk or tidies the path up. `link/../x` is not `x`, so a path
     /// with `..` in it is refused as it stands.
+    ///
+    /// Everything is compared byte by byte, as the system does. To Swift a slash with an accent
+    /// after it is one character and no slash, and `URL.path` leaves `%00` standing as if it
+    /// were three letters of a name.
     private static func folders(to directory: URL) -> [String]? {
         guard directory.isFileURL else { return nil }
-        // `path` has already taken out the `..` of a URL that was made relative to another.
+        // Each part as it was given. A URL made relative to another one has by now taken the
+        // `..` out of its full path.
         var part: URL? = directory
         while let url = part {
-            if url.relativePath.split(separator: "/").contains("..") { return nil }
+            var raw = Substring(url.relativeString)
+            if raw.lowercased().hasPrefix("file:") { raw = raw.dropFirst(5) }
+            guard names(inEncoded: raw) != nil else { return nil }
             part = url.baseURL
         }
-        let path = directory.path
-        guard path.hasPrefix("/"), !path.unicodeScalars.contains("\0") else { return nil }
-        var names = path.split(separator: "/").map(String.init).filter { $0 != "." }
-        guard !names.contains("..") else { return nil }
+        let encoded = directory.path(percentEncoded: true)
+        guard encoded.utf8.first == slash, var names = names(inEncoded: encoded[...]),
+              // Foundation has to read the same path in it.
+              directory.path(percentEncoded: false).utf8.split(separator: slash).elementsEqual(names, by: { $0.elementsEqual($1.utf8) })
+        else { return nil }
+        names.removeAll { $0 == "." }
         // The two links the system itself puts at the front of ordinary paths.
         if names.first == "var" || names.first == "tmp" { names.insert("private", at: 0) }
         return names
+    }
+
+    private static var slash: UInt8 { 0x2F }
+
+    /// The names in a path that still has its percent signs, or nil if any of it is not plainly
+    /// a name: a zero byte, a slash written as `%2F`, bytes that are no text, or `..`.
+    private static func names(inEncoded path: Substring) -> [String]? {
+        var names: [String] = []
+        for piece in path.utf8.split(separator: slash) {
+            var bytes: [UInt8] = []
+            var rest = piece
+            while let byte = rest.popFirst() {
+                // A `?` or `#` that belongs to a name comes as a percent sign and two digits.
+                guard byte != UInt8(ascii: "?"), byte != UInt8(ascii: "#") else { return nil }
+                guard byte == UInt8(ascii: "%") else { bytes.append(byte); continue }
+                guard let high = rest.popFirst().flatMap(hexDigit), let low = rest.popFirst().flatMap(hexDigit) else { return nil }
+                bytes.append(high << 4 | low)
+            }
+            guard !bytes.contains(0), !bytes.contains(slash) else { return nil }
+            let name = String(decoding: bytes, as: UTF8.self)
+            // Bytes that are not UTF-8 would have been replaced.
+            guard name.utf8.elementsEqual(bytes), !leadsUp(name) else { return nil }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func hexDigit(_ byte: UInt8) -> UInt8? {
+        Character(Unicode.Scalar(byte)).hexDigitValue.map(UInt8.init)
+    }
+
+    /// `..`, also with accents or invisible characters on it. To the disk that is some other
+    /// name, but nobody means to give a folder one that looks like this.
+    private static func leadsUp(_ name: String) -> Bool {
+        name.unicodeScalars.filter { scalar in
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .enclosingMark, .spacingMark, .format, .control: return false
+            default: return !scalar.properties.isDefaultIgnorableCodePoint
+            }
+        }.elementsEqual("..".unicodeScalars)
     }
 
     private static var folderFlags: Int32 { O_RDONLY | O_DIRECTORY | O_CLOEXEC }

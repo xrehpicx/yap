@@ -50,7 +50,7 @@ public struct ProtectedToken: Equatable, Sendable, RedactedDebugOutput {
 // MARK: - Verdict
 
 public enum RewriteRejection: Equatable, Sendable {
-    /// A "not" came, went or moved to another word.
+    /// A "not" came, went or moved to another word or another person.
     case polarityChanged
     case numberChanged
     case dayChanged
@@ -218,7 +218,7 @@ public enum ProtectedTokenRewriteGuard {
         guard before.numbers == after.numbers || before.numbers == after.numbersWithoutListMarkers else { return .numberChanged }
         guard before.days == after.days else { return .dayChanged }
         guard sharesEnoughWords(before, after, policy: policy) else { return .unrelatedWords }
-        guard negationsStayInPlace(before, after) else { return .polarityChanged }
+        guard negationsStayInPlace(before, after), everyoneKeepsTheirPart(before, after) else { return .polarityChanged }
         return nil
     }
 
@@ -505,6 +505,99 @@ public enum ProtectedTokenRewriteGuard {
         }
     }
 
+    /// `you can't swim but I can` has every word of `I can't swim but you can`, and "not" in the
+    /// same place among them. Only who cannot swim is another person.
+    private static func everyoneKeepsTheirPart(_ before: Reading, _ after: Reading) -> Bool {
+        let hasTwoSides = before.sides.values.contains { $0.first > 0 && $0.second > 0 }
+        guard hasTwoSides || !before.negations.isEmpty || !before.refusals.isEmpty else { return true }
+        let old = Parts(before.words), new = Parts(after.words)
+
+        // Each "not" is about the same person as before, as far as both texts say who.
+        guard old.subjects.count == new.subjects.count,
+              zip(old.subjects, new.subjects).allSatisfy({ $0.isEmpty || $1.isEmpty || !$0.isDisjoint(with: $1) }) else { return false }
+
+        // What both texts are about comes in the same order. One may repeat less than the other.
+        var shared = Set(old.topics.map(\.word)).intersection(new.topics.map(\.word))
+        // `this` and `that` tell two things apart only when both are there.
+        if !shared.isSuperset(of: pointers.values) { shared.subtract(pointers.values) }
+        let was = old.topics.filter { shared.contains($0.word) }
+        let now = new.topics.filter { shared.contains($0.word) }
+        guard was.count <= now.count
+            ? isInOrder(was.map(\.word), in: now.map(\.word)) : isInOrder(now.map(\.word), in: was.map(\.word)) else { return false }
+
+        // And on the same side of each "not", for every word there are as many of as before.
+        let oldPlaces = Dictionary(grouping: was, by: \.word).mapValues { $0.map(\.negationsBefore) }
+        let newPlaces = Dictionary(grouping: now, by: \.word).mapValues { $0.map(\.negationsBefore) }
+        return oldPlaces.allSatisfy { word, places in
+            guard let others = newPlaces[word], others.count == places.count else { return true }
+            return others == places
+        }
+    }
+
+    private static func isInOrder(_ few: [String], in many: [String]) -> Bool {
+        var rest = few[...]
+        for word in many where word == rest.first { rest.removeFirst() }
+        return rest.isEmpty
+    }
+
+    /// Who and what a text is about, in order, and whom each "not", "refused" or "failed" in it
+    /// is about.
+    private struct Parts {
+        /// People go by one name each: `me` and `my` are `i`.
+        var topics: [(word: String, negationsBefore: Int)] = []
+        /// For each negation the people it may be about. Empty when the text does not say, or
+        /// not for certain.
+        var subjects: [Set<String>] = []
+
+        init(_ words: [String]) {
+            typealias Guard = ProtectedTokenRewriteGuard
+            /// The last one named for certain, and the ones since then that could be somebody.
+            var person: String?
+            var maybe: Set<String> = []
+
+            func meet(_ index: Int) {
+                let word = words[index]
+                if let somebody = Guard.people[word] {
+                    topics.append((somebody, subjects.count))
+                    // `you know` and `i mean` are mostly just said.
+                    if index + 1 < words.count, Guard.asides.contains(words[index + 1]) {
+                        maybe.insert(somebody)
+                    } else {
+                        (person, maybe) = (somebody, [])
+                    }
+                    return
+                }
+                if let somebody = Guard.perhapsPeople[word] { maybe.insert(somebody) }
+                // `this Friday` can stand at either end of a sentence.
+                if let pointer = Guard.pointers[word], index + 1 == words.count || !Guard.dayWords.contains(words[index + 1]) {
+                    topics.append((pointer, subjects.count))
+                }
+                if !Guard.smallWords.contains(word), !Guard.dayWords.contains(word), !Guard.looseWords.contains(word),
+                   !word.contains(where: \.isNumber) {
+                    topics.append((Reading.stem(word), subjects.count))
+                }
+            }
+
+            var index = 0
+            while index < words.count {
+                let word = words[index]
+                if Guard.negators.contains(word) || Guard.refusals[word] != nil {
+                    // `why can't we go` is about us, not about whoever came before.
+                    if word == "not", index + 1 < words.count, Guard.people[words[index + 1]] != nil,
+                       index > 0, Guard.helpers.contains(words[index - 1]),
+                       index == 1 || Guard.questionWords.contains(words[index - 2]) {
+                        meet(index + 1)
+                        index += 1
+                    }
+                    subjects.append(person.map { maybe.union([$0]) } ?? [])
+                } else {
+                    meet(index)
+                }
+                index += 1
+            }
+        }
+    }
+
     // MARK: Reading a text
 
     /// A text taken apart once, for all the checks.
@@ -728,6 +821,38 @@ public enum ProtectedTokenRewriteGuard {
         "gotten": "get", "said": "say", "told": "tell", "took": "tak", "taken": "tak", "gave": "giv",
         "given": "giv", "met": "meet", "paid": "pay", "wrote": "writ", "written": "writ"
     ]
+
+    /// Everybody a small word can stand for, however it is written.
+    private static let people: [String: String] = {
+        var result: [String: String] = [:]
+        for (person, forms) in [
+            "i": "i me my mine myself im ive", "you": "you your yours yourself yourselves youre youve youll youd",
+            "he": "he him his himself hes", "she": "she her hers herself shes", "it": "it its itself",
+            "we": "we us our ours ourselves weve", "they": "they them their theirs themselves theyre theyve theyll theyd"
+        ] {
+            for form in forms.split(separator: " ") { result[String(form)] = person }
+        }
+        return result
+    }()
+    /// `were not going` can be "we're", and `there not ready` "they're".
+    private static let perhapsPeople = [
+        "ill": "i", "id": "i", "were": "we", "well": "we", "wed": "we", "hell": "he", "hed": "he", "shell": "she", "shed": "she",
+        "there": "they", "these": "they", "those": "they", "that": "it", "thats": "it", "this": "it"
+    ]
+    private static let pointers = ["this": "this", "these": "this", "that": "that", "those": "that", "thats": "that"]
+    private static let asides: Set<String> = ["know", "mean", "think", "guess", "believe", "suppose", "see"]
+    /// Words that may stand almost anywhere in a sentence without changing it.
+    private static let looseWords: Set<String> = [
+        "honestly", "really", "actually", "probably", "basically", "literally", "obviously", "definitely", "certainly", "apparently",
+        "unfortunately", "sadly", "hopefully", "currently", "frankly", "seriously", "simply", "clearly", "usually", "personally",
+        "finally", "still", "also", "even", "maybe", "perhaps", "already", "yet", "anyway", "now", "please", "kind", "kinda", "sort", "sorta",
+        "sorry", "thanks", "ok", "okay", "hey", "hi", "hello", "however", "though"
+    ]
+    private static let helpers: Set<String> = [
+        "is", "are", "was", "were", "am", "do", "does", "did", "have", "has", "had", "will", "would", "shall", "should",
+        "can", "could", "may", "might", "must"
+    ]
+    private static let questionWords: Set<String> = ["why", "how", "when", "where", "what", "who", "which"]
 
     /// Words that hold a sentence together and say little about what it is about.
     fileprivate static let smallWords: Set<String> = [

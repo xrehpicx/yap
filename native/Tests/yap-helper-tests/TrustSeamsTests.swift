@@ -166,6 +166,39 @@ final class TrustSeamsTests: XCTestCase {
         assertAccepted("he can but she can not", "He can, but she cannot.")
     }
 
+    func testANegationMayNotMoveToAnotherPerson() {
+        for (one, other) in [
+            ("I can't swim but you can", "You can't swim but I can"), ("she didn't go, he did", "he didn't go, she did"),
+            ("you can swim but I can't", "I can swim but you can't"), ("I can swim but you can not", "I can't swim, you can."),
+            ("he didn't hit her", "She didn't hit him."), ("it was not him but her", "It was not her but him."),
+            ("Maya didn't go, Tom did", "Tom didn't go, Maya did"), ("Maya went, Tom didn't", "Tom went, Maya didn't"),
+            ("Maya can, I can't", "I can, Maya can't"), ("he will go, she won't", "He won't, she will go."),
+            ("they never pay, we do", "We never pay, they do."), ("I refused but you accepted", "You refused but I accepted."),
+            ("I passed but you failed", "You passed but I failed."), ("I said you can't go", "You said I can't go."),
+            ("my deck is not ready but yours is", "Your deck is not ready but mine is."), ("he can't she can", "She can't, he can."),
+            ("im not going but youre going", "You're not going, but I'm going."), ("without me you can go", "Without you I can go."),
+            ("the red one isn't mine, the blue one is", "The blue one isn't mine, the red one is."),
+            ("this one doesn't work, that one does", "That one doesn't work, this one does."),
+            ("those are not ready, these are", "These are not ready, those are.")
+        ] {
+            assertKept(one, other, .polarityChanged)
+            assertKept(other, one, .polarityChanged)
+        }
+        for (one, other) in [
+            ("i cant swim but you can", "I can't swim, but you can."), ("she didnt go he did", "She didn't go; he did."),
+            ("why we cant go", "Why can't we go?"), ("i mean the deck is not ready", "The deck is not ready."),
+            ("we are you know not ready yet", "We are not ready yet."), ("honestly i dont think so", "I honestly don't think so."),
+            ("tomorrow im not going", "I'm not going tomorrow."), ("i think we should go but im not sure", "I think we should go, but I'm not sure."),
+            ("he said were not ready", "He said we're not ready."), ("um i dont think i can make it", "Don't think I can make it."),
+            ("there not coming i heard", "They're not coming, I heard."), ("the deck thing isnt done", "The deck isn't done."),
+            ("tell him i cant come and tell her i can", "Tell him I can't come, and tell her I can."),
+            ("so like we cant make it on friday sorry", "Sorry, we can't make it on Friday."),
+            ("this friday we are not going to ship that", "We are not going to ship that this Friday."), ("i think that this isnt ready", "I think this isn't ready.")
+        ] {
+            assertAccepted(one, other)
+        }
+    }
+
     // MARK: Numbers, times and names with numbers
 
     func testNumbersAndTimesMayNotChange() {
@@ -726,6 +759,35 @@ final class TrustSeamsTests: XCTestCase {
         }
     }
 
+    func testSomethingUnseenInALabelDoesNotHideWhatItLabels() {
+        XCTAssertEqual(PrivacyScrubber.scrub("Pass\u{0001}word:\nswordfish"), "Pass\u{0001}word:\n[password]")
+        let marks: [UInt32] = Array(0...0x1F) + Array(0x7F...0x9F)
+            + [0xAD, 0x34F, 0x61C, 0x115F, 0x180B, 0x200B, 0x200D, 0x202E, 0x2060, 0x3164, 0xFE0F, 0xFEFF, 0xE0001]
+        for mark in marks.map({ String(Unicode.Scalar($0)!) }) {
+            for label in ["Password:\n", "DB_PASS=", "api_key=", "Authorization: ", "bearer "] {
+                for place in 0...label.count {
+                    var text = "Notes\n" + label + "swordfish"
+                    text.insert(contentsOf: mark, at: text.index(text.startIndex, offsetBy: 6 + place))
+                    let scrubbed = PrivacyScrubber.scrub(text)
+                    XCTAssertFalse(scrubbed.contains("swordfish"), text.debugDescription)
+                    XCTAssertTrue(PrivacyScrubber.containsSecret(text), text.debugDescription)
+                }
+            }
+            XCTAssertFalse(PrivacyScrubber.scrub("your verifi\(mark)cation co\(mark)de is 48\(mark)2913").contains("2913"))
+        }
+        for (text, scrubbed) in [
+            ("Pass\u{1}\u{B}\u{1B}word\u{0}:\u{1}\n\u{1}\nswordfish ok", "Pass\u{1}\u{B}\u{1B}word\u{0}:\u{1}\n\u{1}\n[password] ok"),
+            ("Password: sword\u{1}fish ok", "Password: [password] ok"), ("sk-abcdef\u{1}ghijklmnop1234 ok", "[key] ok"),
+            ("a 4111 1111\u{1}1111 1111 ok", "a [card] ok"), ("xK9#mQ\u{1}2$vL7!pR ok", "[password] ok"),
+            ("password\u{1}is\u{1}hunter2", "password\u{1}is\u{1}[password]")
+        ] {
+            XCTAssertEqual(PrivacyScrubber.scrub(text), scrubbed)
+        }
+        for text in ["👩‍💻 with the family 👨‍👩‍👧 at 99 Ranch ❤️ at 3:30", "the password is wrong 👩‍💻", "Hello\u{1}World"] {
+            XCTAssertEqual(kinds(text), [], text)
+        }
+    }
+
     func testShortAndLetterOnlyKeysAreFound() {
         for (text, scrubbed) in [
             ("Authorization: bearer abc", "Authorization: [key]"), ("send bearer abc now", "send [key] now"),
@@ -763,12 +825,13 @@ final class TrustSeamsTests: XCTestCase {
     func testLongRunsOfOneCharacterTakeNoTime() {
         let start = secondsOfWork()
         for unit in ["-", "-----BEGIN ", "1 ", "1", " ", "a.", "a@", "code ", "N 1 ", "\n", "eyJ", "key ", "1 a ", "½ ", "-½", "1/1 ",
-                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]"] {
+                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}"] {
             _ = PrivacyScrubber.findings(in: String(repeating: unit, count: 2_500))
         }
-        let blank = String(repeating: " \n", count: 50_000)
-        for start in ["password", "password:", "api_key", "api_key=", "bearer", "authorization:", "1", "37 N", "lat"] {
-            _ = PrivacyScrubber.findings(in: start + blank)
+        for blank in [" \n", "\u{1}", "\u{1}\n"].map({ String(repeating: $0, count: 50_000) }) {
+            for start in ["password", "password:", "api_key", "api_key=", "bearer", "authorization:", "1", "37 N", "lat"] {
+                _ = PrivacyScrubber.findings(in: start + blank)
+            }
         }
         XCTAssertLessThan(secondsOfWork() - start, 12)
         XCTAssertEqual(kinds(String(repeating: "-", count: 2_500)), [])
@@ -925,6 +988,35 @@ final class TrustSeamsTests: XCTestCase {
         // Two dots inside a name are only a name.
         try store(folder.appendingPathComponent("a..b/...")).update { _ in Item(words: ["a"]) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: path("a..b/.../items.json")))
+    }
+
+    func testAPathIsReadByteByByte() throws {
+        for url in [
+            URL(string: "file:///private/tmp/%CC%81../x")!, URL(string: "file:///private/tmp/a%00b")!, URL(fileURLWithPath: "/tmp/\0foo"),
+            URL(fileURLWithPath: "/tmp/../\u{301}escape"), URL(fileURLWithPath: "/tmp/\u{301}../x"), URL(string: "file:///private/tmp/..%CC%81/x")!,
+            URL(string: "file:///private/tmp/%E2%80%8B../x")!, URL(string: "file:///private/tmp/.%01./x")!,
+            URL(string: "file:///private/tmp/a%2F..%2Fb")!, URL(string: "file:///private/tmp/a%2f%2e%2e%2fb")!, URL(string: "file:///private/tmp/a%2Fb")!,
+            URL(string: "file:///private/tmp/%FF/x")!, URL(string: "file:///private/tmp/%C0%AE%C0%AE/x")!, URL(string: "file:///private/tmp/a?b=../c")!,
+            URL(fileURLWithPath: "/tmp/a\0/../b"), folder.appendingPathComponent("a\0b"), folder.appendingPathComponent("../\u{301}escape"),
+            URL(string: "%2e%2e/x", relativeTo: folder)!, URL(string: "%CC%81../x", relativeTo: folder)!, URL(string: "a%00b", relativeTo: folder)!,
+            URL(string: "x", relativeTo: URL(string: "file:///private/tmp/%CC%81../")!)!, URL(string: "x", relativeTo: URL(string: "file:///private/tmp/%00/")!)!,
+            URL(string: "/private/tmp/x", relativeTo: URL(string: "file:///private/tmp/a/../b/")!)!
+        ] {
+            assertThrows(.invalidConfiguration) { _ = try self.store(url) }
+        }
+        for name in ["a/\u{301}b", "..\u{301}/\u{301}x", ".\u{301}hidden", "a\0\u{301}b"] {
+            assertThrows(.invalidConfiguration) {
+                _ = try AtomicProtectedStore<Item>(directory: self.folder, fileName: name, maximumBytes: 10)
+            }
+        }
+        // A percent sign, an accent or a question mark is as good as any other letter.
+        for name in ["a%00b", "a%2500b", "a%2F..%2Fb", "100%", "caf\u{E9} \u{1F44D}", "\u{301}escape", "a?b#c"] {
+            try store(folder.appendingPathComponent(name).appendingPathComponent("in")).update { _ in Item(words: [name]) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path(name) + "/in/items.json"), name)
+        }
+        let encoded = try store(URL(string: folder.absoluteString + "/a%2500b/in")!)
+        XCTAssertEqual(try encoded.load().value, Item(words: ["a%00b"]))
+        XCTAssertEqual(try store(URL(string: "in", relativeTo: folder.appendingPathComponent("100%", isDirectory: true))!).load().value, Item(words: ["100%"]))
     }
 
     func testOnlyTheSystemsOwnLinksAreFollowed() throws {
