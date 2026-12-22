@@ -185,10 +185,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // The theme and whether it follows Light and Dark: two settings, two fields.
         ("themeID", { $0.themeID = .porcelainSculpt }, [\Runtime.themeID]),
         ("themeAppearance", { $0.themeAppearance = .dark }, [\Runtime.themeAppearance]),
-        ("blendWithBottomDock", { $0.blendWithBottomDock = false }, [\Runtime.blendWithBottomDock])
+        ("blendWithBottomDock", { $0.blendWithBottomDock = false }, [\Runtime.blendWithBottomDock]),
+        ("glideTrailColor", { $0.glideTrailColor = .ocean }, [\Runtime.glideTrailColor])
     ]
 
-    /// Every stored field of the runtime settings, 26 of them, to see which a change moved.
+    /// Every stored field of the runtime settings, 27 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
@@ -196,7 +197,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
         \Runtime.slideChords, \Runtime.glideTyping, \Runtime.gboardGestures, \Runtime.autoReturnToLetters,
         \Runtime.defaultToABC, \Runtime.autoListenOnOpen, \Runtime.showToolbarExtras,
-        \Runtime.themeID, \Runtime.themeAppearance, \Runtime.blendWithBottomDock
+        \Runtime.themeID, \Runtime.themeAppearance, \Runtime.blendWithBottomDock, \Runtime.glideTrailColor
     ]
 
     /// The names of the fields `YapKeyboardRuntimeSettings` really stores, as the runtime
@@ -207,7 +208,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
         "longPressAlternates", "slideChords", "glideTyping", "gboardGestures", "autoReturnToLetters",
         "defaultToABC", "autoListenOnOpen", "showToolbarExtras", "themeID", "themeAppearance",
-        "blendWithBottomDock"
+        "blendWithBottomDock", "glideTrailColor"
     ]
 
     private func moved(
@@ -215,7 +216,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         to after: YapKeyboardRuntimeSettings
     ) -> Set<PartialKeyPath<YapKeyboardRuntimeSettings>> {
         Set(Self.runtimeFields.filter { field in
-            // Switches, and the two choices that are not: the theme and its appearance.
+            // Switches, and the three choices that are not: the theme, its appearance and
+            // the trail's color.
             (before[keyPath: field] as? AnyHashable) != (after[keyPath: field] as? AnyHashable)
         })
     }
@@ -227,10 +229,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertFalse(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
-    func testEachOfThe26KeyboardSettingsMovesItsOwnRuntimeField() throws {
+    func testEachOfThe27KeyboardSettingsMovesItsOwnRuntimeField() throws {
         XCTAssertEqual(Self.keyboardSettings.count, YapKeyboardPreferences.userConfigurableCount)
-        XCTAssertEqual(Self.keyboardSettings.count, 26)
-        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 26)
+        XCTAssertEqual(Self.keyboardSettings.count, 27)
+        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 27)
 
         // The names are the keys the preferences are saved under: none is missing here.
         let data = try JSONEncoder().encode(YapKeyboardPreferences.default)
@@ -246,25 +248,25 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertEqual(moved(from: defaults, to: runtime), Set(setting.moved), setting.name)
         }
 
-        // Between them the 26 settings reach every field the keyboard reads.
+        // Between them the 27 settings reach every field the keyboard reads.
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
-    func testTheRuntimeSettingsStore26FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 26, no more.
+    func testTheRuntimeSettingsStore27FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 27, no more.
         let stored = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
-        XCTAssertEqual(stored.count, 26)
+        XCTAssertEqual(stored.count, 27)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
-        XCTAssertEqual(Self.runtimeFields.count, 26)
-        XCTAssertEqual(Set(Self.runtimeFields).count, 26)
+        XCTAssertEqual(Self.runtimeFields.count, 27)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 27)
 
         // One setting, one field: every row names exactly one, and no two the same.
         XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
-        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 26)
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 27)
 
         // And each on its own, from a start where every other setting is already changed:
-        // putting one back moves its field back and leaves the other twenty-five where they are.
+        // putting one back moves its field back and leaves the other twenty-six where they are.
         var everyChange = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
             setting.change(&everyChange)
@@ -295,7 +297,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
                 slideChords: false, glideTyping: false, gboardGestures: false, autoReturnToLetters: false,
                 defaultToABC: true, autoListenOnOpen: false, showToolbarExtras: false,
-                themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false
+                themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false,
+                glideTrailColor: .ocean
             )
         )
     }

@@ -228,15 +228,20 @@ public struct YapGlideTrailPalette: Equatable, Sendable {
 
     /// Which color of `ramp` a node has.
     public func index(for node: YapGlideTrailNode) -> Int {
+        index(progress: node.progress, speed: node.speed, distance: node.distance)
+    }
+
+    /// The same for a place given by what a node would say of it.
+    public func index(progress: CGFloat, speed: CGFloat, distance: CGFloat) -> Int {
         guard ramp.count > 1 else { return 0 }
         let place: CGFloat
         switch variation {
         case .none: return 0
-        case .progress: place = node.progress
-        case .speed: place = node.speed
+        case .progress: place = progress
+        case .speed: place = speed
         case .distance:
             // Once round every 180 points: about five keys.
-            let turns = node.distance / 180
+            let turns = distance / 180
             place = turns - turns.rounded(.down)
         }
         guard place.isFinite else { return 0 }

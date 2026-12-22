@@ -171,7 +171,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let snapshot = deck.snapshot
         XCTAssertFalse(snapshot.isCollapsed, file: file, line: line)
         XCTAssertEqual(snapshot.size, deck.bounds.size, file: file, line: line)
-        XCTAssertEqual(snapshot.rows.map(\.count), [10, 9, 9, 5], file: file, line: line)
+        XCTAssertEqual(snapshot.rows.map(\.count), [10, 9, 9, 4], file: file, line: line)
         for letter in "qwertyuiopasdfghjklzxcvbnm" {
             XCTAssertNotNil(snapshot.key(typing: String(letter)), "\(letter)", file: file, line: line)
         }
@@ -350,31 +350,28 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(older.cornerRadius, 5)
     }
 
-    /// The letters ask for the system keyboard's height.
-    ///
-    /// On an iPhone 16 Pro on iOS 27 Yap's sheet came up 21 pt further than the system's.
-    /// At 236 pt the two sheets are the same height: 328 pt from the bottom of the screen
-    /// to the rim, measured with the real extension in the iOS 27.3 Simulator.
-    func testNativeKeyboardAsksForTheSystemKeyboardsHeight() throws {
+    /// The letters ask for the system keyboard's four rows, 205 pt, and a bar over them with
+    /// room for its suggestions and the microphone: 44 pt and 6 pt more before the keys.
+    func testNativeKeyboardAsksForItsRowsAndARoomyBar() throws {
         save(.abc)
         let host = makeHost()
         host.layOut(width: 402)
-        XCTAssertEqual(host.askedHeight, 236)
-        XCTAssertEqual(host.askedHeight, 42 + 6 + 205 + 4 - 21)
+        XCTAssertEqual(host.askedHeight, 255)
+        XCTAssertEqual(host.askedHeight, 44 + 6 + 205)
         // The whole of it takes touches, the gaps between the keycaps included.
         XCTAssertTrue(host.root.point(inside: CGPoint(x: 60.7, y: 100), with: nil))
-        try assertFillsHost(host, width: 402, height: 236)
+        try assertFillsHost(host, width: 402, height: 255)
         let deck = try XCTUnwrap(host.surface).deck
         assertShowsEveryKey(deck, width: 402)
-        // The bottom row reaches the keyboard's own bottom edge, and the bar is 30 pt.
+        // The bottom row reaches the keyboard's own bottom edge, and the bar is 44 pt.
         let space = try XCTUnwrap(deck.snapshot.key(.space))
         XCTAssertEqual(space.visualFrame.maxY, host.root.bounds.height, accuracy: 0.001)
-        XCTAssertEqual(deck.snapshot.accessoryBarFrame.height, 30)
-        XCTAssertEqual(try XCTUnwrap(deck.snapshot.key(typing: "q")).visualFrame.minY, 31)
+        XCTAssertEqual(deck.snapshot.accessoryBarFrame.height, 44)
+        XCTAssertEqual(try XCTUnwrap(deck.snapshot.key(typing: "q")).visualFrame.minY, 50)
         // The keys' touch plane starts a little inside the bar: a thumb that lands just
         // over the top row types, and does not tap a suggestion.
-        XCTAssertTrue(deck.point(inside: CGPoint(x: 100, y: 26), with: nil))
-        XCTAssertFalse(deck.point(inside: CGPoint(x: 100, y: 25), with: nil))
+        XCTAssertTrue(deck.point(inside: CGPoint(x: 100, y: 42), with: nil))
+        XCTAssertFalse(deck.point(inside: CGPoint(x: 100, y: 41), with: nil))
     }
 
     func testTheKeyboardReadsAndWritesTheStoreItIsMadeOn() throws {
@@ -1498,7 +1495,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let points = [CGPoint(x: 40, y: 60), CGPoint(x: 90, y: 62), CGPoint(x: 140, y: 70)]
         let glass = palette(.systemGlass, isDark: true)
         let overlay = YapCalloutOverlayView(palette: glass)
-        overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 236)
+        overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 255)
         overlay.beginTrail(points: points, reduceMotion: false)
         let trail = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
         XCTAssertNotNil(trail.path)
@@ -1529,6 +1526,47 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let remade = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
         XCTAssertFalse(remade === trail)
         XCTAssertEqual(UIColor(cgColor: try XCTUnwrap(remade.fillColor)), blank.glideTrailFill)
+        overlay.cancelTrail()
+    }
+
+    /// "Swipe Trail Color": the trail is drawn in the color picked, one of several colors in
+    /// pieces that follow the finger, and a color picked while a finger is down is on the
+    /// keys at once.
+    func testTheTrailWearsTheColorPickedForIt() throws {
+        func resolve(_ color: YapGlideTrailColor, _ theme: YapKeyboardThemeID = .systemGlass) -> YapKeyboardSurfacePalette {
+            YapKeyboardSurfacePalette.resolve(
+                appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+                accessibility: YapKeyboardAccessibility(), isGlassEra: true, theme: theme, glideTrailColor: color
+            )
+        }
+        XCTAssertEqual(resolve(.themeAccent).glideTrailFill, YapKeyboardSurfacePalette.systemGlideTrail)
+        XCTAssertNil(resolve(.themeAccent).glideTrailGradient)
+        assertSameColor(resolve(.monochrome).glideTrailFill, .white, "mono on dark keys")
+        assertSameColor(resolve(.custom(hex: 0x33DD66)).glideTrailFill, YapThemeColor(0x33DD66), "a custom color")
+        // Only the trail changes.
+        var plain = resolve(.ocean, .blank)
+        XCTAssertNotNil(plain.glideTrailGradient)
+        plain.glideTrailFill = resolve(.themeAccent, .blank).glideTrailFill
+        plain.glideTrailGradient = nil
+        XCTAssertEqual(plain, resolve(.themeAccent, .blank))
+
+        let points = (0..<12).map { CGPoint(x: 40 + 20 * Double($0), y: 60 + 6 * Double($0 % 3)) }
+        let overlay = YapCalloutOverlayView(palette: resolve(.custom(hex: 0x33DD66)))
+        overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 255)
+        overlay.beginTrail(points: points, reduceMotion: false)
+        let trail = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
+        assertSameColor(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), YapThemeColor(0x33DD66), "custom")
+        XCTAssertTrue(trail.bands.isEmpty)
+
+        overlay.palette = resolve(.prism)
+        XCTAssertNil(trail.fillColor, "drawn in its pieces")
+        let shades = Set(trail.bands.filter { $0.path != nil }.compactMap { $0.fillColor.map { UIColor(cgColor: $0) } })
+        XCTAssertGreaterThan(shades.count, 2)
+        XCTAssertTrue(shades.isSubset(of: Set(try XCTUnwrap(overlay.palette.glideTrailGradient).fills)))
+
+        overlay.palette = resolve(.monochrome)
+        XCTAssertTrue(trail.bands.isEmpty)
+        assertSameColor(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), .white, "mono")
         overlay.cancelTrail()
     }
 
@@ -1766,11 +1804,13 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
                 XCTAssertEqual(usual.isDark, field == .dark)
                 XCTAssertEqual(usual.tray, .none)
                 XCTAssertGreaterThan(usual.releaseFade, 0)
-                XCTAssertEqual(usual.keyStroke == nil, theme == .phantomGlass)
+                XCTAssertNil(usual.keyStroke, "no line round clear glass")
                 let contrast = resolve(theme, field, YapKeyboardAccessibility(increaseContrast: true))
                 let system = resolve(.systemGlass, field, YapKeyboardAccessibility(increaseContrast: true))
                 XCTAssertEqual(contrast.keyStroke, try XCTUnwrap(system.keyStroke))
                 XCTAssertEqual(contrast.keyStrokeWidth, 1)
+                let solid = resolve(theme, field, YapKeyboardAccessibility(reduceTransparency: true))
+                XCTAssertNil(solid.keyStroke, "less transparency asks for a fill, not for a line")
                 XCTAssertEqual(contrast.functionLegendOpacity, 1)
                 XCTAssertEqual(resolve(theme, field, YapKeyboardAccessibility(reduceMotion: true)).releaseFade, 0)
                 if theme == .glassBlank {
@@ -1795,9 +1835,9 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         assertShowsEveryKey(deck, width: width)
 
         func assertIsTheKeyboard(_ name: String, file: StaticString = #filePath, line: UInt = #line) throws {
-            // The system keyboard's height, 21 pt under what it was.
-            XCTAssertEqual(host.askedHeight, 236, name, file: file, line: line)
-            try assertFillsHost(host, width: width, height: 236, file: file, line: line)
+            // The system keyboard's four rows under a bar with room in it.
+            XCTAssertEqual(host.askedHeight, 255, name, file: file, line: line)
+            try assertFillsHost(host, width: width, height: 255, file: file, line: line)
             // The root still takes a touch between two keycaps, under any theme.
             XCTAssertEqual(host.root.backgroundColor, YapKeyboardSurfacePalette.touchCatchingClear, name, file: file, line: line)
             XCTAssertTrue(host.root.point(inside: CGPoint(x: 60.7, y: 100), with: nil), name, file: file, line: line)
@@ -1856,7 +1896,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertFalse(deck.session.settings.glideTyping)
         XCTAssertFalse(deck.session.settings.gboardGestures)
         XCTAssertFalse(deck.session.allowsGlide)
-        XCTAssertEqual(host.askedHeight, 236)
+        XCTAssertEqual(host.askedHeight, 255)
 
         // Three themes saved one after another: the keyboard ends on the last, and an
         // older read that was still on its way never puts an earlier one back.
@@ -1908,7 +1948,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             }
             // The letters are laid out for the width the keyboard has.
             XCTAssertEqual(surface.deck.snapshot.size, size, "\(width)")
-            XCTAssertEqual(surface.deck.snapshot.rows.map(\.count), [10, 9, 9, 5], "\(width)")
+            XCTAssertEqual(surface.deck.snapshot.rows.map(\.count), [10, 9, 9, 4], "\(width)")
         }
 
         // Back at the identity each is the host's bounds again, with nothing left over.

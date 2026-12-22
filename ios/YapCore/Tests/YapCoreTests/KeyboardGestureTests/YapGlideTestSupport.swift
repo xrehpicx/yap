@@ -70,6 +70,40 @@ enum YapGlideSynthesizer {
         return path
     }
 
+    /// The same word as a hurried thumb draws it, with everything as far off as the swipes
+    /// in `YapGlideRealSwipes` have it nineteen times in twenty: down up to half a key off,
+    /// lifted up to a whole one, always a little low, every corner rounded well short of its
+    /// key, and carried on past the last one.
+    static func sloppy(_ word: String, on geometry: YapGlideKeyboardGeometry, seed: UInt64) -> [CGPoint] {
+        var random = YapGlideTestRandom(seed: seed)
+        var corners = geometry.idealPath(for: word)
+        guard corners.count >= 2 else { return corners }
+        let unit = geometry.keyPitch
+        for index in corners.indices {
+            let reach: CGFloat = index == 0 ? 0.32 : 0.22
+            corners[index].x += random.next() * reach * unit
+            corners[index].y += (random.next() * reach + 0.09) * unit
+        }
+        // Past the last key, the way it was going, or short of it.
+        let last = corners.count - 1
+        let dx = corners[last].x - corners[last - 1].x, dy = corners[last].y - corners[last - 1].y
+        let length = max((dx * dx + dy * dy).squareRoot(), 1)
+        let carry = (0.15 + random.next() * 0.35) * unit
+        corners[last].x += dx / length * carry
+        corners[last].y += dy / length * carry
+        var path = corners
+        for pass in 0..<3 { path = chaikin(path, reach: 0.75 * unit / CGFloat(pass + 1)) }
+        path = densify(path, spacing: 6)
+        var driftX: CGFloat = 0, driftY: CGFloat = 0
+        for index in path.indices {
+            driftX = driftX * 0.85 + random.next() * 0.05 * unit
+            driftY = driftY * 0.85 + random.next() * 0.05 * unit
+            path[index].x += driftX
+            path[index].y += driftY
+        }
+        return path
+    }
+
     /// One pass of corner cutting: each corner becomes two points a quarter of the way
     /// along its two sides, and never further from the corner than `reach`. A hand rounds
     /// a corner by about the same amount however long the strokes into and out of it are.

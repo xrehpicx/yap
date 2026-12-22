@@ -43,6 +43,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(prefs.defaultDeckMode, .voice)
         XCTAssertEqual(prefs.themeID, .systemGlass)
         XCTAssertEqual(prefs.themeAppearance, .automatic)
+        XCTAssertEqual(prefs.glideTrailColor, .themeAccent)
         XCTAssertEqual(
             prefs.autoListenOnKeyboardOpen, YapSettings().autoListenOnKeyboardAppear,
             "the same default as the setting it took over from"
@@ -64,7 +65,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
             "glideTyping", "gboardGestures",
             "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters",
-            "themeID", "themeAppearance", "blendWithBottomDock"
+            "themeID", "themeAppearance", "blendWithBottomDock", "glideTrailColor"
         ]
         XCTAssertEqual(settings.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(Set(object.keys), settings.union(["dictionaryResetGeneration"]), "a nil date is left out")

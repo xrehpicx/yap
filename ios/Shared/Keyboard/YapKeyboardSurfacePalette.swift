@@ -90,13 +90,11 @@ public struct YapKeyboardSurfacePalette: Equatable {
     }
 
     /// The keys of the two blank glass themes. Thinner than the system's own, since there is
-    /// nothing printed on them to be read, with a fine edge to say where each one is. A
-    /// press brightens the glass in Light as well as in Dark, where the system's goes grey.
+    /// nothing printed on them to be read, and with no line round them: the glass itself says
+    /// where each one is. A press brightens the glass in Light as well as in Dark, where the system's goes grey.
     public enum BlankGlassFill {
         public static let dark = UIColor(white: 1, alpha: 0.12)
         public static let light = UIColor(white: 1, alpha: 0.56)
-        public static let darkEdge = UIColor(white: 1, alpha: 0.20)
-        public static let lightEdge = UIColor(white: 0, alpha: 0.13)
         /// The glass under a finger: a glow on Glass Blank, all there is to see on Phantom.
         public static let darkPressed = UIColor(white: 1, alpha: 0.32)
         public static let lightPressed = UIColor(white: 1, alpha: 0.94)
@@ -188,7 +186,19 @@ public struct YapKeyboardSurfacePalette: Equatable {
     public var lampOffFill = UIColor.clear
     /// The trail a gliding finger leaves over the keys. Yap's orange on System Glass; on
     /// a theme, the theme's own accent, as deep as it takes to be seen on its letter caps.
+    ///
+    /// Or the color picked under "Swipe Trail Color", which for a gradient is its color
+    /// under the finger.
     public var glideTrailFill = YapKeyboardSurfacePalette.systemGlideTrail
+    /// The colors of a trail that has more than one, and what each place along it takes
+    /// its own from. `nil` for a trail of one color: `glideTrailFill`.
+    public var glideTrailGradient: GlideTrailGradient?
+
+    public struct GlideTrailGradient: Equatable {
+        public var palette: YapGlideTrailPalette
+        /// `palette.ramp`, ready to fill with.
+        public var fills: [UIColor]
+    }
 
     /// The trail on System Glass: Yap's orange, `#FF6B2C`, let through enough for the
     /// keys to show.
@@ -250,6 +260,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
     ///     the theme there whatever the field and the system say.
     ///   - blendsWithDock: "Blend with Bottom Dock": the tray fades out above the system's
     ///     strip under the keyboard, or ends there in a crisp edge.
+    ///   - glideTrailColor: "Swipe Trail Color".
     public static func resolve(
         appearance: YapKeyboardAppearanceMode,
         fallbackIsDark: Bool,
@@ -258,7 +269,44 @@ public struct YapKeyboardSurfacePalette: Equatable {
         isGlassEra: Bool = YapKeyboardSurfacePalette.runsGlassEra,
         theme: YapKeyboardThemeID = .systemGlass,
         themeAppearance: YapKeyboardThemeAppearance = .automatic,
-        blendsWithDock: Bool = true
+        blendsWithDock: Bool = true,
+        glideTrailColor: YapGlideTrailColor = .themeAccent
+    ) -> YapKeyboardSurfacePalette {
+        var palette = resolveTheme(
+            appearance: appearance, fallbackIsDark: fallbackIsDark, overSystemBackdrop: overSystemBackdrop,
+            accessibility: accessibility, isGlassEra: isGlassEra, theme: theme,
+            themeAppearance: themeAppearance, blendsWithDock: blendsWithDock
+        )
+        palette.colorTrail(glideTrailColor)
+        return palette
+    }
+
+    /// Gives the trail the color the user picked, moved toward black or white only as far
+    /// as it takes to be seen on this theme's letter caps. The theme's own is left as it is.
+    private mutating func colorTrail(_ color: YapGlideTrailColor) {
+        guard color != .themeAccent else { return }
+        let contrast = accessibility.increaseContrast
+        let trail = YapGlideTrailPalette(
+            color: color,
+            accent: theme.glideTrail(increaseContrast: contrast),
+            cap: theme.legendBackdrop(.alpha, increaseContrast: contrast),
+            isDark: isDark
+        )
+        let fills = trail.ramp.map { UIColor($0) }
+        guard let last = fills.last else { return }
+        glideTrailFill = last
+        glideTrailGradient = fills.count > 1 ? GlideTrailGradient(palette: trail, fills: fills) : nil
+    }
+
+    private static func resolveTheme(
+        appearance: YapKeyboardAppearanceMode,
+        fallbackIsDark: Bool,
+        overSystemBackdrop: Bool,
+        accessibility: YapKeyboardAccessibility,
+        isGlassEra: Bool,
+        theme: YapKeyboardThemeID,
+        themeAppearance: YapKeyboardThemeAppearance,
+        blendsWithDock: Bool
     ) -> YapKeyboardSurfacePalette {
         let dark = themeAppearance.isDark(field: appearance, fallbackIsDark: fallbackIsDark)
         // Held to the appearance the material behind is not in: dark keys on a light
@@ -371,12 +419,9 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.deleteFill = rest
         palette.deletePressedFill = pressed
 
-        // Increase Contrast draws the outline the system palette has for it round every key,
-        // and that is the one time Phantom has keys to see.
-        if !contrast {
-            palette.keyStroke = variant.hidesKeycaps ? nil : (dark ? glass.darkEdge : glass.lightEdge)
-            palette.keyStrokeWidth = 2 / 3
-        }
+        // Clear glass has no line round it. Increase Contrast draws the outline the system
+        // palette has for it round every key, and that is the one time Phantom has keys to see.
+        if !contrast { palette.keyStroke = nil }
         if variant.hidesKeycaps {
             palette.hidesKeycaps = true
             palette.glideTrailGlows = true

@@ -20,3 +20,20 @@ from Hugging Face and are licensed by their authors under CC-BY-4.0:
   - NVIDIA Parakeet TDT 0.6B v2 and v3 (https://huggingface.co/nvidia)
   - Parakeet Ultra by Moondream (https://huggingface.co/moondream/parakeet-ultra)
   - Core ML conversions by FluidInference (https://huggingface.co/FluidInference)
+
+The word list and word pairs behind Slide to Type in Yap Keyboard for iPhone
+(ios/YapCore/Sources/YapCore/Keyboard/Glide, written by scripts/ios-glide-word-list.py) are
+drawn from:
+  - SCOWL (http://wordlist.aspell.net), Copyright 2000-2018 by Kevin Atkinson. Permission to
+    use, copy, modify, distribute and sell these word lists, the associated scripts, the
+    output created from the scripts, and its documentation for any purpose is hereby granted
+    without fee, provided that the above copyright notice appears in all copies and that both
+    that copyright notice and this permission notice appear in supporting documentation.
+    Kevin Atkinson makes no representations about the suitability of this array for any
+    purpose. It is provided "as is" without express or implied warranty.
+  - Word counts from Google Books Ngrams (https://books.google.com/ngrams), CC BY 3.0
+  - Word and word pair counts from the English sentences of Tatoeba (https://tatoeba.org),
+    CC BY 2.0 FR
+The swipe decoder's weights were fitted to, and its tests include, recordings from
+swipe.futo.org (https://huggingface.co/datasets/futo-org/swipe.futo.org),
+Copyright (c) 2025 FUTO, licensed under the MIT License.

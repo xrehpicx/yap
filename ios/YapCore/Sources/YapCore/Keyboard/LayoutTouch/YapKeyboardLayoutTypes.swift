@@ -58,7 +58,8 @@ public enum YapKeyboardType: Int, CaseIterable, Codable, Hashable, Sendable {
         !isKeypad && self != .URL
     }
 
-    /// Whether the bottom row may carry a Mic key when the host asks for one.
+    /// Whether the bottom row may carry a Mic key when the host asks for one. Yap's own
+    /// keyboard does not ask: its microphone is on the bar over the keys, in every field.
     public var allowsMicKey: Bool {
         switch self {
         case .default, .asciiCapable, .webSearch: return true
@@ -456,31 +457,26 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
 
     /// The strip over the keys on a portrait iPhone, and the space under it.
     ///
-    /// Measured against the system keyboard, on an iPhone 16 Pro on iOS 27 and again in
-    /// the iOS 27.3 Simulator with the real extension. The four rows matched already, key
-    /// for key. With a 42 pt bar, 6 pt under it and 4 pt under the bottom row, Yap's glass
-    /// sheet came up 21 pt further than the system's and covered that much more of the
-    /// app. Now the bar is 30 pt with 1 pt under it and nothing is left under the bottom
-    /// row: 21 pt less, and the sheet's rim is where the system's is (328 pt from the
-    /// bottom of an iPhone 16 Pro's screen for both).
+    /// Room for the suggestions to stand in: a 34 pt capsule with 5 pt of air over it and
+    /// under it, and 6 pt more before the top row. The bar was 30 pt with 1 pt under it for
+    /// a while, which put the keyboard's rim level with the system's and squeezed three
+    /// words between that rim and the letters.
     ///
-    /// Inside the sheet the two are not quite alike, and cannot be. The system puts about
-    /// 17 pt of its own over a keyboard's view, and its own bottom row sits 4 pt lower
-    /// than a keyboard's view reaches, in the strip that holds Globe and the microphone.
-    /// So Yap's four rows end 4 pt higher than the system's, and the bar over them is
-    /// that much shorter than the room the system has there.
-    public static let portraitAccessoryBarHeight: CGFloat = 30
-    public static let portraitTopReserve: CGFloat = 1
-    /// How far up into the bar a touch still belongs to the top row of keys. The bar is
-    /// drawn almost down to the keys, and a thumb that lands just over a key means the
-    /// key, not the suggestion above it: 5 pt in all with the reserve, where it was 6.
-    public static let portraitTopRowReach: CGFloat = 4
+    /// The four rows match the system keyboard's key for key, as measured on an iPhone 16
+    /// Pro on iOS 27. The glass sheet comes up 19 pt further than the system's, because the
+    /// system puts about 17 pt of its own over a keyboard's view.
+    public static let portraitAccessoryBarHeight: CGFloat = 44
+    public static let portraitTopReserve: CGFloat = 6
+    /// How far up into the bar a touch still belongs to the top row of keys: a thumb that
+    /// lands just over a key means the key, not the suggestion above it. 8 pt in all with
+    /// the reserve, and still under the capsules the suggestions are drawn in.
+    public static let portraitTopRowReach: CGFloat = 2
 
     /// The measurements for a deck `availableWidth` wide.
     public static func resolve(availableWidth: CGFloat, isCompactLandscape: Bool) -> YapKeyboardMetrics {
         if isCompactLandscape {
             return YapKeyboardMetrics(
-                widthClass: .compactLandscape, accessoryBarHeight: 32, topReserve: 3, keyHeight: 34,
+                widthClass: .compactLandscape, accessoryBarHeight: 38, topReserve: 5, keyHeight: 34,
                 rowGap: 7, keyGap: 6, sideGutter: 3, widenedGutter: 12, bottomReserve: 3
             )
         }

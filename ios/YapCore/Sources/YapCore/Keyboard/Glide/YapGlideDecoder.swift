@@ -86,67 +86,101 @@ public protocol YapGlidePersonalizing: Sendable {
 
 /// Reads the path of a finger across the letter keys as a word.
 ///
-/// A path is compared with the path each word would make through the middle of its keys.
 /// Only words that start near where the finger came down and end near where it lifted are
-/// looked at, a few hundred of several thousand. Each is scored in two passes: every one of
-/// them cheaply, by shape, start, end and length, and the best of those closely: by how
-/// well the path visits each key in turn, how far it strays from the word's strokes, and
-/// whether its sharp turns fall on the word's keys. How common a word is settles what the
-/// geometry leaves open.
+/// looked at, a couple of thousand of the list. Each is scored in two passes. The first is
+/// cheap: how far the path keeps from the word's keys, whether it comes by them at about the
+/// right point of its way, and how long it is. The best of those get the closer look, in
+/// which the path is laid over the word's own with some give, so that a corner cut short, a
+/// loop, or a stretch drawn slowly is still compared with the stroke it was meant for. There
+/// it counts both where the finger was and which way it was going. How common a word is, and
+/// what the word before it leads to, settle what the geometry leaves open.
+///
+/// The weights were fitted to 15,000 swipes real people made on their phones (the MIT
+/// licensed swipe.futo.org recordings) and checked on 33,000 by others. See
+/// `YapGlideRealSwipeTests`.
 ///
 /// Pure arithmetic on a few kilobytes of scratch memory: no model, no file, no thread of
 /// its own. A decode takes well under a millisecond in a release build.
 public struct YapGlideDecoder: Sendable {
-    /// How many points both paths are resampled to for the shape comparison.
-    public static let sampleCount = 24
-    /// A key this close to where the path starts or ends may be the word's first or last,
-    /// in key widths: the key itself and the ones round it.
-    public static let endKeyReach = 1.15
-    /// How many of the cheaply scored words get the closer look.
-    public static let shortlistLimit = 24
-    /// A path further than this from every word is read as no word at all. Hand-drawn
-    /// paths of the right word, sloppy ones included, come in under 1.0.
-    public static let maximumDistance = 1.1
+    /// How many points both paths are resampled to for the close comparison.
+    static let sampleCount = 28
+    /// How far apart along their ways two points may be and still be compared, in samples.
+    static let sampleSlack = 8
+    /// A word may start on a key this close to where the finger came down, in key widths. A
+    /// thumb starts within 0.7 of its key 19 times in 20. What it misses by is held against
+    /// the word, gently at first; this only bounds the search.
+    public static let startKeyReach = 1.5
+    /// The same for where it lifts. A thumb is much less careful there: 1.1 is ordinary.
+    public static let endKeyReach = 2.0
+    /// How many of the cheaply scored words get the closer look. The word that was meant is
+    /// among them 199 times in 200.
+    public static let shortlistLimit = 64
+    /// A path further than this from every word, in key widths, is read as no word at all.
+    public static let maximumDistance = 0.95
     /// A slide no longer than this, in key widths, is one key to the next or the one
-    /// after. It is only a word when it starts and ends on that word's own first and last
-    /// keys: "a" to "s" is "as", and "q" to "w" is a finger that slipped onto "w".
+    /// after. It is only a word when it starts and ends close to that word's own first and
+    /// last keys: "a" to "s" is "as", and "q" to "w" is a finger that slipped onto "w".
     public static let shortSlideLength = 1.8
-    public static let shortSlideEndReach = 0.9
+    public static let shortSlideEndReach = 1.45
 
-    // What each part of the comparison counts for. Distances are in key widths. The
-    // values were settled against several thousand synthetic glides, tidy and sloppy
-    // (`YapGlideDecoderTests`), not against recordings of real fingers.
+    /// What each part of the first pass counts for. Distances are squared key widths.
+    enum Glance {
+        static let startX = 4.2, startY = 5.0
+        static let endX = 1.55, endY = 3.0
+        /// The keys the path keeps furthest from, and all of them together.
+        static let worstKey = 2.25, everyKey = 0.3
+        /// How far along the path a key is passed, against how far along the word it is.
+        static let order = 18.0, orderLimit = 0.09
+        static let length = 12.7
+        static let prior = 0.88
+    }
 
-    /// The two paths, point for point along their length.
-    static let shapeWeight = 0.40
-    /// How closely the path passes each of the word's keys, in their order.
-    static let alignmentWeight = 0.25
-    /// How far the path strays from the word's strokes anywhere along it.
-    static let coverWeight = 0.35
-    /// Where the path starts and ends against the word's first and last keys.
-    static let endsWeight = 0.18
-    /// How far the path's sharp turns are from any of the word's keys.
-    static let cornerWeight = 0.08
-    /// A path much longer or shorter than the word's own.
-    static let lengthWeight = 0.15
-    /// How much one unit of `YapGlideLexicon.prior` counts against the geometry.
-    static let priorWeight = 0.25
-    /// How far off, in key widths, a path can be drawn and still be an ordinary glide of
-    /// the word. Distances are judged against it.
-    static let tolerance = 0.36
-    /// A long path says more about its word than a short one, so its misses count for
-    /// more against how common a word is: this much, and this much more per key width
-    /// of travel up to `evidenceTravelLimit`.
-    static let evidenceBase = 0.6
-    static let evidencePerKeyWidth = 0.12
-    static let evidenceTravelLimit = 14.0
-    /// What a word the previous one usually leads to gains.
+    /// What each part of the close look counts for, in units of the score.
+    enum Weight {
+        /// How far the finger was from where the word has it, squared, and how much more
+        /// that counts for each key width of the path: a long path says more.
+        static let place = 1.03, placePerKeyWidth = 0.047
+        /// How differently the two were heading: 0 the same way, 2 the opposite.
+        static let heading = 3.14, headingPerKeyWidth = 0.21
+        static let evidenceTravelLimit = 20.0
+        static let startX = 0.77, startY = 0.96
+        static let endX = 0.255, endY = 0.425
+        /// Each sharp turn of the path that is at none of the word's keys.
+        static let corner = 0.235
+        /// A path shorter than the word's own. A longer one is only a hand that overshoots.
+        static let short = 2.68
+        /// One unit of `YapGlideLexicon.prior`: how much commoner another word is.
+        static let prior = 0.25
+        /// One unit of `YapGlideContext.weight`: how much likelier the word before makes it.
+        static let context = 0.176
+    }
+    /// The first of what is wrong with a path counts for more than the last: a word it is
+    /// drawn through with care is set well apart from the next key's, and one it misses by a
+    /// lot is not much worse for being missed by more.
+    static func judged(_ cost: Double) -> Double {
+        1.6 * 2.2 * log(1 + cost / 2.2)
+    }
+
+    /// How much a difference in heading counts while the two paths are being laid over each
+    /// other, against a squared key width.
+    static let headingInWarp = 0.12
+    /// The furthest one point can count for, squared: a slip is a slip, however far it went.
+    static let placeLimit = 4.0
+
+    /// What a word gains that `YapNextWordTable` expects after the previous one.
     static let followerBonus = 0.55
     /// The most a word gains for being one this user types. Enough to settle a close call.
     static let maximumPersonalBoost = 1.0
     /// The most a word gains for having been put in another's place. A path drawn clearly
     /// through the other word's keys still reads as that word.
     public static let maximumCorrectionBonus = 2.4
+    /// How far behind the word that went in another may be and still be offered beside it,
+    /// for a word of this `YapGlideLexicon.prior`. An everyday word is worth offering for a
+    /// path that only leans its way. A rare one has to fit nearly as well as the word that
+    /// went in: an empty place in the bar is better than a word nobody could have meant.
+    static func alternateReach(prior: Float) -> Double {
+        min(max(1.8 - 0.75 * (Double(prior) - 3.7), 0.5), 1.8)
+    }
 
     /// The lexicons to read from: the language's, and the user's own words.
     public var lexicons: [YapGlideLexicon]
@@ -172,206 +206,27 @@ public struct YapGlideDecoder: Sendable {
         previousWord: String? = nil,
         limit: Int = 3
     ) -> [YapGlideCandidate] {
-        guard path.count >= 2, limit > 0 else { return [] }
+        guard limit > 0 else { return [] }
         let geometry = personalization.map { geometry.adapted(by: $0.glideThumbDrift) } ?? geometry
-        let unit = Double(geometry.keyPitch)
+        guard let stroke = YapGlideStroke(path: path, geometry: geometry) else { return [] }
 
-        // Everything from here on is in key widths.
-        var keyX = [Double](repeating: 0, count: 26)
-        var keyY = [Double](repeating: 0, count: 26)
-        for key in 0..<26 {
-            keyX[key] = Double(geometry.centers[key].x) / unit
-            keyY[key] = Double(geometry.centers[key].y) / unit
-        }
-        var rawX = [Double](repeating: 0, count: path.count)
-        var rawY = [Double](repeating: 0, count: path.count)
-        for (index, point) in path.enumerated() {
-            rawX[index] = Double(point.x) / unit
-            rawY[index] = Double(point.y) / unit
-        }
-        let userLength = Self.length(rawX, rawY, count: path.count)
-        guard userLength > 0.4 else { return [] }
-
-        let samples = Self.sampleCount
-        var userX = [Double](repeating: 0, count: samples)
-        var userY = [Double](repeating: 0, count: samples)
-        Self.resample(rawX, rawY, count: path.count, length: userLength, into: &userX, &userY, samples: samples)
-
-        // A finer copy for following the path key by key: a point every quarter key.
-        let fine = min(max(Int(userLength / 0.25), samples), 96)
-        var fineX = [Double](repeating: 0, count: fine)
-        var fineY = [Double](repeating: 0, count: fine)
-        Self.resample(rawX, rawY, count: path.count, length: userLength, into: &fineX, &fineY, samples: fine)
-        let corners = Self.corners(fineX, fineY, count: fine)
-
-        let startX = rawX[0], startY = rawY[0]
-        let endX = rawX[path.count - 1], endY = rawY[path.count - 1]
-        let firstKeys = Self.keys(near: startX, startY, keyX, keyY)
-        let lastKeys = Self.keys(near: endX, endY, keyX, keyY)
-
-        var followers: [String] = []
-        if let previousWord, !previousWord.isEmpty {
-            followers = YapNextWordTable.predictions(after: previousWord).map { $0.lowercased() }
-        }
-
-        struct Scored {
-            var lexicon: Int
-            var word: Int
-            var cost: Double
-            var shape: Double
-            var ends: Double
-            var length: Double
-        }
-
-        let evidence = Self.evidenceBase
-            + Self.evidencePerKeyWidth * min(userLength, Self.evidenceTravelLimit)
-
-        // First pass: every word that starts and ends in the right places, by shape alone.
-        var shortlist: [Scored] = []
-        shortlist.reserveCapacity(Self.shortlistLimit + 1)
-        var worstKept = Double.infinity
-        var idealX = [Double](repeating: 0, count: samples)
-        var idealY = [Double](repeating: 0, count: samples)
-        var wordX = [Double](repeating: 0, count: YapGlideLexicon.maximumKeys)
-        var wordY = [Double](repeating: 0, count: YapGlideLexicon.maximumKeys)
-
-        for (lexiconIndex, lexicon) in lexicons.enumerated() {
-            lexicon.keys.withUnsafeBufferPointer { allKeys in
-                for first in firstKeys {
-                    for last in lastKeys {
-                        let bucket = first * 26 + last
-                        let from = Int(lexicon.bucketStart[bucket])
-                        let to = Int(lexicon.bucketStart[bucket + 1])
-                        guard from < to else { continue }
-                        for slot in from..<to {
-                            let word = Int(lexicon.bucketItems[slot])
-                            let keyFrom = Int(lexicon.keyStart[word])
-                            let keyCount = Int(lexicon.keyStart[word + 1]) - keyFrom
-                            var idealLength = 0.0
-                            for offset in 0..<keyCount {
-                                let key = Int(allKeys[keyFrom + offset])
-                                wordX[offset] = keyX[key]
-                                wordY[offset] = keyY[key]
-                                if offset > 0 {
-                                    let dx = wordX[offset] - wordX[offset - 1]
-                                    let dy = wordY[offset] - wordY[offset - 1]
-                                    idealLength += (dx * dx + dy * dy).squareRoot()
-                                }
-                            }
-                            // A short word is not a long scribble, nor the other way round.
-                            let ratio = (userLength + 0.6) / (idealLength + 0.6)
-                            guard ratio > 0.42, ratio < 2.6 else { continue }
-                            let lengthCost = abs(log(ratio))
-                            let prior = Double(lexicon.prior[word]) * Self.priorWeight
-                            let ends = Self.distance(startX, startY, wordX[0], wordY[0])
-                                + Self.distance(endX, endY, wordX[keyCount - 1], wordY[keyCount - 1])
-                            if userLength <= Self.shortSlideLength, ends > Self.shortSlideEndReach { continue }
-                            let floor = Self.endsWeight * ends + Self.lengthWeight * lengthCost
-                            // Cannot make the shortlist whatever its shape is.
-                            if shortlist.count >= Self.shortlistLimit, evidence * Self.judged(floor) + prior >= worstKept {
-                                continue
-                            }
-                            Self.resample(
-                                wordX, wordY, count: keyCount, length: idealLength,
-                                into: &idealX, &idealY, samples: samples
-                            )
-                            var shape = 0.0
-                            for index in 0..<samples {
-                                let dx = userX[index] - idealX[index]
-                                let dy = userY[index] - idealY[index]
-                                shape += (dx * dx + dy * dy).squareRoot()
-                            }
-                            shape /= Double(samples)
-                            let cost = evidence * Self.judged(
-                                (Self.shapeWeight + Self.alignmentWeight + Self.coverWeight) * shape + floor
-                            ) + prior
-                            if shortlist.count >= Self.shortlistLimit, cost >= worstKept { continue }
-                            shortlist.append(Scored(
-                                lexicon: lexiconIndex, word: word, cost: cost,
-                                shape: shape, ends: ends, length: lengthCost
-                            ))
-                            if shortlist.count > Self.shortlistLimit {
-                                shortlist.sort { $0.cost < $1.cost }
-                                shortlist.removeLast()
-                            }
-                            if shortlist.count >= Self.shortlistLimit {
-                                worstKept = shortlist.map(\.cost).max() ?? .infinity
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        guard !shortlist.isEmpty else { return [] }
-
-        // Second pass: the shortlist, by how the path visits each key and turns its corners.
-        var reach = [Double](repeating: 0, count: fine)
+        let followers = YapGlideContext.followers(of: previousWord)
         var results: [YapGlideCandidate] = []
+        let shortlist = shortlist(for: stroke)
         results.reserveCapacity(shortlist.count)
+        var bench = YapGlideBench()
+        var reach: [String: Double] = [:]
         for entry in shortlist {
             let lexicon = lexicons[entry.lexicon]
-            let keyFrom = Int(lexicon.keyStart[entry.word])
-            let keyCount = Int(lexicon.keyStart[entry.word + 1]) - keyFrom
-            for offset in 0..<keyCount {
-                let key = Int(lexicon.keys[keyFrom + offset])
-                wordX[offset] = keyX[key]
-                wordY[offset] = keyY[key]
-            }
-
-            // The least total distance at which the path can pass the keys in their order:
-            // `reach[i]` is the best way of having reached the current key by point `i`.
-            for index in 0..<fine {
-                reach[index] = Self.distance(fineX[index], fineY[index], wordX[0], wordY[0])
-            }
-            for offset in 1..<keyCount {
-                var best = Double.infinity
-                for index in 0..<fine {
-                    best = min(best, reach[index])
-                    reach[index] = best + Self.distance(fineX[index], fineY[index], wordX[offset], wordY[offset])
-                }
-            }
-            let alignment = (reach.min() ?? 0) / Double(keyCount)
-
-            // Every sharp turn of the finger should be at one of the word's keys.
-            var cornerCost = 0.0
-            for corner in corners {
-                var nearest = Double.infinity
-                for offset in 0..<keyCount {
-                    nearest = min(nearest, Self.distance(fineX[corner], fineY[corner], wordX[offset], wordY[offset]))
-                }
-                cornerCost += min(nearest, 1.5)
-            }
-            if !corners.isEmpty { cornerCost /= Double(corners.count) }
-
-            // How far the path strays from the word's own, whatever the order: a loop out
-            // to a key the word does not have is a long way from every stroke of it.
-            // Every other point is plenty: they are a quarter of a key apart.
-            var stray = 0.0
-            var strayed = 0
-            for index in stride(from: 0, to: fine, by: 2) {
-                var nearest = Double.infinity
-                for offset in 1..<keyCount {
-                    nearest = min(nearest, Self.squaredDistanceToSegment(
-                        fineX[index], fineY[index],
-                        wordX[offset - 1], wordY[offset - 1], wordX[offset], wordY[offset]
-                    ))
-                }
-                stray += nearest
-                strayed += 1
-            }
-            let cover = (stray / Double(max(strayed, 1))).squareRoot()
-
-            let distance = Self.shapeWeight * entry.shape + Self.alignmentWeight * alignment
-                + Self.coverWeight * cover
-                + Self.endsWeight * entry.ends + Self.cornerWeight * cornerCost
-                + Self.lengthWeight * entry.length
-            guard distance <= Self.maximumDistance else { continue }
-            var score = -evidence * Self.judged(distance) - Double(lexicon.prior[entry.word]) * Self.priorWeight
+            let evidence = bench.compare(stroke, with: lexicon, word: entry.word)
+            guard evidence.distance <= Self.maximumDistance else { continue }
             let text = lexicon.words[entry.word]
-            if !followers.isEmpty, followers.contains(text.lowercased()) {
-                score += Self.followerBonus
+            var score = -Self.judged(evidence.cost) - Double(lexicon.prior[entry.word]) * Weight.prior
+            if !followers.isEmpty, let weight = followers[YapGlideContext.key(text)] {
+                score += weight * Weight.context
             }
-            results.append(YapGlideCandidate(word: text, score: score, distance: distance))
+            results.append(YapGlideCandidate(word: text, score: score, distance: evidence.distance))
+            reach[text] = Self.alternateReach(prior: lexicon.prior[entry.word])
         }
 
         Self.sort(&results)
@@ -381,10 +236,103 @@ public struct YapGlideDecoder: Sendable {
         var unique: [YapGlideCandidate] = []
         var seen = Set<String>()
         for candidate in results where seen.insert(candidate.word.lowercased()).inserted {
+            if let best = unique.first, best.score - candidate.score > reach[candidate.word] ?? 0 { continue }
             unique.append(candidate)
             if unique.count == limit { break }
         }
         return unique
+    }
+
+    // MARK: First pass
+
+    struct Entry {
+        var lexicon: Int
+        var word: Int
+        var cost: Double
+    }
+
+    /// The words worth a close look, in no order.
+    func shortlist(for stroke: YapGlideStroke) -> [Entry] {
+        let firstKeys = stroke.keys(within: Self.startKeyReach, ofX: stroke.startX, y: stroke.startY)
+        let lastKeys = stroke.keys(within: Self.endKeyReach, ofX: stroke.endX, y: stroke.endY)
+        let isShortSlide = stroke.length <= Self.shortSlideLength
+        let logLength = log(stroke.length + 0.6)
+
+        // The best so far as a heap with the worst of them on top: most words are turned
+        // away by one comparison with it.
+        var heap = YapGlideHeap(capacity: Self.shortlistLimit)
+        stroke.withKeys { keys in
+            for (lexiconIndex, lexicon) in lexicons.enumerated() {
+                lexicon.keys.withUnsafeBufferPointer { allKeys in
+                lexicon.keyStart.withUnsafeBufferPointer { keyStart in
+                lexicon.bucketItems.withUnsafeBufferPointer { items in
+                lexicon.prior.withUnsafeBufferPointer { priors in
+                    for first in firstKeys {
+                        let sx = stroke.startX - keys.x[first], sy = stroke.startY - keys.y[first]
+                        let startCost = Glance.startX * sx * sx + Glance.startY * sy * sy
+                        for last in lastKeys {
+                            let ex = stroke.endX - keys.x[last], ey = stroke.endY - keys.y[last]
+                            if isShortSlide,
+                               (sx * sx + sy * sy).squareRoot() + (ex * ex + ey * ey).squareRoot() > Self.shortSlideEndReach {
+                                continue
+                            }
+                            let endsCost = startCost + Glance.endX * ex * ex + Glance.endY * ey * ey
+                            let bucket = first * 26 + last
+                            var slot = Int(lexicon.bucketStart[bucket])
+                            let end = Int(lexicon.bucketStart[bucket + 1])
+                            while slot < end {
+                                let word = Int(items[slot])
+                                slot += 1
+                                var cost = endsCost + Glance.prior * Double(priors[word])
+                                // The commonest are first in a bucket: the rest cost more still.
+                                if cost >= heap.worst { break }
+                                let from = Int(keyStart[word]), to = Int(keyStart[word + 1])
+
+                                var length = 0.0
+                                var worst = 0.0, sum = 0.0
+                                var previous = Int(allKeys[from])
+                                var index = from + 1
+                                while index < to {
+                                    let key = Int(allKeys[index])
+                                    length += keys.gap[previous * 26 + key]
+                                    if index < to - 1 {
+                                        let miss = keys.miss[key]
+                                        if miss > worst { worst = miss }
+                                        sum += miss < 1 ? miss : 1
+                                    }
+                                    previous = key
+                                    index += 1
+                                }
+                                cost += Glance.worstKey * worst + Glance.everyKey * sum
+                                if cost >= heap.worst { continue }
+                                let ratio = logLength - log(length + 0.6)
+                                cost += Glance.length * ratio * ratio
+                                if cost >= heap.worst { continue }
+
+                                var travelled = 0.0, order = 0.0
+                                let scale = length > 0 ? 1 / length : 0
+                                previous = first
+                                index = from + 1
+                                while index < to - 1 {
+                                    let key = Int(allKeys[index])
+                                    travelled += keys.gap[previous * 26 + key]
+                                    // A key passed twice is taken at whichever time suits.
+                                    let place = travelled * scale
+                                    let one = place - keys.firstVisit[key], two = place - keys.secondVisit[key]
+                                    let off = min(one * one, two * two)
+                                    order += off < Glance.orderLimit ? off : Glance.orderLimit
+                                    previous = key
+                                    index += 1
+                                }
+                                cost += Glance.order * order
+                                heap.offer(Entry(lexicon: lexiconIndex, word: word, cost: cost))
+                            }
+                        }
+                    }
+                }}}}
+            }
+        }
+        return heap.entries
     }
 
     // MARK: Personal scoring
@@ -430,128 +378,5 @@ public struct YapGlideDecoder: Sendable {
             winner = next.index
         }
         sort(&results)
-    }
-
-    // MARK: Arithmetic
-
-    /// A distance as the score counts it: little for a path within the tolerance, and
-    /// steeply more beyond it, so one clear miss outweighs how common a word is.
-    @inline(__always)
-    static func judged(_ distance: Double) -> Double {
-        let scaled = distance / tolerance
-        return scaled * scaled / 2
-    }
-
-    @inline(__always)
-    static func distance(_ ax: Double, _ ay: Double, _ bx: Double, _ by: Double) -> Double {
-        let dx = ax - bx
-        let dy = ay - by
-        return (dx * dx + dy * dy).squareRoot()
-    }
-
-    @inline(__always)
-    static func squaredDistanceToSegment(
-        _ px: Double, _ py: Double, _ ax: Double, _ ay: Double, _ bx: Double, _ by: Double
-    ) -> Double {
-        let abx = bx - ax, aby = by - ay
-        let lengthSquared = abx * abx + aby * aby
-        var t = 0.0
-        if lengthSquared > 0 {
-            t = min(max(((px - ax) * abx + (py - ay) * aby) / lengthSquared, 0), 1)
-        }
-        let dx = px - (ax + abx * t), dy = py - (ay + aby * t)
-        return dx * dx + dy * dy
-    }
-
-    static func length(_ x: [Double], _ y: [Double], count: Int) -> Double {
-        var total = 0.0
-        for index in 1..<max(count, 1) {
-            total += distance(x[index], y[index], x[index - 1], y[index - 1])
-        }
-        return total
-    }
-
-    /// `samples` points spaced evenly along a polyline, its two ends included.
-    static func resample(
-        _ x: [Double], _ y: [Double], count: Int, length: Double,
-        into outX: inout [Double], _ outY: inout [Double], samples: Int
-    ) {
-        guard count > 1, length > 0 else {
-            for index in 0..<samples {
-                outX[index] = x[0]
-                outY[index] = y[0]
-            }
-            return
-        }
-        let step = length / Double(samples - 1)
-        outX[0] = x[0]
-        outY[0] = y[0]
-        var produced = 1
-        var travelled = 0.0
-        var segment = 1
-        var segmentStart = 0.0
-        var segmentLength = distance(x[1], y[1], x[0], y[0])
-        while produced < samples - 1 {
-            let target = step * Double(produced)
-            while segment < count - 1, segmentStart + segmentLength < target {
-                segmentStart += segmentLength
-                segment += 1
-                segmentLength = distance(x[segment], y[segment], x[segment - 1], y[segment - 1])
-            }
-            travelled = target - segmentStart
-            let fraction = segmentLength > 0 ? min(max(travelled / segmentLength, 0), 1) : 0
-            outX[produced] = x[segment - 1] + (x[segment] - x[segment - 1]) * fraction
-            outY[produced] = y[segment - 1] + (y[segment] - y[segment - 1]) * fraction
-            produced += 1
-        }
-        outX[samples - 1] = x[count - 1]
-        outY[samples - 1] = y[count - 1]
-    }
-
-    /// The keys a path may start or end on: every one within `endKeyReach` of the point,
-    /// and the nearest whatever its distance.
-    static func keys(near x: Double, _ y: Double, _ keyX: [Double], _ keyY: [Double]) -> [Int] {
-        var found: [Int] = []
-        var nearest = 0
-        var nearestDistance = Double.infinity
-        for key in 0..<26 {
-            let gap = distance(x, y, keyX[key], keyY[key])
-            if gap < nearestDistance {
-                nearestDistance = gap
-                nearest = key
-            }
-            if gap <= endKeyReach { found.append(key) }
-        }
-        if !found.contains(nearest) { found.append(nearest) }
-        return found
-    }
-
-    /// Where the path turns sharply: indices into the fine path. A turn is measured over
-    /// half a key on either side, so a wobble of the finger is not one.
-    static func corners(_ x: [Double], _ y: [Double], count: Int) -> [Int] {
-        let span = 2
-        guard count > 2 * span + 1 else { return [] }
-        var turn = [Double](repeating: 0, count: count)
-        for index in span..<(count - span) {
-            let ax = x[index] - x[index - span], ay = y[index] - y[index - span]
-            let bx = x[index + span] - x[index], by = y[index + span] - y[index]
-            let la = (ax * ax + ay * ay).squareRoot(), lb = (bx * bx + by * by).squareRoot()
-            guard la > 0.05, lb > 0.05 else { continue }
-            let cosine = min(max((ax * bx + ay * by) / (la * lb), -1), 1)
-            turn[index] = acos(cosine)
-        }
-        var found: [Int] = []
-        let sharp = Double.pi * 55 / 180
-        for index in span..<(count - span) where turn[index] >= sharp {
-            // The sharpest point of a turn, once.
-            if turn[index] >= turn[index - 1], turn[index] > turn[index + 1] {
-                if let last = found.last, index - last <= span {
-                    if turn[index] > turn[last] { found[found.count - 1] = index }
-                } else {
-                    found.append(index)
-                }
-            }
-        }
-        return found
     }
 }

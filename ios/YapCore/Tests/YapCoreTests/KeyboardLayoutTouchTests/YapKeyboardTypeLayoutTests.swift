@@ -277,17 +277,18 @@ final class YapKeyboardTypeLayoutTests: XCTestCase {
         XCTAssertEqual(bottomRow(both), [.layerToggle, .globe, .mic, .space, .return])
         XCTAssertEqual(bottomRow(layout(.default, mic: true)), [.layerToggle, .mic, .space, .return])
 
-        // Without a Globe its width goes back to `123` and Space.
-        XCTAssertGreaterThan(plain.required(.layerToggle).visualFrame.width, globe.required(.layerToggle).visualFrame.width)
-        XCTAssertGreaterThan(plain.required(.space).visualFrame.width, both.required(.space).visualFrame.width)
-        // `123` and Globe together take what `123` took alone, so Space does not move.
-        // To a rounding error: the gap between keys is a third of a point, not a whole one.
-        let spaceBesideGlobe = globe.required(.space).visualFrame
-        let spaceAlone = plain.required(.space).visualFrame
-        XCTAssertEqual(spaceBesideGlobe.minX, spaceAlone.minX, accuracy: 0.0001)
-        XCTAssertEqual(spaceBesideGlobe.maxX, spaceAlone.maxX, accuracy: 0.0001)
-        XCTAssertEqual(spaceBesideGlobe.minY, spaceAlone.minY)
-        XCTAssertEqual(spaceBesideGlobe.height, spaceAlone.height)
+        // `123` is the same key in all of them, and Space has what the others leave.
+        for other in [globe, both] {
+            XCTAssertEqual(other.required(.layerToggle).visualFrame, plain.required(.layerToggle).visualFrame)
+            XCTAssertEqual(other.required(.return).visualFrame, plain.required(.return).visualFrame)
+        }
+        let spaces = [plain, globe, both].map { $0.required(.space).visualFrame.width }
+        XCTAssertGreaterThan(spaces[0], spaces[1])
+        XCTAssertGreaterThan(spaces[1], spaces[2])
+        // On Yap's own keyboard, with neither: wider than six letters.
+        let unit = plain.required(.character("q")).visualFrame.width
+        XCTAssertGreaterThan(spaces[0], 6 * unit)
+        XCTAssertGreaterThan(spaces[0], 0.5 * plain.size.width)
         XCTAssertEqual(globe.required(.globe).role, .globe)
         XCTAssertEqual(both.required(.mic).role, .mic)
     }
