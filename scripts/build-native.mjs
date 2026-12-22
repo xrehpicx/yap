@@ -241,6 +241,7 @@ writeFileSync(
   <key>NSAudioCaptureUsageDescription</key><string>Yap captures system meeting audio alongside your microphone to separate you from remote speakers on this Mac.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Yap finds your other Macs running Yap nearby so you can sync Voice IDs and record one meeting with several microphones, end-to-end encrypted, and syncs with Yap on your paired iPhone. Everything stays on your local network.</string>
   <key>NSBonjourServices</key><array><string>_yap-meeting._tcp</string><string>_yap-sync._tcp</string></array>
+  <key>NSUserActivityTypes</key><array><string>com.yap-dictate.activity.meeting-playback</string></array>
 </dict>
 </plist>
 `,

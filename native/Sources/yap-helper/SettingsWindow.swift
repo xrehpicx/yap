@@ -284,6 +284,8 @@ final class AppStore: ObservableObject {
     // Meeting Notetaker state
     @Published var isRecordingMeeting: Bool = false
     @Published var isMeetingPaused: Bool = false
+    /// The user's own microphone is muted in the meeting being recorded.
+    @Published var isMeetingMicMuted: Bool = false
     @Published var isFinalizingMeeting: Bool = false
     @Published var activeMeetingId: String? = nil
     @Published var finalizingMeetingIds: Set<String> = []
@@ -826,10 +828,14 @@ final class AppStore: ObservableObject {
 
     /// Opens an ambient moment on the Ambient tab, never in MEETINGS: the timeline switches to its
     /// day and expands it, and with `focused` opens the conversation reader scoped to the
-    /// conversation around `timestampSeconds`. Leaves `selectedMeetingId` alone.
-    func openAmbientMoment(id: String, at timestampSeconds: Double? = nil, focused: Bool = false) {
+    /// conversation around `timestampSeconds`, playing from there unless `autoplay` is off.
+    /// Leaves `selectedMeetingId` alone.
+    func openAmbientMoment(
+        id: String, at timestampSeconds: Double? = nil, focused: Bool = false, autoplay: Bool = true
+    ) {
         pendingAmbientJump = AmbientJumpTarget(
-            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused)
+            sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused,
+            autoplay: autoplay)
         showingSpeakerProfiles = false
         selectedTab = .ambient
     }
@@ -852,11 +858,14 @@ final class AppStore: ObservableObject {
 
     /// Queues a jump to `seconds` in a saved session: it fires as soon as that session's
     /// transcript is open, and again to start playback once its audio has loaded. Select the
-    /// session after calling this.
-    func prepareMeetingJump(id: String, at seconds: Double) {
-        let jump = MeetingMomentJump(meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil)
+    /// session after calling this. Without `autoplay` the playhead goes there and waits.
+    func prepareMeetingJump(id: String, at seconds: Double, autoplay: Bool = true) {
+        let jump = MeetingMomentJump(
+            meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil, autoplay: autoplay)
         if selectedMeetingDocument?.id == id {
-            pendingMeetingJump = nil
+            // The meeting can be open with its audio let go of (another tab was showing). A jump
+            // that only moves the playhead then waits for the audio: see `handleMomentJump`.
+            pendingMeetingJump = autoplay ? nil : jump
             meetingMomentJump = jump
         } else {
             pendingMeetingJump = jump

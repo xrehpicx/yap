@@ -1,5 +1,6 @@
 import Accelerate
 import AVFoundation
+import Combine
 import Foundation
 
 /// Main-thread audio player for saved meeting recordings (`audio.m4a` / `audio.wav`, generated on
@@ -76,6 +77,15 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     /// Playback automatically jumps over these gaps so the listener never sits through dead silence.
     private(set) var peerMutedAudioSpans: [ClosedRange<Double>] = []
     private let prepQueue = DispatchQueue(label: "yap.meeting.audio.prep", qos: .userInitiated)
+
+    /// A meeting picked up from another device never opens over something that is playing.
+    private var handoffObservation: AnyCancellable?
+
+    override init() {
+        super.init()
+        handoffObservation = NotificationCenter.default.publisher(for: .yapHandoffWillOpen)
+            .sink { [weak self] _ in self?.pause() }
+    }
 
     deinit {
         isolationTask?.cancel()
@@ -324,6 +334,28 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
                 isPlaying = true
                 startTimer()
             }
+        }
+    }
+
+    /// Pauses where it is, and drops a clip that was still loading. Never starts anything.
+    func pause() {
+        clearClipMetadata()
+        guard isPlaying else { return }
+        if let player {
+            player.pause()
+            currentTime = player.currentTime
+        }
+        isPlaying = false
+        stopTimer()
+    }
+
+    /// Goes to `seconds` and plays from there, or waits there paused, whatever was playing before.
+    func go(to seconds: Double, autoplay: Bool) {
+        if autoplay {
+            play(from: seconds)
+        } else {
+            pause()
+            seek(to: seconds)
         }
     }
 

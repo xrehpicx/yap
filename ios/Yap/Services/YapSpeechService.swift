@@ -931,6 +931,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     private var cpuFallbackRelease: Task<Void, Never>?
 
     private var active: ActiveDictation?
+    /// A dictation or a voice caption has the microphone from here on, or has let go of it:
+    /// the last of its audio is in.
+    var onDictationHoldsMicrophone: ((Bool) -> Void)?
     private var levelTimer: Timer?
     private var partialTask: Task<Void, Never>?
     private var demoTask: Task<Void, Never>?
@@ -2110,6 +2113,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             usesPairedMac: usesPairedMac
         )
         active = dictation
+        // Before the engine is up: a paused meeting may have the whole app's input muted.
+        onDictationHoldsMicrophone?(true)
         let id = dictation.id
         // From this moment the dictation has the microphone: what is said belongs to it
         // and not to the conversation being captured. Ambient and meeting capture is
@@ -2382,6 +2387,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         recognitionTask = nil
         recognitionRequest = nil
         active = nil
+        onDictationHoldsMicrophone?(false)
         // The microphone is the conversation's again.
         ambientBox.setPaused(false, reason: .dictation)
     }

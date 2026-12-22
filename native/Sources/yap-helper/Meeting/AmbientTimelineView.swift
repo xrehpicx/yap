@@ -8,9 +8,11 @@ import SwiftUI
 struct AmbientUnlockRequest {
     let sessionID: String
     let id = UUID()
+    let epoch = PlaybackHandoff.epoch
 
+    /// Not once a meeting was picked up from another device since: the moment stays locked.
     func accepts(_ response: UUID, tab: AppStore.Tab) -> Bool {
-        id == response && tab == .ambient
+        id == response && tab == .ambient && epoch == PlaybackHandoff.epoch
     }
 }
 
@@ -33,7 +35,8 @@ struct AmbientTimelineView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @StateObject private var playback = AmbientPlayback()
+    @StateObject private var playback: AmbientPlayback
+    private let vaultBackend: AmbientVaultKeyBackend
     @State private var activity = TabActivityState()
     @State private var docsReloadNonce = 0
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
@@ -103,7 +106,13 @@ struct AmbientTimelineView: View {
     private static let centerReserve: CGFloat = 236
     private static let centerReserveWithSleeve: CGFloat = 276
 
-    init(store: AppStore, isActiveTab: Bool = true) {
+    /// Tests bring a `playback` they can watch, and a `vaultBackend` that asks for no Touch ID.
+    init(
+        store: AppStore, isActiveTab: Bool = true, playback: AmbientPlayback? = nil,
+        vaultBackend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+    ) {
+        _playback = StateObject(wrappedValue: playback ?? AmbientPlayback())
+        self.vaultBackend = vaultBackend
         _store = ObservedObject(wrappedValue: store)
         _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
         _attachmentsModel = ObservedObject(wrappedValue: store.attachments)
@@ -131,7 +140,7 @@ struct AmbientTimelineView: View {
             _consumedJumpId = State(initialValue: rec.isEncrypted ? nil : jump.id)
             if jump.openFocusedView && !rec.isEncrypted {
                 _focus = State(initialValue: AmbientConversationFocus(
-                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds))
+                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay))
             }
         }
     }
@@ -404,6 +413,10 @@ struct AmbientTimelineView: View {
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .yapHandoffWillOpen)) { _ in
+            playRequest = nil
+            unlockRequest = nil
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
             unlockRequest = nil
             if unlockedSession != nil {
@@ -515,11 +528,13 @@ struct AmbientTimelineView: View {
         filter = .all
         selectedDay = calendar.startOfDay(for: m.start)
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
-            unlockMoment(m, openFocusedAt: jump.openFocusedView ? (jump.timestampSeconds ?? 0) : nil)
+            unlockMoment(
+                m, openFocusedAt: jump.openFocusedView ? (jump.timestampSeconds ?? 0) : nil, autoplay: jump.autoplay)
         } else {
             expandedId = m.id
             focus = jump.openFocusedView
-                ? AmbientConversationFocus(sessionId: m.id, timestampSeconds: jump.timestampSeconds)
+                ? AmbientConversationFocus(
+                    sessionId: m.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay)
                 : nil
         }
     }
@@ -1772,7 +1787,7 @@ struct AmbientTimelineView: View {
     }
 
     /// Prompts Touch ID via the Mac's Secure Enclave to decrypt ONE Ambient moment for this single view.
-    private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil) {
+    private func unlockMoment(_ m: AmbientTimelineMoment, openFocusedAt: Double? = nil, autoplay: Bool = true) {
         guard unlockingId == nil else { return }
         lockActiveUnlockedSession()
         let request = AmbientUnlockRequest(sessionID: m.id)
@@ -1781,10 +1796,11 @@ struct AmbientTimelineView: View {
         unlockErrorMessage = nil
         let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
         let cues = store.ambientCues
+        let backend = vaultBackend
         let reason = "Unlock Ambient moment (\(AmbientFormat.time.string(from: m.start)))"
         Task.detached(priority: .userInitiated) {
             do {
-                let session = try AmbientVault.unlockSession(in: dir, reason: reason)
+                let session = try AmbientVault.unlockSession(in: dir, reason: reason, backend: backend)
                 let info = Self.info(session.doc, start: m.start, cues: cues)
                 await MainActor.run {
                     guard unlockRequest?.accepts(request.id, tab: store.selectedTab) == true else { return }
@@ -1799,7 +1815,8 @@ struct AmbientTimelineView: View {
                     withAnimation(.snappy(duration: 0.22)) {
                         expandedId = m.id
                         if let t = openFocusedAt {
-                            focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: t)
+                            focus = AmbientConversationFocus(
+                                sessionId: m.id, timestampSeconds: t, autoplay: autoplay)
                         }
                     }
                 }
