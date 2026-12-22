@@ -1,16 +1,26 @@
 import Foundation
 
 /// A path in Yap's container, written the way the kernel takes it when no link is allowed.
+/// It is looked at by its bytes, like the kernel does. In Swift a "/" and a combining mark
+/// after it are one `Character`, so searching the text for "/" would miss that one.
 enum YapPrivatePath {
     /// The system's own two links, `/var` and `/tmp`, are written out: the paths it gives to
     /// apps begin with them. Nothing else is changed, not `/varfoo` and not `/data/var`. `nil`
-    /// for a path that goes back up ("..") or is not a whole one.
+    /// for a path that goes back up (".."), has a NUL in it or is not a whole one.
     static func resolved(_ path: String) -> String? {
-        guard path.hasPrefix("/"), !path.utf8.contains(0),
-              !path.split(separator: "/").contains("..") else { return nil }
-        let isLinked = ["/var", "/tmp"].contains { path == $0 || path.hasPrefix($0 + "/") }
+        let parts = path.utf8.split(separator: slash, omittingEmptySubsequences: false)
+        guard parts.count > 1, parts[0].isEmpty, !path.utf8.contains(0),
+              !parts.contains(where: { $0.elementsEqual("..".utf8) }) else { return nil }
+        let isLinked = ["var", "tmp"].contains { parts[1].elementsEqual($0.utf8) }
         return isLinked ? "/private" + path : path
     }
+
+    /// The names in a path, from the top.
+    static func names(in path: String) -> [String] {
+        path.utf8.split(separator: slash).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static let slash = UInt8(ascii: "/")
 }
 
 /// An open folder of Yap's own. It was reached without a link anywhere on the way, also far
@@ -43,18 +53,18 @@ final class YapPrivateFolder {
 
     /// `nil` when there is no such folder and it was not to be made.
     static func open(_ url: URL, creating: Bool = false) throws -> YapPrivateFolder? {
-        guard url.isFileURL, var path = YapPrivatePath.resolved(url.absoluteURL.path) else { throw Problem.unusable }
-        var missing: [String] = []
+        guard url.isFileURL, let path = YapPrivatePath.resolved(url.absoluteURL.path) else { throw Problem.unusable }
+        var names = YapPrivatePath.names(in: path), missing: [String] = []
         while true {
+            let path = "/" + names.joined(separator: "/")
             // The kernel refuses a link in any part of the path (`_ANY`), in one step. Opening
             // the folders one by one from the top would not do: an app may not open those
             // above its container.
             if let found = try call(orNil: ENOENT, { Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }) {
                 return try missing.reversed().reduce(YapPrivateFolder(found)) { try $0.makeFolder($1) }
             }
-            guard creating, path != "/" else { return nil }
-            missing.append((path as NSString).lastPathComponent)
-            path = (path as NSString).deletingLastPathComponent
+            guard creating, let name = names.popLast() else { return nil }
+            missing.append(name)
         }
     }
 

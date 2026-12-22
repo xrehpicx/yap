@@ -738,6 +738,68 @@ final class YapOnDeviceModelsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("b").path))
     }
 
+    /// Review 5: "/" and a combining mark after it are one `Character` in Swift. The kernel goes
+    /// by bytes and still sees a "/", and with it the ".." in front.
+    func testAMarkAfterASlashDoesNotHideTheWayBackUp() throws {
+        let mark = "\u{0301}"
+        for path in ["/../\(mark)x", "/a/../\(mark)b", "/a/\(mark)b/..", "/a/\(mark)b/../\(mark)c", "/var/../\(mark)x", "/a/\(mark)\0b"] {
+            XCTAssertNil(YapPrivatePath.resolved(path), path.debugDescription)
+        }
+        for (path, resolved) in [
+            ("/var/\(mark)x", "/private/var/\(mark)x"), ("/tmp/\(mark)x", "/private/tmp/\(mark)x"),
+            ("/var\(mark)/x", "/var\(mark)/x"), ("/a/..\(mark)/b", "/a/..\(mark)/b"), ("/a/\(mark)../b", "/a/\(mark)../b"),
+        ] {
+            XCTAssertEqual(YapPrivatePath.resolved(path).map { Array($0.utf8) }, Array(resolved.utf8), path.debugDescription)
+        }
+
+        // What the path would lead to, outside `sub`.
+        let decoy = try voices(optedIn: true, "sandbox/\(mark)escape")
+        try decoy.confirm(name: "Maya", embedding: axis(0))
+        let sandbox = folder.appendingPathComponent("sandbox"), target = decoy.fileURL.deletingLastPathComponent()
+        let real = YapStickerCutoutVault(containerURL: target)
+        let sticker = try real.add(pngData: png(), caption: "Otter", now: now)
+        try FileManager.default.createDirectory(at: sandbox.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let voice = try Data(contentsOf: decoy.fileURL), stickers = try contents(real.directory)
+        let before = try FileManager.default.subpathsOfDirectory(atPath: sandbox.path).sorted()
+
+        for end in ["escape", "new"] {
+            let place = URL(fileURLWithPath: "\(sandbox.path)/sub/../\(mark)\(end)", isDirectory: true)
+            XCTAssertNotNil(place.path.utf8.split(separator: UInt8(ascii: "/")).firstIndex { $0.elementsEqual("..".utf8) }, "the path was tidied up before it got to the store")
+
+            let store = YapVoiceprintStore(directory: place)
+            XCTAssertEqual(store.storageProblem, .storageUnavailable)
+            XCTAssertTrue(store.profiles(privacyLockEnabled: false).isEmpty)
+            XCTAssertEqual(store.match(axis(0), privacyLockEnabled: false), .unlabeled(.storageUnavailable))
+            for change in [
+                { try store.optIn() }, { try store.confirm(name: "Alex", embedding: self.axis(1)) },
+                { try store.optOut() }, { try store.deleteAll() }, { try store.reset() },
+            ] as [() throws -> Void] {
+                XCTAssertThrowsError(try change()) { XCTAssertEqual($0 as? YapVoiceprintError, .storageUnavailable) }
+            }
+
+            let vault = YapStickerCutoutVault(containerURL: place)
+            XCTAssertTrue(vault.stickers(privacyLockEnabled: false).isEmpty)
+            XCTAssertNil(vault.pngData(for: sticker.id, privacyLockEnabled: false))
+            XCTAssertNil(vault.fileURL(filename: sticker.filename))
+            XCTAssertFalse(vault.delete(sticker.id))
+            for change in [
+                { try vault.add(pngData: self.png(), now: self.now) }, { try vault.markUsed(sticker.id) },
+                { try vault.setCaption("x", tag: nil, for: sticker.id) }, { try vault.deleteAll() },
+            ] as [() throws -> Void] {
+                XCTAssertThrowsError(try change()) { XCTAssertEqual($0 as? YapStickerVaultError, .storageUnavailable) }
+            }
+
+            XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: sandbox.path).sorted(), before)
+            XCTAssertEqual(try? Data(contentsOf: decoy.fileURL), voice)
+            XCTAssertEqual(try? contents(real.directory), stickers)
+        }
+
+        // Such a name is fine by itself, also when the folders have to be made.
+        let fine = YapVoiceprintStore(directory: sandbox.appendingPathComponent("\(mark)a/\(mark)b", isDirectory: true))
+        try fine.optIn()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: "\(sandbox.path)/\(mark)a/\(mark)b/voiceprints.json"))
+    }
+
     /// What `Data.write` and `FileManager` did for the file is still done.
     func testTheVoicesFileIsPrivateAndNoDraftOfItStays() throws {
         let store = try voices()
