@@ -99,6 +99,22 @@ final class YapFableFB2Tests: XCTestCase {
         }
     }
 
+    func testAnEmptyBufferStillObeysTheLocks() {
+        let empty = UnsafeBufferPointer<Float>(start: nil, count: 0)
+        func triggers(locks: YapSeamlessPrivacyState?, sampleRate: Double) -> Int {
+            var detector = YapKnockDetector(tuning: .deviceTap)
+            XCTAssertEqual(tapped(&detector, at: [1], until: 1.2), [])
+            detector.ingest(samples: empty, sampleRate: sampleRate, startingAt: 1.2, locks: locks) { _ in XCTFail() }
+            if locks != open { XCTAssertEqual(detector, YapKnockDetector(tuning: .deviceTap)) }
+            return tapped(&detector, at: [1.25], from: 1.2, until: 3).count
+        }
+        // Unlocked, it changes nothing: the two knocks are a double one.
+        XCTAssertEqual(triggers(locks: open, sampleRate: 16_000), 1)
+        for locks in shut {
+            for rate in [16_000, 0, .nan] { XCTAssertEqual(triggers(locks: locks, sampleRate: rate), 0) }
+        }
+    }
+
     func testBrokenSamplesDoNotTrapAndDoNotCount() {
         var detector = YapKnockDetector(tuning: .deviceTap)
         let odd = [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude, -.greatestFiniteMagnitude, 0]
@@ -434,6 +450,68 @@ final class YapFableFB2Tests: XCTestCase {
         XCTAssertLessThanOrEqual(gate.windowCount, YapOwnVoiceGate.capacity)
         XCTAssertEqual(gate.verdict(from: 0, to: 6.1), .own)
         XCTAssertFalse(gate.isAudible(at: 6.5))
+    }
+
+    /// A gate with room for two more, and nothing in it that can still be heard.
+    private func almostFullGate() -> YapOwnVoiceGate {
+        var gate = YapOwnVoiceGate()
+        for index in 0..<126 { gate.begin(.effect, at: Double(index - 127), expectedDuration: 0.1) }
+        XCTAssertEqual(gate.windowCount, YapOwnVoiceGate.capacity - 2)
+        return gate
+    }
+
+    func testMakingRoomLeavesEveryPlayerItsOwnSound() throws {
+        for endsSecond in [true, false] {
+            var gate = almostFullGate()
+            let first = try XCTUnwrap(gate.begin(.playback, at: 0, expectedDuration: 100))
+            let second = try XCTUnwrap(gate.begin(.speech, at: 0.1, expectedDuration: 200))
+            gate.begin(.effect, at: 0.2, expectedDuration: 0.1)
+            XCTAssertLessThanOrEqual(gate.windowCount, YapOwnVoiceGate.capacity)
+            gate.end(endsSecond ? second : first, at: 1)
+            XCTAssertTrue(gate.isAudible(at: 50))
+            XCTAssertEqual(gate.verdict(from: 0, to: 99), .own)
+            // And the other one can still say that it stopped.
+            gate.end(endsSecond ? first : second, at: 60)
+            XCTAssertTrue(gate.isAudible(at: 59))
+            XCTAssertFalse(gate.isAudible(at: 61))
+        }
+    }
+
+    func testMakingRoomAfterBothRanOutKeepsWhatWasHeard() throws {
+        var gate = almostFullGate()
+        gate.begin(.playback, at: 0, expectedDuration: 100)
+        let second = try XCTUnwrap(gate.begin(.speech, at: 0.1, expectedDuration: 200))
+        gate.begin(.effect, at: 128, expectedDuration: 0.1)
+        XCTAssertTrue(gate.isAudible(at: 50))
+        gate.end(second, at: 128.2)
+        XCTAssertTrue(gate.isAudible(at: 50))
+        // Back to 1 from 128 is a clock that started over. Both had run out on the old one, so
+        // only the tick that still rings comes along.
+        gate.end(second, at: 1)
+        XCTAssertEqual(gate.windowCount, 1)
+        XCTAssertTrue(gate.isAudible(at: 1))
+        XCTAssertFalse(gate.isAudible(at: 50))
+    }
+
+    func testEndingOneOfTooManyNeverCutsAnotherShort() throws {
+        var gate = YapOwnVoiceGate()
+        var players: [(token: YapOwnVoiceGate.Token, end: Double)] = []
+        for index in 0..<300 {
+            let start = Double(index) / 1_000
+            let duration = 10 + Double((index * 37) % 100)
+            players.append((try XCTUnwrap(gate.begin(.playback, at: start, expectedDuration: duration)), start + duration))
+            XCTAssertLessThanOrEqual(gate.windowCount, YapOwnVoiceGate.capacity)
+        }
+        // Whoever would have played the longest stops first, and the others play on.
+        players.sort { $0.end > $1.end }
+        let longest = try XCTUnwrap(players.first)
+        for (index, player) in players.enumerated().dropLast() {
+            gate.end(player.token, at: 1 + Double(index) / 1_000)
+            XCTAssertTrue(gate.isAudible(at: players[index + 1].end), "\(index)")
+        }
+        // Those that lost their place cannot be ended, but run out by themselves.
+        XCTAssertFalse(gate.isAudible(at: longest.end))
+        XCTAssertFalse(gate.isAudible(at: 0.3 + YapOwnVoiceGate.longestLease + YapOwnVoiceGate.standardTail))
     }
 
     func testTimesThatAreNoTimes() {

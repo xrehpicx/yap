@@ -62,7 +62,8 @@ public struct YapOwnVoiceGate: Equatable, Sendable {
     public static let standardTail = 0.25
     /// A sound is believed to go on for no longer than this without a word from its player.
     public static let longestLease = 120.0
-    /// The most sounds that are remembered at once.
+    /// The most sounds that are remembered at once. With more than this playing, those that
+    /// end soonest can no longer be ended or renewed.
     public static let capacity = 128
     /// How far back. Words from longer ago than this are not checked any more.
     public static let memorySeconds = 600.0
@@ -201,29 +202,60 @@ public struct YapOwnVoiceGate: Equatable, Sendable {
         windows.append(window)
     }
 
-    /// Joins two sounds that have nothing worth transcribing between them, or else forgets the
-    /// oldest. Two with a silence between them are never joined: somebody may have talked in
-    /// it. Sounds that can still be heard all overlap, so none of those is ever forgotten.
+    /// Whether it could not be heard any more, last we knew.
+    private func isOver(_ window: Window) -> Bool {
+        window.end + tailSeconds <= latest ?? -.infinity
+    }
+
+    /// What is over makes room first, and only then what can still be heard.
+    ///
+    /// Whatever is joined belongs to nobody from then on. Were it still one player's, that
+    /// player stopping would cut the other one short.
     private mutating func makeRoom() {
         windows.sort { $0.start < $1.start }
-        var nearest = 1
-        var least = Double.infinity
-        for index in 1..<windows.count {
-            let silence = windows[index].start - windows[index - 1].end
-            if silence < least {
-                least = silence
-                nearest = index
-            }
-        }
-        guard least - tailSeconds < Self.shortestClearSpan else {
-            windows.removeFirst()
+        if joinSettled() { return }
+        if let oldest = windows.firstIndex(where: isOver) {
+            windows.remove(at: oldest)
             return
         }
-        let joined = windows.remove(at: nearest)
-        // One of the two can still be ended or renewed: the one that goes on for longer.
-        if joined.end > windows[nearest - 1].end {
-            windows[nearest - 1].end = joined.end
-            windows[nearest - 1].id = joined.id
+        joinSoonestToEnd()
+    }
+
+    /// Joins two sounds that are over, or that nobody can end any more, if there is nothing
+    /// worth transcribing between them. Two with a silence between them are never joined:
+    /// somebody may have talked in it.
+    private mutating func joinSettled() -> Bool {
+        var previous: Int?
+        var nearest: (Int, Int)?
+        var least = Double.infinity
+        for index in windows.indices where windows[index].id == nil || isOver(windows[index]) {
+            if let previous {
+                let silence = windows[index].start - windows[previous].end
+                if silence < least {
+                    least = silence
+                    nearest = (previous, index)
+                }
+            }
+            previous = index
         }
+        guard let nearest, least - tailSeconds < Self.shortestClearSpan else { return false }
+        join(nearest.0, nearest.1)
+        return true
+    }
+
+    /// Everything can still be heard, so it all overlaps now. The two that end soonest are
+    /// joined. Their players cannot end or renew them any more: they run out by themselves,
+    /// no later than the longer of the two would have, and so within `longestLease`.
+    private mutating func joinSoonestToEnd() {
+        guard let soonest = windows.indices.min(by: { windows[$0].end < windows[$1].end }),
+              let next = windows.indices.filter({ $0 != soonest }).min(by: { windows[$0].end < windows[$1].end })
+        else { return }
+        join(min(soonest, next), max(soonest, next))
+    }
+
+    private mutating func join(_ earlier: Int, _ later: Int) {
+        let joined = windows.remove(at: later)
+        windows[earlier].end = max(windows[earlier].end, joined.end)
+        windows[earlier].id = nil
     }
 }

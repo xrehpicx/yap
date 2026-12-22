@@ -131,10 +131,7 @@ public struct YapKnockDetector: Equatable, Sendable {
         at timestamp: TimeInterval,
         locks: YapSeamlessPrivacyState?
     ) -> YapKnockKeepTrigger? {
-        guard isUsable, let locks, !locks.isLocked else {
-            reset()
-            return nil
-        }
+        guard mayListen(locks) else { return nil }
         guard strength.isFinite, timestamp.isFinite, abs(timestamp) <= Self.latestTimestamp else {
             abandon()
             return nil
@@ -181,6 +178,8 @@ public struct YapKnockDetector: Equatable, Sendable {
         locks: YapSeamlessPrivacyState?,
         onTrigger: (YapKnockKeepTrigger) -> Void
     ) {
+        // Before anything else: a buffer with nothing in it still says how the locks stand.
+        guard mayListen(locks) else { return }
         guard sampleRate.isFinite, (1_000...1_000_000).contains(sampleRate) else {
             abandon()
             return
@@ -201,6 +200,13 @@ public struct YapKnockDetector: Equatable, Sendable {
             if let trigger { onTrigger(trigger) }
             index = end
         }
+    }
+
+    /// Forgets everything when a lock is on, or when that is not known.
+    private mutating func mayListen(_ locks: YapSeamlessPrivacyState?) -> Bool {
+        if isUsable, let locks, !locks.isLocked { return true }
+        reset()
+        return false
     }
 
     /// Learns how loud it is anyway. Slowly up, so that a knock hardly moves it, and quickly
