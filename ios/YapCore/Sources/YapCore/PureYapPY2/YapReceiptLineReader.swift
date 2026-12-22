@@ -20,20 +20,35 @@ public enum YapReceiptLineReader {
     ) -> YapReceipt? {
         guard gate.isOpen, lines.count <= maxLines else { return nil }
         let short = lines.filter { $0.utf8.prefix(maxLineBytes + 1).count <= maxLineBytes }
-        let readable = short.map(YapPY2SecretScrubber.visible)
-        // Judged as it was read: what `visible` takes out may be what broke a secret word up.
-        let isSecret = short.map { YapPY2SecretScrubber.hidesSomething($0) && YapPY2SecretScrubber.hasSecret($0, isSpoken: false) }
-        let currency = currency(of: readable, hint: currencyHint)
+        let currency = currency(of: short.map(YapPY2SecretScrubber.visible), hint: currencyHint)
         let exponent = currency?.minorUnitExponent ?? 2
 
         var receipt = YapReceipt(id: id, capturedAt: capturedAt, currencyCode: currency?.code, totalMinor: nil)
         var totals: [Int] = [], subtotals: [Int] = [], tips: [Int] = []
         var taxes = 0, discounts = 0, hasTax = false, isReadable = true, mayHaveName = true
-        for (line, isSecret) in zip(readable, isSecret) where !line.isEmpty {
-            guard let (label, amount) = split(line, exponent: exponent) else {
+        // Below "Wi-Fi password:" comes the password, also when there is an amount behind it.
+        var isBelowHeader = false
+        for raw in lines {
+            guard raw.utf8.prefix(maxLineBytes + 1).count <= maxLineBytes else {
+                // Too long to say what it is, and so what is below it.
+                isBelowHeader = true
+                continue
+            }
+            let line = YapPY2SecretScrubber.visible(raw)
+            // Blank lines and rules are not what a header is about.
+            guard line.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            let priced = split(line, exponent: exponent)
+            // Judged as it was read: what `visible` takes out may be what broke a secret word up.
+            let isSecret = isBelowHeader
+                || (YapPY2SecretScrubber.hidesSomething(raw) && YapPY2SecretScrubber.hasSecret(raw, isSpoken: false))
+            // An amount by itself is not it either.
+            if priced?.label.contains(where: { $0.isLetter || $0.isNumber }) ?? true {
+                isBelowHeader = isHeader(raw, label: priced?.label)
+                if isBelowHeader { mayHaveName = false }
+            }
+            guard let (label, amount) = priced else {
                 // The first line of words that is not an amount is the name of the place.
                 if mayHaveName, receipt.merchant == nil, receipt.items.isEmpty, line.contains(where: \.isLetter), kind(of: line) == .item {
-                    // Below "Wi-Fi password:" comes the password, and not the name of the place.
                     mayHaveName = !isSecret && !YapPY2SecretScrubber.hasSecret(line, isSpoken: false)
                     if mayHaveName { receipt.merchant = YapPY2SecretScrubber.label(line, limit: 60) }
                 }
@@ -81,6 +96,15 @@ public enum YapReceiptLineReader {
     }
 
     // MARK: Lines
+
+    /// - Parameter label: the line without its amount, when it has one.
+    private static func isHeader(_ raw: String, label: String?) -> Bool {
+        guard let label else { return YapPY2SecretScrubber.isHeader(raw, isPriced: false) }
+        if YapPY2SecretScrubber.isHeader(label, isPriced: true) { return true }
+        // The label has lost its tabs, and the colon of "PIN : $0.00".
+        guard let digit = raw.lastIndex(where: \.isNumber), let gap = raw[..<digit].lastIndex(where: \.isWhitespace) else { return false }
+        return YapPY2SecretScrubber.isHeader(String(raw[..<gap]), isPriced: true)
+    }
 
     private static let skippedWords: Set<String> = [
         "visa", "mastercard", "amex", "maestro", "debit", "credit", "card", "auth", "approval", "approved", "change",

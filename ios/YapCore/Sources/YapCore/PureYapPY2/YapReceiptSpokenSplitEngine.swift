@@ -277,8 +277,12 @@ public struct YapReceiptSpokenSplitEngine: Sendable {
         }
 
         let parts = try YapMoneySplitter.apportion(total: Int64(total), weights: weights.map(\.weight), turn: roundingTurn)
-        let labels = receipt.items.enumerated().map { index, item in
-            YapPY2SecretScrubber.label(item.name, limit: 40) ?? "Item \(index + 1)"
+        // Not every receipt comes from `YapReceiptLineReader`, which looks out for this as well.
+        var isBelowHeader = receipt.merchant.map { YapPY2SecretScrubber.isHeader($0, isPriced: false) } ?? false
+        let labels = receipt.items.enumerated().map { index, item -> String in
+            let label = isBelowHeader ? nil : YapPY2SecretScrubber.label(item.name, limit: 40)
+            isBelowHeader = YapPY2SecretScrubber.isHeader(item.name, isPriced: true)
+            return label ?? "Item \(index + 1)"
         }
         let shares = zip(weights, parts).map { person, part in
             YapReceiptShare(participant: person.name, amountMinor: Int(part), items: person.items.map { labels[$0] })

@@ -973,6 +973,78 @@ final class YapPY2Tests: XCTestCase {
         XCTAssertEqual(tabbed?.items.map(\.name), ["Tonkotsu Ramen", "Green Curry"])
     }
 
+    /// What is below "Wi-Fi password:" is the password, also with an amount behind it.
+    func testTheLineBelowASecretHeaderIsNotRead() throws {
+        let headers = [
+            "Wi-Fi password:", "Password:", "Passcode:", "PIN:", "Access code:", "Door code:", "OTP:", "Token:", "API key:", "Secret:", "Code:",
+            "PIN", "Wi-Fi", "Guest password", "PIN code", "PIN code:", "Card PIN:", "WiFi code:", "The Zoom PIN is", "Wi-Fi key:", "Passwort:", "密码:",
+            "Wi-Fi: Guest", "PASSWORD =", "Password：",
+            // Disguised.
+            "pa\tssword:", "pa\u{1B}ssword:", "pa\u{0301}ssword:", "pássword:", "paßword:", "p4$$w0rd:", "P\u{200B}IN:", "P\u{0301}IN:", "P\tIN:",
+            "O\u{1B}TP:", "P.I.N.:", "P I N :", "T0ken:", "to.ken:", "Рassword:", "ＰＩＮ：", "D\u{0301}oor code:",
+            // With an amount of its own.
+            "Wi-Fi password: $0.00", "PIN: $0.00", "PIN : $0.00", "pa\tssword:\t$0.00", "Guest password $0.00",
+            // Too long to be judged.
+            String(repeating: "x ", count: 300) + "password:"
+        ]
+        for header in headers {
+            for between in [[], ["", "-----", "\u{200B}"], ["$0.00"]] {
+                let lines = [header] + between + ["sunflower $3.00", "Tea $1.00", "Total $4.00"]
+                let bill = try XCTUnwrap(read(lines), header.debugDescription)
+                XCTAssertFalse(everything(in: bill).contains("sunflower"), header.debugDescription)
+                XCTAssertNil(bill.merchant, header.debugDescription)
+                XCTAssertEqual(bill.items.last?.name, "Tea", header.debugDescription)
+                // It still counts, so the others do not pay for it.
+                XCTAssertEqual(bill.items.map(\.amountMinor).reduce(0, +), 400, header.debugDescription)
+                XCTAssertTrue(bill.addsUp(to: 400), header.debugDescription)
+                for speech in ["I had the tea, split the rest", "I had the sunflower, Maya had the tea", "Split this two ways"] {
+                    guard case .split(let split) = decide(speech, of: bill, trip: ["Maya"]) else { continue }
+                    XCTAssertFalse(everything(in: split).contains("sunflower"), "\(header.debugDescription) \(speech)")
+                    XCTAssertEqual(split.shares.map(\.amountMinor).reduce(0, +), 400)
+                }
+            }
+            // Without an amount, it is not the name of the place.
+            XCTAssertNil(read([header, "sunflower", "Tea $1.00", "Total $1.00"])?.merchant, header.debugDescription)
+        }
+        let bill = try XCTUnwrap(read(["Wi-Fi password:", "sunflower $3.00", "Tea $1.00", "Total $4.00"]))
+        XCTAssertEqual(bill.items.map(\.name), ["", "Tea"])
+        guard case .split(let split) = decide("I had the tea, split the rest", of: bill, trip: ["Maya"]) else { return XCTFail("no split") }
+        XCTAssertEqual(split.shares.map(\.items), [["Item 1", "Tea"], ["Item 1"]])
+        XCTAssertEqual(split.shares.map(\.amountMinor), [250, 150])
+    }
+
+    /// The same for a receipt that did not come from the line reader.
+    func testAnItemBelowASecretHeaderIsNotNamed() {
+        var bill = receipt([("Wi-Fi password:", 100, 1), ("sunflower", 300, 1), ("Tea", 100, 1)], tax: nil, tip: nil)
+        guard case .split(let split) = decide("Split the rest", of: bill, trip: ["Maya"]) else { return XCTFail("no split") }
+        XCTAssertEqual(split.shares.first?.items, ["Item 1", "Item 2", "Tea"])
+        bill = receipt([("sunflower", 300, 1), ("Tea", 100, 1)], tax: nil, tip: nil)
+        bill.merchant = "PIN:"
+        guard case .split(let other) = decide("Split the rest", of: bill, trip: ["Maya"]) else { return XCTFail("no split") }
+        XCTAssertEqual(other.shares.first?.items, ["Item 1", "Tea"])
+    }
+
+    func testOrdinaryLinesAreNotSecretHeaders() {
+        for line in [
+            "NOODLE HOUSE", "Table 7", "Order 12:", "Items:", "Wi-Fi $5.00", "Enamel pin $5.00", "Arcade token $5.00", "Day pass $5.00", "Chef's Secret $5.00",
+            "Wi-Fi password: demo", "Keychain $5.00", "Pineapple: $5.00"
+        ] {
+            let bill = read([line, "Sunflower Salad $3.00", "Tea $1.00"], hint: "USD")
+            XCTAssertEqual(bill?.items.suffix(2).map(\.name), ["Sunflower Salad", "Tea"], line)
+        }
+    }
+
+    /// Descriptions are private, so the fields are looked at one by one.
+    private func everything(in bill: YapReceipt) -> String {
+        ([bill.merchant ?? "", bill.currencyCode ?? ""] + bill.items.map(\.name)).joined(separator: "|").lowercased()
+    }
+
+    private func everything(in split: YapReceiptSpokenSplit) -> String {
+        let expense = split.makeExpense(payer: "You", date: now)
+        return ([split.merchant ?? "", split.currencyCode, expense.title] + expense.participants + split.shares.flatMap { [$0.participant] + $0.items })
+            .joined(separator: "|").lowercased()
+    }
+
     func testReadsOtherCurrencies() {
         let euro = read(["Café Luna", "Cappuccino 3,50 €", "Kuchen 1.204,50 €", "inkl. MwSt 19% 2,00 €", "Summe EUR 1.208,00"])
         XCTAssertEqual(euro?.currencyCode, "EUR")

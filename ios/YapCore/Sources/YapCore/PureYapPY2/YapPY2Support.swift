@@ -112,25 +112,66 @@ enum YapPY2SecretScrubber {
     ///   a code, a phone number or a meeting ID, and no use to anyone listening.
     static func hasSecret(_ text: String, isSpoken: Bool) -> Bool {
         guard fits(text), !hasOddControl(text) else { return true }
-        let plain = visible(text)
         let bare = folded(text)
         guard !squeezed(bare).contains("password"), !bare.split(separator: " ").contains(where: { isPunctuatedSecretWord(String($0)) }) else {
             return true
         }
-        let (joined, hasSpelledCode) = joiningSingles(bare)
-        // Without the tabs and line breaks altogether, and with only those gone that break a
-        // secret word or a number in two.
-        let tight = folded(withoutBreaks(text))
-        // The same text, read as each of the ways a secret can be hidden in it.
-        var readings = [plain]
-        for other in [scalars(of: text, hiddenAsSpace: true, dropsControls: false), bare, joined, tight, mended(text)]
-        where !readings.contains(other) {
-            readings.append(other)
-        }
+        let (readings, hasSpelledCode) = readings(of: text, bare: bare)
         if isSpoken, hasSpelledCode || readings.contains(where: { longestDigitRun($0) >= 6 }) { return true }
         return readings.contains {
             YapSensitiveText.containsSecret($0) || YapClipSecretScanner.findsSecret(in: $0)
         }
+    }
+
+    /// The same text, read as each of the ways a secret can be hidden in it.
+    private static func readings(of text: String, bare: String) -> (texts: [String], hasSpelledCode: Bool) {
+        let (joined, hasSpelledCode) = joiningSingles(bare)
+        // Without the tabs and line breaks altogether, and with only those gone that break a
+        // secret word or a number in two.
+        let tight = folded(withoutBreaks(text))
+        var texts = [visible(text)]
+        for other in [scalars(of: text, hiddenAsSpace: true, dropsControls: false), bare, joined, tight, mended(text)]
+        where !texts.contains(other) {
+            texts.append(other)
+        }
+        return (texts, hasSpelledCode)
+    }
+
+    // MARK: Headers
+
+    private static let headerMarks: Set<Character> = [":", "=", "→"]
+    /// Not secret words by themselves, but with a colon behind them a value follows.
+    private static let headerNames: Set<String> = ["code", "codes", "key", "keys", "pass", "wifi", "wlan"]
+    private static let headerTails: Set<String> = ["code", "codes", "number", "no"]
+    /// Of a longer line, only the end says what comes below it.
+    private static let maxHeaderCharacters = 200
+
+    /// Whether what stands below `text` is a secret, whatever it looks like: "Wi-Fi password:",
+    /// "PIN", "Door code:". A text too long to be judged counts as one.
+    ///
+    /// - Parameter isPriced: `text` had an amount behind it. "Wi-Fi $5.00" is something that
+    ///   was bought, "PIN: $0.00" is not.
+    static func isHeader(_ text: String, isPriced: Bool) -> Bool {
+        guard fits(text) else { return true }
+        let bare = folded(text)
+        if isPriced, !bare.contains(where: headerMarks.contains), !hasSecret(text, isSpoken: false) { return false }
+        return readings(of: text, bare: bare).texts.contains(where: endsInLabel)
+    }
+
+    private static func endsInLabel(_ reading: String) -> Bool {
+        // "P.I.N.:" and "T0ken:" as "pin:" and "token:".
+        let words = reading.suffix(maxHeaderCharacters).split(separator: " ").map { word -> String in
+            let name = squeezed(word.trimmingCharacters(in: .punctuationCharacters))
+            return isSecretWord(name) ? name + (word.contains(where: headerMarks.contains) ? ":" : "") : String(word)
+        }
+        let line = words.joined(separator: " ")
+        let names = line.lowercased().split { !$0.isLetter }.map(String.init)
+        let end = line.reversed().prefix { !$0.isLetter && !$0.isNumber }
+        if end.contains(where: headerMarks.contains), names.contains(where: { headerNames.contains($0) || isSecretWord($0) }) { return true }
+        // "PIN code" is no more than "PIN".
+        let short = words.filter { !headerTails.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }.joined(separator: " ")
+        // `YapSensitiveText` leaves out the line below a label. Any harmless word shows whether it does.
+        return Set([line, short]).contains { !YapSensitiveText.safeLines([$0, "tea"]).contains("tea") }
     }
 
     /// A tab, a line break, or a space that is not the one on the keyboard.
