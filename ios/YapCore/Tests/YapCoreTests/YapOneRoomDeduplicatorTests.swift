@@ -216,6 +216,110 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         }
     }
 
+    /// Neither of the two is ever hidden, whichever device heard which.
+    private func assertBothStay(_ pairs: [(String, String)], file: StaticString = #filePath, line: UInt = #line) {
+        for (one, other) in pairs {
+            for (phone, mac) in [(one, other), (other, one)] {
+                let turns = [turn(phone, at: 0), turn(mac, at: 0, mac: true)]
+                XCTAssertEqual(YapOneRoomDeduplicator.linking(turns), turns, "\(phone) / \(mac)", file: file, line: line)
+            }
+        }
+    }
+
+    func testAStatementAndItsNegationAreNotCollapsed() {
+        assertBothStay([
+            ("We should do it.", "We should not do it."),
+            ("We can ship it", "We can't ship it"),
+            ("We can ship it", "We can’t ship it"),
+            ("We can ship it", "We cannot ship it"),
+            // Long enough that the rest of the words are most of both.
+            ("We can ship the new keyboard on Friday", "We can't ship the new keyboard on Friday"),
+            ("We will ship the new keyboard on Friday", "We won’t ship the new keyboard on Friday")
+        ])
+        let negations = [
+            "not", "no", "never", "none", "nothing", "nobody", "neither", "nor", "without", "don't", "doesn't", "didn't",
+            "won't", "wouldn't", "can't", "cannot", "couldn't", "shouldn't", "mustn't", "isn't", "aren't", "wasn't",
+            "weren't", "haven't", "hasn't", "hadn't"
+        ]
+        assertBothStay(negations.map {
+            ("The team will send the budget report to Maya today", "The team will \($0) send the budget report to Maya today")
+        })
+        // As many on both sides, but not about the same thing.
+        assertBothStay([
+            ("We should not ship the keyboard, we should wait for Maya", "We should ship the keyboard, we should not wait for Maya"),
+            ("We should not ship the keyboard, just wait", "We should ship the keyboard, not just wait"),
+            ("Do not ship the new keyboard on Friday", "Do not worry Raj, ship the new keyboard on Friday"),
+            ("We should not do it, so ship the keyboard on Friday", "We should do it, so do not ship the keyboard on Friday")
+        ])
+        // Part of a longer turn that says the opposite.
+        assertBothStay([
+            ("We should ship the new keyboard on Friday",
+             "I talked to Priya about it again this morning and I do not think we should ship the new keyboard on Friday")
+        ])
+    }
+
+    func testOppositeStatementsAreNotCollapsed() {
+        assertBothStay([
+            ("We should approve the budget today.", "We should reject the budget today."),
+            ("They approved the new budget this morning", "They rejected the new budget this morning"),
+            ("They are approving the new budget this morning", "They denied the new budget this morning")
+        ])
+        let opposites = [
+            ("approve", "deny"), ("approve", "decline"), ("accept", "reject"), ("accept", "decline"), ("confirm", "cancel"),
+            ("allow", "block"), ("allow", "deny"), ("allow", "forbid"), ("enable", "disable"), ("yes", "no"),
+            ("always", "never"), ("agree", "disagree"), ("remember", "forget"), ("buy", "sell"), ("pay", "refund"),
+            ("include", "exclude"), ("add", "remove"), ("add", "delete"), ("start", "stop"), ("open", "close"),
+            ("lock", "unlock"), ("increase", "decrease"), ("pass", "fail"), ("ship", "hold"), ("ship", "delay"),
+            ("keep", "drop"), ("keep", "delete"), ("paid", "refunded"), ("bought", "sold"), ("kept", "dropped"),
+            ("remembered", "forgot"), ("locked", "unlocking"), ("available", "unavailable"), ("on", "off")
+        ]
+        assertBothStay(opposites.map {
+            ("The team will \($0.0) the keyboard order for Maya today", "The team will \($0.1) the keyboard order for Maya today")
+        })
+        // The same words, the other way round.
+        assertBothStay([
+            ("Approve the budget for Maya and reject the invoice from Raj", "Reject the budget for Maya and approve the invoice from Raj")
+        ])
+    }
+
+    /// What tells opposites apart must not keep two versions of one sentence apart.
+    func testVersionsOfANegatedOrDecisiveSentenceStillCollapse() {
+        let pairs = [
+            ("we can't ship it on friday", "We cannot ship it on Friday."),
+            ("we can not ship it on friday", "We can’t ship it on Friday."),
+            ("um we do not want the the old keyboard", "We don't want the old keyboard."),
+            ("i will not send the budget report to maya", "I won't send the budget report to Maya."),
+            ("so we should not approve the budget today", "We shouldn't approve the budget today."),
+            ("they never approved a new budget this morning", "They never approved the new budget this morning."),
+            ("we should reject the budget and approve the invoice", "We should reject the budget, and approve the invoice."),
+            ("turn the lights off before you open the door", "Turn the lights off before you open that door."),
+            ("we should approved the budget today", "We should approve the budget today."),
+            ("dont forget to add the invoice for maya", "Don't forget to add the invoice for Maya!"),
+            ("i'm not gonna send the budget report today", "I'm not going to send the budget report today."),
+            // One device misheard the very word the "not" is about.
+            ("we should not chip the new keyboard on friday", "We should not ship the new keyboard on Friday.")
+        ]
+        for (phone, mac) in pairs {
+            XCTAssertEqual(shown([turn(phone, at: 0), turn(mac, at: 0.5, mac: true)]), [mac], phone)
+        }
+        // A reply is still counted in words as they were said, however "can't" is read.
+        let replies = [turn("um, I can't go", at: 0), turn("Um, I can't go.", at: 0, mac: true)]
+        XCTAssertEqual(YapOneRoomDeduplicator.linking(replies), replies)
+    }
+
+    func testOnlyTheWordsThatMatterMakeTwoNegatedSentencesOne() {
+        assertBothStay([
+            ("No, we should not do lunch", "No, we should not do dinner"),
+            ("I can't and I won't do lunch", "I can't and I won't do dinner")
+        ])
+    }
+
+    func testAnEarlierLinkBetweenOppositesIsTakenOff() {
+        let mac = turn("We should not do it.", at: 0, mac: true)
+        let phone = turn("We should do it.", at: 0, copyOf: mac.id)
+        XCTAssertEqual(YapOneRoomDeduplicator.linking([phone, mac]).map(\.duplicateOfTurnID), [nil, nil])
+    }
+
     func testTheSameSentenceMuchLaterIsNotACopy() {
         let text = "Please send me the quarterly report."
         // Six words take 2.4 seconds to say, and 3.5 more are tolerated.
@@ -291,7 +395,7 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
     /// version from the other device.
     func testInvariantsHoldForRandomRooms() {
         var random = SplitMix(state: 42)
-        let vocabulary = ["ship", "keyboard", "friday", "budget", "maya", "review", "the", "we", "should", "yeah", "okay", "plan"]
+        let vocabulary = ["ship", "keyboard", "friday", "budget", "maya", "review", "the", "we", "should", "yeah", "okay", "plan", "not", "never", "approve", "reject"]
         for _ in 0..<150 {
             let turns = (0..<Int.random(in: 0...24, using: &random)).map { _ in
                 turn(
@@ -371,6 +475,9 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
             }),
             ("long and partly the same", { index in
                 "Item\(index) " + (0..<40).map { "\(nouns[($0 + index) % 10])\($0 % 7)" }.joined(separator: " ") + " done\(index)."
+            }),
+            ("for and against", {
+                "We \(["should", "should not"][$0 % 2]) \(["approve", "reject"][$0 / 2 % 2]) the proposal number \($0 / 4) before lunch."
             })
         ]
         for room in rooms {
@@ -393,6 +500,16 @@ final class YapOneRoomDeduplicatorTests: XCTestCase {
         XCTAssertLessThan(seconds, 1)
         XCTAssertEqual(linked.withoutOneRoomDuplicates.count, 250)
         XCTAssertEqual(Set(linked.compactMap(\.duplicateOfTurnID)).count, 250)
+
+        // Everybody contradicts everybody, so every pair has to be looked at and turned down.
+        for (one, other) in [("approve", "reject"), ("not approve", "never approve")] {
+            let opposed = (0..<500).map {
+                turn("We should \($0 % 2 == 0 ? one : other) the proposal number \($0 / 2) before lunch.", at: 0, mac: $0 % 2 == 0)
+            }
+            let (untouched, seconds) = timedLinking(opposed)
+            XCTAssertLessThan(seconds, 1, "\(one) / \(other): processor time")
+            XCTAssertEqual(untouched, opposed)
+        }
 
         // And turns that only share their small words are left alone.
         let apart = (0..<250).flatMap { index in

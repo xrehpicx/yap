@@ -153,8 +153,9 @@ public enum YapOneRoomDeduplicator {
     /// The turns, in the order they came, with every copy linked to the version to show.
     ///
     /// Only a turn from the Mac and one from this iPhone are ever linked. A link made earlier
-    /// stands for as long as the turn it points to is here, so what is shown does not change
-    /// back and forth as the clock estimate moves, and linking twice changes nothing.
+    /// stands for as long as the turn it points to is here and does not say the opposite, so
+    /// what is shown does not change back and forth as the clock estimate moves, and linking
+    /// twice changes nothing.
     ///
     /// Turns linked in a circle say nothing about which of them to show. The circle is taken
     /// apart and all of them stay shown this time; the next pass matches them like any others.
@@ -188,6 +189,7 @@ public enum YapOneRoomDeduplicator {
         var vocabulary = Vocabulary()
         let readings = turns.map { Reading($0, vocabulary: &vocabulary) }
         var aligner = Aligner(vocabulary)
+        var opposition = Opposition(vocabulary)
 
         // The words of a shown turn its copies already account for. Two copies from one
         // device have to be different parts of it: somebody who said a thing twice said it
@@ -195,6 +197,10 @@ public enum YapOneRoomDeduplicator {
         var claimed: [Int: [Range<Int>]] = [:]
         for index in result.indices {
             guard let original = result[index].duplicateOfTurnID, let target = indexByID[original] else { continue }
+            guard !opposition.contradicts(readings[index], readings[target]) else {
+                result[index].duplicateOfTurnID = nil
+                continue
+            }
             claimed[target, default: []].append(aligner.align(readings[index].words, in: readings[target].words).range)
         }
 
@@ -208,7 +214,8 @@ public enum YapOneRoomDeduplicator {
             let near = macSpans.candidates(near: heard, within: timeTolerance)
             macWords.forEachSharing(with: readings[phone], among: near.indices) { place, shared, telling in
                 let (mac, span) = macSpans.entries[place]
-                guard max(heard.lowerBound, span.lowerBound) - min(heard.upperBound, span.upperBound) <= timeTolerance,
+                guard readings[phone].negationCount == readings[mac].negationCount,
+                      max(heard.lowerBound, span.lowerBound) - min(heard.upperBound, span.upperBound) <= timeTolerance,
                       let similarity = similarity(
                           readings[phone], readings[mac], shared: shared, telling: telling, aligner: &aligner
                       ) else { return }
@@ -232,7 +239,8 @@ public enum YapOneRoomDeduplicator {
             let copy = macIsClearer ? pair.phone : pair.mac
             // A link always points at a turn that is shown, never at another copy.
             guard result[shown].duplicateOfTurnID == nil, result[copy].duplicateOfTurnID == nil,
-                  claimed[copy] == nil, !circular.contains(copy) else { continue }
+                  claimed[copy] == nil, !circular.contains(copy),
+                  !opposition.contradicts(readings[copy], readings[shown]) else { continue }
             let part = aligner.align(readings[copy].words, in: readings[shown].words).range
             guard !(claimed[shown] ?? []).contains(where: { overlaps($0, part) }) else { continue }
             claimed[shown, default: []].append(part)
@@ -349,18 +357,135 @@ public enum YapOneRoomDeduplicator {
         return isContained(part.shared) && tellsEnough(part.telling) ? jaccard : nil
     }
 
+    /// Tells whether two turns with much the same words say opposite things: "we should do it"
+    /// and "we should not do it", or "approve the budget" and "reject the budget". Such a pair
+    /// is never one sentence, however alike the rest is: hiding one would hide a decision, and
+    /// deleting the other would delete it.
+    ///
+    /// A device that missed a "not" cannot be told from somebody who did not say it, so that
+    /// sentence is shown twice.
+    private struct Opposition {
+        private let isNegation: [Bool]
+        /// For each word those among the turns' words that say the opposite.
+        private let opposites: [[Int]]
+        /// How much can be lined up from each pair of positions on. Kept between calls for its room.
+        private var best: [Int] = []
+
+        init(_ vocabulary: Vocabulary) {
+            isNegation = vocabulary.isNegation
+            var opposites = vocabulary.words.map { word in
+                (YapOneRoomDeduplicator.opposites[word] ?? []).compactMap { vocabulary.numbers[$0] }
+            }
+            // "available" and "unavailable".
+            for (number, word) in vocabulary.words.enumerated() {
+                for prefix in negatingPrefixes where word.hasPrefix(prefix) && word.count >= prefix.count + 4 {
+                    guard let plain = vocabulary.numbers[String(word.dropFirst(prefix.count))] else { continue }
+                    opposites[number].append(plain)
+                    opposites[plain].append(number)
+                }
+            }
+            self.opposites = opposites
+        }
+
+        mutating func contradicts(_ a: Reading, _ b: Reading) -> Bool {
+            guard a.negationCount == b.negationCount else { return true }
+            guard a.negationCount > 0 || a.words.contains(where: { !opposites[$0].isEmpty }) else { return false }
+            // Most are told by counting. A "not" in one and a "never" in the other, or more
+            // "approve" in one and more "reject" in the other: however the two are lined up,
+            // both are left over.
+            func surplus(_ word: Int) -> Int { a.count(of: word) - b.count(of: word) }
+            for (word, _) in a.wordCounts {
+                if isNegation[word], surplus(word) != 0 { return true }
+                if !opposites[word].isEmpty, surplus(word) > 0,
+                   opposites[word].contains(where: { surplus($0) < 0 }) { return true }
+            }
+
+            let (left, right) = (a.words, b.words)
+            let partners = linedUp(left, right)
+            var isTaken = [Bool](repeating: false, count: right.count)
+            for case let partner? in partners { isTaken[partner] = true }
+
+            // As many negations are not enough, they have to be about the same thing: at the
+            // same place between the other words, and with the same word after them. That word
+            // may have been misheard, but not be somewhere else in the other turn.
+            if right.indices.contains(where: { !isTaken[$0] && isNegation[right[$0]] }) { return true }
+            for (position, word) in left.enumerated() where isNegation[word] {
+                guard let partner = partners[position] else { return true }
+                let (next, partnerNext) = (position + 1, partner + 1)
+                if next == left.count, partnerNext == right.count { continue }
+                guard next < left.count, partnerNext < right.count,
+                      partners[next] == partnerNext || (partners[next] == nil && !isTaken[partnerNext]) else { return true }
+            }
+
+            let leftOver = Set(right.indices.lazy.filter { !isTaken[$0] }.map { right[$0] })
+            return left.indices.contains { partners[$0] == nil && opposites[left[$0]].contains(where: leftOver.contains) }
+        }
+
+        /// For each word of `a` which one of `b` it is, when as much as possible of the two is
+        /// lined up in order. Where either an ordinary or a decisive word could be, the
+        /// ordinary one is, so that a "not" that moved is left over.
+        private mutating func linedUp(_ a: [Int], _ b: [Int]) -> [Int?] {
+            var partners = [Int?](repeating: nil, count: a.count)
+            var start = 0
+            while start < min(a.count, b.count), a[start] == b[start] {
+                partners[start] = start
+                start += 1
+            }
+            var (endA, endB) = (a.count, b.count)
+            while endA > start, endB > start, a[endA - 1] == b[endB - 1] {
+                endA -= 1
+                endB -= 1
+                partners[endA] = endB
+            }
+            let (rows, columns) = (endA - start, endB - start)
+            guard rows > 0, columns > 0 else { return partners }
+
+            let width = columns + 1
+            best.removeAll(keepingCapacity: true)
+            best.append(contentsOf: repeatElement(0, count: (rows + 1) * width))
+            for row in (0..<rows).reversed() {
+                let word = a[start + row]
+                let weight = isNegation[word] || !opposites[word].isEmpty ? 1 : 4
+                for column in (0..<columns).reversed() {
+                    best[row * width + column] = word == b[start + column]
+                        ? best[(row + 1) * width + column + 1] + weight
+                        : max(best[(row + 1) * width + column], best[row * width + column + 1])
+                }
+            }
+            var (row, column) = (0, 0)
+            while row < rows, column < columns {
+                if a[start + row] == b[start + column] {
+                    partners[start + row] = start + column
+                    row += 1
+                    column += 1
+                } else if best[(row + 1) * width + column] >= best[row * width + column + 1] {
+                    row += 1
+                } else {
+                    column += 1
+                }
+            }
+            return partners
+        }
+    }
+
     /// A number for every word there is, so that comparing turns compares numbers.
     private struct Vocabulary {
-        private var numbers: [String: Int] = [:]
-        /// Whether each word is one that matters.
+        private(set) var numbers: [String: Int] = [:]
+        private(set) var words: [String] = []
+        /// Whether each word is one that matters. A negation is not: two sentences that both
+        /// have one need not be alike. What it does is looked at by `Opposition`.
         private(set) var isTelling: [Bool] = []
+        private(set) var isNegation: [Bool] = []
 
-        var count: Int { isTelling.count }
+        var count: Int { words.count }
 
         mutating func number(of word: String) -> Int {
             if let known = numbers[word] { return known }
+            let negates = negations.contains(word)
             numbers[word] = count
-            isTelling.append(!commonWords.contains(word))
+            words.append(word)
+            isTelling.append(!negates && !commonWords.contains(word))
+            isNegation.append(negates)
             return count - 1
         }
     }
@@ -483,17 +608,21 @@ public enum YapOneRoomDeduplicator {
 
     /// What matching needs to know about a turn, read once.
     private struct Reading {
-        /// Lower case, without punctuation, accents, "um"s and stuttered words.
+        /// Lower case, without punctuation, accents, "um"s and stuttered words, and with
+        /// "can't" and "cannot" as "can not".
         let words: [Int]
         /// Each of them once, with how often it is there.
         let wordCounts: [(word: Int, count: Int)]
         /// How many of them are not `commonWords`.
         let tellingCount: Int
+        let negationCount: Int
         let isShortReply: Bool
         /// 0 to 2: ends like a sentence, has capitals.
         let punctuation: Int
         /// 0 for nobody, 1 for "Speaker 2", 2 for a name.
         let attribution: Int
+
+        func count(of word: Int) -> Int { words.reduce(0) { $0 + ($1 == word ? 1 : 0) } }
 
         init(_ turn: YapTranscriptTurn, vocabulary: inout Vocabulary) {
             var words: [String] = []
@@ -504,10 +633,11 @@ public enum YapOneRoomDeduplicator {
                 let word = String(piece)
                 if !YapOneRoomDeduplicator.fillers.contains(word), word != words.last { words.append(word) }
             }
-            let numbers = words.map { vocabulary.number(of: $0) }
+            let numbers = words.flatMap { YapOneRoomDeduplicator.contractions[$0] ?? [$0] }.map { vocabulary.number(of: $0) }
             self.words = numbers
             wordCounts = Dictionary(numbers.map { ($0, 1) }, uniquingKeysWith: +).map { (word: $0.key, count: $0.value) }
             tellingCount = numbers.reduce(0) { $0 + (vocabulary.isTelling[$1] ? 1 : 0) }
+            negationCount = numbers.reduce(0) { $0 + (vocabulary.isNegation[$1] ? 1 : 0) }
             isShortReply = words.count <= shortReplyWordLimit
                 || YapLocalVibesBuilder.wordCount(turn.text) <= shortReplyWordLimit
                 || words.allSatisfy(YapOneRoomDeduplicator.replyWords.contains)
@@ -525,7 +655,7 @@ public enum YapOneRoomDeduplicator {
         }
     }
 
-    private static let apostrophes: Set<Character> = ["'", "’", "‘", "ʼ"]
+    private static let apostrophes: Set<Character> = ["'", "’", "‘", "ʼ", "`", "´"]
 
     private static let fillers: Set<String> = ["um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "hm", "hmm", "mm", "mmm"]
 
@@ -543,6 +673,64 @@ public enum YapOneRoomDeduplicator {
         "by", "as", "it", "its", "is", "are", "was", "were", "be", "been", "am", "do", "does", "did", "have", "has", "had",
         "i", "im", "ive", "ill", "you", "youre", "we", "well", "he", "she", "they", "them", "me", "us", "my", "your",
         "our", "this", "that", "thats", "these", "those", "there", "here", "will", "would", "can", "could", "should",
-        "just", "like", "really", "think", "know", "going", "gonna", "yeah", "yes", "no", "not", "okay", "ok"
+        "just", "like", "really", "think", "know", "going", "gonna", "yeah", "yes", "okay", "ok"
     ]
+
+    /// Words that turn what is said around. "yes" and "no", and "always" and "never", are told
+    /// apart by these as well.
+    private static let negations: Set<String> = [
+        "not", "no", "nope", "nah", "never", "none", "nothing", "nobody", "nowhere", "neither", "nor", "without"
+    ]
+
+    /// What "don't" and the like stand for, without their apostrophe as some models write
+    /// them, so that one device's "can't" is the other's "cannot", and "gonna" is "going to".
+    private static let contractions: [String: [String]] = {
+        var result = [
+            "cannot": ["can", "not"], "cant": ["can", "not"], "wont": ["will", "not"], "shant": ["shall", "not"], "aint": ["is", "not"],
+            "gonna": ["going", "to"], "wanna": ["want", "to"], "gotta": ["got", "to"]
+        ]
+        for verb in ["do", "does", "did", "would", "could", "should", "must", "might", "need", "is", "are", "was", "were", "have", "has", "had"] {
+            result[verb + "nt"] = [verb, "not"]
+        }
+        return result
+    }()
+
+    private static let negatingPrefixes: Set<String> = ["un", "dis", "in", "im", "non"]
+
+    /// For each word those that say the opposite.
+    private static let opposites: [String: Set<String>] = {
+        let sides = [
+            ("approve approves approved approving approval accept accepts accepted accepting acceptance",
+             "reject rejects rejected rejecting rejection deny denies denied denying denial decline declines declined declining"),
+            ("confirm confirms confirmed confirming", "cancel cancels canceled cancelled canceling cancelling"),
+            ("allow allows allowed allowing",
+             "block blocks blocked blocking deny denies denied denying forbid forbids forbade forbidden forbidding"),
+            ("enable enables enabled enabling", "disable disables disabled disabling"),
+            ("agree agrees agreed agreeing", "disagree disagrees disagreed disagreeing"),
+            ("remember remembers remembered remembering", "forget forgets forgot forgotten forgetting"),
+            ("buy buys bought buying", "sell sells sold selling"),
+            ("pay pays paid paying", "refund refunds refunded refunding"),
+            ("include includes included including", "exclude excludes excluded excluding"),
+            ("add adds added adding", "remove removes removed removing delete deletes deleted deleting"),
+            ("keep keeps kept keeping",
+             "drop drops dropped dropping delete deletes deleted deleting remove removes removed removing"),
+            ("start starts started starting", "stop stops stopped stopping"),
+            ("open opens opened opening", "close closes closed closing"),
+            ("lock locks locked locking", "unlock unlocks unlocked unlocking"),
+            ("increase increases increased increasing raise raises raised raising",
+             "decrease decreases decreased decreasing reduce reduces reduced reducing lower lowers lowered lowering"),
+            ("pass passes passed passing", "fail fails failed failing"),
+            ("ship ships shipped shipping", "hold holds held holding delay delays delayed delaying"),
+            ("win wins won winning", "lose loses lost losing"),
+            ("on", "off"), ("up", "down"), ("more", "less fewer"), ("before", "after"), ("true", "false"),
+            ("right", "wrong left"), ("good", "bad")
+        ]
+        var result: [String: Set<String>] = [:]
+        for (one, other) in sides {
+            let (ones, others) = (one.split(separator: " ").map(String.init), other.split(separator: " ").map(String.init))
+            for word in ones { result[word, default: []].formUnion(others) }
+            for word in others { result[word, default: []].formUnion(ones) }
+        }
+        return result
+    }()
 }
