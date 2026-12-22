@@ -117,7 +117,8 @@ public struct YapMenuCard: Codable, Equatable, Sendable, YapUnloggable {
     public var heardTerms: [String] {
         var seen = Set<String>()
         let terms = dishes.map(\.name).filter {
-            $0.filter(\.isLetter).count >= 3 && $0.split(separator: " ").count <= 6
+            YapLivingMemoryText.fits($0, bytes: YapLivingMemoryText.nameByteLimit)
+                && $0.filter(\.isLetter).count >= 3 && $0.split(separator: " ").count <= 6
                 && seen.insert(YapLivingMemoryText.key($0)).inserted
         }
         return Array(terms.prefix(Self.heardTermLimit))

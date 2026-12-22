@@ -91,13 +91,15 @@ public struct YapPersonDossier: Equatable, Sendable {
 public enum YapPersonDossierBuilder {
     public static let openLoopLimit = 3
     public static let mentionLimit = 2
+    static let loopLimit = 120
     static let summaryLimit = 160
     static let titleLimit = 80
 
     /// The card for `personName`: the name on a voiceprint, or on an invitation.
     ///
     /// `nil` for a name Yap made up ("Speaker 2"), which could be anybody, and for a bare
-    /// "Maya" when there is more than one Maya to choose from. With Privacy Lock on, the
+    /// "Maya" when there is more than one Maya to choose from. Something far too long for a
+    /// name is nobody's, here and in what is handed over. With Privacy Lock on, the
     /// card is a locked one and nothing handed over is read.
     public static func build(
         personName: String,
@@ -108,7 +110,7 @@ public enum YapPersonDossierBuilder {
         privacyLockEnabled: Bool
     ) -> YapPersonDossier? {
         guard !privacyLockEnabled else { return .locked }
-        guard let name = YapSpeakerLabel.cleaned(personName), !YapSpeakerLabel.isGenerated(name) else { return nil }
+        guard isName(personName), let name = YapSpeakerLabel.cleaned(personName), !YapSpeakerLabel.isGenerated(name) else { return nil }
 
         let person = PersonMatcher(
             name: name,
@@ -119,8 +121,13 @@ public enum YapPersonDossierBuilder {
         var seenLoops = Set<String>()
         let loops = newestFirst(openLoops, by: \.createdAt)
             .filter { !$0.isResolved && $0.createdAt <= now && person.isAmong($0.people) }
-            .map { YapTurnIntentReader.line($0.text) }
-            .filter { !$0.isEmpty && seenLoops.insert(YapLivingMemoryText.key($0)).inserted }
+            .compactMap { loop -> String? in
+                // Made one line of first, whole, so the reader never sees a huge text.
+                YapLivingMemoryText.line(loop.text, limit: YapLivingMemoryText.rawByteLimit)
+                    .map { YapTurnIntentReader.line($0, limit: loopLimit) }
+                    .flatMap { YapLivingMemoryText.line($0, limit: loopLimit) }
+            }
+            .filter { seenLoops.insert(YapLivingMemoryText.key($0)).inserted }
 
         var seenItems = Set<String>()
         let mentions = newestFirst(savedItems, by: \.mentionedAt)
@@ -130,6 +137,7 @@ public enum YapPersonDossierBuilder {
                       seenItems.insert(YapLivingMemoryText.key(title)).inserted else { return nil }
                 var shown = item
                 shown.title = title
+                shown.people = item.people.filter(isName)
                 return shown
             }
 
@@ -145,6 +153,10 @@ public enum YapPersonDossierBuilder {
             },
             isPrivacyLocked: false
         )
+    }
+
+    private static func isName(_ text: String) -> Bool {
+        YapLivingMemoryText.fits(text, bytes: YapLivingMemoryText.nameByteLimit)
     }
 
     /// Newest first. What has the same date stays in the order it came in.
@@ -171,7 +183,7 @@ public enum YapPersonDossierBuilder {
         init(name: String, everyone: [String]) {
             let key = YapLivingMemoryText.key(name)
             let first = Self.firstWord(key)
-            let namesakes = Set((everyone.map(YapLivingMemoryText.key) + [key]).filter {
+            let namesakes = Set((everyone.filter(isName).map(YapLivingMemoryText.key) + [key]).filter {
                 $0 != first && Self.firstWord($0) == first
             })
             self.name = key
@@ -181,6 +193,7 @@ public enum YapPersonDossierBuilder {
 
         func isAmong(_ people: [String]) -> Bool {
             people.contains { other in
+                guard isName(other) else { return false }
                 let key = YapLivingMemoryText.key(other)
                 if key == name { return true }
                 // One of the two has to be the bare first name.

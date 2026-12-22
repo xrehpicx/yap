@@ -248,6 +248,7 @@ public enum YapDailyRadioComposer {
         let sound = clips.filter {
             $0.offsetSeconds.isFinite && $0.offsetSeconds >= 0 && $0.durationSeconds.isFinite
                 && $0.durationSeconds >= shortestClip && $0.score.isFinite && !$0.sourceID.isEmpty
+                && YapLivingMemoryText.fits($0.sourceID, bytes: YapLivingMemoryText.nameByteLimit)
         }
         for clip in sound.sorted(by: {
             ($1.score, $0.timestamp, $0.id.uuidString) < ($0.score, $1.timestamp, $1.id.uuidString)

@@ -125,7 +125,7 @@ public enum YapNeighborhoodChapterEngine {
     /// is read back. Every pass that changes a label takes something out of it, or makes a
     /// dash plain.
     static func coarseLabel(_ raw: String) -> String? {
-        guard raw.utf8.count <= rawLabelByteLimit else { return nil }
+        guard YapLivingMemoryText.fits(raw, bytes: rawLabelByteLimit) else { return nil }
         var label = raw
         while let coarser = coarsenedOnce(label) {
             if coarser == label { return label }

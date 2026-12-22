@@ -747,6 +747,94 @@ final class YapLivingMemoryTests: XCTestCase {
         }
     }
 
+    /// One letter with two million accents is a single character of 4 MB. Wherever it comes
+    /// in, it is cut or refused before anything goes over all of it.
+    func testHugeCharactersAreCutEverywhere() throws {
+        let accents = String(repeating: "\u{301}", count: 2_000_000)
+        let huge = "a" + accents
+        XCTAssertEqual(huge.utf8.count, 4_000_001)
+        let texts: [(name: String, text: String, line: String?)] = [
+            ("one character", huge, nil),
+            ("accents alone", accents, nil),
+            ("after words", "Offsite plan " + huge, "Offsite plan"),
+            ("spaces", String(repeating: " ", count: 4_000_001), nil),
+            ("control characters", String(repeating: "\u{1}", count: 4_000_001), nil),
+            // Not stored as UTF-8, so even counting its bytes would go over all of it.
+            ("from Foundation", NSString(string: "Offsite plan " + huge).appending("") as String, "Offsite plan"),
+        ]
+        let ravi = ["Ravi"]
+        let day = at(9)
+
+        for (name, text, line) in texts {
+            func check(_ module: String, under limit: Double = 5, _ work: () -> Void) {
+                XCTAssertLessThan(milliseconds(work), limit, "\(module), \(name)")
+            }
+
+            XCTAssertEqual(YapPlaceVisit(label: text, enteredAt: day, isKnownPlace: true).label, "", name)
+            check("place") { _ = YapPlaceVisit(label: text, enteredAt: day, isKnownPlace: true) }
+
+            let loop = YapDossierOpenLoop(text: text, createdAt: day, people: ravi)
+            let item = YapDossierSavedItem(kind: .link, title: text, mentionedAt: day, people: ravi + [text])
+            let talk = YapDossierConversation(date: day, participants: [text] + ravi, summary: text)
+            let card = try XCTUnwrap(dossier("Ravi", loops: [loop], items: [item], talks: [talk]))
+            XCTAssertEqual(card.openLoops, line.map { [$0] } ?? [], name)
+            XCTAssertEqual(card.recentMentions.map(\.title), line.map { [$0] } ?? [], name)
+            XCTAssertTrue(card.recentMentions.allSatisfy { $0.people == ravi }, name)
+            XCTAssertEqual(card.lastInteraction, .init(date: day, summary: line), name)
+            XCTAssertNil(dossier(text, loops: [loop]), name)
+            check("dossier title") { _ = dossier("Ravi", items: [YapDossierSavedItem(kind: .link, title: text, mentionedAt: day, people: ravi)]) }
+            check("dossier loop") { _ = dossier("Ravi", loops: [loop]) }
+            check("dossier summary") { _ = dossier("Ravi", talks: [YapDossierConversation(date: day, participants: ravi, summary: text)]) }
+            check("dossier people") { _ = dossier("Ravi", loops: [YapDossierOpenLoop(text: "Call", createdAt: day, people: [text])]) }
+            check("dossier name") { _ = dossier(text, loops: [loop]) }
+
+            let moment = YapRadioMoment(timestamp: day, title: text)
+            let saved = YapRadioSavedItem(title: text, savedAt: day)
+            let clips = [text, text + "b"].map {
+                YapRadioClip(kind: .laughter, sourceID: $0, offsetSeconds: 0, durationSeconds: 4, timestamp: day, score: 1)
+            }
+            let spoken = compose(moments: [moment], clips: clips, saved: [saved]).segments.compactMap(\.spokenText)
+            XCTAssertEqual(spoken.dropFirst().dropLast(), [
+                line.map { "At 9:00 AM, you marked this: \($0)" } ?? "At 9:00 AM, you marked a moment.",
+            ] + (line.map { ["You saved this for later: \($0)"] } ?? []), name)
+            check("radio moment") { _ = compose(moments: [moment]) }
+            check("radio saved") { _ = compose(saved: [saved]) }
+            check("radio clips") { _ = compose(clips: clips) }
+
+            XCTAssertTrue(YapSmartUtilityCardExtractor.cards(from: text, now: day).isEmpty, name)
+            // This one reads 64 KB, where the others read 4.
+            check("menu", under: 25) { _ = YapSmartUtilityCardExtractor.cards(from: text, now: day) }
+            let photo = "Menu\nFlat White 4.50\nMocha 5.00\nLemon Tart 6.00\n" + text
+            XCTAssertEqual(menu(photo)?.dishes.map(\.name), ["Flat White", "Mocha", "Lemon Tart"], name)
+            check("menu with dishes", under: 25) { _ = YapSmartUtilityCardExtractor.cards(from: photo, now: day) }
+            let dishes = YapMenuCard(dishes: [.init(name: text, price: 450), .init(name: "Mocha", price: 500)])
+            XCTAssertEqual(dishes.heardTerms, ["Mocha"], name)
+            check("menu terms") { _ = dishes.heardTerms }
+        }
+    }
+
+    func testLinesAreCutInWholeCharacters() {
+        let limit = YapLivingMemoryText.rawByteLimit
+        for unit in ["a", "é", "e\u{301}", "語", "👍", "👩‍👩‍👧‍👦", "e\u{301}\u{302}\u{303}"] {
+            for shift in 0..<8 {
+                let text = String(repeating: "x", count: shift) + String(repeating: unit, count: limit)
+                let head = YapLivingMemoryText.head(text)
+                XCTAssertLessThanOrEqual(head.utf8.count, limit, unit)
+                XCTAssertGreaterThan(head.utf8.count, limit - 64, unit)
+                XCTAssertTrue(text.hasPrefix(head) && head.dropFirst(shift).allSatisfy { String($0) == unit }, unit)
+            }
+        }
+        for count in [0, 1, limit - 1, limit] {
+            let text = String(repeating: "a", count: count)
+            XCTAssertEqual(YapLivingMemoryText.head(text), text)
+        }
+        XCTAssertTrue(YapLivingMemoryText.fits("éé", bytes: 4))
+        XCTAssertFalse(YapLivingMemoryText.fits("éé", bytes: 3))
+        // A long text still ends at a word, with a sign that there was more.
+        let long = YapLivingMemoryText.line(String(repeating: "lorem ipsum ", count: 100_000), limit: 30)
+        XCTAssertEqual(long, "lorem ipsum lorem ipsum…")
+    }
+
     func testWhatComesFirstInAHugeTextIsStillRead() {
         let filler = String(repeating: "lorem ipsum\n", count: 300_000)
         assertWiFi("WIFI:T:WPA;S:Loft;P:sesame  99;;\n" + filler, "Loft", "sesame  99")
