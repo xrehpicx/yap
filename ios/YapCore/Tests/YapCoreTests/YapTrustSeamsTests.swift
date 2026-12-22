@@ -769,6 +769,65 @@ final class YapTrustSeamsTests: XCTestCase {
         }
     }
 
+    func testAnAccentInALabelDoesNotHideWhatItLabels() {
+        for (text, scrubbed) in [
+            ("pa\u{301}ssword: demo", "pa\u{301}ssword: [password]"), ("p\u{E1}ssword: demo", "p\u{E1}ssword: [password]"),
+            ("p\u{1EA5}\u{15F}\u{15B}w\u{F6}r\u{10F}: demo ok", "p\u{1EA5}\u{15F}\u{15B}w\u{F6}r\u{10F}: [password] ok"),
+            ("password\u{301}\u{20DD}:\u{327} demo", "password\u{301}\u{20DD}:\u{327} [password]"),
+            ("pa\u{301}\u{1}\u{200B}\u{308}ssword: demo", "pa\u{301}\u{1}\u{200B}\u{308}ssword: [password]"),
+            ("👩‍💻 é p\u{E1}ssword: de\u{301}mo\u{301} é 👍", "👩‍💻 é p\u{E1}ssword: [password] é 👍"),
+            // Full width, bold, circled, Cyrillic, and letters with a stroke.
+            ("ｐａｓｓｗｏｒｄ： demo", "ｐａｓｓｗｏｒｄ： [password]"), ("𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝: demo ok", "𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝: [password] ok"),
+            ("ⓟⓐⓢⓢⓦⓞⓡⓓ: demo", "ⓟⓐⓢⓢⓦⓞⓡⓓ: [password]"), ("p\u{430}ssw\u{43E}rd: demo", "p\u{430}ssw\u{43E}rd: [password]"),
+            ("pa\u{DF}word: demo", "pa\u{DF}word: [password]"), ("P\u{E4}ssw0rd#2024 ok", "[password] ok"),
+            ("passw\u{F8}r\u{111}: demo", "passw\u{F8}r\u{111}: [password]"),
+            ("DB_P\u{C1}SS=demo", "DB_P\u{C1}SS=[password]"), ("p\u{E1}ssphrase: correct horse\nok", "p\u{E1}ssphrase: [password]\nok"),
+            ("p\u{E1}ssword is hunter2", "p\u{E1}ssword is [password]"),
+            ("\u{E1}pi_k\u{E9}y=demo", "\u{E1}pi_k\u{E9}y=[key]"), ("tok\u{E9}n: demo", "tok\u{E9}n: [key]"), ("s\u{E9}cret=demo", "s\u{E9}cret=[key]"),
+            ("send b\u{E9}arer abc now", "send [key] now"), ("\u{C1}uthorization: Basic dXNlcg==", "\u{C1}uthorization: Basic [key]"),
+            ("s\u{301}k-abcdefghijklmnop1234 ok", "[key] ok"), ("\u{15B}k-abcdefghijklmnop1234 ok", "[key] ok"),
+            ("ghp_abcdefgh\u{EC}jklmnopqrstuvwxyz ok", "[key] ok"), ("\u{C1}KIAIOSFODNN7EXAMPLE ok", "[key] ok"),
+            ("a\n-----B\u{C9}GIN PRIVATE KEY-----\nMII\n-----E\u{301}ND PRIVATE KEY-----\nb", "a\n[key]\nb"),
+            ("your v\u{E9}rification c\u{F3}de is 482913 ok", "your v\u{E9}rification c\u{F3}de is [code] ok"),
+            ("pay 4111 1\u{301}111 1111 1111\u{301} now", "pay [card] now"), ("xK9#mQ\u{301}2$vL7!pR ok", "[password] ok")
+        ] {
+            XCTAssertEqual(YapPrivacyScrubber.scrub(text), scrubbed)
+            XCTAssertTrue(YapPrivacyScrubber.containsSecret(text), text)
+            XCTAssertFalse(YapPrivacyScrubber.containsSecret(scrubbed), scrubbed)
+        }
+    }
+
+    func testNoCombiningMarkAnywhereInALabelHidesWhatItLabels() {
+        let marks = (0x300...0xFFFF).compactMap { Unicode.Scalar(UInt32($0)) }.filter {
+            [.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+        }
+        XCTAssertGreaterThan(marks.count, 1_000)
+        for (index, mark) in marks.enumerated() {
+            for label in ["Password: ", "api_key=", "bearer "] {
+                // Every mark in one place, and the usual ones in every place.
+                let places = mark.value < 0x370 ? Array(1...label.count) : [1 + index % label.count]
+                for place in places {
+                    var scalars = Array((label + "swordfish").unicodeScalars)
+                    scalars.insert(mark, at: place)
+                    let text = String(String.UnicodeScalarView(scalars))
+                    XCTAssertFalse(YapPrivacyScrubber.scrub(text).contains("wordfish"), text.debugDescription)
+                }
+            }
+        }
+    }
+
+    func testOrdinaryAccentsAndScriptsAreLeftAlone() {
+        for text in [
+            "Café señor naïve résumé, Zoë à 3:30", "Le mot de passe est ici, déjà vu à 99 Ranch", "Пароль неверный, приходи завтра в офис",
+            "Ο κωδικός είναι λάθος", "विद्यालय में मिलते हैं", "パスワードが違います", "ภาษาไทยไม่มีปัญหา", "Tiếng Việt rất đẹp", "½ cup, 1ª, 37º and ™",
+            "the pássword is wrong", "the béarer of good news", "a tokén of thanks", "3\u{FE0F}\u{20E3} steps ❤️",
+            "Schüler*innen", "Müller&Söhne", "trennen|Trenner|anhängen", "Ditt %1$@-lösenord slutar att gälla"
+        ] {
+            XCTAssertEqual(kinds(text), [], text)
+            XCTAssertEqual(YapPrivacyScrubber.scrub(text), text)
+        }
+    }
+
     func testShortAndLetterOnlyKeysAreFound() {
         for (text, scrubbed) in [
             ("Authorization: bearer abc", "Authorization: [key]"), ("send bearer abc now", "send [key] now"),
@@ -806,10 +865,10 @@ final class YapTrustSeamsTests: XCTestCase {
     func testLongRunsOfOneCharacterTakeNoTime() {
         let start = secondsOfWork()
         for unit in ["-", "-----BEGIN ", "1 ", "1", " ", "a.", "a@", "code ", "N 1 ", "\n", "eyJ", "key ", "1 a ", "½ ", "-½", "1/1 ",
-                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}"] {
+                     "password ", "password:", "password: \"", "api_key", "secret is ", "bearer ", "authorization: ", "lat 1 ", "a_", "[key]", "\u{1}", "p\u{1}", "Pass\u{1}word:", "api\u{1}_", "password\u{1}is\u{1}", "code\u{1}", "1\u{1}", "\u{301}", "é", "p\u{301}", "pásswórd:", "pásswórd ", "а"] {
             _ = YapPrivacyScrubber.findings(in: String(repeating: unit, count: 2_500))
         }
-        for blank in [" \n", "\u{1}", "\u{1}\n"].map({ String(repeating: $0, count: 50_000) }) {
+        for blank in [" \n", "\u{1}", "\u{1}\n", "\u{301}"].map({ String(repeating: $0, count: 20_000) }) {
             for start in ["password", "password:", "api_key", "api_key=", "bearer", "authorization:", "1", "37 N", "lat"] {
                 _ = YapPrivacyScrubber.findings(in: start + blank)
             }

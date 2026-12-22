@@ -61,16 +61,17 @@ public enum PrivacyScrubber {
         guard source.length <= maximumUTF16Length else {
             return [Finding(kind: .uncheckedText, range: NSRange(location: 0, length: source.length))]
         }
-        let visible = VisibleText(text)
+        let readings = [false, true].compactMap { plainly in ReadText(text, plainly: plainly).map { (text: $0, plainly: plainly) } }
         var claimed: [NSRange] = []
         var found: [Finding] = []
         // In the order of `Kind`. A stretch that is two things at once goes to the first, and
         // what it leaves over still goes to the second.
         for kind in Kind.allCases where kinds.contains(kind) {
-            for range in TextSpans.merged(ranges(of: kind, in: source) + (visible?.ranges { ranges(of: kind, in: $0) } ?? [])) {
+            let again = readings.flatMap { reading in reading.text.ranges { ranges(of: kind, in: $0, plainly: reading.plainly) } }
+            for range in TextSpans.merged(ranges(of: kind, in: source) + again) {
                 var left = remainder(of: range, without: claimed)
                 // What is left of `api_key=…` without the key is not a password.
-                if kind == .password, left != [range] { left.removeAll { !looksGenerated(source.substring(with: $0)) } }
+                if kind == .password, left != [range] { left.removeAll { !looksGenerated(PlainLetters.text(source.substring(with: $0))) } }
                 found += left.map { Finding(kind: kind, range: $0) }
             }
             claimed = TextSpans.merged(found.map(\.range))
@@ -91,26 +92,53 @@ public enum PrivacyScrubber {
         return result as String
     }
 
-    /// A text without the characters in it that nobody sees. `sk-ab` with a control character in
-    /// the middle is still that key. Nil when there are none.
-    private struct VisibleText {
+    /// The text as it reads, for finding what was written to be overlooked: without what nobody
+    /// sees and, when `plainly`, also without accents and with ordinary letters in place of ones
+    /// that look like them. `sk-ab` with a control character in the middle is still that key, and
+    /// `pássword:` still labels a password. Nil when that is no different from the original.
+    private struct ReadText {
         private let text: NSString
-        /// Where each UTF-16 unit of `text` was before.
-        private let places: [Int]
+        /// Where each UTF-16 unit of `text` was before, and where what it came from ended.
+        private let starts: [Int]
+        private let ends: [Int]
 
-        init?(_ original: String) {
-            guard original.unicodeScalars.contains(where: Self.isInvisible) else { return nil }
+        init?(_ original: String, plainly: Bool) {
+            guard original.unicodeScalars.contains(where: { !$0.isASCII || Self.isInvisible($0) }) else { return nil }
             var units: [unichar] = []
-            var places: [Int] = []
+            var starts: [Int] = []
+            var ends: [Int] = []
+            var known: [Unicode.Scalar: String?] = [:]
             var place = 0
+            var isChanged = false
             for scalar in original.unicodeScalars {
-                for unit in scalar.utf16 {
-                    if !Self.isInvisible(scalar) { units.append(unit); places.append(place) }
-                    place += 1
+                let next = place + UTF16.width(scalar)
+                defer { place = next }
+                if plainly, PlainLetters.isMark(scalar) {
+                    isChanged = true
+                    // An accent goes with the letter it is on.
+                    if ends.last == place { ends[ends.count - 1] = next }
+                    continue
+                }
+                // Without `plainly` this is all that changes, so it does not count with it.
+                if Self.isInvisible(scalar) { isChanged = isChanged || !plainly; continue }
+                var letters: String?
+                if plainly, !scalar.isASCII {
+                    if let before = known[scalar] { letters = before } else {
+                        letters = PlainLetters.of(scalar)
+                        known[scalar] = .some(letters)
+                    }
+                }
+                if letters != nil { isChanged = true }
+                for unit in letters.map({ Array($0.utf16) }) ?? Array(scalar.utf16) {
+                    units.append(unit)
+                    starts.append(place)
+                    ends.append(next)
                 }
             }
+            guard isChanged else { return nil }
             text = String(decoding: units, as: UTF16.self) as NSString
-            self.places = places
+            self.starts = starts
+            self.ends = ends
         }
 
         /// Tabs and line breaks are seen. Every other control character is not.
@@ -123,10 +151,79 @@ public enum PrivacyScrubber {
         /// What `find` finds in it, as ranges of the original.
         func ranges(_ find: (NSString) -> [NSRange]) -> [NSRange] {
             find(text).filter { $0.length > 0 }.map { range in
-                let start = places[range.location]
-                return NSRange(location: start, length: places[NSMaxRange(range) - 1] + 1 - start)
+                let start = starts[range.location]
+                return NSRange(location: start, length: ends[NSMaxRange(range) - 1] - start)
             }
         }
+    }
+
+    /// The ordinary letters that others are made of or look like.
+    private enum PlainLetters {
+        static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark: return true
+            default: return false
+            }
+        }
+
+        /// `a` for `á`, `ａ`, `𝐚`, `ⓐ` and the Cyrillic `а`. Nil for anything that is not a
+        /// letter or digit in disguise, such as `½`, `…` or `か`.
+        static func of(_ scalar: Unicode.Scalar) -> String? {
+            // These two are signs: `37º`, `1ª`.
+            if scalar.isASCII || scalar == "\u{BA}" || scalar == "\u{AA}" { return nil }
+            if let letter = lookalikes[scalar] { return String(letter) }
+            if scalar == "\u{DF}" || scalar == "\u{1E9E}" { return "ss" } // `paßword`
+            var plain = String.UnicodeScalarView()
+            for part in String(scalar).decomposedStringWithCompatibilityMapping.unicodeScalars where !isMark(part) {
+                guard let letter = part.isASCII ? part : lookalikes[part], letter.properties.isAlphabetic || ("0"..."9").contains(letter) else {
+                    return nil
+                }
+                plain.append(letter)
+            }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+                return plain.isEmpty ? nil : String(plain)
+            case .otherSymbol: // `ⓐ`, but not `™` or `㎏`.
+                return plain.count == 1 ? String(plain) : nil
+            default:
+                return nil
+            }
+        }
+
+        static func text(_ text: String) -> String {
+            guard text.unicodeScalars.contains(where: { !$0.isASCII }) else { return text }
+            return text.unicodeScalars.reduce(into: "") { if !isMark($1) { $0 += of($1) ?? String($1) } }
+        }
+
+        /// Letters that do not come apart into an ordinary one, and marks that keys and labels
+        /// are written with. By number, since here they could not be told apart by eye.
+        private static let lookalikes: [Unicode.Scalar: Unicode.Scalar] = {
+            let table: [(Unicode.Scalar, [UInt32])] = [
+                // Cyrillic, Greek, then Latin with a stroke or hook or as a small capital.
+                ("a", [0x0430, 0x03B1, 0x0251, 0x2C65, 0x1D00]), ("b", [0x0180, 0x0253, 0x0299]),
+                ("c", [0x0441, 0x03F2, 0x023C, 0x0188, 0x1D04]), ("d", [0x0501, 0x0111, 0x0257, 0x0256, 0x1D05]),
+                ("e", [0x0435, 0x03B5, 0x0247, 0x025B, 0x1D07]), ("f", [0x0192, 0xA730]), ("g", [0x0261, 0x01E5, 0x0260, 0x0262]),
+                ("h", [0x04BB, 0x0127, 0x0266, 0x029C]), ("i", [0x0456, 0x03B9, 0x0131, 0x0268, 0x0269, 0x026A]),
+                ("j", [0x0458, 0x03F3, 0x0237, 0x0249, 0x1D0A]), ("k", [0x043A, 0x03BA, 0x0199, 0x1D0B]),
+                ("l", [0x04CF, 0x0142, 0x019A, 0x029F]), ("m", [0x043C, 0x0271, 0x1D0D]), ("n", [0x0272, 0x019E, 0x0274]),
+                ("o", [0x043E, 0x03BF, 0x03C3, 0x00F8, 0x0275, 0x1D0F]), ("p", [0x0440, 0x03C1, 0x01A5, 0x1D7D, 0xA751, 0x1D18]),
+                ("q", [0x051B, 0x024B]), ("r", [0x024D, 0x027D, 0x0280]), ("s", [0x0455, 0x0282, 0x023F, 0xA731]),
+                ("t", [0x0442, 0x03C4, 0x0167, 0x01AD, 0x0288, 0x1D1B]), ("u", [0x03C5, 0x0289, 0x028A, 0x1D1C]),
+                ("v", [0x0475, 0x03BD, 0x028B, 0x1D20]), ("w", [0x051D, 0x0461, 0x03C9, 0x1D21]), ("x", [0x0445, 0x03C7]),
+                ("y", [0x0443, 0x04AF, 0x03B3, 0x01B4, 0x024F, 0x028F]), ("z", [0x01B6, 0x0290, 0x1D22]),
+                ("A", [0x0410, 0x0391, 0x023A]), ("B", [0x0412, 0x0392, 0x0243, 0x0181]), ("C", [0x0421, 0x03F9, 0x023B, 0x0187]),
+                ("D", [0x0110, 0x018A, 0x0189]), ("E", [0x0415, 0x0395, 0x0246]), ("F", [0x03DC, 0x0191]), ("G", [0x050C, 0x01E4]),
+                ("H", [0x041D, 0x0397, 0x0126]), ("I", [0x0406, 0x04C0, 0x0399, 0x0197]), ("J", [0x0408, 0x037F, 0x0248]),
+                ("K", [0x041A, 0x039A, 0x212A, 0x0198]), ("L", [0x0141, 0x023D]), ("M", [0x041C, 0x039C]), ("N", [0x039D, 0x019D]),
+                ("O", [0x041E, 0x039F, 0x00D8]), ("P", [0x0420, 0x03A1, 0x01A4]), ("Q", [0x051A]), ("R", [0x024C]), ("S", [0x0405]),
+                ("T", [0x0422, 0x03A4, 0x0166, 0x01AC]), ("U", [0x0244]), ("V", [0x0474]), ("W", [0x051C]), ("X", [0x0425, 0x03A7]),
+                ("Y", [0x04AE, 0x03A5, 0x024E]), ("Z", [0x0396, 0x01B5]),
+                (":", [0x2236, 0xA789, 0x02D0, 0x02F8, 0xFE55, 0xFE13]), ("_", [0xFF3F]), ("-", [0x2010, 0x2011, 0xFE63, 0xFF0D])
+            ]
+            var letters: [Unicode.Scalar: Unicode.Scalar] = [:]
+            for (letter, others) in table { for other in others { Unicode.Scalar(other).map { letters[$0] = letter } } }
+            return letters
+        }()
     }
 
     private static func remainder(of range: NSRange, without claimed: [NSRange]) -> [NSRange] {
@@ -141,14 +238,14 @@ public enum PrivacyScrubber {
         return left
     }
 
-    private static func ranges(of kind: Kind, in text: NSString) -> [NSRange] {
+    private static func ranges(of kind: Kind, in text: NSString, plainly: Bool = false) -> [NSRange] {
         switch kind {
         case .privateKey: return keyBlocks(in: text)
         case .credential: return credentials.flatMap { $0.ranges(in: text) } + namedCredentials.flatMap { $0.ranges(in: text, group: 1) }
         case .paymentCard: return cards(in: text)
         case .oneTimeCode: return codeAfterCue.ranges(in: text, group: 1) + codeBeforeCue.ranges(in: text, group: 1)
         case .governmentNumber: return governmentNumber.ranges(in: text)
-        case .password: return passwords(in: text)
+        case .password: return passwords(in: text, plainly: plainly)
         case .coordinates: return coordinates(in: text)
         case .streetAddress: return StreetAddressDetector.ranges(in: text)
         case .emailAddress: return email.ranges(in: text)
@@ -339,20 +436,21 @@ public enum PrivacyScrubber {
     /// `$24.99/Mo` has a digit, a capital and a symbol as well.
     private static let price = TrustPattern(#"^[$€£¥₹]\d{1,12}(?:[.,]\d{1,3}){0,4}(?:[/\-+][A-Za-z]{1,12})?$"#)
 
-    private static func passwords(in text: NSString) -> [NSRange] {
+    private static func passwords(in text: NSString, plainly: Bool) -> [NSRange] {
         var found = namedPasswords.flatMap { $0.ranges(in: text, group: 1) }
         // Links have letters, digits and symbols too. They are found as links.
         let links = LinkDetector.ranges(in: text)
         // Nor does a label count together with what it labels, or with what stands in for that.
         let known = TextSpans.merged(found + placeholders.ranges(in: text))
         for range in token.ranges(in: text) where range.length >= 8 && !TextSpans.overlaps(range, anyOf: links) {
-            found += remainder(of: range, without: known).filter { looksGenerated(text.substring(with: $0)) }
+            found += remainder(of: range, without: known).filter { looksGenerated(text.substring(with: $0), hadAccents: plainly) }
         }
         return found
     }
 
-    /// Whether a word mixes letters, digits and symbols the way only a password does.
-    private static func looksGenerated(_ word: String) -> Bool {
+    /// Whether a word mixes letters, digits and symbols the way only a password does. One that
+    /// had accents has to mix them more: `Schüler*innen` and `Müller&Söhne` are words.
+    private static func looksGenerated(_ word: String, hadAccents: Bool = false) -> Bool {
         let trimmed = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’()[]{}<>,.;:"))
         let scalars = Array(trimmed.unicodeScalars)
         guard scalars.count >= 8, !price.isFound(in: trimmed) else { return false }
@@ -370,6 +468,7 @@ public enum PrivacyScrubber {
         let present = Set(classes).subtracting([.connector, .other])
         guard present.count >= 3, !Set(classes).contains(.other), Set(scalars).count >= 6 else { return false }
         let changes = zip(classes, classes.dropFirst()).filter { $0 != $1 }.count
+        if hadAccents, changes * (present.contains(.digit) ? 3 : 2) < scalars.count { return false }
         // A symbol such as `#` or `!` inside a word is not how anything else is written.
         if classes.dropLast().contains(.symbol) { return changes >= 3 }
         // Without one, letters and digits have to alternate more than in `iPhone15ProMax`,
