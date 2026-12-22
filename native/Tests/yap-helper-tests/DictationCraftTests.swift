@@ -213,6 +213,59 @@ final class DictationCraftTests: XCTestCase {
         XCTAssertTrue(DictationLearningLock.isLocked(vaultOn: false, privacyMuted: false, sessionUnlocked: true, secureInput: true))
     }
 
+    func testTheGateAsksAfreshEveryTime() {
+        final class State: @unchecked Sendable { var vault = false, muted = false, unlocked = true, secure = false }
+        let state = State()
+        let gate = DictationLearningGate(
+            vaultOn: { state.vault }, privacyMuted: { state.muted }, sessionUnlocked: { state.unlocked }, secureInput: { state.secure })
+        XCTAssertFalse(gate.isLocked)
+        for (on, off) in [
+            ({ state.vault = true }, { state.vault = false }), ({ state.muted = true }, { state.muted = false }),
+            ({ state.unlocked = false }, { state.unlocked = true }), ({ state.secure = true }, { state.secure = false }),
+        ] {
+            on()
+            XCTAssertTrue(gate.isLocked)
+            off()
+            XCTAssertFalse(gate.isLocked)
+        }
+    }
+
+    func testPrivacyMuteLocksLearningTheMomentItIsAskedFor() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+            storage: .init(
+                meetingsRoot: root, cuesURL: root.appendingPathComponent("cues.json"),
+                loopsURL: root.appendingPathComponent("loops.json")))
+        let gate = DictationLearningGate(
+            vaultOn: { false }, privacyMuted: { controller.isPrivacyMutedOrAboutToBe }, sessionUnlocked: { true }, secureInput: { false })
+        let bench = BenchVocabularyEngine(url: nil, isLocked: { gate.isLocked })
+        XCTAssertEqual(bench.prime { BenchContext(selection: "Supabase") }, ["Supabase"])
+
+        // Muted while the selection is being read: no waiting for the microphone to close first.
+        let words = bench.prime {
+            controller.setPrivacyMuted(true)
+            return BenchContext(selection: "Kubernetes")
+        }
+        XCTAssertEqual(words, [])
+        XCTAssertTrue(gate.isLocked)
+        var looked = false
+        XCTAssertEqual(bench.prime { looked = true; return BenchContext(selection: "Kubernetes") }, [])
+        XCTAssertFalse(looked, "nothing is read while locked")
+
+        _ = controller.listeningNow()
+        XCTAssertTrue(controller.snapshot.isPrivacyMuted)
+        XCTAssertTrue(gate.isLocked, "no gap between asked for and done")
+        controller.setPrivacyMuted(false)
+        _ = controller.listeningNow()
+        XCTAssertFalse(gate.isLocked)
+        bench.noteDelivered("Kubernetes")
+        bench.noteDelivered("Kubernetes")
+        XCTAssertEqual(bench.keptTerms, [])
+    }
+
     // MARK: - Literal wording
 
     func testCodingAppsAreTechnical() {

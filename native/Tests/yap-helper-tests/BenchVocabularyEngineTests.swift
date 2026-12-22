@@ -5,7 +5,15 @@ import XCTest
 final class BenchVocabularyEngineTests: XCTestCase {
     private final class World: @unchecked Sendable {
         var locked = false
+        /// Privacy comes on after this many more looks at it, so in the middle of what is asked next.
+        var looksBeforeLocking: Int?
         var date = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func isLocked() -> Bool {
+            guard let looks = looksBeforeLocking else { return locked }
+            looksBeforeLocking = max(0, looks - 1)
+            return looks == 0
+        }
     }
     private let world = World()
     private var folder: URL!
@@ -16,8 +24,9 @@ final class BenchVocabularyEngineTests: XCTestCase {
     }
     override func tearDown() { try? FileManager.default.removeItem(at: folder) }
 
-    private func engine(_ url: URL? = nil) -> BenchVocabularyEngine {
-        BenchVocabularyEngine(url: url, isLocked: { [world] in world.locked }, now: { [world] in world.date })
+    private func engine(_ url: URL? = nil, lockPatience: TimeInterval = 10) -> BenchVocabularyEngine {
+        BenchVocabularyEngine(
+            url: url, isLocked: { [world] in world.isLocked() }, now: { [world] in world.date }, lockPatience: lockPatience)
     }
 
     // MARK: - Extraction
@@ -112,6 +121,41 @@ final class BenchVocabularyEngineTests: XCTestCase {
         engine.noteCorrection(wrong: "Superbase", right: "Supabase")
         engine.waitUntilIdle()
         XCTAssertEqual(engine.keptTerms, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testPrivacyComingOnPartWayKeepsNothing() {
+        let engine = engine()
+        let bench = BenchContext(selection: "Supabase")
+        world.looksBeforeLocking = 1
+        XCTAssertEqual(engine.prime(bench), [], "locked while the bench was being read")
+        world.looksBeforeLocking = nil
+        engine.noteDelivered("Supabase")
+        engine.noteDelivered("Supabase")
+        XCTAssertEqual(engine.keptTerms, [], "nor is it remembered as seen")
+
+        XCTAssertEqual(engine.prime(bench), ["Supabase"])
+        for _ in 0..<2 {
+            world.looksBeforeLocking = 1
+            engine.noteDelivered("Supabase")
+        }
+        world.looksBeforeLocking = 1
+        engine.noteCorrection(wrong: "Supabase", right: "Kubernetes")
+        world.looksBeforeLocking = nil
+        XCTAssertEqual(engine.keptTerms, [])
+    }
+
+    func testPrivacyComingOnWhileWaitingForTheFileWritesNothing() {
+        let url = folder.appendingPathComponent("bench.json")
+        let held = open(url.path + ".lock", O_RDWR | O_CREAT, 0o600)
+        defer { close(held) }
+        XCTAssertEqual(flock(held, LOCK_EX), 0)
+        let engine = engine(url)
+        learn("Supabase", with: engine)
+        Thread.sleep(forTimeInterval: 0.5)
+        world.locked = true
+        flock(held, LOCK_UN)
+        engine.waitUntilIdle()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -218,6 +262,27 @@ final class BenchVocabularyEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    func testForgettingNeverRemovesTheFileWithoutTheLock() throws {
+        let url = folder.appendingPathComponent("bench.json")
+        let engine = engine(url, lockPatience: 0.2)
+        learn("Supabase", with: engine)
+        engine.waitUntilIdle()
+        let held = open(url.path + ".lock", O_RDWR)
+        defer { close(held) }
+        XCTAssertEqual(flock(held, LOCK_EX), 0)
+        engine.reset()
+        engine.waitUntilIdle()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "someone else has the file")
+        XCTAssertEqual(engine.keptTerms, [], "forgotten here at once")
+        // The other process finishes its write, old words and all, and lets go.
+        try json("Supabase").write(to: url)
+        flock(held, LOCK_UN)
+        let deadline = Date().addingTimeInterval(20)
+        while FileManager.default.fileExists(atPath: url.path), Date() < deadline { usleep(20_000) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "tried again without being asked")
+        XCTAssertEqual(engine.keptTerms, [])
+    }
+
     func testAWriteWaitsForWhoeverHoldsTheLock() throws {
         let url = folder.appendingPathComponent("bench.json")
         let held = open(url.path + ".lock", O_RDWR | O_CREAT, 0o600)
@@ -246,7 +311,68 @@ final class BenchVocabularyEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "nothing is written without the lock")
     }
 
+    func testPathsAreJudgedByTheirBytes() {
+        for path in [
+            "/a/../b", "/..", "/a/..", "/../a", "/a/../\u{301}b/c", "/a\u{301}/../b", "/var/../etc/x", "/a\0/b", "/a/b\0", "\0", "", "a/b",
+        ] {
+            XCTAssertNil(NoFollowFile.canonicalPath(path), path.debugDescription)
+        }
+        for (path, expected) in [
+            ("/var", "/private/var"), ("/var/x", "/private/var/x"), ("/tmp/x", "/private/tmp/x"), ("/varfoo/x", "/varfoo/x"),
+            ("/tmpfoo", "/tmpfoo"), ("/a/var/x", "/a/var/x"), ("/private/var/x", "/private/var/x"), ("/a/...", "/a/..."),
+            ("/a/..b/c..", "/a/..b/c.."), ("/a/..\u{301}/b", "/a/..\u{301}/b"),
+        ] {
+            XCTAssertEqual(NoFollowFile.canonicalPath(path).map { Array($0.utf8) }, Array(expected.utf8), path)
+        }
+        XCTAssertNil(NoFollowFile.canonicalPath(URL(fileURLWithPath: "/a/x\0y/b")))
+        XCTAssertNil(NoFollowFile.openFolder(folder.path + "/x/.."))
+    }
+
+    func testAFileReachedThroughDotsIsNeitherReadNorWritten() throws {
+        let real = folder.appendingPathComponent("bench.json")
+        try json("Kubernetes").write(to: real)
+        for middle in ["x/../bench.json", "x/../\u{301}y/../bench.json"] {
+            let engine = engine(URL(fileURLWithPath: folder.path + "/" + middle))
+            XCTAssertEqual(engine.keptTerms, [], middle)
+            learn("Supabase", with: engine)
+            engine.waitUntilIdle()
+            XCTAssertEqual(engine.keptTerms, ["Supabase"], "still learned, in memory")
+        }
+        XCTAssertEqual(try Data(contentsOf: real), json("Kubernetes"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["bench.json"])
+    }
+
     // MARK: - Branch
+
+    func testAWorktreePointerWithDotsOrNULIsRefused() throws {
+        let fm = FileManager.default
+        let git = folder.appendingPathComponent("real/.git", isDirectory: true)
+        try fm.createDirectory(at: git, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/secret-plan\n".utf8).write(to: git.appendingPathComponent("HEAD"))
+        let marked = folder.appendingPathComponent("\u{301}real/.git", isDirectory: true)
+        try fm.createDirectory(at: marked, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/secret-plan\n".utf8).write(to: marked.appendingPathComponent("HEAD"))
+        let tree = folder.appendingPathComponent("tree", isDirectory: true)
+        try fm.createDirectory(at: tree.appendingPathComponent("inner/.git"), withIntermediateDirectories: true)
+        try Data("ref: refs/heads/inner\n".utf8).write(to: tree.appendingPathComponent("inner/.git/HEAD"))
+        func branch(_ pointer: String) throws -> String? {
+            try Data("gitdir: \(pointer)\n".utf8).write(to: tree.appendingPathComponent(".git"))
+            return GitBranchReader.branch(near: tree.appendingPathComponent("a.swift"), home: folder)
+        }
+        XCTAssertEqual(try branch(git.path), "secret-plan")
+        XCTAssertEqual(try branch("inner/.git"), "inner")
+        for pointer in [
+            "../real/.git", "\(folder.path)/tree/../real/.git", "\(folder.path)/tree/../\u{301}real/.git", "../\u{301}real/.git",
+            "\(git.path)/x/..", "\(git.path)\0", "\(git.path)\0/../x", "\0\(git.path)",
+        ] {
+            XCTAssertNil(try branch(pointer), pointer.debugDescription)
+        }
+        try fm.removeItem(at: tree.appendingPathComponent(".git"))
+        try fm.moveItem(at: tree.appendingPathComponent("inner/.git"), to: tree.appendingPathComponent(".git"))
+        XCTAssertNil(
+            GitBranchReader.branch(near: URL(fileURLWithPath: folder.path + "/real/../tree/a.swift"), home: folder),
+            "the document's own path is held to the same rule")
+    }
 
     func testGitMetadataIsNeverReadThroughALink() throws {
         let fm = FileManager.default

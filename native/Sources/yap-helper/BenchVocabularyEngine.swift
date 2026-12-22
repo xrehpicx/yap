@@ -117,11 +117,15 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     /// Far more than a full list takes. Anything larger is not decoded.
     static let maxFileBytes = 2 * 1024 * 1024
     private static let maxPending = 200
+    private static let forgetRetryDelay: TimeInterval = 5
+    private static let maxForgetTries = 40
 
     static let fileURL = Paths.support.appendingPathComponent("bench-vocabulary.json")
 
     private let lock = NSLock()
-    private let url: URL?
+    /// Nil keeps everything in memory.
+    private let file: (folder: String, name: String)?
+    private let lockPatience: TimeInterval
     private let isLocked: @Sendable () -> Bool
     private let now: @Sendable () -> Date
     private let queue = DispatchQueue(label: "yap.bench-vocabulary", qos: .utility)
@@ -130,19 +134,24 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     private var pending: [(id: Int, change: Change)] = []
     private var lastID = 0
     private var onBench: [String] = []
+    // Only touched on `queue`.
+    private var forgetScheduled = false
+    private var forgetTries = 0
 
-    /// `url: nil` keeps everything in memory.
+    /// `url: nil` keeps everything in memory, as does a path that must not be opened. `isLocked`
+    /// is asked from any thread, before anything is looked at and again before it is kept.
     init(
         url: URL? = BenchVocabularyEngine.fileURL, isLocked: @escaping @Sendable () -> Bool = { false },
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() }, lockPatience: TimeInterval = 10
     ) {
-        self.url = url.flatMap { TestDataGuard.refusesToTouch($0) ? nil : $0 }
+        file = url.flatMap { TestDataGuard.refusesToTouch($0) ? nil : NoFollowFile.canonicalPath($0) }.flatMap(NoFollowFile.split)
+        self.lockPatience = lockPatience
         self.isLocked = isLocked
         self.now = now
-        if let url = self.url, let folder = Self.openFolder(of: url, create: false) {
+        if let file, let folder = NoFollowFile.openFolder(file.folder) {
             defer { close(folder) }
             // No lock: the file is only ever replaced whole.
-            if case .saved(let found) = Self.load(url.lastPathComponent, in: folder) { saved = found }
+            if case .saved(let found) = Self.load(file.name, in: folder) { saved = found }
         }
         expire()
     }
@@ -154,16 +163,27 @@ final class BenchVocabularyEngine: @unchecked Sendable {
 
     // MARK: - A take
 
-    /// Reads the bench for a new take and returns the words to listen for, kept ones first.
-    /// Nothing at all while locked.
-    func prime(_ context: BenchContext) -> [String] {
-        guard !isLocked() else {
+    /// Whether learning is locked at this moment.
+    var isLearningLocked: Bool { isLocked() }
+
+    /// Reads the bench with `read`, which is not called at all while locked. When `read` returns
+    /// nil there is something private in front, and the take goes without bench words.
+    func prime(reading read: () -> BenchContext?) -> [String] {
+        guard !isLocked(), let context = read() else {
             lock.withLock { onBench = [] }
             return []
         }
-        let found = Self.extract(from: context)
+        return prime(context)
+    }
+
+    /// Takes the bench for a new take and returns the words to listen for, kept ones first.
+    /// Nothing at all while locked, or if that changes on the way.
+    func prime(_ context: BenchContext) -> [String] {
+        let found = isLocked() ? [] : Self.extract(from: context)
         expire()
         return lock.withLock {
+            onBench = []
+            guard !isLocked() else { return [] }
             onBench = Array(found.filter { saved.rejected[$0.lowercased()] == nil }.prefix(Self.maxOnBench))
             let kept = saved.terms.filter(Self.isKept).sorted { $0.lastUsed > $1.lastUsed }.map(\.text)
             let known = Set(kept.map { $0.lowercased() })
@@ -177,6 +197,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         let said = Set(Self.tokens(in: text))
         let date = now()
         lock.withLock {
+            guard !isLocked() else { return }
             var seen: Set<String> = []
             let used = (saved.terms.map(\.text) + onBench).filter { said.contains($0) && seen.insert($0.lowercased()).inserted }
             if !used.isEmpty { record(.used(used, date)) }
@@ -192,6 +213,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         let wrongKey = wrong.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let date = now()
         lock.withLock {
+            guard !isLocked() else { return }
             let bench = Set((saved.terms.map(\.text) + onBench).map { $0.lowercased() })
             guard !wrongKey.isEmpty, bench.contains(wrongKey) || bench.contains(right.lowercased()) else { return }
             onBench.removeAll { [wrongKey, right.lowercased()].contains($0.lowercased()) }
@@ -200,13 +222,19 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         flushSoon()
     }
 
-    func reset() {
+    /// Forgets everything here at once, and in the file once its lock is free. `completion` gets
+    /// false when another process has the file: it is untouched, and will be tried again.
+    func reset(completion: (@Sendable (Bool) -> Void)? = nil) {
         lock.withLock {
             onBench = []
             pending = []
             record(.reset)
         }
-        flushSoon()
+        queue.async { [self] in
+            forgetTries = 0
+            flush()
+            completion?(lock.withLock { pending.first?.change.isReset != true })
+        }
     }
 
     /// Blocks until queued writes are done (tests).
@@ -218,7 +246,8 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         guard !isLocked() else { return }
         let cutoff = now().addingTimeInterval(-Self.lifetime)
         let changed: Bool = lock.withLock {
-            guard saved.terms.contains(where: { $0.lastUsed < cutoff }) || saved.rejected.values.contains(where: { $0 < cutoff })
+            guard !isLocked(),
+                  saved.terms.contains(where: { $0.lastUsed < cutoff }) || saved.rejected.values.contains(where: { $0 < cutoff })
             else { return false }
             record(.expired(cutoff))
             return true
@@ -229,7 +258,7 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     /// Call with `lock` held.
     private func record(_ change: Change) {
         Self.apply(change, to: &saved)
-        guard url != nil else { return }
+        guard file != nil else { return }
         lastID += 1
         pending.append((lastID, change))
         // The file cannot be written. Memory still has everything; only a reset must not be lost.
@@ -285,10 +314,6 @@ final class BenchVocabularyEngine: @unchecked Sendable {
         case failed
     }
 
-    private static func openFolder(of url: URL, create: Bool) -> Int32? {
-        NoFollowFile.openFolder((NoFollowFile.canonicalPath(url) as NSString).deletingLastPathComponent, create: create)
-    }
-
     private static func load(_ name: String, in folder: Int32) -> Loaded {
         switch NoFollowFile.read(name, in: folder, maxBytes: maxFileBytes) {
         case .missing: return .saved(Saved())
@@ -304,58 +329,81 @@ final class BenchVocabularyEngine: @unchecked Sendable {
     }
 
     private func flushSoon() {
-        guard url != nil, lock.withLock({ !pending.isEmpty }) else { return }
+        guard file != nil, lock.withLock({ !pending.isEmpty }) else { return }
         queue.async { self.flush() }
     }
 
     /// Applies what is pending to the file as it is now, under a lock other processes also take,
-    /// so two of them learning at once keep each other's words. On `queue`.
+    /// so two of them learning at once keep each other's words. What cannot be done now stays
+    /// pending, and nothing touches the file without the lock. On `queue`.
     private func flush() {
-        guard let url else { return }
-        let locked = isLocked()
-        var (batch, current) = lock.withLock { (pending, saved) }
-        // Forgetting works while locked; learning waits.
-        if locked {
-            guard batch.first?.change.isReset == true else { return }
-            batch = [batch[0]]
-        }
-        guard let lastWritten = batch.last?.id else { return }
-        let resets = batch[0].change.isReset
-        let name = url.lastPathComponent
-        // Forgetting is done once. Left in line, it would come back later for words learned since.
-        func forgotten() { lock.withLock { pending.removeAll { $0.id == batch[0].id } } }
-        guard let folder = Self.openFolder(of: url, create: !resets || batch.count > 1) else {
-            if resets { forgotten() }
+        guard let file, let first = lock.withLock({ pending.first?.change }) else { return }
+        // Forgetting works while learning is locked. Learning waits.
+        guard first.isReset || !isLocked() else { return }
+        guard let folder = NoFollowFile.openFolder(file.folder, create: !first.isReset) else {
+            let reason = errno
+            // No folder, or not one this engine would ever have written in: nothing to forget there.
+            if first.isReset, [ENOENT, ENOTDIR, ELOOP].contains(reason) {
+                let more: Bool = lock.withLock {
+                    if pending.first?.change.isReset == true { pending.removeFirst() }
+                    return !pending.isEmpty
+                }
+                if more { flush() }
+            } else if first.isReset {
+                forgetLater()
+            }
             return
         }
         defer { close(folder) }
-
-        let written: Bool? = NoFollowFile.withLock(name + ".lock", in: folder) {
-            if resets, batch.count == 1 {
-                guard unlinkat(folder, name, 0) == 0 || errno == ENOENT else { return false }
-                current = Saved()
-                return true
-            }
-            switch Self.load(name, in: folder) {
-            case .failed: return false
-            case .unusable: break
-            case .saved(let found):
-                current = found
-                for item in batch { Self.apply(item.change, to: &current) }
-            }
-            guard let data = try? JSONEncoder.learned.encode(current) else { return false }
-            return NoFollowFile.replace(name, in: folder, with: data)
+        let written = NoFollowFile.withLock(file.name + ".lock", in: folder, patience: lockPatience) {
+            writePending(to: file.name, in: folder)
         }
-        guard written == true else {
-            // Someone sits on the lock. Words the user asked to forget still go now.
-            if written == nil, resets, unlinkat(folder, name, 0) == 0 || errno == ENOENT { forgotten() }
+        guard let written, let (current, lastID) = written else {
+            if first.isReset { forgetLater() }
             return
         }
         lock.withLock {
-            pending.removeAll { $0.id <= lastWritten }
+            pending.removeAll { $0.id <= lastID }
             saved = current
             // What came in while the file was being written, a reset included.
             for item in pending { Self.apply(item.change, to: &saved) }
+        }
+    }
+
+    /// Call while holding the file's lock. Nil when the file was not brought up to date.
+    private func writePending(to name: String, in folder: Int32) -> (saved: Saved, lastID: Int)? {
+        let (waiting, known) = lock.withLock { (pending, saved) }
+        var batch = waiting
+        // Asked again here, since waiting for the lock can take a while.
+        if isLocked() { batch = batch.first?.change.isReset == true ? [batch[0]] : [] }
+        guard let lastID = batch.last?.id else { return nil }
+        if batch[0].change.isReset {
+            guard NoFollowFile.remove(name, in: folder) else { return nil }
+            batch.removeFirst()
+            if batch.isEmpty { return (Saved(), lastID) }
+        }
+        var current: Saved
+        switch Self.load(name, in: folder) {
+        case .failed: return nil
+        // Replaced by everything this engine still knows.
+        case .unusable: current = known
+        case .saved(let found):
+            current = found
+            for item in batch { Self.apply(item.change, to: &current) }
+        }
+        guard let data = try? JSONEncoder.learned.encode(current), NoFollowFile.replace(name, in: folder, with: data) else { return nil }
+        return (current, lastID)
+    }
+
+    /// Someone else has the file. What the user asked to forget is tried again without waiting
+    /// for the next word to be learned. On `queue`.
+    private func forgetLater() {
+        guard !forgetScheduled, forgetTries < Self.maxForgetTries else { return }
+        forgetScheduled = true
+        forgetTries += 1
+        queue.asyncAfter(deadline: .now() + Self.forgetRetryDelay) { [weak self] in
+            self?.forgetScheduled = false
+            self?.flush()
         }
     }
 
@@ -442,9 +490,9 @@ final class BenchVocabularyEngine: @unchecked Sendable {
 /// Reads the bench from the frontmost app. Text stays in memory, and is never logged.
 enum BenchContextReader {
     /// `nil` when nothing may be read: a password manager, secure keyboard entry, or a field
-    /// that says it holds something private.
-    static func read(_ app: NSRunningApplication?, timeout: Float = 0.05) -> BenchContext? {
-        guard let app, app.processIdentifier != getpid(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+    /// that says it holds something private. Also when `isLocked` turns true on the way.
+    static func read(_ app: NSRunningApplication?, timeout: Float = 0.05, isLocked: () -> Bool) -> BenchContext? {
+        guard !isLocked(), let app, app.processIdentifier != getpid(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               !LylaControlPrivacy.isPasswordManager(bundleID: app.bundleIdentifier) else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, timeout)
@@ -467,8 +515,9 @@ enum BenchContextReader {
                 context.branch = GitBranchReader.branch(near: url)
             }
         }
+        guard !isLocked() else { return nil }
         context.selection = ScreenContext.selectedText(of: app, timeout: timeout).map { String($0.prefix(BenchContext.maxSelection)) }
-        return context
+        return isLocked() ? nil : context
     }
 }
 
@@ -477,15 +526,18 @@ enum GitBranchReader {
     /// Folders macOS asks the user about. A question about folder access in the middle of a
     /// dictation costs more than a branch name is worth.
     static func mayRead(_ url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
-        let path = url.resolvingSymlinksInPath().path
-        let home = home.resolvingSymlinksInPath()
-        guard path == home.path || path.hasPrefix(home.path + "/") else { return false }
-        return !["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music"].contains {
-            path == home.path + "/" + $0 || path.hasPrefix(home.path + "/" + $0 + "/")
+        // Split at the slash bytes, so a combining mark after one cannot hide a folder's name.
+        func parts(_ url: URL) -> [String] {
+            url.resolvingSymlinksInPath().path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
         }
+        let (path, home) = (parts(url), parts(home))
+        guard path.starts(with: home) else { return false }
+        guard path.count > home.count else { return true }
+        return !["desktop", "documents", "downloads", "library", "pictures", "movies", "music"].contains(path[home.count].lowercased())
     }
 
     static func branch(near url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        guard NoFollowFile.canonicalPath(url) != nil else { return nil }
         // Where the document really is, so nothing below has a link to follow.
         let start = (url.hasDirectoryPath ? url : url.deletingLastPathComponent()).resolvingSymlinksInPath()
         let home = home.resolvingSymlinksInPath()
@@ -513,7 +565,7 @@ enum GitBranchReader {
     /// Every file is opened as itself. A link in place of `.git`, `HEAD`, or anywhere on the way
     /// to a worktree's git folder is refused, not followed.
     private static func head(in folder: URL, home: URL) -> Head {
-        guard let parent = NoFollowFile.openFolder(NoFollowFile.canonicalPath(folder)) else { return .noRepository }
+        guard let parent = NoFollowFile.openFolder(folder.path) else { return .noRepository }
         defer { close(parent) }
         let git = openat(parent, ".git", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard git >= 0 else { return errno == ENOENT ? .noRepository : .unreadable }
@@ -523,22 +575,27 @@ enum GitBranchReader {
         if info.st_mode & S_IFMT == S_IFDIR { return branch(inGitFolder: git) }
 
         // A linked worktree keeps a file that points at its real git folder.
-        guard let line = firstLine(NoFollowFile.read(git, maxBytes: maxBytes)), line.hasPrefix("gitdir: ") else { return .unreadable }
-        let path = String(line.dropFirst(8))
-        let target = path.hasPrefix("/") ? URL(fileURLWithPath: path) : folder.appendingPathComponent(path)
-        guard mayRead(target, home: home), let real = NoFollowFile.openFolder(NoFollowFile.canonicalPath(target)) else { return .unreadable }
+        // Checked as it is written there, before anything resolves it.
+        guard let pointer = firstLine(of: NoFollowFile.read(git, maxBytes: maxBytes), after: "gitdir: ") else { return .unreadable }
+        let path = pointer.utf8.first == UInt8(ascii: "/") ? pointer : folder.path + "/" + pointer
+        guard NoFollowFile.canonicalPath(path) != nil, mayRead(URL(fileURLWithPath: path), home: home),
+              let real = NoFollowFile.openFolder(path) else { return .unreadable }
         defer { close(real) }
         return branch(inGitFolder: real)
     }
 
     private static func branch(inGitFolder folder: Int32) -> Head {
-        guard let line = firstLine(NoFollowFile.read("HEAD", in: folder, maxBytes: maxBytes)),
-              line.hasPrefix("ref: refs/heads/") else { return .unreadable }
-        return .found(String(line.dropFirst(16)))
+        guard let name = firstLine(of: NoFollowFile.read("HEAD", in: folder, maxBytes: maxBytes), after: "ref: refs/heads/")
+        else { return .unreadable }
+        return .found(name)
     }
 
-    private static func firstLine(_ contents: NoFollowFile.Contents) -> String? {
-        guard case .data(let data) = contents, let text = String(data: data, encoding: .utf8) else { return nil }
-        return text.split(whereSeparator: \.isNewline).first.map(String.init)
+    /// The rest of the first line, which must begin with `prefix`. Nothing from a file with a NUL in it.
+    private static func firstLine(of contents: NoFollowFile.Contents, after prefix: String) -> String? {
+        guard case .data(let data) = contents, !data.contains(0) else { return nil }
+        var line = data.prefix { $0 != UInt8(ascii: "\n") }
+        if line.last == UInt8(ascii: "\r") { line.removeLast() }
+        guard line.starts(with: prefix.utf8), line.count > prefix.utf8.count else { return nil }
+        return String(data: Data(line.dropFirst(prefix.utf8.count)), encoding: .utf8)
     }
 }

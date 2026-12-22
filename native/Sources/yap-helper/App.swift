@@ -209,10 +209,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
     /// Whether the take in progress is hands-free, for the live typing loop.
     private let handsFreeTake = PhoneSyncLiveFlag(false)
-    /// Whether anything may be learned from this take. Locked until the first take asks.
-    private let learningLocked = PhoneSyncLiveFlag(true)
-    private lazy var pauseCadence = PauseCadence(isLocked: { [learningLocked] in learningLocked.isOn })
-    private lazy var benchVocabulary = BenchVocabularyEngine(isLocked: { [learningLocked] in learningLocked.isOn })
+    /// Whether anything may be learned from dictation at this moment.
+    private lazy var learningGate = DictationLearningGate(
+        vaultOn: { [ambientVaultSwitch] in ambientVaultSwitch.isOn },
+        privacyMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
+    private lazy var pauseCadence = PauseCadence(isLocked: { [learningGate] in learningGate.isLocked })
+    private lazy var benchVocabulary = BenchVocabularyEngine(isLocked: { [learningGate] in learningGate.isLocked })
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
     /// Set when a modifier-only hotkey goes down during a hands-free/toggle take, so we only stop
@@ -1717,28 +1719,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let personalTerms = personalVocabulary.cachedTerms()
         personalVocabulary.refreshIfNeeded()
         let bench = benchVocabulary
-        let recentMeetings = store.meetingSessions.filter { !$0.isEncrypted && !$0.isAmbient }.prefix(5)
-        let meetingTitles = (meetingController.isRecording ? [meetingController.activeTitle] : []) + recentMeetings.map(\.title)
+        // While learning is locked the bench is not even looked at.
+        let benchLocked = bench.isLearningLocked
+        let recentMeetings = benchLocked ? [] : store.meetingSessions.filter { !$0.isEncrypted && !$0.isAmbient }.prefix(5)
+        let meetingTitles = (!benchLocked && meetingController.isRecording ? [meetingController.activeTitle] : []) + recentMeetings.map(\.title)
         let participantNames = recentMeetings.flatMap(\.speakerNames)
-        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontApp = benchLocked ? nil : NSWorkspace.shared.frontmostApplication
         let (readScreen, debug) = (config.screenContext, config.debug)
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
         let transcriber = self.transcriber!
         Task.detached(priority: .userInitiated) {
             let started = Date()
-            async let benchTerms: [String] = {
+            async let benchTerms = bench.prime {
                 // Reading the screen is switched off: only words already kept.
-                guard readScreen else { return bench.prime(BenchContext()) }
+                guard readScreen else { return BenchContext() }
                 // nil: a password manager or a private field is in front, so nothing is read at all.
-                guard var context = BenchContextReader.read(frontApp) else {
-                    _ = bench.prime(BenchContext())
-                    return []
-                }
+                guard var context = BenchContextReader.read(frontApp, isLocked: { bench.isLearningLocked }) else { return nil }
                 context.meetingTitles = meetingTitles
                 context.participantNames = participantNames
-                return bench.prime(context)
-            }()
+                return context
+            }
             let texts = readScreen ? ScreenContext.visibleText() : []
             let benchWords = await benchTerms
             let readMs = Self.milliseconds(since: started)
@@ -1750,9 +1751,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     specs: vocabulary.acousticSpecs(learned: learned), classBTriggers: learned.classBTriggers)
             }
             let totalMs = Self.milliseconds(since: started)
-            let ready = vocabulary
+            let prepared = vocabulary
             await MainActor.run {
                 guard self.take == thisTake else { return }
+                // Privacy came on since the bench was read: the take does without those words, and
+                // without the plan made from them.
+                let ready = benchWords.isEmpty || !bench.isLearningLocked ? prepared : ScreenVocabulary(
+                    texts: texts, always: always, personal: personalTerms,
+                    supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
                 self.screenVocabulary = ready
                 let characters = texts.reduce(0) { $0 + $1.count }
                 Log.info(
@@ -2566,7 +2572,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationNames = IsolatedName(vocabulary: [], commands: [])
 
     private func beginRecording(click: Bool = true) {
-        updateLearningLock()
         // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
         editObserver.flush(reason: .nextTake)
         guard state.microphone == "granted" else {
@@ -2625,14 +2630,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             preparedDelivery = Inserter.prepare(config: config)
         }
         captureInsertionContextForCurrentTake()
-    }
-
-    private func updateLearningLock() {
-        learningLocked.set(DictationLearningLock.isLocked(
-            vaultOn: config.ambientEncryptWithSecureEnclave,
-            privacyMuted: ambientController.snapshot.isPrivacyMuted,
-            sessionUnlocked: PhoneSyncPasteTarget.sessionUnlocked(CGSessionCopyCurrentDictionary() as? [String: Any]),
-            secureInput: IsSecureEventInputEnabled()))
     }
 
     private func startLiveTypingSessionIfEligible() {
@@ -3743,7 +3740,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         enriched.insertMs = insertMs
         enriched.appBundleID = sendBundleID
         enriched.sent = sent
-        updateLearningLock()
         // Without the edit watch nobody would notice a word that came out wrong.
         if config.learnFromEdits { benchVocabulary.noteDelivered(text) }
         // The text is already pasted; the clip is only named here and encoded in the background.
@@ -3929,7 +3925,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             demoted += 1
         }
         for id in outcome.keeps { learnedStore.recordKeep(id: id) }
-        updateLearningLock()
         for correction in outcome.corrections {
             benchVocabulary.noteCorrection(wrong: correction.wrong, right: correction.right)
             guard let recorded = learnedStore.record(correction, bundleID: result.bundleID, userVocabulary: userVocabulary)
@@ -3983,7 +3978,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func forgetAllLearned() {
         learnedStore.forgetAll()
-        benchVocabulary.reset()
+        benchVocabulary.reset { done in
+            if !done { Log.info("bench vocabulary: the file is in use, forgetting it will be tried again") }
+        }
         pauseCadence.reset()
         learnedDidChange()
     }

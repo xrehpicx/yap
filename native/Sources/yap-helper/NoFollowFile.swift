@@ -13,23 +13,53 @@ enum NoFollowFile {
         case failed
     }
 
-    /// `/var`, `/tmp` and `/etc` are links on every Mac, so they are written as what they point at.
-    static func canonicalPath(_ url: URL) -> String {
-        let path = url.standardizedFileURL.path
-        for link in ["/var", "/tmp", "/etc"] where path == link || path.hasPrefix(link + "/") {
-            return "/private" + path
+    private static let slash = UInt8(ascii: "/")
+
+    /// The path to open, or nil for one that must not be: relative, with a NUL that would cut it
+    /// short, or with a `..` anywhere. Nothing is resolved first, since that would hide the `..`.
+    ///
+    /// Judged by its bytes, as the kernel will. To Swift a slash and a combining mark after it
+    /// are one character that is not a slash, and `..` next to one would go unseen.
+    static func canonicalPath(_ path: String) -> String? {
+        let bytes = Array(path.utf8)
+        guard bytes.first == slash, !bytes.contains(0),
+              !bytes.split(separator: slash).contains(where: { $0.elementsEqual("..".utf8) }) else { return nil }
+        // Links on every Mac, so they are written as what they point at.
+        for link in ["/var", "/tmp"] where bytes.starts(with: link.utf8) {
+            if bytes.count == link.utf8.count || bytes[link.utf8.count] == slash { return "/private" + path }
         }
         return path
     }
 
-    /// A descriptor on the folder at `path` (canonical), for the caller to close. With `create`,
-    /// missing folders are made one at a time inside their opened parent, for this user alone.
+    static func canonicalPath(_ url: URL) -> String? {
+        // `path` leaves an encoded NUL as the text "%00", so it is looked for before decoding.
+        guard url.isFileURL, !url.absoluteString.contains("%00") else { return nil }
+        return canonicalPath(url.path)
+    }
+
+    /// The canonical folder and the name in it. Nil for a path that must not be opened.
+    static func split(_ path: String) -> (folder: String, name: String)? {
+        guard let path = canonicalPath(path) else { return nil }
+        var bytes = Array(path.utf8)
+        while bytes.last == slash { bytes.removeLast() }
+        guard let cut = bytes.lastIndex(of: slash) else { return nil }
+        let name = String(decoding: bytes[(cut + 1)...], as: UTF8.self)
+        guard name != "." else { return nil }
+        return (cut == 0 ? "/" : String(decoding: bytes[..<cut], as: UTF8.self), name)
+    }
+
+    /// A descriptor on the folder at `path`, for the caller to close. With `create`, missing
+    /// folders are made one at a time inside their opened parent, for this user alone.
+    /// When nil, `errno` says why.
     static func openFolder(_ path: String, create: Bool = false) -> Int32? {
+        guard let path = canonicalPath(path) else {
+            errno = EINVAL
+            return nil
+        }
         let folder = retrying { open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
         if folder >= 0 { return folder }
-        guard create, errno == ENOENT, path != "/" else { return nil }
-        let name = (path as NSString).lastPathComponent
-        guard let parent = openFolder((path as NSString).deletingLastPathComponent, create: true) else { return nil }
+        guard create, errno == ENOENT, let (above, name) = split(path),
+              let parent = openFolder(above, create: true) else { return nil }
         defer { close(parent) }
         guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { return nil }
         let made = retrying { openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
@@ -72,7 +102,7 @@ enum NoFollowFile {
     /// name is replaced, never written through. The caller holds the lock for `name`: the
     /// temporary name is fixed, so one left by a crash is cleared here.
     static func replace(_ name: String, in folder: Int32, with data: Data) -> Bool {
-        let temporary = ".\(name).tmp"
+        let temporary = temporaryName(for: name)
         unlinkat(folder, temporary, 0)
         let file = retrying { openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
         guard file >= 0 else { return false }
@@ -84,6 +114,14 @@ enum NoFollowFile {
         }
         return true
     }
+
+    /// Takes `name` away, with anything a crash left half written beside it. The caller holds the
+    /// lock for `name`, or a write under way elsewhere could put it straight back.
+    static func remove(_ name: String, in folder: Int32) -> Bool {
+        [temporaryName(for: name), name].allSatisfy { unlinkat(folder, $0, 0) == 0 || errno == ENOENT }
+    }
+
+    private static func temporaryName(for name: String) -> String { ".\(name).tmp" }
 
     private static func write(_ data: Data, to file: Int32) -> Bool {
         data.withUnsafeBytes { bytes in

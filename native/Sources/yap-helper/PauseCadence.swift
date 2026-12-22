@@ -1,3 +1,5 @@
+import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 
 /// Whether Yap may learn from what is being said and read right now.
@@ -6,6 +8,22 @@ enum DictationLearningLock {
     /// vault or Privacy Mute is on, the screen is locked, or a password is being typed.
     static func isLocked(vaultOn: Bool, privacyMuted: Bool, sessionUnlocked: Bool, secureInput: Bool) -> Bool {
         vaultOn || privacyMuted || !sessionUnlocked || secureInput
+    }
+}
+
+/// Asks afresh every time, from any thread. A remembered answer would be out of date exactly when
+/// it matters: when Privacy Mute comes on in the middle of a take.
+struct DictationLearningGate: Sendable {
+    let vaultOn: @Sendable () -> Bool
+    let privacyMuted: @Sendable () -> Bool
+    var sessionUnlocked: @Sendable () -> Bool = {
+        PhoneSyncPasteTarget.sessionUnlocked(CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+    var secureInput: @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+
+    var isLocked: Bool {
+        DictationLearningLock.isLocked(
+            vaultOn: vaultOn(), privacyMuted: privacyMuted(), sessionUnlocked: sessionUnlocked(), secureInput: secureInput())
     }
 }
 
