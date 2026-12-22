@@ -177,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
                 // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
                 phoneSync?.engine.interactiveDictationBegan()
+                Task(priority: .userInitiated) { await SpeechRewriter.shared.cancelPrewarm() }
             }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
@@ -1496,6 +1497,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if !previous.localPolish && normalized.localPolish {
             warmLocalPolish()
+        } else if previous.localPolish && !normalized.localPolish {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         if !normalized.learnFromEdits {
             editObserver.cancel()
@@ -2181,6 +2184,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return PhoneSyncPolishOutput(text: job.text) }
                 let localPolish = await MainActor.run { self.config.localPolish }
                 return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            },
+            prewarmPolish: { [weak self] in
+                // A dictation begun here since the iPhone's first piece has this Mac to itself.
+                await PhoneSyncComputePipeline.prewarmEngine { [weak self] in
+                    guard let self else { return false }
+                    return self.config.localPolish && self.phase.isIdle
+                }
             }
         )
     }
@@ -4539,6 +4549,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Config.persist("localPolish", config.localPolish)
         if config.localPolish {
             warmLocalPolish()
+        } else {
+            Task { await SpeechRewriter.shared.cancelPrewarm() }
         }
         refresh()
     }

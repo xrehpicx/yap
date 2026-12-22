@@ -1682,16 +1682,19 @@ final class YapSpeechService: NSObject, ObservableObject {
                     return
                 }
                 // The sound tagger listens to the same audio while the words are recognized.
-                async let heard = Self.detectSounds(in: captured.utterance)
+                // A task, not an `async let`: what it heard can also settle whether the words
+                // are looked for a second time.
+                let listening = Task { await Self.detectSounds(in: captured.utterance) }
                 // So does whatever tells the speakers of a meeting apart. Only what the
                 // voice sounded like leaves this loop; the audio goes no further.
                 async let voice = Self.measureVoice(of: captured)
                 let text = await self.transcribe(
                     captured.utterance,
                     preferred: preferredEngine(),
-                    isMeeting: captured.meetingId != nil
+                    isMeeting: captured.meetingId != nil,
+                    listening: listening
                 )
-                let sounds = await heard
+                let sounds = await listening.value.sounds
                 let voiceprint = await voice
                 if let text, !text.isEmpty {
                     let prosody = await Self.measureProsody(of: captured.utterance, text: text)
@@ -1712,12 +1715,13 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
-    /// Runs the sound tagger on one utterance, off the main thread. Empty when the model is
-    /// not in this build.
-    private nonisolated static func detectSounds(in utterance: YapUtterance) async -> [YapDetectedSound] {
-        guard YapSoundEventDetector.shared.isAvailable else { return [] }
+    /// Runs the sound tagger on one utterance, off the main thread. No sounds, and speech not
+    /// ruled out, when the model is not in this build.
+    private nonisolated static func detectSounds(in utterance: YapUtterance) async -> YapSoundReading {
+        guard YapSoundEventDetector.shared.isAvailable else { return YapSoundReading() }
         let startedAt = CFAbsoluteTimeGetCurrent()
-        let sounds = YapSoundEventDetector.shared.detect(samples16k: utterance.samples)
+        let reading = YapSoundEventDetector.shared.listen(samples16k: utterance.samples)
+        let sounds = reading.sounds
         if !sounds.isEmpty {
             // Which sounds and how long it took. Never the audio.
             yapLog(.audio, "sound_tagger.heard", [
@@ -1726,7 +1730,7 @@ final class YapSpeechService: NSObject, ObservableObject {
                 "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
             ])
         }
-        return sounds
+        return reading
     }
 
     /// What the voice of an utterance said in a meeting sounded like, measured off the
@@ -1775,10 +1779,30 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// model is here, or (if it fails) Apple's recognizer, on-device only.
     ///
     /// The utterance is in hand the whole time, so a Mac that is busy, slow or gone costs
-    /// a moment and never a word: the same audio is read here.
-    private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine, isMeeting: Bool) async -> String? {
-        if let heardByMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting) {
+    /// a moment and never a word: the same audio is read here. So is one the Mac read and
+    /// found no words in, unless `listening` says it was traffic and nobody
+    /// (`YapMacHearing.needsLocalRead`).
+    private func transcribe(
+        _ utterance: YapUtterance,
+        preferred: YapSpeechEngine,
+        isMeeting: Bool,
+        listening: Task<YapSoundReading, Never>
+    ) async -> String? {
+        let onMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting)
+        if case .words(let heardByMac) = onMac {
             return heardByMac
+        }
+        // The sounds are waited for only when they can settle it: a Mac that did not read the
+        // utterance holds nothing up here.
+        if onMac == .nothing {
+            let sounds = await listening.value
+            guard onMac.needsLocalRead(isMeeting: isMeeting, sounds: sounds) else {
+                yapLog(.audio, "stream.second_read_skipped", [
+                    "why": "traffic",
+                    "audio_s": YapComputeAudio.seconds(sampleCount: utterance.samples.count)
+                ])
+                return nil
+            }
         }
         if canUseParakeet(preferred) {
             // The same deadlines and fallbacks as a dictation: Ambient runs for hours in
@@ -1800,20 +1824,20 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// with its words; its `finish` then carries none (macOS 0.1.85: `rawText: ""`). The
     /// stream keeps what the pieces said, and that is what comes back here.
     ///
-    /// `nil` means this iPhone reads it: no stream is wanted or possible, or the Mac
+    /// `.unread` means this iPhone reads it: no stream is wanted or possible, or the Mac
     /// answered `503 busy` (its owner started dictating there, and that comes first), took
     /// too long, went out of reach, or gave an answer that could not be read. In each of
     /// those the stream is cancelled on the Mac and that Mac is left alone for a moment.
-    /// It is `nil` too when the Mac answered every request and not one had a word in it:
-    /// the Mac did nothing wrong and is not held back, and the utterance is read here
-    /// rather than dropped. Never an empty string.
-    private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> String? {
-        guard let compute = pairedMacCompute, utterance.samples.count >= 1_600 else { return nil }
+    /// `.nothing` is a Mac that answered every request without a word in any answer: it did
+    /// nothing wrong and is not held back, and `transcribe` decides whether to read the
+    /// utterance here as well.
+    private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> YapMacHearing {
+        guard let compute = pairedMacCompute, utterance.samples.count >= 1_600 else { return .unread }
         // What is known of the Macs is kept fresh while Ambient Listening runs.
         compute.refreshReadiness()
         guard let handle = compute.openStream(isMeeting ? .meeting : .ambient) else {
             noteAmbientStreamTarget(nil)
-            return nil
+            return .unread
         }
         noteAmbientStreamTarget(handle.macName)
         let stream = handle.stream
@@ -1826,13 +1850,13 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
         let failure: YapComputeFailure
         switch outcome {
-        case .text?:
+        case .text(let answer)?:
             compute.streamEnded(handle.macID, nil)
             noteAmbientStreamTarget(handle.macName)
             // The words of every piece, or of `finish` when it has its own.
-            let heard = outcome?.heardByMac
+            let heard = YapThinClientStream.Outcome.text(answer).hearing
             // How long and over what. Never the words.
-            yapLog(.audio, heard == nil ? "stream.utterance_empty" : "stream.utterance", [
+            yapLog(.audio, heard == .nothing ? "stream.utterance_empty" : "stream.utterance", [
                 "mode": isMeeting ? "meeting" : "ambient",
                 "transport": handle.transport()?.rawValue,
                 "audio_s": seconds,
@@ -1853,7 +1877,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             "why": failure.logValue,
             "audio_s": seconds
         ])
-        return nil
+        return .unread
     }
 
     private func noteAmbientStreamTarget(_ macName: String?) {

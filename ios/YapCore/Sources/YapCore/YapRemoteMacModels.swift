@@ -594,7 +594,9 @@ public struct YapComputeStreamChunkResponse: Codable, Equatable, Sendable {
         sessionId = try c.decode(String.self, forKey: .sessionId)
         seq = try c.decode(Int.self, forKey: .seq)
         partialText = try? c.decodeIfPresent(String.self, forKey: .partialText)
-        text = try? c.decodeIfPresent(String.self, forKey: .text)
+        // Words that cannot be read are not "no words": that would pass for a quiet piece. The
+        // preview beside them is only shown while talking, so it may go missing.
+        text = try c.decodeIfPresent(String.self, forKey: .text)
         acceptedBytes = (try? c.decodeIfPresent(Int.self, forKey: .acceptedBytes)) ?? 0
         bufferedSeconds = (try? c.decodeIfPresent(Double.self, forKey: .bufferedSeconds)) ?? 0
         durationSeconds = (try? c.decodeIfPresent(Double.self, forKey: .durationSeconds)) ?? 0
@@ -663,7 +665,15 @@ public struct YapComputeStreamFinishResponse: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let raw = try c.decodeIfPresent(String.self, forKey: .rawText)
-        let polished = try? c.decodeIfPresent(String.self, forKey: .polishedText)
+        // A polish that cannot be read costs nothing beside the words that were heard. With no
+        // words beside it, the answer does not say what was heard at all.
+        let polished: String?
+        do {
+            polished = try c.decodeIfPresent(String.self, forKey: .polishedText)
+        } catch {
+            guard raw?.contains(where: { !$0.isWhitespace }) == true else { throw error }
+            polished = nil
+        }
         // One of the two has to be there: an answer with no text at all is not an answer.
         guard raw != nil || polished != nil else {
             throw DecodingError.keyNotFound(
@@ -671,7 +681,7 @@ public struct YapComputeStreamFinishResponse: Codable, Equatable, Sendable {
                 DecodingError.Context(codingPath: c.codingPath, debugDescription: "no text in the answer")
             )
         }
-        sessionId = (try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
         rawText = raw ?? polished ?? ""
         polishedText = polished
         modelUsed = try? c.decodeIfPresent(String.self, forKey: .modelUsed)

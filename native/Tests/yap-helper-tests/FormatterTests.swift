@@ -1160,4 +1160,65 @@ extension FormatterTests {
             Formatter.formatInlineCode("Run yap logs to inspect DisfluencyCleaner.", screenCodeTokens: ["yap logs", "DisfluencyCleaner"]),
             "Run `yap logs` to inspect `DisfluencyCleaner`.")
     }
+
+    func testAnUnfinishedPhraseStaysOpen() {
+        for open in [
+            "I can just talk and then", "We try dictation, it will like", "It was built by", "We need to do this without",
+        ] {
+            assertFormats(open, open)
+            XCTAssertTrue(Formatter.endsOpen(open), open)
+            XCTAssertEqual(Formatter.keepingOpenEnd(open + ".", of: open), open)
+        }
+        for open in [
+            "we ship it AND", "and then, ", "it depends on whether", "it is between", "we voted against",
+            "it rang during", "we drove towards", "we went via", "ten dollars per", "we shipped despite",
+        ] {
+            XCTAssertTrue(Formatter.endsOpen(open), open)
+        }
+        for closed in [
+            "", "This is insane", "Turn it on.", "Is it on?", "pens, paper, etc.", "we shipped the android", "the sign-on",
+            "he said \"and\"", "open main.swift",
+        ] {
+            XCTAssertFalse(Formatter.endsOpen(closed), closed)
+            XCTAssertEqual(Formatter.keepingOpenEnd(closed + ".", of: closed), closed + ".", closed)
+        }
+        // Spoken line breaks close a finished line, and leave an unfinished one as it is.
+        assertFormats("I can just talk and then new line we ship it", "I can just talk and then\nWe ship it")
+        assertFormats("Please turn the lights on. New line. We ship it.", "Please turn the lights on.\nWe ship it.")
+        assertFormats("the release slipped again new line we ship it", "The release slipped again.\nWe ship it")
+        assertFormats("It was built by new line we ship it", "It was built by\nWe ship it")
+    }
+
+    /// The same phrases as `YapBuild5Tests` on the iPhone.
+    func testAFinishedSentenceThatEndsInAParticleIsClosed() {
+        for closed in [
+            "The meeting is over", "I'll be right over", "Come on", "Let's head out", "Turn it on", "Count me in", "He walked in",
+            "The site is down", "The time is up", "The deal is off", "We made it through", "She turned around", "The end is near",
+            "We are falling behind", "The company went under", "I have seen this before", "I think so", "I know that",
+            "See you then", "The day after", "I will call her", "The book is his", "We chose plan A",
+        ] {
+            XCTAssertFalse(Formatter.endsOpen(closed), closed)
+            XCTAssertEqual(Formatter.keepingOpenEnd(closed + ".", of: closed), closed + ".")
+        }
+        for open in [
+            "I can just talk and then", "We try dictation, it will like", "It was built by", "We need to do this without",
+            "I went to the", "Send it from", "Talked about", "Between", "During", "Into", "Without", "With", "Because", "And",
+            "It is going to be a", "this is for my", "we put it underneath", "and so", "we moved it so that",
+        ] {
+            XCTAssertTrue(Formatter.endsOpen(open), open)
+            XCTAssertEqual(Formatter.keepingOpenEnd(open + ".", of: open), open)
+        }
+        assertFormats("The meeting is over.", "The meeting is over.")
+        assertFormats("I'll be right over.", "I'll be right over.")
+        assertFormats("The meeting is over new line we ship it", "The meeting is over.\nWe ship it")
+        assertFormats("I went to the new line we ship it", "I went to the\nWe ship it")
+    }
+
+    func testAnAbbreviationKeepsItsPeriodBeforeASpokenLineBreak() {
+        assertFormats("Dear Dr. new line go", "Dear Dr.\nGo")
+        assertFormats("Acme Inc. new paragraph go", "Acme Inc.\n\nGo")
+        // Any other short line still ends in a comma.
+        assertFormats("Dear team. new line go", "Dear team,\nGo")
+        assertFormats("Dear team new line go", "Dear team,\nGo")
+    }
 }
