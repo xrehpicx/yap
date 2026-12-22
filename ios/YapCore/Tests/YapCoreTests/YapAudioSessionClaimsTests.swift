@@ -211,6 +211,101 @@ final class YapAudioSessionClaimsTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(audio.log, ["on 2", "off 2"])
     }
 
+    // MARK: - Playing a Meeting Back
+
+    private struct Unavailable: Error {}
+
+    /// As `YapMeetingPlayback` does it: claimed and switched on on the main thread.
+    private func startPlayback(_ number: Int, fails: Bool = false) -> YapAudioSessionClaims.Claim {
+        let (claim, mustWait) = claims.claim { _ in XCTFail("There is nothing to wait for") }
+        XCTAssertFalse(mustWait)
+        if !fails { audio.set(true, by: number) }
+        return claim
+    }
+
+    /// Playback calls off the camera's release and then cannot have the session: its own
+    /// release stands in for the one it called off.
+    func testPlaybackThatFailsStillSwitchesOffWhatTheCameraLeftOn() async throws {
+        let clip = try startClip(1)
+        let free = occupyLane()
+        release(clip, clip: 1)
+        let playback = startPlayback(2, fails: true)
+        release(playback, clip: 2)
+        free.signal()
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 1", "off 2"])
+        XCTAssertFalse(audio.isActive)
+    }
+
+    func testPlaybackThatFailsDoesNotSwitchOffAClipThatHasBegunSince() async throws {
+        let playback = startPlayback(1, fails: true)
+        let clip = try startClip(2)
+        release(playback, clip: 1)
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 2"])
+        release(clip, clip: 2)
+        await drainLane()
+        XCTAssertFalse(audio.isActive)
+    }
+
+    func testPausingPlaybackDoesNotSwitchOffAClipThatHasBegunSince() async throws {
+        let playback = startPlayback(1)
+        let clip = try startClip(2)
+        release(playback, clip: 1)
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 1", "on 2"])
+        XCTAssertTrue(audio.isActive)
+        release(clip, clip: 2)
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 1", "on 2", "off 2"])
+    }
+
+    func testPausingPlaybackSwitchesTheSessionOffUnlessItIsPlayedAgain() async {
+        let first = startPlayback(1)
+        let free = occupyLane()
+        release(first, clip: 1)
+        let second = startPlayback(2)
+        free.signal()
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 1", "on 2"])
+        release(second, clip: 2)
+        await drainLane()
+        XCTAssertEqual(audio.log, ["on 1", "on 2", "off 2"])
+    }
+
+    /// Play is pressed in the middle of a switching off. It is told to wait, without being held
+    /// up, and hears about it when that is over.
+    func testPlaybackInTheMiddleOfASwitchingOffWaitsForItsEnd() async throws {
+        let clip = try startClip(1)
+        let audio = audio
+        let isSwitchingOff = expectation(description: "past the check")
+        let goOn = DispatchSemaphore(value: 0)
+        claims.release(clip, on: lane, isEngineRunning: { false }) {
+            isSwitchingOff.fulfill()
+            goOn.wait()
+            audio.set(false, by: 1)
+        }
+        await fulfillment(of: [isSwitchingOff], timeout: 10)
+
+        let isOver = expectation(description: "the switching off is over")
+        let (playback, mustWait) = claims.claim { claim in
+            XCTAssertTrue(self.claims.isCurrent(claim))
+            audio.set(true, by: 2)
+            isOver.fulfill()
+        }
+        XCTAssertTrue(mustWait)
+        XCTAssertEqual(audio.log, ["on 1"])
+        goOn.signal()
+        await fulfillment(of: [isOver], timeout: 10)
+        XCTAssertEqual(audio.log, ["on 1", "off 1", "on 2"])
+
+        release(playback, clip: 2)
+        await drainLane()
+        XCTAssertEqual(audio.log.last, "off 2")
+        // And nobody has to wait for one that is over.
+        _ = startPlayback(3)
+    }
+
     // MARK: - Stress
 
     /// Clip after clip, each release passed on from another thread whenever it gets there.
@@ -263,7 +358,7 @@ final class YapAudioSessionClaimsTests: XCTestCase, @unchecked Sendable {
         let camera = try code("Yap/Views/YapCameraCaptureView.swift")
         assertInOrder([
             "camera.clips.activateAudioSession = { [speech = model.speechService] in try speech.activateClipAudioSession($0, switchOn: $1) }",
-            "camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseClipAudioSession($0) }",
+            "camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }",
             "camera.start()"
         ], in: camera)
 
@@ -271,14 +366,21 @@ final class YapAudioSessionClaimsTests: XCTestCase, @unchecked Sendable {
         assertInOrder([
             "func activateClipSession(", "YapAudioSessionClaims.shared.activate(",
             "claim, on: lane, isEngineRunning: { self.engine.isRunning }",
-            "func releaseClipSession(",
+            "func releaseSession(",
             "YapAudioSessionClaims.shared.release(claim, on: lane, isEngineRunning: { self.engine.isRunning })",
             "setActive(false"
         ], in: speech)
 
         let playback = try code("Yap/Services/YapMeetingAudio.swift")
         assertInOrder([
-            "private func activateSession(atEar: Bool) -> Bool {", "YapAudioSessionClaims.shared.claim()", "setActive(true"
+            "private func activateSession(atEar: Bool) -> Bool {", "YapAudioSessionClaims.shared.claim {",
+            "audioSessionClaim = claim", "guard !mustWait else {", "return switchSessionOn(atEar: atEar)",
+            "private func switchSessionOn(atEar: Bool) -> Bool {", "setActive(true", "} catch {", "releaseSession()",
+            "private func releaseSession() {", "guard let claim = audioSessionClaim", "deactivateAudioSession(claim)"
         ], in: playback)
+        XCTAssertFalse(playback.contains("setActive(false"), "Only by claim, on the audio queue")
+        XCTAssertTrue(try code("Yap/Views/MeetingDetailView.swift").contains(
+            "playback.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }"
+        ))
     }
 }

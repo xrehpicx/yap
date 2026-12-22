@@ -12,6 +12,10 @@ import Foundation
 /// The number alone would leave a gap: a release that has just looked, and a clip that switches
 /// the session on before the release switches it off. So a clip's switching on and off are both
 /// done on the engine's lane, where one is over before the other begins.
+///
+/// Playing a meeting back switches the session on from the main thread, which does not wait
+/// for the lane. It is told instead when it has claimed the session in the middle of a
+/// switching off, and switches it on once that is over.
 public final class YapAudioSessionClaims: @unchecked Sendable {
     /// One use of the audio session.
     public struct Claim: Equatable, Sendable {
@@ -31,6 +35,9 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
 
     private let lock = NSLock()
     private var latest: UInt64 = 0
+    private var isSwitchingOff = false
+    /// Who claimed the session while it was being switched off.
+    private var waiting: [() -> Void] = []
 
     public init() {}
 
@@ -42,6 +49,25 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         defer { lock.unlock() }
         latest += 1
         return Claim(number: latest)
+    }
+
+    /// The same, for somebody who switches the session on without taking a turn on the lane.
+    ///
+    /// `mustWait` when the session is being switched off this very moment: switched on now, it
+    /// could be off again right after. `whenOff` is then called with the claim once that is
+    /// over, on the lane. Otherwise it is never called, and nothing switches the session off
+    /// under this claim any more.
+    public func claim(
+        whenOff: @escaping @Sendable (Claim) -> Void
+    ) -> (claim: Claim, mustWait: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        latest += 1
+        let claim = Claim(number: latest)
+        if isSwitchingOff {
+            waiting.append { whenOff(claim) }
+        }
+        return (claim, isSwitchingOff)
     }
 
     public func isCurrent(_ claim: Claim) -> Bool {
@@ -74,8 +100,28 @@ public final class YapAudioSessionClaims: @unchecked Sendable {
         switchOff: @escaping () -> Void
     ) {
         lane.enqueue {
-            guard self.isCurrent(claim), !isEngineRunning() else { return }
+            guard !isEngineRunning(), self.beginSwitchingOff(claim) else { return }
             switchOff()
+            self.endSwitchingOff()
         }
+    }
+
+    /// In one go: whoever claims the session next either comes before this, and it is not
+    /// switched off, or finds that it is being switched off.
+    private func beginSwitchingOff(_ claim: Claim) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard claim.number == latest else { return false }
+        isSwitchingOff = true
+        return true
+    }
+
+    private func endSwitchingOff() {
+        lock.lock()
+        isSwitchingOff = false
+        let waited = waiting
+        waiting = []
+        lock.unlock()
+        waited.forEach { $0() }
     }
 }

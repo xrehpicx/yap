@@ -583,7 +583,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // starts, and not under an engine that has started meanwhile.
         XCTAssertFalse(clips.contains("setActive(false"))
         // `YapAudioSessionClaimsTests` has what the claims do.
-        XCTAssertTrue(camera.contains("camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseClipAudioSession($0) }"))
+        XCTAssertTrue(camera.contains("camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }"))
 
         // Asked once more as a clip begins: something may have started listening since the
         // camera was set to Video.

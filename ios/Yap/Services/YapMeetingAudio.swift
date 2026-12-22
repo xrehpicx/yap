@@ -321,10 +321,19 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
     private static weak var sessionOwner: YapMeetingPlayback?
+    /// What this player switched the audio session on as, or tried to. A clip that has begun
+    /// since has a later one, and the session is not switched off under it.
+    private var audioSessionClaim: YapAudioSessionClaims.Claim?
+    /// Play was pressed as the audio session was being switched off. The sound begins once
+    /// that is over: `sessionWasSwitchedOff`.
+    private var isWaitingForSession = false
     /// A meeting is being played back, through a session of its own.
     static var isUsingAudioSession: Bool { sessionOwner != nil }
     /// Whether Yap has the microphone right now.
     var isMicrophoneInUse: () -> Bool = { false }
+    /// Has the audio session switched off, unless it has been claimed since or the engine is
+    /// running. Not waited for, and may be called on any thread.
+    var deactivateAudioSession: @Sendable (YapAudioSessionClaims.Claim) -> Void = { _ in }
     /// Each turn's place in the meeting: where Play may pick up, and a platter settle.
     var turns: [YapPlaybackTimeline.Turn] = []
     private let gate: YapMeetingPlaybackGate
@@ -374,6 +383,9 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     deinit {
         (observers + appObservers).forEach(NotificationCenter.default.removeObserver)
         // Let go of without `stop`, playing or paused.
+        if let audioSessionClaim {
+            deactivateAudioSession(audioSessionClaim)
+        }
         let (id, hadSensor) = (nowPlayingID, watchesProximity)
         if Thread.isMainThread {
             MainActor.assumeIsolated { Self.cleanUp(after: id, hadSensor: hadSensor) }
@@ -484,7 +496,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             // paused there goes on there, and is settled once Yap is back.
             guard activateSession(atEar: isAtEar) else { return }
             player.currentTime = audioTime(for: start)
-            guard player.play() else {
+            guard isWaitingForSession || player.play() else {
                 releaseSession()
                 return
             }
@@ -627,6 +639,10 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             // has stopped, and it is again.
             settleOutput()
             guard isPlaying else { return }
+        }
+        guard !isWaitingForSession else {
+            lastTick = now
+            return
         }
         if let player {
             guard player.isPlaying else {
@@ -773,8 +789,10 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         hasLostSession = false
         guard atEar != isAtEar || hadLostSession else { return }
         isAtEar = atEar
-        // Never while Yap is recording: the session is the recorder's.
-        guard ownsSession, !isMicrophoneInUse() else { return }
+        // Never while Yap is recording: the session is the recorder's. Nor under a clip that has
+        // claimed it since. One that is waited for is set up when it is switched on.
+        guard ownsSession, !isMicrophoneInUse(), !isWaitingForSession,
+              let audioSessionClaim, YapAudioSessionClaims.shared.isCurrent(audioSessionClaim) else { return }
         do {
             try configureSession(atEar: atEar)
         } catch {
@@ -816,18 +834,60 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
             yapLog(.audio, "playback.ear_refused_while_recording")
             return false
         }
-        let session = AVAudioSession.sharedInstance()
-        // The camera may have just been closed, with its release of the session still queued.
-        _ = YapAudioSessionClaims.shared.claim()
+        // A release that the camera or an earlier Pause has left on the audio queue comes to
+        // nothing from here on. One that is being carried out can take seconds: it is not
+        // waited for on the main thread.
+        let (claim, mustWait) = YapAudioSessionClaims.shared.claim { [weak self] claim in
+            Task { @MainActor [weak self] in
+                self?.sessionWasSwitchedOff(before: claim)
+            }
+        }
+        audioSessionClaim = claim
+        guard !mustWait else {
+            ownsSession = true
+            isWaitingForSession = true
+            return true
+        }
+        return switchSessionOn(atEar: atEar)
+    }
+
+    /// The switching off that Play was pressed in the middle of is over: the sound begins.
+    private func sessionWasSwitchedOff(before claim: YapAudioSessionClaims.Claim) {
+        // Paused since, and perhaps played again.
+        guard isWaitingForSession, claim == audioSessionClaim, let player else { return }
+        isWaitingForSession = false
+        ownsSession = false
+        guard YapAudioSessionClaims.shared.isCurrent(claim) else {
+            // A clip has the session by now.
+            pause()
+            return
+        }
+        // With the microphone on by now, it goes through the recorder's session.
+        let isReady = isMicrophoneInUse() ? activateSession(atEar: isAtEar) : switchSessionOn(atEar: isAtEar)
+        guard isReady, player.play() else {
+            pause()
+            return
+        }
+        settleOutput()
+        YapMeetingNowPlaying.shared.update(self)
+    }
+
+    /// Sets the session up for playing and switches it on, as `audioSessionClaim`.
+    private func switchSessionOn(atEar: Bool) -> Bool {
         do {
             try configureSession(atEar: atEar)
-            try session.setActive(true, options: [])
+            try AVAudioSession.sharedInstance().setActive(true, options: [])
             ownsSession = true
             return true
         } catch {
             ownsSession = false
             yapLog(.audio, "playback.session_refused", ["ear": atEar, "code": YapDiagnosticLog.code(for: error)])
-            return !atEar
+            // The claim may have called off the camera's release: this one stands in for it.
+            // Out loud the player still gets its try with the session as it is. The claim then
+            // goes when that is refused too, or when it stops: now, it would cut the sound off.
+            guard atEar else { return true }
+            releaseSession()
+            return false
         }
     }
 
@@ -842,12 +902,16 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
     }
 
+    /// Gives the session back, whether or not it could be switched on. By claim, and on the
+    /// audio queue: a clip may have it by now.
     private func releaseSession() {
-        guard ownsSession else { return }
         ownsSession = false
+        isWaitingForSession = false
+        guard let claim = audioSessionClaim else { return }
+        audioSessionClaim = nil
         // Something started listening while this played: the session is theirs now.
         guard !isMicrophoneInUse() else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateAudioSession(claim)
     }
 }
 
