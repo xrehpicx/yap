@@ -34,25 +34,47 @@ public struct YapStepOut: Equatable, Sendable {
         case out(since: TimeInterval)
     }
 
+    /// How many stretches of each kind are remembered one by one. More than a day of meetings
+    /// has. Anything as old as a forgotten one is never attributed again.
+    static let maxSpans = 256
+    /// Even, because markers come and go in pairs: out, and back.
+    static let maxMarkers = 512
+
     /// Stretches of a session in order, none overlapping. The last one may still be going on.
     private struct Stretches: Equatable, Sendable {
         private(set) var closed: [ClosedRange<TimeInterval>] = []
         private(set) var openSince: TimeInterval?
+        /// The end of the last stretch that was forgotten to save room. Everything up to here
+        /// counts as inside one: which parts were not is no longer known.
+        private(set) var withheldBefore: TimeInterval?
 
-        mutating func open(at time: TimeInterval) {
-            if openSince == nil { openSince = time }
+        /// Starts one, or lets the one that is going on start earlier. `time` may lie before
+        /// stretches that ended already: then those are part of this one.
+        mutating func open(from time: TimeInterval) {
+            var start = min(openSince ?? time, time)
+            while let last = closed.last, last.upperBound > start {
+                start = min(start, last.lowerBound)
+                closed.removeLast()
+            }
+            openSince = start
         }
 
         mutating func close(at time: TimeInterval) -> ClosedRange<TimeInterval>? {
             guard let start = openSince else { return nil }
             let stretch = start...max(start, time)
             openSince = nil
-            closed.append(stretch)
+            if let last = closed.last, last.upperBound >= start {
+                closed[closed.count - 1] = last.lowerBound...stretch.upperBound
+            } else {
+                closed.append(stretch)
+            }
+            if closed.count > YapStepOut.maxSpans { withheldBefore = closed.removeFirst().upperBound }
             return stretch
         }
 
         /// Whether any of `start...end` is in one. Touching the edge of one is not.
         func overlap(_ start: TimeInterval, _ end: TimeInterval) -> Bool {
+            if let withheldBefore, start <= withheldBefore { return true }
             if let openSince, end > openSince || start >= openSince { return true }
             // The first stretch that ends after `start`. In order, so halving finds it.
             var low = 0, high = closed.count
@@ -74,6 +96,8 @@ public struct YapStepOut: Equatable, Sendable {
     private var session = Session.none
     private var privacy: YapFablePrivacy
     private var latest: TimeInterval = 0
+    /// When the newest lock, mute or lift happened. A lift from before it is old news.
+    private var privacyAt: TimeInterval = 0
     private var out = Stretches()
     /// While a lock or the mute was on. Those stay without attribution after it is lifted.
     private var withheld = Stretches()
@@ -89,7 +113,11 @@ public struct YapStepOut: Equatable, Sendable {
         return out.openSince.map(Presence.out(since:)) ?? .present
     }
 
-    /// The markers for the timeline, oldest first. None while the timeline is locked.
+    /// How many stretches are held in memory.
+    var storedSpans: Int { out.closed.count + withheld.closed.count }
+
+    /// The markers for the timeline, oldest first: the last `maxMarkers` of them. None while the
+    /// timeline is locked.
     public var timeline: [YapStepOutMarker] {
         privacy.hidesContent ? [] : markers
     }
@@ -100,7 +128,7 @@ public struct YapStepOut: Equatable, Sendable {
     public mutating func beginSession() {
         self = YapStepOut(privacy: privacy)
         session = .running
-        if !privacy.isOpen { withheld.open(at: 0) }
+        if !privacy.isOpen { withheld.open(from: 0) }
     }
 
     /// Attribution can still be asked about afterwards: speakers are often told apart only
@@ -109,7 +137,7 @@ public struct YapStepOut: Equatable, Sendable {
         guard session == .running else { return }
         let now = advance(to: time)
         if let stretch = out.close(at: now) {
-            markers.append(YapStepOutMarker(
+            mark(YapStepOutMarker(
                 kind: .endedWhileOut(awayFor: stretch.upperBound - stretch.lowerBound), at: now,
                 reason: privacy.hidesContent ? nil : reason))
         }
@@ -120,16 +148,33 @@ public struct YapStepOut: Equatable, Sendable {
 
     /// Going on is up to the caller to say again: a lock that lifts does not bring the user
     /// back, and a user who comes back does not lift a lock.
+    ///
+    /// News can arrive late. A lift from before the newest lock or mute, or from a moment nobody
+    /// knows, lifts nothing. A lock or mute always counts, from the moment it happened.
     public mutating func setPrivacy(_ new: YapFablePrivacy, at time: TimeInterval) {
-        privacy = new
-        guard session == .running else { return }
+        let isKnown = YapFableTime.isValid(time)
+        let isNews = isKnown && time >= privacyAt
+        privacy = isNews ? new : privacy.tightened(by: new)
         let now = advance(to: time)
-        if !new.isOpen {
-            withheld.open(at: now)
-        } else if YapFableTime.isValid(time) {
-            _ = withheld.close(at: now)
+        let since = isKnown ? time : now
+        if isNews || !new.isOpen { privacyAt = max(privacyAt, since) }
+
+        switch session {
+        case .none:
+            break
+        case .running:
+            if !new.isOpen {
+                withheld.open(from: since)
+            } else if isNews {
+                _ = withheld.close(at: now)
+            }
+        case .ended(let sessionEnd):
+            // Heard of too late, but it was on while the session ran.
+            if !new.isOpen, since < sessionEnd {
+                withheld.open(from: since)
+                _ = withheld.close(at: sessionEnd)
+            }
         }
-        // Lifted at a moment nobody knows: attribution stays off until it is said again.
     }
 
     // MARK: - Out and back
@@ -140,26 +185,35 @@ public struct YapStepOut: Equatable, Sendable {
     public mutating func stepOut(_ why: YapStepOutReason? = nil, at time: TimeInterval) -> YapStepOutMarker? {
         guard session == .running, out.openSince == nil else { return nil }
         let now = advance(to: time)
-        out.open(at: now)
+        // Heard of late, they were out from the moment they left.
+        out.open(from: YapFableTime.isValid(time) ? time : now)
         reason = privacy.hidesContent ? nil : why
         let marker = YapStepOutMarker(kind: .steppedOut, at: now, reason: reason)
-        markers.append(marker)
+        mark(marker)
         return marker
     }
 
-    /// Returns the new marker, or `nil` when the user was not out, or the time makes no sense:
-    /// then they stay out, rather than being put back at a moment nobody knows.
+    /// Returns the new marker, or `nil` when the user was not out, or the time makes no sense or
+    /// is from before they left: then they stay out, rather than being put back at a moment
+    /// nobody knows.
     @discardableResult
     public mutating func stepBack(at time: TimeInterval) -> YapStepOutMarker? {
-        guard session == .running, YapFableTime.isValid(time) else { return nil }
+        guard session == .running, YapFableTime.isValid(time),
+              let since = out.openSince, time >= since else { return nil }
         let now = advance(to: time)
         guard let stretch = out.close(at: now) else { return nil }
         let marker = YapStepOutMarker(
             kind: .returned(awayFor: stretch.upperBound - stretch.lowerBound), at: now,
             reason: privacy.hidesContent ? nil : reason)
         reason = nil
-        markers.append(marker)
+        mark(marker)
         return marker
+    }
+
+    private mutating func mark(_ marker: YapStepOutMarker) {
+        markers.append(marker)
+        // The oldest pair, so that the timeline never begins with a return from nowhere.
+        if markers.count > Self.maxMarkers { markers.removeFirst(2) }
     }
 
     // MARK: - Attribution
@@ -182,5 +236,17 @@ public struct YapStepOut: Equatable, Sendable {
     private mutating func advance(to time: TimeInterval) -> TimeInterval {
         if YapFableTime.isValid(time) { latest = max(latest, time) }
         return latest
+    }
+}
+
+private extension YapFablePrivacy {
+    /// Everything that is on, or may be, in either of the two.
+    func tightened(by other: YapFablePrivacy) -> YapFablePrivacy {
+        func on(_ mine: Bool?, _ theirs: Bool?) -> Bool? { mine == false ? theirs : mine }
+        return YapFablePrivacy(
+            privacyLocked: on(privacyLocked, other.privacyLocked),
+            privacyMuted: on(privacyMuted, other.privacyMuted),
+            vaultLocked: on(vaultLocked, other.vaultLocked)
+        )
     }
 }

@@ -68,11 +68,12 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         let (pieces, tail) = Self.pieces(of: text)
         guard !pieces.isEmpty else { return unchanged }
 
-        let (kept, removed) = fixesStumbles ? Self.withoutStumbles(pieces) : (pieces, 0)
+        let marked = Self.markingCode(in: pieces)
+        let (kept, removed) = fixesStumbles ? Self.withoutStumbles(marked) : (marked, 0)
         let (output, corrected) = correctingNames(in: kept)
         guard removed + corrected > 0, !output.isEmpty else { return unchanged }
 
-        let polished = output.map { $0.space + $0.lead + $0.core + $0.trail }.joined() + tail
+        let polished = output.map { $0.space + $0.token }.joined() + tail
         // Every rule above already leaves these alone. If one ever does not, nothing is changed.
         guard Self.keepsMeaning(original: text, edited: polished) else { return unchanged }
         return YapLightTouchResult(text: polished, removedStumbles: removed, correctedNames: corrected)
@@ -113,6 +114,7 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         let words = removing(pieces) { isFiller($0, previous: $1, next: $2) }
         let result = removing(words) { piece, previous, next in
             guard let next else { return false }
+            guard !piece.isVerbatim, !next.isVerbatim else { return false }
             return isFalseStart(piece, next: next) || isDoubled(piece, previous: previous, next: next)
         }
         return (result, pieces.count - result.count)
@@ -128,12 +130,15 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
             let next = index + 1 < pieces.count ? pieces[index + 1] : nil
             let previous = index > 0 ? pieces[index - 1] : nil
             if isStumble(piece, previous, next) {
-                if let dropped = pending { piece.inherit(from: dropped, isFirst: kept.isEmpty) }
+                if let dropped = pending { piece.inherit(from: dropped, isFirst: kept.isEmpty, mayCapitalize: true) }
                 pending = piece
                 continue
             }
             if let dropped = pending {
-                piece.inherit(from: dropped, isFirst: kept.isEmpty)
+                // "Um, git commit --amend" and "Um, x = 5" are typed as they are.
+                let isCommand = dropped.key != piece.key
+                    && pieces[index...].prefix(3).contains { isFlag($0) || isAssignment($0) }
+                piece.inherit(from: dropped, isFirst: kept.isEmpty, mayCapitalize: isProse(piece) && !isCommand)
                 pending = nil
             }
             kept.append(piece)
@@ -143,7 +148,7 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
 
     private static func isFiller(_ piece: Piece, previous: Piece?, next: Piece?) -> Bool {
         // "UM" is an abbreviation. "um." and "um?" are answers.
-        guard fillers.contains(piece.key), piece.lead.isEmpty, piece.trail.isEmpty || piece.trail == ",",
+        guard !piece.isVerbatim, fillers.contains(piece.key), piece.lead.isEmpty, piece.trail.isEmpty || piece.trail == ",",
               !piece.core.dropFirst().contains(where: \.isUppercase) else { return false }
         return ![previous, next].contains { $0.map { answers.contains($0.key) } ?? false }
     }
@@ -165,6 +170,127 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         return piece.key == "i" || !next.core.contains(where: \.isUppercase)
     }
 
+    // MARK: - Code
+
+    /// Before one of these a name follows, even if it reads "um": "let um", "return um".
+    private static let keywords: Set<String> = codeWords.union(["let", "string", "for", "return", "import"])
+    /// The ones that are not English words, and so never begin a sentence either.
+    private static let codeWords: Set<String> = [
+        "var", "const", "func", "fn", "def", "val", "int", "float", "bool", "char", "struct", "enum",
+    ]
+    private static let emoticons: Set<String> = [
+        ":)", ":-)", ":(", ":-(", ";)", ";-)", ":d", ":p", ":-p", ":o", ":/", ":|", ":'(", "=)", "=d", "<3",
+    ]
+    /// Words that begin with an apostrophe, which is not a quotation mark then.
+    private static let elisions: Set<String> = ["cause", "cuz", "coz", "em", "til", "tis", "twas", "bout", "n", "round"]
+
+    /// Finds the words that are part of code or a quotation. One pass, whatever is open.
+    private static func markingCode(in pieces: [Piece]) -> [Piece] {
+        var pieces = pieces
+        var inBackticks = false, inQuotes = false, inSingleQuotes = false
+        var brackets: [Bool] = []   // Those that are open, and whether each is code.
+        var codeBrackets = 0
+
+        for index in pieces.indices {
+            let piece = pieces[index]
+            let previous = index > 0 ? pieces[index - 1] : nil
+            let startsLine = previous == nil || piece.space.contains(where: \.isNewline)
+            if startsLine {   // Only a block in backticks goes on over lines.
+                inQuotes = false
+                inSingleQuotes = false
+                brackets.removeAll(keepingCapacity: true)
+                codeBrackets = 0
+            }
+            func mark() {
+                pieces[index].isCode = inBackticks || codeBrackets > 0
+                pieces[index].isVerbatim = pieces[index].isCode || inQuotes || inSingleQuotes
+            }
+            if piece.lead.isEmpty, piece.trail.isEmpty, piece.core.allSatisfy(\.isLetter) {
+                mark()
+            } else {
+                let token = Array(piece.token), wordStart = piece.lead.count
+                for (offset, character) in token.enumerated() {
+                    if offset == wordStart { mark() }
+                    let before = offset > 0 ? token[offset - 1] : nil
+                    let after = offset + 1 < token.count ? token[offset + 1] : nil
+                    switch character {
+                    case "`": inBackticks.toggle()
+                    // 6" is a length.
+                    case "\"": if inQuotes || before?.isNumber != true { inQuotes.toggle() }
+                    case "“": inQuotes = true
+                    case "”": inQuotes = false
+                    case "'", "‘", "’":
+                        if inSingleQuotes {
+                            if after?.isLetter != true { inSingleQuotes = false }
+                        } else if character != "’", after?.isLetter == true, before.map(Piece.isWordCharacter) != true,
+                                  offset >= wordStart || !elisions.contains(piece.key) {
+                            inSingleQuotes = true
+                        }
+                    case "(", "[", "{":
+                        // "f(x" is a call, "so (well" is not.
+                        let isCode = character != "(" || codeBrackets > 0
+                            || before.map { Piece.isWordCharacter($0) || "_)]>".contains($0) } == true
+                        brackets.append(isCode)
+                        if isCode { codeBrackets += 1 }
+                    case ")", "]", "}":
+                        if brackets.popLast() == true { codeBrackets -= 1 }
+                    default: break
+                    }
+                }
+                if wordStart == token.count { mark() }
+            }
+
+            guard fillers.contains(piece.key), !pieces[index].isVerbatim else { continue }
+            let next = index + 1 < pieces.count ? pieces[index + 1] : nil
+            // The "-" of a list, at the start of a line, is not a minus.
+            let startsItem = index < 2 || pieces[index - 1].space.contains(where: \.isNewline)
+            pieces[index].isVerbatim = (!startsLine && previous.map { isBeforeName($0, startsItem: startsItem) } == true)
+                || (piece.trail.isEmpty && next.map(isAfterName) == true)
+                || (previous?.key == "from" && next?.key == "import")
+        }
+        return pieces
+    }
+
+    private static func isBeforeName(_ piece: Piece, startsItem: Bool) -> Bool {
+        if piece.core.isEmpty { return isAssignment(piece) || (!startsItem && isOperator(piece)) }
+        return isFlag(piece) || piece.trail.contains("=")
+            || (piece.lead.isEmpty && piece.trail.isEmpty && keywords.contains(piece.key))
+    }
+
+    private static func isAfterName(_ piece: Piece) -> Bool {
+        guard !piece.core.isEmpty else { return isOperator(piece) }
+        guard let first = piece.lead.first, !emoticons.contains(piece.token.lowercased()) else { return false }
+        // "um ./run" and "um ...so" go on with something else, "um .count" does not.
+        if first == "." { return piece.lead == "." }
+        return "=:([{+*<>&|;".contains(first)
+    }
+
+    /// A sign that stands alone: "=", "+=", "(". Not "...", a long dash, ":)" or an emoji.
+    private static func isOperator(_ piece: Piece) -> Bool {
+        piece.core.isEmpty && !emoticons.contains(piece.lead) && !(piece.lead.count > 1 && piece.lead.allSatisfy { $0 == "." })
+            && piece.lead.first.map("=:([{+*<>&|;./%^!?-)]}\\".contains) == true
+    }
+
+    /// One that stands alone and is never found in a sentence.
+    private static func isAssignment(_ piece: Piece) -> Bool {
+        piece.core.isEmpty && !emoticons.contains(piece.lead)
+            && (piece.lead.contains("=") || ["->", "::", "&&", "||"].contains(piece.lead))
+    }
+
+    /// "-m" and "--amend", not "-5".
+    private static func isFlag(_ piece: Piece) -> Bool {
+        (piece.lead == "-" || piece.lead == "--") && piece.core.first?.isLetter == true
+    }
+
+    /// A plain lowercase word, that may begin a sentence. Not a link, a path, a flag, an address,
+    /// a name in code, or anything else that has to stay as it is typed.
+    private static func isProse(_ piece: Piece) -> Bool {
+        !piece.isVerbatim && piece.lead.isEmpty && !piece.core.isEmpty && piece.core == piece.key
+            && piece.core.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
+            && piece.trail.allSatisfy { ".,;:!?…\"'”’)-–—".contains($0) }
+            && !codeWords.contains(piece.key)
+    }
+
     // MARK: - Names
 
     private func correctingNames(in pieces: [Piece]) -> ([Piece], Int) {
@@ -177,9 +303,12 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
             // The longest name first: "cloud code" before "cloud".
             var candidates: [(count: Int, key: String)] = []
             var key = ""
-            let isInProse = pieces[index].lead.allSatisfy { "\"'“”‘’([".contains($0) }
+            let previous = index > 0 ? pieces[index - 1] : nil
+            let isValue = previous.map { Self.isFlag($0) || Self.isAssignment($0) } == true
+            let isInProse = !isValue && pieces[index].lead.allSatisfy { "\"'“”‘’([".contains($0) }
             for offset in 0..<(isInProse ? min(longestName, pieces.count - index) : 0) {
                 let piece = pieces[index + offset]
+                guard !piece.isCode else { break }
                 if offset > 0 {
                     guard pieces[index + offset - 1].trail.isEmpty, piece.lead.isEmpty,
                           piece.space.allSatisfy({ $0 == " " }) else { break }
@@ -192,6 +321,9 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
             }
             for candidate in candidates.reversed() {
                 guard let match = lookUp(candidate.key) else { continue }
+                // "cloud = 3" is a name in code.
+                let after = index + candidate.count
+                if after < pieces.count, Self.isAssignment(pieces[after]) { continue }
                 var piece = pieces[index]
                 piece.setCore(match)
                 piece.trail = pieces[index + candidate.count - 1].trail
@@ -223,6 +355,12 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
         private(set) var core: String
         var trail: String
         private(set) var key: String
+        /// In code: nothing about it changes.
+        var isCode = false
+        /// In code or a quotation, or the name of something in code: it is not a stumble.
+        var isVerbatim = false
+
+        var token: String { lead + core + trail }
 
         init(space: String, token: Substring) {
             self.space = space
@@ -241,15 +379,15 @@ public struct YapLightTouch: Sendable, YapFablePrivate {
 
         /// Takes over from a word that was dropped in front of this one: its line break, and
         /// its capital if this word would have had none ("Um, hello" is "Hello").
-        mutating func inherit(from dropped: Piece, isFirst: Bool) {
+        mutating func inherit(from dropped: Piece, isFirst: Bool, mayCapitalize: Bool) {
             func breaks(_ space: String) -> Int { space.reduce(0) { $0 + ($1.isNewline ? 1 : 0) } }
             if isFirst || breaks(dropped.space) > breaks(space) { space = dropped.space }
-            if dropped.core.first?.isUppercase == true, dropped.key != "i", core == key, let first = core.first {
+            if mayCapitalize, dropped.core.first?.isUppercase == true, dropped.key != "i", core == key, let first = core.first {
                 core = first.uppercased() + core.dropFirst()
             }
         }
 
-        private static func isWordCharacter(_ character: Character) -> Bool {
+        static func isWordCharacter(_ character: Character) -> Bool {
             character.isLetter || character.isNumber
         }
     }

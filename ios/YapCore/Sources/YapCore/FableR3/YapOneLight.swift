@@ -35,6 +35,8 @@ public struct YapOneLight: Equatable, Sendable {
     /// Still recording on this device although the microphone is muted. Stop these: until then
     /// the light says more than is true. Empty unless the microphone is muted, or may be.
     public let mustStop: [YapLightSource]
+    /// Privacy Lock or the vault is on, or may be. Kept beside `state` because a mute wins there.
+    private let isLocked: Bool
 
     /// The one place that decides.
     public static func decide(
@@ -59,16 +61,19 @@ public struct YapOneLight: Equatable, Sendable {
         return YapOneLight(
             state: state,
             isMicrophoneInUse: !here.isEmpty,
-            mustStop: privacy.silencesMicrophone ? here : []
+            mustStop: privacy.silencesMicrophone ? here : [],
+            isLocked: privacy.hidesContent
         )
     }
 
-    /// What VoiceOver says, and the tooltip. Never what was said, or by whom.
+    /// What VoiceOver says, and the tooltip. Never what was said, or by whom. Under a lock it
+    /// does not even say whether anything records: `isMicrophoneInUse` does.
     public var label: String {
+        guard !isLocked else { return "Private" }
         switch state {
         case .off: return "Not recording"
         case .privacyMuted: return isMicrophoneInUse ? "Muted, stopping the microphone" : "Microphone muted"
-        case .privacyLocked: return isMicrophoneInUse ? "Private, recording" : "Private"
+        case .privacyLocked: return "Private"
         case .recording(.dictation): return "Dictating"
         case .recording(.meeting): return "Recording a meeting"
         case .recording(.ambient): return "Ambient is listening"

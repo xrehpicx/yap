@@ -337,6 +337,46 @@ final class YapFableFB1Tests: XCTestCase {
         XCTAssertEqual(result.correctedNames, 0)
     }
 
+    func testACapitalOnlyMovesOnToAPlainWord() {
+        let technical = [
+            "https://example.com/a", "example.com", "/usr/bin/env", "./run.sh", "../up", "~/notes", "usr/bin",
+            "--dry-run", "-v", "foo@example.com", "foo_bar", "foo.bar", "fooBar", "`foo`", "std::move", "a->b",
+            "main()", "#tag", "@name", "3pm", "x = 5", "git commit --amend", "const x",
+        ]
+        for text in technical {
+            XCTAssertEqual(touch("Um, " + text), text)
+            XCTAssertEqual(touch("Erm, erm, " + text), text)
+        }
+        XCTAssertEqual(touch("Um, hello there"), "Hello there")
+        XCTAssertEqual(touch("Erm, erm, élan matters"), "Élan matters")
+        XCTAssertEqual(touch("Um, don't go"), "Don't go")
+        XCTAssertEqual(touch("Um, wh- what now"), "What now")
+    }
+
+    func testAStumbleInsideCodeOrAQuotationIsAName() {
+        let texts = [
+            "let um = 1", "var um", "const um = 2", "func um", "def um", "val um", "int um", "string um",
+            "for um in list", "return um", "import um", "from um import x", "um = 1", "um += 1", "um == uh1",
+            "um : Int", "um (x)", "um .count", "um [0]", "um ; ls", "x = um", "ls | um", "um && ls", "--name um",
+            "um.count", "um()", "um;", "`um`", "`let x um y`", "```\nso um yes\n```", "f(a, um, b)", "[a, um, b]",
+            "\"so um yes\"", "“so um yes”", "'so um yes'", "`the the`", "let er = 1", "let uh = um",
+        ]
+        for text in texts { XCTAssertEqual(touch(text), text) }
+        // The same words around it, in a sentence.
+        XCTAssertEqual(touch("don't um worry"), "don't worry")
+        XCTAssertEqual(touch("ok (well um yes)"), "ok (well yes)")
+        XCTAssertEqual(touch("run `um` and um wait"), "run `um` and wait")
+        XCTAssertEqual(touch("he said \"um ok\" and um left"), "he said \"um ok\" and left")
+        XCTAssertEqual(touch("um :) hi"), ":) hi")
+    }
+
+    func testANameInCodeIsNotCorrected() {
+        let names = [("cloud", "Claude")]
+        for text in ["cloud = 3", "let x = cloud", "--name cloud", "`run cloud now`", "f(a, cloud, b)"] {
+            XCTAssertEqual(touch(text, names: names), text)
+        }
+    }
+
     func testStumblesAreOnlyRemovedInEnglish() {
         for language in ["de", "pt-BR", "", nil] {
             XCTAssertEqual(touch("wir treffen uns um 5", language: language), "wir treffen uns um 5")
@@ -645,6 +685,97 @@ final class YapFableFB1Tests: XCTestCase {
         }
     }
 
+    func testTenThousandCyclesStayBoundedAndForgetNothingThatWasWithheld() {
+        let cycles = 10_000
+        var step = session()
+        for index in 0..<cycles {
+            let start = Double(index) * 10
+            step.stepOut(.phoneCall, at: start + 1)
+            step.stepBack(at: start + 3)
+            step.setPrivacy(closed[index % closed.count], at: start + 5)
+            step.setPrivacy(.open, at: start + 7)
+            XCTAssertLessThanOrEqual(step.storedSpans, 2 * YapStepOut.maxSpans)
+            XCTAssertLessThanOrEqual(step.timeline.count, YapStepOut.maxMarkers)
+        }
+        for index in 0..<cycles {
+            let start = Double(index) * 10
+            XCTAssertFalse(step.mayAttributeToUser(from: start + 1.5, to: start + 2))
+            XCTAssertFalse(step.mayAttributeToUser(from: start + 5.5, to: start + 6))
+        }
+        // What was forgotten is withheld altogether. What is remembered is still exact.
+        XCTAssertFalse(step.mayAttributeToUser(from: 0, to: 0.5))
+        XCTAssertFalse(step.mayAttributeToUser(from: 8, to: 9))
+        let last = Double(cycles - 1) * 10
+        XCTAssertTrue(step.mayAttributeToUser(from: last + 3, to: last + 5))
+        XCTAssertTrue(step.mayAttributeToUser(from: last + 8, to: last + 9))
+        XCTAssertEqual(step.timeline.first?.kind, .steppedOut)
+        XCTAssertEqual(step.timeline.last?.kind, .returned(awayFor: 2))
+    }
+
+    func testStretchesThatTouchAreOne() {
+        var step = session()
+        for index in 0..<1_000 {
+            step.setPrivacy(muted, at: Double(index))
+            step.setPrivacy(.open, at: Double(index + 1))
+        }
+        XCTAssertEqual(step.storedSpans, 1)
+        XCTAssertFalse(step.mayAttributeToUser(from: 0, to: 1))
+        XCTAssertTrue(step.mayAttributeToUser(from: 1_000, to: 1_001))
+    }
+
+    func testALiftFromBeforeTheLockLiftsNothing() {
+        for privacy in closed {
+            var step = session()
+            step.setPrivacy(privacy, at: 20)
+            step.setPrivacy(.open, at: 10)
+            XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+            // Nor does it once something newer has moved the clock on.
+            step.stepOut(at: 30)
+            step.stepBack(at: 40)
+            step.setPrivacy(.open, at: 19)
+            XCTAssertFalse(step.mayAttributeToUser(from: 41, to: 42))
+            step.setPrivacy(.open, at: 50)
+            XCTAssertFalse(step.mayAttributeToUser(from: 21, to: 22))
+            XCTAssertTrue(step.mayAttributeToUser(from: 51, to: 52))
+        }
+        // An old mute does not take a newer lock's place.
+        var step = session()
+        step.setPrivacy(locked, at: 20)
+        step.stepOut(at: 25)
+        step.setPrivacy(muted, at: 10)
+        XCTAssertTrue(step.timeline.isEmpty)
+    }
+
+    func testALockHeardOfLateCountsFromWhenItHappened() {
+        for privacy in closed {
+            var step = session()
+            step.setPrivacy(muted, at: 40)
+            step.setPrivacy(.open, at: 50)
+            step.setPrivacy(privacy, at: 10)
+            step.setPrivacy(.open, at: 45)
+            XCTAssertFalse(step.mayAttributeToUser(from: 60, to: 61))
+            step.setPrivacy(.open, at: 70)
+            XCTAssertTrue(step.mayAttributeToUser(from: 5, to: 10))
+            XCTAssertFalse(step.mayAttributeToUser(from: 15, to: 16))
+            XCTAssertFalse(step.mayAttributeToUser(from: 60, to: 61))
+            XCTAssertTrue(step.mayAttributeToUser(from: 70, to: 71))
+
+            var ended = session()
+            ended.endSession(at: 100)
+            ended.setPrivacy(privacy, at: 60)
+            ended.setPrivacy(.open, at: 110)
+            XCTAssertTrue(ended.mayAttributeToUser(from: 50, to: 60))
+            XCTAssertFalse(ended.mayAttributeToUser(from: 70, to: 71))
+        }
+    }
+
+    func testAReturnFromBeforeTheyLeftDoesNotBringThemBack() {
+        var step = session()
+        step.stepOut(at: 30)
+        XCTAssertNil(step.stepBack(at: 25))
+        XCTAssertEqual(step.presence, .out(since: 30))
+    }
+
     func testTheSessionEndsTheStepOut() {
         var step = session()
         step.stepOut(.breakTime, at: 50)
@@ -751,6 +882,24 @@ final class YapFableFB1Tests: XCTestCase {
         }
         let everything = YapFablePrivacy(privacyLocked: true, privacyMuted: true, vaultLocked: true)
         XCTAssertEqual(YapOneLight.decide(privacy: everything) { _ in .recording }.state, .privacyMuted)
+    }
+
+    func testUnderAnyLockTheLabelSaysPrivateAndNothingElse() {
+        let answers: [Bool?] = [nil, true, false]
+        for lock in answers {
+            for mute in answers {
+                for vault in answers where lock != false || vault != false {
+                    let privacy = YapFablePrivacy(privacyLocked: lock, privacyMuted: mute, vaultLocked: vault)
+                    for source in YapLightSource.allCases {
+                        for activity in [YapLightActivity.off, .paused, .recording] {
+                            let light = YapOneLight.decide(privacy: privacy) { $0 == source ? activity : .off }
+                            XCTAssertEqual(light.label, "Private")
+                            XCTAssertEqual(light.isMicrophoneInUse, activity == .recording && source != .pairedMac)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func testTheLightChangesOnlyWhenThereIsSomethingToShow() {
