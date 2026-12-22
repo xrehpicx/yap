@@ -1955,7 +1955,7 @@ enum MeetingStore {
         guard !clean.isEmpty else { return loadTranscript(in: dir) }
         try appendManifestEvent(.speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
         guard var doc = loadTranscript(in: dir) else { return nil }
-        let mine = doc.isAmbient ? SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root)) : nil
+        let mine = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root))
 
         // Capture embedding BEFORE any speaker merge removes `speakerId` from `doc.speakers`.
         let emb =
@@ -1973,7 +1973,10 @@ enum MeetingStore {
             doc.speakers[targetIdx].totalSpeakingSeconds += source.totalSpeakingSeconds
             doc.speakers[targetIdx].turnCount += source.turnCount
             doc.speakers[targetIdx].wordCount += source.wordCount
-            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || source.isYou || markAsSelf
+            // "Me" corrected to Visitor means that voice was never you: the mark only comes along
+            // under your own name.
+            let staysYou = source.isYou && !SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine)
+            doc.speakers[targetIdx].isYou = doc.speakers[targetIdx].isYou || markAsSelf || staysYou
             doc.speakers.remove(at: sourceIdx)
             doc.speakerRenames[targetId] = clean
             doc.speakerRenames.removeValue(forKey: speakerId)
@@ -2000,8 +2003,11 @@ enum MeetingStore {
                 doc.speakers[i].displayName = clean
                 if markAsSelf {
                     doc.speakers[i].isYou = true
-                } else if let mine, mine.name.caseInsensitiveCompare(clean) != .orderedSame {
-                    doc.speakers[i].isYou = false // Ambient took somebody else for you.
+                } else if doc.isAmbient || (mine != nil && speakerId != "YOU"),
+                          SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine) {
+                    // Somebody else was taken for you. (A call's microphone channel stays you:
+                    // naming it is how you name yourself there.)
+                    doc.speakers[i].isYou = false
                 }
             }
             for i in doc.segments.indices where doc.segments[i].speakerId == speakerId {
@@ -3038,6 +3044,7 @@ extension MeetingTranscriptDocument {
         speakerMatchDecisions = decisions
         for i in speakers.indices where speakers[i].id == speakerId {
             speakers[i].displayName = placeholder
+            speakers[i].isYou = false
         }
         for i in segments.indices where segments[i].speakerId == speakerId {
             segments[i].speakerLabel = placeholder
@@ -3760,6 +3767,13 @@ enum SpeakerVoiceprintStore {
     /// This Mac's own user, if they enrolled a Voice ID.
     static func selfEntry(in entries: [Entry]) -> Entry? {
         entries.first { $0.isSelfProfile }
+    }
+
+    /// Whether a name typed without "That's me" is another person's: anything but your own
+    /// Voice ID's name, or "You".
+    static func isSomebodyElse(_ name: String, than mine: Entry?) -> Bool {
+        if ["you", "me"].contains(name.lowercased()) { return false }
+        return mine?.name.caseInsensitiveCompare(name) != .orderedSame
     }
 
     /// Marks an existing profile (creating it if needed) as this Mac's own user ("Your Voice ID").

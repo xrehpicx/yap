@@ -638,7 +638,148 @@ final class AmbientSelfSpeakerTests: XCTestCase {
         XCTAssertEqual(MeetingStore.manualSpeakerNames(in: dir), [:])
     }
 
-    // MARK: 10. Logs, broken vectors, timings
+    // MARK: 10. A corrected "Me" is not me any more
+
+    private func meAndVisitor(ambient: Bool = true) throws -> (id: String, dir: URL) {
+        var doc = spoken(voice(0.7))
+        doc.speakers[0].isYou = true
+        doc.speakers[0].displayName = "Raj"
+        doc.speakers.append(MeetingSpeaker(id: "SPEAKER_01", displayName: "Visitor", embedding: voice(0.1, spare: 3)))
+        doc.speakerRenames = ["SPEAKER_00": "Raj", "SPEAKER_01": "Visitor"]
+        let dir = try store(doc)
+        if !ambient {
+            var meeting = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+            meeting.isAmbient = false
+            try MeetingStore.saveTranscript(meeting, in: dir)
+        }
+        return (dir.lastPathComponent, dir)
+    }
+
+    func testRenamingMeToAnExistingVisitorDoesNotMakeTheVisitorMe() throws {
+        for (ambient, enrolled) in [(true, true), (true, false), (false, true), (false, false)] {
+            SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)
+            for me in [false, true] {
+                let why = "ambient=\(ambient) enrolled=\(enrolled) me=\(me)"
+                let (id, dir) = try meAndVisitor(ambient: ambient)
+                let merged = try XCTUnwrap(MeetingStore.renameSpeaker(
+                    id: id, speakerId: "SPEAKER_00", displayName: "Visitor", markAsSelf: me,
+                    enrollVoiceprint: false, root: tmpRoot))
+                for doc in [merged, try XCTUnwrap(MeetingStore.loadTranscript(in: dir))] {
+                    XCTAssertEqual(doc.speakers.map(\.id), ["SPEAKER_01"], why)
+                    XCTAssertEqual(doc.speakers.map(\.isYou), [me], why)
+                    XCTAssertEqual(doc.resolvedLabel(for: "SPEAKER_01"), "Visitor", why)
+                }
+            }
+        }
+    }
+
+    func testFoldingAVoiceIntoMeKeepsMe() throws {
+        for enrolled in [true, false] {
+            SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)
+            let (id, _) = try meAndVisitor()
+            let doc = try XCTUnwrap(MeetingStore.renameSpeaker(
+                id: id, speakerId: "SPEAKER_01", displayName: "Raj", enrollVoiceprint: false, root: tmpRoot))
+            XCTAssertEqual(doc.speakers.map(\.id), ["SPEAKER_00"])
+            XCTAssertEqual(doc.speakers.map(\.isYou), [true])
+        }
+    }
+
+    func testMyMicrophoneUnderMyOwnNameStaysMeThroughAMerge() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        var call = spoken(voice(0.9), id: "YOU")
+        call.speakers.append(MeetingSpeaker(id: "SPEAKER_01", displayName: "Raj"))
+        let dir = try store(call)
+        let doc = try MeetingStore.renameSpeaker(
+            id: dir.lastPathComponent, speakerId: "YOU", displayName: "Raj", enrollVoiceprint: false, root: tmpRoot)
+        XCTAssertEqual(doc?.speakers.map(\.id), ["SPEAKER_01"])
+        XCTAssertEqual(doc?.speakers.map(\.isYou), [true])
+    }
+
+    func testRenamingMeToANewNameTakesTheMarkAway() throws {
+        for (ambient, enrolled) in [(true, true), (true, false), (false, true)] {
+            SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)
+            let (id, dir) = try meAndVisitor(ambient: ambient)
+            _ = try MeetingStore.renameSpeaker(
+                id: id, speakerId: "SPEAKER_00", displayName: "Bishal", enrollVoiceprint: false, root: tmpRoot)
+            XCTAssertEqual(MeetingStore.loadTranscript(in: dir)?.speakers.map(\.isYou), [false, false], "\(ambient) \(enrolled)")
+        }
+        // In a call the microphone channel is you, whatever you call yourself.
+        var call = twoChannelDoc()
+        call.speakers = [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)]
+        let dir = try store(call)
+        var saved = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        saved.isAmbient = false
+        try MeetingStore.saveTranscript(saved, in: dir)
+        let named = try MeetingStore.renameSpeaker(
+            id: saved.id, speakerId: "YOU", displayName: "Raj Gupta", enrollVoiceprint: false, root: tmpRoot)
+        XCTAssertEqual(named?.speakers.map(\.isYou), [true])
+    }
+
+    func testMarkingMeUnknownTakesTheMarkAway() throws {
+        let (_, dir) = try meAndVisitor()
+        XCTAssertEqual(MeetingStore.loadTranscript(in: dir)?.speakers.map(\.isYou), [true, false])
+        MeetingStore.markSpeakerUnknown(speakerId: "SPEAKER_00", in: dir)
+        let doc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        XCTAssertEqual(doc.speakers.map(\.isYou), [false, false])
+        XCTAssertTrue(MeetingSpeaker.isUnnamedLabel(doc.resolvedLabel(for: "SPEAKER_00")))
+        XCTAssertTrue(doc.isMarkedUnknown("SPEAKER_00"))
+    }
+
+    /// The same corrections while the episode is still open, with and without a Voice ID.
+    func testCorrectingMeInAnOpenEpisode() throws {
+        for (enrolled, how) in [(true, "merge"), (false, "merge"), (true, "rename"), (false, "rename"), (true, "unknown"), (false, "unknown")] {
+            let why = "enrolled=\(enrolled) \(how)"
+            try tearDownWithError()
+            try setUpWithError()
+            SpeakerVoiceprintStore.save(enrolled ? [raj()] : [], root: tmpRoot)
+            let c = controller { .active }
+            var two = spoken(voice(0.9))
+            two.speakers.append(MeetingSpeaker(
+                id: "SPEAKER_01", displayName: "Speaker 2", totalSpeakingSeconds: 8, embedding: voice(0.0, spare: 3)))
+            two.segments[0].end = 10
+            two.segments.append(MeetingSegment(
+                speakerId: "SPEAKER_01", speakerLabel: "Speaker 2", start: 11, end: 19,
+                text: "somebody else says enough words here", channel: .mic))
+            XCTAssertEqual(try commit(c, [two]).speakers.count, 2, why)
+            try rename(c, "SPEAKER_00", "Raj", me: true)
+            try rename(c, "SPEAKER_01", "Visitor")
+            XCTAssertEqual(try saved().speakers.filter(\.isYou).map(\.id), ["SPEAKER_00"], why)
+            switch how {
+            case "merge": try rename(c, "SPEAKER_00", "Visitor")
+            case "rename": try rename(c, "SPEAKER_00", "Bishal")
+            default:
+                let done = expectation(description: why)
+                c.markSpeakerUnknown(sessionId: try saved().id, speakerId: "SPEAKER_00") { _ in done.fulfill() }
+                wait(for: [done], timeout: 10)
+            }
+            XCTAssertEqual(try saved().speakers.count, how == "merge" ? 1 : 2, why)
+            XCTAssertFalse(try saved().speakers.contains(where: \.isYou), why)
+            XCTAssertFalse(try close(c).speakers.contains(where: \.isYou), "\(why), closed")
+        }
+    }
+
+    func testMarkingASplitOffTurnUnknownWorksWhileTheEpisodeIsOpen() throws {
+        SpeakerVoiceprintStore.save([raj()], root: tmpRoot)
+        let c = controller { .active }
+        var two = spoken(voice(0.1, spare: 3), seconds: 6)
+        two.segments.append(MeetingSegment(
+            speakerId: "SPEAKER_00", speakerLabel: "Speaker 1", start: 11.5, end: 18,
+            text: "a second turn with enough words", channel: .mic))
+        let doc = try commit(c, [two])
+        let dir = MeetingStore.sessionDirectory(id: doc.id, root: tmpRoot)
+        let split = try MeetingStore.excludeSpeakerTurns(
+            .init(excluded: [try XCTUnwrap(doc.segments.last?.id)]), speakerID: "SPEAKER_00", in: dir)
+        let turn = try XCTUnwrap(split.speakers.first { $0.id.hasPrefix("UNKNOWN-") }).id
+        try rename(c, turn, "Raj", me: true)
+        XCTAssertEqual(try saved().speakers.filter(\.isYou).map(\.id), [turn])
+        let done = expectation(description: "unknown")
+        c.markSpeakerUnknown(sessionId: doc.id, speakerId: turn) { _ in done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertFalse(try saved().speakers.contains(where: \.isYou))
+        XCTAssertFalse(try close(c).speakers.contains(where: \.isYou))
+    }
+
+    // MARK: 11. Logs, broken vectors, timings
 
     func testLogsNeverNameAnybody() throws {
         let match = SpeakerVoiceprintStore.DetailedMatch(

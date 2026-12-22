@@ -929,21 +929,23 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
             let embedding = ep.stitcher.canonical[speakerId]?.centroid
                 ?? MeetingStore.loadSpeakerEmbeddings(in: dir)[speakerId]
+            let mine = SpeakerVoiceprintStore.selfEntry(in: enrolled)
+            let somebodyElse = SpeakerVoiceprintStore.isSomebodyElse(clean, than: mine)
             var target = speakerId
             if let other = ep.stitcher.canonical.keys.sorted().first(where: {
                 $0 != speakerId && resolved($0).caseInsensitiveCompare(clean) == .orderedSame
             }), ep.stitcher.mergeSpeaker(drop: speakerId, into: other) {
                 target = other
                 ep.speakerRenames.removeValue(forKey: speakerId)
-                if ep.selfSpeakerIds.remove(speakerId) != nil { ep.selfSpeakerIds.insert(other) }
+                // "Me" corrected to somebody else doesn't make that person you.
+                if ep.selfSpeakerIds.remove(speakerId) != nil, !somebodyElse { ep.selfSpeakerIds.insert(other) }
             }
             ep.speakerRenames[target] = clean
             ep.unknownSpeakerIds.remove(speakerId)
             ep.unknownSpeakerIds.remove(target)
             if markAsSelf {
                 ep.selfSpeakerIds.insert(target)
-            } else if let mine = SpeakerVoiceprintStore.selfEntry(in: enrolled),
-                      mine.name.caseInsensitiveCompare(clean) != .orderedSame {
+            } else if somebodyElse, mine != nil || target == speakerId {
                 ep.selfSpeakerIds.remove(target) // Corrected to somebody else.
             }
 
@@ -1010,7 +1012,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         workQueue.async { [self] in
             let root = storage.meetingsRoot
             let cb = onEpisodeUpdated
-            guard let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
+            // Split-off turns live in the saved document, outside the live stitcher.
+            guard !speakerId.hasPrefix("UNKNOWN-"),
+                  let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
                 ioQueue.async {
                     let doc = MeetingStore.markSpeakerUnknown(
                         speakerId: speakerId, in: MeetingStore.sessionDirectory(id: sessionId, root: root))
@@ -3405,11 +3409,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         let evidence = AmbientSelfEvidence.bySpeaker(in: doc.segments, log: doc.ambientPresence)
         let selfProfile = SpeakerVoiceprintStore.selfEntry(in: enrolled)
         let markedSelf = Set(plan.snapshot.speakers.filter(\.isYou).map(\.id))
-        if let selfProfile {
-            for (id, name) in plan.snapshot.speakerRenames
-            where !markedSelf.contains(id) && name.caseInsensitiveCompare(selfProfile.name) != .orderedSame {
-                selfIds.remove(id) // Corrected to somebody else.
-            }
+        for (id, name) in plan.snapshot.speakerRenames
+        where !markedSelf.contains(id) && SpeakerVoiceprintStore.isSomebodyElse(name, than: selfProfile) {
+            selfIds.remove(id) // Corrected to somebody else.
         }
         for id in plan.autoSelf.ids {
             if plan.snapshot.speakerRenames[id] != nil || markedSelf.contains(id) || unknown.contains(id) {
@@ -3494,7 +3496,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             uniqueKeysWithValues: unknown.filter(present.contains).map { ($0, SpeakerMatchDecision.unknown) })
         for i in doc.speakers.indices {
             if let r = doc.speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
-            if selfIds.contains(doc.speakers[i].id) { doc.speakers[i].isYou = true }
+            doc.speakers[i].isYou = selfIds.contains(doc.speakers[i].id)
         }
         for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
