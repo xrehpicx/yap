@@ -163,9 +163,11 @@ struct PhoneSyncComputeImageHandler: Sendable {
                 // Accents, which the folding below takes off.
                 case .nonspacingMark, .spacingMark, .enclosingMark: spelled.unicodeScalars.append(scalar)
                 case .dashPunctuation: spelled += "-"
+                case .spaceSeparator, .lineSeparator, .paragraphSeparator: spelled += " "
+                // A space in the end, but not yet: "wom·an" is one word.
                 case .connectorPunctuation, .openPunctuation, .closePunctuation, .initialPunctuation,
-                     .finalPunctuation, .otherPunctuation, .spaceSeparator, .lineSeparator, .paragraphSeparator:
-                    spelled += " "
+                     .finalPunctuation, .otherPunctuation:
+                    spelled += "_"
                 default:
                     throw PhoneSyncParityError.invalid(
                         "Describe the picture in words, without emoji or symbols", code: "unsupported_symbols")
@@ -176,17 +178,72 @@ struct PhoneSyncComputeImageHandler: Sendable {
         guard plain.unicodeScalars.allSatisfy(\.isASCII) else {
             throw PhoneSyncParityError.invalid("Describe the picture in English", code: "unsupported_language")
         }
-        // "wo-man" and "w.o.m.a.n" are put back together for the sanitizer to find.
-        plain = plain.split(whereSeparator: \.isWhitespace).map { word in
-            let letters = String(word.filter(\.isLetter))
-            return Flux2PromptSanitizer.containsHumanReference(letters) ? letters : String(word)
-        }.joined(separator: " ")
+        plain = joiningSplitWords(plain)
         // The first takes the faces and figures typed with punctuation: `:-)`, `(^_^)`, `\o/`.
         for boundary in [#"[^A-Za-z0-9 ,.'&%-]+"#, #"(?<=[A-Za-z])(?=\d)"#, #"(?<=\d)(?=[A-Za-z])"#, #"(?<=[a-z])(?=[A-Z])"#] {
             plain = plain.replacingOccurrences(of: boundary, with: " ", options: .regularExpression)
         }
         return plain
     }
+
+    /// Puts the words for people that were taken apart ("wo-man", "w.o.m.a.n's", "w o m a n") back
+    /// together for the sanitizer to find, and leaves everything else as it was.
+    ///
+    /// Every run of neighbouring pieces is tried, so it does not matter what is attached to the
+    /// word. Across spaces only three or more pieces of one or two letters count: "act or" and
+    /// "I'm an" are not an actor and a man. Found words are lowercased, or "wOmAn" would be taken
+    /// apart again where its case changes.
+    static func joiningSplitWords(_ text: String) -> String {
+        var pieces: [Range<String.Index>] = []
+        var index = text.startIndex
+        while let start = text[index...].firstIndex(where: \.isLetter) {
+            index = text[start...].firstIndex { !$0.isLetter } ?? text.endIndex
+            pieces.append(start..<index)
+        }
+        let candidates = pieces.indices.map { first in
+            var found: [(word: String, last: Int)] = []
+            var (word, longestPiece, isSpaced) = ("", 0, false)
+            for last in first..<pieces.count {
+                if last > first {
+                    let gap = text[pieces[last - 1].upperBound..<pieces[last].lowerBound]
+                    isSpaced = isSpaced || gap.contains(where: \.isWhitespace)
+                }
+                let piece = text[pieces[last]].lowercased()
+                word += piece
+                longestPiece = max(longestPiece, piece.count)
+                if last > first, word.count > maxSplitWordLetters || (isSpaced && longestPiece > 2) { break }
+                if !isSpaced || last - first >= 2 { found.append((word, last)) }
+            }
+            return found
+        }
+        let people = humanWords(in: Array(Set(candidates.joined().map(\.word)))[...])
+        guard !people.isEmpty else { return text }
+        var result = ""
+        var copied = text.startIndex
+        var first = 0
+        while first < pieces.count {
+            guard let found = candidates[first].last(where: { people.contains($0.word) }) else {
+                first += 1
+                continue
+            }
+            result += text[copied..<pieces[first].lowerBound] + found.word
+            copied = pieces[found.last].upperBound
+            first = found.last + 1
+        }
+        return result + text[copied...]
+    }
+
+    /// Which of these the sanitizer knows. It compiles its patterns every time it is asked, so it
+    /// is asked about all of them at once, and about halves only where there is something to find.
+    private static func humanWords(in words: ArraySlice<String>) -> Set<String> {
+        guard !words.isEmpty, Flux2PromptSanitizer.containsHumanReference(words.joined(separator: "|")) else { return [] }
+        guard words.count > 1 else { return Set(words) }
+        let middle = words.startIndex + words.count / 2
+        return humanWords(in: words[..<middle]).union(humanWords(in: words[middle...]))
+    }
+
+    /// Well over the longest word the sanitizer knows.
+    private static let maxSplitWordLetters = 24
 
     /// The symbols an ordinary description has in it, as an iPhone's keyboard types them.
     private static let typography: [Unicode.Scalar: String] = [

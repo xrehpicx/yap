@@ -596,6 +596,38 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         }
     }
 
+    func testWordsForPeopleThatWereTakenApartAreFound() throws {
+        func assertGone(_ word: String, from prompt: String, line: UInt = #line) throws {
+            let drawn = try PhoneSyncComputeImageHandler.prompt(prompt, style: .sticker)
+            XCTAssertTrue(drawn.hasSuffix(Flux2PromptSanitizer.nonHumanSuffix), prompt, line: line)
+            let letters = drawn.dropLast(Flux2PromptSanitizer.nonHumanSuffix.count).lowercased().filter(\.isLetter)
+            XCTAssertFalse(letters.contains(word), "\(prompt) → \(drawn)", line: line)
+        }
+        for prompt in [
+            "w.o.m.a.n's", "w.o.m.a.n,red", "w.o.m.a.n-in-blue", "red,w.o.m.a.n", "a-w.o.m.a.n", "wo-man's hat",
+            "wom.an,red", "wom·an", "w·oman's", "wOmAn", "a wOm-An's hat", "w o m a n", "wo m a.n", "W. O. M. A. N.",
+        ] {
+            try assertGone("woman", from: prompt)
+        }
+        for prompt in ["p-e-r-s-o-n's", "per-son's", "one p_e_r_s_o_n/two"] { try assertGone("person", from: prompt) }
+        for word in ["woman", "person", "astronaut", "hands"] {
+            for separator in [".", "-", "_", "/", "'", "’", ",", "·", "*", "--", ". ", " ", "1"] {
+                for tail in ["", "'s", "’s", ",red", "-in-blue", ".", "/dog", "2"] {
+                    let split = word.map(String.init).joined(separator: separator)
+                    try assertGone(word, from: "a red \(split)\(tail) by the sea")
+                }
+            }
+        }
+    }
+
+    func testAPromptOfNothingButPiecesIsStillAnswered() throws {
+        for piece in ["a.", "a ", "ar-", "arm.", "h.a.n.d "] {
+            let drawn = try PhoneSyncComputeImageHandler.prompt(
+                String(String(repeating: piece, count: 250).prefix(499)), style: .sticker)
+            XCTAssertFalse(Flux2PromptSanitizer.containsHumanReference(drawn), piece)
+        }
+    }
+
     /// A picture of a person says so without a word for the sanitizer to find.
     func testNoPictographReachesTheRenderer() async {
         let jobs = Box([PhoneSyncImageJob]())
@@ -637,6 +669,11 @@ final class PhoneSyncComputeParityTests: XCTestCase {
             ("a café table — crème brûlée & espresso", "a cafe table - creme brulee & espresso"),
             ("the fox’s den… at “blue hour”", "the fox's den... at blue hour"),
             ("a lighthouse (at night); 45° angle", "a lighthouse at night 45 degrees angle"),
+            ("blue-gray fog", "blue-gray fog"),
+            ("mid-century lamp", "mid-century lamp"),
+            ("a U.S.A. road-trip map, f/1.8", "a U.S.A. road-trip map, f 1.8"),
+            ("a T-shirt on an old-fashioned hook", "a T-shirt on an old-fashioned hook"),
+            ("an act or a play, I'm an owl", "an act or a play, I'm an owl"),
             ("black-and-white mountains\nover a still lake", "black-and-white mountains over a still lake"),
         ] {
             let jobs = Box([PhoneSyncImageJob]())
