@@ -1,0 +1,520 @@
+import Foundation
+
+// When nothing may be learned, and which text never is.
+//
+// This file is the same in `ios/YapCore/Sources/YapCore/EditLearn` and in
+// `native/Sources/yap-helper/EditLearn`. Change both: a test compares them.
+
+/// Everything that stops learning, grounding and the "Continue from Mac" chip.
+///
+/// Each answer is optional because it may not be known yet, as when the settings could not be
+/// read. Not known counts as locked.
+public struct YapEditLearnGate: Equatable, Sendable {
+    public var isPrivacyLocked: Bool?
+    public var isPrivacyMuted: Bool?
+    public var isVaultLocked: Bool?
+    /// A password, code or card field.
+    public var isSecureField: Bool?
+
+    public init(isPrivacyLocked: Bool?, isPrivacyMuted: Bool?, isVaultLocked: Bool?, isSecureField: Bool?) {
+        self.isPrivacyLocked = isPrivacyLocked
+        self.isPrivacyMuted = isPrivacyMuted
+        self.isVaultLocked = isVaultLocked
+        self.isSecureField = isSecureField
+    }
+
+    public var isOpen: Bool {
+        isPrivacyLocked == false && isPrivacyMuted == false && isVaultLocked == false && isSecureField == false
+    }
+}
+
+/// What in a text is private by its nature.
+///
+/// It leans to one side: a harmless text that is taken for a secret costs one suggestion, a
+/// secret that is not would be kept. The time grows with the length of the text and nothing
+/// else: there are no regular expressions, and every word is looked at a fixed number of times.
+public struct YapSensitiveText: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    /// A password, key or token.
+    public static let credential = YapSensitiveText(rawValue: 1 << 0)
+    public static let oneTimeCode = YapSensitiveText(rawValue: 1 << 1)
+    /// Thirteen digits or more, spaced or not: a card, an account.
+    public static let cardNumber = YapSensitiveText(rawValue: 1 << 2)
+    public static let phoneNumber = YapSensitiveText(rawValue: 1 << 3)
+    public static let emailAddress = YapSensitiveText(rawValue: 1 << 4)
+    public static let link = YapSensitiveText(rawValue: 1 << 5)
+    /// Characters nobody can see. The text was read without them and with a space for each.
+    public static let hidden = YapSensitiveText(rawValue: 1 << 6)
+    /// Not read at all.
+    public static let tooLong = YapSensitiveText(rawValue: 1 << 7)
+
+    /// What makes a whole text off limits. An address or a link only matters where it is.
+    public static let secrets: YapSensitiveText = [.credential, .oneTimeCode, .cardNumber, .tooLong]
+
+    /// About five thousand words.
+    public static let maximumBytes = 32 * 1_024
+
+    public static func scan(_ text: String) -> YapSensitiveText {
+        guard !isTooLong(text) else { return .tooLong }
+        let (plain, hasHidden) = YapPlainText.bytes(of: text)
+        guard hasHidden else { return YapSensitiveScanner.scan(plain) }
+        // One may split a word ("pass·word") or hold two apart.
+        let without = YapSensitiveScanner.scan(plain.filter { $0 != YapPlainText.hidden })
+        let apart = YapSensitiveScanner.scan(plain.map { $0 == YapPlainText.hidden ? 0x20 : $0 })
+        return without.union(apart).union(.hidden)
+    }
+
+    /// Takes the same time for any length: a string that came from the system knows its UTF-16
+    /// length and has at least that many bytes.
+    static func isTooLong(_ text: String, limit: Int = maximumBytes) -> Bool {
+        if !text.isContiguousUTF8, text.utf16.count > limit { return true }
+        return text.utf8.count > limit
+    }
+
+    /// Whether what follows this lowercased word may be a secret that does not look like one.
+    static func isSecretLabel(_ word: String) -> Bool {
+        YapSensitiveScanner.isPasswordLabel(word) || YapSensitiveScanner.secretLabels.contains(word)
+    }
+}
+
+/// Text as ASCII, for looking at and not for showing: every kind of space, quote, dash and digit
+/// is its plain one, and any other character is a stand-in.
+enum YapPlainText {
+    static let hidden: UInt8 = 0
+    static let letter: UInt8 = 0x80
+    static let other: UInt8 = 0x81
+
+    static func bytes(of text: String) -> (bytes: [UInt8], hasHidden: Bool) {
+        var bytes: [UInt8] = [], hasHidden = false
+        bytes.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            guard let byte = byte(for: scalar) else { continue }
+            if byte == hidden { hasHidden = true }
+            bytes.append(byte)
+        }
+        return (bytes, hasHidden)
+    }
+
+    /// Whether nobody can see it, line breaks and tabs aside.
+    static func isHidden(_ scalar: Unicode.Scalar) -> Bool { byte(for: scalar) == hidden }
+
+    /// `nil` for an accent that belongs to the letter before it.
+    private static func byte(for scalar: Unicode.Scalar) -> UInt8? {
+        let value = scalar.value
+        switch value {
+        case 0x0A, 0x0D: return 0x0A
+        case 0x09: return 0x20
+        case 0..<0x20, 0x7F: return hidden
+        case 0x20..<0x7F: return UInt8(value)
+        case 0x85, 0x2028, 0x2029: return 0x0A
+        case 0x80..<0xA0, 0xAD: return hidden
+        // The last one is the empty Braille cell.
+        case 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0x2800: return 0x20
+        case 0x2B9...0x2BC, 0x2018...0x201B, 0x2032: return UInt8(ascii: "'")
+        case 0xAB, 0xBB, 0x201C...0x201F: return UInt8(ascii: "\"")
+        case 0x2010...0x2015, 0x2212: return UInt8(ascii: "-")
+        case 0xFF01...0xFF5E: return UInt8(value - 0xFEE0)
+        // Letters of common scripts. Asking Unicode about each would take most of the time.
+        case 0xC0..<0x2B9, 0x3041..<0x3097, 0x30A1..<0x30FB, 0x3400..<0xD800: return letter
+        default:
+            let properties = scalar.properties
+            if properties.numericType == .decimal, let digit = properties.numericValue {
+                return UInt8(ascii: "0") + UInt8(digit)
+            }
+            switch properties.generalCategory {
+            case .control, .format, .unassigned, .privateUse, .surrogate: return hidden
+            case .nonspacingMark, .enclosingMark, .spacingMark:
+                // Variation selectors are marks as well.
+                return properties.isDefaultIgnorableCodePoint ? hidden : nil
+            default:
+                if properties.isDefaultIgnorableCodePoint { return hidden }
+                return properties.isAlphabetic ? letter : other
+            }
+        }
+    }
+}
+
+struct YapSensitiveScanner {
+    /// A run of characters between spaces, colons and equals signs, or one of those signs.
+    private struct Word {
+        var range: Range<Int>
+        /// Lowercased, without the punctuation around it. Empty when it is longer than any label.
+        var text: String
+        /// How many digits and letters are in it.
+        var digits = 0
+        var letters = 0
+        var isSign = false
+        var count: Int { digits + letters }
+    }
+
+    private let bytes: [UInt8]
+    private var found: YapSensitiveText = []
+
+    private init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+    static func scan(_ bytes: [UInt8]) -> YapSensitiveText {
+        var scanner = YapSensitiveScanner(bytes)
+        return scanner.run()
+    }
+
+    private mutating func run() -> YapSensitiveText {
+        let words = words()
+        lookAtChunks()
+        lookAtNames()
+        lookAtLabels(words)
+        lookAtNumbers(words)
+        lookAtSpokenAddresses(words)
+        return found
+    }
+
+    // MARK: Characters
+
+    private static func isDigit(_ byte: UInt8) -> Bool { byte >= 0x30 && byte <= 0x39 }
+    private static func isUpper(_ byte: UInt8) -> Bool { byte >= 0x41 && byte <= 0x5A }
+    private static func isLower(_ byte: UInt8) -> Bool { byte >= 0x61 && byte <= 0x7A }
+    private static func isLetter(_ byte: UInt8) -> Bool { isUpper(byte) || isLower(byte) || byte == YapPlainText.letter }
+    private static func isWordy(_ byte: UInt8) -> Bool { isDigit(byte) || isLetter(byte) }
+    private static func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x0A }
+    private static func isSign(_ byte: UInt8) -> Bool { byte == UInt8(ascii: ":") || byte == UInt8(ascii: "=") }
+
+    private func has(_ word: StaticString, at start: Int, in range: Range<Int>) -> Bool {
+        let count = word.utf8CodeUnitCount
+        guard start >= range.lowerBound, start + count <= range.upperBound else { return false }
+        for offset in 0..<count where bytes[start + offset] != word.utf8Start[offset] { return false }
+        return true
+    }
+
+    private func string(_ range: Range<Int>) -> String {
+        String(decoding: bytes[range], as: UTF8.self).lowercased()
+    }
+
+    private func words() -> [Word] {
+        var words: [Word] = [], index = 0
+        while index < bytes.count {
+            if Self.isSpace(bytes[index]) { index += 1; continue }
+            if Self.isSign(bytes[index]) {
+                words.append(Word(range: index..<(index + 1), text: ":", isSign: true))
+                index += 1
+                continue
+            }
+            var word = Word(range: index..<index, text: ""), first = -1, last = -1
+            while index < bytes.count, !Self.isSpace(bytes[index]), !Self.isSign(bytes[index]) {
+                let byte = bytes[index]
+                if Self.isWordy(byte) {
+                    if first < 0 { first = index }
+                    last = index
+                    if Self.isDigit(byte) { word.digits += 1 } else { word.letters += 1 }
+                }
+                index += 1
+            }
+            guard first >= 0 else { continue }
+            word.range = first..<(last + 1)
+            if word.range.count <= 40 { word.text = string(word.range) }
+            words.append(word)
+        }
+        return words
+    }
+
+    // MARK: Links, addresses and made-up passwords
+
+    /// What stands between two spaces.
+    private mutating func lookAtChunks() {
+        var start = 0
+        while start < bytes.count {
+            if Self.isSpace(bytes[start]) { start += 1; continue }
+            var end = start
+            while end < bytes.count, !Self.isSpace(bytes[end]) { end += 1 }
+            lookAt(chunk: start..<end)
+            start = end
+        }
+    }
+
+    private mutating func lookAt(chunk: Range<Int>) {
+        var colon = -1, at = -1, dotAfterAt = false, scheme = -1, passwordColon = false, slash = -1
+        for index in chunk {
+            switch bytes[index] {
+            case UInt8(ascii: ":"):
+                if scheme < 0, has("://", at: index, in: chunk) { scheme = index } else if colon < 0 { colon = index }
+            case UInt8(ascii: "@"):
+                if at < 0, index > chunk.lowerBound, Self.isWordy(bytes[index - 1]), index + 1 < chunk.upperBound,
+                   Self.isWordy(bytes[index + 1]) { at = index }
+                // "https://me:…@host"
+                if scheme >= 0, colon > scheme + 2, slash < 0 { passwordColon = true }
+            case UInt8(ascii: "/"):
+                if scheme < 0 || index > scheme + 2 { if slash < 0 { slash = index } }
+            case UInt8(ascii: "."):
+                if at >= 0 { dotAfterAt = true }
+            default: break
+            }
+        }
+        if passwordColon { found.insert(.credential) }
+        if at >= 0, dotAfterAt { found.insert(.emailAddress) }
+        if scheme >= 0 || isHost(chunk.lowerBound..<(slash < 0 ? chunk.upperBound : slash)) {
+            found.insert(.link)
+        } else if at < 0 || !dotAfterAt, mixesEverything(chunk) {
+            found.insert(.credential)
+        }
+    }
+
+    /// "example.com", "www.anything"
+    private func isHost(_ range: Range<Int>) -> Bool {
+        var end = range.upperBound, start = range.lowerBound
+        while end > start, !Self.isWordy(bytes[end - 1]) { end -= 1 }
+        while start < end, !Self.isWordy(bytes[start]) { start += 1 }
+        let host = start..<end
+        if host.count > 4, string(start..<(start + 4)) == "www." { return true }
+        var dot = end
+        while dot > start, end - dot < 8, bytes[dot - 1] != UInt8(ascii: ".") { dot -= 1 }
+        guard dot > start + 1, bytes[dot - 1] == UInt8(ascii: "."), Self.isWordy(bytes[dot - 2]) else { return false }
+        return Self.domains.contains(string(dot..<end))
+    }
+
+    private static let domains: Set<String> = [
+        "com", "org", "net", "io", "co", "dev", "app", "ai", "edu", "gov", "me", "in", "uk", "de", "fr", "eu", "us",
+        "ly", "gg", "xyz", "info", "biz", "sh", "so", "to", "tv", "cloud",
+    ]
+
+    /// Capitals, small letters, digits and symbols in one word: "P@ssw0rd".
+    private func mixesEverything(_ chunk: Range<Int>) -> Bool {
+        var start = chunk.lowerBound, end = chunk.upperBound
+        while start < end, !Self.isWordy(bytes[start]) { start += 1 }
+        while end > start, !Self.isWordy(bytes[end - 1]) { end -= 1 }
+        guard (6...128).contains(end - start) else { return false }
+        var upper = false, lower = false, digit = false, symbol = false
+        for index in start..<end {
+            let byte = bytes[index]
+            if Self.isUpper(byte) { upper = true } else if Self.isLower(byte) { lower = true }
+            else if Self.isDigit(byte) { digit = true }
+            else if Self.symbols.contains(byte) { symbol = true }
+        }
+        return upper && lower && digit && symbol
+    }
+
+    private static let symbols = Set("!@#$%^&*+?~".utf8)
+
+    // MARK: Keys and tokens
+
+    /// Every run of letters, digits, "_" and "-".
+    private mutating func lookAtNames() {
+        var start = 0
+        while start < bytes.count {
+            func isInName(_ byte: UInt8) -> Bool {
+                Self.isWordy(byte) || byte == UInt8(ascii: "_") || byte == UInt8(ascii: "-")
+            }
+            guard isInName(bytes[start]) else { start += 1; continue }
+            var end = start
+            while end < bytes.count, isInName(bytes[end]) { end += 1 }
+            if end - start >= 10, isKey(start..<end) || isOpaque(start..<end) { found.insert(.credential) }
+            start = end
+        }
+    }
+
+    private func isKey(_ name: Range<Int>) -> Bool {
+        if has("-----BEGIN", at: name.lowerBound, in: name) { return true }
+        for index in name where index == name.lowerBound || bytes[index - 1] == UInt8(ascii: "-") {
+            for (prefix, rest) in Self.prefixes where has(prefix, at: index, in: name) {
+                if name.upperBound - index - prefix.utf8CodeUnitCount >= rest { return true }
+            }
+        }
+        return false
+    }
+
+    /// How the keys of well-known services begin, and how much has to follow.
+    private static let prefixes: [(StaticString, Int)] = [
+        ("ghp_", 16), ("gho_", 16), ("ghu_", 16), ("ghs_", 16), ("ghr_", 16), ("github_pat_", 16), ("glpat-", 12),
+        ("npm_", 20), ("sk-", 16), ("sk_live_", 10), ("sk_test_", 10), ("rk_live_", 10), ("rk_test_", 10),
+        ("whsec_", 12), ("AKIA", 12), ("ASIA", 12), ("AIza", 20), ("xoxa-", 8), ("xoxb-", 8), ("xoxp-", 8),
+        ("xoxo-", 8), ("xoxr-", 8), ("xoxs-", 8), ("hf_", 20), ("dop_v1_", 16), ("eyJ", 12),
+    ]
+
+    /// A hash, or letters and digits in no order. "YapContinueFromMacChipEngine2" is neither.
+    private func isOpaque(_ name: Range<Int>) -> Bool {
+        guard name.count >= 20 else { return false }
+        var digits = 0, changes = 0, isHex = true, wasDigit: Bool?, upper = false, lower = false
+        for index in name {
+            let byte = bytes[index]
+            guard Self.isWordy(byte) else { continue }
+            let isDigit = Self.isDigit(byte)
+            if isDigit { digits += 1 }
+            if let wasDigit, wasDigit != isDigit { changes += 1 }
+            wasDigit = isDigit
+            upper = upper || Self.isUpper(byte)
+            lower = lower || Self.isLower(byte)
+            if !isDigit, !(0x61...0x66).contains(byte | 0x20) { isHex = false }
+        }
+        if isHex { return digits >= 3 }
+        // The passwords an iPhone makes up: "hubkiq-Pozsy5-tifxon".
+        if name.count == 20, digits > 0, upper, lower, bytes[name.lowerBound + 6] == UInt8(ascii: "-"),
+           bytes[name.lowerBound + 13] == UInt8(ascii: "-") { return true }
+        return digits >= 3 && changes >= 4
+    }
+
+    // MARK: Labels
+
+    static func isPasswordLabel(_ word: String) -> Bool {
+        guard word.utf8.count >= 3, word.utf8.count <= 40 else { return false }
+        if word == "pwd" || word.hasSuffix("_pwd") { return true }
+        return ["password", "passwords", "passwd", "passcode", "passphrase"].contains(where: word.hasSuffix)
+    }
+
+    static let secretLabels: Set<String> = ["secret", "pin", "otp", "cvv", "cvc", "ssn", "credentials"]
+
+    private static func isKeyLabel(_ word: String) -> Bool {
+        guard word.utf8.count >= 5, word.utf8.count <= 40 else { return false }
+        return ["token", "secret", "apikey", "api_key", "api-key", "_key", "credentials", "authorization", "cookie"]
+            .contains(where: word.hasSuffix)
+    }
+
+    /// How many words the label that starts here takes, and whether anything may be its value.
+    private static func label(_ words: [Word], _ index: Int) -> (count: Int, isPassword: Bool)? {
+        let word = words[index].text
+        if isPasswordLabel(word) { return (1, true) }
+        if index + 1 < words.count {
+            let next = words[index + 1].text
+            if word == "pass", ["word", "phrase", "code"].contains(next) { return (2, true) }
+            if ["seed", "recovery", "secret", "backup"].contains(word), ["phrase", "words", "code"].contains(next) { return (2, true) }
+            if ["api", "access", "secret", "private", "signing", "encryption", "license", "recovery"].contains(word),
+               next == "key" { return (2, false) }
+        }
+        return isKeyLabel(word) ? (1, false) : nil
+    }
+
+    private static let joints: Set<String> = [
+        ":", "is", "was", "are", "now", "still", "set", "to", "changed", "equals", "currently", "will", "be", "as",
+    ]
+    private static let fillers: Set<String> = ["for", "of", "on", "at", "in"]
+    /// What people say of a password when they do not say it.
+    private static let states: Set<String> = Set("""
+        required optional expired incorrect invalid missing updated hidden forgotten protected wrong correct not too
+        weak strong stored broken reset saved encrypted hashed fine ok okay ready managed unknown disabled enabled
+        removed deleted revoked redacted pending unchanged never always being case-sensitive safe secure private
+        rejected accepted empty null nil undefined string true false
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    private mutating func lookAtLabels(_ words: [Word]) {
+        for index in words.indices {
+            if words[index].text == "bearer", index + 1 < words.count {
+                let value = words[index + 1]
+                if value.range.count >= 16, value.digits > 0 { found.insert(.credential) }
+            }
+            guard let label = Self.label(words, index) else { continue }
+            if label.isPassword, Self.isSaidBefore(words, index, label.count) { found.insert(.credential) }
+            var next = index + label.count
+            guard next < words.count else { continue }
+            // "password hunter2"
+            if label.isPassword, words[next].digits > 0, words[next].count >= 4 { found.insert(.credential) }
+            // "the password for the guest wifi is …"
+            if Self.fillers.contains(words[next].text) {
+                let limit = min(words.count, next + 6)
+                while next < limit, !Self.isFirstJoint(words[next].text) { next += 1 }
+                guard next < limit else { continue }
+            }
+            var joints = 0, hasSign = false
+            while next < words.count, joints < 5, Self.joints.contains(words[next].text) {
+                hasSign = hasSign || words[next].isSign
+                joints += 1
+                next += 1
+            }
+            guard joints > 0, next < words.count else { continue }
+            let value = words[next]
+            if label.isPassword {
+                if !Self.states.contains(value.text) { found.insert(.credential) }
+            } else if value.range.count >= 6, value.digits > 0 || hasSign && value.range.count >= 8,
+                      !Self.states.contains(value.text) {
+                found.insert(.credential)
+            }
+        }
+    }
+
+    private static let owners: Set<String> = ["my", "the", "your", "our", "his", "her", "their", "its", "a"]
+    /// What stands before "is the password" and is not one.
+    private static let notValues: Set<String> = [
+        "what", "this", "that", "it", "here", "there", "where", "which", "who", "how", "when", "same", "well", "such", "far",
+        "long", "soon", "problem", "issue", "question", "thing", "bug", "and", "or", "but", "not",
+    ]
+    /// "The password field" is about a screen.
+    private static let screens: Set<String> = [
+        "field", "fields", "page", "screen", "reset", "form", "box", "prompt", "manager", "flow", "policy", "button",
+    ]
+
+    /// "Swordfish is the wifi password", "use swordfish as my password"
+    private static func isSaidBefore(_ words: [Word], _ index: Int, _ count: Int) -> Bool {
+        if index + count < words.count, screens.contains(words[index + count].text) { return false }
+        for joint in stride(from: index - 1, through: max(1, index - 5), by: -1)
+        where ["is", "was", "as", ":"].contains(words[joint].text) {
+            let isOwned = joint + 1 == index || owners.contains(words[joint + 1].text)
+            return isOwned && !words[joint - 1].isSign && !notValues.contains(words[joint - 1].text)
+        }
+        return false
+    }
+
+    private static func isFirstJoint(_ word: String) -> Bool { word == ":" || word == "is" || word == "was" }
+
+    // MARK: Numbers
+
+    private static let codeLabels: Set<String> = [
+        "otp", "otps", "totp", "2fa", "mfa", "pin", "code", "codes", "passcode", "verification", "verify",
+        "authenticator", "cvv", "cvc", "ssn",
+    ]
+    private static let spokenDigits: Set<String> = [
+        "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ]
+    /// How far a number may be from the word that says what it is.
+    private static let reach = 6
+
+    private mutating func lookAtNumbers(_ words: [Word]) {
+        // Written: "4111 1111 1111 1111", "(415) 555-1234".
+        var digits = 0, gap = 0
+        func size(_ count: Int) -> YapSensitiveText { count >= 13 ? .cardNumber : count >= 7 ? .phoneNumber : [] }
+        for byte in bytes {
+            if Self.isDigit(byte) {
+                digits += 1
+                gap = 0
+            } else {
+                gap += 1
+                if gap > 3 || Self.isLetter(byte) || !(Self.isSpace(byte) || "-.()+".utf8.contains(byte)) {
+                    found.formUnion(size(digits))
+                    digits = 0
+                }
+            }
+        }
+        found.formUnion(size(digits))
+
+        // Said: "four one five …". And the places where there may be a one-time code.
+        var labelBefore = -1_000
+        /// The first words of numbers that no label came before.
+        var waiting = -1_000
+        var run = 0
+        for index in words.indices {
+            let word = words[index]
+            if word.isSign { continue }
+            if Self.codeLabels.contains(word.text) {
+                labelBefore = index
+                if index - waiting <= Self.reach { found.insert(.oneTimeCode) }
+            }
+            let isSpoken = Self.spokenDigits.contains(word.text)
+            if isSpoken || word.digits > 0 && word.letters == 0 { run += isSpoken ? 1 : word.digits } else { run = 0 }
+            found.formUnion(size(run))
+            // "482910", "482 910", "G-482910", "A7X9K2" and "four eight two nine"; a CVV has three.
+            let isCode = (4...8).contains(run) || (4...8).contains(word.digits)
+                || word.digits >= 2 && word.letters > 0 && (5...8).contains(word.range.count)
+                || word.digits == 3 && labelBefore >= 0 && ["cvv", "cvc"].contains(words[labelBefore].text)
+            guard isCode else { continue }
+            if index - labelBefore <= Self.reach { found.insert(.oneTimeCode) }
+            waiting = index
+            // Nothing but a number.
+            if words.count <= 2, (4...8).contains(run) { found.insert(.oneTimeCode) }
+        }
+    }
+
+    /// "raj at example dot com"
+    private mutating func lookAtSpokenAddresses(_ words: [Word]) {
+        for index in words.indices.dropFirst().dropLast()
+        where words[index].text == "dot" && Self.domains.contains(words[index + 1].text) {
+            found.insert(.link)
+            if (max(0, index - 4)..<index).contains(where: { words[$0].text == "at" }) { found.insert(.emailAddress) }
+        }
+    }
+}
