@@ -419,6 +419,55 @@ final class YapHardwareCraftTests: XCTestCase {
         XCTAssertEqual(withoutList.newHeardTerms, ["ShazamKit"])
     }
 
+    /// The processor time `work` took on this thread, in seconds: a busy Mac does not add to
+    /// it, as it does to the time on the clock.
+    private func processorSeconds(_ work: () -> Void) -> Double {
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        work()
+        return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+    }
+
+    func testAHugeLineWithoutSpacesIsNotComparedByItsLetters() {
+        var result = YapWhiteboardDiff()
+        let (before, after) = (String(repeating: "a", count: 20_000), String(repeating: "a", count: 19_999) + "b")
+        XCTAssertLessThan(processorSeconds { result = diff([before], [after]) }, 3)
+        XCTAssertEqual(result, YapWhiteboardDiff(addedLines: [after], removedLines: [before]))
+    }
+
+    func testHugeLinesAreComparedByTheirWords() {
+        let words = (0..<4_000).map { "w\($0)" }
+        let (before, after) = (words.joined(separator: " "), words.reversed().joined(separator: " "))
+        XCTAssertGreaterThan(before.count, 20_000)
+        var result = YapWhiteboardDiff()
+        XCTAssertLessThan(processorSeconds { result = diff([before], [after]) }, 3)
+        XCTAssertEqual(result, YapWhiteboardDiff(modifiedPairs: [YapWhiteboardModification(before: before, after: after)]))
+        // A word counts as often as it is on both: one "go" of many is not a line in common.
+        let repeated = Array(repeating: "go", count: 200).joined(separator: " ")
+        let once = "go " + (0..<199).map { "x\($0)" }.joined(separator: " ")
+        XCTAssertEqual(diff([repeated], [once]).summary, "+1 addition, 1 removed")
+    }
+
+    func testAManyLinedBoardOfLongLinesIsBounded() {
+        // Each line is short enough to compare by its letters; all of them together are not.
+        let before = (0..<100).map { line in (0..<20).map { "line\(line)word\($0)" }.joined(separator: " ") }
+        let after = before.map { $0 + " changed" }.map { $0.replacingOccurrences(of: "word7 ", with: "word7 now ") }
+        var result = YapWhiteboardDiff()
+        XCTAssertLessThan(processorSeconds { result = diff(before, after) }, 5)
+        XCTAssertEqual(result.summary, "100 updated")
+        XCTAssertEqual(result.modifiedPairs.map(\.before), before)
+    }
+
+    func testTermsOfAHugeBoardAreBounded() {
+        let before = (0..<3_000).map { "Known\($0)x" }.joined(separator: " ")
+        let after = (0..<3_000).map { "Fresh\($0)y" }.joined(separator: " ")
+        var result = YapWhiteboardDiff()
+        XCTAssertLessThan(processorSeconds { result = diff([before], [after]) }, 5)
+        XCTAssertEqual(result.newHeardTerms.first, "Fresh0y")
+        XCTAssertLessThan(result.newHeardTerms.count, 3_000)
+        // A key or a hash is not a word.
+        XCTAssertEqual(diff([], ["Use K" + String(repeating: "8", count: 20_000)]).newHeardTerms, [])
+    }
+
     func testSnapsAreNumberedInTheOrderTheyWereTaken() throws {
         func snap(_ minute: Double, _ lines: [String]) -> YapWhiteboardSnap {
             YapWhiteboardSnap(capturedAt: base.addingTimeInterval(minute * 60), lines: lines)
@@ -460,13 +509,38 @@ final class YapHardwareCraftTests: XCTestCase {
     func testAFilenameIsNeverAPath() {
         let id = UUID()
         let directory = URL(fileURLWithPath: "/tmp/exports", isDirectory: true)
-        let good = YapCraftExportPolicy.filename(for: id, fileExtension: "mp4")
+        let good = YapCraftExportPolicy.filename(for: id, fileExtension: .mp4)
         XCTAssertEqual(
-            YapCraftExportPolicy.fileURL(filename: good, fileExtension: "mp4", in: directory)?.path,
+            YapCraftExportPolicy.fileURL(filename: good, fileExtension: .mp4, in: directory)?.path,
             "/tmp/exports/\(good)"
         )
         for bad in ["../\(good)", "/etc/passwd", "..", "", "a.mp4", "\(good).mp4", "../../../../../../../../../../../../etc/x.mp4"] {
-            XCTAssertNil(YapCraftExportPolicy.fileURL(filename: bad, fileExtension: "mp4", in: directory), bad)
+            XCTAssertNil(YapCraftExportPolicy.fileURL(filename: bad, fileExtension: .mp4, in: directory), bad)
+        }
+    }
+
+    func testAnExtensionIsNeverAPath() {
+        for bad in [
+            "mp4/../../evil", "../png", "mp4\0.txt", "mp4\0", "", ".", "..", ".mp4", "mp4.", "mp4/", "a\\b", " mp4",
+            "mp4 ", "mp4\n", "MP4", "mp４", "mp4\u{301}", "exe",
+        ] {
+            XCTAssertNil(YapCraftExportExtension(rawValue: bad), bad.debugDescription)
+        }
+        let id = UUID()
+        let directory = URL(fileURLWithPath: "/tmp/exports", isDirectory: true)
+        for kind in YapCraftExportExtension.allCases {
+            XCTAssertTrue((1...8).contains(kind.rawValue.utf8.count))
+            XCTAssertTrue(kind.rawValue.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) })
+            let good = YapCraftExportPolicy.filename(for: id, fileExtension: kind)
+            XCTAssertEqual(good, "\(id.uuidString.lowercased()).\(kind.rawValue)")
+            XCTAssertTrue(YapCraftExportPolicy.isValidFilename(good, fileExtension: kind))
+            for tail in ["/../../evil", "\0.txt", "\0", "/", ".png", " "] {
+                XCTAssertFalse(YapCraftExportPolicy.isValidFilename(good + tail, fileExtension: kind))
+                XCTAssertNil(YapCraftExportPolicy.fileURL(filename: good + tail, fileExtension: kind, in: directory))
+            }
+            for bad in ["\(id.uuidString).", id.uuidString, "\(id.uuidString).mp4/../../evil", "\(id.uuidString).exe"] {
+                XCTAssertNil(YapCraftExportPolicy.fileURL(filename: bad, fileExtension: kind, in: directory))
+            }
         }
     }
 
@@ -659,7 +733,7 @@ final class YapHardwareCraftTests: XCTestCase {
     func testAPostcardIsSavedToPhotosOnlyWhenItIsShared() throws {
         var card = try postcard()
         XCTAssertFalse(card.savedToPhotos)
-        XCTAssertTrue(YapCraftExportPolicy.isValidFilename(card.exportFilename, fileExtension: "mp4"))
+        XCTAssertTrue(YapCraftExportPolicy.isValidFilename(card.exportFilename, fileExtension: .mp4))
         let share = YapCraftShareAction(itemID: card.id)
         XCTAssertEqual(card.markSavedToPhotos(by: nil, privacyLockEnabled: false), .notShared)
         XCTAssertEqual(card.markSavedToPhotos(by: share, privacyLockEnabled: true), .privacyLock)

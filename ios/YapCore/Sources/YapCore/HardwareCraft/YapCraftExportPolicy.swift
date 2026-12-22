@@ -15,6 +15,12 @@ public struct YapCraftShareAction: Equatable, Sendable {
     }
 }
 
+/// Every kind of file a snap or a postcard is exported as. An extension is one of these and
+/// never a string from elsewhere: "mp4/../../evil" is not an extension, it is a path.
+public enum YapCraftExportExtension: String, Equatable, Sendable, CaseIterable {
+    case mp4, jpg, png
+}
+
 public enum YapCraftExportPolicy {
     /// Why something is not copied to Photos.
     public enum Refusal: String, Equatable, Sendable, CaseIterable {
@@ -36,20 +42,20 @@ public enum YapCraftExportPolicy {
         return nil
     }
 
-    public static func filename(for id: UUID, fileExtension: String) -> String {
-        "\(id.uuidString.lowercased()).\(fileExtension)"
+    public static func filename(for id: UUID, fileExtension: YapCraftExportExtension) -> String {
+        "\(id.uuidString.lowercased()).\(fileExtension.rawValue)"
     }
 
     /// A UUID and the extension, nothing else: no slash, no dot-dot, no second extension.
-    public static func isValidFilename(_ filename: String, fileExtension: String) -> Bool {
-        let suffix = ".\(fileExtension)"
+    public static func isValidFilename(_ filename: String, fileExtension: YapCraftExportExtension) -> Bool {
+        let suffix = ".\(fileExtension.rawValue)"
         guard filename.hasSuffix(suffix), filename.utf8.count == 36 + suffix.utf8.count else { return false }
         return UUID(uuidString: String(filename.dropLast(suffix.count))) != nil
     }
 
     /// Where `filename` is inside `directory`. `nil` for anything that is not a valid
     /// filename: it never becomes part of a path.
-    public static func fileURL(filename: String, fileExtension: String, in directory: URL) -> URL? {
+    public static func fileURL(filename: String, fileExtension: YapCraftExportExtension, in directory: URL) -> URL? {
         guard isValidFilename(filename, fileExtension: fileExtension) else { return nil }
         return directory.appendingPathComponent(filename, isDirectory: false)
     }

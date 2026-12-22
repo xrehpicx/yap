@@ -62,6 +62,20 @@ public enum YapWhiteboardDiffEngine {
     /// With more unmatched pairs than this to compare, none are: a page of dense text is
     /// not a whiteboard, and its lines are reported as added and removed.
     static let pairLimit = 20_000
+    /// Comparing letters takes the product of two lengths. A line with a longer key than
+    /// this, in bytes, is compared by its words only.
+    static let spellingLimit = 256
+    /// The same for a whole board: with more letters against letters than this, every line
+    /// is compared by its words only. About 2,800 changed letters on each photo.
+    static let spellingWorkLimit = 8_000_000
+    /// With more words to look up than this, lines are not paired, as with `pairLimit`.
+    static let wordWorkLimit = 500_000
+    /// Anything longer, in bytes, is not a word anyone says.
+    static let termLimit = 64
+    /// How many letters against letters are spent on telling a new term from a known one
+    /// misread. After that no more are taken: Heard is better without a term than with a
+    /// misread one.
+    static let termWorkLimit = 4_000_000
 
     /// - Parameters:
     ///   - earlierLines: what was on the board before `beforeLines`, in older photos. A term
@@ -182,14 +196,38 @@ public enum YapWhiteboardDiffEngine {
 
     // MARK: Changed Lines
 
+    /// A line that is on one board only, made ready once to be compared with many others.
+    private struct Unmatched {
+        var index: Int
+        var words: [String]
+        var counts: [String: Int]
+        /// Empty when the line is too long to be compared letter by letter.
+        var spelling: [UInt8]
+
+        init(_ line: Line, index: Int) {
+            self.index = index
+            words = line.words
+            counts = line.words.reduce(into: [:]) { $0[$1, default: 0] += 1 }
+            spelling = line.key.utf8.count <= spellingLimit ? Array(line.key.utf8) : []
+        }
+    }
+
     /// Which earlier line each fresh one was, by index: the most alike first.
     private static func modifiedPairs(before: [Line], gone: [Int], after: [Line], fresh: [Int]) -> [Int: Int] {
         guard gone.count * fresh.count <= pairLimit else { return [:] }
+        let goneWords = gone.reduce(0) { $0 + before[$1].words.count }
+        let freshWords = fresh.reduce(0) { $0 + after[$1].words.count }
+        guard gone.count * freshWords + fresh.count * goneWords <= wordWorkLimit else { return [:] }
+
+        let old = gone.map { Unmatched(before[$0], index: $0) }
+        let new = fresh.map { Unmatched(after[$0], index: $0) }
+        let spellingWork = old.reduce(0) { $0 + $1.spelling.count } * new.reduce(0) { $0 + $1.spelling.count }
+        let comparesSpelling = spellingWork <= spellingWorkLimit
         var candidates: [(score: Double, before: Int, after: Int)] = []
-        for old in gone {
-            for new in fresh {
-                let score = similarity(before[old], after[new])
-                if score >= modifiedSimilarity { candidates.append((score, old, new)) }
+        for a in old {
+            for b in new {
+                let score = similarity(a, b, comparesSpelling: comparesSpelling)
+                if score >= modifiedSimilarity { candidates.append((score, a.index, b.index)) }
             }
         }
         candidates.sort { a, b in
@@ -208,20 +246,18 @@ public enum YapWhiteboardDiffEngine {
         return pairs
     }
 
-    private static func similarity(_ a: Line, _ b: Line) -> Double {
-        let spelling = YapLexicon.similarity(Array(a.key.utf8), Array(b.key.utf8))
-        let (short, long) = a.words.count <= b.words.count ? (a.words, b.words) : (b.words, a.words)
-        // "Launch plan" that became "Launch plan: beta on Friday, press on Monday".
-        if short.count >= 2, long.starts(with: short) { return max(spelling, 0.75) }
-        var left = long
-        var shared = 0
-        for word in short {
-            if let index = left.firstIndex(of: word) {
-                left.remove(at: index)
-                shared += 1
-            }
+    /// By the letters, for lines short enough, or by the words they share in any order:
+    /// whichever finds them more alike.
+    private static func similarity(_ a: Unmatched, _ b: Unmatched, comparesSpelling: Bool) -> Double {
+        var spelling = 0.0
+        if comparesSpelling, !a.spelling.isEmpty, !b.spelling.isEmpty {
+            spelling = YapLexicon.similarity(a.spelling, b.spelling)
         }
-        return max(spelling, 2 * Double(shared) / Double(short.count + long.count))
+        let (short, long) = a.words.count <= b.words.count ? (a, b) : (b, a)
+        // "Launch plan" that became "Launch plan: beta on Friday, press on Monday".
+        if short.words.count >= 2, long.words.starts(with: short.words) { return max(spelling, 0.75) }
+        let shared = short.counts.reduce(0) { $0 + min($1.value, long.counts[$1.key] ?? 0) }
+        return max(spelling, 2 * Double(shared) / Double(short.words.count + long.words.count))
     }
 
     // MARK: Heard
@@ -233,7 +269,9 @@ public enum YapWhiteboardDiffEngine {
         isEveryday: ((String) -> Bool)?
     ) -> [String] {
         let known = Set(knownFrom.flatMap(candidates).map { $0.lowercased() })
-        let knownSpellings = known.filter { $0.count >= 5 }
+        let knownSpellings = known.filter { $0.count >= 5 }.map(Spelling.init)
+        let knownLength = knownSpellings.reduce(0) { $0 + $1.bytes.count }
+        var work = 0
         var seen = Set<String>()
         var terms: [String] = []
         for line in lines {
@@ -249,18 +287,32 @@ public enum YapWhiteboardDiffEngine {
                 guard isTerm(word, isShouted: isShouted, isNamed: isNamed, isEveryday: isEveryday) else { continue }
                 let key = word.lowercased()
                 guard !known.contains(key), !seen.contains(key) else { continue }
-                if key.count >= 5, knownSpellings.contains(where: { isMisreading(key, of: $0) }) { continue }
                 seen.insert(key)
+                if key.count >= 5 {
+                    let spelling = Spelling(key)
+                    work += knownLength * spelling.bytes.count
+                    guard work <= termWorkLimit else { return terms }
+                    if knownSpellings.contains(where: spelling.isMisreading) { continue }
+                }
                 terms.append(word)
             }
         }
         return terms
     }
 
-    /// "Kubemetes" is "Kubernetes" misread, and not a new term. "GPT-5" is not "GPT-4".
-    private static func isMisreading(_ word: String, of known: String) -> Bool {
-        word.filter(\.isNumber) == known.filter(\.isNumber)
-            && YapLexicon.similarity(Array(word.utf8), Array(known.utf8)) >= 0.8
+    private struct Spelling {
+        var bytes: [UInt8]
+        var digits: String
+
+        init(_ word: String) {
+            bytes = Array(word.utf8)
+            digits = word.filter(\.isNumber)
+        }
+
+        /// "Kubemetes" is "Kubernetes" misread, and not a new term. "GPT-5" is not "GPT-4".
+        func isMisreading(of known: Spelling) -> Bool {
+            digits == known.digits && YapLexicon.similarity(bytes, known.bytes) >= 0.8
+        }
     }
 
     /// The words of a line, as written. Addresses and links are left out: they are not
@@ -274,7 +326,7 @@ public enum YapWhiteboardDiffEngine {
                 while let first = word.first, !first.isLetter, !first.isNumber { word.removeFirst() }
                 while let last = word.last, !last.isLetter, !last.isNumber, last != "+", last != "#" { word.removeLast() }
                 for ending in ["'s", "’s"] where word.hasSuffix(ending) { word.removeLast(2) }
-                return word.isEmpty ? nil : String(word)
+                return word.isEmpty || word.utf8.count > termLimit ? nil : String(word)
             }
     }
 

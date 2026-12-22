@@ -204,7 +204,7 @@ public struct YapAudioPostcardSpec: Identifiable, Codable, Equatable, Sendable {
         case sourceTooShort = "source_too_short"
     }
 
-    public static let fileExtension = "mp4"
+    public static let fileExtension = YapCraftExportExtension.mp4
 
     public let id: UUID
     /// The moment it is from: `YapAmbientEpisode.id`, or a meeting's id in the library.
