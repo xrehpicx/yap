@@ -21,6 +21,11 @@ public struct YapShareHapticTick: Equatable, Sendable {
         case .transport: return YapShareHapticTick(weight: .medium, intensity: 0.9)
         case .frostTap: return YapShareHapticTick(weight: .light, intensity: 0.6)
         case .feltHalo: return YapShareHapticTick(weight: .soft, intensity: 0.6)
+        case .ceramic: return YapShareHapticTick(weight: .rigid, intensity: 0.75)
+        case .brass: return YapShareHapticTick(weight: .rigid, intensity: 0.85)
+        case .ribbon: return YapShareHapticTick(weight: .soft, intensity: 0.7)
+        case .typewriter: return YapShareHapticTick(weight: .rigid, intensity: 0.9)
+        case .marimba: return YapShareHapticTick(weight: .medium, intensity: 0.65)
         }
     }
 }

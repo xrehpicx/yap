@@ -7144,41 +7144,20 @@ private struct SettingsView: View {
     private var soundsSection: some View {
         Section("Sounds") {
             Toggle("Play sounds", isOn: binding(\.sounds))
-            if store.config.sounds {
-                Picker("Sound pack", selection: soundPackBinding) {
-                    ForEach(SoundPack.allCases, id: \.self) { pack in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(pack.name)
-                            Text(pack.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 2)
-                        .tag(pack)
-                    }
-                }
-                .pickerStyle(.radioGroup)
-                LabeledContent("Preview") {
-                    HStack(spacing: 6) {
-                        ForEach(SoundCue.allCases, id: \.self) { cue in
-                            Button(cue.name) {
-                                SoundPlayer.shared.play(cue, in: soundPackBinding.wrappedValue)
-                            }
-                            .buttonStyle(MatteButtonStyle())
-                        }
-                    }
-                }
-            }
+            MacSoundPackStudioView(
+                selectedPack: soundPackBinding,
+                soundsEnabled: store.config.sounds
+            )
         }
     }
 
-    /// Choosing a pack saves it and plays its press.
+    /// Choosing a pack saves it. Audition playback is coordinated by `MacSoundPackStudioView`
+    /// so rapid clicks cancel any prior preview sequence cleanly.
     private var soundPackBinding: Binding<SoundPack> {
         Binding(
             get: { SoundPack.named(store.config.soundPack) },
             set: { pack in
                 store.updateConfig { $0.soundPack = pack.rawValue }
-                SoundPlayer.shared.play(.press, in: pack)
             }
         )
     }

@@ -14,10 +14,21 @@ final class SoundPlayer: @unchecked Sendable {
     private var sounds: [SoundCue: NSSound] = [:]
 
     func play(_ cue: SoundCue, in pack: SoundPack) {
+        stop()
         guard let sound = sound(cue, in: pack) else { return }
         // An NSSound that is still playing ignores play(), so a quick second take restarts it.
         sound.stop()
         sound.play()
+    }
+
+    /// Stops any currently playing cue so rapid preview clicks never overlap.
+    func stop() {
+        lock.lock()
+        let active = Array(sounds.values)
+        lock.unlock()
+        for sound in active {
+            sound.stop()
+        }
     }
 
     func sound(_ cue: SoundCue, in pack: SoundPack) -> NSSound? {
@@ -53,6 +64,11 @@ enum SoundSynth {
         case transport
         case frostTap = "frost-tap"
         case feltHalo = "felt-halo"
+        case ceramic
+        case brass
+        case ribbon
+        case typewriter
+        case marimba
 
         /// The pack saved under `id`, or Classic for one this build does not have.
         static func named(_ id: String) -> Pack { Pack(rawValue: id) ?? .classic }
@@ -66,6 +82,11 @@ enum SoundSynth {
             case .transport: return "Transport"
             case .frostTap: return "Frost Tap"
             case .feltHalo: return "Felt Halo"
+            case .ceramic: return "Ceramic"
+            case .brass: return "Brass"
+            case .ribbon: return "Ribbon"
+            case .typewriter: return "Typewriter"
+            case .marimba: return "Marimba"
             }
         }
 
@@ -78,6 +99,62 @@ enum SoundSynth {
             case .transport: return "Studio tape machine"
             case .frostTap: return "Light tap on frosted glass"
             case .feltHalo: return "Soft felt hammer"
+            case .ceramic: return "Glazed porcelain tap"
+            case .brass: return "Machined horology tick"
+            case .ribbon: return "Warm analog synth chirp"
+            case .typewriter: return "Crisp Olympia keybar"
+            case .marimba: return "Rosewood harmonic chime"
+            }
+        }
+
+        var character: String {
+            switch self {
+            case .classic: return "Tactile"
+            case .shutter: return "Mechanical"
+            case .walnut: return "Wood"
+            case .detent: return "Precision"
+            case .transport: return "Studio"
+            case .frostTap: return "Glass"
+            case .feltHalo: return "Warm"
+            case .ceramic: return "Crisp"
+            case .brass: return "Horology"
+            case .ribbon: return "Analog"
+            case .typewriter: return "Keybar"
+            case .marimba: return "Harmonic"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .classic: return "keyboard"
+            case .shutter: return "camera.aperture"
+            case .walnut: return "leaf.fill"
+            case .detent: return "dial.medium.fill"
+            case .transport: return "recordingtape"
+            case .frostTap: return "snowflake"
+            case .feltHalo: return "pianokeys"
+            case .ceramic: return "circle.inset.filled"
+            case .brass: return "metronome.fill"
+            case .ribbon: return "waveform.path"
+            case .typewriter: return "hammer.fill"
+            case .marimba: return "tuningfork"
+            }
+        }
+
+        var accentHex: UInt32 {
+            switch self {
+            case .classic: return 0xFF5A1F
+            case .shutter: return 0xD97706
+            case .walnut: return 0xA16236
+            case .detent: return 0x64748B
+            case .transport: return 0x4F46E5
+            case .frostTap: return 0x0EA5E9
+            case .feltHalo: return 0xB45309
+            case .ceramic: return 0x0D9488
+            case .brass: return 0xCA8A04
+            case .ribbon: return 0xE11D48
+            case .typewriter: return 0x475569
+            case .marimba: return 0x16A34A
             }
         }
     }
@@ -99,31 +176,92 @@ enum SoundSynth {
         }
     }
 
-    /// 44.1 kHz mono samples in -1...1, as loud as the same cue in Classic.
+    /// 44.1 kHz mono samples in -0.95...0.95, consistently mastered across every pack.
     static func samples(_ pack: Pack, _ cue: Cue) -> [Float] {
         let raw = untrimmed(pack, cue)
         let trim = trimDecibels(pack, cue)
-        // Classic is the reference, and is never touched.
-        guard trim != 0 else { return raw }
+        guard trim != 0 else { return softLimit(raw) }
         let gain = pow(10, trim / 20)
-        return raw.map { Float(Double($0) * gain) }
+        return softLimit(raw.map { Float(Double($0) * gain) })
     }
 
-    static func wav(_ pack: Pack, _ cue: Cue) -> Data { wav(samples(pack, cue)) }
+    /// Downsampled `0...1` amplitude envelope bars for visual waveform previews.
+    static func waveformBars(_ pack: Pack, _ cue: Cue, count: Int = 28) -> [Float] {
+        let barCount = max(4, count)
+        let pcm = samples(pack, cue)
+        guard !pcm.isEmpty else { return [Float](repeating: 0.1, count: barCount) }
+        let strideSize = max(1, pcm.count / barCount)
+        var bars = [Float](repeating: 0, count: barCount)
+        var maxEnergy: Float = 0.0001
+        for i in 0..<barCount {
+            let start = min(pcm.count - 1, i * strideSize)
+            let end = i == barCount - 1 ? pcm.count : min(pcm.count, start + strideSize)
+            var peak: Float = 0
+            var sumSq: Float = 0
+            let length = max(1, end - start)
+            for idx in start..<end {
+                let v = abs(pcm[idx])
+                if v > peak { peak = v }
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Float(length))
+            // Blend peak and RMS so transient clicks and warm tails both read clearly.
+            let combined = peak * 0.62 + rms * 0.38
+            bars[i] = combined
+            if combined > maxEnergy { maxEnergy = combined }
+        }
+        return bars.map { bar in
+            let normalized = min(1, max(0, bar / maxEnergy))
+            // Gentle perceptual curve so quiet tails stay legible without losing transient contrast.
+            return pow(normalized, 0.72)
+        }
+    }
 
-    /// What brings each cue to the loudness of the same cue in Classic, so that changing packs
-    /// never changes the volume. Measured as A-weighted energy over the whole cue: the ear adds up
-    /// sounds this short, so of two at the same level the longer one is louder.
+    static func wav(_ pack: Pack, _ cue: Cue, leadInMilliseconds: Double = 0) -> Data {
+        let cueSamples = samples(pack, cue)
+        guard leadInMilliseconds > 0 else { return wav(cueSamples) }
+        let leadCount = max(0, Int((sampleRate * leadInMilliseconds / 1_000).rounded()))
+        guard leadCount > 0 else { return wav(cueSamples) }
+        return wav([Float](repeating: 0, count: leadCount) + cueSamples)
+    }
+
+    /// Gentle safety ceiling keeping all samples strictly within [-0.94, 0.94] without hard clipping.
+    private static func softLimit(_ samples: [Float]) -> [Float] {
+        let ceiling = 0.94
+        let knee = 0.84
+        var peak = 0.0
+        for s in samples {
+            let a = abs(Double(s))
+            if a > peak { peak = a }
+        }
+        guard peak > knee else { return samples }
+        let span = ceiling - knee
+        return samples.map { sample in
+            let v = Double(sample)
+            let a = abs(v)
+            guard a > knee else { return sample }
+            let shaped = knee + span * tanh((a - knee) / span)
+            return Float(v >= 0 ? shaped : -shaped)
+        }
+    }
+
+    /// Calibrated loudness trims (dB) so every pack sits at clear, balanced perceptual loudness
+    /// across real iPhone and MacBook speakers without burying subtle cues.
     static func trimDecibels(_ pack: Pack, _ cue: Cue) -> Double {
         let trims: (press: Double, release: Double, latch: Double)
         switch pack {
-        case .classic: trims = (0, 0, 0)
-        case .shutter: trims = (-5.9, -7.2, -8.8)
-        case .walnut: trims = (-7.8, -7.2, -10.8)
-        case .detent: trims = (-4.1, -3.2, -6.7)
-        case .transport: trims = (-3.5, -3.1, -8.0)
-        case .frostTap: trims = (-11.5, -13.9, -14.9)
-        case .feltHalo: trims = (-8.1, -8.1, -13.5)
+        case .classic: trims = (0.0, 0.0, 0.0)
+        case .shutter: trims = (-1.2, -2.0, -1.3)
+        case .walnut: trims = (-2.2, -2.1, -3.3)
+        case .detent: trims = (-0.6, 0.1, 0.4)
+        case .transport: trims = (-0.5, 0.2, -1.6)
+        case .frostTap: trims = (-4.3, -6.8, -5.8)
+        case .feltHalo: trims = (-5.5, -4.7, -8.0)
+        case .ceramic: trims = (-6.7, -6.9, -5.5)
+        case .brass: trims = (-4.5, -4.2, -4.0)
+        case .ribbon: trims = (-7.5, -7.5, -8.9)
+        case .typewriter: trims = (0.0, 0.9, -3.4)
+        case .marimba: trims = (-5.3, -4.5, -7.7)
         }
         switch cue {
         case .press: return trims.press
@@ -155,6 +293,21 @@ enum SoundSynth {
         case (.feltHalo, .press): return FeltHalo.press()
         case (.feltHalo, .release): return FeltHalo.release()
         case (.feltHalo, .latch): return FeltHalo.latch()
+        case (.ceramic, .press): return Ceramic.press()
+        case (.ceramic, .release): return Ceramic.release()
+        case (.ceramic, .latch): return Ceramic.latch()
+        case (.brass, .press): return Brass.press()
+        case (.brass, .release): return Brass.release()
+        case (.brass, .latch): return Brass.latch()
+        case (.ribbon, .press): return Ribbon.press()
+        case (.ribbon, .release): return Ribbon.release()
+        case (.ribbon, .latch): return Ribbon.latch()
+        case (.typewriter, .press): return Typewriter.press()
+        case (.typewriter, .release): return Typewriter.release()
+        case (.typewriter, .latch): return Typewriter.latch()
+        case (.marimba, .press): return Marimba.press()
+        case (.marimba, .release): return Marimba.release()
+        case (.marimba, .latch): return Marimba.latch()
         }
     }
 
@@ -188,190 +341,189 @@ enum SoundSynth {
 // MARK: - The packs
 
 extension SoundSynth {
-    /// A mechanical key switch: a short click as the key goes down, a softer and lower one as it
-    /// comes back up, and a brighter one, like a latch catching, for hands-free.
+    /// A sculpted mechanical key switch: crisp leaf-spring snap + PBT housing cavity + bottom-out
+    /// thock on Press, lighter top-out return on Release, and a crisp double-stage catch on Latch.
     enum Classic {
-        /// Long enough for the body of the click to die away.
-        static let duration = 0.045
+        static func press() -> [Float] {
+            var s = Hardware(milliseconds: 58)
+            s.scrape(at: 0, gain: 0.72, decay: 0.85, centre: 3_750, seed: 0xC1A5_0001)
+            s.ring(at: 0, gain: 1.0, rise: 0.14, modes: [
+                Mode(268, 0.88, decay: 12.5, glide: 0.22),
+                Mode(560, 0.56, decay: 8.5),
+                Mode(1_480, 0.42, decay: 4.5),
+                Mode(2_580, 0.52, decay: 3.4),
+                Mode(4_120, 0.24, decay: 2.0),
+            ])
+            // Subtle bottom-out rebound against the plate 5.5 ms later.
+            s.scrape(at: 5.5, gain: 0.18, decay: 0.65, centre: 2_600, seed: 0xC1A5_0002)
+            s.ring(at: 5.5, gain: 0.28, rise: 0.18, modes: [
+                Mode(340, 0.52, decay: 7.5),
+                Mode(1_920, 0.36, decay: 2.8),
+            ])
+            return s.rendered(peak: 0.82, drive: 1.75)
+        }
 
-        static func press() -> [Float] { samples(tone: 2_600, body: 190, level: 0.55) }
+        static func release() -> [Float] {
+            var s = Hardware(milliseconds: 54)
+            s.scrape(at: 0, gain: 0.40, decay: 1.0, centre: 2_350, seed: 0xC1A5_0003)
+            s.ring(at: 0, gain: 1.0, rise: 0.26, modes: [
+                Mode(208, 0.82, decay: 12.0, glide: 0.14),
+                Mode(450, 0.54, decay: 7.5),
+                Mode(1_180, 0.36, decay: 4.2),
+                Mode(1_840, 0.30, decay: 3.0),
+            ])
+            return s.rendered(peak: 0.58, drive: 1.45)
+        }
 
-        static func release() -> [Float] { samples(tone: 1_900, body: 150, level: 0.35) }
-
-        /// One click, higher than the press click, so a double tap is heard as two different clicks.
-        static func latch() -> [Float] { samples(tone: 3_400, body: 250, level: 0.45) }
-
-        /// Three parts, each dying away fast: a burst of high-passed noise for the tick of plastic on
-        /// plastic, a short ring at `tone` for the switch, and a low `body` thump for the key bottoming out.
-        static func samples(tone: Double, body: Double, level: Double) -> [Float] {
-            let count = Int(sampleRate * duration)
-            var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
-            var previousNoise = 0.0
-            var raw = [Double](repeating: 0, count: count)
-            for n in 0..<count {
-                let t = Double(n) / sampleRate
-                seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-                let white = Double(seed >> 11) / Double(UInt64(1) << 53) * 2 - 1
-                // The difference of successive samples keeps only the bright part of the noise.
-                let noise = white - previousNoise
-                previousNoise = white
-                let attack = 1 - exp(-t / 0.0004)
-                let tick = 0.5 * noise * exp(-t / 0.0010)
-                let ring = 0.45 * sin(2 * .pi * tone * t) * exp(-t / 0.0035) * attack
-                let thump = 0.5 * sin(2 * .pi * body * t) * exp(-t / 0.009) * attack
-                raw[n] = tick + ring + thump
-            }
-            let peak = raw.map(abs).max() ?? 1
-            let fade = Int(sampleRate * 0.005)
-            return raw.enumerated().map { n, value in
-                let tail = n >= count - fade ? Double(count - n) / Double(fade) : 1
-                return Float(value / peak * level * tail)
-            }
+        static func latch() -> [Float] {
+            var s = Hardware(milliseconds: 112)
+            // First decisive switch click.
+            s.scrape(at: 0, gain: 0.54, decay: 0.80, centre: 3_650, seed: 0xC1A5_0004)
+            s.ring(at: 0, gain: 0.84, rise: 0.14, modes: [
+                Mode(276, 0.78, decay: 10.0, glide: 0.20),
+                Mode(590, 0.48, decay: 7.0),
+                Mode(2_560, 0.48, decay: 3.2),
+            ])
+            // Second brighter lock-in catch 46 ms later.
+            s.scrape(at: 46, gain: 0.70, decay: 0.75, centre: 5_150, seed: 0xC1A5_0005)
+            s.ring(at: 46, gain: 1.0, rise: 0.12, modes: [
+                Mode(348, 0.72, decay: 11.5, glide: 0.18),
+                Mode(780, 0.52, decay: 7.8),
+                Mode(3_380, 0.54, decay: 4.4),
+                Mode(5_080, 0.24, decay: 2.4),
+            ])
+            return s.rendered(peak: 0.80, drive: 1.70)
         }
     }
 
-    /// The leaf shutter of a small film camera. Pressing fires it: the blades trip, the clockwork
-    /// runs for an instant and the blades shut again, too close together to hear as two sounds.
-    /// Releasing is the button coming back up against its spring. The latch is the shutter being
-    /// cocked: one click, then a smaller, brighter one as the catch drops in.
+    /// The leaf shutter of a precision film camera. Pressing trips the steel blades, runs a tiny
+    /// clockwork escapement, and shuts cleanly. Releasing lets the shutter button settle against
+    /// its damped spring. Latching cocks the advance lever with a crisp two-step metallic catch.
     enum Shutter {
         static func press() -> [Float] {
             var noise = Struck.Noise(seed: 0x5348_5554_0001)
-            var buffer = Struck.silence(seconds: 0.056)
-            // The blades trip: a bright tick, two thin steel rings, and the camera body in the hand.
+            var buffer = Struck.silence(seconds: 0.068)
             Struck.add(
                 .init(
-                    at: 0, gain: 1, attack: 0.00012,
+                    at: 0, gain: 1.0, attack: 0.00012,
                     partials: [
-                        .init(frequency: 3_150, amplitude: 0.40, decay: 0.0032),
-                        .init(frequency: 4_720, amplitude: 0.20, decay: 0.0020),
-                        .init(frequency: 1_240, amplitude: 0.34, decay: 0.0050),
-                        .init(frequency: 310, amplitude: 0.72, decay: 0.0120),
+                        .init(frequency: 3_220, amplitude: 0.44, decay: 0.0038),
+                        .init(frequency: 4_860, amplitude: 0.24, decay: 0.0024),
+                        .init(frequency: 1_320, amplitude: 0.42, decay: 0.0062),
+                        .init(frequency: 345, amplitude: 0.82, decay: 0.0135),
                     ],
-                    contact: .init(amplitude: 0.70, decay: 0.0009, centre: 4_200, sharpness: 0.7)),
+                    contact: .init(amplitude: 0.78, decay: 0.00095, centre: 4_350, sharpness: 0.75)),
                 to: &buffer, noise: &noise)
-            // The clockwork that times the exposure, running for a hundredth of a second.
+            // Tiny clockwork escapement whirr during exposure.
             Struck.add(
                 .init(
-                    at: 0.0008, gain: 1, attack: 0,
+                    at: 0.0010, gain: 1.0, attack: 0,
                     partials: [],
-                    contact: .init(amplitude: 0.13, decay: 0.0042, centre: 5_600, sharpness: 1.4)),
+                    contact: .init(amplitude: 0.16, decay: 0.0046, centre: 5_500, sharpness: 1.35)),
                 to: &buffer, noise: &noise)
-            // The blades shut, softer and a little lower than they opened.
+            // Blades close cleanly 12.5 ms later.
             Struck.add(
                 .init(
-                    at: 0.0115, gain: 0.46, attack: 0.00015,
+                    at: 0.0125, gain: 0.54, attack: 0.00014,
                     partials: [
-                        .init(frequency: 2_650, amplitude: 0.40, decay: 0.0026),
-                        .init(frequency: 880, amplitude: 0.30, decay: 0.0045),
+                        .init(frequency: 2_620, amplitude: 0.42, decay: 0.0030),
+                        .init(frequency: 960, amplitude: 0.36, decay: 0.0055),
+                        .init(frequency: 280, amplitude: 0.48, decay: 0.0095),
                     ],
-                    contact: .init(amplitude: 0.60, decay: 0.0010, centre: 3_300, sharpness: 0.8)),
+                    contact: .init(amplitude: 0.64, decay: 0.0010, centre: 3_350, sharpness: 0.80)),
                 to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.585, warmth: 1.9)
+            return Struck.master(buffer, level: 0.82, warmth: 2.0)
         }
 
         static func release() -> [Float] {
             var noise = Struck.Noise(seed: 0x5348_5554_0002)
-            var buffer = Struck.silence(seconds: 0.060)
-            // The button coming back up: the same parts, duller and lower, with more body than tick.
+            var buffer = Struck.silence(seconds: 0.062)
             Struck.add(
                 .init(
-                    at: 0, gain: 1, attack: 0.00030,
+                    at: 0, gain: 1.0, attack: 0.00028,
                     partials: [
-                        .init(frequency: 1_850, amplitude: 0.24, decay: 0.0034),
-                        .init(frequency: 760, amplitude: 0.40, decay: 0.0060),
-                        .init(frequency: 235, amplitude: 0.52, decay: 0.0115),
+                        .init(frequency: 1_780, amplitude: 0.28, decay: 0.0038),
+                        .init(frequency: 740, amplitude: 0.48, decay: 0.0068),
+                        .init(frequency: 255, amplitude: 0.64, decay: 0.0125),
                     ],
-                    contact: .init(amplitude: 0.42, decay: 0.0015, centre: 1_700, sharpness: 0.7)),
+                    contact: .init(amplitude: 0.46, decay: 0.0014, centre: 1_850, sharpness: 0.72)),
                 to: &buffer, noise: &noise)
-            // The return spring settling.
             Struck.add(
                 .init(
-                    at: 0.0070, gain: 0.22, attack: 0.00020,
-                    partials: [.init(frequency: 1_400, amplitude: 0.40, decay: 0.0030)],
-                    contact: .init(amplitude: 0.50, decay: 0.0012, centre: 2_400, sharpness: 0.9)),
+                    at: 0.0080, gain: 0.28, attack: 0.00020,
+                    partials: [.init(frequency: 1_360, amplitude: 0.42, decay: 0.0036)],
+                    contact: .init(amplitude: 0.48, decay: 0.0012, centre: 2_450, sharpness: 0.90)),
                 to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.45, warmth: 1.0)
+            return Struck.master(buffer, level: 0.58, warmth: 1.4)
         }
 
         static func latch() -> [Float] {
             var noise = Struck.Noise(seed: 0x5348_5554_0003)
-            var buffer = Struck.silence(seconds: 0.110)
-            // The lever reaches its stop: the press click, tuned a third higher.
+            var buffer = Struck.silence(seconds: 0.122)
             Struck.add(
                 .init(
-                    at: 0, gain: 1, attack: 0.00012,
+                    at: 0, gain: 0.90, attack: 0.00012,
                     partials: [
-                        .init(frequency: 3_900, amplitude: 0.40, decay: 0.0030),
-                        .init(frequency: 5_850, amplitude: 0.20, decay: 0.0018),
-                        .init(frequency: 1_560, amplitude: 0.34, decay: 0.0046),
-                        .init(frequency: 390, amplitude: 0.58, decay: 0.0110),
+                        .init(frequency: 3_550, amplitude: 0.42, decay: 0.0034),
+                        .init(frequency: 5_200, amplitude: 0.22, decay: 0.0020),
+                        .init(frequency: 1_420, amplitude: 0.38, decay: 0.0052),
+                        .init(frequency: 380, amplitude: 0.68, decay: 0.0115),
                     ],
-                    contact: .init(amplitude: 0.70, decay: 0.0009, centre: 5_000, sharpness: 0.7)),
+                    contact: .init(amplitude: 0.72, decay: 0.0009, centre: 4_800, sharpness: 0.75)),
                 to: &buffer, noise: &noise)
-            // The catch drops in behind it: smaller, brighter, and late enough to hear as a second click.
+            // Bright twin-blade cocking catch 48 ms later.
             Struck.add(
                 .init(
-                    at: 0.0440, gain: 0.66, attack: 0.00010,
+                    at: 0.0480, gain: 0.84, attack: 0.00010,
                     partials: [
-                        .init(frequency: 5_200, amplitude: 0.42, decay: 0.0028),
-                        .init(frequency: 7_350, amplitude: 0.16, decay: 0.0016),
-                        .init(frequency: 2_080, amplitude: 0.30, decay: 0.0040),
-                        .init(frequency: 520, amplitude: 0.42, decay: 0.0090),
+                        .init(frequency: 4_720, amplitude: 0.46, decay: 0.0036),
+                        .init(frequency: 6_840, amplitude: 0.20, decay: 0.0020),
+                        .init(frequency: 1_960, amplitude: 0.36, decay: 0.0048),
+                        .init(frequency: 520, amplitude: 0.52, decay: 0.0100),
                     ],
-                    contact: .init(amplitude: 0.66, decay: 0.0008, centre: 6_400, sharpness: 0.8)),
+                    contact: .init(amplitude: 0.72, decay: 0.0008, centre: 6_100, sharpness: 0.82)),
                 to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.46, warmth: 1.9)
+            return Struck.master(buffer, level: 0.80, warmth: 1.9)
         }
     }
 
-    /// A fingertip on a small block of hardwood. The block rings the way a wooden bar does, with
-    /// overtones that are not whole multiples of the note, and they die away within a few
-    /// thousandths of a second, so the ear hears wood rather than a pitch. Pressing taps it,
-    /// releasing taps a block a fourth lower, and the latch is two taps rising a fifth.
+    /// A fingertip tapping a small block of resonant American walnut. Free-bar modal overtones
+    /// give an unmistakable hardwood knock; Press taps C5, Release settles a fourth lower on G4,
+    /// and Latch rises a clean fifth from G5 to D6.
     enum Walnut {
         static func press() -> [Float] {
             var noise = Struck.Noise(seed: 0x57_414C_0001)
-            var buffer = Struck.silence(seconds: 0.070)
+            var buffer = Struck.silence(seconds: 0.078)
             Struck.add(
-                tap(at: 0, note: 523.25, gain: 1, brightness: 1.0, table: 170), to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.60, warmth: 1.7)
+                tap(at: 0, note: 523.25, gain: 1.0, brightness: 1.05, table: 262), to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.82, warmth: 1.85)
         }
 
         static func release() -> [Float] {
             var noise = Struck.Noise(seed: 0x57_414C_0002)
-            var buffer = Struck.silence(seconds: 0.076)
-            // The pad of the finger rather than the nail: a slower start and far less overtone.
+            var buffer = Struck.silence(seconds: 0.082)
             Struck.add(
-                tap(at: 0, note: 392.00, gain: 1, brightness: 0.55, table: 135, knock: 0.24, attack: 0.00025),
+                tap(at: 0, note: 392.00, gain: 1.0, brightness: 0.62, table: 196, knock: 0.34, attack: 0.00024),
                 to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.40, warmth: 1.0)
+            return Struck.master(buffer, level: 0.58, warmth: 1.35)
         }
 
         static func latch() -> [Float] {
             var noise = Struck.Noise(seed: 0x57_414C_0003)
-            var buffer = Struck.silence(seconds: 0.126)
+            var buffer = Struck.silence(seconds: 0.136)
             Struck.add(
-                tap(at: 0, note: 783.99, gain: 1, brightness: 1.25, table: 200), to: &buffer, noise: &noise)
-            // The second tap, a fifth above the first, on a smaller block.
+                tap(at: 0, note: 783.99, gain: 0.92, brightness: 1.15, table: 262), to: &buffer, noise: &noise)
             Struck.add(
-                tap(at: 0.0460, note: 1_174.66, gain: 0.64, brightness: 1.35, table: 260),
+                tap(at: 0.0500, note: 1_174.66, gain: 0.82, brightness: 1.25, table: 330),
                 to: &buffer, noise: &noise)
-            return Struck.master(buffer, level: 0.44, warmth: 1.7)
+            return Struck.master(buffer, level: 0.78, warmth: 1.80)
         }
 
-        /// One tap on a block tuned to `note`. A wooden bar's overtones sit at 2.76, 5.40 and 8.93
-        /// times the note. `brightness` scales how loud they are, and `knock` is the level of the
-        /// low sound, at `table` hertz, of whatever the block is resting on.
         private static func tap(
             at start: Double, note: Double, gain: Double, brightness: Double, table: Double,
-            knock: Double = 0.34, attack: Double = 0.00014
+            knock: Double = 0.42, attack: Double = 0.00014
         ) -> Struck.Strike {
-            // A higher block is a smaller one, and a smaller one stops ringing sooner.
             let size = (523.25 / note).squareRoot()
-            // Every part is timed to reach a crest together, a quarter of the note's cycle in (half
-            // a millisecond for the press). That shared crest is the tap itself, and it is always
-            // the loudest instant, so the cue never seems to arrive late.
             func part(_ frequency: Double, _ amplitude: Double, _ decay: Double) -> Struck.Partial {
                 .init(
                     frequency: frequency, amplitude: amplitude, decay: decay,
@@ -380,202 +532,540 @@ extension SoundSynth {
             return .init(
                 at: start, gain: gain, attack: attack,
                 partials: [
-                    part(note, 1.00, 0.0180 * size),
-                    part(note * 2.756, 0.40 * brightness, 0.0055 * size),
-                    part(note * 5.404, 0.22 * brightness, 0.0024 * size),
-                    part(note * 8.933, 0.07 * brightness, 0.0012 * size),
-                    part(table, knock, 0.0095),
+                    part(note, 1.00, 0.0195 * size),
+                    part(note * 2.756, 0.44 * brightness, 0.0062 * size),
+                    part(note * 5.404, 0.22 * brightness, 0.0028 * size),
+                    part(note * 8.933, 0.08 * brightness, 0.0014 * size),
+                    part(table, knock, 0.0115),
                 ],
                 contact: .init(
-                    amplitude: 0.42 * brightness, decay: 0.0008, centre: 3_000 * brightness, sharpness: 0.6))
+                    amplitude: 0.48 * brightness, decay: 0.00085, centre: 2_900 * brightness, sharpness: 0.65))
         }
     }
 
-    /// A machined rotary switch: a steel ball dropping into its notch. Dry, small and exact.
+    /// A CNC-machined rotary encoder: a hardened steel ball dropping into a precision notch.
+    /// Dry, surgical, and crisp on phone and laptop speakers alike.
     enum Detent {
-        /// The ball drops into the notch and settles against the far wall 6 ms later. The two contacts
-        /// are too close to hear apart; together they give the click its grain.
         static func press() -> [Float] {
+            var s = Hardware(milliseconds: 62)
+            s.scrape(at: 0, gain: 0.62, decay: 0.70, centre: 5_350, seed: 0xD37E_0001)
+            s.ring(at: 0, gain: 1.0, rise: 0.11, modes: [
+                Mode(285, 0.84, decay: 13.5, glide: 0.24),
+                Mode(760, 0.44, decay: 7.5),
+                Mode(1_860, 0.50, decay: 4.2),
+                Mode(3_120, 0.44, decay: 3.0),
+                Mode(4_900, 0.24, decay: 1.8),
+            ])
+            s.scrape(at: 6.5, gain: 0.20, decay: 0.55, centre: 4_350, seed: 0xD37E_0002)
+            s.ring(at: 6.5, gain: 0.34, rise: 0.14, modes: [
+                Mode(760, 0.48, decay: 6.2),
+                Mode(2_080, 0.50, decay: 2.8),
+                Mode(3_360, 0.28, decay: 1.7),
+            ])
+            return s.rendered(peak: 0.82, drive: 1.70)
+        }
+
+        static func release() -> [Float] {
             var s = Hardware(milliseconds: 56)
-            s.scrape(at: 0, gain: 0.55, decay: 0.7, centre: 5_200, seed: 0xD37E_0001)
-            s.ring(at: 0, gain: 1.0, rise: 0.12, modes: [
-                Mode(248, 0.80, decay: 13, glide: 0.25),
-                Mode(655, 0.36, decay: 7),
-                Mode(1_730, 0.46, decay: 3.8),
-                Mode(2_890, 0.40, decay: 2.8),
-                Mode(4_610, 0.22, decay: 1.6),
+            s.scrape(at: 0, gain: 0.32, decay: 0.85, centre: 3_150, seed: 0xD37E_0003)
+            s.ring(at: 0, gain: 1.0, rise: 0.28, modes: [
+                Mode(225, 0.84, decay: 12.5, glide: 0.18),
+                Mode(610, 0.44, decay: 6.8),
+                Mode(1_420, 0.44, decay: 3.8),
+                Mode(2_340, 0.26, decay: 2.4),
             ])
-            s.scrape(at: 6.2, gain: 0.16, decay: 0.5, centre: 4_300, seed: 0xD37E_0002)
-            s.ring(at: 6.2, gain: 0.30, rise: 0.15, modes: [
-                Mode(655, 0.45, decay: 6),
-                Mode(1_910, 0.50, decay: 2.6),
-                Mode(3_140, 0.28, decay: 1.6),
-            ])
-            return s.rendered(peak: 0.59, drive: 1.5)
+            return s.rendered(peak: 0.58, drive: 1.45)
         }
 
-        /// The ball rolls back out: one rounder contact, lower, with most of the steel gone.
-        static func release() -> [Float] {
-            var s = Hardware(milliseconds: 52)
-            s.scrape(at: 0, gain: 0.26, decay: 0.8, centre: 3_100, seed: 0xD37E_0003)
-            s.ring(at: 0, gain: 1.0, rise: 0.30, modes: [
-                Mode(205, 0.80, decay: 12, glide: 0.20),
-                Mode(540, 0.38, decay: 6.5),
-                Mode(1_340, 0.42, decay: 3.6),
-                Mode(2_210, 0.24, decay: 2.3),
-            ])
-            return s.rendered(peak: 0.36, drive: 1.4)
-        }
-
-        /// Two notches in one turn: a light one, then a brighter one that holds.
         static func latch() -> [Float] {
-            var s = Hardware(milliseconds: 98)
-            s.scrape(at: 0, gain: 0.34, decay: 0.6, centre: 5_200, seed: 0xD37E_0004)
-            s.ring(at: 0, gain: 0.66, rise: 0.12, modes: [
-                Mode(290, 0.60, decay: 8, glide: 0.25),
-                Mode(760, 0.45, decay: 5),
-                Mode(2_040, 0.42, decay: 2.6),
-                Mode(3_380, 0.26, decay: 1.7),
+            var s = Hardware(milliseconds: 112)
+            s.scrape(at: 0, gain: 0.40, decay: 0.65, centre: 5_100, seed: 0xD37E_0004)
+            s.ring(at: 0, gain: 0.72, rise: 0.12, modes: [
+                Mode(310, 0.64, decay: 8.5, glide: 0.24),
+                Mode(840, 0.48, decay: 5.2),
+                Mode(2_140, 0.44, decay: 2.8),
+                Mode(3_520, 0.28, decay: 1.8),
             ])
-            s.scrape(at: 41, gain: 0.55, decay: 0.7, centre: 6_400, seed: 0xD37E_0005)
-            s.ring(at: 41, gain: 1.0, rise: 0.10, modes: [
-                Mode(335, 0.62, decay: 11, glide: 0.20),
-                Mode(905, 0.46, decay: 7.5),
-                Mode(2_480, 0.46, decay: 4.6),
-                Mode(3_970, 0.30, decay: 3.2),
-                Mode(6_150, 0.14, decay: 1.6),
+            s.scrape(at: 44, gain: 0.64, decay: 0.72, centre: 6_350, seed: 0xD37E_0005)
+            s.ring(at: 44, gain: 1.0, rise: 0.10, modes: [
+                Mode(355, 0.68, decay: 11.5, glide: 0.20),
+                Mode(1_040, 0.52, decay: 7.5),
+                Mode(2_680, 0.50, decay: 4.8),
+                Mode(4_350, 0.34, decay: 3.2),
+                Mode(6_400, 0.18, decay: 1.8),
             ])
-            return s.rendered(peak: 0.44, drive: 1.4)
+            return s.rendered(peak: 0.80, drive: 1.65)
         }
     }
 
-    /// The transport of a studio tape machine: a solenoid pulls a rubber roller onto the capstan.
-    /// Deep, padded and sure of itself.
+    /// The solenoid transport of a studio reel-to-reel tape machine: weighted pull-in with rich
+    /// upper harmonics so small phone speakers still feel the heavy mechanism, padded roller
+    /// release, and a stainless-steel pawl locking in for hands-free.
     enum Transport {
-        /// The solenoid pulls in. The pitch falls as the armature closes, and rubber lands 9 ms later.
         static func press() -> [Float] {
-            var s = Hardware(milliseconds: 78)
-            s.scrape(at: 0, gain: 0.34, decay: 1.1, centre: 2_300, seed: 0x7A9E_0001)
-            s.ring(at: 0, gain: 1.0, rise: 0.25, modes: [
-                Mode(128, 0.95, decay: 19, glide: 0.75),
-                Mode(312, 0.52, decay: 11, glide: 0.30),
-                Mode(735, 0.42, decay: 5),
-                Mode(1_460, 0.18, decay: 2.4),
+            var s = Hardware(milliseconds: 88)
+            s.scrape(at: 0, gain: 0.44, decay: 1.15, centre: 2_450, seed: 0x7A9E_0001)
+            s.ring(at: 0, gain: 1.0, rise: 0.22, modes: [
+                Mode(175, 0.94, decay: 19.5, glide: 0.65),
+                Mode(350, 0.68, decay: 12.5, glide: 0.28),
+                Mode(780, 0.54, decay: 6.2),
+                Mode(1_560, 0.28, decay: 3.0),
             ])
-            s.scrape(at: 9, gain: 0.13, decay: 2.6, centre: 900, seed: 0x7A9E_0002)
-            s.ring(at: 9, gain: 0.26, rise: 0.8, modes: [
-                Mode(226, 0.70, decay: 12),
-                Mode(498, 0.45, decay: 6),
+            // Rubber pinch-roller seating onto the capstan 10 ms later.
+            s.scrape(at: 10, gain: 0.18, decay: 2.4, centre: 1_050, seed: 0x7A9E_0002)
+            s.ring(at: 10, gain: 0.34, rise: 0.75, modes: [
+                Mode(260, 0.74, decay: 12.5),
+                Mode(540, 0.48, decay: 6.5),
             ])
-            return s.rendered(peak: 0.58, drive: 1.7)
+            return s.rendered(peak: 0.84, drive: 1.95)
         }
 
-        /// The solenoid lets go: the roller lifts off, and the felt takes what is left.
         static func release() -> [Float] {
-            var s = Hardware(milliseconds: 72)
-            s.scrape(at: 0, gain: 0.20, decay: 1.6, centre: 1_350, seed: 0x7A9E_0003)
-            s.ring(at: 0, gain: 1.0, rise: 0.45, modes: [
-                Mode(108, 0.90, decay: 17, glide: 0.55),
-                Mode(262, 0.55, decay: 10, glide: 0.20),
-                Mode(590, 0.38, decay: 4.6),
-                Mode(1_120, 0.11, decay: 2.2),
+            var s = Hardware(milliseconds: 80)
+            s.scrape(at: 0, gain: 0.26, decay: 1.5, centre: 1_450, seed: 0x7A9E_0003)
+            s.ring(at: 0, gain: 1.0, rise: 0.42, modes: [
+                Mode(145, 0.90, decay: 17.5, glide: 0.48),
+                Mode(295, 0.64, decay: 11.0, glide: 0.20),
+                Mode(640, 0.44, decay: 5.4),
+                Mode(1_180, 0.18, decay: 2.6),
             ])
-            return s.rendered(peak: 0.43, drive: 1.5)
+            return s.rendered(peak: 0.62, drive: 1.65)
         }
 
-        /// The same thunk, tighter, and then a steel pawl drops behind the key to hold it down.
         static func latch() -> [Float] {
-            var s = Hardware(milliseconds: 124)
-            s.scrape(at: 0, gain: 0.26, decay: 1.0, centre: 2_300, seed: 0x7A9E_0004)
-            s.ring(at: 0, gain: 0.90, rise: 0.25, modes: [
-                Mode(146, 0.90, decay: 13, glide: 0.65),
-                Mode(350, 0.50, decay: 8, glide: 0.25),
-                Mode(820, 0.32, decay: 4),
+            var s = Hardware(milliseconds: 134)
+            s.scrape(at: 0, gain: 0.34, decay: 1.05, centre: 2_400, seed: 0x7A9E_0004)
+            s.ring(at: 0, gain: 0.92, rise: 0.22, modes: [
+                Mode(185, 0.92, decay: 14.0, glide: 0.58),
+                Mode(380, 0.62, decay: 9.0, glide: 0.24),
+                Mode(840, 0.42, decay: 4.8),
             ])
-            s.scrape(at: 54, gain: 0.42, decay: 0.8, centre: 4_400, seed: 0x7A9E_0005)
-            s.ring(at: 54, gain: 0.80, rise: 0.12, modes: [
-                Mode(284, 0.55, decay: 12, glide: 0.20),
-                Mode(1_085, 0.50, decay: 7),
-                Mode(1_890, 0.42, decay: 4.8),
-                Mode(3_260, 0.26, decay: 2.8),
+            // Steel hold pawl drops cleanly behind the key at 54 ms.
+            s.scrape(at: 54, gain: 0.52, decay: 0.80, centre: 4_550, seed: 0x7A9E_0005)
+            s.ring(at: 54, gain: 0.92, rise: 0.12, modes: [
+                Mode(320, 0.64, decay: 12.5, glide: 0.20),
+                Mode(1_180, 0.56, decay: 7.8),
+                Mode(2_120, 0.48, decay: 5.2),
+                Mode(3_600, 0.32, decay: 3.0),
             ])
-            return s.rendered(peak: 0.44, drive: 1.5)
+            return s.rendered(peak: 0.82, drive: 1.75)
         }
     }
 
-    /// Minimal glass-like taps with a clean, frosted transient and small harmonic catches.
+    /// Etched crystal glass taps: a crisp frosted micro-transient exciting luminous glass-plate
+    /// harmonic partials with subtle glass-body warmth so it sparkles cleanly without piercing.
     enum FrostTap {
         static func press() -> [Float] {
-            Tone.render(duration: 0.072, level: 0.49) { t, noise in
-                let attack = Tone.attack(t, milliseconds: 0.65)
-                let tick = 0.22 * noise * exp(-t / 0.00125)
-                let ping = 0.83 * sin(2 * .pi * 2_760 * t) * exp(-t / 0.026)
-                let fifth = 0.34 * sin(2 * .pi * 4_140 * t + 0.12) * exp(-t / 0.018)
-                return attack * (tick + ping + fifth)
-            }
+            var noise = Struck.Noise(seed: 0xF205_0001)
+            var buffer = Struck.silence(seconds: 0.072)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00028,
+                    partials: [
+                        .init(frequency: 520, amplitude: 0.32, decay: 0.012),
+                        .init(frequency: 1_760, amplitude: 0.86, decay: 0.016),
+                        .init(frequency: 2_640, amplitude: 0.44, decay: 0.011, phase: 0.14),
+                        .init(frequency: 4_280, amplitude: 0.24, decay: 0.007, phase: 0.28),
+                    ],
+                    contact: .init(amplitude: 0.52, decay: 0.0010, centre: 4_600, sharpness: 1.05)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.72, warmth: 1.35)
         }
 
         static func release() -> [Float] {
-            Tone.render(duration: 0.084, level: 0.35) { t, noise in
-                let attack = Tone.attack(t, milliseconds: 0.9)
-                let tick = 0.12 * noise * exp(-t / 0.0017)
-                let ping = 0.84 * sin(2 * .pi * 2_180 * t + 0.10) * exp(-t / 0.031)
-                let third = 0.27 * sin(2 * .pi * 3_270 * t) * exp(-t / 0.022)
-                return attack * (tick + ping + third)
-            }
+            var noise = Struck.Noise(seed: 0xF205_0002)
+            var buffer = Struck.silence(seconds: 0.076)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00045,
+                    partials: [
+                        .init(frequency: 440, amplitude: 0.34, decay: 0.014),
+                        .init(frequency: 1_320, amplitude: 0.86, decay: 0.018, phase: 0.08),
+                        .init(frequency: 1_980, amplitude: 0.36, decay: 0.012),
+                        .init(frequency: 3_120, amplitude: 0.16, decay: 0.007),
+                    ],
+                    contact: .init(amplitude: 0.32, decay: 0.0013, centre: 3_500, sharpness: 1.0)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.52, warmth: 1.15)
         }
 
         static func latch() -> [Float] {
-            Tone.render(duration: 0.116, level: 0.50) { t, noise in
-                let first = Tone.attack(t, milliseconds: 0.55)
-                let secondTime = max(0, t - 0.014)
-                let second = Tone.attack(secondTime, milliseconds: 0.55)
-                let firstNote = (0.72 * sin(2 * .pi * 2_920 * t) +
-                    0.28 * sin(2 * .pi * 4_380 * t + 0.10)) * exp(-t / 0.027)
-                let secondNote = (0.68 * sin(2 * .pi * 4_380 * secondTime) +
-                    0.25 * sin(2 * .pi * 6_570 * secondTime)) * exp(-secondTime / 0.024)
-                let tick = 0.16 * noise * exp(-t / 0.0014)
-                return first * firstNote + second * secondNote + first * tick
+            var noise = Struck.Noise(seed: 0xF205_0003)
+            var buffer = Struck.silence(seconds: 0.122)
+            Struck.add(
+                .init(
+                    at: 0, gain: 0.86, attack: 0.00025,
+                    partials: [
+                        .init(frequency: 587, amplitude: 0.26, decay: 0.010),
+                        .init(frequency: 1_975.5, amplitude: 0.82, decay: 0.015),
+                        .init(frequency: 2_960, amplitude: 0.36, decay: 0.010, phase: 0.10),
+                    ],
+                    contact: .init(amplitude: 0.44, decay: 0.0009, centre: 4_800, sharpness: 1.1)),
+                to: &buffer, noise: &noise)
+            // Luminous crystal fifth lock-in 46 ms later.
+            Struck.add(
+                .init(
+                    at: 0.0460, gain: 0.96, attack: 0.00022,
+                    partials: [
+                        .init(frequency: 740, amplitude: 0.24, decay: 0.011),
+                        .init(frequency: 2_960, amplitude: 0.82, decay: 0.018),
+                        .init(frequency: 4_440, amplitude: 0.34, decay: 0.012, phase: 0.16),
+                    ],
+                    contact: .init(amplitude: 0.48, decay: 0.00085, centre: 5_600, sharpness: 1.15)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.72, warmth: 1.35)
+        }
+    }
+
+    /// Warm felt-hammer studio Rhodes harmonics: wool hammer thump meeting a tuned metal tine
+    /// with gentle tube saturation and zero harshness.
+    enum FeltHalo {
+        static func press() -> [Float] {
+            var noise = Struck.Noise(seed: 0xFE17_0001)
+            var buffer = Struck.silence(seconds: 0.098)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00075,
+                    partials: [
+                        .init(frequency: 392.00, amplitude: 0.94, decay: 0.034),
+                        .init(frequency: 784.00, amplitude: 0.54, decay: 0.024, phase: 0.08),
+                        .init(frequency: 1_176.00, amplitude: 0.26, decay: 0.016),
+                        .init(frequency: 1_568.00, amplitude: 0.14, decay: 0.009, phase: 0.20),
+                    ],
+                    contact: .init(amplitude: 0.24, decay: 0.0022, centre: 1_350, sharpness: 0.70)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.78, warmth: 1.65)
+        }
+
+        static func release() -> [Float] {
+            var noise = Struck.Noise(seed: 0xFE17_0002)
+            var buffer = Struck.silence(seconds: 0.104)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00105,
+                    partials: [
+                        .init(frequency: 293.66, amplitude: 0.96, decay: 0.039, phase: 0.06),
+                        .init(frequency: 587.33, amplitude: 0.46, decay: 0.027),
+                        .init(frequency: 881.00, amplitude: 0.20, decay: 0.018),
+                    ],
+                    contact: .init(amplitude: 0.16, decay: 0.0028, centre: 1_050, sharpness: 0.65)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.56, warmth: 1.40)
+        }
+
+        static func latch() -> [Float] {
+            var noise = Struck.Noise(seed: 0xFE17_0003)
+            var buffer = Struck.silence(seconds: 0.148)
+            Struck.add(
+                .init(
+                    at: 0, gain: 0.88, attack: 0.00065,
+                    partials: [
+                        .init(frequency: 440.00, amplitude: 0.90, decay: 0.032),
+                        .init(frequency: 880.00, amplitude: 0.44, decay: 0.022, phase: 0.06),
+                        .init(frequency: 1_320.00, amplitude: 0.18, decay: 0.014),
+                    ],
+                    contact: .init(amplitude: 0.20, decay: 0.0020, centre: 1_450, sharpness: 0.72)),
+                to: &buffer, noise: &noise)
+            // Warm Rhodes fifth dyad lock-in at 52 ms.
+            Struck.add(
+                .init(
+                    at: 0.0520, gain: 0.96, attack: 0.00060,
+                    partials: [
+                        .init(frequency: 659.25, amplitude: 0.92, decay: 0.038),
+                        .init(frequency: 1_318.50, amplitude: 0.46, decay: 0.024, phase: 0.10),
+                        .init(frequency: 1_977.75, amplitude: 0.20, decay: 0.015),
+                    ],
+                    contact: .init(amplitude: 0.22, decay: 0.0018, centre: 1_850, sharpness: 0.78)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.78, warmth: 1.65)
+        }
+    }
+
+    /// Kiln-fired glazed porcelain: vitreous high-Q rim modes over a small hollow stoneware cavity.
+    /// Crisp, clean, and unmistakably ceramic.
+    enum Ceramic {
+        static func press() -> [Float] {
+            var noise = Struck.Noise(seed: 0xCE2A_0001)
+            var buffer = Struck.silence(seconds: 0.082)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00012,
+                    partials: [
+                        .init(frequency: 465, amplitude: 0.34, decay: 0.012),
+                        .init(frequency: 1_480, amplitude: 0.92, decay: 0.018),
+                        .init(frequency: 2_710, amplitude: 0.52, decay: 0.012, phase: 0.24),
+                        .init(frequency: 4_580, amplitude: 0.26, decay: 0.007, phase: 0.42),
+                    ],
+                    contact: .init(amplitude: 0.62, decay: 0.0007, centre: 5_100, sharpness: 1.15)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.76, warmth: 1.55)
+        }
+
+        static func release() -> [Float] {
+            var noise = Struck.Noise(seed: 0xCE2A_0002)
+            var buffer = Struck.silence(seconds: 0.078)
+            Struck.add(
+                .init(
+                    at: 0, gain: 1.0, attack: 0.00024,
+                    partials: [
+                        .init(frequency: 345, amplitude: 0.42, decay: 0.014),
+                        .init(frequency: 1_120, amplitude: 0.88, decay: 0.019, phase: 0.12),
+                        .init(frequency: 2_060, amplitude: 0.40, decay: 0.012),
+                        .init(frequency: 3_420, amplitude: 0.14, decay: 0.006),
+                    ],
+                    contact: .init(amplitude: 0.36, decay: 0.0010, centre: 3_200, sharpness: 0.90)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.56, warmth: 1.30)
+        }
+
+        static func latch() -> [Float] {
+            var noise = Struck.Noise(seed: 0xCE2A_0003)
+            var buffer = Struck.silence(seconds: 0.132)
+            Struck.add(
+                .init(
+                    at: 0, gain: 0.88, attack: 0.00012,
+                    partials: [
+                        .init(frequency: 510, amplitude: 0.30, decay: 0.011),
+                        .init(frequency: 1_660, amplitude: 0.88, decay: 0.016),
+                        .init(frequency: 3_040, amplitude: 0.44, decay: 0.010),
+                    ],
+                    contact: .init(amplitude: 0.54, decay: 0.0007, centre: 5_100, sharpness: 1.15)),
+                to: &buffer, noise: &noise)
+            // Crisp glazed lid-lock clink 46 ms later.
+            Struck.add(
+                .init(
+                    at: 0.0460, gain: 0.96, attack: 0.00010,
+                    partials: [
+                        .init(frequency: 640, amplitude: 0.28, decay: 0.012),
+                        .init(frequency: 2_490, amplitude: 0.90, decay: 0.022),
+                        .init(frequency: 4_480, amplitude: 0.44, decay: 0.013, phase: 0.20),
+                        .init(frequency: 6_720, amplitude: 0.18, decay: 0.007),
+                    ],
+                    contact: .init(amplitude: 0.58, decay: 0.00065, centre: 6_200, sharpness: 1.25)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.76, warmth: 1.50)
+        }
+    }
+
+    /// Swiss horology escapement and machined brass crown: bright jewel-pallet impulse with
+    /// golden brass gear-train partials and a classic double-beat latch.
+    enum Brass {
+        static func press() -> [Float] {
+            var s = Hardware(milliseconds: 72)
+            s.scrape(at: 0, gain: 0.56, decay: 0.62, centre: 5_800, seed: 0xB2A5_0001)
+            s.ring(at: 0, gain: 1.0, rise: 0.10, modes: [
+                Mode(410, 0.58, decay: 13.0, glide: 0.14),
+                Mode(1_620, 0.72, decay: 14.0),
+                Mode(3_240, 0.44, decay: 8.5),
+                Mode(5_180, 0.26, decay: 4.5),
+            ])
+            // Micro pallet rebound 8 ms later.
+            s.scrape(at: 8.0, gain: 0.20, decay: 0.50, centre: 4_900, seed: 0xB2A5_0002)
+            s.ring(at: 8.0, gain: 0.34, rise: 0.12, modes: [
+                Mode(1_890, 0.48, decay: 7.0),
+                Mode(3_780, 0.26, decay: 3.8),
+            ])
+            return s.rendered(peak: 0.78, drive: 1.60)
+        }
+
+        static func release() -> [Float] {
+            var s = Hardware(milliseconds: 68)
+            s.scrape(at: 0, gain: 0.30, decay: 0.85, centre: 3_400, seed: 0xB2A5_0003)
+            s.ring(at: 0, gain: 1.0, rise: 0.24, modes: [
+                Mode(310, 0.66, decay: 14.0, glide: 0.12),
+                Mode(1_210, 0.68, decay: 13.0),
+                Mode(2_380, 0.34, decay: 7.5),
+                Mode(3_840, 0.16, decay: 3.8),
+            ])
+            return s.rendered(peak: 0.56, drive: 1.40)
+        }
+
+        static func latch() -> [Float] {
+            var s = Hardware(milliseconds: 128)
+            // First escapement tick.
+            s.scrape(at: 0, gain: 0.48, decay: 0.60, centre: 5_600, seed: 0xB2A5_0004)
+            s.ring(at: 0, gain: 0.80, rise: 0.10, modes: [
+                Mode(420, 0.52, decay: 10.5, glide: 0.12),
+                Mode(1_620, 0.66, decay: 11.0),
+                Mode(3_240, 0.36, decay: 6.5),
+            ])
+            // Resonant brass chime-lock a major third higher at 48 ms.
+            s.scrape(at: 48, gain: 0.56, decay: 0.65, centre: 6_500, seed: 0xB2A5_0005)
+            s.ring(at: 48, gain: 1.0, rise: 0.10, modes: [
+                Mode(510, 0.56, decay: 15.0, glide: 0.10),
+                Mode(2_040, 0.76, decay: 18.0),
+                Mode(4_080, 0.46, decay: 11.0),
+                Mode(6_120, 0.24, decay: 5.5),
+            ])
+            return s.rendered(peak: 0.78, drive: 1.55)
+        }
+    }
+
+    /// Warm analog synth chirp inspired by classic low-pass-gate plucks: smooth upward pitch
+    /// sweep on Press, gentle settling sigh on Release, and a radiant rising fifth on Latch.
+    enum Ribbon {
+        static func press() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.086)
+            addChirp(
+                to: &buffer, at: 0, startHz: 460, endHz: 659.25,
+                glideMs: 11, decayMs: 26, attackMs: 1.1, gain: 1.0, brightness: 1.0)
+            return Struck.master(buffer, level: 0.76, warmth: 1.65)
+        }
+
+        static func release() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.084)
+            addChirp(
+                to: &buffer, at: 0, startHz: 523.25, endHz: 392.00,
+                glideMs: 14, decayMs: 28, attackMs: 1.4, gain: 1.0, brightness: 0.68)
+            return Struck.master(buffer, level: 0.56, warmth: 1.40)
+        }
+
+        static func latch() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.142)
+            addChirp(
+                to: &buffer, at: 0, startHz: 523.25, endHz: 659.25,
+                glideMs: 9, decayMs: 24, attackMs: 1.0, gain: 0.88, brightness: 0.95)
+            addChirp(
+                to: &buffer, at: 0.050, startHz: 783.99, endHz: 987.77,
+                glideMs: 10, decayMs: 32, attackMs: 0.9, gain: 1.0, brightness: 1.15)
+            return Struck.master(buffer, level: 0.76, warmth: 1.65)
+        }
+
+        private static func addChirp(
+            to buffer: inout [Double], at startSeconds: Double,
+            startHz: Double, endHz: Double, glideMs: Double,
+            decayMs: Double, attackMs: Double, gain: Double, brightness: Double
+        ) {
+            let start = max(0, Int((startSeconds * sampleRate).rounded()))
+            guard start < buffer.count else { return }
+            let glide = glideMs / 1_000
+            let decay = decayMs / 1_000
+            let attack = attackMs / 1_000
+            var phase1 = 0.0
+            var phase2 = 0.0
+            var phase3 = 0.0
+            for i in 0..<(buffer.count - start) {
+                let t = Double(i) / sampleRate
+                let tail = exp(-t / decay)
+                if tail < 1e-5 { break }
+                let env = (1 - exp(-t / attack)) * tail
+                // Low-pass-gate brightness closes faster than the fundamental.
+                let lpg = exp(-t / (decay * 0.52))
+                let freq = endHz + (startHz - endHz) * exp(-t / glide)
+                let step = 2 * Double.pi * freq / sampleRate
+                phase1 += step
+                phase2 += step * 2.0
+                phase3 += step * 3.0
+                let sample = sin(phase1)
+                    + 0.44 * brightness * lpg * sin(phase2 + 0.15)
+                    + 0.18 * brightness * lpg * lpg * sin(phase3 + 0.30)
+                buffer[start + i] += gain * env * sample
             }
         }
     }
 
-    /// Soft felt-hammer harmonics, voiced like a very small Rhodes tone without a tail-heavy ring.
-    enum FeltHalo {
+    /// Vintage Olympia mechanical typewriter: decisive steel keybar striking a rubber platen plus
+    /// escapement advance on Press, felt-rest return on Release, and a crisp miniature carriage
+    /// bell lock-in on Latch.
+    enum Typewriter {
         static func press() -> [Float] {
-            Tone.render(duration: 0.086, level: 0.50) { t, noise in
-                let attack = Tone.attack(t, milliseconds: 1.0)
-                let felt = 0.10 * noise * exp(-t / 0.0022)
-                let fundamental = 0.92 * sin(2 * .pi * 392 * t) * exp(-t / 0.034)
-                let octave = 0.43 * sin(2 * .pi * 784 * t + 0.08) * exp(-t / 0.024)
-                let fifth = 0.18 * sin(2 * .pi * 1_176 * t) * exp(-t / 0.017)
-                return attack * (felt + fundamental + octave + fifth)
-            }
+            var s = Hardware(milliseconds: 76)
+            // Typebar strikes the inked ribbon and rubber platen.
+            s.scrape(at: 0, gain: 0.74, decay: 0.95, centre: 3_600, seed: 0x719E_0001)
+            s.ring(at: 0, gain: 1.0, rise: 0.11, modes: [
+                Mode(295, 0.86, decay: 11.5, glide: 0.28),
+                Mode(685, 0.58, decay: 7.2),
+                Mode(2_840, 0.46, decay: 4.0),
+                Mode(4_620, 0.28, decay: 2.4),
+            ])
+            // Carriage escapement ratchets forward 14 ms later.
+            s.scrape(at: 14, gain: 0.34, decay: 0.65, centre: 4_850, seed: 0x719E_0002)
+            s.ring(at: 14, gain: 0.44, rise: 0.12, modes: [
+                Mode(920, 0.46, decay: 5.5),
+                Mode(3_380, 0.42, decay: 3.0),
+            ])
+            return s.rendered(peak: 0.84, drive: 1.85)
         }
 
         static func release() -> [Float] {
-            Tone.render(duration: 0.096, level: 0.36) { t, noise in
-                let attack = Tone.attack(t, milliseconds: 1.25)
-                let felt = 0.07 * noise * exp(-t / 0.0028)
-                let fundamental = 0.92 * sin(2 * .pi * 294 * t + 0.08) * exp(-t / 0.041)
-                let octave = 0.34 * sin(2 * .pi * 588 * t) * exp(-t / 0.029)
-                let fifth = 0.12 * sin(2 * .pi * 882 * t) * exp(-t / 0.021)
-                return attack * (felt + fundamental + octave + fifth)
-            }
+            var s = Hardware(milliseconds: 64)
+            // Keybar drops softly back onto its felt basket rest.
+            s.scrape(at: 0, gain: 0.36, decay: 1.25, centre: 1_900, seed: 0x719E_0003)
+            s.ring(at: 0, gain: 1.0, rise: 0.30, modes: [
+                Mode(215, 0.88, decay: 13.0, glide: 0.16),
+                Mode(495, 0.50, decay: 7.2),
+                Mode(1_450, 0.32, decay: 3.8),
+            ])
+            return s.rendered(peak: 0.58, drive: 1.50)
         }
 
         static func latch() -> [Float] {
-            Tone.render(duration: 0.124, level: 0.51) { t, noise in
-                let first = Tone.attack(t, milliseconds: 0.85)
-                let secondTime = max(0, t - 0.018)
-                let second = Tone.attack(secondTime, milliseconds: 0.85)
-                let firstTone = (0.82 * sin(2 * .pi * 440 * t) +
-                    0.32 * sin(2 * .pi * 660 * t + 0.06)) * exp(-t / 0.039)
-                let secondTone = (0.74 * sin(2 * .pi * 660 * secondTime) +
-                    0.27 * sin(2 * .pi * 990 * secondTime)) * exp(-secondTime / 0.032)
-                let felt = 0.08 * noise * exp(-t / 0.002)
-                return first * firstTone + second * secondTone + first * felt
-            }
+            var noise = Struck.Noise(seed: 0x719E_0004)
+            var buffer = Struck.silence(seconds: 0.146)
+            // Crisp keybar strike at 0 ms.
+            Struck.add(
+                .init(
+                    at: 0, gain: 0.88, attack: 0.00012,
+                    partials: [
+                        .init(frequency: 300, amplitude: 0.78, decay: 0.011),
+                        .init(frequency: 710, amplitude: 0.50, decay: 0.007),
+                        .init(frequency: 2_880, amplitude: 0.40, decay: 0.004),
+                    ],
+                    contact: .init(amplitude: 0.72, decay: 0.0009, centre: 3_700, sharpness: 0.80)),
+                to: &buffer, noise: &noise)
+            // Crisp miniature carriage-bell ping at 52 ms.
+            Struck.add(
+                .init(
+                    at: 0.052, gain: 0.72, attack: 0.00015,
+                    partials: [
+                        .init(frequency: 2_637.0, amplitude: 0.74, decay: 0.019),
+                        .init(frequency: 5_274.0, amplitude: 0.30, decay: 0.011, phase: 0.18),
+                        .init(frequency: 7_280.0, amplitude: 0.14, decay: 0.006),
+                        .init(frequency: 660.0, amplitude: 0.28, decay: 0.010),
+                    ],
+                    contact: .init(amplitude: 0.46, decay: 0.0007, centre: 5_900, sharpness: 1.2)),
+                to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.80, warmth: 1.70)
+        }
+    }
+
+    /// Honduran rosewood marimba bar over a tuned resonator: warm yarn-mallet F4 on Press,
+    /// settling C4 on Release, and a crisp rising rosewood triad lock-in on Latch.
+    enum Marimba {
+        static func press() -> [Float] {
+            var noise = Struck.Noise(seed: 0xAA41_0001)
+            var buffer = Struck.silence(seconds: 0.096)
+            Struck.add(bar(at: 0, fundamental: 349.23, gain: 1.0, bright: 1.0), to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.80, warmth: 1.60)
+        }
+
+        static func release() -> [Float] {
+            var noise = Struck.Noise(seed: 0xAA41_0002)
+            var buffer = Struck.silence(seconds: 0.098)
+            Struck.add(bar(at: 0, fundamental: 261.63, gain: 1.0, bright: 0.72), to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.58, warmth: 1.35)
+        }
+
+        static func latch() -> [Float] {
+            var noise = Struck.Noise(seed: 0xAA41_0003)
+            var buffer = Struck.silence(seconds: 0.150)
+            Struck.add(bar(at: 0, fundamental: 523.25, gain: 0.88, bright: 1.05), to: &buffer, noise: &noise)
+            Struck.add(bar(at: 0.052, fundamental: 783.99, gain: 0.96, bright: 1.15), to: &buffer, noise: &noise)
+            return Struck.master(buffer, level: 0.78, warmth: 1.60)
+        }
+
+        /// Marimba bars are arch-cut to tune their second bending mode to a clean 4:1 double octave.
+        private static func bar(at start: Double, fundamental: Double, gain: Double, bright: Double) -> Struck.Strike {
+            let scale = (349.23 / fundamental).squareRoot()
+            return .init(
+                at: start, gain: gain, attack: 0.00055,
+                partials: [
+                    .init(frequency: fundamental, amplitude: 1.00, decay: 0.032 * scale),
+                    .init(frequency: fundamental * 2.0, amplitude: 0.34 * bright, decay: 0.020 * scale, phase: 0.08),
+                    .init(frequency: fundamental * 4.0, amplitude: 0.42 * bright, decay: 0.011 * scale, phase: 0.16),
+                    .init(frequency: fundamental * 9.2, amplitude: 0.10 * bright, decay: 0.004 * scale),
+                ],
+                contact: .init(amplitude: 0.28 * bright, decay: 0.0016, centre: 1_900, sharpness: 0.75))
         }
     }
 }
@@ -583,8 +1073,8 @@ extension SoundSynth {
 // MARK: - What the packs are made of
 
 extension SoundSynth {
-    /// What Shutter and Walnut are made of: a repeatable noise source, a strike built from
-    /// ringing partials and a burst of filtered noise, and the finishing every cue goes through.
+    /// Modal strike synthesis: a repeatable noise source, ringing partials + filtered contact
+    /// bursts, and clean mastering with DC removal, soft warmth, and exact-zero fade-out.
     enum Struck {
         /// SplitMix64. The same seed always gives the same noise, so a cue never varies between
         /// launches or devices.
@@ -604,8 +1094,6 @@ extension SoundSynth {
             }
         }
 
-        /// One ringing part of a struck object: a sine that dies away, falling to about a third of
-        /// its level every `decay` seconds. `phase`, in radians, is where in its cycle it starts.
         struct Partial: Sendable {
             var frequency: Double
             var amplitude: Double
@@ -613,9 +1101,6 @@ extension SoundSynth {
             var phase: Double = 0
         }
 
-        /// The sound of the two surfaces meeting: noise kept to a band around `centre` hertz.
-        /// A higher `sharpness` keeps the band narrower. `amplitude` is the burst's loudest sample
-        /// on the scale partial amplitudes use, whatever the band.
         struct Contact: Sendable {
             var amplitude: Double
             var decay: Double
@@ -623,9 +1108,6 @@ extension SoundSynth {
             var sharpness: Double
         }
 
-        /// One thing hitting another, `at` seconds into the cue. `attack` is how long the partials
-        /// take to swell, which is what tells a fingernail from the pad of a finger. Zero is instant,
-        /// and only suits partials that start at zero or a strike with none.
         struct Strike: Sendable {
             var at: Double
             var gain: Double
@@ -638,8 +1120,6 @@ extension SoundSynth {
             [Double](repeating: 0, count: Int((seconds * sampleRate).rounded()))
         }
 
-        /// Mixes a strike into `buffer`. Whatever has not died away by the end of the buffer is cut
-        /// there, and `master` fades it out.
         static func add(_ strike: Strike, to buffer: inout [Double], noise: inout Noise) {
             let start = max(0, Int((strike.at * sampleRate).rounded()))
             guard start < buffer.count else { return }
@@ -651,7 +1131,6 @@ extension SoundSynth {
                 for i in 0..<length {
                     let t = Double(i) / sampleRate
                     let envelope = exp(-t / partial.decay)
-                    // A hundred decibels down: nothing left to hear, so stop paying for it.
                     if envelope < 1e-5 { break }
                     let swell = strike.attack > 0 ? 1 - exp(-t / strike.attack) : 1
                     buffer[start + i] += level * sin(step * Double(i) + partial.phase) * envelope * swell
@@ -661,8 +1140,6 @@ extension SoundSynth {
             guard let contact = strike.contact, contact.decay > 0, contact.amplitude > 0 else { return }
             let burstLength = min(length, Int(contact.decay * 12 * sampleRate))
             guard burstLength > 0 else { return }
-            // A band-pass filter with a peak gain of one (the constant-peak form from the Audio EQ
-            // Cookbook), so the band can move without the burst getting louder.
             let w0 = 2 * Double.pi * min(contact.centre, sampleRate * 0.45) / sampleRate
             let alpha = sin(w0) / (2 * max(contact.sharpness, 0.1))
             let a0 = 1 + alpha
@@ -690,21 +1167,13 @@ extension SoundSynth {
             }
         }
 
-        /// Finishes a cue: takes out any standing offset, rounds off the loudest instant, fades the
-        /// end to silence and sets the peak to `level`.
-        ///
-        /// `warmth` is how hard the first instant is pressed into a soft limit, the way tape rounds
-        /// off a drum hit. It brings the body of the sound up towards the transient, so a cue can be
-        /// as loud as the Classic click without a higher peak. Zero leaves the shape alone.
         static func master(
             _ raw: [Double], level: Double, warmth: Double = 0, fade: Double = 0.008
         ) -> [Float] {
             let count = raw.count
             guard count > 1 else { return [Float](repeating: 0, count: count) }
 
-            // Block anything below about 30 Hz. Each partial starts at zero and swings one way
-            // first, which leaves the sum sitting slightly off centre.
-            let pole = 1 - 2 * Double.pi * 30 / sampleRate
+            let pole = 1 - 2 * Double.pi * 35 / sampleRate
             var shaped = [Double](repeating: 0, count: count)
             var previousInput = 0.0
             var previousOutput = 0.0
@@ -724,16 +1193,12 @@ extension SoundSynth {
                 }
             }
 
-            // A raised-cosine fade that reaches exactly zero on the last sample, so the buffer can
-            // end without a pop.
             let fadeLength = min(count - 1, max(1, Int(fade * sampleRate)))
             for n in (count - fadeLength)..<count {
                 let remaining = Double(count - 1 - n) / Double(fadeLength)
                 shaped[n] *= 0.5 - 0.5 * cos(Double.pi * remaining)
             }
 
-            // Whatever offset is left is spread across the cue under a window that is zero at both
-            // ends: far below hearing, and the first and last samples stay where they were.
             let mean = shaped.reduce(0, +) / Double(count)
             var windowSum = 0.0
             var window = [Double](repeating: 0, count: count)
@@ -771,8 +1236,7 @@ extension SoundSynth {
         }
     }
 
-    /// What Detent and Transport are made of: a buffer that parts are struck into. All times are
-    /// in milliseconds.
+    /// Mechanical resonance synthesizer with pitch-gliding modes and state-variable contact bursts.
     struct Hardware {
         private static let glideTime = 0.0045
         private var buffer: [Double]
@@ -781,7 +1245,6 @@ extension SoundSynth {
             buffer = [Double](repeating: 0, count: Int(sampleRate * milliseconds / 1_000))
         }
 
-        /// Damped resonances, all set off by one contact that takes `rise` ms.
         mutating func ring(at start: Double, gain: Double, rise: Double, modes: [Mode]) {
             let first = Int(sampleRate * start / 1_000)
             for mode in modes {
@@ -789,18 +1252,18 @@ extension SoundSynth {
                 var phase = 0.0
                 for n in first..<buffer.count {
                     let t = Double(n - first) / sampleRate
+                    let decayEnv = exp(-t / decay)
+                    if decayEnv < 1e-5 { break }
                     let onset = 1 - exp(-t * 1_000 / rise)
-                    buffer[n] += gain * mode.gain * onset * exp(-t / decay) * sin(phase)
+                    buffer[n] += gain * mode.gain * onset * decayEnv * sin(phase)
                     let pitch = mode.frequency * (1 + mode.glide * exp(-t / Self.glideTime))
                     phase += 2 * .pi * pitch / sampleRate
                 }
             }
         }
 
-        /// The surfaces touching: a very short burst of noise in a wide band around `centre`.
         mutating func scrape(at start: Double, gain: Double, decay: Double, centre: Double, seed: UInt64) {
             let first = Int(sampleRate * start / 1_000)
-            // A state-variable band-pass, which stays stable at any centre below half the sample rate.
             let g = tan(.pi * centre / sampleRate)
             let k = 1.25
             let a1 = 1 / (1 + g * (g + k))
@@ -818,18 +1281,27 @@ extension SoundSynth {
             }
         }
 
-        /// Rounds the peaks off, removes any offset, fades the tail to silence and sets the level.
-        /// `drive` adds the low overtones that let a small speaker suggest a note it cannot play.
         func rendered(peak: Double, drive: Double) -> [Float] {
             let count = buffer.count
-            let loudest = max(buffer.reduce(0) { max($0, abs($1)) }, 1e-9)
-            let fade = Int(sampleRate * 0.010)
-            var out = buffer.enumerated().map { n, value -> Double in
+            guard count > 1 else { return [Float](repeating: 0, count: count) }
+            // High-pass at 35 Hz to remove subsonic offset before soft saturation.
+            let pole = 1 - 2 * Double.pi * 35 / sampleRate
+            var filtered = [Double](repeating: 0, count: count)
+            var prevIn = 0.0
+            var prevOut = 0.0
+            for n in 0..<count {
+                let y = buffer[n] - prevIn + pole * prevOut
+                prevIn = buffer[n]
+                prevOut = y
+                filtered[n] = y
+            }
+            let loudest = max(filtered.reduce(0) { max($0, abs($1)) }, 1e-9)
+            let fade = Int(sampleRate * 0.009)
+            var out = filtered.enumerated().map { n, value -> Double in
                 let left = Double(count - 1 - n) / Double(fade)
                 let tail = left < 1 ? 0.5 - 0.5 * cos(.pi * left) : 1
                 return tanh(drive * value / loudest) * tail
             }
-            // Take the offset out under a window that is zero at both ends, so neither end steps.
             let window = (0..<count).map { n -> Double in
                 let s = sin(.pi * Double(n) / Double(count - 1))
                 return s * s
@@ -840,7 +1312,6 @@ extension SoundSynth {
             return out.map { Float($0 / top * peak) }
         }
 
-        /// SplitMix64, scaled to -1...1.
         private static func noise(_ state: inout UInt64) -> Double {
             state &+= 0x9E37_79B9_7F4A_7C15
             var z = state
@@ -848,50 +1319,6 @@ extension SoundSynth {
             z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
             z ^= z >> 31
             return Double(z >> 11) / Double(UInt64(1) << 53) * 2 - 1
-        }
-    }
-
-    /// What Frost Tap and Felt Halo are made of: one formula, evaluated a sample at a time.
-    enum Tone {
-        static func attack(_ t: Double, milliseconds: Double) -> Double {
-            1 - exp(-t / (milliseconds * 0.001))
-        }
-
-        static func render(
-            duration: Double,
-            level: Double,
-            body: (Double, Double) -> Double
-        ) -> [Float] {
-            let count = max(1, Int(sampleRate * duration))
-            let fadeSamples = max(1, Int(sampleRate * 0.005))
-            var seed: UInt64 = 0xD1B5_4A32_9C7E_1085
-            var previous = 0.0
-            var raw = [Double](repeating: 0, count: count)
-            var peak = 0.0
-            for index in 0..<count {
-                let t = Double(index) / sampleRate
-                seed = seed &* 2_862_933_555_777_941_757 &+ 3_037_000_493
-                let white = Double(seed >> 11) / Double(UInt64(1) << 53) * 2 - 1
-                let differentiated = white - previous
-                previous = white
-                let value = body(t, differentiated)
-                raw[index] = value.isFinite ? value : 0
-            }
-            // Remove the tiny deterministic bias introduced by the differentiated noise source.
-            let dc = raw.reduce(0, +) / Double(count)
-            for index in raw.indices {
-                raw[index] -= dc
-                peak = max(peak, abs(raw[index]))
-            }
-            guard peak > 0, peak.isFinite else { return raw.map { _ in 0 } }
-            return raw.enumerated().map { index, value in
-                let fadeDenominator = Double(max(1, fadeSamples - 1))
-                let tail = index >= count - fadeSamples
-                    ? Double(count - 1 - index) / fadeDenominator
-                    : 1.0
-                let output = value / peak * level * tail
-                return Float(output.isFinite ? output : 0)
-            }
         }
     }
 }

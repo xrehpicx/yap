@@ -112,7 +112,8 @@ struct SettingsTabView: View {
 
     // MARK: - Sound Effects
 
-    /// The switch, and the pack: its page lists all seven, and plays them.
+    /// The switch, and the pack studio: always accessible so users can audition all packs
+    /// and toggle live recording sounds from either screen.
     private var soundSection: some View {
         Section("Sound Effects") {
             Toggle(isOn: model.settingBinding(\.soundEffectsEnabled)) {
@@ -123,14 +124,14 @@ struct SettingsTabView: View {
                 }
             }
             .accessibilityIdentifier("settings_sound_effects")
-            if model.settings.soundEffectsEnabled {
-                YapSettingsLink(
-                    .sounds, "Sound Pack",
-                    systemImage: "waveform.path",
-                    value: model.settings.soundPack.displayName,
-                    identifier: "settings_sound_pack"
-                )
-            }
+            YapSettingsLink(
+                .sounds, "Sound Pack",
+                systemImage: "waveform.path",
+                value: model.settings.soundEffectsEnabled
+                    ? model.settings.soundPack.displayName
+                    : "\(model.settings.soundPack.displayName) · Off",
+                identifier: "settings_sound_pack"
+            )
         }
     }
 

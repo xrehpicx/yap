@@ -810,6 +810,23 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         }
     }
 
+    /// Sound Pack Settings wants a `.playback` preview session when nothing else owns the audio
+    /// session. Serialized on `lane` behind engine starts/stops, clip activations, and releases,
+    /// and atomically refused if the engine is running or an exclusive owner holds the session.
+    func activatePreviewSession(
+        _ claim: YapAudioSessionClaims.Claim,
+        switchOn: @escaping @Sendable () throws -> Void,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        YapAudioSessionClaims.shared.activatePreview(
+            claim,
+            on: lane,
+            isEngineRunning: { self.engine.isRunning },
+            switchOn: switchOn,
+            completion: completion
+        )
+    }
+
     /// iOS took the microphone: takes down whatever is there of the engine, and whatever
     /// a start that is under way or waiting on the queue brings up. Not waited for.
     func takeDownAfterLoss() {
@@ -1495,6 +1512,16 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// later claim has it by the time its turn comes.
     nonisolated func releaseAudioSession(_ claim: YapAudioSessionClaims.Claim) {
         engineHost.releaseSession(claim)
+    }
+
+    /// Sound Pack Settings preview activation, serialized on the audio queue behind engine and
+    /// camera clip work so it never reconfigures the audio session under a recording or clip.
+    nonisolated func activatePreviewAudioSession(
+        _ claim: YapAudioSessionClaims.Claim,
+        switchOn: @escaping @Sendable () throws -> Void,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        engineHost.activatePreviewSession(claim, switchOn: switchOn, completion: completion)
     }
 
     private func releaseEngineIfIdle() {
