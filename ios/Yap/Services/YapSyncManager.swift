@@ -333,11 +333,12 @@ final class YapSyncManager: ObservableObject {
     /// unless the person typed their own. Returns `true` when Settings changed.
     private func autoFillExtraHost(from reported: String?, port: Int, state: inout YapSyncState) -> Bool {
         var settings = store.loadSettings()
-        guard YapTailscaleAutoFill.apply(reported: reported, port: port, settings: &settings, state: &state) else {
-            return false
-        }
-        store.saveSettings(settings)
-        return true
+        var filled = state
+        let changed = YapTailscaleAutoFill.apply(reported: reported, port: port, settings: &settings, state: &filled)
+        // Not noted as filled in when it could not be: the next sync does it then.
+        if changed, !store.saveSettings(settings) { return false }
+        state = filled
+        return changed
     }
 
     /// Forgets one paired Mac. When it was the Primary Sync Mac the next one takes over,
@@ -852,6 +853,7 @@ final class YapSyncManager: ObservableObject {
         )
 
         var changed = false
+        var isAllSaved = true
         if merged.history != local.history {
             store.saveHistory(merged.history)
             changed = true
@@ -864,7 +866,7 @@ final class YapSyncManager: ObservableObject {
             var settings = store.loadSettings()
             settings.vocabulary = merged.vocabulary
             settings.snippets = merged.snippets
-            store.saveSettings(settings)
+            isAllSaved = store.saveSettings(settings)
             changed = true
         }
         if merged.learned != local.learned {
@@ -875,7 +877,8 @@ final class YapSyncManager: ObservableObject {
             changed = true
         }
 
-        if response.serverTime > 0 {
+        // Otherwise the next sync asks for the same again.
+        if response.serverTime > 0, isAllSaved {
             next.lastServerTime = response.serverTime
         }
         next.lastPushedAt = builtAt.timeIntervalSince1970
@@ -1155,8 +1158,7 @@ final class YapSyncManager: ObservableObject {
         guard settings.macCompanionHost != host || settings.macCompanionPort != port else { return false }
         settings.macCompanionHost = host
         settings.macCompanionPort = port
-        store.saveSettings(settings)
-        return true
+        return store.saveSettings(settings)
     }
 
     // MARK: - Tokens

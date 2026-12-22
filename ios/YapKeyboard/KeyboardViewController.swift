@@ -1146,7 +1146,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             return
         }
         fresh.defaultCatchUpWindow = window
-        store.saveSettings(fresh)
+        guard store.saveSettings(fresh) else { return flash("Couldn't save. Try again") }
         settings = fresh
     }
 

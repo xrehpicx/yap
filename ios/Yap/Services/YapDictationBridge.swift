@@ -344,6 +344,8 @@ final class YapAppModel: ObservableObject {
     private var liveActivityCatchUp: (key: LiveCatchUpKey, value: YapLiveActivityCatchUp)?
     private var quickPasteTask: Task<Void, Never>?
     private var islandEndTask: Task<Void, Never>?
+    /// Settings that could not be saved yet: see `retrySettingsSave`.
+    private var settingsSaveRetry: Task<Void, Never>?
     private var islandCaptureStarted = false
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
@@ -827,6 +829,20 @@ final class YapAppModel: ObservableObject {
 
     /// Takes over settings another process saved: Yap Keyboard changes the Catch-Up window.
     private func adoptStoredSettings() {
+        guard settingsSaveRetry == nil else {
+            // What was chosen here is not saved yet and stays. What a sync has brought
+            // meanwhile is added to it, or saving it would undo that.
+            let stored = store.loadSettings()
+            settings.vocabulary = YapSyncMerger.mergeVocabulary(
+                settings.vocabulary, stored.vocabulary.map(YapSyncVocabularyEntry.init)
+            )
+            settings.snippets = YapSyncMerger.mergeSnippets(
+                settings.snippets, stored.snippets.map(YapSyncSnippet.init)
+            )
+            settings.macCompanionHost = stored.macCompanionHost
+            settings.macCompanionPort = stored.macCompanionPort
+            return
+        }
         let loaded = store.loadSettings()
         guard loaded != settings else { return }
         let wasLocked = settings.privacyLockEnabled
@@ -3512,7 +3528,7 @@ final class YapAppModel: ObservableObject {
         let wasNeeded = previous.needsNotifications
         guard previous != alerts else { return }
         settings.ambientAlerts = alerts
-        store.saveSettings(settings)
+        retrySettingsSave(unless: store.saveSettings(settings))
         // Logged when a switch or a category changes, not for every letter typed. Counts
         // only: the watch words themselves are never written down.
         var withoutWords = previous
@@ -4470,10 +4486,12 @@ final class YapAppModel: ObservableObject {
         guard effects.changed else { return }
         var next = settings
         next.privacyLockEnabled = enabled
+        var isSaved = false
         YapVisualCaptureService.shared.setPrivacyLock(enabled) {
-            store.saveSettings(next)
+            isSaved = store.saveSettings(next)
         }
         settings.privacyLockEnabled = enabled
+        retrySettingsSave(unless: isSaved)
         applyPrivacyLockEffects(effects)
         yapLog(.app, "privacy_lock", ["on": enabled])
     }
@@ -4513,10 +4531,30 @@ final class YapAppModel: ObservableObject {
     // MARK: - Settings, Vocabulary & Snippets
 
     func saveSettings() {
-        store.saveSettings(settings)
+        retrySettingsSave(unless: store.saveSettings(settings))
         refreshSpeechVocabulary()
         refreshCatchUp()
         syncRemoteMacMirrorSwitch()
+    }
+
+    /// The store saves nothing while Yap Keyboard is in the middle of saving. What the user
+    /// chose here, Privacy Lock above all, is saved a moment later then, and is not replaced
+    /// by the stored settings before that (`adoptStoredSettings`).
+    private func retrySettingsSave(unless isSaved: Bool) {
+        settingsSaveRetry?.cancel()
+        settingsSaveRetry = nil
+        guard !isSaved else { return }
+        yapLog(.app, "settings.save_retry")
+        settingsSaveRetry = Task { @MainActor [weak self] in
+            var wait = 0.5
+            while true {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let self else { return }
+                if self.store.saveSettings(self.settings) { break }
+                wait = min(wait * 2, 30)
+            }
+            self?.settingsSaveRetry = nil
+        }
     }
 
     // MARK: - Yap Keyboard Preferences

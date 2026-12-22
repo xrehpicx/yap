@@ -316,6 +316,109 @@ final class YapKeyboardPowerPackDrawerTests: XCTestCase {
         }
     }
 
+    /// One damaged copy does not hide what the other one says, however far ahead that is.
+    func testADamagedCopyNeverTakesTheKeyboardLockGenerationBack() throws {
+        let key = "yap.shared.settings.v1"
+        let file = folder.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let ahead: UInt64 = 2_000_000_000_000_000
+        var settings = YapSettings()
+        settings.privacyLockGeneration = ahead
+        XCTAssertTrue(store.saveSettings(settings))
+        XCTAssertEqual(generation, ahead)
+        let damages: [(String, () throws -> Void)] = [
+            ("the defaults", { defaults.set("not data", forKey: key) }),
+            ("the file", { try Data("{".utf8).write(to: file) }),
+            ("both", { try Data("{".utf8).write(to: file); defaults.set(7, forKey: key) }),
+            ("the lock file", { try Data("no number, and a good deal longer than one".utf8).write(to: self.store.settingsLockURL) }),
+        ]
+        var before = ahead
+        for (what, damage) in damages {
+            for isOn in [false, true] {
+                try damage()
+                XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+                XCTAssertGreaterThan(generation, before, "\(what), lock on: \(isOn)")
+                before = generation
+            }
+        }
+        // Gone altogether, as if Yap were new: what waited from before is still told apart.
+        try FileManager.default.removeItem(at: file)
+        defaults.removeObject(forKey: key)
+        setLock(false)
+        XCTAssertEqual(generation, before)
+        // Nor does it run over.
+        settings.privacyLockGeneration = .max
+        store.saveSettings(settings)
+        defaults.set("not data", forKey: key)
+        store.saveSettings(YapSettings())
+        XCTAssertEqual(generation, .max)
+    }
+
+    /// The other process is in the middle of saving and does not get done.
+    func testNothingIsSavedWithoutTheLockOnTheKeyboardSettings() throws {
+        setLock(true)
+        let file = folder.appendingPathComponent(YapDrawerSharedFiles.settingsName)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let saved = try Data(contentsOf: file)
+        let other = open(store.settingsLockURL.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(other, 0)
+        XCTAssertEqual(flock(other, LOCK_EX | LOCK_NB), 0)
+        store.settingsLockWait = 0.05
+        for isOn in [false, true] {
+            XCTAssertFalse(store.saveSettings(YapSettings(privacyLockEnabled: isOn)))
+            XCTAssertEqual(try Data(contentsOf: file), saved)
+            XCTAssertEqual(defaults.data(forKey: "yap.shared.settings.v1"), saved)
+        }
+        XCTAssertEqual(generation, 1)
+        XCTAssertTrue(store.loadPrivacyLockEnabled())
+        close(other)
+        // The lock that could not be saved was on all the same: it counts, once.
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertEqual(generation, 2)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertEqual(generation, 2)
+        // Nor when there can be no lock file at all.
+        try FileManager.default.removeItem(at: store.settingsLockURL)
+        try FileManager.default.createDirectory(at: store.settingsLockURL, withIntermediateDirectories: false)
+        XCTAssertFalse(store.saveSettings(YapSettings()))
+        XCTAssertEqual(generation, 2)
+    }
+
+    /// It waits for a save that does get done.
+    func testSavingWaitsForTheOtherProcessToFinishWithTheKeyboardSettings() throws {
+        let other = open(store.settingsLockURL.path, O_RDWR)
+        XCTAssertEqual(flock(other, LOCK_EX | LOCK_NB), 0)
+        store.settingsLockWait = 60
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { close(other) }
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertEqual(generation, 1)
+    }
+
+    /// Yap and the keyboard both start for the first time: no folder, no lock file, and every
+    /// save has to go through.
+    func testTheFirstKeyboardSettingsOfANewInstallAreSaved() throws {
+        let suite = try XCTUnwrap(suite)
+        for round in 0..<20 {
+            let fresh = folder.appendingPathComponent("new-\(round)/YapShared")
+            let stores = try (0..<4).map { _ in
+                let store = YapSharedStore(
+                    customContainerURL: fresh, customDefaults: try XCTUnwrap(UserDefaults(suiteName: "\(suite)-new")),
+                    enableDarwinNotifications: false
+                )
+                store.settingsLockWait = 60
+                return store
+            }
+            try FileManager.default.removeItem(at: fresh.deletingLastPathComponent())
+            let failed = Flag()
+            DispatchQueue.concurrentPerform(iterations: 4) { index in
+                if !stores[index].saveSettings(YapSettings(privacyLockEnabled: true)) { failed.set() }
+            }
+            XCTAssertFalse(failed.isSet, "round \(round)")
+            XCTAssertEqual(stores[0].loadSettings().privacyLockGeneration, 4, "round \(round)")
+            UserDefaults.standard.removePersistentDomain(forName: "\(suite)-new")
+        }
+    }
+
     func testSettingsFromBeforeTheKeyboardLockGenerationReadAsZero() throws {
         let old = try JSONDecoder().decode(YapSettings.self, from: Data(#"{"privacyLockEnabled":true}"#.utf8))
         XCTAssertTrue(old.privacyLockEnabled)
