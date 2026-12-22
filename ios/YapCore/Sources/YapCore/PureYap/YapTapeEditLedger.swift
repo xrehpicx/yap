@@ -111,6 +111,9 @@ public enum YapTapeLedgerError: Error, Equatable, Sendable {
     case notFound
     /// Times, text or a clip id the ledger does not take.
     case invalid
+    /// Something else, such as a keyboard that was suspended, held the file for as long as this
+    /// could wait. Nothing was read or changed: try again.
+    case busy
     /// The file cannot be read or written now (the iPhone is locked, or the disk is full), or
     /// it is not one this store may touch: a symbolic link, on the way to it or in its place,
     /// or something larger than the store ever writes. What is on disk is left alone.
@@ -259,7 +262,8 @@ struct YapTapeEditLedger: Codable, Equatable {
 /// Yap, its extensions and two threads never write over each other. Nothing is kept in
 /// memory in between: there is no old copy that could bring a deleted edit back.
 ///
-/// The file lock is held for one small read and write, never across an `await`.
+/// The file lock is held for one small read and write, never across an `await`, and nobody
+/// waits for it longer than `lockTimeout`.
 ///
 /// No symbolic link is followed, to the folder, the ledger or its lock. With one in the way
 /// every call throws `unavailable`, and what it points to is not read, written or deleted.
@@ -274,7 +278,10 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
     let directory: URL
     var fileURL: URL { directory.appendingPathComponent(Self.fileName) }
     private let locks: @Sendable () -> YapTapeLocks
+    /// Held no longer than one wait for the file lock and one small read and write.
     private let threadLock = NSLock()
+    /// Set before the store is used.
+    var lockTimeout = YapNoFollowFolder.lockTimeout
 
     /// - Parameter locks: asked before every read and write, and again when the file is held.
     public init(directory: URL, locks: @escaping @Sendable () -> YapTapeLocks) {
@@ -420,7 +427,9 @@ public final class YapTapeEditLedgerStore: @unchecked Sendable {
         defer { threadLock.unlock() }
         do {
             let folder = try YapNoFollowFolder(directory, creating: true)
-            return try folder.holdingLock(Self.lockName) { try body(folder) }
+            return try folder.holdingLock(Self.lockName, timeout: lockTimeout) { try body(folder) }
+        } catch YapNoFollowFolder.Failure.lockTimeout {
+            throw YapTapeLedgerError.busy
         } catch is YapNoFollowFolder.Failure {
             throw YapTapeLedgerError.unavailable
         }

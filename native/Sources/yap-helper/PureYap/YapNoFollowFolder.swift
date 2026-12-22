@@ -18,6 +18,8 @@ final class YapNoFollowFolder {
         /// A link, something that is not a plain file, a path with `..`, or a file that is
         /// larger than it may be.
         case refused
+        /// Somebody else held the lock for as long as this could wait. Nothing was done.
+        case lockTimeout
         /// It cannot be opened, read or written now.
         case unavailable
     }
@@ -26,10 +28,26 @@ final class YapNoFollowFolder {
     static let completeUnlessOpen: Int32 = 2
     static let noProtection: Int32 = 4
 
+    /// How long to wait for a lock that is held for one small read and write.
+    static let lockTimeout: TimeInterval = 2
+    /// Nobody waits longer than this, whatever they ask for.
+    static let maxLockTimeout: TimeInterval = 30
+
     private let descriptor: Int32
 
-    init(_ url: URL, creating: Bool) throws {
+    convenience init(_ url: URL, creating: Bool) throws {
         guard let path = Self.checkedPath(url) else { throw Failure.refused }
+        try self.init(path: path, creating: creating)
+    }
+
+    /// The folder the file `url` is in, and the file's name there. The whole of `url` is checked
+    /// before it is taken apart: a folder and a name can each look fine without the other.
+    static func containing(_ url: URL, creating: Bool) throws -> (folder: YapNoFollowFolder, name: String) {
+        guard let path = checkedPath(url), let (above, name) = split(path), isFileName(name) else { throw Failure.refused }
+        return (try YapNoFollowFolder(path: above, creating: creating), name)
+    }
+
+    private init(path: String, creating: Bool) throws {
         let opened = Self.openFolder(path, creating: creating)
         guard opened >= 0 else { throw Self.failure(errno) }
         descriptor = opened
@@ -89,12 +107,28 @@ final class YapNoFollowFolder {
     }
 
     /// Runs `body` while nobody else, in this process or another, holds the lock file `name`.
-    func holdingLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
+    /// Throws `lockTimeout`, without running it, when the lock is not free within `timeout`
+    /// seconds: whoever holds it may be suspended, and never let go.
+    func holdingLock<T>(_ name: String, timeout: TimeInterval = lockTimeout, _ body: () throws -> T) throws -> T {
         let lock = try openLock(name)
         defer { close(lock) }
-        guard Self.retrying({ flock(lock, LOCK_EX) }) == 0 else { throw Failure.unavailable }
+        try Self.acquire(lock, within: min(timeout, Self.maxLockTimeout))
         defer { flock(lock, LOCK_UN) }
         return try body()
+    }
+
+    /// Asks at least once, then again after 1, 2, 4... and at most 50 ms, until the time is up.
+    private static func acquire(_ lock: Int32, within timeout: TimeInterval) throws {
+        // Not the time of day, which can be set back.
+        let start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        var pause: TimeInterval = 0.001
+        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else { throw Failure.unavailable }
+            let left = timeout - TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1_000_000_000
+            guard left > 0 else { throw Failure.lockTimeout }
+            usleep(useconds_t(min(pause, left) * 1_000_000))
+            pause = min(pause * 2, 0.05)
+        }
     }
 
     /// With `O_CREAT` alone, APFS can say there is no such folder when several create the file
@@ -140,12 +174,18 @@ final class YapNoFollowFolder {
     /// The path to open, or `nil` for one that is never opened.
     static func checkedPath(_ url: URL) -> String? {
         guard url.isFileURL else { return nil }
-        let path = url.path
-        // Bytes, not characters: an accent after a slash makes the two one character.
+        // As it was written, and what it was written relative to: resolving one against the
+        // other takes a `..` away.
+        var written: URL? = url
+        while let part = written {
+            guard isPlain(part.relativeString) else { return nil }
+            written = part.baseURL
+        }
+        // `url.path` will not do. It leaves `%00` and `%2F` as they are, as if that was the name.
+        var path = url.path(percentEncoded: false)
+        guard path.utf8.first == slash, isPlain(url.absoluteString), !hasParentOrNul(path.utf8) else { return nil }
+        while path.utf8.count > 1, path.utf8.last == slash { path.unicodeScalars.removeLast() }
         let bytes = Array(path.utf8)
-        guard bytes.first == UInt8(ascii: "/"), !bytes.contains(0),
-              !bytes.split(separator: UInt8(ascii: "/")).contains(where: { $0.elementsEqual("..".utf8) })
-        else { return nil }
         // The system's own links, and the only ones there may be: temporary folders and some
         // containers are named by way of them.
         for alias in ["/var", "/tmp"] where bytes.elementsEqual(alias.utf8) || bytes.starts(with: (alias + "/").utf8) {
@@ -154,15 +194,57 @@ final class YapNoFollowFolder {
         return path
     }
 
+    private static let slash = UInt8(ascii: "/")
+
+    /// Bytes, not characters: an accent after a slash makes the two one character.
+    private static func hasParentOrNul<Bytes: Collection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {
+        bytes.contains(0) || bytes.split(separator: slash).contains { $0.elementsEqual("..".utf8) }
+    }
+
+    /// `false` for a URL that says, or hides behind `%`, something no path of ours has: `..`, a
+    /// zero, a slash inside a name, or bytes that are not text.
+    private static func isPlain(_ urlString: String) -> Bool {
+        let coded = Array(urlString.utf8)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(coded.count)
+        var index = 0
+        while index < coded.count {
+            guard coded[index] == UInt8(ascii: "%") else {
+                bytes.append(coded[index])
+                index += 1
+                continue
+            }
+            guard index + 2 < coded.count, let high = hexDigit(coded[index + 1]), let low = hexDigit(coded[index + 2]),
+                  high << 4 | low != slash else { return false }
+            bytes.append(high << 4 | low)
+            index += 3
+        }
+        return !hasParentOrNul(bytes) && String(validatingUTF8: bytes.map { CChar(bitPattern: $0) } + [0]) != nil
+    }
+
+    private static func hexDigit(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): return byte - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): return byte - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): return byte - UInt8(ascii: "A") + 10
+        default: return nil
+        }
+    }
+
+    /// The folder above, and the last name. `nil` for the topmost folder.
+    private static func split(_ path: String) -> (above: String, name: String)? {
+        let bytes = Array(path.utf8)
+        guard let cut = bytes.lastIndex(of: slash), cut + 1 < bytes.count else { return nil }
+        return (cut == 0 ? "/" : String(decoding: bytes[..<cut], as: UTF8.self), String(decoding: bytes[(cut + 1)...], as: UTF8.self))
+    }
+
     /// -1 with `errno` when it cannot be had. `O_NOFOLLOW_ANY` has the kernel refuse a link in
     /// any part of the path. Opening the folders above one after another would not do: an app
     /// may not open those that hold its container.
     private static func openFolder(_ path: String, creating: Bool) -> Int32 {
         let found = retrying { open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
         guard found < 0, errno == ENOENT, creating else { return found }
-        let name = (path as NSString).lastPathComponent
-        let above = (path as NSString).deletingLastPathComponent
-        guard !above.isEmpty, above != path else {
+        guard let (above, name) = split(path) else {
             errno = ENOENT
             return -1
         }

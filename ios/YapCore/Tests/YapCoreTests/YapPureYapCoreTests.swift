@@ -462,13 +462,118 @@ final class YapTapeEditLedgerLinkTests: XCTestCase {
         XCTAssertNil(YapNoFollowFolder.checkedPath(URL(string: "https://example.com/a")!))
     }
 
+    func testAPathThatHidesSomethingIsRefused() throws {
+        func hostile(in folder: String) -> [(String, URL?)] {
+            let base = URL(string: "file://\(folder)/a/")!
+            return [
+                ("a zero", URL(fileURLWithPath: folder + "/\0foo")), ("a coded zero", URL(string: "file://\(folder)/%00foo")),
+                ("a zero added later", URL(fileURLWithPath: folder).appendingPathComponent("\0foo")),
+                ("not text", URL(string: "file://\(folder)/%FFfoo")), ("coded slashes", URL(string: "file://\(folder)/a%2F..%2Fb")),
+                ("one coded slash", URL(string: "file://\(folder)/a%2fb")), ("coded dots", URL(string: "file://\(folder)/%2e%2E/b")),
+                ("up from the base", URL(string: "../b", relativeTo: base)),
+                ("a path up from the base", URL(fileURLWithPath: "../b", relativeTo: base)),
+                ("up inside the base", URL(string: "b", relativeTo: URL(string: "file://\(folder)/a/../c/"))),
+                ("an accent after the slash", URL(fileURLWithPath: folder + "/a/../\u{0301}escape")),
+                ("a coded accent", URL(string: "file://\(folder)/a/../%CC%81escape")),
+                ("coded dots and an accent", URL(string: "file://\(folder)/a/%2E./%CC%81e")),
+            ]
+        }
+        for (name, url) in hostile(in: "/tmp") {
+            XCTAssertNil(YapNoFollowFolder.checkedPath(try XCTUnwrap(url, name)), name)
+        }
+        for (name, url) in hostile(in: root.path) {
+            let url = try XCTUnwrap(url, name)
+            XCTAssertThrowsError(try YapNoFollowFolder(url, creating: true), name) {
+                XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused, name)
+            }
+            XCTAssertThrowsError(try YapNoFollowFolder.containing(url, creating: true), name) {
+                XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .refused, name)
+            }
+        }
+        assertRefused(store(in: root.appendingPathComponent("\0tape")))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), ["outside"], "nothing was made")
+    }
+
+    func testAnUnusualButHonestPathIsKept() throws {
+        for path in ["/a b/caf\u{E9}/x?#;%41", "/a/..b/c..", "/a/\u{0301}x", "/a%2F..%2Fb"] {
+            let checked = YapNoFollowFolder.checkedPath(URL(fileURLWithPath: path, isDirectory: true))
+            XCTAssertEqual(checked, path)
+        }
+        XCTAssertEqual(YapNoFollowFolder.checkedPath(URL(string: "b/c", relativeTo: URL(string: "file:///tmp/a/"))!), "/private/tmp/a/b/c")
+        let (folder, name) = try YapNoFollowFolder.containing(root.appendingPathComponent("new/\u{0301}x.json"), creating: true)
+        try folder.replace(name, with: Data("1".utf8), maxBytes: 9, temporaryName: "t")
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.appendingPathComponent("new").path).count, 1)
+        XCTAssertEqual(try folder.contents(of: name, maxBytes: 9), Data("1".utf8))
+    }
+
+    // MARK: Waiting for the Lock
+
+    /// Holds the lock the way another process would, by a descriptor of its own. Lets go after ten
+    /// seconds, so that a wait without an end fails the test and does not hang it.
+    private func holdLock(_ url: URL) throws -> () -> Void {
+        let file = Darwin.open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(file, 0)
+        XCTAssertEqual(flock(file, LOCK_EX | LOCK_NB), 0)
+        let release = DispatchWorkItem { close(file) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: release)
+        return {
+            // Unless it was let go by itself.
+            guard release.wait(timeout: .now()) == .timedOut else { return }
+            release.cancel()
+            close(file)
+        }
+    }
+
+    func testALockThatIsNeverLetGoIsNotWaitedForWithoutEnd() throws {
+        let folder = try YapNoFollowFolder(root, creating: false)
+        let letGo = try holdLock(root.appendingPathComponent("lock"))
+        for timeout in [0.2, 0, -1, .nan] {
+            XCTAssertThrowsError(try folder.holdingLock("lock", timeout: timeout) { XCTFail("ran without the lock") }) {
+                XCTAssertEqual($0 as? YapNoFollowFolder.Failure, .lockTimeout)
+            }
+        }
+        letGo()
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 0) { 7 }, 7, "free, it is had at the first try")
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 0) { 8 }, 8, "and let go again")
+    }
+
+    func testALockThatIsLetGoInTimeIsHad() throws {
+        let folder = try YapNoFollowFolder(root, creating: false)
+        let letGo = try holdLock(root.appendingPathComponent("lock"))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2, execute: letGo)
+        XCTAssertEqual(try folder.holdingLock("lock", timeout: 30) { 7 }, 7)
+    }
+
+    func testALedgerThatIsHeldSaysSoAndIsLeftAlone() throws {
+        let store = store(in: folder)
+        store.lockTimeout = 0.1
+        let edit = try XCTUnwrap(YapTapeEdit(
+            sourceClipID: "clip-1", startSeconds: 0, endSeconds: 1, rawHeardText: "a", finalText: "b", createdAt: noon))
+        let ticket = try store.ticket(now: noon)
+        try store.record(edit, ticket: ticket, now: noon)
+        let before = try Data(contentsOf: store.fileURL)
+        let letGo = try holdLock(folder.appendingPathComponent("tape-edits.lock"))
+        for call in [
+            { _ = try store.tap(edit.id) }, { _ = try store.ticket(now: noon) }, { try store.delete(edit.id, now: noon) },
+            { try store.reset() },
+        ] as [() throws -> Void] {
+            XCTAssertThrowsError(try call()) { XCTAssertEqual($0 as? YapTapeLedgerError, .busy) }
+        }
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), before)
+        letGo()
+        XCTAssertEqual(try store.tap(edit.id), edit)
+    }
+
     func testManyMakingTheLockAtOnceAllGetIt() throws {
         for round in 0..<20 {
             let directory = root.appendingPathComponent("race-\(round)")
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
             let failures = Failures()
             DispatchQueue.concurrentPerform(iterations: 8) { _ in
-                do { _ = try self.store(in: directory).ticket(now: noon) } catch { failures.add(error) }
+                let store = self.store(in: directory)
+                // Eight wait in line, on a Mac that may be busy.
+                store.lockTimeout = 30
+                do { _ = try store.ticket(now: noon) } catch { failures.add(error) }
             }
             XCTAssertEqual(failures.count, 0)
         }
@@ -1137,15 +1242,23 @@ final class YapRoomChapterEngineTests: XCTestCase {
 
     func testABoundarySnapsToTheNearestThingTheRoomDid() {
         let cues = [cue(.silence, 95, 99), cue(.knock, 106, 107), cue(.applause, 200, 206), cue(.musicOff, 300, 300.1)]
-        XCTAssertEqual(YapRoomChapterEngine.snap(100, to: cues)?.seconds, 99, "after the silence")
-        XCTAssertEqual(YapRoomChapterEngine.snap(105, to: cues)?.kind, .knock)
-        XCTAssertEqual(YapRoomChapterEngine.snap(203, to: cues)?.seconds, 206, "after the applause")
-        XCTAssertEqual(YapRoomChapterEngine.snap(295, to: cues)?.seconds, 300)
-        XCTAssertNil(YapRoomChapterEngine.snap(150, to: cues), "nothing near")
-        XCTAssertNil(YapRoomChapterEngine.snap(.nan, to: cues))
-        XCTAssertNil(YapRoomChapterEngine.snap(100, to: cues, radius: .infinity))
+        XCTAssertEqual(YapRoomChapterEngine.snap(100, to: cues, locks: open)?.seconds, 99, "after the silence")
+        XCTAssertEqual(YapRoomChapterEngine.snap(105, to: cues, locks: open)?.kind, .knock)
+        XCTAssertEqual(YapRoomChapterEngine.snap(203, to: cues, locks: open)?.seconds, 206, "after the applause")
+        XCTAssertEqual(YapRoomChapterEngine.snap(295, to: cues, locks: open)?.seconds, 300)
+        XCTAssertNil(YapRoomChapterEngine.snap(150, to: cues, locks: open), "nothing near")
+        XCTAssertNil(YapRoomChapterEngine.snap(.nan, to: cues, locks: open))
+        XCTAssertNil(YapRoomChapterEngine.snap(100, to: cues, radius: .infinity, locks: open))
         // In a silence that ends out of reach, any cut is clean. It never moves past the radius.
-        XCTAssertEqual(YapRoomChapterEngine.snap(100, to: [cue(.silence, 98, 200)])?.seconds, 108)
+        XCTAssertEqual(YapRoomChapterEngine.snap(100, to: [cue(.silence, 98, 200)], locks: open)?.seconds, 108)
+    }
+
+    func testLockedNothingSnaps() {
+        let cues = [cue(.silence, 95, 99), cue(.knock, 106, 107)]
+        XCTAssertNotNil(YapRoomChapterEngine.snap(100, to: cues, locks: open))
+        for locks in closed + [YapTapeLocks(privacyLocked: nil, vaultLocked: nil), YapTapeLocks(privacyLocked: true, vaultLocked: true)] {
+            XCTAssertNil(YapRoomChapterEngine.snap(100, to: cues, locks: locks), "\(locks)")
+        }
     }
 
     func testChaptersCoverTheRecordingAndFollowTheRoom() {

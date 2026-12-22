@@ -230,7 +230,7 @@ public struct YapRoomChapter: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// Makes the chapters and keeps them. Everything here takes the locks: with one on, or not
-/// known to be off, no chapter, title or highlight comes out.
+/// known to be off, no chapter, title, highlight or time comes out.
 public enum YapRoomChapterEngine {
     public static let minSilenceSeconds: Double = 3.5
     public static let defaultSnapRadius: Double = 8
@@ -282,11 +282,12 @@ public enum YapRoomChapterEngine {
 
     // MARK: Making Chapters
 
-    /// The nearest thing the room did within `radius` of `candidate`.
+    /// The nearest thing the room did within `radius` of `candidate`. `nil` while locked: when
+    /// the room went quiet or somebody knocked is something that was heard, too.
     public static func snap(
-        _ candidate: Double, to cues: [YapRoomCue], radius: Double = defaultSnapRadius
+        _ candidate: Double, to cues: [YapRoomCue], radius: Double = defaultSnapRadius, locks: YapTapeLocks
     ) -> (seconds: Double, kind: YapRoomCue.Kind)? {
-        guard YapTapeTime.isValid(candidate), radius.isFinite, radius >= 0 else { return nil }
+        guard locks.isOpen, YapTapeTime.isValid(candidate), radius.isFinite, radius >= 0 else { return nil }
         return cues
             .compactMap { cue in cue.snapPoint(near: candidate, radius: radius).map { (seconds: $0, kind: cue.kind) } }
             .min { abs($0.seconds - candidate) < abs($1.seconds - candidate) }
@@ -315,7 +316,7 @@ public enum YapRoomChapterEngine {
                 starts[0].title = shift.title
                 continue
             }
-            let snapped = snap(shift.atSeconds, to: cues, radius: snapRadius)
+            let snapped = snap(shift.atSeconds, to: cues, radius: snapRadius, locks: locks)
             let seconds = snapped?.seconds ?? shift.atSeconds
             guard let last = starts.last, seconds > last.seconds, seconds < totalDuration,
                   seconds - last.seconds >= minChapterDuration,

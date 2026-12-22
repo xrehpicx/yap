@@ -987,8 +987,45 @@ enum AmbientOpenLoopStore {
     // MARK: Storage
 
     /// Serializes every read-modify-write of `open-loops.json` + its dismissed-keys sidecar
-    /// (slice commits on the audio I/O queue race UI completes / dismisses on main).
+    /// (slice commits on the audio I/O queue race UI completes / dismisses on main). Held no
+    /// longer than one wait for the file lock and what is done under it.
     private static let lock = NSRecursiveLock()
+    /// The store whose file lock is held now. Read and set holding `lock`.
+    private static var lockedURL: URL?
+    /// How long to wait for another process, such as `yap loops`, to finish its change.
+    static var lockTimeout = YapNoFollowFolder.lockTimeout
+
+    /// One lock for the loops and their dismissed keys: they change together.
+    static func lockURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(lockName(for: url.lastPathComponent))
+    }
+
+    private static func lockName(for name: String) -> String { ".\(name).lock" }
+
+    /// Runs `body`, everything from reading the store to writing it back, while no other thread
+    /// or process changes it. A change made inside another is part of it. When the lock cannot be
+    /// had `body` does not run, nothing is written, and the result is `fallback`.
+    ///
+    /// Reading alone takes no lock: each file is replaced whole, so there is always a whole one.
+    private static func changing<T>(
+        _ url: URL, creating: Bool = false, otherwise fallback: @autoclosure () -> T, _ body: () -> T
+    ) -> T {
+        lock.lock(); defer { lock.unlock() }
+        guard lockedURL != url else { return body() }
+        do {
+            let (folder, name) = try YapNoFollowFolder.containing(url, creating: creating)
+            return try folder.holdingLock(lockName(for: name), timeout: lockTimeout) {
+                let outer = lockedURL
+                lockedURL = url
+                defer { lockedURL = outer }
+                return body()
+            }
+        } catch {
+            // Without a folder there are no loops to change.
+            if error as? YapNoFollowFolder.Failure != .missing { Log.info("open loops were not changed: \(error)") }
+            return fallback()
+        }
+    }
 
     static func dedupeKey(sessionId: String, text: String) -> String {
         "\(sessionId)::\(text.lowercased())"
@@ -1046,7 +1083,6 @@ enum AmbientOpenLoopStore {
     }
 
     static func loadDismissedKeys(for url: URL = defaultURL) -> Set<String> {
-        lock.lock(); defer { lock.unlock() }
         guard let data = contents(of: dismissedURL(for: url)),
               let keys = try? JSONDecoder().decode([String].self, from: data)
         else { return [] }
@@ -1054,19 +1090,20 @@ enum AmbientOpenLoopStore {
     }
 
     private static func saveDismissedKeys(_ keys: Set<String>, for url: URL) {
-        let target = dismissedURL(for: url)
-        if keys.isEmpty {
-            try? YapNoFollowFolder(target.deletingLastPathComponent(), creating: false).remove(target.lastPathComponent)
-            return
+        changing(url, creating: true, otherwise: ()) {
+            let target = dismissedURL(for: url)
+            if keys.isEmpty {
+                if let (folder, name) = try? YapNoFollowFolder.containing(target, creating: false) { try? folder.remove(name) }
+                return
+            }
+            // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
+            let bounded = Array(keys.sorted().suffix(500))
+            guard let data = try? JSONEncoder().encode(bounded) else { return }
+            replace(target, with: data)
         }
-        // Bounded: keep the newest-sorted 500 keys (dismissals are rare).
-        let bounded = Array(keys.sorted().suffix(500))
-        guard let data = try? JSONEncoder().encode(bounded) else { return }
-        replace(target, with: data)
     }
 
     static func load(from url: URL = defaultURL) -> [AmbientOpenLoop] {
-        lock.lock(); defer { lock.unlock() }
         guard let data = contents(of: url),
               let decoded = try? JSONDecoder().decode([AmbientOpenLoop].self, from: data)
         else { return [] }
@@ -1074,11 +1111,10 @@ enum AmbientOpenLoopStore {
     }
 
     static func save(_ items: [AmbientOpenLoop], to url: URL = defaultURL) {
-        lock.lock(); defer { lock.unlock() }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? enc.encode(items) else { return }
-        replace(url, with: data)
+        changing(url, creating: true, otherwise: ()) { replace(url, with: data) }
     }
 
     /// Far more than 120 loops with their context, or 500 keys, take. A larger file is not one
@@ -1088,28 +1124,30 @@ enum AmbientOpenLoopStore {
     /// `nil` when there is no file, and when it is not one to trust: behind a symbolic link
     /// (its own, or that of any folder above it), not a plain file, or too large.
     private static func contents(of url: URL) -> Data? {
-        try? YapNoFollowFolder(url.deletingLastPathComponent(), creating: false)
-            .contents(of: url.lastPathComponent, maxBytes: maxFileBytes)
+        try? read(url)
+    }
+
+    private static func read(_ url: URL) throws -> Data? {
+        let (folder, name) = try YapNoFollowFolder.containing(url, creating: false)
+        return try folder.contents(of: name, maxBytes: maxFileBytes)
     }
 
     /// `false` when there is a file, or a link, that `contents(of:)` will not read.
     private static func isMissingOrReadable(_ url: URL) -> Bool {
         do {
-            _ = try YapNoFollowFolder(url.deletingLastPathComponent(), creating: false)
-                .contents(of: url.lastPathComponent, maxBytes: maxFileBytes)
+            _ = try read(url)
             return true
         } catch {
             return error as? YapNoFollowFolder.Failure == .missing
         }
     }
 
-    /// Whole or not at all. Leaves alone what `contents(of:)` would not read.
+    /// Whole or not at all. Leaves alone what `contents(of:)` would not read. Only for use inside
+    /// `changing`.
     private static func replace(_ url: URL, with data: Data) {
-        let name = url.lastPathComponent
         do {
-            // `yap loops` can write while the app does: each prepares its own file.
-            try YapNoFollowFolder(url.deletingLastPathComponent(), creating: true)
-                .replace(name, with: data, maxBytes: maxFileBytes, temporaryName: ".\(name).\(UUID().uuidString)")
+            let (folder, name) = try YapNoFollowFolder.containing(url, creating: true)
+            try folder.replace(name, with: data, maxBytes: maxFileBytes, temporaryName: ".\(name).\(UUID().uuidString)")
         } catch {
             Log.info("open loops were not saved: \(error)")
         }
@@ -1125,45 +1163,47 @@ enum AmbientOpenLoopStore {
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop] {
         let extracted = extract(from: document, youAliases: youAliases)
-        lock.lock(); defer { lock.unlock() }
-        // Without knowing what was dismissed, adding a loop could bring one of those back.
-        guard !extracted.isEmpty, isMissingOrReadable(url), isMissingOrReadable(dismissedURL(for: url))
-        else { return load(from: url) }
-        var existing = load(from: url)
-        let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
-        var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })
-        seen.formUnion(existing.compactMap { loop in
-            loop.originalText.map { canonicalKey(sessionId: loop.sessionId, text: $0) }
-        })
-        var changed = false
-        for item in extracted {
-            let key = canonicalKey(sessionId: item.sessionId, text: item.text)
-            guard !dismissed.contains(key) else { continue }
-            if seen.insert(key).inserted {
-                existing.insert(item, at: 0)
-                changed = true
-            } else if let idx = existing.firstIndex(where: {
-                canonicalKey(sessionId: $0.sessionId, text: $0.text) == key
-                    || canonicalKey(sessionId: $0.sessionId, text: $0.extractedText) == key
-            }) {
-                var updated = existing[idx]
-                updated.sessionTitle = item.sessionTitle
-                if let lines = item.contextLines, lines.count >= (updated.contextLines?.count ?? 0) {
-                    updated.contextLines = lines
-                }
-                updated.withSpeaker = item.withSpeaker
-                if updated != existing[idx] {
-                    existing[idx] = updated
+        guard !extracted.isEmpty else { return load(from: url) }
+        return changing(url, creating: true, otherwise: load(from: url)) {
+            // Without knowing what was dismissed, adding a loop could bring one of those back.
+            guard isMissingOrReadable(url), isMissingOrReadable(dismissedURL(for: url))
+            else { return load(from: url) }
+            var existing = load(from: url)
+            let dismissed = Set(loadDismissedKeys(for: url).map(canonicalKey(fromStoredKey:)))
+            var seen = Set(existing.map { canonicalKey(sessionId: $0.sessionId, text: $0.text) })
+            seen.formUnion(existing.compactMap { loop in
+                loop.originalText.map { canonicalKey(sessionId: loop.sessionId, text: $0) }
+            })
+            var changed = false
+            for item in extracted {
+                let key = canonicalKey(sessionId: item.sessionId, text: item.text)
+                guard !dismissed.contains(key) else { continue }
+                if seen.insert(key).inserted {
+                    existing.insert(item, at: 0)
                     changed = true
+                } else if let idx = existing.firstIndex(where: {
+                    canonicalKey(sessionId: $0.sessionId, text: $0.text) == key
+                        || canonicalKey(sessionId: $0.sessionId, text: $0.extractedText) == key
+                }) {
+                    var updated = existing[idx]
+                    updated.sessionTitle = item.sessionTitle
+                    if let lines = item.contextLines, lines.count >= (updated.contextLines?.count ?? 0) {
+                        updated.contextLines = lines
+                    }
+                    updated.withSpeaker = item.withSpeaker
+                    if updated != existing[idx] {
+                        existing[idx] = updated
+                        changed = true
+                    }
                 }
             }
+            if existing.count > 120 {
+                existing = Array(existing.prefix(120))
+                changed = true
+            }
+            if changed { save(existing, to: url) }
+            return existing
         }
-        if existing.count > 120 {
-            existing = Array(existing.prefix(120))
-            changed = true
-        }
-        if changed { save(existing, to: url) }
-        return existing
     }
 
     @discardableResult
@@ -1173,38 +1213,39 @@ enum AmbientOpenLoopStore {
         source: AmbientOpenLoop.CompletionSource = .manual,
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop] {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        if let idx = existing.firstIndex(where: { $0.id == id }) {
-            if completed {
-                existing[idx].completed = true
-                existing[idx].completionSource = source
-                if source == .manual {
+        return changing(url, otherwise: load(from: url)) {
+            var existing = load(from: url)
+            if let idx = existing.firstIndex(where: { $0.id == id }) {
+                if completed {
+                    existing[idx].completed = true
+                    existing[idx].completionSource = source
+                    if source == .manual {
+                        existing[idx].suggestedDoneAt = nil
+                        existing[idx].suggestedDoneSessionId = nil
+                        existing[idx].suggestedDoneTimestampSeconds = nil
+                        existing[idx].suggestedDoneQuote = nil
+                    }
+                } else {
+                    if let rejectedSession = existing[idx].suggestedDoneSessionId, !rejectedSession.isEmpty {
+                        var rejected = existing[idx].rejectedDoneSessionIds ?? []
+                        if !rejected.contains(rejectedSession) {
+                            rejected.append(rejectedSession)
+                        }
+                        existing[idx].rejectedDoneSessionIds = rejected
+                    }
+                    // Preserve an explicit reopen even for a manually completed suggestion.
+                    if existing[idx].rejectedDoneSessionIds == nil { existing[idx].rejectedDoneSessionIds = [] }
+                    existing[idx].completed = false
+                    existing[idx].completionSource = nil
                     existing[idx].suggestedDoneAt = nil
                     existing[idx].suggestedDoneSessionId = nil
                     existing[idx].suggestedDoneTimestampSeconds = nil
                     existing[idx].suggestedDoneQuote = nil
                 }
-            } else {
-                if let rejectedSession = existing[idx].suggestedDoneSessionId, !rejectedSession.isEmpty {
-                    var rejected = existing[idx].rejectedDoneSessionIds ?? []
-                    if !rejected.contains(rejectedSession) {
-                        rejected.append(rejectedSession)
-                    }
-                    existing[idx].rejectedDoneSessionIds = rejected
-                }
-                // Preserve an explicit reopen even for a manually completed suggestion.
-                if existing[idx].rejectedDoneSessionIds == nil { existing[idx].rejectedDoneSessionIds = [] }
-                existing[idx].completed = false
-                existing[idx].completionSource = nil
-                existing[idx].suggestedDoneAt = nil
-                existing[idx].suggestedDoneSessionId = nil
-                existing[idx].suggestedDoneTimestampSeconds = nil
-                existing[idx].suggestedDoneQuote = nil
+                save(existing, to: url)
             }
-            save(existing, to: url)
+            return existing
         }
-        return existing
     }
 
     /// Marks an open loop as auto-suggested done from a later transcript. Returns the updated
@@ -1219,72 +1260,75 @@ enum AmbientOpenLoopStore {
         at date: Date = Date(),
         in url: URL = defaultURL
     ) -> [AmbientOpenLoop]? {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
-        guard !existing[idx].completed else { return nil }
-        if (existing[idx].rejectedDoneSessionIds ?? []).contains(sessionId) { return nil }
+        return changing(url, otherwise: nil) {
+            var existing = load(from: url)
+            guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
+            guard !existing[idx].completed else { return nil }
+            if (existing[idx].rejectedDoneSessionIds ?? []).contains(sessionId) { return nil }
 
-        let cleanQuote: String? = quote.flatMap { raw in
-            let trimmed = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”"))
-            guard !trimmed.isEmpty else { return nil }
-            return trimmed.count > 120
-                ? String(trimmed.prefix(119)).trimmingCharacters(in: .whitespaces) + "…"
-                : trimmed
+            let cleanQuote: String? = quote.flatMap { raw in
+                let trimmed = raw
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”"))
+                guard !trimmed.isEmpty else { return nil }
+                return trimmed.count > 120
+                    ? String(trimmed.prefix(119)).trimmingCharacters(in: .whitespaces) + "…"
+                    : trimmed
+            }
+
+            existing[idx].completed = true
+            existing[idx].completionSource = .autoSuggested
+            existing[idx].suggestedDoneAt = ISO8601DateFormatter().string(from: date)
+            existing[idx].suggestedDoneSessionId = sessionId
+            existing[idx].suggestedDoneTimestampSeconds = max(0, timestampSeconds)
+            existing[idx].suggestedDoneQuote = cleanQuote
+            save(existing, to: url)
+            return existing
         }
-
-        existing[idx].completed = true
-        existing[idx].completionSource = .autoSuggested
-        existing[idx].suggestedDoneAt = ISO8601DateFormatter().string(from: date)
-        existing[idx].suggestedDoneSessionId = sessionId
-        existing[idx].suggestedDoneTimestampSeconds = max(0, timestampSeconds)
-        existing[idx].suggestedDoneQuote = cleanQuote
-        save(existing, to: url)
-        return existing
     }
 
     /// Removes every completed loop from the store and records their canonical keys in
     /// `open-loops.dismissed.json` so re-ingesting earlier sessions never resurrects them.
     @discardableResult
     static func dismissAllCompleted(in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        let removed = existing.filter(\.completed)
-        guard !removed.isEmpty else { return existing }
-        existing.removeAll(where: \.completed)
-        save(existing, to: url)
-        var dismissed = loadDismissedKeys(for: url)
-        for item in removed {
-            dismissed.insert(canonicalKey(sessionId: item.sessionId, text: item.text))
-            if let original = item.originalText {
-                dismissed.insert(canonicalKey(sessionId: item.sessionId, text: original))
+        return changing(url, otherwise: load(from: url)) {
+            var existing = load(from: url)
+            let removed = existing.filter(\.completed)
+            guard !removed.isEmpty else { return existing }
+            existing.removeAll(where: \.completed)
+            save(existing, to: url)
+            var dismissed = loadDismissedKeys(for: url)
+            for item in removed {
+                dismissed.insert(canonicalKey(sessionId: item.sessionId, text: item.text))
+                if let original = item.originalText {
+                    dismissed.insert(canonicalKey(sessionId: item.sessionId, text: original))
+                }
             }
+            saveDismissedKeys(dismissed, for: url)
+            return existing
         }
-        saveDismissedKeys(dismissed, for: url)
-        return existing
     }
 
     /// Dismisses an open loop: removed now and remembered so re-extraction never brings it back.
     @discardableResult
     static func delete(id: String, in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        let removed = existing.filter { $0.id == id }
-        existing.removeAll { $0.id == id }
-        save(existing, to: url)
-        if !removed.isEmpty {
-            var dismissed = loadDismissedKeys(for: url)
-            for item in removed {
-                dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text))
-                if let original = item.originalText {
-                    dismissed.insert(dedupeKey(sessionId: item.sessionId, text: original))
+        return changing(url, otherwise: load(from: url)) {
+            var existing = load(from: url)
+            let removed = existing.filter { $0.id == id }
+            existing.removeAll { $0.id == id }
+            save(existing, to: url)
+            if !removed.isEmpty {
+                var dismissed = loadDismissedKeys(for: url)
+                for item in removed {
+                    dismissed.insert(dedupeKey(sessionId: item.sessionId, text: item.text))
+                    if let original = item.originalText {
+                        dismissed.insert(dedupeKey(sessionId: item.sessionId, text: original))
+                    }
                 }
+                saveDismissedKeys(dismissed, for: url)
             }
-            saveDismissedKeys(dismissed, for: url)
+            return existing
         }
-        return existing
     }
 
     /// Replaces a vague loop's text with the on-device model's self-contained rewrite. A no-op when
@@ -1293,54 +1337,57 @@ enum AmbientOpenLoopStore {
     static func applyResolvedText(
         id: String, expectedText: String, resolved: String, in url: URL = defaultURL
     ) -> [AmbientOpenLoop]? {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        guard let idx = existing.firstIndex(where: { $0.id == id }), existing[idx].text == expectedText else {
-            return nil
+        return changing(url, otherwise: nil) {
+            var existing = load(from: url)
+            guard let idx = existing.firstIndex(where: { $0.id == id }), existing[idx].text == expectedText else {
+                return nil
+            }
+            let clean = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.caseInsensitiveCompare(expectedText) != .orderedSame else { return nil }
+            if existing[idx].originalText == nil { existing[idx].originalText = expectedText }
+            existing[idx].text = clean
+            save(existing, to: url)
+            return existing
         }
-        let clean = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean.caseInsensitiveCompare(expectedText) != .orderedSame else { return nil }
-        if existing[idx].originalText == nil { existing[idx].originalText = expectedText }
-        existing[idx].text = clean
-        save(existing, to: url)
-        return existing
     }
 
     /// Sets a loop's `contextSummary` (an approved hook's `annotate` response).
     @discardableResult
     static func setContextSummary(id: String, summary: String, in url: URL = defaultURL) -> [AmbientOpenLoop]? {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
-        let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard existing[idx].contextSummary != clean else { return existing }
-        existing[idx].contextSummary = clean.isEmpty ? nil : clean
-        save(existing, to: url)
-        return existing
+        return changing(url, otherwise: nil) {
+            var existing = load(from: url)
+            guard let idx = existing.firstIndex(where: { $0.id == id }) else { return nil }
+            let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard existing[idx].contextSummary != clean else { return existing }
+            existing[idx].contextSummary = clean.isEmpty ? nil : clean
+            save(existing, to: url)
+            return existing
+        }
     }
 
     @discardableResult
     static func prune(sessionIds: Set<String> = [], since cutoff: Date? = nil, in url: URL = defaultURL) -> [AmbientOpenLoop] {
-        lock.lock(); defer { lock.unlock() }
-        var existing = load(from: url)
-        let before = existing.count
-        existing.removeAll { item in
-            if sessionIds.contains(item.sessionId) { return true }
-            if let cutoff, let dt = item.createdDate, dt >= cutoff { return true }
-            return false
-        }
-        if existing.count != before {
-            save(existing, to: url)
-        }
-        // Forgotten sessions leave nothing behind, not even their dismissed-keys entries.
-        if !sessionIds.isEmpty {
-            let dismissed = loadDismissedKeys(for: url)
-            let kept = dismissed.filter { key in
-                !sessionIds.contains(where: { key.hasPrefix("\($0)::") })
+        return changing(url, otherwise: load(from: url)) {
+            var existing = load(from: url)
+            let before = existing.count
+            existing.removeAll { item in
+                if sessionIds.contains(item.sessionId) { return true }
+                if let cutoff, let dt = item.createdDate, dt >= cutoff { return true }
+                return false
             }
-            if kept.count != dismissed.count { saveDismissedKeys(kept, for: url) }
+            if existing.count != before {
+                save(existing, to: url)
+            }
+            // Forgotten sessions leave nothing behind, not even their dismissed-keys entries.
+            if !sessionIds.isEmpty {
+                let dismissed = loadDismissedKeys(for: url)
+                let kept = dismissed.filter { key in
+                    !sessionIds.contains(where: { key.hasPrefix("\($0)::") })
+                }
+                if kept.count != dismissed.count { saveDismissedKeys(kept, for: url) }
+            }
+            return existing
         }
-        return existing
     }
 }
 

@@ -176,7 +176,7 @@ final class OpenLoopStoreSafetyTests: XCTestCase {
         XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
         XCTAssertEqual(AmbientOpenLoopStore.loadDismissedKeys(for: url), ["s::send the deck to alex"])
         XCTAssertEqual(
-            Set(try manager.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)), ["loops.json", "loops.dismissed.json"])
+            Set(try manager.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)), ["loops.json", "loops.dismissed.json", ".loops.json.lock"])
         AmbientOpenLoopStore.prune(sessionIds: ["s"], in: url)
         XCTAssertFalse(manager.fileExists(atPath: AmbientOpenLoopStore.dismissedURL(for: url).path))
     }
@@ -199,7 +199,8 @@ final class OpenLoopStoreSafetyTests: XCTestCase {
         AmbientOpenLoopStore.save([], to: through)
         AmbientOpenLoopStore.save([loop], to: linked.appendingPathComponent("new/loops.json"))
         XCTAssertEqual(try Data(contentsOf: target), before)
-        XCTAssertEqual(try manager.contentsOfDirectory(atPath: outside.path), ["loops.json"])
+        // The lock is the target's own, from when it was saved.
+        XCTAssertEqual(Set(try manager.contentsOfDirectory(atPath: outside.path)), ["loops.json", ".loops.json.lock"])
     }
 
     func testADanglingLinkIsNotWrittenThrough() throws {
@@ -250,5 +251,122 @@ final class OpenLoopStoreSafetyTests: XCTestCase {
         XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
         AmbientOpenLoopStore.save([loop], to: url)
         XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [])
+    }
+}
+
+// MARK: - Two Processes, One Store
+
+/// `yap loops` changes the store while the app does. The other process here is a real one.
+final class OpenLoopStoreLockTests: XCTestCase {
+    private let manager = FileManager.default
+    private var root: URL!
+    private var url: URL { root.appendingPathComponent("loops.json") }
+
+    override func setUpWithError() throws {
+        root = manager.temporaryDirectory.appendingPathComponent("yap-loop-lock-\(UUID().uuidString)")
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        AmbientOpenLoopStore.lockTimeout = YapNoFollowFolder.lockTimeout
+        try? manager.removeItem(at: root)
+    }
+
+    private func loop(_ id: String, _ text: String, completed: Bool = false) -> AmbientOpenLoop {
+        AmbientOpenLoop(
+            id: id, text: text, withSpeaker: nil, sessionId: "s", sessionTitle: "Ambient", timestampSeconds: 5,
+            createdAt: "2026-12-18T10:00:00Z", completed: completed)
+    }
+
+    private var heard: MeetingTranscriptDocument {
+        MeetingTranscriptDocument(
+            id: "s2", title: "Ambient", createdAt: "2026-12-18T10:00:00Z", captureMode: .singleMic,
+            speakers: [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)],
+            segments: [MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 5, end: 9, text: "I'll send the invoice to Sam.")])
+    }
+
+    /// Another process that takes the store's lock and reads the store. Once told to go on it
+    /// writes what it read back, with "Alex" made "Dana", and lets go. It gives up by itself after
+    /// 20 seconds, so that a wait without an end fails the test and does not hang it.
+    private func otherProcess() throws -> (process: Process, goOn: () -> Void) {
+        let script = """
+            use Fcntl ':flock'; $| = 1; $SIG{ALRM} = sub { exit 3 }; alarm 20;
+            open(my $lock, '+>>', $ARGV[0]) or exit 1; flock($lock, LOCK_EX) or exit 1;
+            open(my $in, '<', $ARGV[1]) or exit 1; local $/; my $text = <$in>; close $in;
+            print "held\\n"; $/ = "\\n"; <STDIN>;
+            $text =~ s/Alex/Dana/g; open(my $out, '>', "$ARGV[1].new") or exit 1; print $out $text; close $out;
+            rename("$ARGV[1].new", $ARGV[1]) or exit 1;
+            """
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = ["-e", script, AmbientOpenLoopStore.lockURL(for: url).path, url.path]
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        XCTAssertEqual(String(decoding: output.fileHandleForReading.availableData, as: UTF8.self), "held\n")
+        return (process, { try? input.fileHandleForWriting.write(contentsOf: Data("go\n".utf8)) })
+    }
+
+    func testNothingIsWrittenWhileAnotherProcessHoldsTheStore() throws {
+        let kept = [loop("a", "Send the deck to Alex"), loop("b", "Book the flight", completed: true)]
+        AmbientOpenLoopStore.save(kept, to: url)
+        let before = try Data(contentsOf: url)
+        AmbientOpenLoopStore.lockTimeout = 0.1
+        let other = try otherProcess()
+        defer { other.process.terminate() }
+
+        AmbientOpenLoopStore.save([], to: url)
+        XCTAssertEqual(AmbientOpenLoopStore.ingest(document: heard, in: url), kept)
+        XCTAssertEqual(AmbientOpenLoopStore.setCompleted(id: "a", completed: true, in: url), kept)
+        XCTAssertEqual(AmbientOpenLoopStore.delete(id: "a", in: url), kept)
+        XCTAssertEqual(AmbientOpenLoopStore.dismissAllCompleted(in: url), kept)
+        XCTAssertEqual(AmbientOpenLoopStore.prune(sessionIds: ["s"], in: url), kept)
+        XCTAssertNil(AmbientOpenLoopStore.markSuggestedDone(id: "a", sessionId: "x", timestampSeconds: 1, quote: nil, in: url))
+        XCTAssertNil(AmbientOpenLoopStore.applyResolvedText(
+            id: "a", expectedText: "Send the deck to Alex", resolved: "Send the Q4 deck to Alex", in: url))
+        XCTAssertNil(AmbientOpenLoopStore.setContextSummary(id: "a", summary: "Q4", in: url))
+
+        XCTAssertTrue(other.process.isRunning, "it held the lock all along")
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        XCTAssertFalse(manager.fileExists(atPath: AmbientOpenLoopStore.dismissedURL(for: url).path))
+    }
+
+    func testAChangeWaitsForTheOtherProcessAndLosesNothing() throws {
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex"), loop("b", "Book the flight")], to: url)
+        AmbientOpenLoopStore.lockTimeout = 30
+        let other = try otherProcess()
+        // Without the lock the changes below are done before the other process writes over them.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1, execute: other.goOn)
+        AmbientOpenLoopStore.setCompleted(id: "b", completed: true, in: url)
+        AmbientOpenLoopStore.ingest(document: heard, in: url)
+        other.process.waitUntilExit()
+        XCTAssertEqual(other.process.terminationStatus, 0)
+
+        let loops = AmbientOpenLoopStore.load(from: url)
+        XCTAssertEqual(loops.map(\.text), ["Send the invoice to Sam", "Send the deck to Dana", "Book the flight"])
+        XCTAssertEqual(loops.map(\.completed), [false, false, true])
+    }
+
+    func testALockThatIsALinkStopsTheChange() throws {
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: url)
+        let lock = AmbientOpenLoopStore.lockURL(for: url), target = root.appendingPathComponent("elsewhere")
+        try? manager.removeItem(at: lock)
+        try manager.createSymbolicLink(at: lock, withDestinationURL: target)
+        XCTAssertEqual(AmbientOpenLoopStore.delete(id: "a", in: url).map(\.id), ["a"])
+        XCTAssertEqual(AmbientOpenLoopStore.load(from: url).map(\.id), ["a"])
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+    }
+
+    /// The name is taken from the URL, so the URL has to be checked before it is taken apart.
+    func testAURLThatHidesSomethingIsNotWritten() throws {
+        let folder = root.absoluteString.hasSuffix("/") ? root.absoluteString : root.absoluteString + "/"
+        for hidden in ["%00loops.json", "%FFloops.json", "a%2F..%2Floops.json", "a/../loops.json", "a/../%CC%81loops.json"] {
+            let url = try XCTUnwrap(URL(string: folder + hidden), hidden)
+            AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: url)
+            XCTAssertEqual(AmbientOpenLoopStore.load(from: url), [], hidden)
+        }
+        let above = try XCTUnwrap(URL(string: "../loops.json", relativeTo: URL(string: folder + "a/")))
+        AmbientOpenLoopStore.save([loop("a", "Send the deck to Alex")], to: above)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), [])
     }
 }
