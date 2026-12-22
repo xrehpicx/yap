@@ -247,18 +247,30 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     public func deleteTurn(id: UUID) {
-        var turns = loadTurns()
-        turns.removeAll { $0.id == id }
-        saveTurns(turns)
-        rememberDeletedTurns([id])
+        deleteTurns(ids: [id])
     }
 
     /// Removes several turns at once: a meeting's transcript, when the meeting is deleted.
+    ///
+    /// The other device's version of a deleted sentence goes with it, or what the user just
+    /// deleted would come back in other words. One that is part of a meeting recorded here
+    /// stays, as a turn of its own: it is in that meeting's transcript, which was not deleted.
     public func deleteTurns(ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        let removing = Set(ids)
-        saveTurns(loadTurns().filter { !removing.contains($0.id) })
-        rememberDeletedTurns(ids)
+        var removing = Set(ids)
+        let turns = loadTurns()
+        let copies = turns.filter { turn in
+            guard let original = turn.duplicateOfTurnID, turn.sessionId == nil else { return false }
+            return removing.contains(original) && !removing.contains(turn.id)
+        }.map(\.id)
+        removing.formUnion(copies)
+        saveTurns(turns.compactMap { turn in
+            guard !removing.contains(turn.id) else { return nil }
+            var kept = turn
+            if let original = kept.duplicateOfTurnID, removing.contains(original) { kept.duplicateOfTurnID = nil }
+            return kept
+        })
+        rememberDeletedTurns(ids + copies)
     }
 
     private func rememberDeletedTurns(_ ids: [UUID]) {
