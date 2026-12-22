@@ -72,12 +72,59 @@ final class SessionFolderTests: XCTestCase {
     func testTheRecordingLockIsHeldSeenAndReleased() throws {
         _ = try SessionFolder.create(at: root)
         let lock = MeetingStore.acquireSessionLock(in: root)
-        XCTAssertGreaterThanOrEqual(lock, 0)
+        XCTAssertNotNil(lock)
         XCTAssertTrue(MeetingStore.isSessionLocked(root))
-        XCTAssertEqual(MeetingStore.acquireSessionLock(in: root), -1)
-        MeetingStore.releaseSessionLock(fd: lock, in: root)
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: root))
+        lock?.release()
         XCTAssertFalse(MeetingStore.isSessionLocked(root))
         XCTAssertEqual(try SessionFolder(root).names(), [])
+    }
+
+    func testReleasingALockLeavesTheOneNowAtItsPath() throws {
+        let dir = root.appendingPathComponent("session"), moved = root.appendingPathComponent("moved")
+        _ = try SessionFolder.create(at: dir)
+        let first = MeetingStore.acquireSessionLock(in: dir)
+        XCTAssertNotNil(first)
+        try fm.moveItem(at: dir, to: moved)
+        _ = try SessionFolder.create(at: dir)
+        let second = MeetingStore.acquireSessionLock(in: dir)
+        XCTAssertNotNil(second)
+
+        first?.release()
+        XCTAssertTrue(MeetingStore.isSessionLocked(dir))
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
+        XCTAssertEqual(try SessionFolder(moved).names(), [])
+        second?.release()
+        first?.release()
+        XCTAssertFalse(MeetingStore.isSessionLocked(dir))
+        XCTAssertEqual(try SessionFolder(dir).names(), [])
+    }
+
+    func testReleasingALockLeavesAnotherFilePutUnderItsName() throws {
+        let folder = try SessionFolder(root)
+        let first = try folder.lock("recording.lock")
+        try folder.remove("recording.lock")
+        let second = try folder.lock("recording.lock")
+        XCTAssertNotNil(second)
+        first?.release()
+        XCTAssertTrue(folder.isLocked("recording.lock"))
+        XCTAssertNil(try folder.lock("recording.lock"))
+        second?.release()
+        XCTAssertEqual(try folder.names(), [])
+    }
+
+    func testClearingAStaleLockLeavesOneThatIsHeld() throws {
+        let folder = try SessionFolder(root)
+        fm.createFile(atPath: root.appendingPathComponent("recording.lock").path, contents: nil)
+        XCTAssertTrue(MeetingStore.clearStaleSessionLock(in: root))
+        XCTAssertEqual(try folder.names(), [])
+
+        let held = MeetingStore.acquireSessionLock(in: root)
+        XCTAssertNotNil(held)
+        XCTAssertFalse(MeetingStore.clearStaleSessionLock(in: root))
+        XCTAssertNil(AmbientEpisodeArchiver.completeInterruptedEpisode(in: root))
+        XCTAssertTrue(MeetingStore.isSessionLocked(root))
+        held?.release()
     }
 
     func testALinkedRecordingLockIsRefusedAndItsTargetLeftAlone() throws {
@@ -86,7 +133,7 @@ final class SessionFolderTests: XCTestCase {
         _ = try SessionFolder.create(at: dir)
         let lock = dir.appendingPathComponent("recording.lock")
         try fm.createSymbolicLink(at: lock, withDestinationURL: outside)
-        XCTAssertEqual(MeetingStore.acquireSessionLock(in: dir), -1)
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
 
         // The target being locked says nothing about this session.
         let held = open(outside.path, O_RDWR)
@@ -94,12 +141,12 @@ final class SessionFolderTests: XCTestCase {
         XCTAssertFalse(MeetingStore.isSessionLocked(dir))
         close(held)
 
-        MeetingStore.releaseSessionLock(fd: -1, in: dir)
+        XCTAssertTrue(MeetingStore.clearStaleSessionLock(in: dir))
         XCTAssertTrue(fm.fileExists(atPath: outside.path))
         // A link to nothing must not make a file where it points.
         try fm.removeItem(at: outside)
         try fm.createSymbolicLink(at: lock, withDestinationURL: outside)
-        XCTAssertEqual(MeetingStore.acquireSessionLock(in: dir), -1)
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
         XCTAssertFalse(fm.fileExists(atPath: outside.path))
     }
 
@@ -109,7 +156,7 @@ final class SessionFolderTests: XCTestCase {
         let lock = dir.appendingPathComponent("recording.lock")
         fm.createFile(atPath: outside.path, contents: nil, attributes: [.posixPermissions: 0o644])
         try fm.linkItem(at: outside, to: lock)
-        XCTAssertEqual(MeetingStore.acquireSessionLock(in: dir), -1)
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
         XCTAssertEqual(try fm.attributesOfItem(atPath: outside.path)[.posixPermissions] as? Int, 0o644)
 
         try folder.write(Data("x".utf8), to: "recording.lock")
@@ -118,16 +165,16 @@ final class SessionFolderTests: XCTestCase {
         }
         try folder.remove("recording.lock")
         XCTAssertEqual(mkfifo(lock.path, 0o600), 0)
-        XCTAssertEqual(MeetingStore.acquireSessionLock(in: dir), -1)
+        XCTAssertNil(MeetingStore.acquireSessionLock(in: dir))
         XCTAssertFalse(MeetingStore.isSessionLocked(dir))
 
         // One of ours that others could read is taken, and made private.
         try folder.remove("recording.lock")
         fm.createFile(atPath: lock.path, contents: nil, attributes: [.posixPermissions: 0o644])
         let held = MeetingStore.acquireSessionLock(in: dir)
-        XCTAssertGreaterThanOrEqual(held, 0)
+        XCTAssertNotNil(held)
         XCTAssertEqual(try fm.attributesOfItem(atPath: lock.path)[.posixPermissions] as? Int, 0o600)
-        MeetingStore.releaseSessionLock(fd: held, in: dir)
+        held?.release()
     }
 
     // MARK: Permissions
@@ -154,6 +201,72 @@ final class SessionFolderTests: XCTestCase {
         for name in ["", "mic", "sys"] {
             XCTAssertEqual(try mode(made.directory.appendingPathComponent(name)), 0o700, name)
         }
+    }
+
+    func testFoldersAndFilesCanBeUsedUnderAUmaskThatTakesEverything() throws {
+        func mode(_ url: URL) throws -> Int? {
+            try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        }
+        let old = umask(0o777)
+        defer { umask(old) }
+        let parent = root.appendingPathComponent("new"), dir = parent.appendingPathComponent("session")
+        let folder = try SessionFolder.create(at: dir)
+        try folder.makeSubfolder("mic").write(Data("x".utf8), to: "f")
+        for url in [parent, dir, dir.appendingPathComponent("mic")] { XCTAssertEqual(try mode(url), 0o700) }
+        for _ in 0..<2 { try folder.append(Data("+".utf8), to: "log", sync: false) }
+        XCTAssertEqual(try folder.read("log"), Data("++".utf8))
+        XCTAssertEqual(try mode(dir.appendingPathComponent("mic/f")), 0o600)
+        let wav = dir.appendingPathComponent("mic/000000.wav")
+        try PCM16WAVFile(creating: wav).append(int16: [1, 2])
+        XCTAssertEqual(try PCM16WAVFile.readFloats(from: wav).count, 2)
+
+        // A link under the name is refused, and what it points at keeps its mode.
+        let shut = root.appendingPathComponent("shut")
+        XCTAssertEqual(mkdir(shut.path, 0o700), 0)
+        try fm.createSymbolicLink(at: dir.appendingPathComponent("sys"), withDestinationURL: shut)
+        XCTAssertThrowsError(try folder.makeSubfolder("sys"))
+        XCTAssertThrowsError(try SessionFolder.create(at: dir.appendingPathComponent("sys")))
+        XCTAssertEqual(try mode(shut), 0)
+    }
+
+    // MARK: Files changed in place
+
+    func testAWAVFileThatIsLinkedElsewhereIsNeverChanged() throws {
+        let outside = root.appendingPathComponent("outside.wav"), dir = root.appendingPathComponent("mic")
+        let chunk = dir.appendingPathComponent("chunk.wav")
+        _ = try SessionFolder.create(at: dir)
+        // As a crash leaves it: a header that says there is no audio, and an odd byte at the end.
+        let unfinished = PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: 16_000) + Data([1, 2, 3])
+        try unfinished.write(to: outside)
+
+        for symbolic in [false, true] {
+            if symbolic {
+                try fm.createSymbolicLink(at: chunk, withDestinationURL: outside)
+            } else {
+                try fm.linkItem(at: outside, to: chunk)
+            }
+            XCTAssertFalse(PCM16WAVFile.repairHeaderIfNeeded(at: chunk))
+            XCTAssertThrowsError(try PCM16WAVFile(creating: chunk))
+            XCTAssertEqual(try Data(contentsOf: outside), unfinished)
+            try fm.removeItem(at: chunk)
+        }
+        // Nor through a linked folder, or into something that is not a file.
+        let linked = root.appendingPathComponent("linked")
+        try fm.createSymbolicLink(at: linked, withDestinationURL: root)
+        XCTAssertFalse(PCM16WAVFile.repairHeaderIfNeeded(at: linked.appendingPathComponent("outside.wav")))
+        XCTAssertThrowsError(try PCM16WAVFile(creating: linked.appendingPathComponent("outside.wav")))
+        XCTAssertEqual(try Data(contentsOf: outside), unfinished)
+        XCTAssertEqual(mkfifo(chunk.path, 0o600), 0)
+        XCTAssertFalse(PCM16WAVFile.repairHeaderIfNeeded(at: chunk))
+        XCTAssertThrowsError(try PCM16WAVFile(creating: chunk))
+        try fm.removeItem(at: chunk)
+
+        // One of its own is repaired, and starts empty when it is made again.
+        try unfinished.write(to: chunk)
+        XCTAssertTrue(PCM16WAVFile.repairHeaderIfNeeded(at: chunk))
+        XCTAssertEqual(try PCM16WAVFile.readFloats(from: chunk).count, 1)
+        try PCM16WAVFile(creating: chunk).close()
+        XCTAssertEqual(try Data(contentsOf: chunk), PCM16WAVFile.makeHeader(dataBytes: 0, sampleRate: 16_000))
     }
 
     func testUnsafeNamesReachNothing() throws {

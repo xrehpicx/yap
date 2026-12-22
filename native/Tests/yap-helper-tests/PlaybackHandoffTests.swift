@@ -452,8 +452,8 @@ final class PlaybackHandoffTests: XCTestCase {
             .write(to: mic.appendingPathComponent("chunk_0000.wav"))
         // Being recorded: no playback file is made from the spool.
         let lock = MeetingStore.acquireSessionLock(in: directory)
-        XCTAssertGreaterThanOrEqual(lock, 0)
-        defer { MeetingStore.releaseSessionLock(fd: lock, in: directory) }
+        XCTAssertNotNil(lock)
+        defer { lock?.release() }
 
         var started = 0
         let observer = NotificationCenter.default.addObserver(

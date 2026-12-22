@@ -56,18 +56,14 @@ final class SessionFolder {
     /// Opens `directory`, made first when it is not there. Either way only this user can enter it,
     /// whatever the process umask says.
     static func create(at directory: URL) throws -> SessionFolder {
-        let path = directory.path
-        guard isSafePath(path) else { throw Failure.unsafePath }
-        if mkdir(path, 0o700) != 0, errno != EEXIST {
-            guard errno == ENOENT else { throw Failure.io(errno) }
-            try FileManager.default.createDirectory(
-                at: directory.deletingLastPathComponent(), withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            guard mkdir(path, 0o700) == 0 || errno == EEXIST else { throw Failure.io(errno) }
-        }
-        let folder = try SessionFolder(directory)
-        try folder.makePrivate()
-        return folder
+        guard isSafePath(directory.path) else { throw Failure.unsafePath }
+        let parent = directory.deletingLastPathComponent()
+        // Only the folder itself has to be a real one: the Meetings folder may be a link to
+        // another disk.
+        let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 || errno == ENOENT else { throw Failure.io(errno) }
+        let container = descriptor >= 0 ? SessionFolder(descriptor: descriptor) : try create(at: parent)
+        return try container.makeSubfolder(directory.lastPathComponent)
     }
 
     /// The folder called `name` in this one, made if needed, and private in the same way.
@@ -75,15 +71,33 @@ final class SessionFolder {
     func makeSubfolder(_ name: String) throws -> SessionFolder {
         guard Self.isSafeName(name) else { throw Failure.unsafeName }
         guard mkdirat(fd, name, 0o700) == 0 || errno == EEXIST else { throw Failure.io(errno) }
-        let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        var child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if child < 0, errno == EACCES { child = try openUnreadable(name) }
         guard child >= 0 else { throw Failure.io(errno) }
         let folder = SessionFolder(descriptor: child)
-        try folder.makePrivate()
+        guard fchmod(child, 0o700) == 0 else { throw Failure.io(errno) }
         return folder
     }
 
-    private func makePrivate() throws {
-        guard fchmod(fd, 0o700) == 0 else { throw Failure.io(errno) }
+    /// Opens this user's own folder `name` when its mode keeps even its owner out, as a strict umask
+    /// leaves a new one. Such a folder cannot be opened at all, not even with `O_EVTONLY`, so the
+    /// mode is changed by name, without following a link.
+    private func openUnreadable(_ name: String) throws -> Int32 {
+        var before = stat(), after = stat()
+        guard fstatat(fd, name, &before, AT_SYMLINK_NOFOLLOW) == 0 else { throw Failure.io(errno) }
+        guard before.st_mode & S_IFMT == S_IFDIR, before.st_uid == geteuid() else { throw Failure.io(EACCES) }
+        guard fchmodat(fd, name, 0o700, AT_SYMLINK_NOFOLLOW) == 0 else { throw Failure.io(errno) }
+        let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard child >= 0 else { throw Failure.io(errno) }
+        guard fstat(child, &after) == 0, Self.isSame(before, after) else {
+            close(child)
+            throw Failure.replaced
+        }
+        return child
+    }
+
+    private static func isSame(_ one: stat, _ other: stat) -> Bool {
+        one.st_dev == other.st_dev && one.st_ino == other.st_ino
     }
 
     // MARK: Names
@@ -174,6 +188,20 @@ final class SessionFolder {
         return info
     }
 
+    /// Opens `name` to be changed in place, made first if `create` says so. A link, a file with
+    /// another name or anything else that `checkOwn` refuses is left as it is.
+    func openForUpdating(_ name: String, create: Bool = false) throws -> FileHandle {
+        guard Self.isSafeName(name) else { throw Failure.unsafeName }
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (create ? O_CREAT : 0)
+        let file = openat(fd, name, flags, 0o600)
+        guard file >= 0 else { throw Failure.io(errno) }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        try Self.checkOwn(file)
+        // The umask may have taken the owner's own access from a new file.
+        if create, fchmod(file, 0o600) != 0 { throw Failure.io(errno) }
+        return handle
+    }
+
     // MARK: Reading and writing
 
     func read(_ name: String) throws -> Data {
@@ -207,6 +235,8 @@ final class SessionFolder {
                 }
             }
         }
+        // The umask may have taken the owner's own access.
+        if failure == 0, fchmod(file, 0o600) != 0 { failure = errno }
         // On disk before it takes the name: a readable copy may be removed on the strength of it.
         if failure == 0, fsync(file) != 0 { failure = errno }
         if close(file) != 0, failure == 0 { failure = errno }
@@ -224,7 +254,7 @@ final class SessionFolder {
         let file = openat(fd, name, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw Failure.io(errno) }
         defer { close(file) }
-        try Self.checkOwn(file)
+        if try Self.checkOwn(file).st_mode & 0o7777 != 0o600 { _ = fchmod(file, 0o600) }
         let written = data.withUnsafeBytes { Darwin.write(file, $0.baseAddress, $0.count) }
         guard written == data.count else { throw Failure.io(written < 0 ? errno : EIO) }
         if sync { _ = fsync(file) }
@@ -232,14 +262,47 @@ final class SessionFolder {
 
     // MARK: Locking
 
-    private static func checkLock(_ file: Int32) throws {
-        let info = try checkOwn(file)
-        guard info.st_size == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.notALock }
+    /// A lock file that is held. It keeps the folder it was taken in open, so letting go reaches
+    /// that folder wherever it has been moved, and never one that now has its path.
+    final class Lock {
+        private let folder: SessionFolder
+        private let name: String
+        private let identity: stat
+        private var file: Int32
+
+        fileprivate init(folder: SessionFolder, name: String, identity: stat, file: Int32) {
+            self.folder = folder
+            self.name = name
+            self.identity = identity
+            self.file = file
+        }
+
+        /// Removes the lock file, if the name is still that file's, and lets go. The file goes while
+        /// it is still held, so the next holder's cannot be the one removed. Harmless to repeat.
+        func release() {
+            guard file >= 0 else { return }
+            var named = stat()
+            if fstatat(folder.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0, SessionFolder.isSame(named, identity) {
+                unlinkat(folder.fd, name, 0)
+            }
+            _ = flock(file, LOCK_UN)
+            close(file)
+            file = -1
+        }
+
+        deinit { release() }
     }
 
-    /// Takes the lock file `name`, made if needed, and returns the descriptor that holds it, or
-    /// nil when someone else does. Only an empty file of this user's under this one name will do.
-    func lock(_ name: String) throws -> Int32? {
+    @discardableResult
+    private static func checkLock(_ file: Int32) throws -> stat {
+        let info = try checkOwn(file)
+        guard info.st_size == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.notALock }
+        return info
+    }
+
+    /// Takes the lock file `name`, made if needed, or returns nil when someone else holds it. Only
+    /// an empty file of this user's under this one name will do.
+    func lock(_ name: String) throws -> Lock? {
         guard Self.isSafeName(name) else { throw Failure.unsafeName }
         let file = openat(fd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw Failure.io(errno) }
@@ -252,12 +315,31 @@ final class SessionFolder {
                 return nil
             }
             // Its last holder may have removed it before letting go: then it locks nothing.
-            try Self.checkLock(file)
-            return file
+            return Lock(folder: self, name: name, identity: try Self.checkLock(file), file: file)
         } catch {
             close(file)
             throw error
         }
+    }
+
+    /// Removes what a crash, or anyone else, left under the lock's name, unless it is a file that
+    /// someone holds. Returns false in that case.
+    func clearLock(_ name: String) throws -> Bool {
+        guard let kind = try mode(name) else { return true }
+        guard kind == S_IFREG else {
+            // Never a lock, so there is no holder to ask.
+            try remove(name)
+            return true
+        }
+        let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { throw Failure.io(errno) }
+        var info = stat()
+        guard fstat(file, &info) == 0, flock(file, LOCK_EX | LOCK_NB) == 0 else {
+            close(file)
+            return false
+        }
+        Lock(folder: self, name: name, identity: info, file: file).release()
+        return true
     }
 
     /// Whether someone holds the lock file `name`. A link or anything but a plain file is not a
@@ -315,7 +397,7 @@ final class SessionFolder {
             if errno == ENOENT { return }
             throw Failure.io(errno)
         }
-        guard named.st_dev == emptied.st_dev, named.st_ino == emptied.st_ino else { throw Failure.replaced }
+        guard Self.isSame(named, emptied) else { throw Failure.replaced }
         guard unlinkat(fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT else { throw Failure.io(errno) }
     }
 

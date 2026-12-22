@@ -1189,7 +1189,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private var accumulatedPausedSeconds: Double = 0
     private var pausedAtHostTime: UInt64?
     private var accumulatedPausedHostSeconds: Double = 0
-    private var recordingLockFD: Int32 = -1
+    private var recordingLock: SessionFolder.Lock?
 
     private let micRing = SPSCFloatRingBuffer()
     private let sysRing = SPSCFloatRingBuffer()
@@ -1430,10 +1430,10 @@ final class MeetingRecorder: @unchecked Sendable {
 
         // Acquire an exclusive advisory lock (`recording.lock`) so external CLI processes and
         // crash recovery scanners can reliably detect that this session is actively recording.
-        let lockFD = MeetingStore.acquireSessionLock(in: created.directory)
+        let sessionLock = MeetingStore.acquireSessionLock(in: created.directory)
 
         let cleanupOnFailure: () -> Void = {
-            MeetingStore.releaseSessionLock(fd: lockFD, in: created.directory)
+            sessionLock?.release()
             try? FileManager.default.removeItem(at: created.directory)
         }
 
@@ -1518,7 +1518,7 @@ final class MeetingRecorder: @unchecked Sendable {
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
-        recordingLockFD = lockFD
+        recordingLock = sessionLock
         micCapture = micCap
         tapCaptureStorage = activeTap
         micWriter = micW
@@ -1573,9 +1573,9 @@ final class MeetingRecorder: @unchecked Sendable {
         let resolvedCaptureMode = captureModeOverride ?? info.captureMode
         let resolvedLanguageMode = languageModeOverride ?? info.languageMode
 
-        let lockFD = MeetingStore.acquireSessionLock(in: sessionDirectory)
+        let sessionLock = MeetingStore.acquireSessionLock(in: sessionDirectory)
         let releaseLockOnFailure: () -> Void = {
-            MeetingStore.releaseSessionLock(fd: lockFD, in: sessionDirectory)
+            sessionLock?.release()
         }
 
         micRing.reset()
@@ -1672,7 +1672,7 @@ final class MeetingRecorder: @unchecked Sendable {
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
-        recordingLockFD = lockFD
+        recordingLock = sessionLock
         micCapture = micCap
         tapCaptureStorage = activeTap
         micWriter = micW
@@ -1752,10 +1752,10 @@ final class MeetingRecorder: @unchecked Sendable {
         accumulatedPausedHostSeconds = 0
         let micCap = micCapture
         let tapObj = tapCaptureStorage
-        let lockFD = recordingLockFD
+        let sessionLock = recordingLock
         micCapture = nil
         tapCaptureStorage = nil
-        recordingLockFD = -1
+        recordingLock = nil
         _micLevel = 0
         _systemLevel = 0
         lock.unlock()
@@ -1795,7 +1795,7 @@ final class MeetingRecorder: @unchecked Sendable {
             try? MeetingStore.appendManifestEvent(.sessionEnd(endedAt: endedAt, durationSeconds: duration), in: dir)
         }
 
-        MeetingStore.releaseSessionLock(fd: lockFD, in: dir)
+        sessionLock?.release()
 
         lock.lock()
         _sessionID = nil

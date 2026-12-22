@@ -639,12 +639,7 @@ enum CollabFinalPackage {
     static func stage(_ chunk: FinalPackageChunk, stagingDir: URL, offer: FinalPackageOffer) throws {
         guard let file = offer.files.first(where: { $0.name == chunk.name }) else { throw CollabError.malformedFrame }
         try CollabStorage.ensureDirectory(stagingDir)
-        let url = stagingDir.appendingPathComponent(chunk.name + ".part")
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        let handle = try FileHandle(forWritingTo: url)
+        let handle = try SessionFolder(stagingDir).openForUpdating(chunk.name + ".part", create: true)
         defer { try? handle.close() }
         let current = Int(try handle.seekToEnd())
         guard chunk.offset == current, current + chunk.data.count <= file.size else { return }

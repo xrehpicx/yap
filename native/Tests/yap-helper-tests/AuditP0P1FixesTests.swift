@@ -326,9 +326,9 @@ final class AuditP0P1FixesTests: XCTestCase {
 
     func testCrashSweepNeverTouchesLiveLockedEpisode() throws {
         let dir = try writeInterruptedEpisode(id: "amb-live")
-        let fd = MeetingStore.acquireSessionLock(in: dir)
-        XCTAssertGreaterThanOrEqual(fd, 0)
-        defer { MeetingStore.releaseSessionLock(fd: fd, in: dir) }
+        let lock = MeetingStore.acquireSessionLock(in: dir)
+        XCTAssertNotNil(lock)
+        defer { lock?.release() }
         var recovered: [MeetingTranscriptDocument] = []
         AmbientEpisodeArchiver.sweepOrphanedSpools(root: tmpRoot) { recovered.append($0) }
         XCTAssertTrue(recovered.isEmpty)

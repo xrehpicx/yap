@@ -302,7 +302,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Audio-side state of one episode. Touched only on `ioQueue`.
     private final class EpisodeIO: @unchecked Sendable {
-        var lockFD: Int32 = -1
+        var lock: SessionFolder.Lock?
         var materialized = false
         var spool: AmbientEpisodeSpool?
         var gain: Float = 1
@@ -672,8 +672,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         for ep in episodes.values {
             ep.io.spool?.close()
-            if ep.io.lockFD >= 0, let dir = ep.dir { MeetingStore.releaseSessionLock(fd: ep.io.lockFD, in: dir) }
-            ep.io.lockFD = -1
+            ep.io.lock?.release()
+            ep.io.lock = nil
         }
     }
 
@@ -3415,8 +3415,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             io.audioDisabled = true
         } else {
             // Made for this episode, which has nothing on disk worth keeping. Made again next time.
-            MeetingStore.releaseSessionLock(fd: io.lockFD, in: dir)
-            io.lockFD = -1
+            io.lock?.release()
+            io.lock = nil
             io.materialized = false
             do { try SessionFolder.removeTree(at: dir) } catch {
                 Log.info("ambient: could not remove an unsealed episode folder (code=\(AmbientVault.failureCode(error)))")
@@ -3439,7 +3439,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             languageMode: snapshot.languageMode, root: storage.meetingsRoot)) != nil
         else { return false }
         // Held until the episode closes so retention / recovery never touch the live spool.
-        io.lockFD = MeetingStore.acquireSessionLock(in: dir)
+        io.lock = MeetingStore.acquireSessionLock(in: dir)
         io.materialized = true
         io.spool = AmbientEpisodeSpool(sessionDir: dir)
         return true
@@ -3764,10 +3764,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         io.spool?.close()
         io.vaultDEK = nil
         io.lastEncryptedDoc = nil
-        if io.lockFD >= 0, let dir = ep.dir {
-            MeetingStore.releaseSessionLock(fd: io.lockFD, in: dir)
-        }
-        io.lockFD = -1
+        io.lock?.release()
+        io.lock = nil
     }
 
     // MARK: - Episode close

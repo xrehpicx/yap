@@ -1262,26 +1262,23 @@ enum MeetingStore {
 
     /// Acquires an exclusive non-blocking `flock` on `recording.lock` inside `sessionDir`.
     /// Held for the duration of active recording so CLI commands, crash recovery, and UI actions
-    /// never mutate, repair, or delete a live recording session. Returns -1 when it is held, or
+    /// never mutate, repair, or delete a live recording session. Returns nil when it is held, or
     /// when what has the name is not a lock file of Yap's (a link, say).
-    static func acquireSessionLock(in sessionDir: URL) -> Int32 {
+    static func acquireSessionLock(in sessionDir: URL) -> SessionFolder.Lock? {
         do {
-            return try SessionFolder(sessionDir).lock(lockFileName) ?? -1
+            return try SessionFolder(sessionDir).lock(lockFileName)
         } catch {
             Log.info("meeting: could not take the recording lock (code=\(AmbientVault.failureCode(error)))")
-            return -1
+            return nil
         }
     }
 
     private static let lockFileName = "recording.lock"
 
-    static func releaseSessionLock(fd: Int32, in sessionDir: URL) {
-        // Removed while still held, so it is never the next holder's file that goes.
-        try? SessionFolder(sessionDir).remove(lockFileName)
-        if fd >= 0 {
-            _ = flock(fd, LOCK_UN)
-            close(fd)
-        }
+    /// Clears a `recording.lock` left by a crash. One that is held stays, and the answer is false.
+    @discardableResult
+    static func clearStaleSessionLock(in sessionDir: URL) -> Bool {
+        (try? SessionFolder(sessionDir).clearLock(lockFileName)) ?? true
     }
 
     /// Returns `true` if another (or the current) process holds an active `recording.lock` in `sessionDir`.
@@ -2567,12 +2564,10 @@ final class PCM16WAVFile {
     init(creating url: URL, sampleRate: Int = 16_000) throws {
         self.url = url
         self.sampleRate = sampleRate
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let handle = try FileHandle(forWritingTo: url)
+        // A file already there is emptied only once it is known to be this folder's own.
+        let handle = try MeetingStore.openedFolder(url.deletingLastPathComponent())
+            .openForUpdating(url.lastPathComponent, create: true)
+        try handle.truncate(atOffset: 0)
         try handle.write(contentsOf: Self.makeHeader(dataBytes: 0, sampleRate: sampleRate))
         self.handle = handle
     }
@@ -2662,10 +2657,12 @@ final class PCM16WAVFile {
     }
 
     /// Repairs a WAV file whose header still says 0 data bytes (e.g. after `SIGKILL`) and
-    /// truncates any dangling odd byte so frames remain 16-bit aligned.
+    /// truncates any dangling odd byte so frames remain 16-bit aligned. A link, or a file that has
+    /// another name elsewhere, is left alone.
     @discardableResult
     static func repairHeaderIfNeeded(at url: URL, sampleRate: Int = 16_000) -> Bool {
-        guard let handle = try? FileHandle(forUpdating: url) else { return false }
+        guard let handle = try? SessionFolder(url.deletingLastPathComponent())
+            .openForUpdating(url.lastPathComponent) else { return false }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd(), size >= UInt64(headerSize) else { return false }
         let rawPayload = size - UInt64(headerSize)

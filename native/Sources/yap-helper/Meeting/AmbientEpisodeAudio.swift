@@ -428,7 +428,7 @@ enum AmbientEpisodeArchiver {
             // Vault-sealed episodes have no readable transcript; just clear the stale lock.
             guard let doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else {
                 if staleLock, AmbientVault.isSessionEncrypted(in: dir) {
-                    MeetingStore.releaseSessionLock(fd: -1, in: dir)
+                    MeetingStore.clearStaleSessionLock(in: dir)
                 }
                 continue
             }
@@ -458,8 +458,7 @@ enum AmbientEpisodeArchiver {
     /// no live writer holds the lock. Returns the saved transcript, or nil when unreadable.
     @discardableResult
     static func completeInterruptedEpisode(in dir: URL) -> MeetingTranscriptDocument? {
-        guard !TestDataGuard.refusesToTouch(dir) else { return nil }
-        MeetingStore.releaseSessionLock(fd: -1, in: dir)
+        guard !TestDataGuard.refusesToTouch(dir), MeetingStore.clearStaleSessionLock(in: dir) else { return nil }
         guard var doc = MeetingStore.loadTranscript(in: dir), doc.isAmbient else { return nil }
         let merges = AmbientSpeakerCleanup.consolidateRecovered(
             &doc, savedEmbeddings: MeetingStore.loadSpeakerEmbeddings(in: dir))
