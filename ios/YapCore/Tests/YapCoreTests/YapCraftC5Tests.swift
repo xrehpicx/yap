@@ -348,6 +348,35 @@ final class YapCraftC5Tests: XCTestCase {
         XCTAssertEqual(timeline.uptime(at: huge), 100)
     }
 
+    func testMovingATimeBackNeverMakesItInfinite() {
+        // Both are finite, but the first one moved back by the difference is not.
+        var timeline = YapCaptureTimeline()
+        timeline.note(at: 0, saidAt: nil, noLaterThan: -1e308)
+        timeline.note(at: 1e308, saidAt: nil, noLaterThan: -1e308)
+        XCTAssertEqual(timeline.uptime(at: 0), -1e308)
+        XCTAssertEqual(timeline.uptime(at: 1e308), -1e308)
+
+        // Whatever two finite notes say, both places keep a time.
+        let huge = TimeInterval.greatestFiniteMagnitude
+        let values = [-huge, -1e308, -1, 0, 0.01, 1, 1e308, huge]
+        for first in values {
+            for second in values where second >= first {
+                for earlier in values {
+                    for later in values {
+                        for (isFirstTimed, isSecondTimed) in [(false, false), (false, true), (true, false), (true, true)] {
+                            var timeline = YapCaptureTimeline()
+                            timeline.note(at: first, saidAt: isFirstTimed ? earlier : nil, noLaterThan: earlier)
+                            timeline.note(at: second, saidAt: isSecondTimed ? later : nil, noLaterThan: later)
+                            let notes = "\(first): \(earlier), \(second): \(later)"
+                            XCTAssertNotNil(timeline.uptime(at: first), notes)
+                            XCTAssertNotNil(timeline.uptime(at: second), notes)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testAClockSetBackLeavesTheTimesBeforeItAlone() {
         // With time stamps, and without.
         for isTimed in [true, false] {

@@ -76,10 +76,12 @@ public struct YapCaptureTimeline: Equatable, Sendable {
             // Earlier than it could be, it is what came before it that was put too late: that
             // had waited on its way here. Not when the microphone gave the time of that, nor
             // when this is from longer before it than audio waits: then the clock was set
-            // back, which says nothing about what came before. That keeps its time.
-            if early > 0, early.isFinite, !last.isTimed,
+            // back, which says nothing about what came before. That keeps its time. So it does
+            // when the earlier time would be too large a number to be one.
+            let moved = last.uptime - early
+            if early > 0, moved.isFinite, !last.isTimed,
                last.uptime(at: before) - noted.uptime <= Self.maximumDelay {
-                anchors[anchors.count - 1].uptime -= early
+                anchors[anchors.count - 1].uptime = moved
                 anchors[anchors.count - 1].isTimed = noted.isTimed
                 return
             }
