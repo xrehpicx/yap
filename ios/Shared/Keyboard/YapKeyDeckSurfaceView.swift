@@ -496,7 +496,7 @@ public final class YapKeyDeckSurfaceView: UIView {
 
             case .showCallout(let touchID, let geometry, let label),
                  .updateCallout(let touchID, let geometry, let label):
-                if settings.keyCallouts {
+                if settings.keyCallouts, palette.theme.showsCallout(forLabel: label) {
                     overlay?.showCallout(touchID: touchID, geometry: geometry, label: label)
                 }
             case .dismissCallout(let touchID, let linger):

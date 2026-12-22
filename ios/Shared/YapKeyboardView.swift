@@ -190,7 +190,7 @@ public struct YapKeyboardPalette {
 
     /// The bar and the voice keyboard in a theme's colors: its tray behind them, its
     /// letter cap for the keys and the pad, its modifier cap for Delete and Return, and
-    /// its ink for everything written on the tray. System Glass is the system's own look.
+    /// its ink for everything written on the tray. The glass themes are the system's own look.
     ///
     /// No opacity here is a fixed one. A theme says how quiet its secondary text may be,
     /// and each color comes back as quiet as that or as strong as it takes to read on
@@ -203,7 +203,7 @@ public struct YapKeyboardPalette {
     public static func resolve(
         _ variant: YapKeyboardThemeVariant, increaseContrast: Bool = false, translucent: Bool = false
     ) -> YapKeyboardPalette {
-        guard variant.themeID != .systemGlass, let tray = variant.tray else {
+        guard !variant.themeID.isGlass, let tray = variant.tray else {
             return resolve(variant.isDark ? .dark : .light, translucent: translucent && !increaseContrast)
         }
         func color(_ themeColor: YapThemeColor) -> Color {
@@ -646,12 +646,19 @@ public struct YapKeyboardView: View {
     /// System Glass in the extension, on the system's own keyboard glass, for a user who
     /// has asked for neither less transparency nor more contrast. Not while the theme is
     /// held to the appearance the glass is not in: the keyboard then paints a backdrop of
-    /// its own behind the keys (`YapKeyboardSurfacePalette.trayFill`), as the letter deck
+    /// its own behind the keys (`YapKeyboardSurfacePalette.tray`), as the letter deck
     /// does, and white let through at 16% is no dark key on a light one.
     private var sitsOnSystemGlass: Bool {
-        let fieldIsDark = typing.field.appearance.isDark(fallbackIsDark: colorScheme == .dark)
-        return !paintsBackdrop && !reduceTransparency && colorSchemeContrast != .increased
-            && themeVariant.isDark == fieldIsDark
+        !paintsBackdrop && !asksForSolid && themeVariant.isDark == glassIsDark
+    }
+
+    /// The system's glass behind the keyboard is dark, whatever the theme is held to.
+    private var glassIsDark: Bool {
+        typing.field.appearance.isDark(fallbackIsDark: colorScheme == .dark)
+    }
+
+    private var asksForSolid: Bool {
+        reduceTransparency || colorSchemeContrast == .increased
     }
 
     /// In the extension the keyboard sits on the system's glass and its keys let it
@@ -660,7 +667,8 @@ public struct YapKeyboardView: View {
     /// theme of Yap's own brings its tray and its caps, and is never let through.
     private var palette: YapKeyboardPalette {
         YapKeyboardPalette.resolve(
-            themeVariant,
+            // What is written on the bar is measured on what is seen behind it.
+            themeVariant.seated(hostIsDark: glassIsDark, solid: asksForSolid),
             increaseContrast: colorSchemeContrast == .increased,
             translucent: sitsOnSystemGlass
         )

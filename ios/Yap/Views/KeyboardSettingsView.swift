@@ -209,7 +209,7 @@ struct KeyboardSettingsView: View {
             }
             .accessibilityIdentifier("keyboard_theme_row")
         } footer: {
-            Text("Fourteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote)")
+            Text("Sixteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote)")
         }
     }
 

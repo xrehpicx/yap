@@ -41,6 +41,15 @@ struct YapDeck: Equatable {
         LinearGradient(colors: [chassisTop, chassisBottom], startPoint: .top, endPoint: .bottom)
     }
 
+    /// Where the housing turns away under itself.
+    var lipShade: Color {
+        switch style {
+        case .monolith: return Color(hex: 0x0E0E10)
+        case .teComposer: return Color(hex: 0x1F2225)
+        case .alabaster: return Color(hex: 0xC9CAC8)
+        }
+    }
+
     /// The scheme everything on the deck is drawn for, whatever the system is set to.
     var scheme: ColorScheme {
         dark ? .dark : .light
@@ -163,6 +172,12 @@ extension View {
             .toolbarColorScheme(deck.scheme, for: .navigationBar)
     }
 
+    /// The bars of a page that opens on a deck and scrolls on past it: the housing's while
+    /// the deck is against them, the system's own once it is not. For a `ScrollView`.
+    func yapDeckScrollBars(_ deck: YapDeck, viewport: CGFloat, deckHeight: CGFloat) -> some View {
+        modifier(YapDeckScrollBars(deck: deck, viewport: viewport, deckHeight: deckHeight))
+    }
+
     /// More of the housing above a deck at the top of a page, seen where the page is pulled
     /// down. It goes with the deck: scrolled away, none of it is left behind the page.
     func yapDeckPullDown(_ deck: YapDeck) -> some View {
@@ -202,6 +217,115 @@ private struct YapDeckTabBar: ViewModifier {
             // Only from the tab on screen. The one bar is shared: another housing chosen in
             // Settings changed the bar from behind it, and the selected tab lost its color.
             .toolbarColorScheme(isShown ? deck.scheme : nil, for: .tabBar)
+    }
+}
+
+/// See `yapDeckScrollBars`. What it keeps is two booleans (`YapDeckEdges`): the page is
+/// drawn again when a bar changes hands, and never for a scroll in between.
+private struct YapDeckScrollBars: ViewModifier {
+    let deck: YapDeck
+    let viewport: CGFloat
+    let deckHeight: CGFloat
+
+    @Environment(\.yapIsTabShown) private var isShown
+    @State private var edges = YapDeckEdges()
+
+    func body(content: Content) -> some View {
+        tracked(content)
+            // Both plates are the page's own and fade: a bar's background cannot be
+            // animated, and one that is set never goes back to being the system's glass.
+            .overlay(alignment: .top) {
+                Color.clear
+                    .frame(height: 1)
+                    .frame(maxWidth: .infinity)
+                    .background(deck.chassisTop, ignoresSafeAreaEdges: .top)
+                    .opacity(edges.coversTop ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // Always there, seen or not, so that the page never changes its height.
+                YapDeckSeam(deck: deck)
+                    .background(deck.chassisBottom, ignoresSafeAreaEdges: .bottom)
+                    .opacity(edges.coversBottom ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .animation(.easeInOut(duration: 0.2), value: edges)
+            .toolbarBackground(edges.coversTop ? .hidden : .automatic, for: .navigationBar)
+            .toolbarColorScheme(edges.coversTop ? deck.scheme : nil, for: .navigationBar)
+            // Only from the tab on screen: the one bar is shared (`YapDeckTabBar`).
+            .toolbarColorScheme(isShown && edges.coversBottom ? deck.scheme : nil, for: .tabBar)
+    }
+
+    @ViewBuilder
+    private func tracked(_ content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: YapDeckEdges.self) { [viewport, deckHeight] geometry in
+                Self.edges(
+                    offset: geometry.contentOffset.y + geometry.contentInsets.top,
+                    viewport: viewport, deckHeight: deckHeight
+                )
+            } action: { _, next in
+                edges = next
+            }
+        } else {
+            content.onPreferenceChange(YapDeckOffsetKey.self) { offset in
+                let next = Self.edges(offset: offset, viewport: viewport, deckHeight: deckHeight)
+                if next != edges { edges = next }
+            }
+        }
+    }
+
+    private static func edges(offset: CGFloat, viewport: CGFloat, deckHeight: CGFloat) -> YapDeckEdges {
+        YapDeckEdges(
+            offset: Double(offset), viewport: Double(viewport), deckHeight: Double(deckHeight),
+            lip: Double(YapDeckLip.height)
+        )
+    }
+}
+
+/// How far the page is scrolled, for iOS 17, which has no `onScrollGeometryChange`. The
+/// deck says so while it is on the page; with it gone, the page is past it.
+struct YapDeckOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = .greatestFiniteMagnitude
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = min(value, nextValue())
+    }
+}
+
+/// The foot of a housing that a page carries on under: the chassis turns down over rounded
+/// corners, with a lit edge, and stands a little above the page. At rest it is behind the
+/// tab bar; it is seen as the deck is scrolled away.
+struct YapDeckLip: View {
+    static let height: CGFloat = 24
+    static let radius: CGFloat = 26
+
+    let deck: YapDeck
+
+    @Environment(\.colorScheme) private var scheme
+
+    private var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(bottomLeadingRadius: Self.radius, bottomTrailingRadius: Self.radius, style: .continuous)
+    }
+
+    var body: some View {
+        shape
+            .fill(LinearGradient(
+                colors: [deck.chassisBottom, deck.lipShade], startPoint: .center, endPoint: .bottom))
+            // The edge that catches the light, on the turn and not along the sides.
+            .overlay {
+                shape
+                    .strokeBorder(deck.dark ? Color.white.opacity(0.13) : Color.black.opacity(0.14), lineWidth: 0.75)
+                    .mask(LinearGradient(
+                        stops: [.init(color: .clear, location: 0.35), .init(color: .black, location: 1)],
+                        startPoint: .top, endPoint: .bottom))
+            }
+            // Taller than what is seen of it, so that its corners have a side to turn from.
+            .frame(height: Self.height + Self.radius)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.2), radius: 12, y: 7)
+            .frame(height: Self.height, alignment: .bottom)
+            .accessibilityHidden(true)
     }
 }
 
@@ -902,16 +1026,24 @@ struct YapDeckRecessedPill: View {
 /// The white panel the lower half of the alabaster deck is moulded from.
 struct YapDeckAlabasterPanel: View {
     var radius: CGFloat = 30
+    /// Where the panel is seen to end, on a page that scrolls on past the deck.
+    var footRadius: CGFloat = 0
 
     var body: some View {
-        UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius, style: .continuous)
+        shape
             .fill(LinearGradient(colors: [Color(hex: 0xFAFAF9), Color(hex: 0xF0F0EE)], startPoint: .top, endPoint: .bottom))
             .overlay(
-                UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius, style: .continuous)
-                    .strokeBorder(Color.black.opacity(0.09), lineWidth: 0.75)
+                shape.strokeBorder(Color.black.opacity(0.09), lineWidth: 0.75)
             )
             .padding(.horizontal, 8)
             .accessibilityHidden(true)
+    }
+
+    private var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: radius, bottomLeadingRadius: footRadius,
+            bottomTrailingRadius: footRadius, topTrailingRadius: radius, style: .continuous
+        )
     }
 }
 

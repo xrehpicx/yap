@@ -42,7 +42,7 @@ struct KeyboardThemePickerView: View {
                         card(theme)
                     }
                 }
-                Text("Themes dress the letter keys of Native Keyboard, and color the bar and the dictation pad of Voice-Only. Every theme has a Light and a Dark of its own.")
+                Text("Themes dress the letter keys of Native Keyboard, and color the bar and the dictation pad of Voice-Only. Every theme has a Light and a Dark of its own. Glass Blank and Phantom print no letters; 123 still shows every number and symbol.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -176,9 +176,19 @@ struct KeyboardThemeChip: View {
 
     var body: some View {
         HStack(spacing: 2.5) {
-            chip(variant.alpha.fill)
-            chip(variant.modifier.fill)
-            chip(variant.themeID == .bramsOrange ? variant.space.fill : variant.action.fill)
+            if variant.hidesKeycaps {
+                // Open glass, and the two dots on it.
+                ForEach(0..<2, id: \.self) { _ in
+                    Circle()
+                        .fill(Color(uiColor: UIColor(variant.homingMark(increaseContrast: false))))
+                        .frame(width: 3, height: 3)
+                        .frame(width: 14.75, height: 12)
+                }
+            } else {
+                chip(variant.alpha.fill)
+                chip(variant.modifier.fill)
+                chip(variant.themeID == .bramsOrange ? variant.space.fill : variant.action.fill)
+            }
         }
         .padding(3)
         .background(

@@ -994,8 +994,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // These two only change what this iPhone shows.
         XCTAssertNil(Button.liveLine.action)
         XCTAssertNil(Button.dismiss.action)
-        // Every action the computer takes has a button.
-        XCTAssertEqual(Set(Button.allCases.compactMap(\.action)), Set(YapRemoteMacActionKind.allCases))
+        // Every action the computer takes has a button, but for the one that starts a session
+        // where there is none: a card and an activity are only there for a session. That
+        // one is the Ambient deck's Listen key.
+        XCTAssertEqual(
+            Set(Button.allCases.compactMap(\.action)), Set(YapRemoteMacActionKind.allCases).subtracting([.startAmbient])
+        )
+        XCTAssertEqual(YapPairedMacState.standby.listenAction, .startAmbient)
 
         XCTAssertEqual(Button.row(for: .ambient, isPaused: false, showingCatchUp: false), [.catchUp, .startMeeting, .markMoment, .stop])
         XCTAssertEqual(Button.row(for: .meeting, isPaused: false, showingCatchUp: false), [.pause, .catchUp, .markMoment, .stop])

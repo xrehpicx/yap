@@ -189,7 +189,10 @@ final class YapRemoteMacLiveActivityManager {
 final class YapRemoteMacSessionService {
     /// Every session the paired Macs are running, as the last look found them.
     private(set) var sessions: [YapRemoteMacSession] = []
-    /// Called when `sessions`, or how the featured one stands with its Live Activity, changed
+    /// How every paired Mac stands, in the order they were paired: what the Ambient deck's
+    /// device switcher lists. `sessions` has only the ones with something running.
+    private(set) var macStatuses: [YapPairedMacLiveStatus] = []
+    /// Called when `sessions`, `macStatuses`, or how the featured one stands with its Live Activity, changed
     /// in a way that shows. Not for every answer: a Mac answers every few seconds.
     var onChange: (() -> Void)?
     /// Called after a round in which at least one Mac answered: it is in reach right now.
@@ -217,6 +220,8 @@ final class YapRemoteMacSessionService {
     private var unsupportedUntil: [UUID: Date] = [:]
     /// Keeps a paused session's clock where it stood when the pause was first seen.
     private var pauseClock = YapRemoteMacPauseClock()
+    /// Which Macs answered last, and which did not and why.
+    private var board = YapPairedMacBoard()
     /// Rounds in a row in which no Mac answered at all. Out of the house, with every Mac
     /// out of reach, there is no point in asking every few seconds.
     private var unansweredRounds = 0
@@ -255,6 +260,21 @@ final class YapRemoteMacSessionService {
         }
     }
 
+    /// Works out how every paired Mac stands, and says so when that shows.
+    private func updateMacStatuses() {
+        let next = board.statuses(
+            of: pairedMacs(),
+            sessions: sessions,
+            privacyLocked: store.loadPrivacyLockEnabled(),
+            transport: { api.lastTransport(for: $0) }
+        )
+        let looksTheSame = next.count == macStatuses.count
+            && zip(next, macStatuses).allSatisfy { $0.showsSame(as: $1) }
+        guard !looksTheSame else { return }
+        macStatuses = next
+        onChange?()
+    }
+
     /// Over Wi-Fi or over Tailscale, as that Mac last answered.
     func transport(for macID: UUID) -> YapComputeTransport? {
         pairedMacs().first { $0.id == macID }.flatMap { api.lastTransport(for: $0) }
@@ -268,6 +288,8 @@ final class YapRemoteMacSessionService {
         // the moment iOS lets a Live Activity be started.
         unansweredRounds = 0
         activity.allowStartNow()
+        // The Macs are listed before the first of them has answered.
+        updateMacStatuses()
         guard loop == nil else {
             refreshSoon()
             return
@@ -334,6 +356,7 @@ final class YapRemoteMacSessionService {
         let macs = targets(now: now)
         guard !macs.isEmpty else {
             adopt([])
+            updateMacStatuses()
             reconcile()
             return
         }
@@ -351,7 +374,9 @@ final class YapRemoteMacSessionService {
         if result.preferenceChanged {
             store.saveRemoteLiveMirrorPreference(mergingDismissals(from: result.preference))
         }
+        board.note(result, now: now)
         adopt(result.sessions)
+        updateMacStatuses()
         reconcile()
     }
 
@@ -399,6 +424,7 @@ final class YapRemoteMacSessionService {
             }
             catchUpBullets = [:]
         }
+        updateMacStatuses()
         reconcile()
         onChange?()
     }
@@ -407,6 +433,7 @@ final class YapRemoteMacSessionService {
     /// Live Activity show it now, without waiting for the Mac's next answer. The activity
     /// is updated in place; nothing is ended and started again.
     func pairedMacsChanged() {
+        defer { updateMacStatuses() }
         guard !sessions.isEmpty else { return }
         replaceSessions(with: sessions)
         reconcile()
@@ -502,7 +529,8 @@ final class YapRemoteMacSessionService {
             }
         case .catchUp:
             catchUpSessionID = sessionID
-            if await sendAction(.catchUp, macID: macID, sessionID: sessionID) == nil {
+            // Bullets nobody may read are not asked for: the activity shows the lock.
+            if !hidesWords(of: macID), await sendAction(.catchUp, macID: macID, sessionID: sessionID) == nil {
                 // The Mac could not be asked: the line stays, instead of an empty Catch-Up.
                 catchUpSessionID = nil
             }
@@ -524,6 +552,51 @@ final class YapRemoteMacSessionService {
             await refresh()
         }
         await activity.settle()
+    }
+
+    /// This iPhone's Privacy Lock is on, or that Mac's vault is locked.
+    private func hidesWords(of macID: UUID) -> Bool {
+        let locked = store.loadPrivacyLockEnabled()
+        return sessions.first { $0.macID == macID }?.status.hidesWords(privacyLocked: locked) ?? locked
+    }
+
+    /// A control on the Ambient deck, for the Mac it is showing. The Mac need not have
+    /// anything running: Listen and Record start something there.
+    ///
+    /// - Parameter drawn: how the Mac stood on the deck that was pressed.
+    func control(
+        _ action: YapRemoteMacActionKind, macID: UUID, drawnFor drawn: YapPairedMacState
+    ) async -> YapRemoteMacActionOutcome {
+        activity.allowStartNow()
+        guard let mac = pairedMacs().first(where: { $0.id == macID }), !mac.token.isEmpty else {
+            return .failed(.unauthorized)
+        }
+        if let known = macStatuses.first(where: { $0.macID == macID })?.state,
+           !known.stillMeans(action, drawnFor: drawn) {
+            yapLog(.sync, "remote.action_already", ["action": action.rawValue])
+            return .alreadySo
+        }
+        let startedAt = Date()
+        let outcome: YapRemoteMacActionOutcome
+        do {
+            let answer = try await api.sendRemoteAction(action, to: mac, privacyLocked: store.loadPrivacyLockEnabled())
+            board.noteAnswer(from: macID, now: Date())
+            if let status = answer.status {
+                note(status, from: mac, keepsCatchUp: false)
+            }
+            updateMacStatuses()
+            outcome = YapRemoteMacActionOutcome(answer: answer)
+        } catch {
+            outcome = YapRemoteMacActionOutcome(failure: YapMacComputeAPI.failure(for: error), of: action)
+        }
+        // What was asked and whether it was done. Never anything that was said.
+        yapLog(.sync, "remote.deck_action", [
+            "action": action.rawValue,
+            "ok": outcome == .done,
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+        ])
+        refreshSoon()
+        return outcome
     }
 
     /// Sends one control. Returns the Mac's status afterwards, or `nil` when it was not
@@ -596,6 +669,10 @@ final class YapRemoteMacSessionService {
     /// the summary that comes back says nothing.
     func catchUp(from macID: UUID, window: YapCatchUpWindow) async -> YapCatchUpSummary? {
         guard let mac = pairedMacs().first(where: { $0.id == macID }), !mac.token.isEmpty else { return nil }
+        // A Mac whose vault is locked has nothing to send, and is not asked for it.
+        if let known = sessions.first(where: { $0.macID == macID }), known.status.vaultLocked {
+            return .fromPairedComputer(known.status, computerName: known.macName, window: window, privacyLocked: true)
+        }
         let startedAt = Date()
         do {
             let status = try await api.fetchRemoteStatus(

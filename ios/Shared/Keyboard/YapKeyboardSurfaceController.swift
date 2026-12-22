@@ -6,11 +6,12 @@ import YapCore
 /// The keyboard's three layers, stacked the same way in the extension and in the sandbox:
 ///
 ///     view
+///      ├── tray     YapKeyboardTrayView: the theme's tint of the system's glass, if any
 ///      ├── chrome   SwiftUI: accessory bar, voice-only keyboard, Catch-Up and Snippets
 ///      ├── deck     YapKeyDeckSurfaceView: the one UIKit touch plane for the keys
 ///      └── overlay  YapCalloutOverlayView: callouts and alternates, never touched
 ///
-/// All three fill the view. The deck only claims touches under the accessory bar and is
+/// All of them fill the view. The deck only claims touches under the accessory bar and is
 /// hidden on the voice-only keyboard; on Native Keyboard it is up the whole time, while
 /// dictating included. The overlay is on top of both, so a callout over the top row
 /// overlaps the bar instead of being clipped by it.
@@ -20,13 +21,14 @@ public final class YapKeyboardSurfaceController: UIViewController {
     public let deck: YapKeyDeckSurfaceView
     public let overlay: YapCalloutOverlayView
 
+    private let tray = YapKeyboardTrayView()
     private let hosting: UIHostingController<AnyView>
     private var deckActivity: AnyCancellable?
 
     /// - Parameters:
     ///   - chrome: the SwiftUI part of the keyboard, normally a `YapKeyboardView`.
-    ///   - isOverSystemBackdrop: true in the extension. The sandbox passes false and
-    ///     paints the backdrop itself.
+    ///   - isOverSystemBackdrop: the keys sit on the system's keyboard glass, or on its
+    ///     color. False gives solid keys, for a screen with neither behind them.
     public init(session: YapKeyboardTypingSession, chrome: AnyView, isOverSystemBackdrop: Bool) {
         self.session = session
         deck = YapKeyDeckSurfaceView(session: session)
@@ -60,6 +62,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
         hosting.safeAreaRegions = []
         hosting.sizingOptions = []
         addChild(hosting)
+        view.addSubview(tray)
         view.addSubview(hosting.view)
         hosting.didMove(toParent: self)
 
@@ -79,9 +82,9 @@ public final class YapKeyboardSurfaceController: UIViewController {
             }
     }
 
-    /// The three layers, bottom to top.
+    /// The layers, bottom to top.
     private var layers: [UIView] {
-        [hosting.view, deck, overlay]
+        [tray, hosting.view, deck, overlay]
     }
 
     /// Every layer is exactly this view's bounds after every layout pass.
@@ -116,12 +119,11 @@ public final class YapKeyboardSurfaceController: UIViewController {
         }
     }
 
-    /// The theme's tray, behind the bar, the voice keyboard and the keys alike. System
-    /// Glass has none and the system's own keyboard material shows through; so does the
-    /// sandbox, which paints its backdrop itself.
+    /// The theme's tray, behind the bar, the voice keyboard and the keys alike, in the
+    /// extension and in the sandbox. The glass themes have none, and the system's own
+    /// keyboard material shows through untouched.
     private func paintTray(_ palette: YapKeyboardSurfacePalette) {
-        guard isViewLoaded else { return }
-        view.backgroundColor = palette.trayFill ?? .clear
+        tray.treatment = palette.tray
     }
 
     private func setDeckActive(_ isActive: Bool) {
@@ -146,7 +148,62 @@ public final class YapKeyboardSurfaceController: UIViewController {
     }
 }
 
-/// Puts the whole keyboard into a SwiftUI screen, for the in-app sandbox.
+/// What a theme lays between the system's keyboard glass and the keys.
+///
+/// One gradient layer, whose stops are worked out when the keyboard changes size or theme
+/// and never while typing. Its own alpha is the fade: no mask, so nothing is drawn
+/// offscreen, and nothing of it is left at the bottom edge for the system's strip with
+/// Globe and the microphone to end against.
+@MainActor
+public final class YapKeyboardTrayView: UIView {
+    public override class var layerClass: AnyClass { CAGradientLayer.self }
+
+    public var treatment = YapKeyboardTrayTreatment.none {
+        didSet {
+            guard treatment != oldValue else { return }
+            paint()
+        }
+    }
+
+    private var paintedHeight: CGFloat = 0
+
+    public init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        isOpaque = false
+        isAccessibilityElement = false
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.height != paintedHeight else { return }
+        paint()
+    }
+
+    private func paint() {
+        guard let gradient = layer as? CAGradientLayer else { return }
+        paintedHeight = bounds.height
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let color = treatment.color else {
+            gradient.colors = nil
+            return
+        }
+        let stops = treatment.stops(height: Double(bounds.height))
+        gradient.locations = stops.map { NSNumber(value: $0.location) }
+        gradient.colors = stops.map { UIColor(color.opacity(color.alpha * $0.strength)).cgColor }
+    }
+}
+
+/// Puts the whole keyboard into a SwiftUI screen, for the in-app sandbox. It is drawn as it
+/// is in the extension, over the system's glass: the screen paints that glass's color
+/// (`YapKeyboardThemeVariant.systemBackdrop`) behind it and on down to the bottom edge.
 public struct YapKeyboardSurfaceRepresentable<Chrome: View>: UIViewControllerRepresentable {
     private let session: YapKeyboardTypingSession
     private let chrome: Chrome
@@ -157,7 +214,7 @@ public struct YapKeyboardSurfaceRepresentable<Chrome: View>: UIViewControllerRep
     }
 
     public func makeUIViewController(context: Context) -> YapKeyboardSurfaceController {
-        YapKeyboardSurfaceController(session: session, chrome: AnyView(chrome), isOverSystemBackdrop: false)
+        YapKeyboardSurfaceController(session: session, chrome: AnyView(chrome), isOverSystemBackdrop: true)
     }
 
     public func updateUIViewController(_ controller: YapKeyboardSurfaceController, context: Context) {

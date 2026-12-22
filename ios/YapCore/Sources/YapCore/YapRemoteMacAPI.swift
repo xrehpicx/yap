@@ -136,7 +136,7 @@ public struct YapRemoteMacAPI: Sendable {
         return Self.filledIn(status, from: mac)
     }
 
-    /// `POST /v1/remote/action`: start a meeting, stop, pause or resume, mark the moment, or
+    /// `POST /v1/remote/action`: start a meeting or Ambient Listening, stop, pause or resume, mark the moment, or
     /// ask for Quick Catch-Up of the last `windowMinutes`.
     ///
     /// An answer with `ok: false` is returned, not thrown: the Mac heard the request and

@@ -929,22 +929,22 @@ struct KeyboardSandboxView: View {
     /// The whole keyboard, stacked as it is in the extension: SwiftUI bar and voice-only
     /// keyboard, the UIKit key deck over it, and the callout overlay on top.
     private var keyboardPanel: some View {
-        // The theme chosen in Settings → Keyboard → Theme, as the keys above are drawn.
-        let palette = YapKeyboardPalette.resolve(
-            sandbox.session.settings.themeVariant(field: sandbox.appearance, fallbackIsDark: colorScheme == .dark)
+        // The color of the system's keyboard glass, in the appearance the field asks for. The
+        // keyboard lays the theme over it exactly as it does in the extension.
+        let glass = YapKeyboardThemeVariant.systemBackdrop(
+            isDark: sandbox.appearance.isDark(fallbackIsDark: colorScheme == .dark)
         )
         return YapKeyboardSurfaceRepresentable(session: sandbox.session) {
             keyboardChrome
         }
         .frame(height: sandbox.keyboardHeight)
-        .padding(.horizontal, 3)
         // 2 pt over the bar: with its 42 pt and the 6 pt under it, the top row of keys
         // starts 50 pt down, as it does under the system's QuickType bar on iOS 27.
         .padding(.top, 2)
         .padding(.bottom, 4)
-        // The keyboard's own backdrop, edge to edge and down under the home indicator, the
-        // way a keyboard sits in any app. The tab bar is hidden on this page.
-        .background(palette.backdrop.ignoresSafeArea(edges: .bottom))
+        // Edge to edge and down under the home indicator, where the system's own strip is in
+        // any other app. The tab bar is hidden on this page.
+        .background(Color(uiColor: UIColor(glass)).ignoresSafeArea(edges: .bottom))
     }
 
     /// What the voice key is doing in the preview: the real dictation's phase, or a cold

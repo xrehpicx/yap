@@ -191,6 +191,12 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var remoteMacMirrorState: YapRemoteMacMirrorState? = nil
     /// The button of the Mac's card that is on its way to the Mac, so it is not sent twice.
     @Published private(set) var remoteMacPendingButton: YapRemoteMacActivityButton? = nil
+    /// How every paired Mac stands: listening, recording, in standby or out of reach.
+    @Published private(set) var pairedMacStatuses: [YapPairedMacLiveStatus] = []
+    /// The device the Ambient deck shows and controls. Yap opens on this iPhone.
+    @Published private(set) var ambientDeckDevice: YapAmbientDeckDevice = .thisDevice
+    /// The deck's control that is on its way to a Mac, so it is not sent twice.
+    @Published private(set) var pendingDeckAction: YapRemoteMacActionKind? = nil
     /// The Mac whose Catch-Up the sheet was opened for, from that Mac's card.
     private var catchUpMacOverride: UUID?
     /// Whose conversation `catchUpSummary` is of.
@@ -3513,6 +3519,12 @@ final class YapAppModel: ObservableObject {
     }
 
     private func remoteMacSessionsChanged() {
+        let statuses = remoteMac.macStatuses
+        if statuses != pairedMacStatuses {
+            pairedMacStatuses = statuses
+            // A Mac that was unpaired takes the deck back to this iPhone.
+            showOnAmbientDeck(ambientDeckDevice)
+        }
         #if DEBUG
         guard !isShowingSampleMacSession else { return }
         #endif
@@ -3587,6 +3599,47 @@ final class YapAppModel: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.remoteMac.perform(button, macID: session.macID, sessionID: session.id)
             self?.remoteMacPendingButton = nil
+        }
+    }
+
+    // MARK: - The Ambient Deck's Device
+
+    /// The paired Mac the Ambient deck is showing. `nil` while it shows this iPhone.
+    var ambientDeckMac: YapPairedMacLiveStatus? {
+        ambientDeckDevice.macID.flatMap { id in pairedMacStatuses.first { $0.macID == id } }
+    }
+
+    /// Turns the Ambient deck to `device`, or to this iPhone when that Mac is not paired.
+    func showOnAmbientDeck(_ device: YapAmbientDeckDevice) {
+        let next = device.resolved(among: pairedMacStatuses.map(\.macID))
+        guard next != ambientDeckDevice else { return }
+        ambientDeckDevice = next
+        if next.macID != nil {
+            // Asked now, however long the Macs have been left alone for not answering.
+            remoteMac.start()
+        }
+    }
+
+    /// A key of the Ambient deck, while it shows a paired Mac. Catch-Up opens the sheet this
+    /// iPhone's own Catch-Up uses, filled by that Mac, and is not asked for at all while its
+    /// words are hidden.
+    ///
+    /// - Parameter onToast: what became of it, where the deck itself does not show it.
+    func sendDeckAction(_ action: YapRemoteMacActionKind, onToast: @escaping (String) -> Void) {
+        guard let mac = ambientDeckMac, pendingDeckAction == nil else { return }
+        if action == .catchUp {
+            guard mac.state.canCatchUp, !mac.hidesWords, !settings.privacyLockEnabled else { return }
+            showCatchUp(fromMac: mac.macID)
+            return
+        }
+        pendingDeckAction = action
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.remoteMac.control(action, macID: mac.macID, drawnFor: mac.state)
+            self.pendingDeckAction = nil
+            if let message = outcome.toast(for: action, macName: mac.shortName) {
+                onToast(message)
+            }
         }
     }
 
