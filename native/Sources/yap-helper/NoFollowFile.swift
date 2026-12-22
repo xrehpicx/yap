@@ -22,8 +22,7 @@ enum NoFollowFile {
     /// are one character that is not a slash, and `..` next to one would go unseen.
     static func canonicalPath(_ path: String) -> String? {
         let bytes = Array(path.utf8)
-        guard bytes.first == slash, !bytes.contains(0),
-              !bytes.split(separator: slash).contains(where: { $0.elementsEqual("..".utf8) }) else { return nil }
+        guard bytes.first == slash, !bytes.contains(0), !hasParentPart(bytes) else { return nil }
         // Links on every Mac, so they are written as what they point at.
         for link in ["/var", "/tmp"] where bytes.starts(with: link.utf8) {
             if bytes.count == link.utf8.count || bytes[link.utf8.count] == slash { return "/private" + path }
@@ -31,10 +30,48 @@ enum NoFollowFile {
         return path
     }
 
+    /// The path a file URL names, held to the same rule. Nil too for one whose escapes hide
+    /// something: a NUL or a slash inside a name, or bytes that are not text.
+    ///
+    /// `path` cannot be trusted with these. It leaves an encoded NUL or slash as the text "%00"
+    /// or "%2F", and is empty for bytes that are not UTF-8. A relative URL has its `..` resolved
+    /// against the base before `path` shows it, so each URL is checked as it was written.
     static func canonicalPath(_ url: URL) -> String? {
-        // `path` leaves an encoded NUL as the text "%00", so it is looked for before decoding.
-        guard url.isFileURL, !url.absoluteString.contains("%00") else { return nil }
-        return canonicalPath(url.path)
+        guard url.isFileURL else { return nil }
+        var written: URL? = url
+        while let link = written {
+            guard let path = decodedPath(link, resolved: false), !hasParentPart(path.utf8) else { return nil }
+            written = link.baseURL
+        }
+        // What was checked must also be what Foundation makes of it, for callers that go on with the URL.
+        guard let path = decodedPath(url, resolved: true), path.utf8.elementsEqual(url.path(percentEncoded: false).utf8) else { return nil }
+        return canonicalPath(path)
+    }
+
+    /// The path of `url` with its escapes decoded once, byte by byte, so "%2500" is the name "%00".
+    private static func decodedPath(_ url: URL, resolved: Bool) -> String? {
+        guard let encoded = URLComponents(url: url, resolvingAgainstBaseURL: resolved)?.percentEncodedPath else { return nil }
+        var bytes: [UInt8] = []
+        var rest = Array(encoded.utf8)[...]
+        while let byte = rest.popFirst() {
+            guard byte == UInt8(ascii: "%") else {
+                bytes.append(byte)
+                continue
+            }
+            guard let high = rest.popFirst().flatMap(hexDigit), let low = rest.popFirst().flatMap(hexDigit) else { return nil }
+            let decoded = high << 4 | low
+            guard decoded != 0, decoded != slash else { return nil }
+            bytes.append(decoded)
+        }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private static func hexDigit(_ byte: UInt8) -> UInt8? {
+        Character(UnicodeScalar(byte)).hexDigitValue.map(UInt8.init)
+    }
+
+    private static func hasParentPart(_ bytes: some Collection<UInt8>) -> Bool {
+        bytes.split(separator: slash).contains { $0.elementsEqual("..".utf8) }
     }
 
     /// The canonical folder and the name in it. Nil for a path that must not be opened.

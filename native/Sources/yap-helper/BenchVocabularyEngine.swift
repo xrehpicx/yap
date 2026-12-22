@@ -510,7 +510,8 @@ enum BenchContextReader {
         if let window = ScreenContext.element(root, kAXFocusedWindowAttribute) {
             AXUIElementSetMessagingTimeout(window, timeout)
             context.windowTitle = ScreenContext.string(window, kAXTitleAttribute).map { String($0.prefix(BenchContext.maxTitle)) }
-            if let document = ScreenContext.string(window, kAXDocumentAttribute), let url = URL(string: document), url.isFileURL {
+            if let document = ScreenContext.string(window, kAXDocumentAttribute), let url = URL(string: document),
+               NoFollowFile.canonicalPath(url) != nil {
                 if !url.hasDirectoryPath { context.fileNames = [url.lastPathComponent] }
                 context.branch = GitBranchReader.branch(near: url)
             }

@@ -328,6 +328,49 @@ final class BenchVocabularyEngineTests: XCTestCase {
         XCTAssertNil(NoFollowFile.openFolder(folder.path + "/x/.."))
     }
 
+    func testAURLIsRefusedForWhatItsEscapesHide() throws {
+        let base = URL(string: "file:///a/b/")
+        let refused: [URL?] = [
+            URL(fileURLWithPath: "/tmp/\0foo"), URL(string: "file:///tmp/%00foo"), URL(string: "file:///tmp/foo%00"),
+            URL(fileURLWithPath: "/tmp").appendingPathComponent("a\0b"),
+            URL(string: "file:///tmp/%FFfoo"), URL(string: "file:///tmp/%C3/x"), URL(string: "file:///tmp/%C0%AE%C0%AE/x"),
+            URL(string: "file:///tmp/a%2F..%2Fb"), URL(string: "file:///tmp/a%2f..%2fb"), URL(string: "file:///tmp/a%2Fb"),
+            URL(string: "file:///tmp/../b"), URL(string: "file:///tmp/%2e%2E/b"), URL(string: "file:///tmp/.%2E/b"),
+            URL(string: "file:///tmp/%2E%2E/%CC%81b"),
+            // Resolving against the base takes the `..` out of sight, on either side.
+            URL(string: "../x", relativeTo: base), URL(string: "%2e%2e/x", relativeTo: base),
+            URL(string: "x", relativeTo: URL(string: "file:///a/../b/")), URL(string: "x", relativeTo: URL(string: "file:///a%00/b/")),
+            URL(string: "/x", relativeTo: URL(string: "file:///a/../b/")), URL(string: "x", relativeTo: URL(string: "file:///a%2Fb/c/")),
+            URL(fileURLWithPath: "x\0y", relativeTo: base), URL(fileURLWithPath: "../x", relativeTo: base),
+            URL(string: "https://example.com/a"),
+        ]
+        for (index, url) in refused.enumerated() {
+            XCTAssertNil(NoFollowFile.canonicalPath(try XCTUnwrap(url, "\(index)")), "\(index): \(url?.absoluteString ?? "")")
+        }
+        for (url, expected) in [
+            (URL(string: "file:///tmp/%2500foo"), "/private/tmp/%00foo"), (URL(fileURLWithPath: "/a/%00foo"), "/a/%00foo"),
+            (URL(string: "file:///a/x%252F..%252Fy"), "/a/x%2F..%2Fy"), (URL(string: "file:///a/my%20caf%C3%A9.swift"), "/a/my café.swift"),
+            (URL(string: "file:///a/b%3Fc%23d"), "/a/b?c#d"), (URL(string: "file:///a/..b/c.."), "/a/..b/c.."),
+            (URL(string: "x.swift", relativeTo: base), "/a/b/x.swift"), (URL(fileURLWithPath: "/a/..\u{301}/b"), "/a/..\u{301}/b"),
+        ] {
+            XCTAssertEqual(NoFollowFile.canonicalPath(try XCTUnwrap(url)).map { Array($0.utf8) }, Array(expected.utf8), expected)
+        }
+    }
+
+    func testABranchIsNotReadForADocumentURLThatHidesItsPath() throws {
+        let git = folder.appendingPathComponent("repo/.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: git, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/secret-plan\n".utf8).write(to: git.appendingPathComponent("HEAD"))
+        let repo = folder.appendingPathComponent("repo", isDirectory: true).absoluteString
+        func branch(_ name: String) throws -> String? {
+            GitBranchReader.branch(near: try XCTUnwrap(URL(string: repo + name), name), home: folder)
+        }
+        for name in ["a.swift", "%2500foo", "a%252Fb"] { XCTAssertEqual(try branch(name), "secret-plan", name) }
+        for name in ["a%2F..%2Fb", "%00foo", "%FFfoo", "x/../a.swift", "%2e%2e/repo/a.swift"] { XCTAssertNil(try branch(name), name) }
+        XCTAssertNil(GitBranchReader.branch(
+            near: try XCTUnwrap(URL(string: "../repo/a.swift", relativeTo: URL(string: repo))), home: folder))
+    }
+
     func testAFileReachedThroughDotsIsNeitherReadNorWritten() throws {
         let real = folder.appendingPathComponent("bench.json")
         try json("Kubernetes").write(to: real)
