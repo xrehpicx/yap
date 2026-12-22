@@ -554,6 +554,24 @@ final class AmbientRecordingController: @unchecked Sendable {
         return currentSnapshot
     }
 
+    /// Mutes asked for that `workQueue` has not got to yet. Guarded by `snapshotLock`.
+    private var pendingPrivacyMutes = 0
+
+    /// Privacy Mute is on, or was just asked for. `snapshot` only says so once the microphone
+    /// has been closed, which is too late for anything that must stop at the click.
+    var isPrivacyMutedOrAboutToBe: Bool {
+        snapshotLock.withLock { pendingPrivacyMutes > 0 || currentSnapshot.isPrivacyMuted }
+    }
+
+    /// Runs `mute` on `workQueue`, counted as pending from now until its snapshot is out.
+    private func enqueuePrivacyMute(_ mute: @escaping () -> Void) {
+        snapshotLock.withLock { pendingPrivacyMutes += 1 }
+        workQueue.async { [self] in
+            mute()
+            snapshotLock.withLock { pendingPrivacyMutes -= 1 }
+        }
+    }
+
     /// Read on `workQueue`, so a switch or a mute asked for before this has taken effect, and a
     /// microphone it opens has opened or failed to. Opening one takes a moment: not for the main thread.
     func listeningNow() -> Listening {
@@ -1142,7 +1160,11 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// 1-click Privacy Mute (with optional snooze duration in seconds, nil = indefinite).
     /// Immediately stops all audio units so macOS's orange mic dot disappears.
     func setPrivacyMuted(_ muted: Bool, durationSeconds: TimeInterval? = nil) {
-        workQueue.async { [self] in setPrivacyMutedLocked(muted, durationSeconds: durationSeconds) }
+        guard muted else {
+            workQueue.async { [self] in setPrivacyMutedLocked(false, durationSeconds: durationSeconds) }
+            return
+        }
+        enqueuePrivacyMute { [self] in setPrivacyMutedLocked(true, durationSeconds: durationSeconds) }
     }
 
     /// Unmutes for something that may not work out, and remembers the mute for
@@ -1160,7 +1182,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// if Ambient was muted or unmuted since: looked at and put back in one turn of `workQueue`,
     /// so whatever was chosen on this Mac meanwhile stays.
     func restoreLiftedPrivacyMute() {
-        workQueue.async { [self] in
+        enqueuePrivacyMute { [self] in
             guard let lifted = liftedPrivacyMute else { return }
             setPrivacyMutedLocked(true, durationSeconds: lifted.until.map { max(1, $0.timeIntervalSinceNow) })
         }

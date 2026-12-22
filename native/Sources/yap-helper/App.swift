@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Combine
 import EventKit
 import SwiftUI
@@ -41,6 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     static let speculateAfterSilence: TimeInterval = adaptiveSilenceThreshold
     /// Maximum audio duration (seconds) eligible for single-pass offline speculative pre-transcription.
     static let offlineSpeculateMaxSeconds: TimeInterval = 15.0
+    /// Longer takes on an offline model are read once per real pause, so finished clauses are
+    /// polished while the speaker goes on. Each pass decodes the whole take, hence the limits.
+    static let offlineClauseMaxSeconds: TimeInterval = 45.0
+    static let offlineClauseSilence: TimeInterval = 0.5
     /// Re-check ASR whenever this much additional quiet audio arrives after the last speculation;
     /// if the raw transcript is unchanged, advances `coveredEndSeconds` in O(1) without re-running the LLM.
     static let speculateRefreshInterval: TimeInterval = 0.06
@@ -201,9 +206,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 restoreNarrationAfterDictation()
                 onUpdater { $0.notifyIdle() }
             }
+            if case .recording(_, handsFree: true) = phase { handsFreeTake.set(true) } else { handsFreeTake.set(false) }
             syncAmbientDictationFlag()
         }
     }
+    /// Whether the take in progress is hands-free, for the live typing loop.
+    private let handsFreeTake = PhoneSyncLiveFlag(false)
+    /// Whether anything may be learned from dictation at this moment.
+    private lazy var learningGate = DictationLearningGate(
+        vaultOn: { [ambientVaultSwitch] in ambientVaultSwitch.isOn },
+        privacyMuted: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
+    private lazy var pauseCadence = PauseCadence(isLocked: { [learningGate] in learningGate.isLocked })
+    private lazy var benchVocabulary = BenchVocabularyEngine(isLocked: { [learningGate] in learningGate.isLocked })
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
     /// Set when a modifier-only hotkey goes down during a hands-free/toggle take, so we only stop
@@ -1781,25 +1795,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         refreshEnrolledSpeakerNamesIfStale()
         let personalTerms = personalVocabulary.cachedTerms()
         personalVocabulary.refreshIfNeeded()
+        let bench = benchVocabulary
+        // While learning is locked the bench is not even looked at.
+        let benchLocked = bench.isLearningLocked
+        let recentMeetings = benchLocked ? [] : store.meetingSessions.filter { !$0.isEncrypted && !$0.isAmbient }.prefix(5)
+        let meetingTitles = (!benchLocked && meetingController.isRecording ? [meetingController.activeTitle] : []) + recentMeetings.map(\.title)
+        let participantNames = recentMeetings.flatMap(\.speakerNames)
+        let frontApp = benchLocked ? nil : NSWorkspace.shared.frontmostApplication
         let (readScreen, debug) = (config.screenContext, config.debug)
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
         let transcriber = self.transcriber!
         Task.detached(priority: .userInitiated) {
             let started = Date()
+            async let benchTerms = bench.prime {
+                // Reading the screen is switched off: only words already kept.
+                guard readScreen else { return BenchContext() }
+                // nil: a password manager or a private field is in front, so nothing is read at all.
+                guard var context = BenchContextReader.read(frontApp, isLocked: { bench.isLearningLocked }) else { return nil }
+                context.meetingTitles = meetingTitles
+                context.participantNames = participantNames
+                return context
+            }
             let texts = readScreen ? ScreenContext.visibleText() : []
+            let benchWords = await benchTerms
             let readMs = Self.milliseconds(since: started)
             var vocabulary = ScreenVocabulary(
-                texts: texts, always: always, personal: personalTerms,
+                texts: texts, always: always, personal: benchWords + personalTerms,
                 supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
             if await transcriber.supportsVocabulary {
                 vocabulary.plan = await transcriber.prepareVocabulary(
                     specs: vocabulary.acousticSpecs(learned: learned), classBTriggers: learned.classBTriggers)
             }
             let totalMs = Self.milliseconds(since: started)
-            let ready = vocabulary
+            let prepared = vocabulary
             await MainActor.run {
                 guard self.take == thisTake else { return }
+                // Privacy came on since the bench was read: the take does without those words, and
+                // without the plan made from them.
+                let ready = benchWords.isEmpty || !bench.isLearningLocked ? prepared : ScreenVocabulary(
+                    texts: texts, always: always, personal: personalTerms,
+                    supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
                 self.screenVocabulary = ready
                 let characters = texts.reduce(0) { $0 + $1.count }
                 Log.info(
@@ -1807,7 +1843,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         + "\(ready.phrases.count) phrases from "
                         + "\(characters) characters (screen read in \(readMs) ms, ready in \(totalMs) ms)")
                 if debug {
-                    Log.info("vocabulary terms: \(ready.terms.joined(separator: ", "))")
+                    // Bench words can come from a selection or a branch name, so even debug logs omit them.
+                    let fromBench = Set(benchWords.map { $0.lowercased() })
+                    let loggable = ready.terms.filter { !fromBench.contains($0.lowercased()) }
+                    Log.info("vocabulary terms: \(loggable.joined(separator: ", "))")
                     Log.info("vocabulary identifiers: \(ready.identifiers.joined(separator: ", "))")
                 }
             }
@@ -2697,6 +2736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let speculation = self.speculation
         let rec = self.recorder
         let pollTracker = LivePollWatermark()
+        let (cadence, handsFree) = (pauseCadence, handsFreeTake)
 
         MainActor.assumeIsolated {
             liveTyper.startSession(
@@ -2710,6 +2750,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         return max(0, timeline.totalSeconds - timeline.loudEndSeconds)
                     }
                     return rec.silenceDuration ?? 0
+                },
+                settleSilenceProvider: {
+                    // Holding the key says "I am still talking". Hands-free has only the silence to go by.
+                    guard handsFree.isOn else { return PauseSnapEngine.silenceThresholdSeconds }
+                    return cadence.threshold(spokenSeconds: rec.captureTimeline.loudEndSeconds)
                 }
             ) {
                 let timeline = rec.captureTimeline
@@ -2738,7 +2783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let samples16k = Recorder.resample(rec.snapshotRaw().segments)
                 guard !Task.isCancelled, samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
                 // Keep vocabulary rescoring on the final pass, off the preview path.
-                return try? await activeTranscriber.transcribe(samples16k)
+                return try? await activeTranscriber.transcribe(SpeechOnset.trimmingLead(samples16k))
             }
         }
     }
@@ -2838,6 +2883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let screenBox = self.screenVocabBox
         let speculation = self.speculation
         let names = dictationNames
+        let cadence = pauseCadence
 
         // Chain strictly onto `previousTask` so any prior take's cancel/feed finishes before
         // `beginStreaming(generation:)` resets the engine — eliminating cancel/begin races.
@@ -2852,10 +2898,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             var fedEndSeconds: Double = 0
             var lastSpecLoudEnd: Double = -1
+            var preRoll = StreamingPreRoll()
+            var pauses = MidThoughtPauseTracker()
             for await (mono, rate) in stream {
-                fedEndSeconds += Double(mono.count) / max(1, rate)
+                let seconds = Double(mono.count) / max(1, rate)
+                fedEndSeconds += seconds
+                let level = mono.withUnsafeBufferPointer { $0.baseAddress.map { SpeechOnset.rms($0, mono.count) } ?? 0 }
+                if let pause = pauses.feed(rms: level, seconds: seconds) { cadence.record(pause) }
                 if isStreamingModel {
-                    await transcriber.feedStreamingAudio(mono, sampleRate: rate, generation: takeID)
+                    for chunk in preRoll.feed(mono, sampleRate: rate) {
+                        await transcriber.feedStreamingAudio(chunk.samples, sampleRate: chunk.sampleRate, generation: takeID)
+                    }
+                    guard preRoll.isOpen else { continue }
                 }
                 guard Transcriber.labSpeculate else { continue }
                 let timeline = self.recorder.captureTimeline
@@ -2865,11 +2919,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let triggerSilence = Self.speculateTriggerSilence + captureLatency
                 let stopSilence = Self.speculateAfterSilence + captureLatency
 
-                // If speech resumed after a micro-pause, cancel any in-flight stale speculative
-                // LLM call immediately so the GPU is 100% free when the speaker truly finishes.
+                // Speech resumed: the take as it stood is stale, but clauses already finished in it
+                // go on being polished, so key-up has only the last one left to do.
                 if lastSpecLoudEnd >= 0, timeline.loudEndSeconds > lastSpecLoudEnd + 1e-6 {
                     lastSpecLoudEnd = -1
-                    await polisher.cancelInFlightSpeculative()
+                    await polisher.speechResumed()
                 }
 
                 // Mid-speech warming: while the user is actively talking in a longer take with local
@@ -2888,10 +2942,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 // Sample-clock speculative pre-flush: starts early at `triggerSilence` (~40 ms) so
                 // ASR (~15 ms) + decoupled warm MLX LLM (~35–50 ms) finish BEFORE key-up (~130 ms).
                 guard covered - timeline.loudEndSeconds >= triggerSilence else { continue }
-                if !isStreamingModel && covered > Self.offlineSpeculateMaxSeconds { continue }
+                let isLongOfflineTake = !isStreamingModel && covered > Self.offlineSpeculateMaxSeconds
+                if isLongOfflineTake {
+                    guard takeContext.localPolish, covered <= Self.offlineClauseMaxSeconds,
+                          covered - timeline.loudEndSeconds >= Self.offlineClauseSilence else { continue }
+                }
                 guard speculation.shouldAttempt(
                     take: takeID, loudEnd: timeline.loudEndSeconds, coveredEnd: covered,
-                    refreshInterval: Self.speculateRefreshInterval)
+                    refreshInterval: isLongOfflineTake ? .infinity : Self.speculateRefreshInterval)
                 else { continue }
                 lastSpecLoudEnd = timeline.loudEndSeconds
 
@@ -2909,11 +2967,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     actualCoveredEnd = covered
                 } else {
                     let snap = self.recorder.snapshotRaw()
-                    guard snap.endSeconds <= Self.offlineSpeculateMaxSeconds else {
+                    guard snap.endSeconds <= Self.offlineClauseMaxSeconds else {
                         speculation.fail(take: takeID)
                         continue
                     }
-                    let samples16k = Recorder.resample(snap.segments)
+                    let samples16k = SpeechOnset.trimmingLead(Recorder.resample(snap.segments))
                     guard !samples16k.isEmpty,
                         let transcript = try? await transcriber.transcribe(samples16k, plan: screenSnap.vocab?.plan, names: names)
                     else {
@@ -2975,6 +3033,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 }
             }
+            // The take ended before speech was found: the recognizer hears all of it and decides.
+            if isStreamingModel {
+                for chunk in preRoll.finish() {
+                    await transcriber.feedStreamingAudio(chunk.samples, sampleRate: chunk.sampleRate, generation: takeID)
+                }
+            }
+            cadence.save()
         }
         recorder.setChunkHandler { mono, rate in
             continuation.yield((mono, rate))
@@ -2982,7 +3047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func preArmSpeculativeText(_ text: String, takeID: UInt64, screen: ScreenVocabulary?) {
-        guard !text.isEmpty else { return }
+        guard FirstWordGate.containsWord(text) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard !self.liveTyper.isSessionActive else { return }
@@ -3232,6 +3297,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let loadTask = usedStreaming ? nil : self.loadTask
                 // Whatever vocabulary is ready now; a take never waits for the screen to be read.
                 let screen = screenVocabulary
+                // Taken before the line below bumps the version, or the key could never match the
+                // polish made during the take and every one of them would be done again.
+                let finalScreenSnap = screenVocabBox.snapshot()
                 screenVocabulary = nil
 
                 let shouldFormat = self.config.format
@@ -3277,7 +3345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             clipAudio = .samples16k(samples)
                             try await loadTask?.value
                             started = Date()
-                            transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan, names: self.dictationNames)
+                            transcript = try await fallbackTranscriber.transcribe(
+                                SpeechOnset.trimmingLead(samples), plan: screen?.plan, names: self.dictationNames)
                             asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.
@@ -3302,7 +3371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let acoustic = transcript.acoustic
                         let activeVoiceCommands = self.config.voiceCommandsEnabled ? self.config.voiceCommands : []
                         let finalTakeID = capturedStreamTakeID ?? (self.streamingTakeID &+ 1)
-                        let finalScreenSnap = self.screenVocabBox.snapshot()
                         let finalContext = TakePolishContext(
                             take: thisTake,
                             format: shouldFormat,
@@ -3468,7 +3536,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // remaining `Q - S` ms of quiet evidence (e.g. user released at 60 ms silence while
             // speculation started at 40 ms), wait finely (2 ms steps) instead of falling through
             // to `normalPath`'s full tail + re-flush! Abort immediately if `loudEnd` advances.
+            // A long offline take is read once per pause, so its result is never fresh enough to join.
             if timeline.heard, timeline.noiseFloorReady,
+                usedStreaming || timeline.totalSeconds <= Self.offlineSpeculateMaxSeconds,
                 let anchorLoudEnd = speculation.joinableLoudEnd(take: takeID, timeline: timeline)
             {
                 let joinTimeout: TimeInterval = config.localPolish ? 0.22 : 0.12
@@ -3755,6 +3825,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         enriched.insertMs = insertMs
         enriched.appBundleID = sendBundleID
         enriched.sent = sent
+        // Without the edit watch nobody would notice a word that came out wrong.
+        if config.learnFromEdits { benchVocabulary.noteDelivered(text) }
         // The text is already pasted; the clip is only named here and encoded in the background.
         // Under Ambient's Privacy Mute, or with Ambient encrypted, no plain audio is kept.
         let historyTimestamp = History.record(
@@ -3939,6 +4011,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         for id in outcome.keeps { learnedStore.recordKeep(id: id) }
         for correction in outcome.corrections {
+            benchVocabulary.noteCorrection(wrong: correction.wrong, right: correction.right)
             guard let recorded = learnedStore.record(correction, bundleID: result.bundleID, userVocabulary: userVocabulary)
             else { continue }
             if recorded.promoted {
@@ -3990,6 +4063,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func forgetAllLearned() {
         learnedStore.forgetAll()
+        benchVocabulary.reset { done in
+            if !done { Log.info("bench vocabulary: the file is in use, forgetting it will be tried again") }
+        }
+        pauseCadence.reset()
         learnedDidChange()
     }
 
