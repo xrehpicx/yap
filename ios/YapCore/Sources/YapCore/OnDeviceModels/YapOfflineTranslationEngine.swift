@@ -1,0 +1,316 @@
+import Foundation
+
+// Translating on this iPhone, for a draft in the keyboard and for subtitles under what
+// Ambient hears.
+//
+// Apple's Translation framework does the work, in the app. The engine never asks it for a
+// language that is not already downloaded, which is the one case where it would go online.
+// What was translated is kept in memory only, and is gone the moment Privacy Lock is on.
+
+// MARK: - Languages
+
+/// A language Yap can translate from or to: "en", "fr-CA", "zh-Hant".
+///
+/// Two tags are the same language when the language and the script are: a pack for "en-US"
+/// does for "en-GB", and "zh-TW" is Traditional Chinese, which Simplified is not.
+public struct YapTranslationLanguage: Hashable, Sendable, Codable {
+    /// The shortest tag that means the same: "en" for "en-US", "zh-TW" for "zh-Hant-TW".
+    public let tag: String
+    private let key: String
+
+    /// `nil` for something that is not a language's tag.
+    public init?(_ tag: String) {
+        self.init(Locale.Language(identifier: tag.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "_", with: "-")))
+    }
+
+    public init?(_ language: Locale.Language) {
+        guard let code = language.languageCode, code.isISOLanguage, !["und", "mul", "zxx", "mis"].contains(code.identifier) else {
+            return nil
+        }
+        // "zh-TW" does not say which script it means; its long form, "zh-Hant-TW", does.
+        let script = language.script ?? Locale.Language(identifier: language.maximalIdentifier).script
+        self.tag = language.minimalIdentifier
+        self.key = [code.identifier(.alpha2) ?? code.identifier, script?.identifier ?? ""].joined(separator: "-").lowercased()
+    }
+
+    public var localeLanguage: Locale.Language { Locale.Language(identifier: tag) }
+
+    public static func == (a: Self, b: Self) -> Bool { a.key == b.key }
+    public func hash(into hasher: inout Hasher) { hasher.combine(key) }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        guard let language = YapTranslationLanguage(raw) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Not a language"))
+        }
+        self = language
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(tag)
+    }
+}
+
+// MARK: - Requests and answers
+
+public struct YapTranslationRequest: Hashable, Sendable, YapPrivateContent {
+    public let text: String
+    public let source: YapTranslationLanguage
+    public let target: YapTranslationLanguage
+}
+
+public struct YapTranslation: Equatable, Sendable, YapPrivateContent {
+    public let originalText: String
+    public let translatedText: String
+    public let sourceLanguage: YapTranslationLanguage
+    public let targetLanguage: YapTranslationLanguage
+}
+
+/// A line under a turn: what was said, in the reader's language.
+public struct YapBilingualSubtitle: Codable, Equatable, Identifiable, Sendable, YapPrivateContent {
+    public let turnID: UUID
+    public let originalText: String
+    public let translatedText: String
+    public let sourceLanguage: YapTranslationLanguage
+    public let targetLanguage: YapTranslationLanguage
+
+    public var id: UUID { turnID }
+}
+
+public enum YapTranslationFailure: Error, Equatable, Sendable {
+    case nothingToTranslate
+    case tooLong
+    case sameLanguage
+    /// These have to be downloaded first. Yap never does that by itself.
+    case packsMissing([YapTranslationLanguage])
+    case privacyLocked
+    /// The user typed on, Privacy Lock came on or a pack went, while this was under way.
+    case superseded
+    case failed
+}
+
+/// Apple's `TranslationSession`, or a stand-in in a test. Only called for languages that are
+/// installed, and must never go online.
+public protocol YapOfflineTranslating: Sendable {
+    func translate(_ request: YapTranslationRequest) async throws -> String
+}
+
+// MARK: - Engine
+
+public final class YapOfflineTranslationEngine: @unchecked Sendable {
+    public static let maxCharacters = 2_000
+
+    private struct State {
+        var installed = Set<YapTranslationLanguage>()
+        var isLocked: Bool
+        /// Goes up whenever answers still on their way are no longer wanted.
+        var generation = 0
+        var latestLiveRequest = 0
+        var cache: [YapTranslationRequest: YapTranslation] = [:]
+        /// Least recently used first.
+        var cacheOrder: [YapTranslationRequest] = []
+        var subtitles: [UUID: YapBilingualSubtitle] = [:]
+        var subtitleOrder: [UUID] = []
+
+        mutating func forgetText() {
+            generation += 1
+            cache = [:]
+            cacheOrder = []
+            subtitles = [:]
+            subtitleOrder = []
+        }
+    }
+
+    private let translator: any YapOfflineTranslating
+    private let cacheLimit: Int
+    private let subtitleLimit: Int
+    private let lock = NSLock()
+    private var state: State
+
+    public init(
+        translator: any YapOfflineTranslating, privacyLockEnabled: Bool, cacheLimit: Int = 64, subtitleLimit: Int = 400
+    ) {
+        self.translator = translator
+        self.cacheLimit = max(1, cacheLimit)
+        self.subtitleLimit = max(1, subtitleLimit)
+        self.state = State(isLocked: privacyLockEnabled)
+    }
+
+    // MARK: Packs
+
+    /// The languages that are on this iPhone, as the system says now.
+    public func setInstalledPacks(_ languages: [Locale.Language]) {
+        let installed = Set(languages.compactMap { YapTranslationLanguage($0) })
+        lock.withLock {
+            // What a removed pack had translated can stay; what it is still working on cannot.
+            if !state.installed.isSubset(of: installed) { state.generation += 1 }
+            state.installed = installed
+        }
+    }
+
+    /// The same, by BCP-47 tag. Tags that are no language are left out.
+    public func setInstalledPacks(tags: [String]) {
+        setInstalledPacks(tags.compactMap { YapTranslationLanguage($0)?.localeLanguage })
+    }
+
+    /// In the order of their tags.
+    public var installedPacks: [YapTranslationLanguage] {
+        lock.withLock { state.installed }.sorted { $0.tag < $1.tag }
+    }
+
+    /// Why this pair cannot be translated now. `nil` when it can.
+    public func problem(from source: YapTranslationLanguage, to target: YapTranslationLanguage) -> YapTranslationFailure? {
+        lock.withLock { problem(source, target) }
+    }
+
+    private func problem(_ source: YapTranslationLanguage, _ target: YapTranslationLanguage) -> YapTranslationFailure? {
+        if state.isLocked { return .privacyLocked }
+        if source == target { return .sameLanguage }
+        let missing = [source, target].filter { !state.installed.contains($0) }
+        return missing.isEmpty ? nil : .packsMissing(missing)
+    }
+
+    // MARK: Privacy Lock
+
+    /// Turning it on forgets everything translated so far, and drops what is on its way.
+    public func setPrivacyLock(_ isEnabled: Bool) {
+        lock.withLock {
+            state.isLocked = isEnabled
+            if isEnabled { state.forgetText() }
+        }
+    }
+
+    /// Forgets everything translated so far: Ambient was cleared, or memory is short.
+    public func clear() {
+        lock.withLock { state.forgetText() }
+    }
+
+    var cachedCount: Int { lock.withLock { state.cache.count } }
+
+    // MARK: Keyboard Live Translate
+
+    /// The draft in another language. Only the last request made is answered: one the user
+    /// has typed past comes back as `.superseded`, however late it arrives.
+    public func liveTranslate(
+        _ draft: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
+    ) async -> Result<YapTranslation, YapTranslationFailure> {
+        let ticket = lock.withLock {
+            state.latestLiveRequest += 1
+            return state.latestLiveRequest
+        }
+        let result = await translate(draft, from: source, to: target)
+        let isLatest = lock.withLock { state.latestLiveRequest == ticket }
+        return isLatest ? result : .failure(.superseded)
+    }
+
+    /// The draft was sent or the drawer closed: whatever is on its way is not wanted.
+    public func cancelLiveTranslate() {
+        lock.withLock { state.latestLiveRequest += 1 }
+    }
+
+    // MARK: Translating
+
+    private enum Start {
+        case answered(Result<YapTranslation, YapTranslationFailure>)
+        case ask(generation: Int)
+    }
+
+    public func translate(
+        _ text: String, from source: YapTranslationLanguage, to target: YapTranslationLanguage
+    ) async -> Result<YapTranslation, YapTranslationFailure> {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = YapTranslationRequest(text: text, source: source, target: target)
+        let generation: Int
+        switch start(request) {
+        case .answered(let result): return result
+        case .ask(let current): generation = current
+        }
+        let answer = try? await translator.translate(request)
+        return finish(request, answer: answer, generation: generation)
+    }
+
+    private func start(_ request: YapTranslationRequest) -> Start {
+        lock.withLock {
+            if let problem = problem(request.source, request.target) { return .answered(.failure(problem)) }
+            guard !request.text.isEmpty else { return .answered(.failure(.nothingToTranslate)) }
+            guard request.text.count <= Self.maxCharacters else { return .answered(.failure(.tooLong)) }
+            if let known = state.cache[request] {
+                touch(request)
+                return .answered(.success(known))
+            }
+            return .ask(generation: state.generation)
+        }
+    }
+
+    private func finish(
+        _ request: YapTranslationRequest, answer: String?, generation: Int
+    ) -> Result<YapTranslation, YapTranslationFailure> {
+        lock.withLock {
+            guard !state.isLocked else { return .failure(.privacyLocked) }
+            guard state.generation == generation else { return .failure(.superseded) }
+            let translated = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !translated.isEmpty else { return .failure(.failed) }
+            let translation = YapTranslation(
+                originalText: request.text, translatedText: translated,
+                sourceLanguage: request.source, targetLanguage: request.target
+            )
+            state.cache[request] = translation
+            touch(request)
+            while state.cacheOrder.count > cacheLimit { state.cache[state.cacheOrder.removeFirst()] = nil }
+            return .success(translation)
+        }
+    }
+
+    private func touch(_ request: YapTranslationRequest) {
+        state.cacheOrder.removeAll { $0 == request }
+        state.cacheOrder.append(request)
+    }
+
+    // MARK: Ambient subtitles
+
+    /// Translates a turn and keeps the line for it.
+    @discardableResult
+    public func attachSubtitle(
+        to turn: YapTranscriptTurn, from source: YapTranslationLanguage, to target: YapTranslationLanguage
+    ) async -> Result<YapBilingualSubtitle, YapTranslationFailure> {
+        let generation = lock.withLock { state.generation }
+        switch await translate(turn.text, from: source, to: target) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let translation):
+            let subtitle = YapBilingualSubtitle(
+                turnID: turn.id, originalText: turn.text, translatedText: translation.translatedText,
+                sourceLanguage: source, targetLanguage: target
+            )
+            return keep(subtitle, generation: generation) ? .success(subtitle) : .failure(.superseded)
+        }
+    }
+
+    private func keep(_ subtitle: YapBilingualSubtitle, generation: Int) -> Bool {
+        lock.withLock {
+            guard !state.isLocked, state.generation == generation else { return false }
+            state.subtitles[subtitle.turnID] = subtitle
+            state.subtitleOrder.removeAll { $0 == subtitle.turnID }
+            state.subtitleOrder.append(subtitle.turnID)
+            while state.subtitleOrder.count > subtitleLimit { state.subtitles[state.subtitleOrder.removeFirst()] = nil }
+            return true
+        }
+    }
+
+    /// The line under a turn. `nil` when there is none, and when the turn has been corrected
+    /// since: the line would be a translation of something else.
+    public func subtitle(for turn: YapTranscriptTurn) -> YapBilingualSubtitle? {
+        lock.withLock { state.subtitles[turn.id] }.flatMap { $0.originalText == turn.text ? $0 : nil }
+    }
+
+    /// The turn was deleted. What the cache has of it goes too.
+    public func removeSubtitle(turnID: UUID) {
+        lock.withLock {
+            guard let gone = state.subtitles.removeValue(forKey: turnID) else { return }
+            state.subtitleOrder.removeAll { $0 == turnID }
+            let text = gone.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.cacheOrder.removeAll { $0.text == text }
+            state.cache = state.cache.filter { $0.key.text != text }
+        }
+    }
+}
