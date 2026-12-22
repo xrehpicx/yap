@@ -1,0 +1,230 @@
+import Foundation
+
+// Lyla on a paired Mac, spoken to from this iPhone or its Action Button.
+//
+//   POST /v1/remote/lyla    YapLylaRequest → YapLylaResponse
+//
+// A command acts on one Mac, the one that was chosen, and is sent once. It is never tried
+// again, or on another Mac, by itself: a "send" that timed out may well have been sent.
+//
+// Something sensitive takes two steps. The Mac says what it is about to do and gives a
+// token; the user agrees; the same command goes back with the token. The token is good for
+// one use, on that Mac, for thirty seconds, or for less when the Mac says so.
+
+struct YapLylaRequest: Codable, Equatable, Sendable {
+    var requestId: UUID
+    var command: String
+    var confirmationToken: String?
+}
+
+struct YapLylaResponse: Decodable, Sendable {
+    var status: String
+    var summary: String
+    var requiresConfirmation: Bool
+    var confirmationToken: String?
+    var expiresInSeconds: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case status, summary, requiresConfirmation, confirmationToken, expiresInSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decode(String.self, forKey: .status)
+        summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+        confirmationToken = try? c.decodeIfPresent(String.self, forKey: .confirmationToken)
+        requiresConfirmation = (try? c.decodeIfPresent(Bool.self, forKey: .requiresConfirmation)) ?? false
+        expiresInSeconds = try? c.decodeIfPresent(Double.self, forKey: .expiresInSeconds)
+    }
+}
+
+/// What the Mac wants the user to agree to.
+public struct YapLylaConfirmation: Equatable, Sendable {
+    /// The longest a token is held.
+    public static let maxLifetime: TimeInterval = 30
+
+    public let macID: UUID
+    public let macName: String
+    /// What the Mac is about to do, in its words.
+    public let summary: String
+    public let askedAt: Date
+    public let expiresAt: Date
+    let command: String
+    let token: String
+
+    /// Also when the clock was set back: how long it has been is not known then.
+    public func isExpired(now: Date) -> Bool {
+        now >= expiresAt || now < askedAt.addingTimeInterval(-1)
+    }
+}
+
+public enum YapLylaState: Equatable, Sendable {
+    case idle
+    case sending
+    case needsConfirmation(YapLylaConfirmation)
+    case confirming
+    case done(summary: String)
+    /// Lyla heard it and did not do it: it is not allowed, not understood, or did not work.
+    /// `summary` says which.
+    case refused(summary: String)
+    /// Nobody agreed in time. Nothing was done.
+    case expired
+    /// It did not get as far as Lyla. Nothing was done.
+    case failed(YapMacParityFailure)
+    /// It reached the Mac and no clear answer came back. It may have been done.
+    case unknown
+
+    /// Something is on its way to the Mac.
+    public var isBusy: Bool { self == .sending || self == .confirming }
+
+    /// What the screen says. `nil` when there is nothing to say.
+    public func message(macName: String, privacy: YapMacParityPrivacy) -> String? {
+        switch self {
+        case .idle, .sending, .confirming: return nil
+        case .needsConfirmation(let pending): return privacy.shown(pending.summary)
+        case .done(let summary): return privacy.shown(summary.isEmpty ? "Done on \(macName)." : summary)
+        case .refused(let summary): return privacy.shown(summary.isEmpty ? "Lyla didn’t do that." : summary)
+        case .expired: return "That took too long to confirm. Ask Lyla again."
+        case .unknown: return "\(macName) didn’t answer. Check there before asking again."
+        case .failed(let reason):
+            switch reason {
+            case .screenLocked: return "Unlock \(macName) to use Lyla."
+            case .vaultLocked: return "Unlock the Vault on \(macName) first."
+            case .macMuted: return "Turn off Privacy Mute on \(macName) first."
+            case .paused: return "Yap is paused on \(macName)."
+            case .privacyLocked: return "Privacy Lock is on. Turn it off to talk to Lyla on your Mac."
+            case .noMac: return "Pair a Mac to talk to Lyla."
+            case .notChecked, .offline: return "Can’t reach \(macName)."
+            case .updateMac: return "Update Yap on \(macName) to use Lyla from here."
+            case .featureMissing, .disabled: return "Lyla isn’t available on \(macName)."
+            case .busy: return "Lyla is busy on \(macName). Try again in a moment."
+            case .unauthorized: return "Pair \(macName) again."
+            case .confirmationExpired: return "That took too long to confirm. Ask Lyla again."
+            case .invalidRequest: return "Lyla can’t take that. Try something shorter."
+            case .timeout, .badResponse, .server, .cancelled: return "\(macName) didn’t answer. Check there before asking again."
+            }
+        }
+    }
+}
+
+public actor YapRemoteLylaClient {
+    public static let path = "/v1/remote/lyla"
+    public static let maxCommandCharacters = 500
+    public static let timeout: TimeInterval = 25
+    static let maxResponseBytes = 64 * 1024
+
+    private let api: YapMacParityAPI
+    private let privacy: YapMacParityPrivacyCheck
+    private let now: @Sendable () -> Date
+    private var current: YapLylaState = .idle
+    /// Which command an answer has to belong to for it to count.
+    private var ticket = 0
+
+    public init(
+        api: YapMacParityAPI,
+        privacy: @escaping YapMacParityPrivacyCheck,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.api = api
+        self.privacy = privacy
+        self.now = now
+    }
+
+    /// Where things stand. A confirmation nobody gave in time has expired by the time this
+    /// is read, without a timer.
+    public func state() -> YapLylaState {
+        if case .needsConfirmation(let pending) = current, pending.isExpired(now: now()) { current = .expired }
+        return current
+    }
+
+    /// Sends a command to `mac`. Whatever was waiting to be confirmed no longer is.
+    /// While another is on its way this does nothing.
+    @discardableResult
+    public func send(_ command: String, to mac: YapPairedMac, fleet: YapMacParityFleet) async -> YapLylaState {
+        guard !current.isBusy else { return current }
+        let command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty, command.count <= Self.maxCommandCharacters else {
+            return finish(.failed(.invalidRequest))
+        }
+        if privacy().blocksOffload { return finish(.failed(.privacyLocked)) }
+        if let reason = fleet.unavailability(of: mac, for: .lylaRemote, now: now()) { return finish(.failed(reason)) }
+        current = .sending
+        return await exchange(command, token: nil, with: mac, at: fleet.statuses[mac.id]?.endpoint)
+    }
+
+    /// The user agreed. Goes to the Mac that asked, once: a second call finds nothing waiting.
+    ///
+    /// - Parameter mac: the paired Mac, with its token. One other than the Mac that asked is
+    ///   refused.
+    @discardableResult
+    public func confirm(on mac: YapPairedMac) async -> YapLylaState {
+        guard case .needsConfirmation(let pending) = state() else { return current }
+        guard mac.id == pending.macID else { return finish(.failed(.invalidRequest)) }
+        if privacy().blocksOffload { return finish(.failed(.privacyLocked)) }
+        current = .confirming
+        return await exchange(pending.command, token: pending.token, with: mac, at: nil)
+    }
+
+    /// The user said no, or left. The token is forgotten; an answer still on its way is not
+    /// taken in.
+    public func cancel() {
+        ticket += 1
+        current = .idle
+    }
+
+    private func finish(_ state: YapLylaState) -> YapLylaState {
+        current = state
+        return state
+    }
+
+    private func exchange(
+        _ command: String, token: String?, with mac: YapPairedMac, at endpoint: YapSyncEndpoint?
+    ) async -> YapLylaState {
+        ticket += 1
+        let mine = ticket
+        let answer = await api.post(
+            Self.path,
+            body: YapLylaRequest(requestId: UUID(), command: command, confirmationToken: token),
+            to: mac,
+            preferring: endpoint,
+            timeout: Self.timeout,
+            maxResponseBytes: Self.maxResponseBytes,
+            as: YapLylaResponse.self
+        )
+        guard mine == ticket else { return current }
+        switch answer {
+        case .success(let response):
+            return finish(Self.state(after: response, command: command, mac: mac, now: now()))
+        case .failure(.confirmationExpired):
+            return finish(.expired)
+        case .failure(.timeout), .failure(.badResponse), .failure(.server), .failure(.cancelled):
+            return finish(.unknown)
+        case .failure(let reason):
+            return finish(.failed(reason))
+        }
+    }
+
+    /// A status that is not known here is not taken for a success.
+    static func state(after response: YapLylaResponse, command: String, mac: YapPairedMac, now: Date) -> YapLylaState {
+        let summary = YapMacParityText.line(response.summary, limit: 400)
+        let status = YapMacParityText.code(response.status)
+        if response.requiresConfirmation || status == "needsconfirmation" {
+            // Without a token, or without saying what for, there is nothing to agree to.
+            guard let token = response.confirmationToken, !token.isEmpty, token.utf8.count <= 512, !summary.isEmpty else {
+                return .failed(.badResponse)
+            }
+            return .needsConfirmation(YapLylaConfirmation(
+                macID: mac.id, macName: mac.macName, summary: summary, askedAt: now,
+                expiresAt: now.addingTimeInterval(min(YapLylaConfirmation.maxLifetime, max(0, response.expiresInSeconds ?? .infinity))),
+                command: command, token: token
+            ))
+        }
+        switch status {
+        case "done": return .done(summary: summary)
+        case "refused", "failed", "notunderstood": return .refused(summary: summary)
+        default:
+            guard let reason = YapMacParityFailure.named(status) else { return .unknown }
+            return reason == .confirmationExpired ? .expired : reason == .timeout ? .unknown : .failed(reason)
+        }
+    }
+}
