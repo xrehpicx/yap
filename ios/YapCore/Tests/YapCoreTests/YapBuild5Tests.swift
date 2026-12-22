@@ -511,6 +511,10 @@ final class YapBuild5Tests: XCTestCase {
         XCTAssertEqual(formatter.format("I can just talk and then"), "I can just talk and then")
         XCTAssertEqual(formatter.format("We try dictation, it will like"), "We try dictation, it will like")
         XCTAssertEqual(formatter.format("we should ship it BECAUSE"), "We should ship it BECAUSE")
+        for word in ["by", "without", "through", "between", "against", "during", "towards", "via", "per", "despite"] {
+            XCTAssertEqual(formatter.format("It was built \(word)"), "It was built \(word)")
+        }
+        XCTAssertEqual(formatter.format("We need to do this without"), "We need to do this without")
         // Finished sentences still get their closing mark.
         XCTAssertEqual(formatter.format("This is insane"), "This is insane.")
         XCTAssertEqual(formatter.format("we shipped the new android"), "We shipped the new android.")
@@ -529,6 +533,24 @@ final class YapBuild5Tests: XCTestCase {
         XCTAssertEqual(
             YapMacFormatter.format("the release slipped again new line we ship it"),
             "The release slipped again.\nWe ship it")
+        XCTAssertEqual(YapMacFormatter.format("It was built by new line we ship it"), "It was built by\nWe ship it")
+    }
+
+    func testAnAbbreviationKeepsItsPeriodBeforeASpokenLineBreak() {
+        XCTAssertEqual(YapMacFormatter.format("Dear Dr. new line go"), "Dear Dr.\nGo")
+        XCTAssertEqual(YapMacFormatter.format("Acme Inc. new paragraph go"), "Acme Inc.\n\nGo")
+        // Any other short line still ends in a comma.
+        XCTAssertEqual(YapMacFormatter.format("Dear team. new line go"), "Dear team,\nGo")
+        XCTAssertEqual(YapMacFormatter.format("Dear team new line go"), "Dear team,\nGo")
+    }
+
+    func testWordsAreCountedWhateverTheirApostropheOrScript() {
+        for short in ["I’m on my way", "I'm on my way", "Iʼm on my way", "'", "’ ' ‘ ʼ '", "we ' ' ' go", "", "don’t"] {
+            XCTAssertFalse(YapDictationRewriter.shouldPolish(short), short)
+        }
+        for long in ["I’m on my way home", "I'm on my way home", "où est passé l’été dernier", "мы сегодня идём домой пешком"] {
+            XCTAssertTrue(YapDictationRewriter.shouldPolish(long), long)
+        }
     }
 
     func testThePolishDoesNotCloseAnUnfinishedPhrase() async {

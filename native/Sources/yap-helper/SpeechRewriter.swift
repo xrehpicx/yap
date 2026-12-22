@@ -65,6 +65,31 @@ actor SpeechRewriter {
         }
     }
 
+    /// What starting an engine asks of the world outside this actor. Tests hand in their own.
+    struct Setup: Sendable {
+        var backend: @Sendable () -> Backend? = { SpeechRewriter.currentBackend }
+        var isCached: @Sendable (Backend) -> Bool = { SpeechRewriter.isCached($0) }
+        var downloadMLX: @Sendable (LocalLLMModelChoice, @escaping @Sendable (Double) -> Void) async -> Bool = {
+            await MLXModelDownloads.shared.download($0, progress: $1)
+        }
+        var downloadGGUF: @Sendable ((@Sendable (String) -> Void)?) async throws -> Void = {
+            try await SpeechRewriter.ensureGGUFDownloaded(statusUpdate: $0)
+        }
+    }
+
+    /// An engine started ahead of time, for work that may never come.
+    private struct Prewarm: Sendable {
+        /// The engine it was asked for. Another one picked meanwhile is not started in its place.
+        let backend: Backend
+        let wanted: @MainActor @Sendable () -> Bool
+    }
+
+    private let setup: Setup
+
+    init(setup: Setup = Setup()) {
+        self.setup = setup
+    }
+
     /// `yap-mlx` exits after this long without requests, returning its ~1.2 GB memory to macOS.
     /// Warm reload takes ~1.4 s off the key-up critical path while active dictation sessions stay warm.
     static let mlxIdleTimeoutSeconds = 180
@@ -74,6 +99,11 @@ actor SpeechRewriter {
     private var serverReady = false
     private var runningBackend: Backend?
     private var startupTask: Task<Bool, Never>?
+    /// The startup under way is a pre-warm nobody has come to need yet, so it can be called off.
+    private var startupIsPrewarm = false
+    /// The startup under way may download missing weights. Both are read as it goes along, since
+    /// whoever joins it can need more of it than whoever began it.
+    private var startupMayDownload = true
     private var nextRetryAfter: Date?
     /// Bumped on every shutdown / model switch so a stale startup can never adopt or kill the new process.
     private var epoch = 0
@@ -103,6 +133,8 @@ actor SpeechRewriter {
     private func selectionChanged() {
         let desired = Self.currentBackend
         let active = isRunning || startupTask != nil
+        // A pre-warm alone is no reason to start the newly picked engine, or to download it.
+        let needed = isRunning || !startupIsPrewarm
         guard active, desired != runningBackend || startupTask != nil else {
             nextRetryAfter = nil
             return
@@ -110,7 +142,7 @@ actor SpeechRewriter {
         Log.info("local llm: switching to \(desired?.label ?? "no engine")")
         shutdown()
         nextRetryAfter = nil
-        warmUpInBackground()
+        if needed { warmUpInBackground() }
     }
 
     /// Resolves the engine for `choice`: MLX whenever `yap-mlx` is available and the model is an MLX one,
@@ -141,7 +173,10 @@ actor SpeechRewriter {
     /// True when the active local model weights are already cached on disk (so starting the engine
     /// won't trigger a surprise background download).
     static var isModelCachedOnDisk: Bool {
-        guard let backend = currentBackend else { return false }
+        currentBackend.map(isCached) ?? false
+    }
+
+    static func isCached(_ backend: Backend) -> Bool {
         switch backend {
         case .mlx(let model, _): return LocalLLMPaths.isCached(model)
         case .llamaServer: return isGGUFCached
@@ -223,16 +258,60 @@ actor SpeechRewriter {
 
     /// Kicks off background engine warm-up without blocking the caller (respects failure cooldown).
     func warmUpInBackground(statusUpdate: (@Sendable (String) -> Void)? = nil) {
-        if isRunning || startupTask != nil { return }
+        if isRunning { return }
+        if startupTask != nil { return joinStartup(allowDownload: true) }
         if let retryAfter = nextRetryAfter, Date() < retryAfter { return }
         startupTask = makeStartupTask(statusUpdate: statusUpdate)
     }
 
-    private func makeStartupTask(statusUpdate: (@Sendable (String) -> Void)?) -> Task<Bool, Never> {
+    /// Starts the engine ahead of work that may come, and returns at once with the startup, or nil
+    /// when there is none to begin. It uses only weights that are on disk: it never downloads any,
+    /// not even when they vanish on the way. `wanted` is asked right before the engine is launched,
+    /// and `cancelPrewarm` calls it off after that, until somebody needs the engine.
+    @discardableResult
+    func prewarm(while wanted: @escaping @MainActor @Sendable () -> Bool) -> Task<Bool, Never>? {
+        guard !isRunning, startupTask == nil else { return nil }
+        if let retryAfter = nextRetryAfter, Date() < retryAfter { return nil }
+        guard let backend = setup.backend(), setup.isCached(backend) else { return nil }
+        let task = makeStartupTask(
+            statusUpdate: nil, allowDownload: false, prewarm: Prewarm(backend: backend, wanted: wanted))
+        startupTask = task
+        return task
+    }
+
+    /// Calls off a pre-warm that is still under way and that nobody has come to need. An engine
+    /// that is ready stays.
+    func cancelPrewarm() {
+        guard startupTask != nil, startupIsPrewarm, !isRunning else { return }
+        Log.info("local llm: pre-warm called off")
+        shutdown()
+    }
+
+    /// An engine is on its way.
+    var isStarting: Bool { startupTask != nil }
+
+    /// Somebody needs the engine that is on its way: from here on it is no pre-warm.
+    private func joinStartup(allowDownload: Bool) {
+        startupIsPrewarm = false
+        if allowDownload { startupMayDownload = true }
+    }
+
+    /// Ends the startup under way without counting it as a failure: the next one is not held back.
+    private func withdrawStartup(_ why: String) {
+        Log.info("local llm: not started (\(why))")
+        epoch += 1
+        startupTask = nil
+    }
+
+    private func makeStartupTask(
+        statusUpdate: (@Sendable (String) -> Void)?, allowDownload: Bool = true, prewarm: Prewarm? = nil
+    ) -> Task<Bool, Never> {
         let startEpoch = epoch
+        startupIsPrewarm = prewarm != nil
+        startupMayDownload = allowDownload
         return Task<Bool, Never>(priority: .userInitiated) { [weak self] in
             guard let self else { return false }
-            let ok = await self.startServer(statusUpdate: statusUpdate, epoch: startEpoch)
+            let ok = await self.startServer(statusUpdate: statusUpdate, epoch: startEpoch, prewarm: prewarm)
             await self.finishStartup(ok: ok, epoch: startEpoch)
             return ok
         }
@@ -378,16 +457,24 @@ actor SpeechRewriter {
     /// Ensures the model is present and the local engine is running and warmed.
     /// When `maxWaitSeconds` is set, bounds how long this caller waits without cancelling the shared
     /// background startup (so a cold Metal shader compile or download can finish in the background).
+    /// Without `allowDownload` an engine whose weights are not on disk is not started.
     func ensureReady(
         maxWaitSeconds: Double? = nil,
+        allowDownload: Bool = true,
         statusUpdate: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
         if isRunning { return true }
-        if startupTask == nil {
+        // Not even waited for when somebody else's download is what it would be waiting for.
+        if !allowDownload {
+            guard let backend = setup.backend(), setup.isCached(backend) else { return false }
+        }
+        if startupTask != nil {
+            joinStartup(allowDownload: allowDownload)
+        } else {
             if let retryAfter = nextRetryAfter, Date() < retryAfter {
                 return false
             }
-            startupTask = makeStartupTask(statusUpdate: statusUpdate)
+            startupTask = makeStartupTask(statusUpdate: statusUpdate, allowDownload: allowDownload)
         }
         guard let task = startupTask else { return isRunning }
         guard let maxWaitSeconds else {
@@ -824,8 +911,26 @@ actor SpeechRewriter {
 
     // MARK: - Server lifecycle
 
-    private func startServer(statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int) async -> Bool {
-        guard let backend = Self.currentBackend else {
+    private func startServer(
+        statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int, prewarm: Prewarm?
+    ) async -> Bool {
+        if let prewarm {
+            let wanted = await prewarm.wanted()
+            guard startEpoch == epoch, !Task.isCancelled else { return false }
+            // Nothing is waited for between here and the launch, so what holds now holds then.
+            // Somebody who needs the engine may have joined meanwhile: then it is any other start.
+            if startupIsPrewarm {
+                guard wanted else {
+                    withdrawStartup("no longer wanted")
+                    return false
+                }
+                guard setup.backend() == prewarm.backend else {
+                    withdrawStartup("another model was picked")
+                    return false
+                }
+            }
+        }
+        guard let backend = setup.backend() else {
             Log.info("local llm: no engine (yap-mlx missing and llama-server not installed); using deterministic SpeechFormatter")
             return false
         }
@@ -881,10 +986,15 @@ actor SpeechRewriter {
         model: LocalLLMModelChoice, binary: URL, statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int
     ) async -> Bool {
         guard let repo = model.mlxRepoID else { return false }
-        if !LocalLLMPaths.isCached(model) {
+        let backend = Backend.mlx(model: model, binary: binary)
+        if !setup.isCached(backend) {
+            guard startupMayDownload else {
+                withdrawStartup("its weights are not on disk")
+                return false
+            }
             statusUpdate?("Downloading \(model.shortName)…")
             Log.info("local llm: downloading \(repo)…")
-            let ok = await MLXModelDownloads.shared.download(model) { fraction in
+            let ok = await setup.downloadMLX(model) { fraction in
                 statusUpdate?("Downloading \(model.shortName)… \(Int((fraction * 100).rounded()))%")
             }
             guard ok else {
@@ -939,8 +1049,16 @@ actor SpeechRewriter {
             try? await Task.sleep(for: .milliseconds(20))
         }
         guard let port, startEpoch == epoch, process.isRunning else {
-            Log.info("local llm: yap-mlx did not become ready (\(stderrTail.lastLine ?? "no output"))")
+            if startEpoch == epoch {
+                Log.info("local llm: yap-mlx did not become ready (\(stderrTail.lastLine ?? "no output"))")
+            }
             abandon(process, epoch: startEpoch)
+            return false
+        }
+        // The helper downloads weights it is told to load and cannot find.
+        guard startupMayDownload || setup.isCached(backend) else {
+            abandon(process, epoch: startEpoch)
+            withdrawStartup("its weights are not on disk")
             return false
         }
         serverPort = port
@@ -948,11 +1066,13 @@ actor SpeechRewriter {
         // Load weights from disk (first run also compiles Metal kernels).
         let loaded = await Self.post(port: port, path: "/v1/load", timeout: 180)
         guard loaded, startEpoch == epoch, process.isRunning, !Task.isCancelled else {
-            Log.info("local llm: \(model.shortName) failed to load (\(stderrTail.lastLine ?? "no output"))")
+            if startEpoch == epoch {
+                Log.info("local llm: \(model.shortName) failed to load (\(stderrTail.lastLine ?? "no output"))")
+            }
             abandon(process, epoch: startEpoch)
             return false
         }
-        runningBackend = .mlx(model: model, binary: binary)
+        runningBackend = backend
         serverReady = true
         await warmPrefixCache()
         let ms = Int((Date().timeIntervalSince(started) * 1000).rounded())
@@ -963,11 +1083,17 @@ actor SpeechRewriter {
     private func startLlamaServer(
         binary: String, statusUpdate: (@Sendable (String) -> Void)?, epoch startEpoch: Int
     ) async -> Bool {
-        do {
-            try await Self.ensureGGUFDownloaded(statusUpdate: statusUpdate)
-        } catch {
-            Log.info("speech rewriter: model download failed: \(error.localizedDescription)")
-            return false
+        if !setup.isCached(.llamaServer(binary: binary)) {
+            guard startupMayDownload else {
+                withdrawStartup("its weights are not on disk")
+                return false
+            }
+            do {
+                try await setup.downloadGGUF(statusUpdate)
+            } catch {
+                Log.info("speech rewriter: model download failed: \(error.localizedDescription)")
+                return false
+            }
         }
         guard startEpoch == epoch, !Task.isCancelled else { return false }
 

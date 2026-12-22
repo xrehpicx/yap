@@ -260,9 +260,14 @@ public enum YapMacFormatter {
             let line = text[..<range.lowerBound].split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
             var ending = ""
             if let last = line.last, last.isLetter || last.isNumber {
-                if line.split(separator: " ").count <= 3 {
+                let words = line.split(separator: " ")
+                let hadPeriod = text[range.lowerBound..<kind.lowerBound].contains(".")
+                if hadPeriod, let word = words.last, protectedTrailingAbbreviations.contains(word.lowercased() + ".") {
+                    // "Dear Dr. new line": the period belongs to the word.
+                    ending = "."
+                } else if words.count <= 3 {
                     ending = ","
-                } else if text[range.lowerBound..<kind.lowerBound].contains(".") || !endsOpen(String(line)) {
+                } else if hadPeriod || !endsOpen(String(line)) {
                     // A period that was there before the command stays, whatever word it follows.
                     ending = "."
                 }
@@ -272,6 +277,12 @@ public enum YapMacFormatter {
         return text
     }
 
+    /// Abbreviations that keep their period wherever they stand. As on the Mac.
+    private static let protectedTrailingAbbreviations: Set<String> = [
+        "e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "jr.", "sr.",
+        "st.", "a.m.", "p.m.", "u.s.", "u.k.", "inc.", "ltd.", "corp.", "approx.",
+    ]
+
     // MARK: - Unfinished phrases
 
     /// Words that leave a phrase hanging when it stops on them: "I can just talk and then".
@@ -279,7 +290,10 @@ public enum YapMacFormatter {
     private static let openEndWords: Set<String> = [
         "and", "or", "but", "so", "then", "because", "like", "if", "when", "while", "that", "which",
         "with", "to", "for", "of", "at", "in", "on", "about", "as", "than", "whether", "although",
-        "though", "unless", "until", "since", "before", "after", "from", "into", "onto",
+        "though", "unless", "until", "since", "before", "after", "from", "into", "onto", "by",
+        "without", "within", "around", "through", "throughout", "between", "among", "amongst", "against",
+        "during", "under", "over", "toward", "towards", "across", "behind", "beyond", "beside", "near",
+        "upon", "per", "via", "except", "despite", "nor",
     ]
 
     /// The speaker stopped mid-thought: the last word is one of `openEndWords`, and nothing

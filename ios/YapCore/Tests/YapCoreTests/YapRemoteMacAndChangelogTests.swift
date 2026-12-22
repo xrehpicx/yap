@@ -515,6 +515,12 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertEqual(bare.acceptedBytes, 0)
         XCTAssertEqual(bare.liveText, "")
         XCTAssertThrowsError(try decode(YapComputeStreamChunkResponse.self, #"{"text":"hello"}"#))
+        // Words that cannot be read are not "no words".
+        for text in ["42", "true", "[]", "{}"] {
+            XCTAssertThrowsError(
+                try decode(YapComputeStreamChunkResponse.self, #"{"sessionId":"s-1","seq":0,"text":\#(text)}"#), text)
+        }
+        XCTAssertNil(try decode(YapComputeStreamChunkResponse.self, #"{"sessionId":"s-1","seq":0,"text":null}"#).text)
     }
 
     func testStreamFinishRoundTrips() throws {
@@ -545,6 +551,14 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
         // An answer with no text at all is not an answer.
         XCTAssertThrowsError(try decode(YapComputeStreamFinishResponse.self, #"{"sessionId":"s-1","modelUsed":"x"}"#))
+        // Nor is one whose text cannot be read, unless the words that were heard are beside it.
+        XCTAssertThrowsError(try decode(YapComputeStreamFinishResponse.self, #"{"sessionId":"s-1","rawText":42}"#))
+        XCTAssertThrowsError(
+            try decode(YapComputeStreamFinishResponse.self, #"{"sessionId":"s-1","rawText":"","polishedText":42}"#))
+        XCTAssertThrowsError(try decode(YapComputeStreamFinishResponse.self, #"{"sessionId":7,"rawText":""}"#))
+        let heard = try decode(
+            YapComputeStreamFinishResponse.self, #"{"sessionId":"s-1","rawText":"ship it","polishedText":42}"#)
+        XCTAssertEqual(heard.finalText, "ship it")
     }
 
     func testStreamCancelAndCapabilitiesRoundTrip() throws {

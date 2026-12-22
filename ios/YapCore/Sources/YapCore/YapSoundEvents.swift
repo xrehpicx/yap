@@ -228,10 +228,16 @@ public enum YapSoundEventRules {
     public static let speechThreshold: Float = 0.20
 
     /// Whether one window of class probabilities leaves room for somebody talking.
+    ///
+    /// Speech is ruled out only by an answer that can be trusted: one probability for every
+    /// label, each a number from 0 to 1, with speech among the labels and unlikely.
+    /// Anything else (none, too few, `NaN`, infinite) leaves room for it.
     public static func mayHoldSpeech(probs: [Float], labels: [String]) -> Bool {
-        zip(probs, labels).contains { prob, label in
-            prob >= speechThreshold && speechLabels.contains(label)
-        }
+        guard !probs.isEmpty, probs.count == labels.count,
+              probs.allSatisfy({ $0.isFinite && (0...1).contains($0) })
+        else { return true }
+        let speech = zip(probs, labels).filter { speechLabels.contains($1) }
+        return speech.isEmpty || speech.contains { prob, _ in prob >= speechThreshold }
     }
 
     /// The tagger's classes for a voice saying something, as its `labels.json` names them.

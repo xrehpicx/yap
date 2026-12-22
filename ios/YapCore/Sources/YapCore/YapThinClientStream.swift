@@ -198,6 +198,12 @@ public actor YapThinClientStream {
     private var pieceTexts: [Int: String] = [:]
     /// Pieces the Mac took.
     public private(set) var acceptedChunkCount = 0
+    /// Every Ambient or meeting piece so far was answered as itself: `answer.seq` is the piece
+    /// that was sent. Otherwise "not a word in any answer" is not "the Mac heard nothing".
+    private var everyPieceAnswered = true
+    /// An Ambient or meeting piece was answered with no `text` at all. A piece nobody spoke in is
+    /// answered `""`, so what was in this one is not known unless `finish` says it.
+    private var pieceWithoutText = false
 
     public init(
         macID: UUID,
@@ -280,6 +286,12 @@ public actor YapThinClientStream {
                 let answer = try await transport.sendChunk(chunk)
                 // Cancelled or failed while this piece was on its way: its answer is not wanted.
                 guard state == .streaming || state == .finishing else { break }
+                // Another stream's words are not this one's.
+                guard answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
+                if !mode.gathers {
+                    if answer.text == nil { pieceWithoutText = true }
+                    if answer.seq != chunk.seq { everyPieceAnswered = false }
+                }
                 acceptedChunkCount += 1
                 note(answer)
             } catch {
@@ -370,8 +382,18 @@ public actor YapThinClientStream {
                 YapComputeStreamFinishRequest(sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language)
             )
             guard state == .finishing else { return .cancelled }
+            guard answer.sessionId.isEmpty || answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
+            func hasWords(_ answer: YapComputeStreamFinishResponse) -> Bool {
+                answer.finalText.contains { !$0.isWhitespace }
+            }
+            let settled = self.settled(answer)
+            // A piece whose words are missing, and nothing in `finish` to make up for it; or no
+            // words at all, and a piece the Mac never answered for. Neither is "heard nothing".
+            guard !pieceWithoutText || hasWords(answer), everyPieceAnswered || hasWords(settled) else {
+                throw YapComputeFailure.badResponse
+            }
             state = .finished
-            return .text(settled(answer))
+            return .text(settled)
         } catch {
             let failure = YapMacComputeAPI.failure(for: error)
             await fail(failure)
@@ -400,7 +422,7 @@ public actor YapThinClientStream {
 public enum YapMacHearing: Equatable, Sendable {
     /// The Mac's words, trimmed. Never empty.
     case words(String)
-    /// The Mac answered every request, and there was not a word in any answer.
+    /// The Mac answered for every piece it was sent, and there was not a word in any answer.
     case nothing
     /// The Mac did not read it: none was in reach, or it was busy, too slow or gone.
     case unread

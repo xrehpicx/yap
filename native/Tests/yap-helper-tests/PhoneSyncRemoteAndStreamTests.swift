@@ -2115,6 +2115,42 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         try await waitFor("started for the next take") { rig.compute.with { $0.prewarms == 2 } }
     }
 
+    func testPiecesThatArriveTogetherStartTheLLMOnce() async throws {
+        // In the store: every piece finds a stream that has taken nothing yet, and they are added
+        // at once. One of those added is the first.
+        let samples = [Float](repeating: 0.1, count: 160)
+        for round in 0..<50 {
+            let store = PhoneSyncStreamStore()
+            let name = key("RACE-\(round)")
+            let tickets: [PhoneSyncStreamStore.Ticket] = (0..<8).compactMap { _ in
+                guard case .stream(let ticket) = store.open(name, mode: .dictation) else { return nil }
+                return ticket
+            }
+            XCTAssertEqual(tickets.count, 8)
+            XCTAssertTrue(tickets.allSatisfy { $0.state.lastSeq == nil })
+            let lock = NSLock()
+            var firsts = 0
+            DispatchQueue.concurrentPerform(iterations: 8) { index in
+                let appended = store.append(name, token: tickets[index].token, seq: index, samples: samples)
+                if case .added(_, _, true) = appended { lock.withLock { firsts += 1 } }
+            }
+            XCTAssertEqual(firsts, 1, "round \(round)")
+        }
+
+        // Over the wire: the same pieces, sent together, start it once.
+        let rig = makeRig()
+        let token = try await pair(rig)
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for seq in 0..<6 {
+                group.addTask { try await self.chunk(rig, token: token, seq: seq, isSpeech: false).status }
+            }
+            for try await status in group { XCTAssertEqual(status, 200) }
+        }
+        try await waitFor("started") { rig.compute.with { $0.prewarms > 0 } }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(rig.compute.with { $0.prewarms }, 1)
+    }
+
     func testTheLLMIsNotStartedForAStreamItWillNotPolishOrOverADictationHere() async throws {
         let rig = makeRig()
         let token = try await pair(rig)
@@ -2592,13 +2628,13 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         guard case .stream(let ticket) = store.open(a, mode: .dictation) else { return XCTFail("not opened") }
         XCTAssertNotEqual(ticket.token, refused.token, "a new stream under the old name")
         XCTAssertEqual(store.append(a, token: refused.token, seq: 0, samples: second), .gone, "the old one is gone")
-        guard case .added(let state, let due) = store.append(a, token: ticket.token, seq: 0, samples: second) else {
+        guard case .added(let state, let due, true) = store.append(a, token: ticket.token, seq: 0, samples: second) else {
             return XCTFail("not added")
         }
         XCTAssertEqual(state.bufferedSamples, 16_000)
         XCTAssertTrue(due, "a second of new audio is worth a look")
         XCTAssertEqual(store.append(a, token: ticket.token, seq: 0, samples: second), .duplicate(state))
-        guard case .added(_, let dueAgain) = store.append(a, token: ticket.token, seq: 1, samples: second) else {
+        guard case .added(_, let dueAgain, false) = store.append(a, token: ticket.token, seq: 1, samples: second) else {
             return XCTFail("not added")
         }
         XCTAssertTrue(dueAgain)
@@ -4016,7 +4052,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(store.count, 0)
 
         guard case .stream(let ticket) = store.open(take, mode: .dictation) else { return XCTFail("not opened") }
-        guard case .added(let held, _) = store.append(take, token: ticket.token, seq: 0, samples: second) else {
+        guard case .added(let held, _, _) = store.append(take, token: ticket.token, seq: 0, samples: second) else {
             return XCTFail("not added")
         }
         guard case .stream(let roomTicket) = store.open(room, mode: .ambient) else { return XCTFail("not opened") }
@@ -4053,7 +4089,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         })
         XCTAssertTrue(waitedOut, "another caller got at the store during the look")
         XCTAssertEqual(got.wait(timeout: .now() + 5), .success, "and gets at it afterwards")
-        guard case .added(let grown, _) = appended else { return XCTFail("not added") }
+        guard case .added(let grown, _, _) = appended else { return XCTFail("not added") }
         XCTAssertEqual(grown.bufferedSamples, 32_000)
 
         // The end of a stream: dropped where it is, audio and all, and its job handed back.

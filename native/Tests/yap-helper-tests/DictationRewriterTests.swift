@@ -584,6 +584,15 @@ extension DictationRewriterTests {
         XCTAssertFalse(DictationRewriter.shouldPolish(Array(repeating: "word", count: 451).joined(separator: " ")))
     }
 
+    func testWordsAreCountedWhateverTheirApostropheOrScript() {
+        for short in ["I’m on my way", "I'm on my way", "Iʼm on my way", "'", "’ ' ‘ ʼ '", "we ' ' ' go", "don’t"] {
+            XCTAssertFalse(DictationRewriter.shouldPolish(short), short)
+        }
+        for long in ["I’m on my way home", "I'm on my way home", "où est passé l’été dernier", "мы сегодня идём домой пешком"] {
+            XCTAssertTrue(DictationRewriter.shouldPolish(long), long)
+        }
+    }
+
     func testAcceptsALearnedHintAlongsideOtherCleanup() {
         XCTAssertEqual(
             DictationRewriter.validate(

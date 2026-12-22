@@ -1162,12 +1162,17 @@ extension FormatterTests {
     }
 
     func testAnUnfinishedPhraseStaysOpen() {
-        for open in ["I can just talk and then", "We try dictation, it will like"] {
+        for open in [
+            "I can just talk and then", "We try dictation, it will like", "It was built by", "We need to do this without",
+        ] {
             assertFormats(open, open)
             XCTAssertTrue(Formatter.endsOpen(open), open)
             XCTAssertEqual(Formatter.keepingOpenEnd(open + ".", of: open), open)
         }
-        for open in ["we ship it AND", "and then, ", "it depends on whether"] {
+        for open in [
+            "we ship it AND", "and then, ", "it depends on whether", "we walked through", "it is between", "we voted against",
+            "it rang during", "we drove towards", "we went via", "ten dollars per", "we shipped despite",
+        ] {
             XCTAssertTrue(Formatter.endsOpen(open), open)
         }
         for closed in [
@@ -1181,5 +1186,14 @@ extension FormatterTests {
         assertFormats("I can just talk and then new line we ship it", "I can just talk and then\nWe ship it")
         assertFormats("Please turn the lights on. New line. We ship it.", "Please turn the lights on.\nWe ship it.")
         assertFormats("the release slipped again new line we ship it", "The release slipped again.\nWe ship it")
+        assertFormats("It was built by new line we ship it", "It was built by\nWe ship it")
+    }
+
+    func testAnAbbreviationKeepsItsPeriodBeforeASpokenLineBreak() {
+        assertFormats("Dear Dr. new line go", "Dear Dr.\nGo")
+        assertFormats("Acme Inc. new paragraph go", "Acme Inc.\n\nGo")
+        // Any other short line still ends in a comma.
+        assertFormats("Dear team. new line go", "Dear team,\nGo")
+        assertFormats("Dear team new line go", "Dear team,\nGo")
     }
 }

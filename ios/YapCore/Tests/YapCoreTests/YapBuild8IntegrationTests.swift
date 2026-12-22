@@ -1931,7 +1931,89 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.25, 0.02, 0.01, 0.8, 0.1], labels: labels))
         XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.3, 0.01, 0.8, 0.1], labels: labels))
         XCTAssertTrue(YapSoundEventRules.mayHoldSpeech(probs: [0.05, 0.02, 0.4, 0.8, 0.1], labels: labels))
-        XCTAssertFalse(YapSoundEventRules.mayHoldSpeech(probs: [], labels: labels))
+    }
+
+    func testProbabilitiesThatCannotBeTrustedNeverRuleSpeechOut() {
+        let labels = ["Speech", "Male speech", "Car"]
+        func skips(_ probs: [Float], _ labels: [String]) -> Bool {
+            let reading = YapSoundReading(
+                sounds: traffic.sounds, mayHoldSpeech: YapSoundEventRules.mayHoldSpeech(probs: probs, labels: labels))
+            return !YapMacHearing.nothing.needsLocalRead(isMeeting: false, sounds: reading)
+        }
+        XCTAssertTrue(skips([0.05, 0, 1], labels), "a good answer still rules speech out")
+        for bad in [Float.nan, .infinity, -.infinity, -0.1, 1.1] {
+            XCTAssertFalse(skips([bad, 0.02, 0.8], labels), "\(bad) for speech")
+            XCTAssertFalse(skips([0.05, bad, 0.8], labels), "\(bad) for a later speech class")
+            XCTAssertFalse(skips([0.05, 0.02, bad], labels), "\(bad) for another class")
+        }
+        // Missing, too few, too many, and no speech class to look at.
+        XCTAssertFalse(skips([], labels))
+        XCTAssertFalse(skips([], []))
+        XCTAssertFalse(skips([0.05, 0.02], labels))
+        XCTAssertFalse(skips([0.05, 0.02, 0.8, 0.1], labels))
+        XCTAssertFalse(skips([0.8], ["Car"]))
+    }
+
+    /// A Mac whose answer to a piece is the JSON `piece` makes of it, and whose `finish` is empty.
+    private struct RawAnswers: YapSyncTransport {
+        let piece: @Sendable (YapComputeStreamChunkRequest) -> String
+        var finish: @Sendable (_ sessionId: String) -> String = { #"{"sessionId":"\#($0)","rawText":"","polishedText":null}"# }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            switch request.path {
+            case YapRemoteMacAPI.streamChunkPath:
+                let chunk = try JSONDecoder().decode(YapComputeStreamChunkRequest.self, from: request.body)
+                return YapHTTPResponse(status: 200, body: Data(piece(chunk).utf8))
+            case YapRemoteMacAPI.streamFinishPath:
+                let body = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
+                return YapHTTPResponse(status: 200, body: Data(finish(body.sessionId).utf8))
+            default:
+                return YapHTTPResponse(status: 200, body: Data("{}".utf8))
+            }
+        }
+    }
+
+    func testAMalformedAnswerNeverPassesForAMacThatHeardNothing() async {
+        func hear(_ mac: RawAnswers) async -> (outcome: YapThinClientStream.Outcome, utterance: [Float]) {
+            let stream = YapThinClientStream(
+                macID: studioID, mode: .ambient, sessionId: "malformed",
+                transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: mac)))
+            let utterance = audio(seconds: 3.2)
+            await stream.append(utterance)
+            return (await stream.finish(applyPolish: false), utterance)
+        }
+        let quiet: @Sendable (YapComputeStreamChunkRequest) -> String = {
+            #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":""}"#
+        }
+        let good = await hear(RawAnswers(piece: quiet))
+        XCTAssertEqual(good.outcome.hearing, .nothing, "both pieces answered, and nobody spoke")
+        XCTAssertFalse(good.outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic))
+
+        // The second of the two pieces is the one answered badly; `finish` is empty and fine.
+        let bad: [(String, @Sendable (YapComputeStreamChunkRequest) -> String)] = [
+            ("text is a number", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":42}"# }),
+            ("text is null", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq),"text":null}"# }),
+            ("no text", { #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq)}"# }),
+            ("another piece", { #"{"sessionId":"\#($0.sessionId)","seq":0,"text":""}"# }),
+            ("another stream", { #"{"sessionId":"other","seq":\#($0.seq),"text":""}"# }),
+            ("seq is text", { #"{"sessionId":"\#($0.sessionId)","seq":"1","text":""}"# }),
+        ]
+        var macs = bad.map { name, answer in
+            (name, RawAnswers(piece: { $0.seq == 0 ? quiet($0) : answer($0) }))
+        }
+        // Words in the first piece do not make up for the ones missing from the second.
+        macs.append(("words, then no text", RawAnswers(piece: {
+            $0.seq == 0
+                ? #"{"sessionId":"\#($0.sessionId)","seq":0,"text":"hello"}"#
+                : #"{"sessionId":"\#($0.sessionId)","seq":\#($0.seq)}"#
+        })))
+        macs.append(("finish for another stream", RawAnswers(piece: quiet, finish: { _ in #"{"sessionId":"other","rawText":""}"# })))
+        macs.append(("finish with unreadable text", RawAnswers(piece: quiet, finish: { #"{"sessionId":"\#($0)","rawText":42}"# })))
+        for (name, mac) in macs {
+            let (outcome, utterance) = await hear(mac)
+            XCTAssertEqual(outcome, .fallBack(samples: utterance, failure: .badResponse), name)
+            XCTAssertTrue(outcome.hearing.needsLocalRead(isMeeting: false, sounds: traffic), name)
+        }
     }
 
     func testABusyMac0185StillCancelsAndFallsBackWhateverItHadAlreadySaid() async {

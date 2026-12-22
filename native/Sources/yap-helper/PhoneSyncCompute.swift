@@ -820,17 +820,16 @@ enum PhoneSyncComputePipeline {
     }
 
     /// Starts the local LLM in the background if it is cold, and returns at once. Never downloads
-    /// one, and does nothing for an engine that is running or on its way.
-    static func prewarmEngine() async {
-        guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else { return }
-        await SpeechRewriter.shared.warmUpInBackground()
+    /// one, and does nothing for an engine that is running or on its way. `wanted` is asked again
+    /// right before anything is launched.
+    static func prewarmEngine(while wanted: @escaping @MainActor @Sendable () -> Bool) async {
+        await SpeechRewriter.shared.prewarm(while: wanted)
     }
 
     /// Waits for the local LLM, starting it if it is cold, for at most `wait` seconds. False at
     /// once when there is no engine, or when its weights would have to be downloaded.
     static func engineReady(within wait: TimeInterval) async -> Bool {
-        guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else { return false }
-        return await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait)
+        await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait, allowDownload: false)
     }
 
     /// One guarded LLM pass. A cold engine is started and waited for, for at most `wait`
@@ -1141,7 +1140,9 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
     }
 
     enum Appended: Equatable {
-        case added(State, previewDue: Bool)
+        /// `isFirstAcceptedChunk` is true for one piece of a stream and no other, however many
+        /// arrive at once: it is settled in the step that adds the piece.
+        case added(State, previewDue: Bool, isFirstAcceptedChunk: Bool)
         case duplicate(State)
         /// The stream would hold more than `maxSeconds`. Nothing was added.
         case tooLong
@@ -1310,12 +1311,13 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         guard let session = sessions[key], session.token == token else { return .gone }
         if let last = session.state.lastSeq, seq <= last { return .duplicate(session.state) }
         guard session.samples.count + samples.count <= maxSamples else { return .tooLong }
+        let isFirst = session.state.lastSeq == nil
         session.samples.append(contentsOf: samples)
         session.state.lastSeq = seq
         session.state.bufferedSamples = session.samples.count
         let unread = session.samples.count - session.previewedSamples
         let due = Double(unread) >= PhoneSyncProtocol.streamPreviewSeconds * PhoneSyncAudioDecoder.sampleRate
-        return .added(session.state, previewDue: due)
+        return .added(session.state, previewDue: due, isFirstAcceptedChunk: isFirst)
     }
 
     /// A copy of a dictation's audio for a preview to read: its own memory, so the stream's
@@ -1638,7 +1640,7 @@ extension PhoneSyncEngine {
         if mode.gathers {
             return await streamGather(
                 key, ticket: ticket, sessionId: sessionId, body: body, samples: samples, bytes: bytes, started: started,
-                prewarmsPolish: allowed.polishes && ticket.state.lastSeq == nil)
+                polishes: allowed.polishes)
         }
         return await streamRecognize(
             key, ticket: ticket, sessionId: sessionId, mode: mode, body: body, samples: samples, started: started)
@@ -1686,11 +1688,11 @@ extension PhoneSyncEngine {
     /// piece: asked again here, since decoding the audio took a moment, and in the one step that
     /// adds the piece, so a dictation cannot begin between the asking and the adding.
     ///
-    /// `prewarmsPolish` is for the first piece: once it is taken, the LLM is started beside the
-    /// stream, so it is warm by the time the iPhone lets go of the button.
+    /// With `polishes`, the first piece taken starts the LLM beside the stream, so it is warm by
+    /// the time the iPhone lets go of the button.
     private func streamGather(
         _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
-        body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date, prewarmsPolish: Bool
+        body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date, polishes: Bool
     ) async -> PhoneSyncHTTPResponse {
         let appended = await beforeDictation { [streams] dictating in
             streams.append(key, token: ticket.token, seq: body.seq, samples: samples, unless: dictating)
@@ -1705,8 +1707,8 @@ extension PhoneSyncEngine {
         case .tooLong:
             let limit = Int(PhoneSyncProtocol.maxStreamDictationSeconds)
             return .computeError(400, "A dictation stream holds at most \(limit) seconds", code: "audio_too_long")
-        case .added(let state, let previewDue):
-            if prewarmsPolish {
+        case .added(let state, let previewDue, let isFirstAcceptedChunk):
+            if polishes, isFirstAcceptedChunk {
                 let compute = host.compute
                 Task(priority: .userInitiated) { await compute.prewarmPolish() }
             }
