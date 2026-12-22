@@ -79,14 +79,19 @@ struct MacDualMicClock: Equatable, Sendable {
     static let maxDriftPpm = 200.0
     /// Under half a minute, network jitter looks just like drift.
     static let minimumDriftSpanMs = 30_000.0
+    /// Only this many probes are looked at, however many come in.
+    static let maxProbes = 128
 
     /// The Mac time at which the offset is exactly `offsetMs`.
-    var referenceMacMs: Double
-    var offsetMs: Double
-    var driftPpm: Double
-    var rttMs: Double
+    let referenceMacMs: Double
+    let offsetMs: Double
+    let driftPpm: Double
+    let rttMs: Double
 
-    init(referenceMacMs: Double, offsetMs: Double, driftPpm: Double = 0, rttMs: Double) {
+    /// Nil when a value is not a number, is infinite, or the round trip is negative. Drift that
+    /// is only too large is brought down to `maxDriftPpm`.
+    init?(referenceMacMs: Double, offsetMs: Double, driftPpm: Double = 0, rttMs: Double) {
+        guard referenceMacMs.isFinite, offsetMs.isFinite, driftPpm.isFinite, rttMs.isFinite, rttMs >= 0 else { return nil }
         self.referenceMacMs = referenceMacMs
         self.offsetMs = offsetMs
         self.driftPpm = min(max(driftPpm, -Self.maxDriftPpm), Self.maxDriftPpm)
@@ -95,8 +100,10 @@ struct MacDualMicClock: Equatable, Sendable {
 
     /// From probes taken over the course of the meeting. A slow exchange says little, so only
     /// those close to the quickest one count. Nil without a usable probe.
+    ///
+    /// - Parameter probes: oldest first. Only the last `maxProbes` are used.
     init?(probes: [MacDualMicClockProbe]) {
-        let usable = probes.filter(\.isUsable)
+        let usable = probes.suffix(Self.maxProbes).filter(\.isUsable)
         guard let best = usable.min(by: { $0.rttMs < $1.rttMs }) else { return nil }
         let good = usable.filter { $0.rttMs <= max(best.rttMs * 2, best.rttMs + 2) }
         let times = good.map(\.macMidpointMs)
@@ -140,7 +147,7 @@ struct MacDualMicUtterance: Codable, Equatable, Sendable {
     /// Loudness of the room between utterances. The two microphones are not equally
     /// sensitive, so speech is judged by how far it stands out from this.
     var noiseFloor: Double
-    /// Share of samples at full scale.
+    /// Share of samples at full scale, 0...1.
     var clippedFraction: Double
 
     init(startMs: Double, endMs: Double, rms: Double, noiseFloor: Double, clippedFraction: Double = 0) {
@@ -148,11 +155,13 @@ struct MacDualMicUtterance: Codable, Equatable, Sendable {
         self.endMs = endMs
         self.rms = rms
         self.noiseFloor = noiseFloor
-        self.clippedFraction = clippedFraction
+        // A value that is no number stays one, and `isUsable` turns the utterance down.
+        self.clippedFraction = clippedFraction.isFinite ? min(max(clippedFraction, 0), 1) : clippedFraction
     }
 
     var isUsable: Bool {
         startMs.isFinite && endMs.isFinite && endMs > startMs && rms.isFinite && rms >= 0 && noiseFloor.isFinite
+            && (0...1).contains(clippedFraction)
     }
 
     /// How far the speech stands out from the room, in decibels. Distorted speech counts less.
@@ -201,12 +210,15 @@ struct MacDualMicCaptureCoordinator: Equatable, Sendable {
     /// Nil when the session makes no sense. Until there are probes, the offset in the session
     /// is taken to hold at `referenceMacMs`, without drift.
     init?(session: MacDualMicRoomSession, referenceMacMs: Double = 0) {
-        guard session.isWellFormed else { return nil }
+        guard session.isWellFormed, let clock = MacDualMicClock(
+            referenceMacMs: referenceMacMs, offsetMs: session.clockOffsetMs, rttMs: session.rttMs
+        ) else { return nil }
         self.session = session
-        clock = MacDualMicClock(referenceMacMs: referenceMacMs, offsetMs: session.clockOffsetMs, rttMs: session.rttMs)
+        self.clock = clock
     }
 
-    /// Returns false and changes nothing when no probe is usable.
+    /// Returns false and changes nothing when no probe is usable. The probes themselves are not
+    /// kept: pass the recent ones each time, oldest first, up to `MacDualMicClock.maxProbes`.
     @discardableResult
     mutating func updateClock(probes: [MacDualMicClockProbe]) -> Bool {
         guard let measured = MacDualMicClock(probes: probes) else { return false }

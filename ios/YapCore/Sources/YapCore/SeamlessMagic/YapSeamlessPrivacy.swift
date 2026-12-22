@@ -28,6 +28,8 @@ public struct YapSeamlessPrivacyState: Equatable, Sendable {
 /// Checks shared by everything that comes in over the wire.
 enum YapSeamlessWire {
     static let maxIdentifierLength = 128
+    /// No session lasts a month. A time beyond that is damaged or made up.
+    static let maxSessionSeconds = 31.0 * 86_400
 
     static func isValidIdentifier(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.count <= maxIdentifierLength
@@ -35,6 +37,6 @@ enum YapSeamlessWire {
     }
 
     static func isValidOffset(_ seconds: Double) -> Bool {
-        seconds.isFinite && seconds >= 0
+        seconds.isFinite && seconds >= 0 && seconds <= maxSessionSeconds
     }
 }

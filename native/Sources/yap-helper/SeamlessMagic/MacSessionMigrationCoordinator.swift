@@ -211,7 +211,11 @@ struct MacSessionMigrationEngine: Codable, Equatable, Sendable {
     static let stitchOverlapWindowSeconds = 4.0
     /// How far ahead the other device's clock may be.
     static let clockToleranceSeconds = 5.0
-    /// Consumed tokens are remembered well past the time they could still be used.
+    /// The largest measured difference between the two clocks that is believed. Paired devices
+    /// both set their clocks by the network, so more than this is an error or an attack.
+    static let maxClockOffsetSeconds = 30.0
+    /// Consumed tokens are remembered well past the time they could still be used: even with
+    /// the largest clock offset either way, that is under two minutes.
     static let ledgerRetentionSeconds = 600.0
 
     private struct Outgoing: Codable, Equatable, Sendable {
@@ -223,7 +227,9 @@ struct MacSessionMigrationEngine: Codable, Equatable, Sendable {
     }
 
     private struct Consumed: Codable, Equatable, Sendable {
+        /// By the origin's clock.
         var issuedAt: Double
+        /// By this device's own clock, so nothing the other device says can make it look old.
         var consumedAt: Double
         var receipt: MacSessionMigrationReceipt
     }
@@ -312,6 +318,7 @@ struct MacSessionMigrationEngine: Codable, Equatable, Sendable {
     /// - Parameters:
     ///   - liveSessionID: what this device is recording already, if anything.
     ///   - clockOffsetSeconds: this device's clock minus the origin's, when it was measured.
+    ///     Refused beyond `maxClockOffsetSeconds`.
     mutating func accept(
         _ token: MacLiveSessionMigrationToken,
         liveSessionID: String?,
@@ -323,8 +330,12 @@ struct MacSessionMigrationEngine: Codable, Equatable, Sendable {
         if let refusal = authorization.refusal { return .failure(refusal) }
         guard token.originDeviceID != deviceID else { return .failure(.sameDevice) }
         guard consumed[token.tokenID] == nil else { return .failure(.alreadyConsumed) }
+        guard abs(clockOffsetSeconds) <= Self.maxClockOffsetSeconds else { return .failure(.clockMismatch) }
 
-        let time = now.timeIntervalSince1970 - clockOffsetSeconds
+        // `time` is the origin's clock and only judges the token. What is remembered here, and
+        // for how long, goes by `localTime`.
+        let localTime = now.timeIntervalSince1970
+        let time = localTime - clockOffsetSeconds
         guard time <= token.effectiveExpiry else { return .failure(.expired) }
         guard time >= token.issuedAt - Self.clockToleranceSeconds else { return .failure(.clockMismatch) }
         let isSuperseded = consumed.values.contains {
@@ -339,8 +350,8 @@ struct MacSessionMigrationEngine: Codable, Equatable, Sendable {
             destinationDeviceID: deviceID,
             continuationOffset: token.elapsedSeconds + max(0, time - token.issuedAt)
         )
-        consumed = consumed.filter { time - $0.value.consumedAt <= Self.ledgerRetentionSeconds }
-        consumed[token.tokenID] = Consumed(issuedAt: token.issuedAt, consumedAt: time, receipt: receipt)
+        consumed = consumed.filter { localTime - $0.value.consumedAt <= Self.ledgerRetentionSeconds }
+        consumed[token.tokenID] = Consumed(issuedAt: token.issuedAt, consumedAt: localTime, receipt: receipt)
         // The session came back: what this device once handed over is its own again.
         if outgoing?.token.sessionID == token.sessionID { outgoing = nil }
         return .success(MacSessionContinuation(
@@ -376,6 +387,11 @@ struct MacMigratedTurn: Codable, Equatable, Sendable, CustomStringConvertible, C
         self.end = max(start, end)
         self.speakerID = speakerID
         self.text = text
+    }
+
+    /// Decoding does not go through `init`, so this is asked before the times are used.
+    var hasUsableTimes: Bool {
+        abs(start) <= MacSeamlessWire.maxSessionSeconds && abs(end) <= MacSeamlessWire.maxSessionSeconds
     }
 
     /// Without the words.
@@ -436,16 +452,23 @@ struct MacSessionContinuationRecording: Codable, Equatable, Sendable {
 
 extension MacSessionMigrationEngine {
     /// Puts the two halves of a session together under its one ID. Nil when they are not
-    /// halves of the same session.
+    /// halves of the same session, or when a time in either makes no sense.
     ///
     /// Only turns that begin in the first 4 seconds of the continuation can be something the
     /// origin heard too. Such a pair has to overlap in time and share its words, and becomes
-    /// one turn holding the words of both. Two people talking at once stay two turns.
+    /// one turn holding the words of both. Two people talking at once stay two turns, and so
+    /// does a turn that claims to have begun before the continuation did.
     static func stitch(
         _ session: MacMigratedSession,
         with continuation: MacSessionContinuationRecording
     ) -> MacMigratedSession? {
-        guard session.sessionID == continuation.sessionID else { return nil }
+        guard session.sessionID == continuation.sessionID,
+              MacSeamlessWire.isValidOffset(continuation.continuationOffset),
+              MacSeamlessWire.isValidOffset(continuation.capturedThrough),
+              MacSeamlessWire.isValidOffset(session.capturedThrough),
+              session.turns.allSatisfy(\.hasUsableTimes),
+              continuation.turns.allSatisfy(\.hasUsableTimes)
+        else { return nil }
         let known = Set(session.turns.map(\.id)).union(session.absorbedTurnIDs)
         let added = continuation.turns
             .filter { !known.contains($0.id) }
@@ -459,15 +482,16 @@ extension MacSessionMigrationEngine {
         var entries = session.turns.map { Entry(turn: $0, originSpan: $0.start...max($0.start, $0.end)) }
         var absorbed = session.absorbedTurnIDs
         var takenIDs = known
+        let windowStart = continuation.continuationOffset - MacTurnOverlap.timeTolerance
         let windowEnd = continuation.continuationOffset + stitchOverlapWindowSeconds
 
         for turn in added where takenIDs.insert(turn.id).inserted {
             var current = Entry(turn: turn, originSpan: nil)
-            if turn.start < windowEnd {
+            if turn.start >= windowStart, turn.start < windowEnd {
                 // One turn here can be several on the origin, so keep folding until none is left.
                 while let match = entries.lazy.indices.compactMap({ index -> (Int, String)? in
                     guard let span = entries[index].originSpan,
-                          span.upperBound > continuation.continuationOffset - MacTurnOverlap.timeTolerance,
+                          span.upperBound > windowStart,
                           let text = MacTurnOverlap.merge(
                               origin: entries[index].turn, originSpan: span,
                               other: current.turn, otherSpan: turn.start...max(turn.start, turn.end)

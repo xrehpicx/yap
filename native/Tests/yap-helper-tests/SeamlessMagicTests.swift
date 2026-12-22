@@ -91,8 +91,64 @@ final class SeamlessMagicTests: XCTestCase {
         XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 46)), .expired)
         XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: t0 - 6)), .clockMismatch)
         // Measured against the origin's clock when the difference is known.
-        XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 145, clockOffsetSeconds: 100).get())
+        XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + 75, clockOffsetSeconds: 30).get())
         XCTAssertEqual(mac.originState(sessionID: "s1", elapsedSeconds: 146, now: t0 + 46), .keepsRecording)
+    }
+
+    func testClockOffsetCannotBringAUsedTokenBack() throws {
+        var mac = MacSessionMigrationEngine(deviceID: "mac"), phone = MacSessionMigrationEngine(deviceID: "phone")
+        let used = try token(from: &mac)
+        XCTAssertNotNil(try? phone.accept(used, liveSessionID: nil, authorization: open, now: t0).get())
+        // Forward: a token for another session, "issued" 700 s on, to age the first one out.
+        var forward = used
+        forward.tokenID = "forward"
+        forward.sessionID = "s2"
+        forward.issuedAt += 700
+        forward.expiresAt += 700
+        XCTAssertEqual(refusal(phone.accept(forward, liveSessionID: nil, authorization: open, now: t0 + 1, clockOffsetSeconds: -699)), .clockMismatch)
+        // Backward: the first one again.
+        for offset in [0, 2, 30, 699.0] {
+            XCTAssertEqual(refusal(phone.accept(used, liveSessionID: nil, authorization: open, now: t0 + 2, clockOffsetSeconds: offset)), .alreadyConsumed)
+        }
+    }
+
+    func testClockOffsetIsBounded() throws {
+        var mac = MacSessionMigrationEngine(deviceID: "mac")
+        let token = try token(from: &mac)
+        for (offset, expected) in [
+            (30.1, MacSessionMigrationRefusal.clockMismatch), (-30.1, .clockMismatch), (1e300, .clockMismatch),
+            (.nan, .malformed), (.infinity, .malformed), (-.infinity, .malformed),
+        ] {
+            var phone = MacSessionMigrationEngine(deviceID: "phone")
+            // The time this offset would make the token good at, where there is one.
+            let now = abs(offset) < 100 ? t0 + offset : t0
+            XCTAssertEqual(refusal(phone.accept(token, liveSessionID: nil, authorization: open, now: now, clockOffsetSeconds: offset)), expected)
+        }
+        for offset in [30.0, -30] {
+            var phone = MacSessionMigrationEngine(deviceID: "phone")
+            XCTAssertNotNil(try? phone.accept(token, liveSessionID: nil, authorization: open, now: t0 + offset, clockOffsetSeconds: offset).get())
+        }
+    }
+
+    func testUsedTokensAreForgottenByTheLocalClock() throws {
+        var mac = MacSessionMigrationEngine(deviceID: "mac"), phone = MacSessionMigrationEngine(deviceID: "phone")
+        let used = try token(from: &mac)
+        _ = try phone.accept(used, liveSessionID: nil, authorization: open, now: t0 + 30, clockOffsetSeconds: 30).get()
+        func other(_ id: String, issuedAt: Double) -> MacLiveSessionMigrationToken {
+            var token = used
+            token.tokenID = id
+            token.sessionID = id
+            token.issuedAt = used.issuedAt + issuedAt
+            token.expiresAt = token.issuedAt + 45
+            return token
+        }
+        // 580 s later here, though 640 s by the clocks the other device claims.
+        _ = try phone.accept(other("s2", issuedAt: 640), liveSessionID: nil, authorization: open, now: t0 + 610, clockOffsetSeconds: -30).get()
+        XCTAssertEqual(refusal(phone.accept(used, liveSessionID: nil, authorization: open, now: t0 + 30, clockOffsetSeconds: 30)), .alreadyConsumed)
+        // 601 s later here: long since expired, and no longer kept.
+        _ = try phone.accept(other("s3", issuedAt: 631), liveSessionID: nil, authorization: open, now: t0 + 631).get()
+        XCTAssertNil(phone.receipt(forTokenID: used.tokenID))
+        XCTAssertEqual(refusal(phone.accept(used, liveSessionID: nil, authorization: open, now: t0 + 631, clockOffsetSeconds: 30)), .expired)
     }
 
     func testTokenWorksOnceAlsoAfterARestart() throws {
@@ -224,6 +280,47 @@ final class SeamlessMagicTests: XCTestCase {
         XCTAssertEqual(result.turns.map(\.text), ["今天天气很好"])
     }
 
+    func testStitchLeavesTurnsFromOutsideTheOverlapAlone() throws {
+        let words = "sounds good to me"
+        // Begins a minute before the handoff, and ends within the overlap.
+        let early = try stitch([turn("a", 40, 103, words)], [turn("x", 40, 103, words)])
+        XCTAssertEqual(early.turns.map(\.id), ["a", "x"])
+        XCTAssertEqual(early.absorbedTurnIDs, [])
+        // Over before the handoff.
+        XCTAssertEqual(try stitch([turn("a", 40, 101, words)], [turn("x", 40, 42, words)]).turns.count, 2)
+        // The edges: 0.35 s is how far the two devices may disagree.
+        for (start, count) in [(99.6, 2), (99.7, 1), (100, 1), (103.9, 1), (104, 2)] {
+            let result = try stitch([turn("a", start, 106, words)], [turn("x", start, 106, words)], through: 106)
+            XCTAssertEqual(result.turns.count, count, "from \(start)")
+        }
+        // The origin's turn may begin long before.
+        XCTAssertEqual(try stitch([turn("a", 40, 104, words)], [turn("x", 100, 104, words)]).turns.count, 1)
+    }
+
+    func testStitchRefusesTimesThatMakeNoSense() {
+        func stitched(offset: Double = 100, through: Double = 130, originThrough: Double = 104, originTurn: Double = 99, turnStart: Double = 100, turnEnd: Double = 103) -> MacMigratedSession? {
+            var origin = turn("a", 99, 103, "one two"), added = turn("x", 100, 103, "one two")
+            // Set one by one, as decoding does: `init` would put the end after the start.
+            origin.start = originTurn
+            added.start = turnStart
+            added.end = turnEnd
+            return MacSessionMigrationEngine.stitch(
+                MacMigratedSession(sessionID: "s1", turns: [origin], capturedThrough: originThrough),
+                with: MacSessionContinuationRecording(sessionID: "s1", continuationOffset: offset, turns: [added], capturedThrough: through)
+            )
+        }
+        XCTAssertNotNil(stitched())
+        XCTAssertNil(stitched(offset: -1))
+        for bad in [Double.nan, .infinity, -.infinity, 1e300] {
+            XCTAssertNil(stitched(offset: bad))
+            XCTAssertNil(stitched(through: bad))
+            XCTAssertNil(stitched(originThrough: bad))
+            XCTAssertNil(stitched(originTurn: bad))
+            XCTAssertNil(stitched(turnStart: bad))
+            XCTAssertNil(stitched(turnEnd: bad))
+        }
+    }
+
     func testStitchReportsAGapAndRefusesAnotherSession() throws {
         let result = try stitch([turn("a", 90, 95, "one two")], [turn("x", 101, 103, "three four")], through: 97)
         XCTAssertEqual(result.gapSeconds, 3)
@@ -350,8 +447,50 @@ final class SeamlessMagicTests: XCTestCase {
     func testClockIgnoresDriftItCannotKnow() throws {
         let short = try XCTUnwrap(MacDualMicClock(probes: [probe(at: 0, offset: 10), probe(at: 100, offset: 12), probe(at: 200, offset: 14)]))
         XCTAssertEqual(short.driftPpm, 0)
-        XCTAssertEqual(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, driftPpm: 9_000, rttMs: 1).driftPpm, 200)
+        XCTAssertEqual(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, driftPpm: 9_000, rttMs: 1)?.driftPpm, 200)
         XCTAssertNil(MacDualMicClock(probes: [MacDualMicClockProbe(macSentMs: 10, phoneReceivedMs: 0, phoneSentMs: 50, macReceivedMs: 11)]))
+    }
+
+    func testClockRefusesValuesThatAreNoNumbers() {
+        XCTAssertNotNil(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, rttMs: 0))
+        XCTAssertNil(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, rttMs: -1))
+        for bad in [Double.nan, .infinity, -.infinity] {
+            XCTAssertNil(MacDualMicClock(referenceMacMs: bad, offsetMs: 0, rttMs: 1))
+            XCTAssertNil(MacDualMicClock(referenceMacMs: 0, offsetMs: bad, rttMs: 1))
+            XCTAssertNil(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, driftPpm: bad, rttMs: 1))
+            XCTAssertNil(MacDualMicClock(referenceMacMs: 0, offsetMs: 0, rttMs: bad))
+            XCTAssertNil(MacDualMicCaptureCoordinator(session: room(), referenceMacMs: bad))
+            XCTAssertNil(MacDualMicCaptureCoordinator(session: room(rtt: bad)))
+            XCTAssertNil(MacDualMicCaptureCoordinator(session: room(offset: bad)))
+            XCTAssertNil(MacDualMicClock(probes: [probe(at: bad, offset: 0)]))
+        }
+    }
+
+    func testClippedShareHasToBeAShare() throws {
+        let coordinator = try XCTUnwrap(MacDualMicCaptureCoordinator(session: room()))
+        XCTAssertEqual(speech(0, 1_000, rms: 0.2, clipped: 7).clippedFraction, 1)
+        XCTAssertEqual(speech(0, 1_000, rms: 0.2, clipped: -7).clippedFraction, 0)
+        let quiet = speech(0, 1_000, rms: 0.05)
+        for bad in [Double.nan, .infinity, -.infinity] {
+            let broken = speech(0, 1_000, rms: 0.2, clipped: bad)
+            XCTAssertEqual(coordinator.dominantChannel(mac: quiet, phone: broken), .primaryNear)
+            XCTAssertNil(coordinator.dominantChannel(mac: broken, phone: nil))
+            XCTAssertEqual(coordinator.assignments(mac: [broken], phone: [broken]), [])
+        }
+    }
+
+    func testOnlyTheLatestProbesCount() throws {
+        let recent = (0..<128).map { probe(at: 1_000_000 + Double($0) * 1_000, offset: 300) }
+        // Quicker, so they would win if they were looked at.
+        let old = (0..<200_000).map { probe(at: Double($0), offset: 9_000, rtt: 0) }
+        var flooded = try XCTUnwrap(MacDualMicCaptureCoordinator(session: room())), fresh = flooded
+        XCTAssertTrue(flooded.updateClock(probes: old + recent))
+        XCTAssertTrue(fresh.updateClock(probes: recent))
+        XCTAssertEqual(flooded.session.clockOffsetMs, 300, accuracy: 1e-6)
+        // Nothing of the others is left behind either.
+        XCTAssertEqual(flooded, fresh)
+        XCTAssertTrue(flooded.updateClock(probes: Array(old.suffix(1)) + recent.dropFirst()))
+        XCTAssertEqual(flooded.session.clockOffsetMs, 9_000, accuracy: 1e-6)
     }
 
     func testSamplesLineUpAcrossDevices() throws {
