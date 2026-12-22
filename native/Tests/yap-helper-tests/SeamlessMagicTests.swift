@@ -220,7 +220,7 @@ final class SeamlessMagicTests: XCTestCase {
         let good = try token(from: &mac)
         let edits: [(inout MacLiveSessionMigrationToken) -> Void] = [
             { $0.sessionID = "" }, { $0.tokenID = "a\nb" }, { $0.elapsedSeconds = .nan }, { $0.elapsedSeconds = -1 },
-            { $0.sequenceCursor = -1 }, { $0.lastUtteranceEndOffset = 500 }, { $0.expiresAt = $0.issuedAt },
+            { $0.sequenceCursor = -1 }, { $0.sequenceCursor = .max }, { $0.lastUtteranceEndOffset = 500 }, { $0.expiresAt = $0.issuedAt },
         ]
         for edit in edits {
             var bad = good
@@ -319,6 +319,53 @@ final class SeamlessMagicTests: XCTestCase {
             XCTAssertNil(stitched(turnStart: bad))
             XCTAssertNil(stitched(turnEnd: bad))
         }
+    }
+
+    /// Decoded, as a turn from the other device is: `init` would put the end after the start.
+    private func decodedTurn(_ id: String, start: Double, end: Double, sequence: Int = 0) throws -> MacMigratedTurn {
+        let json = #"{"id":"\#(id)","sequence":\#(sequence),"start":\#(start),"end":\#(end),"text":"one two"}"#
+        return try JSONDecoder().decode(MacMigratedTurn.self, from: Data(json.utf8))
+    }
+
+    private func stitchedDecoded(_ origin: [MacMigratedTurn], _ added: [MacMigratedTurn]) -> MacMigratedSession? {
+        MacSessionMigrationEngine.stitch(
+            MacMigratedSession(sessionID: "s1", turns: origin, capturedThrough: 104),
+            with: MacSessionContinuationRecording(sessionID: "s1", continuationOffset: 100, turns: added, capturedThrough: 130)
+        )
+    }
+
+    func testStitchRefusesNegativeAndBackwardTurns() throws {
+        let good = try decodedTurn("a", start: 0, end: 0)
+        XCTAssertNotNil(stitchedDecoded([good], [try decodedTurn("x", start: 110, end: 110)]))
+        for (start, end) in [(-1.0, 3.0), (-3, -1), (-0.001, 0), (5, -1), (103, 100), (110, 109.999)] {
+            let bad = try decodedTurn("x", start: start, end: end)
+            XCTAssertNil(stitchedDecoded([good], [bad]), "\(start) to \(end), from the destination")
+            XCTAssertNil(stitchedDecoded([bad], [good]), "\(start) to \(end), from the origin")
+        }
+    }
+
+    func testStitchRefusesNegativeSequences() throws {
+        let good = try decodedTurn("a", start: 1, end: 2)
+        for sequence in [-1, Int.min] {
+            let bad = try decodedTurn("x", start: 110, end: 112, sequence: sequence)
+            XCTAssertNil(stitchedDecoded([good], [bad]))
+            XCTAssertNil(stitchedDecoded([bad], [good]))
+        }
+    }
+
+    func testStitchDoesNotOverflowTheSequence() throws {
+        let good = try decodedTurn("a", start: 110, end: 112)
+        for sequence in [Int.max, Int.max - 1, Int.max - 999_999] {
+            let bad = try decodedTurn("x", start: 1, end: 2, sequence: sequence)
+            XCTAssertNil(stitchedDecoded([bad], [good]))
+            XCTAssertNil(stitchedDecoded([good], [bad]))
+        }
+        let highest = Int.max - 1_000_000
+        let result = try XCTUnwrap(stitchedDecoded([try decodedTurn("x", start: 1, end: 2, sequence: highest - 1)], [good]))
+        XCTAssertEqual(result.turns.map(\.sequence), [highest - 1, highest])
+        // What comes out can go in again, so numbering past the limit is refused as well.
+        XCTAssertEqual(stitchedDecoded(result.turns, [good])?.turns, result.turns)
+        XCTAssertNil(stitchedDecoded([try decodedTurn("x", start: 1, end: 2, sequence: highest)], [good]))
     }
 
     func testStitchReportsAGapAndRefusesAnotherSession() throws {

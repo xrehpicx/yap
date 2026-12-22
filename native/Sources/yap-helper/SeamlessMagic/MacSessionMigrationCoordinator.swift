@@ -79,7 +79,7 @@ struct MacLiveSessionMigrationToken: Codable, Equatable, Sendable {
             && MacSeamlessWire.isValidOffset(elapsedSeconds)
             && MacSeamlessWire.isValidOffset(lastUtteranceEndOffset)
             && lastUtteranceEndOffset <= elapsedSeconds + 1
-            && sequenceCursor >= 0
+            && MacSeamlessWire.isValidSequence(sequenceCursor)
             && issuedAt.isFinite && expiresAt.isFinite && expiresAt > issuedAt
     }
 
@@ -389,9 +389,10 @@ struct MacMigratedTurn: Codable, Equatable, Sendable, CustomStringConvertible, C
         self.text = text
     }
 
-    /// Decoding does not go through `init`, so this is asked before the times are used.
-    var hasUsableTimes: Bool {
-        abs(start) <= MacSeamlessWire.maxSessionSeconds && abs(end) <= MacSeamlessWire.maxSessionSeconds
+    /// Decoding does not go through `init`, so this is asked before the turn is used.
+    var isWellFormed: Bool {
+        MacSeamlessWire.isValidOffset(start) && MacSeamlessWire.isValidOffset(end) && end >= start
+            && MacSeamlessWire.isValidSequence(sequence)
     }
 
     /// Without the words.
@@ -452,7 +453,7 @@ struct MacSessionContinuationRecording: Codable, Equatable, Sendable {
 
 extension MacSessionMigrationEngine {
     /// Puts the two halves of a session together under its one ID. Nil when they are not
-    /// halves of the same session, or when a time in either makes no sense.
+    /// halves of the same session, or when a time or sequence number in either makes no sense.
     ///
     /// Only turns that begin in the first 4 seconds of the continuation can be something the
     /// origin heard too. Such a pair has to overlap in time and share its words, and becomes
@@ -466,8 +467,8 @@ extension MacSessionMigrationEngine {
               MacSeamlessWire.isValidOffset(continuation.continuationOffset),
               MacSeamlessWire.isValidOffset(continuation.capturedThrough),
               MacSeamlessWire.isValidOffset(session.capturedThrough),
-              session.turns.allSatisfy(\.hasUsableTimes),
-              continuation.turns.allSatisfy(\.hasUsableTimes)
+              session.turns.allSatisfy(\.isWellFormed),
+              continuation.turns.allSatisfy(\.isWellFormed)
         else { return nil }
         let known = Set(session.turns.map(\.id)).union(session.absorbedTurnIDs)
         let added = continuation.turns
@@ -518,6 +519,7 @@ extension MacSessionMigrationEngine {
         turns.sort { ($0.start, $0.end, $0.id) < ($1.start, $1.end, $1.id) }
         if !added.isEmpty {
             let first = session.turns.map(\.sequence).min() ?? 0
+            guard turns.count - 1 <= MacSeamlessWire.maxSequence - first else { return nil }
             for index in turns.indices { turns[index].sequence = first + index }
         }
         let gap = max(0, continuation.continuationOffset - session.capturedThrough)

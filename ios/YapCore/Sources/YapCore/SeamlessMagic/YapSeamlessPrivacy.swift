@@ -30,6 +30,8 @@ enum YapSeamlessWire {
     static let maxIdentifierLength = 128
     /// No session lasts a month. A time beyond that is damaged or made up.
     static let maxSessionSeconds = 31.0 * 86_400
+    /// Leaves room to count on from any sequence number that is let in.
+    static let maxSequence = Int.max - 1_000_000
 
     static func isValidIdentifier(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.count <= maxIdentifierLength
@@ -38,5 +40,9 @@ enum YapSeamlessWire {
 
     static func isValidOffset(_ seconds: Double) -> Bool {
         seconds.isFinite && seconds >= 0 && seconds <= maxSessionSeconds
+    }
+
+    static func isValidSequence(_ sequence: Int) -> Bool {
+        sequence >= 0 && sequence <= maxSequence
     }
 }

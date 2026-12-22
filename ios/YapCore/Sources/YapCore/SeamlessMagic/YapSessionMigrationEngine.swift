@@ -75,7 +75,7 @@ public struct YapLiveSessionMigrationToken: Codable, Equatable, Sendable {
             && YapSeamlessWire.isValidOffset(elapsedSeconds)
             && YapSeamlessWire.isValidOffset(lastUtteranceEndOffset)
             && lastUtteranceEndOffset <= elapsedSeconds + 1
-            && sequenceCursor >= 0
+            && YapSeamlessWire.isValidSequence(sequenceCursor)
             && issuedAt.isFinite && expiresAt.isFinite && expiresAt > issuedAt
     }
 
@@ -385,9 +385,10 @@ public struct YapMigratedTurn: Codable, Equatable, Sendable, CustomStringConvert
         self.text = text
     }
 
-    /// Decoding does not go through `init`, so this is asked before the times are used.
-    var hasUsableTimes: Bool {
-        abs(start) <= YapSeamlessWire.maxSessionSeconds && abs(end) <= YapSeamlessWire.maxSessionSeconds
+    /// Decoding does not go through `init`, so this is asked before the turn is used.
+    var isWellFormed: Bool {
+        YapSeamlessWire.isValidOffset(start) && YapSeamlessWire.isValidOffset(end) && end >= start
+            && YapSeamlessWire.isValidSequence(sequence)
     }
 
     /// Without the words.
@@ -448,7 +449,7 @@ public struct YapSessionContinuationRecording: Codable, Equatable, Sendable {
 
 public extension YapSessionMigrationEngine {
     /// Puts the two halves of a session together under its one ID. Nil when they are not
-    /// halves of the same session, or when a time in either makes no sense.
+    /// halves of the same session, or when a time or sequence number in either makes no sense.
     ///
     /// Only turns that begin in the first 4 seconds of the continuation can be something the
     /// origin heard too. Such a pair has to overlap in time and share its words, and becomes
@@ -462,8 +463,8 @@ public extension YapSessionMigrationEngine {
               YapSeamlessWire.isValidOffset(continuation.continuationOffset),
               YapSeamlessWire.isValidOffset(continuation.capturedThrough),
               YapSeamlessWire.isValidOffset(session.capturedThrough),
-              session.turns.allSatisfy(\.hasUsableTimes),
-              continuation.turns.allSatisfy(\.hasUsableTimes)
+              session.turns.allSatisfy(\.isWellFormed),
+              continuation.turns.allSatisfy(\.isWellFormed)
         else { return nil }
         let known = Set(session.turns.map(\.id)).union(session.absorbedTurnIDs)
         let added = continuation.turns
@@ -514,6 +515,7 @@ public extension YapSessionMigrationEngine {
         turns.sort { ($0.start, $0.end, $0.id) < ($1.start, $1.end, $1.id) }
         if !added.isEmpty {
             let first = session.turns.map(\.sequence).min() ?? 0
+            guard turns.count - 1 <= YapSeamlessWire.maxSequence - first else { return nil }
             for index in turns.indices { turns[index].sequence = first + index }
         }
         let gap = max(0, continuation.continuationOffset - session.capturedThrough)
