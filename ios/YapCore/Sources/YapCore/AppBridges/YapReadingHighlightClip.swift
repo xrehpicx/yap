@@ -187,8 +187,8 @@ public final class YapReadingHighlightStore: Sendable {
 
         init(from decoder: Decoder) throws {
             list = try YapBoundedList.read(
-                YapReadingHighlightClip.self, from: decoder, limit: YapReadingHighlightStore.limit
-            ).elements
+                YapReadingHighlightClip.self, from: decoder, longest: YapReadingHighlightStore.limit * 4
+            ).elements.suffix(YapReadingHighlightStore.limit)
         }
 
         func encode(to encoder: Encoder) throws {

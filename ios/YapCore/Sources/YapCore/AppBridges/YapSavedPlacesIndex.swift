@@ -254,8 +254,8 @@ public struct YapSavedPlacesIndex: YapAppBridgeList {
 
     public init(from decoder: Decoder) throws {
         // Each was looked for among the others when it was saved: not again on every read.
-        let saved = try YapBoundedList.read(YapSavedPlace.self, from: decoder, limit: Self.limit).elements
-        entries = saved.sorted(by: Self.isEarlier)
+        let saved = try YapBoundedList.read(YapSavedPlace.self, from: decoder, longest: Self.limit * 4).elements
+        entries = saved.sorted(by: Self.isEarlier).suffix(Self.limit)
     }
 
     public func encode(to encoder: Encoder) throws {

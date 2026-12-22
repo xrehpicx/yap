@@ -46,18 +46,22 @@ protocol YapAppBridgeList: Codable, Equatable, Sendable {
     mutating func forgetOldest(_ count: Int)
 }
 
+/// The C calls the bridge files are made of. A folder is opened once, with no link anywhere on
+/// the way to it, and everything after that is done by name in the open folder: a path could
+/// lead somewhere else by then.
 enum YapAppBridgeStorage {
     /// No file larger than this is read, and none is written.
     static let maxBytes = 2 * 1_024 * 1_024
-    /// In one piece, and closed to everyone while the iPhone is locked, Yap included: a store
-    /// throws then.
-    static let writing: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+    /// The kernel's number for `FileProtectionType.completeUnlessOpen`: closed to everyone while
+    /// the iPhone is locked, Yap included. A store throws then.
+    static let protectionClass: Int32 = 2
 
     /// The lock between threads. The one between processes is a lock on a file, and is taken
     /// inside this one.
     fileprivate static let threads = NSLock()
 
     /// A C call that gives -1 on failure, made again when a signal cut it short.
+    @discardableResult
     fileprivate static func call(_ body: () -> Int32) throws -> Int32 {
         while true {
             let result = body()
@@ -71,17 +75,131 @@ enum YapAppBridgeStorage {
         }
     }
 
-    /// `nil` when there is nothing by that name.
-    fileprivate static func openIfThere(_ body: () -> Int32) throws -> Int32? {
-        do { return try call(body) } catch let error as POSIXError where error.code == .ENOENT { return nil }
+    /// `nil` when it fails for one of `reasons`.
+    @discardableResult
+    fileprivate static func call(unless reasons: POSIXErrorCode..., body: () -> Int32) throws -> Int32? {
+        do { return try call(body) } catch let error as POSIXError where reasons.contains(error.code) { return nil }
     }
 
     /// The size of an open file. Throws when it is not a plain one.
     fileprivate static func size(of descriptor: Int32) throws -> Int {
         var info = stat()
-        _ = try call { fstat(descriptor, &info) }
+        try call { fstat(descriptor, &info) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw YapAppBridgeStoreError.notAPlainFile }
         return Int(info.st_size)
+    }
+
+    // MARK: Folders
+
+    /// The names on the way to a folder. The system's own two links are written out, because
+    /// the paths it gives to apps begin with them; no other is allowed.
+    private static func names(of folder: URL) throws -> [String] {
+        var names = folder.absoluteURL.path.split(separator: "/").map(String.init).filter { $0 != "." }
+        guard !names.contains("..") else { throw YapAppBridgeStoreError.notAPlainFile }
+        if let first = names.first, first == "var" || first == "tmp" { names.insert("private", at: 0) }
+        return names
+    }
+
+    /// Opens a folder of Yap's own, and makes it first when `creating`. `nil` when it is not
+    /// there. Throws when any part of the path is a link, also one far above it.
+    static func openFolder(_ url: URL, creating: Bool) throws -> Int32? {
+        var there = try names(of: url)
+        var missing: [String] = []
+        while true {
+            // The kernel looks at every part of the path (`_ANY`). Opening them one by one from
+            // the top would do the same, but an app may not open the folders above its own.
+            let path = "/" + there.joined(separator: "/")
+            let opened = try call(unless: .ENOENT) { open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+            if let opened { return try makeFolders(missing.reversed(), in: opened) }
+            guard creating, let last = there.popLast() else { return nil }
+            missing.append(last)
+        }
+    }
+
+    /// Goes down from an open folder, which it closes, making what is not there. `nil` when
+    /// one was removed just after it was made.
+    private static func makeFolders(_ names: [String], in top: Int32) throws -> Int32? {
+        var folder = top
+        for name in names {
+            let parent = folder
+            defer { close(parent) }
+            // Another process may make it first: then that one is it. When the folder it goes in
+            // is gone, neither call finds anything.
+            try call(unless: .EEXIST, .ENOENT) { mkdirat(parent, name, 0o700) }
+            guard let next = try call(unless: .ENOENT, body: {
+                openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }) else { return nil }
+            folder = next
+        }
+        return folder
+    }
+
+    /// Opens the file the lock is on, and makes it when it is not there. `nil` when the folder
+    /// was removed in the meantime.
+    ///
+    /// Not with `O_CREAT` alone: when several processes make a file at the same moment, APFS
+    /// tells some of them that it does not exist (ENOENT).
+    static func openLock(_ name: String, in folder: Int32) throws -> Int32? {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        // Nobody deletes it, so the second time round it is there.
+        for _ in 0..<10 {
+            if let lock = try call(unless: .ENOENT, body: { openat(folder, name, flags) }) { return lock }
+            if let lock = try call(unless: .EEXIST, .ENOENT, body: {
+                openat(folder, name, flags | O_CREAT | O_EXCL, 0o600)
+            }) { return lock }
+        }
+        return nil
+    }
+
+    // MARK: Files in an Open Folder
+
+    /// `nil` when there is none. No more than one byte over `maxBytes` is read, and nothing of
+    /// a file that is larger to begin with: it comes back empty and `isTooLarge`.
+    fileprivate static func read(_ name: String, in folder: Int32) throws -> (data: Data, isTooLarge: Bool)? {
+        guard let file = try call(unless: .ENOENT, body: {
+            openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }) else { return nil }
+        defer { close(file) }
+        guard try size(of: file) <= maxBytes else { return (Data(), true) }
+        let data = try FileHandle(fileDescriptor: file, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
+        return (data, data.count > maxBytes)
+    }
+
+    /// Writes a file in one piece: a new one takes the place of the old when it is complete.
+    fileprivate static func write(_ data: Data, to name: String, in folder: Int32) throws {
+        // The same name each time, so one that was left behind does not stay. There is only one
+        // writer: this is done under the lock.
+        let draft = name + ".tmp"
+        try remove(draft, in: folder)
+        let file = try call { openat(folder, draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
+        defer { close(file) }
+        do {
+            // Both before there is anything in it. A disk that knows neither is not an iPhone's.
+            try call(unless: .ENOTSUP, .EINVAL, .ENOTTY) { fcntl(file, F_SETPROTECTIONCLASS, protectionClass) }
+            let mark = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
+            try call(unless: .ENOTSUP) {
+                mark.withUnsafeBytes { fsetxattr(file, notInBackups, $0.baseAddress, $0.count, 0, 0) }
+            }
+            try FileHandle(fileDescriptor: file, closeOnDealloc: false).write(contentsOf: data)
+            try call { fsync(file) }
+            try move(draft, to: name, in: folder)
+        } catch {
+            try? remove(draft, in: folder)
+            throw error
+        }
+    }
+
+    /// What `URLResourceValues.isExcludedFromBackup` sets, which only takes a path.
+    private static let notInBackups = "com.apple.metadata:com_apple_backup_excludeItem"
+
+    /// Takes the place of what has the new name. Of a link, the link itself.
+    fileprivate static func move(_ name: String, to other: String, in folder: Int32) throws {
+        try call { renameat(folder, name, folder, other) }
+    }
+
+    /// Removes a file or a link, never what a link leads to. Does nothing when there is none.
+    fileprivate static func remove(_ name: String, in folder: Int32) throws {
+        try call(unless: .ENOENT) { unlinkat(folder, name, 0) }
     }
 }
 
@@ -102,15 +220,14 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
 
     private enum Contents {
         case nothing, damaged
-        case list(Value)
+        case list(Value, written: Data)
     }
 
     let url: URL
     var onDamage = Damage.setAside
 
-    private var damagedURL: URL {
-        url.appendingPathExtension("damaged")
-    }
+    private var name: String { url.lastPathComponent }
+    private var damagedName: String { name + ".damaged" }
 
     /// `nil` when there is no file. Throws when there is one that cannot be read right now
     /// (the iPhone is locked): it is not empty, and must not be replaced as if it were.
@@ -122,12 +239,11 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
     /// changed nothing, or throws. Throws when the change could not be kept.
     @discardableResult
     func update<Outcome>(default empty: Value, _ body: (inout Value) throws -> Outcome) throws -> Outcome {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let outcome = try locked { folder in
+        let outcome = try locked(creating: true) { folder in
             let before = try list(in: folder) ?? empty
             var value = before
             let outcome = try body(&value)
-            if value != before { try save(value) }
+            if value != before { try save(value, in: folder) }
             return outcome
         }
         guard let outcome else { throw POSIXError(.ENOENT) }
@@ -135,10 +251,8 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
     }
 
     func remove() throws {
-        _ = try locked { _ in
-            for file in [url, damagedURL] where FileManager.default.fileExists(atPath: file.path) {
-                try FileManager.default.removeItem(at: file)
-            }
+        _ = try locked { folder in
+            for file in [name, damagedName] { try YapAppBridgeStorage.remove(file, in: folder) }
         }
     }
 
@@ -148,13 +262,13 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
         _ = try locked { folder in
             switch try contents(in: folder) {
             case .nothing: return
-            case .damaged: try setAside()
-            case .list(let value):
+            case .damaged: try setAside(in: folder)
+            case .list(let value, let written):
                 let repaired = repair(value)
                 guard repaired != value else { return }
                 // Written a second time and not moved: there must be a list at every moment.
-                try Data(contentsOf: url).write(to: damagedURL, options: YapAppBridgeStorage.writing)
-                try save(repaired)
+                try YapAppBridgeStorage.write(written, to: damagedName, in: folder)
+                try save(repaired, in: folder)
             }
         }
     }
@@ -162,56 +276,48 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
     // MARK: Under the Lock
 
     /// Runs `body` with both locks held, and the folder open. `nil` when there is no folder.
-    private func locked<Outcome>(_ body: (Int32) throws -> Outcome) throws -> Outcome? {
+    private func locked<Outcome>(creating: Bool = false, _ body: (Int32) throws -> Outcome) throws -> Outcome? {
         YapAppBridgeStorage.threads.lock()
         defer { YapAppBridgeStorage.threads.unlock() }
-        let path = url.deletingLastPathComponent().path
-        guard let folder = try YapAppBridgeStorage.openIfThere({
-            open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        }) else { return nil }
-        defer { close(folder) }
-        // Opened in the folder that was just looked at, whatever its path leads to by now.
-        let lock = try YapAppBridgeStorage.call {
-            openat(folder, url.lastPathComponent + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        // More than once only when the folder is removed while it is being opened.
+        for _ in 0..<10 {
+            guard let folder = try YapAppBridgeStorage.openFolder(url.deletingLastPathComponent(), creating: creating) else {
+                if creating { continue }
+                return nil
+            }
+            defer { close(folder) }
+            guard let lock = try YapAppBridgeStorage.openLock(name + ".lock", in: folder) else { continue }
+            defer { close(lock) }
+            _ = try YapAppBridgeStorage.size(of: lock)
+            try YapAppBridgeStorage.call { flock(lock, LOCK_EX) }
+            defer { flock(lock, LOCK_UN) }
+            return try body(folder)
         }
-        defer { close(lock) }
-        _ = try YapAppBridgeStorage.size(of: lock)
-        _ = try YapAppBridgeStorage.call { flock(lock, LOCK_EX) }
-        defer { flock(lock, LOCK_UN) }
-        return try body(folder)
+        throw POSIXError(.ENOENT)
     }
 
     private func list(in folder: Int32) throws -> Value? {
         switch try contents(in: folder) {
         case .nothing: return nil
-        case .list(let value): return value
+        case .list(let value, _): return value
         case .damaged:
             guard onDamage == .setAside else { throw YapAppBridgeStoreError.needsRecovery }
-            try setAside()
+            try setAside(in: folder)
             return nil
         }
     }
 
-    private func setAside() throws {
-        try? FileManager.default.removeItem(at: damagedURL)
-        try FileManager.default.moveItem(at: url, to: damagedURL)
+    private func setAside(in folder: Int32) throws {
+        try YapAppBridgeStorage.move(name, to: damagedName, in: folder)
     }
 
     private func contents(in folder: Int32) throws -> Contents {
-        guard let file = try YapAppBridgeStorage.openIfThere({
-            openat(folder, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        }) else { return .nothing }
-        defer { close(file) }
-        let limit = YapAppBridgeStorage.maxBytes
-        // The size first: a file that is too large is not read at all.
-        guard try YapAppBridgeStorage.size(of: file) <= limit else { return .damaged }
-        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
-        let data = try handle.read(upToCount: limit + 1) ?? Data()
-        guard data.count <= limit, let value = try? JSONDecoder().decode(Value.self, from: data) else { return .damaged }
-        return .list(value)
+        guard let file = try YapAppBridgeStorage.read(name, in: folder) else { return .nothing }
+        guard !file.isTooLarge, let value = try? JSONDecoder().decode(Value.self, from: file.data) else { return .damaged }
+        return .list(value, written: file.data)
     }
 
-    private func save(_ value: Value) throws {
+    private func save(_ value: Value, in folder: Int32) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var value = value
@@ -222,12 +328,7 @@ struct YapAppBridgeFile<Value: YapAppBridgeList>: Sendable {
             value.forgetOldest(max(1, value.count / 20))
             data = try encoder.encode(value)
         }
-        try data.write(to: url, options: YapAppBridgeStorage.writing)
-        // An atomic write makes a new file, so this is said again each time.
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var file = url
-        try? file.setResourceValues(values)
+        try YapAppBridgeStorage.write(data, to: name, in: folder)
     }
 }
 
@@ -237,20 +338,19 @@ enum YapBoundedList {
         init(from decoder: Decoder) throws {}
     }
 
-    /// The last `limit` entries, and how many of them could not be read. Throws for a list
-    /// many times too long, before any of it is looked at: it is none of Yap's.
+    /// Every entry that can be read, and how many cannot. All are looked at, so none is lost
+    /// without being counted. Throws for a list of more than `longest`, before any of it is
+    /// looked at: it is none of Yap's.
     static func read<Element: Decodable>(
-        _ type: Element.Type, from decoder: Decoder, limit: Int
+        _ type: Element.Type, from decoder: Decoder, longest: Int
     ) throws -> (elements: [Element], unreadable: Int) {
         var container = try decoder.unkeyedContainer()
-        let count = container.count ?? 0
-        guard count <= limit * 4 else {
+        guard let count = container.count, count <= longest else {
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Too many entries")
         }
-        for _ in 0..<max(0, count - limit) { _ = try container.decode(Anything.self) }
         var elements: [Element] = []
         var unreadable = 0
-        while !container.isAtEnd, elements.count + unreadable < limit {
+        while !container.isAtEnd {
             if let element = try? container.decode(Element.self) {
                 elements.append(element)
             } else {

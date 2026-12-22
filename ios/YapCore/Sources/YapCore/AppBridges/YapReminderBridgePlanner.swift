@@ -92,7 +92,9 @@ public struct YapReminderExportLedger: YapAppBridgeList {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let read = try YapBoundedList.read(Entry.self, from: c.superDecoder(forKey: .entries), limit: Self.limit)
+        // Every one is looked at, also when there are more than `limit`: one that cannot be read
+        // counts wherever it is in the list.
+        let read = try YapBoundedList.read(Entry.self, from: c.superDecoder(forKey: .entries), longest: Self.limit * 4)
         entries = read.elements
         let wasKnown = c.contains(.hasUnreadableEntries) && (try? c.decode(Bool.self, forKey: .hasUnreadableEntries)) != false
         hasUnreadableEntries = read.unreadable > 0 || wasKnown
