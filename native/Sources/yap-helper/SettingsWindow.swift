@@ -8506,7 +8506,8 @@ private struct AmbientVaultSettingsRow: View {
                     ? "Locks Ambient transcripts, notes, and audio using this Mac’s Secure Enclave chip. Each moment requires Touch ID to decrypt for that single view."
                     : "Requires a Mac with a Secure Enclave (Apple Silicon or T2).")
             }
-            .disabled(!available || busy)
+            // Can always be switched off: left on without a Secure Enclave, no Ambient moment is saved.
+            .disabled((!available && !store.config.ambientEncryptWithSecureEnclave) || busy)
 
             if available, store.config.ambientEncryptWithSecureEnclave || encryptedCount > 0 {
                 HStack(spacing: 10) {
@@ -8572,6 +8573,8 @@ private struct AmbientVaultSettingsRow: View {
                     busy = false
                     statusMessage = msg
                     // Some may have been sealed before it failed.
+                    store.meetingsRevision &+= 1
+                    store.reloadMeetings()
                     store.ambientMomentsDidSeal(nil)
                     store.reloadSyncedMedia()
                 }

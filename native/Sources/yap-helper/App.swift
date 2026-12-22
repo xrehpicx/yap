@@ -72,8 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// (turns, and photos' captions and text) is removed. The Ambient controller has its own
     /// copy of the settings and is not told of this switch at once.
     private func tellAgentContextOfAmbientVault() {
-        AmbientAgentContextBridge.setAmbientVaultOn(
-            config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable)
+        AmbientAgentContextBridge.setAmbientVaultOn(config.ambientEncryptWithSecureEnclave)
     }
     private var state = DaemonState()
     private let recorder = Recorder()
@@ -5138,7 +5137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.ambientController.applyGeneratedTitle(
                 sessionId: doc.id, title: title, source: source, wordCount: words
             ) { updated in
-                if let updated { Log.info("ambient: \(source.rawValue) title \(doc.id) -> \"\(updated.title)\"") }
+                if updated != nil { Log.info("ambient: applied \(source.rawValue) title to \(doc.id)") }
                 finish(updated)
             }
         }
@@ -5980,7 +5979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
             if let updated = try? MeetingStore.renameTitle(id: doc.id, title: title) {
-                Log.info("meeting: auto-titled \(doc.id) -> \"\(updated.title)\"")
+                Log.info("meeting: applied a generated title to \(doc.id)")
                 self.store?.reloadMeetings()
                 if self.store?.selectedMeetingId == updated.id {
                     self.store?.selectMeeting(id: updated.id)

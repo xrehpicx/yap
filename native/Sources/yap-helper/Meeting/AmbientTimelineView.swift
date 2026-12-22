@@ -1840,6 +1840,9 @@ struct AmbientTimelineView: View {
     /// Encrypts a single plaintext Ambient moment in-place using the Secure Enclave public key (no prompt).
     private func lockPlaintextMoment(_ m: AmbientTimelineMoment) {
         let dir = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
+        // Still being recorded: the recorder has no key to a seal it did not make, so the rest of
+        // the conversation could not be saved. It can be locked once it ends.
+        guard !MeetingStore.isSessionLocked(dir) else { return NSSound.beep() }
         let existingDoc = docs[m.id]
         if player.sessionId == m.id { player.reset() }
         if expandedId == m.id { expandedId = nil }
@@ -1856,7 +1859,11 @@ struct AmbientTimelineView: View {
         let sealing: Set<String> = [m.id]
         store.ambientMomentsWillSeal(sealing)
         Task.detached(priority: .userInitiated) {
-            _ = try? AmbientVault.sealSession(in: dir, doc: existingDoc)
+            do {
+                _ = try AmbientVault.sealSession(in: dir, doc: existingDoc)
+            } catch {
+                Log.info("vault: could not seal an Ambient moment (code=\(AmbientVault.failureCode(error)))")
+            }
             await MainActor.run {
                 store.meetingsRevision &+= 1
                 store.reloadMeetings()

@@ -341,12 +341,11 @@ final class Recorder {
         bufferFrames: Int, bufferStartHostTime: UInt64, endHostTime: UInt64, sampleRate: Double,
         timebase: mach_timebase_info_data_t = hostTimebase
     ) -> Int {
-        guard bufferFrames > 0, sampleRate > 0 else { return 0 }
+        guard bufferFrames > 0, let sampleRate = AudioNumber.sampleRate(sampleRate) else { return 0 }
         guard bufferStartHostTime < endHostTime else { return 0 }
         let deltaTicks = endHostTime - bufferStartHostTime
         let deltaNs = Double(deltaTicks) * Double(timebase.numer) / Double(max(1, timebase.denom))
-        let allowedFrames = Int((deltaNs * 1e-9 * sampleRate).rounded(.up))
-        return max(0, min(bufferFrames, allowedFrames))
+        return AudioNumber.frames((deltaNs * 1e-9 * sampleRate).rounded(.up), in: 0...bufferFrames)
     }
 
     private static let hostTimebase: mach_timebase_info_data_t = {
@@ -423,7 +422,7 @@ final class Recorder {
                 lock.unlock()
                 try hal.start()
                 self.halCapture = hal
-                Log.info("recorder: recovered AUHAL capture after audio device change (\(Int(hal.sampleRate)) Hz)")
+                Log.info("recorder: recovered AUHAL capture after audio device change (\(AudioNumber.hertz(hal.sampleRate)) Hz)")
                 return
             } catch {
                 Log.info("recorder: AUHAL recovery failed (\(error.localizedDescription)); trying AVAudioEngine")
@@ -433,13 +432,13 @@ final class Recorder {
             let next = try makeEngine()
             let sr = next.inputNode.outputFormat(forBus: 0).sampleRate
             lock.lock()
-            sampleRate = sr
-            activeCaptureLatency = (1024.0 / max(1, sr)) + 0.002
+            sampleRate = AudioNumber.sampleRate(sr) ?? AudioNumber.fallbackSampleRate
+            activeCaptureLatency = (1024.0 / sampleRate) + 0.002
             lock.unlock()
             try next.start()
             self.engine = next
             observeConfigChanges(for: next)
-            Log.info("recorder: recovered capture after audio device change (\(Int(sr)) Hz)")
+            Log.info("recorder: recovered capture after audio device change (\(AudioNumber.hertz(sr)) Hz)")
         } catch {
             Log.info("recorder: could not restart after audio device change: \(error.localizedDescription)")
         }
@@ -451,7 +450,7 @@ final class Recorder {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
+        guard AudioNumber.sampleRate(format.sampleRate) != nil, format.channelCount > 0 else { throw RecorderError.noInputDevice }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
             self?.append(buffer, when: when)
         }
@@ -462,8 +461,8 @@ final class Recorder {
     private func beginEngine(_ engine: AVAudioEngine) throws {
         let sr = engine.inputNode.outputFormat(forBus: 0).sampleRate
         lock.lock()
-        sampleRate = sr
-        activeCaptureLatency = (1024.0 / max(1, sr)) + 0.002
+        sampleRate = AudioNumber.sampleRate(sr) ?? AudioNumber.fallbackSampleRate
+        activeCaptureLatency = (1024.0 / sampleRate) + 0.002
         lock.unlock()
         try engine.start()
     }
@@ -512,8 +511,10 @@ final class Recorder {
     }
 
     /// Internal, not private, so tests can feed a take without a microphone.
-    func ingestMono(_ mono: [Float], sampleRate rate: Double) {
+    func ingestMono(_ mono: [Float], sampleRate reportedRate: Double) {
         guard !mono.isEmpty else { return }
+        // Every sum below, and whoever is handed the chunk, divides or multiplies by it.
+        let rate = AudioNumber.sampleRate(reportedRate) ?? AudioNumber.fallbackSampleRate
         var rms: Float = 0
         mono.withUnsafeBufferPointer { ptr in
             vDSP_rmsqv(ptr.baseAddress!, 1, &rms, vDSP_Length(mono.count))
@@ -537,7 +538,7 @@ final class Recorder {
         if observedFrames >= 2 && rms >= acceptFloor {
             loudEndSeconds = ingestedSeconds
         }
-        if vadCount >= Int(rate * 0.02) {
+        if vadCount >= AudioNumber.frames(rate * 0.02) {
             let windowRMS = (vadSumSq / Float(vadCount)).squareRoot()
             vadSumSq = 0
             vadCount = 0
@@ -562,6 +563,41 @@ final class Recorder {
 
         handler?(mono, rate)
     }
+}
+
+/// Conversions of the numbers audio hardware and drivers report. `Int(_:)` and `UInt32(_:)` trap
+/// on NaN, an infinity or anything out of range, and a device that is just being unplugged or
+/// reconfigured can report any of them.
+enum AudioNumber {
+    /// Far above any real device (768 kHz).
+    static let maxSampleRate = 1_536_000.0
+    /// What is assumed of audio that did arrive but with a rate that cannot be right.
+    static let fallbackSampleRate = 48_000.0
+    /// Hours of audio at any real rate, and well inside `AVAudioFrameCount`.
+    static let maxFrames = 1 << 28
+    static let maxBufferFrames: UInt32 = 65_536
+
+    /// `rate` when it is one a device could have, or nil: NaN, infinite, below 1 Hz or absurd.
+    static func sampleRate(_ rate: Double) -> Double? {
+        rate.isFinite && rate >= 1 && rate <= maxSampleRate ? rate : nil
+    }
+
+    /// Whole frames, rounded toward zero and held to `bounds`. NaN counts as the lower bound.
+    static func frames(_ value: Double, in bounds: ClosedRange<Int> = 1...maxFrames) -> Int {
+        guard !value.isNaN, value > Double(bounds.lowerBound) else { return bounds.lowerBound }
+        guard value < Double(bounds.upperBound) else { return bounds.upperBound }
+        return Int(value)
+    }
+
+    /// `target` held to the range a device says it takes, or `target` itself when what it says
+    /// makes no sense.
+    static func bufferFrames(_ target: UInt32, minimum: Double, maximum: Double) -> UInt32 {
+        guard minimum.isFinite, maximum.isFinite, maximum >= 1, minimum <= maximum else { return target }
+        return UInt32(frames(min(max(Double(target), minimum), maximum), in: 1...Int(maxBufferFrames)))
+    }
+
+    /// For a log line; 0 when the rate is not a real one.
+    static func hertz(_ rate: Double) -> Int { sampleRate(rate).map { Int($0) } ?? 0 }
 }
 
 /// Fixed-width rolling audio level buffer (oldest at index 0, newest at index `barCount - 1`)
@@ -600,8 +636,10 @@ struct AudioWaveformBuffer {
     }
 
     mutating func ingest(samples: UnsafeBufferPointer<Float>, sampleRate: Double, noiseFloor: Float) {
-        guard let base = samples.baseAddress, !samples.isEmpty, sampleRate > 0 else { return }
-        let targetSamples = max(1, Int((sampleRate * Self.windowSeconds).rounded()))
+        guard let base = samples.baseAddress, !samples.isEmpty,
+              let sampleRate = AudioNumber.sampleRate(sampleRate)
+        else { return }
+        let targetSamples = AudioNumber.frames((sampleRate * Self.windowSeconds).rounded())
         var offset = 0
         while offset < samples.count {
             let remaining = targetSamples - accumCount
@@ -744,7 +782,7 @@ final class LowLatencyAudioUnit {
             mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(devID, &rangeAddr, 0, nil, &rangeSize, &range)
 
-        let clamped = UInt32(min(max(Double(targetFrames), range.mMinimum), range.mMaximum))
+        let clamped = AudioNumber.bufferFrames(targetFrames, minimum: range.mMinimum, maximum: range.mMaximum)
         var didModify = false
         if clamped < origFrames {
             if let uid = Self.deviceUID(for: devID) {
@@ -793,7 +831,7 @@ final class LowLatencyAudioUnit {
             var hwFmt = AudioStreamBasicDescription()
             var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             try Self.check("Get HW StreamFormat", AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hwFmt, &fmtSize))
-            guard hwFmt.mSampleRate > 0 else { throw HALError.noInputDevice }
+            guard AudioNumber.sampleRate(hwFmt.mSampleRate) != nil else { throw HALError.noInputDevice }
             self.sampleRate = hwFmt.mSampleRate
 
             // Query hardware + safety latency for accurate adaptive tail sizing.
@@ -807,7 +845,7 @@ final class LowLatencyAudioUnit {
                 mSelector: kAudioDevicePropertySafetyOffset, mScope: kAudioObjectPropertyScopeInput,
                 mElement: kAudioObjectPropertyElementMain)
             AudioObjectGetPropertyData(devID, &safAddr, 0, nil, &u32Size, &safety)
-            self.estimatedLatencySeconds = Double(actualBufferFrames + hwLatency + safety) / hwFmt.mSampleRate
+            self.estimatedLatencySeconds = (Double(actualBufferFrames) + Double(hwLatency) + Double(safety)) / hwFmt.mSampleRate
 
             // Client format on bus 1 output: mono Float32 at native device sample rate (no OS resampling).
             var clientFmt = AudioStreamBasicDescription(
@@ -822,7 +860,7 @@ final class LowLatencyAudioUnit {
                 mReserved: 0)
             try Self.check("Set Client StreamFormat", AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientFmt, fmtSize))
 
-            var maxFrames = max(actualBufferFrames * 4, 4096)
+            var maxFrames = max(min(actualBufferFrames, AudioNumber.maxBufferFrames) * 4, 4096)
             _ = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, u32Size)
             self.renderBuffer = [Float](repeating: 0, count: Int(maxFrames))
 
@@ -1041,7 +1079,7 @@ final class StreamingResampler {
     }
 
     func process(_ samples: [Float], sampleRate: Double) -> [Float] {
-        guard !samples.isEmpty, sampleRate > 0 else { return [] }
+        guard !samples.isEmpty, let sampleRate = AudioNumber.sampleRate(sampleRate) else { return [] }
         let target = outputFormat.sampleRate
 
         // Exact passthrough (16 kHz → 16 kHz)
@@ -1093,7 +1131,7 @@ final class StreamingResampler {
         }
 
         let ratio = outputFormat.sampleRate / sampleRate
-        let outCap = AVAudioFrameCount(max(256, Int(ceil(Double(samples.count) * ratio)) + 64))
+        let outCap = AVAudioFrameCount(AudioNumber.frames(ceil(Double(samples.count) * ratio) + 64, in: 256...AudioNumber.maxFrames))
         var consumed = false
 
         while true {
