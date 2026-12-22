@@ -5,14 +5,12 @@ import Foundation
 public extension YapSharedStore {
     static let settingsTuningKey = "yap.shared.settingsTuning.v1"
 
-    private var settingsTuningFileURL: URL {
-        containerURL.appendingPathComponent("\(Self.settingsTuningKey).json")
-    }
+    private static let settingsTuningFile = "\(settingsTuningKey).json"
 
     /// `nil` until some were saved: `YapSettingsState` then works them out from the settings in
     /// effect, so that nothing changes.
     func loadSettingsTuning() -> YapSettingsTuning? {
-        guard let data = try? Data(contentsOf: settingsTuningFileURL) else { return nil }
+        guard let data = try? readFile(named: Self.settingsTuningFile) else { return nil }
         return try? JSONDecoder().decode(YapSettingsTuning.self, from: data)
     }
 
@@ -22,8 +20,7 @@ public extension YapSharedStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            try FileManager.default.createDirectory(at: containerURL, withIntermediateDirectories: true)
-            try encoder.encode(tuning).write(to: settingsTuningFileURL, options: .atomic)
+            try writeFile(encoder.encode(tuning), named: Self.settingsTuningFile)
             return true
         } catch {
             return false

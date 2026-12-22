@@ -161,6 +161,8 @@ final class YapSettingsFailClosedTests: XCTestCase {
         let files = FileManager.default
         let good = try saved(locked: false)
         store.postKeyboardCommand(YapKeyboardCommand(action: .startDictation))
+        XCTAssertTrue(store.saveSettingsTuning(YapSettingsTuning()))
+        XCTAssertNotNil(store.loadSettingsTuning())
         let elsewhere = folder.appendingPathExtension("elsewhere")
         let gone = folder.appendingPathExtension("gone")
         try files.moveItem(at: folder, to: elsewhere)
@@ -181,6 +183,8 @@ final class YapSettingsFailClosedTests: XCTestCase {
             preferences.autoListenOnKeyboardOpen.toggle()
             XCTAssertFalse(store.saveKeyboardPreferences(preferences))
             XCTAssertFalse(store.saveWidgetInteractionState(YapWidgetInteractionState()))
+            XCTAssertFalse(store.saveSettingsTuning(YapSettingsTuning()))
+            XCTAssertNil(store.loadSettingsTuning())
             store.clearPendingKeyboardCommand()
         }
 
