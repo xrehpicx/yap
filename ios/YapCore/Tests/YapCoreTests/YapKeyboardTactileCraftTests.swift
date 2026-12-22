@@ -411,6 +411,66 @@ final class YapKeyboardTactileCraftTests: XCTestCase {
         XCTAssertTrue(deck.tape.checkpoints.isEmpty)
     }
 
+    func testTypingWithoutEndingASentenceStaysWithinTheByteLimit() {
+        let limit = YapTapeJournalEngine.maximumRetainedBytes
+        let deck = Deck("Before. ")
+        func typeOn(_ text: String) {
+            deck.bridge.insertText(text)
+            deck.tape.noteTyping(inserted: text)
+            XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
+        }
+        deck.put(.dictation, String(repeating: "a", count: 150_000))
+        deck.put(.dictation, String(repeating: "b", count: 150_000))
+        let spoken = deck.text
+
+        // The oldest checkpoint makes room, and the rest still undoes and redoes exactly.
+        for _ in 0..<4 { typeOn(String(repeating: "é", count: 25_000)) }
+        XCTAssertEqual(deck.tape.checkpoints.map { $0.deltaText.first }, ["b"])
+        XCTAssertEqual(deck.tape.currentIndex, 1)
+        let typed = deck.text
+        deck.undo()
+        XCTAssertEqual(deck.text, spoken)
+        deck.redo()
+        XCTAssertEqual(deck.text, typed)
+
+        // Too much by itself: exactly at the limit is kept, one byte more is let go.
+        typeOn(String(repeating: "c", count: limit))
+        XCTAssertEqual(deck.tape.retainedBytes, limit)
+        XCTAssertTrue(deck.tape.checkpoints.isEmpty)
+        XCTAssertTrue(deck.tape.canUndo)
+        typeOn("d")
+        XCTAssertEqual(deck.tape.retainedBytes, 0)
+        XCTAssertFalse(deck.tape.canUndo)
+        let kept = deck.text
+        XCTAssertEqual(deck.undo(), .unchanged)
+        XCTAssertEqual(deck.text, kept)
+
+        // It goes on from there, and still sees the host change the text.
+        typeOn("more")
+        let more = deck.text
+        deck.undo()
+        XCTAssertEqual(deck.text, kept)
+        deck.bridge.setText("Something else")
+        XCTAssertEqual(deck.redo(), .hostDiverged)
+        deck.bridge.setText(kept)
+        deck.redo()
+        XCTAssertEqual(deck.text, more)
+    }
+
+    func testDeletingOnAndOnStaysWithinTheByteLimit() {
+        let limit = YapTapeJournalEngine.maximumRetainedBytes
+        let chunk = String(repeating: "x", count: 100_000)
+        let deck = Deck("Start. " + String(repeating: chunk, count: 5))
+        for _ in 0..<5 {
+            deck.bridge.setText(String(deck.text.dropLast(chunk.count)))
+            deck.tape.noteTyping(deleted: chunk, inserted: "")
+            XCTAssertLessThanOrEqual(deck.tape.retainedBytes, limit)
+        }
+        XCTAssertEqual(deck.tape.retainedBytes, 0)
+        XCTAssertEqual(deck.undo(), .unchanged)
+        XCTAssertEqual(deck.text, "Start. ")
+    }
+
     func testTheButtonsGoFiveStepsBackAndAllTheWayForward() {
         let deck = Deck()
         for index in 0..<8 { deck.put(.dictation, "\(index). ") }

@@ -118,8 +118,8 @@ public struct YapTapeScrubTarget: Equatable, Sendable {
 /// less, as some do after a very long dictation, reads as diverged.
 public struct YapTapeJournalEngine: Sendable {
     public static let maximumCheckpoints = 40
-    /// UTF-8 bytes of text kept in all, so a few huge pastes do not fill the extension's
-    /// memory. The oldest checkpoints go first.
+    /// UTF-8 bytes of changes kept in all, in the checkpoints and typed since, so a few huge
+    /// pastes do not fill the extension's memory. The oldest checkpoints go first.
     public static let maximumRetainedBytes = 400_000
     /// How many checkpoints back from the newest the Undo button goes.
     public static let buttonStepLimit = 5
@@ -193,8 +193,15 @@ public struct YapTapeJournalEngine: Sendable {
     }
 
     /// The user typed or deleted. What had been undone can no longer be redone.
+    ///
+    /// When what was typed is over `maximumRetainedBytes` by itself, it can no longer be
+    /// undone, and the journal goes on from the text as it is now.
     public mutating func noteTyping(deleted: String = "", inserted: String) {
-        let edit = Edit(removed: deleted, inserted: inserted)
+        addToPending(Edit(removed: deleted, inserted: inserted))
+        keepWithinLimits()
+    }
+
+    private mutating func addToPending(_ edit: Edit) {
         guard base != nil, !edit.isEmpty else { return }
         scrubbing = nil
         entries.removeSubrange(currentIndex...)
@@ -233,7 +240,8 @@ public struct YapTapeJournalEngine: Sendable {
             // Checked below, together with the change that follows it.
             _ = seal(.typing, tail: typed)
         }
-        noteTyping(deleted: deleted, inserted: inserted)
+        // Sealed below once it is checked against the field, and held to the limits there.
+        addToPending(own)
         guard base != nil else { return startOver(with: own, kind, in: field) }
         guard !pending.isEmpty else { return nil }
         guard let tail = tailAfterPending(in: field) else { return startOver(with: own, kind, in: field) }
@@ -264,15 +272,30 @@ public struct YapTapeJournalEngine: Sendable {
             entries.append(Entry(id: nextID, kind: kind, edit: edit, tail: tail))
             nextID += 1
         }
-        var bytes = entries.reduce(0) { $0 + $1.edit.byteCount }
+        currentIndex = entries.count
+        keepWithinLimits()
+        return entries.last?.checkpoint
+    }
+
+    /// What `maximumRetainedBytes` limits.
+    var retainedBytes: Int {
+        entries.reduce(pending.byteCount) { $0 + $1.edit.byteCount }
+    }
+
+    /// Lets go of the oldest checkpoints, and of what is pending only when it is too much by
+    /// itself. The text is where it was, so the journal's place in it moves with them.
+    private mutating func keepWithinLimits() {
+        var bytes = retainedBytes
         while let oldest = entries.first,
               entries.count > Self.maximumCheckpoints || bytes > Self.maximumRetainedBytes {
             bytes -= oldest.edit.byteCount
             base = oldest.tail
             entries.removeFirst()
+            currentIndex -= 1
         }
-        currentIndex = entries.count
-        return entries.last?.checkpoint
+        if bytes > Self.maximumRetainedBytes {
+            startOver(from: base?.applying(pending))
+        }
     }
 
     private mutating func startOver(from tail: Tail?) {
