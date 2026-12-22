@@ -1,0 +1,425 @@
+import Foundation
+import XCTest
+@testable import YapCore
+
+final class YapDictationSendLatencyTests: XCTestCase {
+    private static let sendKey = 7
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private var container: URL!
+
+    override func setUpWithError() throws {
+        container = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-send-latency-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: container)
+    }
+
+    private var store: YapDictationSendLatencyStore { YapDictationSendLatencyStore(containerURL: container) }
+
+    /// A dictation from 100 to 104, six words long.
+    private func delivered(at time: Double = 104, hostShowsText: Bool = true) -> YapDictationSendSessionTracker {
+        let date = now
+        var tracker = YapDictationSendSessionTracker(wallClock: { date })
+        tracker.dictationStarted(at: 100)
+        tracker.dictationDelivered(at: time, wordCount: 6, insertedCharCount: 30)
+        if hostShowsText {
+            XCTAssertNil(tracker.hostDocumentChanged(at: time, beforeLength: 31, afterLength: 0, hadRecentDeleteOrCut: false))
+        }
+        return tracker
+    }
+
+    private func pressReturn(
+        _ tracker: inout YapDictationSendSessionTracker, at time: Double,
+        shift: Bool = false, command: Bool = false, type: Int = sendKey
+    ) -> YapDictationSendSample? {
+        tracker.returnOrSendKeyPressed(at: time, isShiftModified: shift, isCommandModified: command, returnKeyType: type)
+    }
+
+    private func clear(
+        _ tracker: inout YapDictationSendSessionTracker, at time: Double, byHand: Bool = false
+    ) -> YapDictationSendSample? {
+        tracker.hostDocumentChanged(at: time, beforeLength: 0, afterLength: 0, hadRecentDeleteOrCut: byHand)
+    }
+
+    private func sample(
+        total: Double = 5, review: Double = 1, edited: Bool = false, recordedAt: Date? = nil
+    ) throws -> YapDictationSendSample {
+        try XCTUnwrap(YapDictationSendSample(
+            recordedAt: recordedAt ?? now, startedAt: 10, deliveredAt: 10 + total - review, sentAt: 10 + total,
+            wordCount: 3, editedBeforeSend: edited, sendSignal: .returnKey
+        ))
+    }
+
+    // MARK: Return
+
+    func testReturnMeasuresFromStartToSend() throws {
+        var tracker = delivered()
+        let sent = try XCTUnwrap(pressReturn(&tracker, at: 106.5))
+        XCTAssertEqual(sent.startToDeliveredSeconds, 4)
+        XCTAssertEqual(sent.deliveredToSendSeconds, 2.5)
+        XCTAssertEqual(sent.startToSendSeconds, 6.5)
+        XCTAssertEqual(sent.wordCount, 6)
+        XCTAssertFalse(sent.editedBeforeSend)
+        XCTAssertEqual(sent.sendSignal, .returnKey)
+        XCTAssertEqual(sent.platform, "ios")
+        XCTAssertEqual(sent.recordedAt, now)
+        // Return again is not another send.
+        XCTAssertNil(pressReturn(&tracker, at: 107))
+    }
+
+    func testShiftReturnIsANewLineAndCommandReturnSends() throws {
+        var tracker = delivered()
+        XCTAssertNil(pressReturn(&tracker, at: 105, shift: true))
+        XCTAssertNil(pressReturn(&tracker, at: 105.5, shift: true, command: true))
+        XCTAssertTrue(tracker.isAwaitingSend)
+        let sent = try XCTUnwrap(pressReturn(&tracker, at: 107, command: true, type: 0))
+        XCTAssertEqual(sent.sendSignal, .cmdReturn)
+        XCTAssertEqual(sent.startToSendSeconds, 7)
+        XCTAssertTrue(sent.editedBeforeSend)
+    }
+
+    func testReturnThatOnlyStartsANewLineDoesNotSend() throws {
+        // Messages: the Return key makes a new line and the blue button sends.
+        for type in [YapReturnKeyType.default, .next, .done] {
+            var tracker = delivered()
+            XCTAssertNil(pressReturn(&tracker, at: 105, type: type.rawValue), "\(type)")
+            XCTAssertNil(tracker.hostDocumentChanged(at: 105.1, beforeLength: 32, afterLength: 0, hadRecentDeleteOrCut: false))
+            let sent = try XCTUnwrap(clear(&tracker, at: 108))
+            XCTAssertEqual(sent.sendSignal, .hostFieldCleared)
+            XCTAssertTrue(sent.editedBeforeSend)
+        }
+    }
+
+    func testAnAppThatReportsOnlyTheNewEmptyLineIsNotASend() {
+        var tracker = delivered()
+        XCTAssertNil(pressReturn(&tracker, at: 105, type: 0))
+        XCTAssertNil(clear(&tracker, at: 106))
+        XCTAssertFalse(tracker.isAwaitingSend)
+    }
+
+    // MARK: The App's Own Send Button
+
+    func testAFieldTheAppEmptiedWasSent() throws {
+        var tracker = delivered()
+        let sent = try XCTUnwrap(clear(&tracker, at: 107))
+        XCTAssertEqual(sent.sendSignal, .hostFieldCleared)
+        XCTAssertEqual(sent.startToSendSeconds, 7)
+        XCTAssertFalse(sent.editedBeforeSend)
+    }
+
+    func testAFieldEmptiedByHandWasNotSent() {
+        var tracker = delivered()
+        tracker.userEdited(at: 106)
+        XCTAssertNil(clear(&tracker, at: 107, byHand: true))
+        XCTAssertFalse(tracker.isAwaitingSend)
+        XCTAssertNil(clear(&tracker, at: 108))
+
+        tracker = delivered()
+        tracker.userEdited(at: 106, fieldIsNowEmpty: true)
+        XCTAssertNil(pressReturn(&tracker, at: 107))
+    }
+
+    func testAnEmptyReportRightAfterDeliveryIsNotBelievedUntilItIsRepeated() throws {
+        // The report from before the text went in, then the text.
+        var tracker = delivered(hostShowsText: false)
+        XCTAssertNil(clear(&tracker, at: 104.05))
+        XCTAssertTrue(tracker.needsHostRecheck)
+        XCTAssertNil(tracker.hostDocumentChanged(at: 104.1, beforeLength: 31, afterLength: 0, hadRecentDeleteOrCut: false))
+        XCTAssertFalse(tracker.needsHostRecheck)
+        XCTAssertTrue(tracker.isAwaitingSend)
+
+        // Sent at once: counted from when the field was first empty.
+        XCTAssertNil(clear(&tracker, at: 104.2))
+        XCTAssertTrue(tracker.needsHostRecheck)
+        let sent = try XCTUnwrap(clear(&tracker, at: 104.6))
+        XCTAssertEqual(sent.startToSendSeconds, 4.2, accuracy: 1e-9)
+    }
+
+    func testAFieldThatNeverShowsItsTextSaysNothingByBeingEmpty() throws {
+        var tracker = delivered(hostShowsText: false)
+        XCTAssertNil(clear(&tracker, at: 106))
+        XCTAssertNil(clear(&tracker, at: 108))
+        XCTAssertNotNil(pressReturn(&tracker, at: 109))
+    }
+
+    func testTypingTheNextMessageIsNotPartOfTheLast() {
+        var tracker = delivered()
+        XCTAssertNil(clear(&tracker, at: 104.1))
+        tracker.userEdited(at: 104.3)
+        XCTAssertFalse(tracker.isAwaitingSend)
+    }
+
+    // MARK: Edits And Drafts That Are Dropped
+
+    func testEditsAreRemembered() throws {
+        var tracker = delivered()
+        tracker.userEdited(at: 105)
+        XCTAssertTrue(try XCTUnwrap(pressReturn(&tracker, at: 106)).editedBeforeSend)
+    }
+
+    func testAutoSend() throws {
+        var tracker = delivered()
+        XCTAssertEqual(try XCTUnwrap(tracker.autoSent(at: 104.2)).sendSignal, .voiceAutoSend)
+    }
+
+    func testADraftIsKeptForNinetySeconds() {
+        var tracker = delivered()
+        XCTAssertNotNil(pressReturn(&tracker, at: 194))
+        tracker = delivered()
+        XCTAssertNil(pressReturn(&tracker, at: 194.01))
+        XCTAssertFalse(tracker.isAwaitingSend)
+        tracker = delivered()
+        XCTAssertNil(clear(&tracker, at: 300))
+    }
+
+    func testNothingLongerThanTenMinutesIsCounted() {
+        var tracker = delivered(at: 690)
+        XCTAssertNil(pressReturn(&tracker, at: 701))
+        tracker = delivered(at: 701, hostShowsText: false)
+        XCTAssertFalse(tracker.isAwaitingSend)
+    }
+
+    func testAnotherFieldACancelOrANewDictationDropsTheDraft() {
+        let ways: [(inout YapDictationSendSessionTracker) -> Void] = [
+            { $0.fieldOrAppChanged() }, { $0.timeoutExpired() }, { $0.cancelled() },
+            { $0.dictationStarted(at: 105) }
+        ]
+        for drop in ways {
+            var tracker = delivered()
+            drop(&tracker)
+            XCTAssertNil(pressReturn(&tracker, at: 106))
+        }
+    }
+
+    func testTextWithoutAKnownStartIsNotTimed() {
+        var tracker = YapDictationSendSessionTracker()
+        tracker.dictationDelivered(at: 5, wordCount: 2, insertedCharCount: 9)
+        XCTAssertNil(pressReturn(&tracker, at: 6))
+    }
+
+    func testPrivacyLockAtAnyPointRecordsNothing() {
+        var tracker = YapDictationSendSessionTracker()
+        tracker.isPrivacyLocked = true
+        tracker.dictationStarted(at: 1)
+        tracker.isPrivacyLocked = false
+        tracker.dictationDelivered(at: 2, wordCount: 1, insertedCharCount: 4)
+        XCTAssertNil(pressReturn(&tracker, at: 3))
+
+        tracker.dictationStarted(at: 4)
+        tracker.isPrivacyLocked = true
+        tracker.dictationDelivered(at: 5, wordCount: 1, insertedCharCount: 4)
+        XCTAssertNil(pressReturn(&tracker, at: 6))
+
+        tracker = delivered()
+        tracker.isPrivacyLocked = true
+        XCTAssertNil(pressReturn(&tracker, at: 105))
+        // Off again, and what it dropped is still gone.
+        tracker.isPrivacyLocked = false
+        XCTAssertNil(pressReturn(&tracker, at: 106))
+    }
+
+    func testAClockThatCannotBeRightDropsTheDraft() {
+        for bad in [103, -1, .nan, .infinity, -.infinity] as [Double] {
+            var tracker = delivered()
+            XCTAssertNil(pressReturn(&tracker, at: bad), "\(bad)")
+            XCTAssertFalse(tracker.isAwaitingSend, "\(bad)")
+
+            tracker = YapDictationSendSessionTracker()
+            tracker.dictationStarted(at: 104)
+            tracker.dictationDelivered(at: bad, wordCount: 1, insertedCharCount: 4)
+            XCTAssertFalse(tracker.isAwaitingSend, "\(bad)")
+        }
+        // Backward between two events, though still after the delivery.
+        var tracker = delivered()
+        tracker.userEdited(at: 110)
+        XCTAssertNil(pressReturn(&tracker, at: 109))
+    }
+
+    func testTheClockGoesForward() {
+        let first = YapDictationSendClock.now()
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertGreaterThanOrEqual(YapDictationSendClock.now(), first)
+    }
+
+    // MARK: Figures
+
+    func testAverageMedianAndP90() throws {
+        let samples = try (1...10).map { try sample(total: Double($0) + 1, review: 1, edited: $0 > 7) }
+        let stats = YapDictationSendLatencyStats(samples: samples.reversed())
+        XCTAssertEqual(stats.sampleCount, 10)
+        XCTAssertEqual(try XCTUnwrap(stats.averageStartToSendSeconds), 6.5, accuracy: 1e-9)
+        XCTAssertEqual(stats.medianStartToSendSeconds, 6.5)
+        XCTAssertEqual(stats.p90StartToSendSeconds, 10)
+        XCTAssertEqual(try XCTUnwrap(stats.averageDeliverySeconds), 5.5, accuracy: 1e-9)
+        XCTAssertEqual(stats.averageReviewToSendSeconds, 1)
+        XCTAssertEqual(try XCTUnwrap(stats.uneditedSendRate), 0.7, accuracy: 1e-9)
+
+        let one = YapDictationSendLatencyStats(samples: [samples[0]])
+        XCTAssertEqual(one.medianStartToSendSeconds, 2)
+        XCTAssertEqual(one.p90StartToSendSeconds, 2)
+        XCTAssertNil(YapDictationSendLatencyStats(samples: []).averageStartToSendSeconds)
+    }
+
+    func testWindows() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let samples = try [0.0, 2, 20, 60].map { try sample(recordedAt: now.addingTimeInterval(-$0 * 86_400)) }
+        let summary = YapDictationSendLatencySummary(samples: samples, now: now, calendar: calendar)
+        XCTAssertEqual(summary.today.sampleCount, 1)
+        XCTAssertEqual(summary.last7Days.sampleCount, 2)
+        XCTAssertEqual(summary.last30Days.sampleCount, 3)
+        XCTAssertEqual(summary.sampleCount, 4)
+        XCTAssertEqual(summary.averageStartToSendSeconds, 5)
+    }
+
+    // MARK: The Store
+
+    func testSamplesComeBackAsTheyWere() throws {
+        XCTAssertEqual(store.load(now: now), [])
+        let first = try sample(total: 4.123456789)
+        try store.append(first, now: now)
+        XCTAssertEqual(try store.append(first, now: now).sampleCount, 1, "The same sample twice is one")
+        XCTAssertEqual(store.load(now: now), [first])
+    }
+
+    func testOnlyNumbersAreWritten() throws {
+        try store.append(try sample(), now: now)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: store.fileURL)) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), ["version", "samples"])
+        let entry = try XCTUnwrap((json["samples"] as? [[String: Any]])?.first)
+        XCTAssertEqual(Set(entry.keys), [
+            "id", "recordedAt", "startToDeliveredSeconds", "deliveredToSendSeconds", "startToSendSeconds",
+            "wordCount", "editedBeforeSend", "sendSignal", "platform"
+        ])
+        let strings = entry.filter { $0.value is String }
+        XCTAssertEqual(Set(strings.keys), ["id", "sendSignal", "platform"])
+        let mode = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+    }
+
+    func testOldAndExcessSamplesGo() throws {
+        let old = try sample(recordedAt: now.addingTimeInterval(-91 * 86_400))
+        try store.append(old, now: now)
+        XCTAssertEqual(store.load(now: now), [])
+
+        let full = try (0..<YapDictationSendLatencyStore.maximumSamples).map {
+            try sample(total: 5.123456789012345, review: 1.234567890123456, recordedAt: now.addingTimeInterval(Double($0 - 3_000)))
+        }
+        let list = String(decoding: try JSONEncoder().encode(full), as: UTF8.self)
+        let file = Data("{\"version\":1,\"samples\":\(list)}".utf8)
+        XCTAssertLessThan(file.count, YapDictationSendLatencyStore.maximumFileBytes * 3 / 4)
+        try file.write(to: store.fileURL)
+        let newest = try sample()
+        XCTAssertEqual(try store.append(newest, now: now).sampleCount, YapDictationSendLatencyStore.maximumSamples)
+        let kept = store.load(now: now)
+        XCTAssertEqual(kept.last, newest)
+        XCTAssertEqual(kept.first, full[1], "The oldest made way")
+    }
+
+    func testDamagedAndOversizedFilesAreNotRead() throws {
+        try store.append(try sample(), now: now)
+        try Data("{\"version\":1,\"samp".utf8).write(to: store.fileURL)
+        XCTAssertEqual(store.load(now: now), [])
+        XCTAssertEqual(try store.append(try sample(), now: now).sampleCount, 1)
+
+        var valid = try Data(contentsOf: store.fileURL)
+        valid.append(Data(repeating: 0x20, count: YapDictationSendLatencyStore.maximumFileBytes))
+        try valid.write(to: store.fileURL)
+        XCTAssertEqual(store.load(now: now), [])
+    }
+
+    func testOneBadEntryDoesNotTakeTheOthers() throws {
+        let good = try sample()
+        let entry = String(decoding: try JSONEncoder().encode(good), as: UTF8.self)
+        let entries = [
+            entry,
+            entry.replacingOccurrences(of: "returnKey", with: "telepathy"),
+            entry.replacingOccurrences(of: "\"wordCount\":3", with: "\"wordCount\":-3"),
+            entry.replacingOccurrences(of: "\"startToSendSeconds\":5", with: "\"startToSendSeconds\":-5")
+        ]
+        XCTAssertEqual(Set(entries).count, 4)
+        try store.append(good, now: now)
+        try Data("{\"version\":1,\"samples\":[\(entries.joined(separator: ","))]}".utf8).write(to: store.fileURL)
+        XCTAssertEqual(store.load(now: now), [good])
+    }
+
+    func testResetClearsAndKeepsOutWhatWasStillOnItsWay() throws {
+        try store.append(try sample(), now: now)
+        try store.reset(now: now)
+        XCTAssertEqual(store.load(now: now), [])
+        let late = try sample(recordedAt: now.addingTimeInterval(-1))
+        XCTAssertEqual(try store.append(late, now: now.addingTimeInterval(1)).sampleCount, 0)
+        let after = try sample(recordedAt: now.addingTimeInterval(1))
+        XCTAssertEqual(try store.append(after, now: now.addingTimeInterval(1)).sampleCount, 1)
+    }
+
+    func testLinksAreRefused() throws {
+        let manager = FileManager.default
+        let elsewhere = container.appendingPathComponent("elsewhere", isDirectory: true)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let target = elsewhere.appendingPathComponent("target")
+        let original = Data("not Yap's".utf8)
+        try original.write(to: target)
+
+        // The folder.
+        try manager.createSymbolicLink(at: store.directoryURL, withDestinationURL: elsewhere)
+        XCTAssertThrowsError(try store.append(try sample(), now: now)) {
+            XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation)
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: elsewhere.path), ["target"])
+        try manager.removeItem(at: store.directoryURL)
+
+        // The file, then the lock.
+        for name in [YapDictationSendLatencyStore.fileName, YapDictationSendLatencyStore.lockName] {
+            try manager.createDirectory(at: store.directoryURL, withIntermediateDirectories: true)
+            let link = store.directoryURL.appendingPathComponent(name)
+            try manager.createSymbolicLink(at: link, withDestinationURL: target)
+            XCTAssertThrowsError(try store.append(try sample(), now: now), name) {
+                XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .unsafeLocation)
+            }
+            XCTAssertEqual(store.load(now: now), [])
+            XCTAssertEqual(try Data(contentsOf: target), original)
+            try manager.removeItem(at: store.directoryURL)
+        }
+    }
+
+    #if os(macOS)
+    func testAnotherProcessWithTheLockIsWaitedForButNotForever() throws {
+        try store.append(try sample(), now: now)
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
+        let lock = store.directoryURL.appendingPathComponent(YapDictationSendLatencyStore.lockName)
+        // Says so once it has the lock, and holds it until its input closes.
+        holder.arguments = ["-k", lock.path, "/bin/sh", "-c", "echo held; cat"]
+        let input = Pipe()
+        let output = Pipe()
+        holder.standardInput = input
+        holder.standardOutput = output
+        try holder.run()
+        XCTAssertEqual(output.fileHandleForReading.readData(ofLength: 5), Data("held\n".utf8))
+
+        let impatient = YapDictationSendLatencyStore(containerURL: container, lockTimeout: 0.05)
+        XCTAssertThrowsError(try impatient.append(try sample(), now: now)) {
+            XCTAssertEqual($0 as? YapDictationSendLatencyStore.StoreError, .busy)
+        }
+        XCTAssertEqual(impatient.load(now: now).count, 1, "Reading needs no lock")
+
+        try input.fileHandleForWriting.close()
+        holder.waitUntilExit()
+        XCTAssertEqual(try impatient.append(try sample(), now: now).sampleCount, 2)
+    }
+    #endif
+
+    func testWritersAtTheSameTimeLoseNothing() throws {
+        let samples = try (0..<40).map { _ in try sample() }
+        let patient = YapDictationSendLatencyStore(containerURL: container, lockTimeout: 60)
+        let date = now
+        DispatchQueue.concurrentPerform(iterations: samples.count) { index in
+            XCTAssertNotNil(try? patient.append(samples[index], now: date))
+        }
+        XCTAssertEqual(Set(store.load(now: now).map(\.id)), Set(samples.map(\.id)))
+    }
+}

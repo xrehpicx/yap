@@ -20,6 +20,9 @@ enum Paths {
     /// Append-only daily JSONL resource usage telemetry (`YYYY-MM-DD.jsonl`, 7-day retention).
     static let telemetry = support.appendingPathComponent("telemetry", isDirectory: true)
 
+    /// How long dictations took from start to send: times and word counts, never text.
+    static let sendTimes = support.appendingPathComponent("send-times", isDirectory: true)
+
     static func ensureDirectories() {
         for url in [support, log.deletingLastPathComponent(), config.deletingLastPathComponent()] {
             try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

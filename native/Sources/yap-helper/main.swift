@@ -1048,6 +1048,25 @@ case "hook", "hooks":
 case "loops", "loop":
     LoopsCLI.run(Array(arguments.dropFirst()))
 
+case "send-time":
+    // send-time [--reset]: how long dictations take from start to send, as JSON.
+    let store = DictationSendLatencyStore()
+    if arguments.dropFirst().first == "--reset" {
+        do { try store.reset() } catch { fail("could not clear the send times: \(error)") }
+    } else if arguments.count > 1 {
+        fail("usage: send-time [--reset]")
+    }
+    let summary = try! JSONEncoder().encode(store.summary())
+    var output = try! JSONSerialization.jsonObject(with: summary) as! [String: Any]
+    // Privacy Mute is not in the config: only the running app knows of it.
+    let config = Config.load()
+    if !config.history {
+        output["offBecause"] = "dictation history is off"
+    } else if config.ambientEncryptWithSecureEnclave {
+        output["offBecause"] = "Ambient is locked with Touch ID"
+    }
+    printJSON(output)
+
 case "login-item":
     let action = arguments.dropFirst().first ?? "status"
     switch action {

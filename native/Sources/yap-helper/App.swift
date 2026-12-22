@@ -142,6 +142,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
     private var quickRecapLiveTail: QuickRecapLiveTailTranscriber?
     private let editObserver = EditObserver()
+    /// Times each dictation from its start to its send. Nothing is recorded whenever no audio
+    /// of a dictation is kept either: under Privacy Mute, with Ambient locked, with history off.
+    private lazy var sendTimer = DictationSendTimer(isPrivate: { [weak self] in
+        self?.keepsDictationClips != true
+    })
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
     /// Immutable snapshot of active learned rules, rebuilt only when `learned.json` changes.
@@ -559,6 +564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self?.editObserver.flush(reason: .appSwitch, unlessPID: app.processIdentifier)
             let newPID = app.processIdentifier
+            self?.sendTimer.appActivated(pid: newPID)
             if AXIsProcessTrusted(), ScreenContext.isElectronOrChromium(app) {
                 DispatchQueue.global(qos: .userInitiated).async {
                     ScreenContext.enableElectronAccessibility(pid: newPID)
@@ -1330,6 +1336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.returnDuringTake = true
             if self.liveTyper.isListeningOrActive { self.liveTyper.cancel() }
         }
+        monitor.onKeyPassedThrough = { [weak self] key in self?.sendTimer.keyPressed(key) }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -1525,6 +1532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func setHotkeySuspended(_ suspended: Bool) {
         hotkeySuspended = suspended
         if suspended {
+            sendTimer.cancel()
             if case .recording = phase { cancelRecording() }
             hotkey.stop()
             state.hotkeyActive = false
@@ -1840,6 +1848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             take += 1
             pendingHandsFreeStop = false
             editObserver.cancel()
+            sendTimer.cancel()
             if case .recording = phase { cancelRecording() }
             hotkey.stop()
             state.hotkeyActive = false
@@ -2533,6 +2542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationNames = IsolatedName(vocabulary: [], commands: [])
 
     private func beginRecording(click: Bool = true) {
+        let sendStart = DictationSendClock.now()
         // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
         editObserver.flush(reason: .nextTake)
         guard state.microphone == "granted" else {
@@ -2566,6 +2576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let handsFree = config.mode == .toggle
         pendingHandsFreeStop = false
         phase = .recording(since: Date(), handsFree: handsFree)
+        sendTimer.started(at: sendStart)
         if handsFree { scheduleHandsFreeLimit() }
         if click { playSound(.press) }
         if config.hud {
@@ -2997,6 +3008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func finishCancellingRecording() {
+        sendTimer.cancel()
         liveTyper.cancel()
         liveTypingFocusSnapshot = nil
         Inserter.disarm(preparedDelivery)
@@ -3638,6 +3650,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.pendingDeliveryProbeTake = nil
                 }
                 Log.info("delivery probe resolved → \(resolvedDelivery.rawValue)")
+                if self.take == deliveryTake {
+                    self.sendTimer.deliveryResolved(landed: resolvedDelivery != .copied && resolvedDelivery != .notInserted)
+                }
                 guard self.take == deliveryTake, self.phase.isIdle else { return }
                 switch resolvedDelivery {
                 case .copied:
@@ -3660,6 +3675,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let keyUpTotalMs = max(0, Date().timeIntervalSince(keyUpAt) * 1000.0)
         let delivery = result.delivery
         let sent = result.sent
+        let landing: DictationSendTimer.Landing
+        switch delivery {
+        case .pasted, .pastedAndCopied, .liveTyped: landing = .landed
+        case .probing: landing = .unconfirmed
+        case .copied, .notInserted, .parked: landing = .notInserted
+        }
+        sendTimer.delivered(
+            text, landing: landing, pid: targetFocus?.pid ?? app?.processIdentifier, bundleID: sendBundleID,
+            action: sent ? postAction : nil)
         Log.info(
             String(
                 format: "%d chars from %.1f s of audio in %d ms (%.1f ms from key-up, insert %.1f ms, %@) → %@%@",

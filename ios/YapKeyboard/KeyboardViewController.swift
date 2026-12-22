@@ -21,7 +21,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// no longer be where it was asked for.
     @Published private(set) var pendingText: String?
     @Published var settings: YapSettings {
-        didSet { settingsGeneration &+= 1 }
+        didSet {
+            settingsGeneration &+= 1
+            sendTracker.isPrivacyLocked = settings.privacyLockEnabled
+        }
     }
     /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
     /// keyboard is built, when it appears, as the field changes, and the moment Yap says a
@@ -46,6 +49,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var currentDocumentID: (() -> String?)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
+    /// How much text is in the field. Only asked for while a dictation waits to be sent.
+    var currentFieldExtent: (() -> FieldExtent?)?
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
@@ -98,6 +103,24 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The last Action Button dictation this keyboard dealt with.
     private var lastHandledDeliveryId: UUID?
 
+    /// Lengths, never the text itself.
+    struct FieldExtent {
+        var before: Int
+        var after: Int
+        /// Everything in the field is selected: if it goes, it was cut or typed over.
+        var isAllSelected: Bool
+    }
+
+    /// Times each dictation from its start to its send. See `YapDictationSendLatencyStore`.
+    private var sendTracker = YapDictationSendSessionTracker()
+    /// The field the dictation being timed went into.
+    private var sendDocumentID: String?
+    private var sendFieldWasAllSelected = false
+    private var lastDeleteAt = -Double.infinity
+    private var sendRecheck: Task<Void, Never>?
+    /// An app may take this long to show that Delete emptied the field.
+    private static let deleteSettleSeconds: Double = 1
+
     /// A request older than this is abandoned rather than resumed.
     private static let requestLifetime: TimeInterval = 10 * 60
     /// What was read from the store this recently is not read again as the keyboard
@@ -120,6 +143,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let now = Date()
         settingsLoadedAt = now
         keyboardPreferencesLoadedAt = now
+        sendTracker.isPrivacyLocked = loadedSettings.privacyLockEnabled
         observeBridge()
     }
 
@@ -127,6 +151,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         warmthTimer?.invalidate()
         presenceTimer?.invalidate()
         undoCheck?.cancel()
+        sendRecheck?.cancel()
         watchdog?.cancel()
         noteTask?.cancel()
         for (token, name) in observerTokens {
@@ -204,6 +229,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         warmthTimer?.invalidate()
         warmthTimer = nil
         endPresence()
+        stopTimingSend()
         // The next field starts clean: nothing to undo there, and no result to act on.
         undoCheck?.cancel()
         undo.removeAll()
@@ -358,6 +384,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // Left where it is when it is not for this keyboard: Yap withdraws it.
         guard acceptance != .ignore, store.consumeKeyboardDelivery()?.id == delivery.id else { return }
         lastHandledDeliveryId = delivery.id
+        // It started outside this keyboard, at a time that is not known here.
+        stopTimingSend()
 
         switch acceptance {
         case .insert:
@@ -506,6 +534,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func start(trigger: YapDictationTrigger) {
+        let startedAt = YapDictationSendClock.now()
         let decision = YapBridgeLogic.decideStart(
             hasFullAccess: hasFullAccess,
             status: store.loadBridgeStatus()
@@ -519,6 +548,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         case .startWarm:
             let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?())
             begin(request)
+            stopTimingSend()
+            sendTracker.dictationStarted(at: startedAt)
             store.postKeyboardCommand(YapKeyboardCommand(
                 action: .startDictation,
                 payload: "keyboard",
@@ -619,6 +650,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             return
         }
         log("cancel", ["request": request.id])
+        stopTimingSend()
         store.postKeyboardCommand(YapKeyboardCommand(
             action: .cancelDictation,
             payload: "keyboard",
@@ -806,6 +838,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
     ///     a dictation that came from the Action Button.
     private func deliver(_ text: String, offersUndo: Bool = false, copies: Bool = true) {
         let inserted = insertText?(text + " ") ?? false
+        if inserted {
+            sendDocumentID = currentDocumentID?()
+            sendTracker.dictationDelivered(
+                at: YapDictationSendClock.now(),
+                wordCount: text.split(whereSeparator: \.isWhitespace).count,
+                insertedCharCount: text.count
+            )
+            // Not every app reports what the keyboard itself puts in.
+            checkWhetherSentSoon()
+        } else {
+            stopTimingSend()
+        }
         lastResult = text
         lastDeliveryAt = Date()
         showsResultActions = inserted
@@ -830,6 +874,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func discardPending() {
         guard pendingText != nil else { return }
         pendingText = nil
+        stopTimingSend()
         log("pending.discard")
         flash("Discarded · Still in Yap")
     }
@@ -907,6 +952,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// different field make Undo unsafe: it is switched off before it can be pressed.
     func documentChanged() {
         scheduleUndoCheck()
+        checkWhetherSent()
         // A different field: say so at once, so an Action Button dictation is not aimed
         // at the one the cursor just left. Read only the document ID (1 XPC read instead
         // of 5 via `currentAnchor`) and only stamp full anchor when it actually changed.
@@ -934,6 +980,89 @@ final class KeyboardExtensionViewModel: ObservableObject {
             }
             if !self.canUndo, self.offersUndoFirst {
                 self.offersUndoFirst = false
+            }
+        }
+    }
+
+    // MARK: - Start To Send
+
+    /// The keyboard put `text` in the field for the user. Called before it does.
+    func willInsertForSend(_ text: String, returnKeyType: @autoclosure () -> YapReturnKeyType) {
+        guard sendTracker.isAwaitingSend else { return }
+        let now = YapDictationSendClock.now()
+        guard text.hasSuffix("\n") else {
+            sendTracker.userEdited(at: now)
+            return
+        }
+        // The keys on screen have no Shift+Return or ⌘Return.
+        saveSend(sendTracker.returnOrSendKeyPressed(
+            at: now, isShiftModified: false, isCommandModified: false, returnKeyType: returnKeyType().rawValue
+        ))
+    }
+
+    func deletedForSend() {
+        guard sendTracker.isAwaitingSend else { return }
+        lastDeleteAt = YapDictationSendClock.now()
+        sendTracker.userEdited(at: lastDeleteAt)
+    }
+
+    /// The dictation being timed will not be sent, or not in a way that can be told.
+    func stopTimingSend() {
+        sendRecheck?.cancel()
+        sendRecheck = nil
+        sendFieldWasAllSelected = false
+        lastDeleteAt = -.infinity
+        sendTracker.cancelled()
+    }
+
+    /// The app's own Send button cannot be seen from here, only that the field is empty
+    /// afterward without the user having emptied it.
+    private func checkWhetherSent() {
+        guard sendTracker.isAwaitingSend, let extent = currentFieldExtent?() ?? nil else { return }
+        if let current = currentDocumentID?(), let sendDocumentID, current != sendDocumentID {
+            sendTracker.fieldOrAppChanged()
+            return
+        }
+        let now = YapDictationSendClock.now()
+        let mayHaveEmptiedIt = sendFieldWasAllSelected || now - lastDeleteAt < Self.deleteSettleSeconds
+        sendFieldWasAllSelected = extent.isAllSelected
+        saveSend(sendTracker.hostDocumentChanged(
+            at: now, beforeLength: extent.before, afterLength: extent.after, hadRecentDeleteOrCut: mayHaveEmptiedIt
+        ))
+        if sendTracker.needsHostRecheck { checkWhetherSentSoon() }
+    }
+
+    /// Once the app has had time to show the keyboard's last edit.
+    private func checkWhetherSentSoon() {
+        guard sendRecheck == nil else { return }
+        sendRecheck = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(YapDictationSendSessionTracker.hostSettleSeconds * 1000) + 20))
+            guard !Task.isCancelled, let self else { return }
+            self.sendRecheck = nil
+            self.checkWhetherSent()
+        }
+    }
+
+    private func saveSend(_ sample: YapDictationSendSample?) {
+        guard let sample, hasFullAccess else { return }
+        let store = self.store
+        let diagnostics = self.diagnostics
+        // Off the main thread, and kept running until it is written: iOS ends a keyboard it
+        // suspends while it holds a lock in the App Group.
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "Saving dictation timing") { expired in
+            // Privacy Lock may have come on in Yap without this keyboard having heard yet.
+            guard !expired, !store.loadSettings().privacyLockEnabled else { return }
+            do {
+                let all = try YapDictationSendLatencyStore(store: store).append(sample)
+                (diagnostics ?? .shared).log(.keyboard, "send_timing", [
+                    "ms": Int(sample.startToSendSeconds * 1000),
+                    "average_ms": all.averageStartToSendSeconds.map { Int($0 * 1000) },
+                    "median_ms": all.medianStartToSendSeconds.map { Int($0 * 1000) },
+                    "sent": all.sampleCount,
+                    "signal": sample.sendSignal.rawValue
+                ])
+            } catch {
+                (diagnostics ?? .shared).log(.keyboard, "send_timing.not_saved")
             }
         }
     }
@@ -1206,6 +1335,18 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return nil }
             return YapSafeDocumentIdentifier.readString(from: self.textDocumentProxy)
         }
+        viewModel.currentFieldExtent = { [weak self] in
+            guard let proxy = self?.textDocumentProxy else { return nil }
+            // One read for nearly every key: the rest matter only when nothing is before the cursor.
+            if let before = proxy.documentContextBeforeInput, !before.isEmpty {
+                return .init(before: before.count, after: 0, isAllSelected: false)
+            }
+            let after = proxy.documentContextAfterInput?.count ?? 0
+            let selected = proxy.selectedText?.count ?? 0
+            // Some apps show only the line the cursor is on. There is still text then.
+            let unseen = after == 0 && selected == 0 && proxy.hasText ? 1 : 0
+            return .init(before: selected + unseen, after: after, isAllSelected: selected > 0 && after == 0)
+        }
         viewModel.openHostApp = { [weak self] url, completion in
             guard let self else {
                 completion(false)
@@ -1229,6 +1370,7 @@ final class KeyboardViewController: UIInputViewController {
             },
             onDeleteBackward: { [weak self] in
                 self?.viewModel.userTyped()
+                self?.viewModel.deletedForSend()
                 self?.textDocumentProxy.deleteBackward()
                 self?.viewModel.ownEditHappened()
                 self?.typing?.noteExternalEdit()
@@ -1511,9 +1653,16 @@ final class KeyboardViewController: UIInputViewController {
     /// Text that did not come from a key: a dictation, a snippet, Catch-Up, the voice
     /// deck's own Space and Return.
     private func insertTextTracked(_ text: String) {
+        viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
         textDocumentProxy.insertText(text)
         viewModel.recordInsertion(text)
         typing?.noteExternalEdit()
+    }
+
+    /// What Return does in this field, as the key on the letter deck says.
+    private var currentReturnKeyType: YapReturnKeyType {
+        let field = currentField()
+        return field.returnKeyType.resolved(for: field.keyboardType)
     }
 
     /// `,` `.` or `?` from the voice-only keyboard: against the word before it, with the
@@ -1531,6 +1680,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// A key on the letter deck typed `text`, by way of the typing engine.
     fileprivate func typeFromKeys(_ text: String) {
+        viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
         textDocumentProxy.insertText(text)
         // Skip spawning a per-keystroke undo validation Task on the letter deck where
         // the dictation Undo button is hidden; undo validation still runs on voice/dictation inserts.
@@ -1539,11 +1689,13 @@ final class KeyboardViewController: UIInputViewController {
 
     /// The typing engine deleted one character: Delete, or part of a correction.
     fileprivate func deleteFromKeys() {
+        viewModel.deletedForSend()
         textDocumentProxy.deleteBackward()
         viewModel.ownEditHappened()
     }
 
     private func deleteWordBackward() {
+        viewModel.deletedForSend()
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
             textDocumentProxy.deleteBackward()
             return
@@ -1574,6 +1726,8 @@ final class KeyboardViewController: UIInputViewController {
             viewModel.flash("Nothing to undo here")
             return
         }
+        // What is sent after this is no longer what was dictated.
+        viewModel.stopTimingSend()
         for _ in 0..<count {
             textDocumentProxy.deleteBackward()
         }
