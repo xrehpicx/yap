@@ -43,7 +43,7 @@ public enum YapStickerError: Error, Equatable, Sendable {
             case .vaultLocked, .macMuted, .screenLocked: return "Unlock \(mac), then try again."
             case .paused: return "Yap is paused on \(mac)."
             case .invalidRequest: return "Your Mac can’t make that. Try describing it differently."
-            case .badResponse, .server, .confirmationExpired: return "The picture didn’t come through. Try again."
+            case .badResponse, .server, .confirmationExpired, .ambiguousDelivery: return "The picture didn’t come through. Try again."
             case .cancelled: return nil
             }
         }

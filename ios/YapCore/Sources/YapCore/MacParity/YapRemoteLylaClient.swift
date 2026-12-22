@@ -5,7 +5,9 @@ import Foundation
 //   POST /v1/remote/lyla    YapLylaRequest → YapLylaResponse
 //
 // A command acts on one Mac, the one that was chosen, and is sent once. It is never tried
-// again, or on another Mac, by itself: a "send" that timed out may well have been sent.
+// again, or on another Mac, by itself: a "send" that timed out may well have been sent. To
+// still get past an address that does not work, one that does is looked for first, with a
+// request that does nothing; only then does the command go out, there and nowhere else.
 //
 // Something sensitive takes two steps. The Mac says what it is about to do and gives a
 // token; the user agrees; the same command goes back with the token. The token is good for
@@ -101,7 +103,8 @@ public enum YapLylaState: Equatable, Sendable {
             case .unauthorized: return "Pair \(macName) again."
             case .confirmationExpired: return "That took too long to confirm. Ask Lyla again."
             case .invalidRequest: return "Lyla can’t take that. Try something shorter."
-            case .timeout, .badResponse, .server, .cancelled: return "\(macName) didn’t answer. Check there before asking again."
+            case .cancelled: return nil
+            case .timeout, .ambiguousDelivery, .badResponse, .server: return "\(macName) didn’t answer. Check there before asking again."
             }
         }
     }
@@ -149,7 +152,7 @@ public actor YapRemoteLylaClient {
         if privacy().blocksOffload { return finish(.failed(.privacyLocked)) }
         if let reason = fleet.unavailability(of: mac, for: .lylaRemote, now: now()) { return finish(.failed(reason)) }
         current = .sending
-        return await exchange(command, token: nil, with: mac, at: fleet.statuses[mac.id]?.endpoint)
+        return await exchange(command, confirming: nil, with: mac, at: fleet.statuses[mac.id]?.endpoint)
     }
 
     /// The user agreed. Goes to the Mac that asked, once: a second call finds nothing waiting.
@@ -162,11 +165,11 @@ public actor YapRemoteLylaClient {
         guard mac.id == pending.macID else { return finish(.failed(.invalidRequest)) }
         if privacy().blocksOffload { return finish(.failed(.privacyLocked)) }
         current = .confirming
-        return await exchange(pending.command, token: pending.token, with: mac, at: nil)
+        return await exchange(pending.command, confirming: pending, with: mac, at: nil)
     }
 
-    /// The user said no, or left. The token is forgotten; an answer still on its way is not
-    /// taken in.
+    /// The user said no, or left. The token is forgotten, a command that has not gone out yet
+    /// does not, and an answer still on its way is not taken in.
     public func cancel() {
         ticket += 1
         current = .idle
@@ -178,15 +181,25 @@ public actor YapRemoteLylaClient {
     }
 
     private func exchange(
-        _ command: String, token: String?, with mac: YapPairedMac, at endpoint: YapSyncEndpoint?
+        _ command: String, confirming pending: YapLylaConfirmation?, with mac: YapPairedMac, at known: YapSyncEndpoint?
     ) async -> YapLylaState {
         ticket += 1
         let mine = ticket
-        let answer = await api.post(
+        let found = await api.reach(mac, preferring: known)
+        // Looking for the Mac took a moment. Whatever changed in it still stops the command.
+        guard mine == ticket else { return current }
+        let endpoint: YapSyncEndpoint
+        switch found {
+        case .success(let reached): endpoint = reached
+        case .failure(let reason): return finish(.failed(reason))
+        }
+        if privacy().blocksOffload { return finish(.failed(.privacyLocked)) }
+        if let pending, pending.isExpired(now: now()) { return finish(.expired) }
+        let answer = await api.postOnce(
             Self.path,
-            body: YapLylaRequest(requestId: UUID(), command: command, confirmationToken: token),
+            body: YapLylaRequest(requestId: UUID(), command: command, confirmationToken: pending?.token),
             to: mac,
-            preferring: endpoint,
+            at: endpoint,
             timeout: Self.timeout,
             maxResponseBytes: Self.maxResponseBytes,
             as: YapLylaResponse.self
@@ -197,7 +210,7 @@ public actor YapRemoteLylaClient {
             return finish(Self.state(after: response, command: command, mac: mac, now: now()))
         case .failure(.confirmationExpired):
             return finish(.expired)
-        case .failure(.timeout), .failure(.badResponse), .failure(.server), .failure(.cancelled):
+        case .failure(.ambiguousDelivery), .failure(.timeout), .failure(.badResponse), .failure(.server):
             return finish(.unknown)
         case .failure(let reason):
             return finish(.failed(reason))

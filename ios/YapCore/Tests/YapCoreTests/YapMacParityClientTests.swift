@@ -32,11 +32,18 @@ final class YapMacParityClientTests: XCTestCase {
     }
 
     private final class FakeMac: YapSyncTransport, @unchecked Sendable {
+        /// Everything but the pings.
         let sent = Box<[(host: String, request: YapHTTPRequest)]>([])
+        let pinged = Box<[String]>([])
         private let respond: @Sendable (String, YapHTTPRequest) async throws -> YapHTTPResponse
+        private let ping: @Sendable (String) async throws -> Void
 
-        init(_ respond: @escaping @Sendable (String, YapHTTPRequest) async throws -> YapHTTPResponse) {
+        init(
+            _ respond: @escaping @Sendable (String, YapHTTPRequest) async throws -> YapHTTPResponse,
+            ping: @escaping @Sendable (String) async throws -> Void = { _ in }
+        ) {
             self.respond = respond
+            self.ping = ping
         }
 
         var hosts: [String] { sent.value.map(\.host) }
@@ -45,6 +52,11 @@ final class YapMacParityClientTests: XCTestCase {
         }
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            if request.path == "/v1/ping" {
+                pinged.mutate { $0.append(endpoint.name) }
+                try await ping(endpoint.name)
+                return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapSyncPing(macName: "Mac", pairingActive: false)))
+            }
             sent.mutate { $0.append((endpoint.name, request)) }
             return try await respond(endpoint.name, request)
         }
@@ -338,6 +350,93 @@ final class YapMacParityClientTests: XCTestCase {
         try Data([1]).write(to: container.appendingPathComponent("other.json"))
         XCTAssertNil(store.url(for: sticker("other.json"), privacy: .unlocked))
         XCTAssertThrowsError(try store.add(sticker("elsewhere/a.png"), data: Data([1])))
+    }
+
+    /// A folder outside the container with an index in it, so that a store that followed a
+    /// link there would find everything else to be a stray.
+    private func decoy() throws -> (url: URL, contents: () -> [String: Data]) {
+        let url = container.appendingPathComponent("decoy", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try Data(#"{"entries":[]}"#.utf8).write(to: url.appendingPathComponent("index.json"))
+        try Data("keep".utf8).write(to: url.appendingPathComponent("holiday.png"))
+        return (url, {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+            return Dictionary(uniqueKeysWithValues: names.map { ($0, (try? Data(contentsOf: url.appendingPathComponent($0))) ?? Data()) })
+        })
+    }
+
+    private func sticker(_ name: String = "holiday.png") -> YapSticker {
+        YapSticker(
+            id: UUID(), style: .sticker, prompt: "p", relativePath: "\(YapRemoteStickerClient.directoryName)/\(name)",
+            byteCount: 1, width: 1, height: 1, createdAt: now, lastUsedAt: now
+        )
+    }
+
+    func testAStoreWhoseFolderIsALinkTouchesNothing() throws {
+        let decoy = try decoy(), before = decoy.contents()
+        XCTAssertEqual(before.count, 2)
+        try FileManager.default.createSymbolicLink(
+            at: container.appendingPathComponent(YapRemoteStickerClient.directoryName), withDestinationURL: decoy.url
+        )
+        let store = stickers(FakeMac { _, _ in Self.reply(200, [:]) }).store
+        store.removeStrays()
+        XCTAssertEqual(decoy.contents(), before)
+        for name in ["holiday.png", "new.png"] {
+            XCTAssertThrowsError(try store.add(sticker(name), data: Data([1])))
+            XCTAssertNil(store.url(for: sticker(name), privacy: .unlocked))
+        }
+        store.touch(UUID(), at: now)
+        store.remove(UUID())
+        store.removeAll()
+        XCTAssertEqual(decoy.contents(), before)
+    }
+
+    func testAFolderThatIsALinkToNowhereIsNotMade() throws {
+        let nowhere = container.appendingPathComponent("nowhere")
+        try FileManager.default.createSymbolicLink(
+            at: container.appendingPathComponent(YapRemoteStickerClient.directoryName), withDestinationURL: nowhere
+        )
+        let store = stickers(FakeMac { _, _ in Self.reply(200, [:]) }).store
+        XCTAssertThrowsError(try store.add(sticker(), data: Data([1])))
+        store.removeStrays()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+    }
+
+    func testLinksInsideAStoreAreNotFollowed() throws {
+        let decoy = try decoy(), before = decoy.contents()
+        let store = stickers(FakeMac { _, _ in Self.reply(200, [:]) }).store
+        let kept = sticker("kept.png")
+        try store.add(kept, data: Data([1]))
+        let folder = container.appendingPathComponent(YapRemoteStickerClient.directoryName)
+        try Data([2]).write(to: folder.appendingPathComponent("stray.png"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("folder"), withDestinationURL: decoy.url)
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("link.png"), withDestinationURL: decoy.url.appendingPathComponent("holiday.png")
+        )
+        XCTAssertThrowsError(try store.add(sticker("link.png"), data: Data([1])))
+        store.removeStrays()
+        XCTAssertEqual(Set(files(in: YapRemoteStickerClient.directoryName)), ["kept.png", "folder", "link.png"])
+        XCTAssertEqual(decoy.contents(), before)
+
+        // The index, and then its lock, lead out.
+        for name in ["index.json", "index.json.lock"] {
+            let url = folder.appendingPathComponent(name)
+            try FileManager.default.removeItem(at: url)
+            try FileManager.default.createSymbolicLink(at: url, withDestinationURL: decoy.url.appendingPathComponent(name))
+            XCTAssertThrowsError(try store.add(sticker("new.png"), data: Data([1])), name)
+            store.removeAll()
+            XCTAssertEqual(decoy.contents(), before, name)
+            XCTAssertEqual(Set(files(in: YapRemoteStickerClient.directoryName)), ["kept.png", "folder", "link.png"], name)
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func testTheQueueAndThePromisesDoNotFollowALinkEither() throws {
+        let decoy = try decoy(), before = decoy.contents()
+        try FileManager.default.createSymbolicLink(at: container.appendingPathComponent("mac-parity"), withDestinationURL: decoy.url)
+        XCTAssertThrowsError(try YapEnrichmentQueueStore(containerURL: container).enqueue(pending("a")))
+        XCTAssertThrowsError(try tracker(FakeMac { _, _ in Self.reply(200, [:]) }).merge([loop()]))
+        XCTAssertEqual(decoy.contents(), before)
     }
 
     // MARK: - Stickers
@@ -720,6 +819,84 @@ final class YapMacParityClientTests: XCTestCase {
         XCTAssertEqual(transport.hosts, ["studio.local"])
     }
 
+    private func macWithTwoAddresses() -> YapPairedMac {
+        var mac = mac()
+        mac.manualHost = "studio.tail.ts.net"
+        return mac
+    }
+
+    /// The transport says `.unreachable` for a connection that broke after it took the
+    /// command as well. Lyla may have acted on it by then.
+    func testACommandIsNeverSentAgainOnceItMayHaveArrived() async {
+        let troubles: [any Error] = [
+            YapPeerSyncError.unreachable("Connection reset by peer"), YapPeerSyncError.timedOut, YapPeerSyncError.badResponse,
+            CancellationError(), URLError(.networkConnectionLost)
+        ]
+        for trouble in troubles {
+            let transport = FakeMac { _, _ in throw trouble }
+            let mac = macWithTwoAddresses()
+            let state = await lyla(transport).send("send it", to: mac, fleet: fleet([mac, self.mac("other.local")]))
+            XCTAssertEqual(state, .unknown, "\(trouble)")
+            XCTAssertEqual(state.message(macName: "Mac", privacy: .unlocked), "Mac didn’t answer. Check there before asking again.")
+            XCTAssertEqual(transport.hosts, ["studio.local"], "\(trouble)")
+        }
+    }
+
+    func testAConfirmedCommandIsNotSentAgainEither() async {
+        let transport = FakeMac { _, request in
+            if String(decoding: request.body, as: UTF8.self).contains("tok-1") { throw YapPeerSyncError.unreachable("reset") }
+            return Self.reply(200, ["status": "needs_confirmation", "summary": "Send?", "requiresConfirmation": true, "confirmationToken": "tok-1"])
+        }
+        let mac = macWithTwoAddresses()
+        let client = lyla(transport)
+        await client.send("send it", to: mac, fleet: fleet([mac]))
+        let state = await client.confirm(on: mac)
+        XCTAssertEqual(state, .unknown)
+        _ = await client.confirm(on: mac)
+        XCTAssertEqual(transport.hosts, ["studio.local", "studio.local"], "one to ask, one to confirm")
+    }
+
+    func testAnAddressOutOfReachIsPassedOverBeforeTheCommandGoesOut() async {
+        let transport = FakeMac({ _, _ in Self.reply(200, ["status": "done", "summary": "Sent."]) }, ping: { host in
+            if host == "studio.local" { throw YapPeerSyncError.unreachable("No route to host") }
+        })
+        let mac = macWithTwoAddresses()
+        let state = await lyla(transport).send("send it", to: mac, fleet: fleet([mac]))
+        XCTAssertEqual(state, .done(summary: "Sent."))
+        XCTAssertEqual(transport.pinged.value, ["studio.local", "studio.tail.ts.net"])
+        XCTAssertEqual(transport.hosts, ["studio.tail.ts.net"])
+
+        let away = FakeMac({ _, _ in Self.reply(200, ["status": "done"]) }, ping: { _ in throw YapPeerSyncError.unreachable("") })
+        let failed = await lyla(away).send("send it", to: mac, fleet: fleet([mac]))
+        XCTAssertEqual(failed, .failed(.offline))
+        XCTAssertTrue(away.sent.value.isEmpty)
+    }
+
+    func testWhatChangesWhileTheMacIsLookedForStopsTheCommand() async {
+        let mac = mac(), clock = Box(now), isLocked = Box(false)
+        let duringPing = Box<@Sendable () async -> Void>({})
+        let transport = FakeMac({ _, _ in
+            Self.reply(200, ["status": "needs_confirmation", "summary": "Send?", "requiresConfirmation": true, "confirmationToken": "t"])
+        }, ping: { _ in await duringPing.value() })
+        let client = lyla(transport, privacy: { YapMacParityPrivacy(isLocked: isLocked.value) }, clock: clock)
+
+        duringPing.value = { await client.cancel() }
+        let cancelled = await client.send("send it", to: mac, fleet: fleet([mac]))
+        XCTAssertEqual(cancelled, .idle)
+        duringPing.value = { isLocked.value = true }
+        let locked = await client.send("send it", to: mac, fleet: fleet([mac]))
+        XCTAssertEqual(locked, .failed(.privacyLocked))
+        XCTAssertTrue(transport.sent.value.isEmpty)
+
+        isLocked.value = false
+        duringPing.value = {}
+        await client.send("send it", to: mac, fleet: fleet([mac]))
+        duringPing.value = { clock.mutate { $0.addTimeInterval(31) } }
+        let late = await client.confirm(on: mac)
+        XCTAssertEqual(late, .expired)
+        XCTAssertEqual(transport.sent.value.count, 1, "the token never left")
+    }
+
     func testLylaIsNotAskedUnderPrivacyLock() async {
         let transport = carefulMac()
         let mac = mac(), isLocked = Box(false)
@@ -838,7 +1015,7 @@ final class YapMacParityClientTests: XCTestCase {
         }
         let tracker = tracker(transport)
         try tracker.merge([loop(), loop("other", "Send Sarah the lease", about: ["lease"])])
-        let message = YapOutgoingMessage(text: "The benchmark numbers went over just now", recipient: "Sarah", sentAt: now.addingTimeInterval(60))
+        let message = YapOutgoingMessage(text: "Here's the deck", recipient: "Sarah", sentAt: now.addingTimeInterval(60))
 
         let lunch = YapOutgoingMessage(text: "Lunch at noon", recipient: "Sarah", sentAt: message.sentAt)
         _ = try await tracker.resolve(lunch, fleet: fleet([mac()]), now: now)
@@ -855,10 +1032,72 @@ final class YapMacParityClientTests: XCTestCase {
         let sure = try await tracker.resolve(message, fleet: fleet([mac()]), now: now)
         XCTAssertEqual(sure.map(\.id), ["deck"])
         let asked = try XCTUnwrap((transport.body(0)["messages"] as? [[String: Any]])?.first)
-        XCTAssertEqual(asked["summary"] as? String, "To Sarah: The benchmark numbers went over just now")
+        XCTAssertEqual(asked["summary"] as? String, "To Sarah: Here's the deck")
         XCTAssertEqual(asked["sentAt"] as? Double, message.sentAt.timeIntervalSince1970)
         XCTAssertEqual(asked["source"] as? String, "dictation")
         XCTAssertEqual(tracker.loops().first { $0.id == "other" }?.status, .open)
+    }
+
+    /// A Mac that is sure of everything it is asked about, and of `ids` besides.
+    private func certainMac(_ ids: [String]) -> FakeMac {
+        FakeMac { _, request in
+            let hash = try JSONDecoder().decode(YapOpenLoopResolveRequest.self, from: request.body).messages[0].hash
+            return Self.reply(200, ["closed": ids.map { ["loopId": $0, "confidence": 1.0, "evidenceHash": hash] as [String: Any] }])
+        }
+    }
+
+    func testAMacCannotCloseWhatTheMessageSaysIsNotDone() async throws {
+        let transport = certainMac(["deck"])
+        let tracker = tracker(transport)
+        try tracker.merge([loop()])
+        for text in [
+            "I haven't sent the Q4 deck", "I haven’t sent the Q4 deck", "I haven\u{02BC}t sent the Q4 deck", "I have not sent the Q4 deck",
+            "The Q4 deck wasn't sent", "I sent the Q4 deck, or rather I did not", "I sent the deck but not the benchmark part", "Sent the Q4 numbers. Haven't sent the deck.",
+            "I cannot say I sent the Q4 deck",
+            "I'll send the Q4 deck", "Did I send the Q4 deck?", "I sent the Q4 deck?", "Tom sent the Q4 deck",
+            "The Q4 deck looks great", "Here's the Q3 deck"
+        ] {
+            let message = YapOutgoingMessage(text: text, recipient: "Sarah", sentAt: now.addingTimeInterval(60))
+            let closed = try await tracker.resolve(message, fleet: fleet([mac()]), now: now)
+            XCTAssertEqual(closed, [], text)
+            XCTAssertEqual(tracker.loops().map(\.status), [.open], text)
+        }
+        XCTAssertTrue(transport.sent.value.isEmpty, "there was nothing to ask")
+    }
+
+    /// The Mac is asked about the lease, and answers about the deck as well.
+    func testAMacsAnswerIsHeldAgainstTheWordsOfTheMessage() async throws {
+        let transport = certainMac(["deck", "lease"])
+        let tracker = tracker(transport)
+        try tracker.merge([loop(), loop("lease", "Send Sarah the office lease renewal", about: ["office lease", "renewal"])])
+        let closed = try await tracker.resolve(
+            YapOutgoingMessage(text: "I haven't sent the Q4 deck. Here's the lease.", recipient: "Sarah", sentAt: now.addingTimeInterval(60)),
+            fleet: fleet([mac()]), now: now
+        )
+        XCTAssertEqual(transport.sent.value.count, 1)
+        XCTAssertEqual(closed.map(\.id), ["lease"])
+        XCTAssertEqual(tracker.loops().first { $0.id == "deck" }?.status, .open)
+    }
+
+    func testAPromiseThatChangedWhileTheMacThoughtIsReadAgain() async throws {
+        let container = container
+        let changed = loop("deck", "Review the deck for Sarah", about: ["Q4", "benchmark deck"])
+        let transport = FakeMac { _, request in
+            var newer = changed
+            newer.statusChangedAt = newer.createdAt.addingTimeInterval(30)
+            try YapCrossDeviceOpenLoopTracker(
+                containerURL: container, api: YapMacParityAPI(transport: FakeMac { _, _ in Self.reply(500, [:]) }), privacy: { .unlocked }
+            ).merge([newer])
+            let hash = try JSONDecoder().decode(YapOpenLoopResolveRequest.self, from: request.body).messages[0].hash
+            return Self.reply(200, ["closed": [["loopId": "deck", "confidence": 1.0, "evidenceHash": hash]]])
+        }
+        let tracker = tracker(transport)
+        try tracker.merge([loop()])
+        let closed = try await tracker.resolve(
+            YapOutgoingMessage(text: "Here's the deck", recipient: "Sarah", sentAt: now.addingTimeInterval(60)), fleet: fleet([mac()]), now: now
+        )
+        XCTAssertEqual(transport.sent.value.count, 1)
+        XCTAssertEqual(closed, [], "handing it over is not having reviewed it")
     }
 
     func testMessagesAreNamedByTheirSHA256() {

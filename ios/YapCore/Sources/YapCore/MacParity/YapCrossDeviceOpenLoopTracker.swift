@@ -122,11 +122,16 @@ public enum YapOpenLoopMatcher {
         loop.status == .open && date > loop.createdAt && date >= loop.statusChangedAt
     }
 
-    /// Whether a Mac is worth asking: the message shares a word with the promise and is not
-    /// known to be to someone else.
-    static func mayConcern(_ message: YapOutgoingMessage, _ loop: YapOpenLoop) -> Bool {
-        isOpen(loop, at: message.sentAt) && !isToSomeoneElse(message, loop)
-            && !topic(of: loop).isDisjoint(with: YapMacParityText.words(message.text).map(stem))
+    /// Whether a Mac may say that `message` keeps `loop`. It can settle what is not certain
+    /// here: who the message is to, and whether one shared word is enough. It cannot overrule
+    /// what the message says: a sentence about the promise has to say that it was done, and
+    /// none about it may have a "not" anywhere in it.
+    static func mayBeKept(_ loop: YapOpenLoop, by message: YapOutgoingMessage) -> Bool {
+        guard isOpen(loop, at: message.sentAt), !isToSomeoneElse(message, loop) else { return false }
+        let topic = topic(of: loop)
+        let about = Message(message).sentences.filter { !topic.isDisjoint(with: $0.words.map(stem)) }
+        return !about.contains(where: \.isDenial)
+            && about.contains { saysDone($0, topic, of: loop, sharing: 1) != nil }
     }
 
     static func isToSomeoneElse(_ message: YapOutgoingMessage, _ loop: YapOpenLoop) -> Bool {
@@ -179,20 +184,28 @@ public enum YapOpenLoopMatcher {
         guard !topic.isEmpty, !hint.isEmpty else { return nil }
         let needed = min(topic.count, max(2, min(3, (topic.count + 1) / 2)))
         let addressed = message.isAddressed(to: hint)
-        for sentence in message.sentences where !sentence.isQuestion {
-            guard addressed || sentence.reportsGiving(to: hint) else { continue }
-            let stems = sentence.words.map(stem)
-            let common = topic.intersection(stems)
-            guard common.count >= needed else { continue }
-            // The Q3 deck is not the Q4 deck, whatever else they share.
-            let numbers = topic.filter { $0.contains(where: \.isNumber) }
-            let said = stems.filter { $0.contains(where: \.isNumber) }
-            guard numbers.isEmpty || said.isEmpty || !numbers.isDisjoint(with: said) else { continue }
-            guard let cue = sentence.cue(for: cues(of: loop), topic: common) else { continue }
-            let last = common.compactMap { stems.firstIndex(of: $0) }.max() ?? 0
-            if !sentence.isHeldBack(before: max(cue, last)) { return common }
+        for sentence in message.sentences where addressed || sentence.reportsGiving(to: hint) {
+            if let common = saysDone(sentence, topic, of: loop, sharing: needed) { return common }
         }
         return nil
+    }
+
+    /// The words of `topic` in `sentence`, when there are `needed` of them and it says that
+    /// what was promised has been done. `nil` for a question, a "not yet" and a "not".
+    private static func saysDone(
+        _ sentence: Sentence, _ topic: Set<String>, of loop: YapOpenLoop, sharing needed: Int
+    ) -> Set<String>? {
+        guard !sentence.isQuestion else { return nil }
+        let stems = sentence.words.map(stem)
+        let common = topic.intersection(stems)
+        guard !common.isEmpty, common.count >= needed else { return nil }
+        // The Q3 deck is not the Q4 deck, whatever else they share.
+        let numbers = topic.filter { $0.contains(where: \.isNumber) }
+        let said = stems.filter { $0.contains(where: \.isNumber) }
+        guard numbers.isEmpty || said.isEmpty || !numbers.isDisjoint(with: said) else { return nil }
+        guard let cue = sentence.cue(for: cues(of: loop), topic: common) else { return nil }
+        let last = common.compactMap { stems.firstIndex(of: $0) }.max() ?? 0
+        return sentence.isHeldBack(before: max(cue, last)) ? nil : common
     }
 
     private static func cues(of loop: YapOpenLoop) -> (words: Set<String>, handsOver: Bool) {
@@ -264,12 +277,15 @@ public enum YapOpenLoopMatcher {
         private static let mine: Set<String> = ["i", "ive", "we", "weve"]
         /// Notes on the deck are not the deck.
         private static let asides: Set<String> = ["on", "about", "regarding", "why", "how", "what", "when", "where", "from", "who"]
-        private static let notYet: Set<String> = [
-            "not", "havent", "hasnt", "didnt", "dont", "cant", "couldnt", "wont", "isnt", "never", "nothing", "without",
+        private static let denials: Set<String> = [
+            "not", "havent", "hasnt", "hadnt", "didnt", "dont", "doesnt", "cant", "cannot", "couldnt", "wont", "wouldnt",
+            "shouldnt", "isnt", "arent", "wasnt", "werent", "aint", "never", "nothing", "neither", "without", "unable"
+        ]
+        private static let notYet: Set<String> = denials.union([
             "will", "ill", "well", "shall", "should", "would", "id", "could", "can", "might", "may", "must", "need", "want",
             "going", "gonna", "plan", "planning", "trying", "almost", "nearly", "forgot", "if", "once", "when", "until",
             "before", "still", "let"
-        ]
+        ])
         private static let laterOn: Set<String> = ["tomorrow", "later", "soon", "tonight"]
 
         init(_ text: String) {
@@ -315,10 +331,15 @@ public enum YapOpenLoopMatcher {
             }
         }
 
+        /// There is a "not" in it, wherever it stands.
+        var isDenial: Bool { !Self.denials.isDisjoint(with: words) }
+
         /// It says not yet, or not: up to the words that matter, so that "here's the deck,
-        /// let me know if you can open it" is still a deck that was sent.
+        /// let me know if you can open it" is still a deck that was sent. One it ends on
+        /// takes all of it back: "I sent it, or rather I did not".
         func isHeldBack(before index: Int) -> Bool {
             words.prefix(index + 1).contains(where: Self.notYet.contains) || words.contains(where: Self.laterOn.contains)
+                || words.last.map(Self.denials.contains) ?? false
         }
     }
 }
@@ -515,7 +536,8 @@ public struct YapCrossDeviceOpenLoopTracker: Sendable {
     }
 
     /// As `noteSent`, and when that closes nothing, asks a Mac about the promises the message
-    /// may be about. With none of those, or no Mac, nothing is sent.
+    /// may keep. With none of those, or no Mac, nothing is sent: "I haven't sent the deck"
+    /// is not a question for a Mac, which would close its own copy too if it got that wrong.
     @discardableResult
     public func resolve(
         _ message: YapOutgoingMessage, fleet: YapMacParityFleet, now: Date = Date()
@@ -525,7 +547,7 @@ public struct YapCrossDeviceOpenLoopTracker: Sendable {
         // The Mac knows the promises, and not who the message is to.
         let addressed = message.recipient.map { "To \($0): " } ?? ""
         let summary = addressed + message.text
-        let candidates = Set(loops().filter { YapOpenLoopMatcher.mayConcern(message, $0) }.map(\.id))
+        let candidates = Set(loops().filter { YapOpenLoopMatcher.mayBeKept($0, by: message) }.map(\.id))
         guard !candidates.isEmpty, summary.count <= Self.maxMessageCharacters else { return [] }
         let hash = YapSHA256.hex(of: Data(message.text.utf8))
         let request = YapOpenLoopResolveRequest(
@@ -547,13 +569,17 @@ public struct YapCrossDeviceOpenLoopTracker: Sendable {
             accept: { answer, _ in answer.closed }
         )
         guard case .success(let found) = answer else { return [] }
-        // Only what the message may be about, only for this message, and only when it is sure.
+        // Only what the message may keep, only for this message, and only when it is sure.
         let sure = found.filter {
             candidates.contains($0.loopId) && $0.evidenceHash.lowercased() == hash
                 && (Self.minimumConfidence...1).contains($0.confidence)
         }.map(\.loopId)
         guard !sure.isEmpty else { return [] }
-        return try change { Self.close(sure, in: &$0, at: message.sentAt) }
+        return try change { loops in
+            // Read again as the promises are now: one may have changed while the Mac thought.
+            let kept = loops.filter { sure.contains($0.id) && YapOpenLoopMatcher.mayBeKept($0, by: message) }
+            return Self.close(kept.map(\.id), in: &loops, at: message.sentAt)
+        }
     }
 
     private static func close(_ ids: [String], in loops: inout [YapOpenLoop], at date: Date) -> [YapOpenLoop] {
